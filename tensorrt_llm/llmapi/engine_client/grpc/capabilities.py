@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import math
 import os
@@ -14,6 +15,7 @@ from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.executor.zmq_wire import tensor_handles
 from tensorrt_llm.executor.zmq_wire.tokenizer_fingerprint import (
     FINGERPRINT_FILES,
     LocalTokenizerFingerprint,
@@ -21,10 +23,17 @@ from tensorrt_llm.executor.zmq_wire.tokenizer_fingerprint import (
 )
 
 from .errors import (
+    EngineProtocolError,
     EngineRequestError,
     EngineStartupError,
     EngineValidationError,
     error_code_to_public_message,
+)
+from .handoff import (
+    decode_encoder_handoff,
+    json_depth_exceeds,
+    reject_non_finite_json,
+    validate_prompt_embeds_identity_fields,
 )
 
 __all__ = [
@@ -38,6 +47,7 @@ __all__ = [
     "compute_local_tokenizer_fingerprint",
     "describe_param_domain",
     "param_domain_accepts",
+    "prompt_tail_exclusion_reason",
     "validate_disagg_integrity",
     "validate_pd_peer_pair",
     "validate_reconnect_compatibility",
@@ -260,13 +270,25 @@ _GUIDED_ONEOF_TO_CAP_KIND: dict[str, int] = {
 _DISAGG_PHASES: frozenset[int] = frozenset(
     (pb.common_pb2.PHASE_CONTEXT_ONLY, pb.common_pb2.PHASE_GENERATION_ONLY)
 )
-_VALID_PHASES: frozenset[int] = _DISAGG_PHASES | frozenset((pb.common_pb2.PHASE_AGGREGATED,))
+_VALID_PHASES: frozenset[int] = _DISAGG_PHASES | frozenset(
+    (pb.common_pb2.PHASE_AGGREGATED, pb.common_pb2.PHASE_ENCODER_ONLY)
+)
 _VALID_SCHEDULE_STYLES: frozenset[int] = frozenset(
     (pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST, pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
 )
 _VALID_INTEGRITY_SCHEMES: frozenset[int] = frozenset(
     (pb.capabilities_pb2.INTEGRITY_SCHEME_NONE, pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256)
 )
+_TYPED_VALUE_ONEOF_TO_KIND: dict[str, int] = {
+    "bool_value": int(pb.common_pb2.TYPED_VALUE_KIND_BOOL),
+    "i64_value": int(pb.common_pb2.TYPED_VALUE_KIND_I64),
+    "f64_value": int(pb.common_pb2.TYPED_VALUE_KIND_F64),
+    "string_value": int(pb.common_pb2.TYPED_VALUE_KIND_STRING),
+    "bytes_value": int(pb.common_pb2.TYPED_VALUE_KIND_BYTES),
+    "i64_list": int(pb.common_pb2.TYPED_VALUE_KIND_I64_LIST),
+    "f64_list": int(pb.common_pb2.TYPED_VALUE_KIND_F64_LIST),
+    "json": int(pb.common_pb2.TYPED_VALUE_KIND_JSON),
+}
 _GEN_FIRST_HANDOFF_FIELDS: frozenset[str] = frozenset(
     (
         "disagg_request_id",
@@ -283,9 +305,84 @@ _ROLE_TO_REQUIRED_PHASE: dict[str, int] = {
     "context_only": pb.common_pb2.PHASE_CONTEXT_ONLY,
     "generation": pb.common_pb2.PHASE_GENERATION_ONLY,
     "generation_only": pb.common_pb2.PHASE_GENERATION_ONLY,
+    "encoder": pb.common_pb2.PHASE_ENCODER_ONLY,
+    "encoder_only": pb.common_pb2.PHASE_ENCODER_ONLY,
+    "mm_encoder": pb.common_pb2.PHASE_ENCODER_ONLY,
     "aggregated": pb.common_pb2.PHASE_AGGREGATED,
     "context_and_generation": pb.common_pb2.PHASE_AGGREGATED,
 }
+_BEAM_PARAM_SPECS: tuple[tuple[str, str, bool], ...] = (
+    ("length_penalty", "length_penalty", True),
+    ("early_stopping", "early_stopping", False),
+    ("beam_search_diversity_rate", "diversity_rate", True),
+)
+_MAX_EXTRA_JSON_DEPTH = 32
+
+
+def prompt_tail_exclusion_reason(
+    req: pb.request_pb2.Request,
+    kv: pb.disagg_pb2.KvHandoff | None,
+    *,
+    kv_style: int | None = None,
+    tail_len: int | None = None,
+) -> str | None:
+    """Return the first reason ``req`` + ``kv`` cannot use prompt-tail trimming, or ``None``."""
+    c = pb.common_pb2
+    eff_style = (
+        int(kv.schedule_style)
+        if (kv_style is None and kv is not None)
+        else (kv_style if kv_style is not None else c.SCHEDULE_STYLE_UNSPECIFIED)
+    )
+    if eff_style == c.SCHEDULE_STYLE_GENERATION_FIRST:
+        return "prompt-tail is incompatible with GENERATION_FIRST"
+    if kv is not None and (
+        kv.HasField("remote_tail_start")
+        or bool(kv.request_digest)
+        or int(kv.digest_version) != 0
+        or kv.HasField("prompt_embeds_identity")
+        or kv.HasField("multimodal")
+        or kv.HasField("encoder")
+    ):
+        return (
+            "prompt-tail is incompatible with remote_tail_start, request_digest, "
+            "prompt_embeds, encoder, or multimodal handoff"
+        )
+    if req.HasField("prompt_embeds") or req.HasField("mm") or req.encoder_input_tokens:
+        return "prompt-tail is incompatible with prompt_embeds, multimodal, or encoder inputs"
+    if req.HasField("sampling"):
+        sp = req.sampling
+        if (
+            (sp.HasField("repetition_penalty") and not _float_equal(sp.repetition_penalty, 1.0))
+            or (sp.HasField("presence_penalty") and not _float_equal(sp.presence_penalty, 0.0))
+            or (sp.HasField("frequency_penalty") and not _float_equal(sp.frequency_penalty, 0.0))
+            or (sp.HasField("no_repeat_ngram_size") and int(sp.no_repeat_ngram_size) > 0)
+            or (sp.HasField("prompt_ignore_length") and int(sp.prompt_ignore_length) > 0)
+            or int(sp.beam_width or 1) > 1
+            or bool(sp.use_beam_search)
+            or bool(sp.beam_width_array)
+            or int(sp.num_sequences or 1) > 1
+        ):
+            return (
+                "prompt-tail is incompatible with penalties, no_repeat_ngram_size, "
+                "prompt_ignore_length, beam search, or n > 1"
+            )
+    if req.HasField("output") and (
+        req.output.HasField("prompt_logprobs")
+        or (req.output.HasField("tensors") and bool(req.output.tensors.context_logits))
+    ):
+        return "prompt-tail is incompatible with prompt_logprobs or context_logits"
+    if req.HasField("stop"):
+        if req.stop.bad_sequences:
+            return "prompt-tail is incompatible with bad_sequences"
+        eff_tail_len = len(req.prompt_tokens) if tail_len is None else int(tail_len)
+        if eff_tail_len > 0 and any(len(seq.tokens) > eff_tail_len for seq in req.stop.sequences):
+            return (
+                f"prompt-tail length {eff_tail_len} is shorter than a stop sequence "
+                "(cross-boundary stop matching would miss)"
+            )
+    if req.logits_processors:
+        return "prompt-tail is incompatible with logits_processors"
+    return None
 
 
 def _fail_validation(
@@ -417,12 +514,80 @@ class CapabilityCache:
             return None
         return int(self._caps.disagg.kv_transfer_timeout_ms)
 
+    @property
+    def disagg_min_prompt_tail_tokens(self) -> int:
+        """Minimum prompt-tail length accepted on GENERATION_ONLY (0 = unsupported)."""
+        if not self._caps.HasField("disagg"):
+            return 0
+        return int(self._caps.disagg.min_prompt_tail_tokens)
+
+    @property
+    def supports_prompt_embeds(self) -> bool:
+        return bool(self._caps.HasField("model") and self._caps.model.prompt_embeds)
+
+    @property
+    def supports_disagg_prompt_embeds_handoff(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.prompt_embeds_handoff)
+
+    @property
+    def supports_encoder_disagg(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.encoder_disagg)
+
+    @property
+    def supports_encoder_only(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.encoder_only)
+
+    @property
+    def supports_encoder_handoff_consumer(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.encoder_handoff_consumer)
+
+    @property
+    def supports_encoder_external_tensor_handles(self) -> bool:
+        return bool(
+            self._caps.HasField("disagg") and self._caps.disagg.encoder_external_tensor_handles
+        )
+
+    @property
+    def supports_encoder_encoded_media_ref(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.encoder_encoded_media_ref)
+
+    @property
+    def supports_mrope_handoff(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.mrope_handoff)
+
+    @property
+    def supports_multimodal_pd(self) -> bool:
+        return bool(self._caps.HasField("disagg") and self._caps.disagg.multimodal_pd)
+
+    @property
+    def disagg_max_beam_width(self) -> int:
+        if not self._caps.HasField("disagg"):
+            return 1
+        return max(1, int(self._caps.disagg.max_beam_width))
+
+    @property
+    def registered_disagg_extra_keys(self) -> dict[str, dict[str, int]]:
+        """Return ``{ext_namespace: {key: TypedValueKind}}`` for ``disagg.*`` namespaces."""
+        if not self._caps.HasField("ext"):
+            return {}
+        out: dict[str, dict[str, int]] = {}
+        for ns_spec in self._caps.ext.namespaces:
+            ns = str(ns_spec.ext_namespace)
+            if ns.startswith("disagg."):
+                out[ns] = {str(k.key): int(k.kind) for k in ns_spec.keys}
+        return out
+
     def supports_disagg_request_type(self, request_type: str) -> bool:
         """Return whether this engine supports a disaggregated ``request_type``."""
         if request_type == "context_and_generation":
             if not self.disagg_phases:
                 return True
             return int(pb.common_pb2.PHASE_AGGREGATED) in self.disagg_phases
+        if request_type == "encoder_only":
+            return (
+                int(pb.common_pb2.PHASE_ENCODER_ONLY) in self.disagg_phases
+                and self.supports_encoder_only
+            )
         if not self.supports_disagg:
             return False
         if request_type == "context_only":
@@ -590,7 +755,7 @@ class CapabilityCache:
                 )
 
         req_msg = cast("pb.request_pb2.Request", req)
-        req_phase, disagg_style = self._validate_phase_and_disagg(req_msg)
+        req_phase, disagg_style, kv_handoff = self._validate_phase_and_disagg(req_msg)
         if req.HasField("lora"):
             raise EngineValidationError(
                 "lora is not supported by this engine",
@@ -671,6 +836,13 @@ class CapabilityCache:
                     field="prompt_tokens",
                 )
 
+        if (
+            req_phase == pb.common_pb2.PHASE_GENERATION_ONLY
+            and req_msg.HasField("disagg")
+            and req_msg.disagg.prompt_tail_omitted_tokens > 0
+        ):
+            self._validate_prompt_tail_exclusions(req_msg, kv_handoff, disagg_style)
+
         if not req.HasField("stop") or not req.stop.HasField("end_id"):
             raise EngineValidationError("stop.end_id is required", field="stop.end_id")
         stop = req.stop
@@ -741,7 +913,8 @@ class CapabilityCache:
                         field="stop.bad_sequences",
                     )
 
-        self._validate_sampling(req, req_phase=req_phase)
+        self._validate_sampling(req, req_phase=req_phase, disagg_style=disagg_style)
+        self._validate_prompt_embeds(req_msg, req_phase=req_phase)
         self._validate_output_options(req)
 
         if req.logits_processors:
@@ -772,9 +945,309 @@ class CapabilityCache:
                     )
 
         self._validate_scheduling(req_msg, req_phase=req_phase, disagg_style=disagg_style)
-        self._validate_kv(req)
+        self._validate_kv(req, kv_handoff=kv_handoff)
 
-    def _validate_phase_and_disagg(self, req: pb.request_pb2.Request) -> tuple[int, int]:
+    def _validate_disagg_extra(
+        self,
+        ext: pb.common_pb2.TypedExtension,
+        *,
+        field_prefix: str = "disagg.extra",
+        prior_ext_bytes: int = 0,
+        redact_keys: bool = False,
+    ) -> int:
+        c = pb.common_pb2
+        ext_bytes = ext.ByteSize()
+        max_ext_bytes = int(self._caps.ext.max_bytes) if self._caps.HasField("ext") else 0
+        if max_ext_bytes > 0 and (prior_ext_bytes + ext_bytes) > max_ext_bytes:
+            _fail_validation(
+                field_prefix,
+                f"{field_prefix} size {prior_ext_bytes + ext_bytes} exceeds "
+                f"Capabilities.ext.max_bytes={max_ext_bytes}",
+            )
+        ns = str(ext.ext_namespace)
+        if not ns.startswith("disagg.") or len(ns) <= len("disagg."):
+            _fail_validation(
+                field_prefix,
+                "disagg extra namespace must start with 'disagg.'"
+                if redact_keys
+                else f"disagg extra namespace must start with 'disagg.', got {ns!r}",
+                c.ERROR_CODE_INVALID_ARGUMENT,
+            )
+        reg = self.registered_disagg_extra_keys
+        if ns not in reg:
+            _fail_validation(
+                field_prefix if redact_keys else ns,
+                "unregistered disagg extra namespace"
+                if redact_keys
+                else f"unregistered disagg extra namespace {ns!r}",
+                c.ERROR_CODE_UNSUPPORTED,
+            )
+        allowed_keys = reg[ns]
+        seen: set[str] = set()
+        for entry in ext.entries:
+            key = str(entry.key)
+            full_field = field_prefix if redact_keys else f"{ns}.{key}"
+            if key in seen:
+                _fail_validation(
+                    full_field,
+                    "duplicate disagg extra key"
+                    if redact_keys
+                    else f"duplicate disagg extra key {full_field!r}",
+                )
+            seen.add(key)
+            expected_kind = allowed_keys.get(key)
+            if expected_kind is None or expected_kind == int(c.TYPED_VALUE_KIND_UNSPECIFIED):
+                _fail_validation(
+                    full_field,
+                    "unregistered disagg extra key"
+                    if redact_keys
+                    else f"unregistered disagg extra key {full_field!r}",
+                    c.ERROR_CODE_UNSUPPORTED,
+                )
+            branch = entry.value.WhichOneof("value")
+            actual_kind = _TYPED_VALUE_ONEOF_TO_KIND.get(branch or "", 0)
+            if actual_kind == int(c.TYPED_VALUE_KIND_UNSPECIFIED):
+                _fail_validation(
+                    full_field,
+                    "disagg extra value must be set"
+                    if redact_keys
+                    else f"disagg extra key {full_field!r} value must be set",
+                    c.ERROR_CODE_INVALID_ARGUMENT,
+                )
+            if actual_kind != expected_kind:
+                _fail_validation(
+                    full_field,
+                    f"disagg extra key kind mismatch (expected {expected_kind}, got {actual_kind})"
+                    if redact_keys
+                    else (
+                        f"disagg extra key {full_field!r} kind mismatch "
+                        f"(expected {expected_kind}, got {actual_kind})"
+                    ),
+                    c.ERROR_CODE_UNSUPPORTED,
+                )
+            if actual_kind == int(c.TYPED_VALUE_KIND_JSON):
+                try:
+                    parsed = json.loads(entry.value.json, parse_constant=reject_non_finite_json)
+                except (json.JSONDecodeError, ValueError, RecursionError):
+                    _fail_validation(
+                        full_field,
+                        "disagg extra JSON value must be valid finite JSON",
+                        c.ERROR_CODE_INVALID_ARGUMENT,
+                    )
+                if json_depth_exceeds(parsed, _MAX_EXTRA_JSON_DEPTH):
+                    _fail_validation(
+                        full_field,
+                        f"disagg extra JSON depth exceeds {_MAX_EXTRA_JSON_DEPTH}",
+                        c.ERROR_CODE_INVALID_ARGUMENT,
+                    )
+        return ext_bytes
+
+    def _validate_encoder_handoff_payload(
+        self,
+        ho: pb.disagg_pb2.EncoderHandoff,
+        *,
+        field: str,
+        err_code: int,
+    ) -> None:
+        has_handles = bool(
+            ho.embedding_handles
+            or ho.has_empty_embedding_handles
+            or ho.HasField("mrope_position_ids_handle")
+            or ho.HasField("mrope_position_deltas_handle")
+        )
+        if has_handles and not self.supports_encoder_external_tensor_handles:
+            _fail_validation(
+                field,
+                "engine does not advertise disagg.encoder_external_tensor_handles",
+                err_code,
+            )
+        if ho.encoded_media_refs and not self.supports_encoder_encoded_media_ref:
+            _fail_validation(
+                field,
+                "engine does not advertise disagg.encoder_encoded_media_ref",
+                err_code,
+            )
+        try:
+            decode_encoder_handoff(ho)
+        except EngineProtocolError as exc:
+            _fail_validation(
+                field,
+                f"invalid EncoderHandoff payload: {exc}",
+                pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+            )
+
+    def _validate_encoder_handoff(self, req: pb.request_pb2.Request, *, req_phase: int) -> None:
+        if not req.HasField("encoder_handoff"):
+            return
+        c = pb.common_pb2
+        err_da = c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+        if req_phase not in (c.PHASE_AGGREGATED, c.PHASE_CONTEXT_ONLY):
+            _fail_validation(
+                "encoder_handoff",
+                "Request.encoder_handoff is only valid for PHASE_AGGREGATED or PHASE_CONTEXT_ONLY",
+            )
+        if not self.supports_encoder_handoff_consumer:
+            code = c.ERROR_CODE_UNSUPPORTED if req_phase == c.PHASE_AGGREGATED else err_da
+            _fail_validation(
+                "encoder_handoff",
+                "engine does not advertise disagg.encoder_handoff_consumer",
+                code,
+            )
+        signed_enc = req.encoder_handoff
+        if not signed_enc.handoff_bytes:
+            _fail_validation(
+                "encoder_handoff",
+                "empty handoff_bytes",
+                c.ERROR_CODE_HANDOFF_INVALID,
+            )
+        if (max_hb := self.disagg_max_handoff_bytes) > 0 and signed_enc.ByteSize() > max_hb:
+            _fail_validation(
+                "encoder_handoff",
+                f"encoder_handoff > max_handoff_bytes={max_hb}",
+                err_da,
+            )
+        self._validate_mac_and_key_id(
+            signed_enc.mac,
+            signed_enc.key_id,
+            field="encoder_handoff",
+        )
+        ho = pb.disagg_pb2.EncoderHandoff()
+        try:
+            ho.ParseFromString(signed_enc.handoff_bytes)
+        except DecodeError:
+            _fail_validation(
+                "encoder_handoff",
+                "malformed EncoderHandoff bytes",
+                c.ERROR_CODE_HANDOFF_INVALID,
+            )
+        self._validate_encoder_handoff_payload(ho, field="encoder_handoff", err_code=err_da)
+
+    def _validate_prompt_tail_exclusions(
+        self,
+        req: pb.request_pb2.Request,
+        kv: pb.disagg_pb2.KvHandoff | None,
+        kv_style: int,
+    ) -> None:
+        err_da = pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+        field = "disagg.prompt_tail_omitted_tokens"
+        min_tail = self.disagg_min_prompt_tail_tokens
+        if min_tail <= 0:
+            _fail_validation(
+                field,
+                "prompt-tail trimming requires Capabilities.disagg.min_prompt_tail_tokens > 0",
+                err_da,
+            )
+        if len(req.prompt_tokens) < min_tail:
+            _fail_validation(
+                field,
+                f"prompt tail length {len(req.prompt_tokens)} < min_prompt_tail_tokens={min_tail}",
+            )
+        if (
+            reason := prompt_tail_exclusion_reason(
+                req, kv, kv_style=kv_style, tail_len=len(req.prompt_tokens)
+            )
+        ) is not None:
+            _fail_validation(field, reason, err_da)
+
+    def _validate_prompt_embeds(self, req: pb.request_pb2.Request, *, req_phase: int) -> None:
+        if not req.HasField("prompt_embeds"):
+            return
+        c = pb.common_pb2
+        if req_phase in (c.PHASE_ENCODER_ONLY, c.PHASE_GENERATION_ONLY):
+            _fail_validation(
+                "prompt_embeds",
+                f"prompt_embeds is not valid for phase={req_phase}",
+            )
+        if not self.supports_prompt_embeds:
+            _fail_validation(
+                "prompt_embeds",
+                "prompt_embeds is not supported by this engine",
+                c.ERROR_CODE_UNSUPPORTED,
+            )
+        if req_phase != c.PHASE_AGGREGATED and not self.supports_disagg_prompt_embeds_handoff:
+            _fail_validation(
+                "prompt_embeds",
+                "prompt_embeds in disaggregated mode requires disagg.prompt_embeds_handoff",
+                c.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+            )
+        pe = req.prompt_embeds
+        tensor_branch = pe.WhichOneof("tensor")
+        if not pe.prefillable:
+            _fail_validation(
+                "prompt_embeds",
+                "prefill legs require prefillable prompt_embeds with embedding rows",
+            )
+        if tensor_branch is None:
+            _fail_validation(
+                "prompt_embeds",
+                "prefillable prompt_embeds must carry embeds or external_embeds",
+            )
+        inline_bytes: bytes | None = None
+        expected_shape = [len(pe.positions), int(pe.hidden_size)]
+        if tensor_branch == "embeds":
+            ref = pe.embeds
+            if ref.WhichOneof("location") != "inline_bytes":
+                _fail_validation(
+                    "prompt_embeds",
+                    "prompt_embeds.embeds must use inline_bytes location",
+                )
+            if int(ref.dtype) != int(pe.dtype):
+                _fail_validation(
+                    "prompt_embeds",
+                    f"prompt_embeds.embeds dtype {ref.dtype} != prompt_embeds.dtype {pe.dtype}",
+                )
+            if [int(d) for d in ref.shape] != expected_shape:
+                _fail_validation(
+                    "prompt_embeds",
+                    f"prompt_embeds.embeds shape {list(ref.shape)} != expected {expected_shape}",
+                )
+            inline_bytes = bytes(ref.inline_bytes)
+        elif tensor_branch == "external_embeds":
+            if not self.supports_encoder_external_tensor_handles:
+                _fail_validation(
+                    "prompt_embeds",
+                    "prompt_embeds.external_embeds requires disagg.encoder_external_tensor_handles",
+                    c.ERROR_CODE_UNSUPPORTED,
+                )
+            ext = pe.external_embeds
+            if ext.WhichOneof("transport") == "local":
+                _fail_validation(
+                    "prompt_embeds",
+                    "prompt_embeds.external_embeds must not use transport='local'",
+                )
+            if int(ext.dtype) != int(pe.dtype):
+                _fail_validation(
+                    "prompt_embeds",
+                    f"prompt_embeds.external_embeds dtype {ext.dtype} != prompt_embeds.dtype {pe.dtype}",
+                )
+            if [int(d) for d in ext.shape] != expected_shape:
+                _fail_validation(
+                    "prompt_embeds",
+                    f"prompt_embeds.external_embeds shape {list(ext.shape)} != expected {expected_shape}",
+                )
+            try:
+                tensor_handles.decode_external_tensor_handle(ext)
+            except (TypeError, ValueError) as exc:
+                _fail_validation(
+                    "prompt_embeds",
+                    f"invalid prompt_embeds.external_embeds handle: {exc}",
+                )
+        validate_prompt_embeds_identity_fields(
+            identity_version=int(pe.identity_version),
+            dtype_proto=int(pe.dtype),
+            hidden_size=int(pe.hidden_size),
+            positions=pe.positions,
+            row_digests=bytes(pe.row_digests),
+            digest=str(pe.digest),
+            prompt_len=len(req.prompt_tokens),
+            inline_bytes=inline_bytes,
+            proto_err=False,
+            field="prompt_embeds",
+        )
+
+    def _validate_phase_and_disagg(
+        self, req: pb.request_pb2.Request
+    ) -> tuple[int, int, pb.disagg_pb2.KvHandoff | None]:
         c = pb.common_pb2
         err_ph, err_da = c.ERROR_CODE_PHASE_NOT_SUPPORTED, c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
         req_phase = int(req.phase)
@@ -790,7 +1263,22 @@ class CapabilityCache:
                     else c.ERROR_CODE_UNSUPPORTED
                 )
                 _fail_validation("disagg", "disagg must not be set on aggregated requests", code)
-            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED
+            self._validate_encoder_handoff(req, req_phase=req_phase)
+            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED, None
+
+        if req_phase == c.PHASE_ENCODER_ONLY:
+            if req_phase not in self.disagg_phases or not self.supports_encoder_only:
+                _fail_validation("phase", "phase=PHASE_ENCODER_ONLY is not supported", err_ph)
+            self._validate_encoder_handoff(req, req_phase=req_phase)
+            if req.HasField("disagg"):
+                disagg = req.disagg
+                if disagg.HasField("handoff"):
+                    _fail_validation("disagg.handoff", "handoff forbidden on ENCODER_ONLY")
+                if disagg.prompt_tail_omitted_tokens > 0:
+                    _fail_validation("disagg.prompt_tail_omitted_tokens", "only valid on GEN_ONLY")
+                if disagg.HasField("extra"):
+                    self._validate_disagg_extra(disagg.extra)
+            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED, None
 
         if req_phase not in self.disagg_phases:
             _fail_validation("phase", f"phase={req_phase} is not supported", err_ph)
@@ -805,6 +1293,9 @@ class CapabilityCache:
             _fail_validation("disagg", f"disagg is required for phase={req_phase}")
 
         disagg = req.disagg
+        req_ext_bytes = 0
+        if disagg.HasField("extra"):
+            req_ext_bytes = self._validate_disagg_extra(disagg.extra)
         style = int(disagg.schedule_style)
         if style != c.SCHEDULE_STYLE_UNSPECIFIED and style not in self.disagg_schedule_styles:
             _fail_validation("disagg.schedule_style", f"unsupported style={style}", err_da)
@@ -823,12 +1314,15 @@ class CapabilityCache:
                 _fail_validation("disagg.schedule_style", "schedule_style required on CONTEXT_ONLY")
             if style == c.SCHEDULE_STYLE_GENERATION_FIRST and not disagg.HasField("request_id"):
                 _fail_validation("disagg.request_id", "request_id required for GENERATION_FIRST")
-            return req_phase, style
+            self._validate_encoder_handoff(req, req_phase=req_phase)
+            return req_phase, style, None
+
+        self._validate_encoder_handoff(req, req_phase=req_phase)
 
         if not disagg.HasField("handoff"):
             if not self._caps.disagg.benchmark_gen_only:
                 _fail_validation("disagg.handoff", "handoff required", c.ERROR_CODE_HANDOFF_INVALID)
-            return req_phase, style
+            return req_phase, style, None
         handoff = disagg.handoff
         if not handoff.handoff_bytes:
             _fail_validation("disagg.handoff", "empty handoff_bytes", c.ERROR_CODE_HANDOFF_INVALID)
@@ -848,6 +1342,54 @@ class CapabilityCache:
             _fail_validation(
                 "disagg.handoff", "malformed KvHandoff bytes", c.ERROR_CODE_HANDOFF_INVALID
             )
+        if kv.HasField("extra"):
+            self._validate_disagg_extra(
+                kv.extra,
+                field_prefix="disagg.handoff.extra",
+                prior_ext_bytes=req_ext_bytes,
+                redact_keys=True,
+            )
+        if kv.HasField("prompt_embeds_identity"):
+            if not self.supports_disagg_prompt_embeds_handoff:
+                _fail_validation(
+                    "disagg.handoff",
+                    "KvHandoff.prompt_embeds_identity requires disagg.prompt_embeds_handoff",
+                    err_da,
+                )
+            pe_id = kv.prompt_embeds_identity
+            try:
+                validate_prompt_embeds_identity_fields(
+                    identity_version=int(pe_id.identity_version),
+                    dtype_proto=int(pe_id.dtype),
+                    hidden_size=int(pe_id.hidden_size),
+                    positions=pe_id.positions,
+                    row_digests=bytes(pe_id.row_digests),
+                    digest=str(pe_id.digest),
+                    prompt_len=len(req.prompt_tokens) + int(disagg.prompt_tail_omitted_tokens),
+                    derived_cache_salt=(
+                        str(pe_id.derived_cache_salt)
+                        if pe_id.HasField("derived_cache_salt")
+                        else None
+                    ),
+                    proto_err=False,
+                    field="disagg.handoff",
+                )
+            except EngineValidationError as exc:
+                _fail_validation("disagg.handoff", str(exc), c.ERROR_CODE_HANDOFF_INVALID)
+        if kv.HasField("encoder"):
+            self._validate_encoder_handoff_payload(
+                kv.encoder, field="disagg.handoff", err_code=err_da
+            )
+        if kv.HasField("multimodal") and (
+            kv.multimodal.HasField("mrope_position_ids")
+            or kv.multimodal.HasField("mrope_position_deltas")
+        ):
+            if not (self.supports_mrope_handoff or self.supports_multimodal_pd):
+                _fail_validation(
+                    "disagg.handoff",
+                    "MultimodalHandoff mRoPE requires disagg.mrope_handoff or multimodal_pd",
+                    err_da,
+                )
         if not disagg.HasField("request_id") or disagg.request_id != kv.disagg_request_id:
             _fail_validation(
                 "disagg.request_id",
@@ -918,29 +1460,151 @@ class CapabilityCache:
                     c.ERROR_CODE_HANDOFF_INVALID,
                 )
             self._validate_mac_and_key_id(ticket.mac, ticket.key_id)
-        return req_phase, kv_style
+        return req_phase, kv_style, kv
 
     def _validate_mac_and_key_id(
-        self, mac: bytes, key_id: str, *, require_unsigned: bool = False
+        self,
+        mac: bytes,
+        key_id: str,
+        *,
+        require_unsigned: bool = False,
+        field: str = "disagg.handoff",
     ) -> None:
         c, cap_pb = pb.common_pb2, pb.capabilities_pb2
         err_ho = c.ERROR_CODE_HANDOFF_INVALID
         scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
         if scheme not in _VALID_INTEGRITY_SCHEMES:
-            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
+            _fail_validation(field, "unsupported handoff integrity scheme", err_ho)
         if require_unsigned or scheme == cap_pb.INTEGRITY_SCHEME_NONE:
             if mac or key_id:
-                _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
+                _fail_validation(field, "handoff mac and key_id must be empty", err_ho)
             return
         if len(mac) != 32 or not key_id.strip():
-            _fail_validation("disagg.handoff", "handoff needs 32B mac and key_id", err_ho)
+            _fail_validation(field, "handoff needs 32B mac and key_id", err_ho)
         if raw_keys := self._caps.disagg.integrity.key_ids:
             valid_keys = {str(k) for k in raw_keys if str(k).strip()}
             if key_id not in valid_keys:
-                _fail_validation("disagg.handoff", "handoff key_id is not accepted", err_ho)
+                _fail_validation(field, "handoff key_id is not accepted", err_ho)
+
+    def _validate_beam_sampling(
+        self,
+        sp: pb.request_pb2.SamplingParams,
+        *,
+        num_seq: int,
+        is_phased: bool,
+        disagg_style: int,
+    ) -> None:
+        caps = self._caps
+        bc = caps.beam if caps.HasField("beam") else None
+        beam_w = int(sp.beam_width) if sp.beam_width else 1
+        use_beam_search = bool(sp.use_beam_search) if sp.HasField("use_beam_search") else False
+        has_bwa = bool(sp.beam_width_array)
+        eff_beam = max(beam_w, max((int(w) for w in sp.beam_width_array), default=1))
+        beam_mode = use_beam_search or beam_w > 1 or has_bwa
+        err_da = pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+        err_unsup = pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+        if is_phased and beam_mode:
+            d_beam = self.disagg_max_beam_width
+            if d_beam <= 1 or eff_beam > d_beam:
+                if has_bwa and beam_w <= d_beam and d_beam > 1:
+                    reject_field = "sampling.beam_width_array"
+                elif use_beam_search and eff_beam == 1:
+                    reject_field = "sampling.use_beam_search"
+                else:
+                    reject_field = "sampling.beam_width"
+                _fail_validation(
+                    reject_field,
+                    f"beam search (beam_width={eff_beam}) exceeds disagg.max_beam_width={d_beam}",
+                    err_da,
+                )
+            if disagg_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST and not (
+                caps.HasField("disagg") and caps.disagg.gen_first_first_token_logprobs
+            ):
+                _fail_validation(
+                    "sampling.beam_width",
+                    "beam_width > 1 in GENERATION_FIRST requires disagg.gen_first_first_token_logprobs",
+                    err_da,
+                )
+
+        if not beam_mode:
+            if (
+                bc is not None
+                and int(bc.max_beam_width) > 1
+                and bc.HasField("beam_width")
+                and int(bc.beam_width.kind) != pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+            ):
+                check_param_domain("sampling.beam_width", beam_w, bc.beam_width, is_float=False)
+            if sp.HasField("num_return_beams"):
+                raise EngineValidationError(
+                    "sampling.num_return_beams is not supported without beam search",
+                    code=err_unsup,
+                    field="sampling.num_return_beams",
+                )
+            for req_f, _, _ in _BEAM_PARAM_SPECS:
+                if sp.HasField(req_f):
+                    raise EngineValidationError(
+                        f"sampling.{req_f} is a beam-search parameter and requires beam search",
+                        code=err_unsup,
+                        field=f"sampling.{req_f}",
+                    )
+            return
+
+        max_beam = int(bc.max_beam_width) if bc is not None else 0
+        if max_beam <= 1 or eff_beam > max_beam:
+            if has_bwa and (bc is None or not bc.width_array or beam_w <= max_beam):
+                reject_field = "sampling.beam_width_array"
+            elif use_beam_search and eff_beam == 1:
+                reject_field = "sampling.use_beam_search"
+            else:
+                reject_field = "sampling.beam_width"
+            raise EngineValidationError(
+                f"beam search (beam_width={eff_beam}) is not supported by this engine "
+                f"(max_beam_width={max_beam})",
+                code=err_unsup,
+                field=reject_field,
+            )
+        if num_seq > 1:
+            _fail_validation(
+                "sampling.num_sequences",
+                "sampling.num_sequences must be 1 when beam search is enabled",
+            )
+        if bc is not None and bc.HasField("beam_width"):
+            check_param_domain("sampling.beam_width", eff_beam, bc.beam_width, is_float=False)
+        if has_bwa:
+            if bc is None or not bc.width_array:
+                raise EngineValidationError(
+                    "sampling.beam_width_array is not supported by this engine",
+                    code=err_unsup,
+                    field="sampling.beam_width_array",
+                )
+            prev_w = 0
+            for w in sp.beam_width_array:
+                wi = int(w)
+                if wi < 1 or wi < prev_w or wi > max_beam:
+                    _fail_validation(
+                        "sampling.beam_width_array",
+                        f"beam_width_array must be non-decreasing in [1, {max_beam}]",
+                    )
+                prev_w = wi
+        if sp.HasField("num_return_beams"):
+            n_ret = int(sp.num_return_beams)
+            if n_ret < 1 or n_ret > eff_beam:
+                _fail_validation(
+                    "sampling.num_return_beams",
+                    f"sampling.num_return_beams={n_ret} must be in [1, {eff_beam}]",
+                )
+        for req_f, cap_f, is_flt in _BEAM_PARAM_SPECS:
+            if sp.HasField(req_f):
+                dom = getattr(bc, cap_f) if (bc is not None and bc.HasField(cap_f)) else None
+                check_param_domain(f"sampling.{req_f}", getattr(sp, req_f), dom, is_float=is_flt)
 
     def _validate_sampling(
-        self, req: pb.request_pb2.Request, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
+        self,
+        req: pb.request_pb2.Request,
+        *,
+        req_phase: int = pb.common_pb2.PHASE_AGGREGATED,
+        disagg_style: int = pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED,
     ) -> None:
         if not req.HasField("sampling"):
             return
@@ -949,39 +1613,14 @@ class CapabilityCache:
         sp = req.sampling
 
         num_seq = int(sp.num_sequences) if sp.num_sequences else 1
-        beam_w = int(sp.beam_width) if sp.beam_width else 1
-        use_beam_search = bool(sp.use_beam_search) if sp.HasField("use_beam_search") else False
         err_da = pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
-        is_phased = req_phase != pb.common_pb2.PHASE_AGGREGATED
-        if is_phased:
-            d_beam = max(1, int(caps.disagg.max_beam_width)) if caps.HasField("disagg") else 1
-            if beam_w > d_beam:
-                _fail_validation("sampling.beam_width", f"beam_width={beam_w} > {d_beam}", err_da)
-        if use_beam_search or beam_w > 1 or bool(sp.beam_width_array):
-            if use_beam_search:
-                beam_reject_field = "sampling.use_beam_search"
-            elif beam_w > 1:
-                beam_reject_field = "sampling.beam_width"
-            else:
-                beam_reject_field = "sampling.beam_width_array"
-            raise EngineValidationError(
-                "beam search is not supported by this engine client",
-                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                field=beam_reject_field,
-            )
-        if sp.HasField("num_return_beams"):
-            raise EngineValidationError(
-                "sampling.num_return_beams is not supported without beam search",
-                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                field="sampling.num_return_beams",
-            )
-        for beam_field in ("length_penalty", "early_stopping", "beam_search_diversity_rate"):
-            if sp.HasField(beam_field):
-                raise EngineValidationError(
-                    f"sampling.{beam_field} is a beam-search parameter and is not supported by this engine client",
-                    code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
-                    field=f"sampling.{beam_field}",
-                )
+        is_phased = req_phase not in (
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_ENCODER_ONLY,
+        )
+        self._validate_beam_sampling(
+            sp, num_seq=num_seq, is_phased=is_phased, disagg_style=disagg_style
+        )
 
         if is_phased and num_seq > 1:
             _fail_validation("sampling.num_sequences", f"n={num_seq} > disagg 1", err_da)
@@ -1242,13 +1881,28 @@ class CapabilityCache:
                     field="sched.conversation_id",
                 )
 
-    def _validate_kv(self, req: pb.request_pb2.Request) -> None:
-        if not req.HasField("kv"):
-            return
+    def _validate_kv(
+        self,
+        req: pb.request_pb2.Request,
+        *,
+        kv_handoff: pb.disagg_pb2.KvHandoff | None = None,
+    ) -> None:
+        has_pe = req.HasField("prompt_embeds") or (
+            kv_handoff is not None and kv_handoff.HasField("prompt_embeds_identity")
+        )
         caps = self._caps
         kc = caps.kv if caps.HasField("kv") else None
+        has_kv = req.HasField("kv")
+        has_salt = has_kv and req.kv.HasField("cache_salt")
+        if has_pe and not has_salt and kc is not None and kc.cache_salt:
+            _fail_validation(
+                "kv.cache_salt",
+                "prompt_embeds requests require a derived prompt_embeds.v1: kv.cache_salt",
+            )
+        if not has_kv:
+            return
         kv = req.kv
-        if kv.HasField("cache_salt"):
+        if has_salt:
             if kc is None or not kc.cache_salt:
                 raise EngineValidationError(
                     "kv.cache_salt is not supported by this engine",
@@ -1259,6 +1913,27 @@ class CapabilityCache:
                 raise EngineValidationError(
                     "kv.cache_salt must be <= 256 bytes",
                     field="kv.cache_salt",
+                )
+            if kv.cache_salt.startswith("prompt_embeds.v") and not has_pe:
+                _fail_validation(
+                    "kv.cache_salt",
+                    "prompt_embeds.v* cache_salt requires prompt_embeds or signed KvHandoff.prompt_embeds_identity",
+                )
+            if has_pe and not kv.cache_salt.startswith("prompt_embeds.v1:"):
+                _fail_validation(
+                    "kv.cache_salt",
+                    "prompt_embeds requests must use a prompt_embeds.v1: derived cache_salt",
+                )
+            if (
+                kv_handoff is not None
+                and kv_handoff.HasField("prompt_embeds_identity")
+                and kv_handoff.prompt_embeds_identity.HasField("derived_cache_salt")
+                and kv.cache_salt != kv_handoff.prompt_embeds_identity.derived_cache_salt
+            ):
+                _fail_validation(
+                    "kv.cache_salt",
+                    "kv.cache_salt mismatches signed KvHandoff.prompt_embeds_identity.derived_cache_salt",
+                    pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
                 )
         if kv.HasField("retention"):
             if kc is None or not kc.retention:
@@ -1435,7 +2110,10 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
     err: list[str] = []
     if req_phase not in phases:
         err.append(f"phases {sorted(phases)} mismatch role={role_key!r}")
-    if req_phase != pb.common_pb2.PHASE_AGGREGATED:
+    if req_phase == pb.common_pb2.PHASE_ENCODER_ONLY:
+        if not (d and d.encoder_only):
+            err.append("role='encoder' requires disagg.encoder_only=true")
+    elif req_phase in _DISAGG_PHASES:
         if not tb:
             err.append(f"role={role_key!r} requires non-empty transfer_backend")
         if not (d and d.instance_id.strip()):
@@ -1480,27 +2158,64 @@ def validate_reconnect_compatibility(
     n_ph, n_tb, n_st, n_max, n_d = _disagg_view(new)
     prev_supports_disagg = bool(p_tb and (p_ph & _DISAGG_PHASES))
     new_supports_disagg = bool(n_tb and (n_ph & _DISAGG_PHASES))
-    if expected_role is None and not prev_supports_disagg:
+    prev_is_encoder_only = (
+        pb.common_pb2.PHASE_ENCODER_ONLY in p_ph
+        and not prev_supports_disagg
+        and pb.common_pb2.PHASE_AGGREGATED not in p_ph
+    )
+    if expected_role is None and not prev_supports_disagg and not prev_is_encoder_only:
         agg_err: list[str] = []
         if pb.common_pb2.PHASE_AGGREGATED not in n_ph:
             agg_err.append("PHASE_AGGREGATED lost on reconnect")
         if not bool(p_d and p_d.benchmark_gen_only) and bool(n_d and n_d.benchmark_gen_only):
             agg_err.append("disagg.benchmark_gen_only enabled on reconnect")
+        prev_has_encoder_integrity = bool(
+            p_d
+            and (
+                p_d.encoder_only
+                or p_d.encoder_handoff_consumer
+                or pb.common_pb2.PHASE_ENCODER_ONLY in p_ph
+            )
+        )
+        if prev_has_encoder_integrity:
+            if (pb.common_pb2.PHASE_ENCODER_ONLY in p_ph or p_d.encoder_only) and not (
+                n_d and n_d.encoder_only and pb.common_pb2.PHASE_ENCODER_ONLY in n_ph
+            ):
+                agg_err.append("disagg.encoder_only lost on reconnect")
+            p_scheme, p_keys, p_int_err = _parse_integrity(p_d)
+            n_scheme, n_keys, n_int_err = _parse_integrity(n_d)
+            if p_int_err is not None:
+                agg_err.append(p_int_err)
+            if n_int_err is not None:
+                agg_err.append(n_int_err)
+            if p_int_err is None and n_int_err is None:
+                if p_scheme != n_scheme:
+                    agg_err.append(f"disagg.integrity.scheme drifted ({p_scheme} -> {n_scheme})")
+                elif p_scheme == pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256 and not (
+                    set(p_keys) & set(n_keys)
+                ):
+                    agg_err.append("disagg.integrity.key_ids disjoint on reconnect")
         if agg_err:
             _fail_peer_startup("Incompatible capabilities after reconnect", agg_err)
-        if new_supports_disagg:
+        if (
+            new_supports_disagg
+            or pb.common_pb2.PHASE_ENCODER_ONLY in n_ph
+            or bool(n_d and n_d.encoder_handoff_consumer)
+        ):
             validate_disagg_integrity(new)
         return
-    is_phased = bool((p_ph | n_ph) - {pb.common_pb2.PHASE_AGGREGATED})
+    require_kv_layout = bool((p_ph | n_ph) & _DISAGG_PHASES)
     err = _check_shared_caps(
         prev,
         new,
         strict_files_sha256=True,
         key_mode="overlap",
-        require_kv_layout=is_phased,
+        require_kv_layout=require_kv_layout,
     )
     if p_ph != n_ph:
         err.append("disagg.phases drifted")
+    if pb.common_pb2.PHASE_ENCODER_ONLY in (p_ph | n_ph) and not (n_d and n_d.encoder_only):
+        err.append("disagg.encoder_only missing on reconnect")
     if p_tb != n_tb:
         err.append(f"disagg.transfer_backend ({p_tb!r} -> {n_tb!r})")
     if pb.common_pb2.PHASE_CONTEXT_ONLY in (p_ph | n_ph) and not (

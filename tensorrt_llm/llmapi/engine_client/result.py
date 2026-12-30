@@ -258,6 +258,8 @@ class GenerationResultBase:
         self.postproc_params = postproc_params
         self._error_msg: Optional[str] = None
         self._disaggregated_params = None
+        self.signed_encoder_handoff: object = None
+        self.encoded_media_refs: Optional[tuple[bytes, ...]] = None
         self.decoding_iter = 0
         self.cached_tokens = 0
         self.ctx_computed_tokens = 0

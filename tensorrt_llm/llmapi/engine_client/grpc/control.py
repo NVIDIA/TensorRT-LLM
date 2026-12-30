@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import datetime
 import json
@@ -17,6 +18,9 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs
 from tensorrt_llm.executor.zmq_wire.control_stats import kv_event_to_native
+
+from .errors import EngineProtocolError
+from .handoff import decode_disagg_extra, json_depth_exceeds
 
 if TYPE_CHECKING:
 
@@ -103,26 +107,6 @@ def _kv_cache_stats_to_dict(kv: pb.stats_pb2.KvCacheStats) -> dict[str, int | fl
     }
 
 
-def _exceeds_json_depth(root: object, max_depth: int) -> bool:
-    """Iteratively check whether nested dict/list containers exceed ``max_depth``."""
-    stack: list[tuple[object, int]] = [(root, 1)]
-    while stack:
-        node, depth = stack.pop()
-        if isinstance(node, dict):
-            if depth > max_depth:
-                return True
-            for val in node.values():
-                if isinstance(val, (dict, list)):
-                    stack.append((val, depth + 1))
-        elif isinstance(node, list):
-            if depth > max_depth:
-                return True
-            for item in node:
-                if isinstance(item, (dict, list)):
-                    stack.append((item, depth + 1))
-    return False
-
-
 def _decode_json_object(raw: bytes) -> dict[str, object] | None:
     """Decode a UTF-8 JSON object payload, returning None on malformed or overly deep values."""
     if not raw:
@@ -131,7 +115,7 @@ def _decode_json_object(raw: bytes) -> dict[str, object] | None:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    if not isinstance(parsed, dict) or _exceeds_json_depth(parsed, _MAX_STATS_JSON_DEPTH):
+    if not isinstance(parsed, dict) or json_depth_exceeds(parsed, _MAX_STATS_JSON_DEPTH):
         return None
     return parsed
 
@@ -258,10 +242,19 @@ def iteration_stats_proto_to_native(stat: pb.stats_pb2.IterationStats) -> dict[s
                 "kvCacheHitRatePerRequest": float(rs.kv_cache_hit_rate),
             }
             if rs.HasField("dis_serving"):
-                entry["disServingStats"] = {
+                dis_stats: dict[str, object] = {
                     "kvCacheTransferMS": float(rs.dis_serving.kv_transfer_ms),
                     "kvCacheSize": int(rs.dis_serving.kv_size_bytes),
                 }
+                if rs.dis_serving.HasField("extra"):
+                    obs_extra = _decode_observation_extra(rs.dis_serving.extra)
+                    if obs_extra is not None:
+                        obs_ns, obs_entries = obs_extra
+                        dis_stats["extra"] = {
+                            "namespace": obs_ns,
+                            "entries": _json_safe_obs_value(obs_entries),
+                        }
+                entry["disServingStats"] = dis_stats
             req_list.append(entry)
         out["requestStats"] = req_list
     return out
@@ -270,6 +263,61 @@ def iteration_stats_proto_to_native(stat: pb.stats_pb2.IterationStats) -> dict[s
 _MAX_UINT32 = (1 << 32) - 1
 _MAX_UINT64 = (1 << 64) - 1
 _BYTES_LIKE_TYPES = (str, bytes, bytearray, memoryview)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FrozenObsDict:
+    """Explicit hashable wrapper distinguishing frozen dicts from frozen lists."""
+
+    items: tuple[tuple[str, object], ...]
+
+
+def _decode_observation_extra(
+    ext: pb.common_pb2.TypedExtension,
+) -> tuple[str, dict[str, object]] | None:
+    """Decode an observation-direction ``disagg.*`` ``TypedExtension``, ignoring malformed input."""
+    if not ext.ext_namespace and not ext.entries:
+        return None
+    try:
+        ns, entries = decode_disagg_extra(ext)
+    except (EngineProtocolError, ValueError, TypeError, RecursionError):
+        return None
+    if not entries or json_depth_exceeds(entries, _MAX_STATS_JSON_DEPTH):
+        return None
+    return ns, entries
+
+
+def _json_safe_obs_value(value: object) -> object:
+    """Ensure decoded observation values are JSON-serializable (base64-encoding raw bytes)."""
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    if isinstance(value, list):
+        return [_json_safe_obs_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe_obs_value(v) for k, v in value.items()}
+    return value
+
+
+def _freeze_obs_value(value: object) -> object:
+    """Convert depth-validated observation extension values into hashable immutable objects."""
+    if isinstance(value, list):
+        return tuple(_freeze_obs_value(v) for v in value)
+    if isinstance(value, dict):
+        return _FrozenObsDict(
+            tuple((str(k), _freeze_obs_value(v)) for k, v in sorted(value.items()))
+        )
+    return value
+
+
+def _thaw_obs_value(value: object) -> object:
+    """Convert frozen observation values back into JSON-serializable structures."""
+    if isinstance(value, _FrozenObsDict):
+        return {k: _thaw_obs_value(v) for k, v in value.items}
+    if isinstance(value, tuple):
+        return [_thaw_obs_value(v) for v in value]
+    if isinstance(value, bytes):
+        return base64.b64encode(value).decode("ascii")
+    return value
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -288,9 +336,12 @@ class DisaggLoadSnapshot:
     consumed_handoffs: int = 0
     failed_handoffs: int = 0
     gen_watchdog_fired: int = 0
+    extra: tuple[tuple[str, object], ...] = ()
 
 
-_DISAGG_LOAD_FIELDS: tuple[str, ...] = tuple(f.name for f in dataclasses.fields(DisaggLoadSnapshot))
+_DISAGG_LOAD_FIELDS: tuple[str, ...] = tuple(
+    f.name for f in dataclasses.fields(DisaggLoadSnapshot) if f.name != "extra"
+)
 
 
 def parse_disagg_load_info(load: ProtoMessage | None) -> DisaggLoadSnapshot | None:
@@ -306,7 +357,18 @@ def parse_disagg_load_info(load: ProtoMessage | None) -> DisaggLoadSnapshot | No
         disagg = cast("pb.control_pb2.DisaggLoadInfo", load)
     else:
         raise TypeError(f"Expected LoadInfo or DisaggLoadInfo proto, got {full_name}")
-    return DisaggLoadSnapshot(**{name: int(getattr(disagg, name)) for name in _DISAGG_LOAD_FIELDS})
+    extra_frozen: tuple[tuple[str, object], ...] = ()
+    if disagg.HasField("extra"):
+        obs_extra = _decode_observation_extra(disagg.extra)
+        if obs_extra is not None:
+            ns, raw_entries = obs_extra
+            extra_frozen = tuple(
+                (f"{ns}.{k}", _freeze_obs_value(v)) for k, v in sorted(raw_entries.items())
+            )
+    return DisaggLoadSnapshot(
+        **{name: int(getattr(disagg, name)) for name in _DISAGG_LOAD_FIELDS},
+        extra=extra_frozen,
+    )
 
 
 def _coerce_handoff_key(item: ProtoMessage | tuple[str, int]) -> pb.disagg_pb2.HandoffKey:
@@ -329,8 +391,8 @@ def _coerce_handoff_key(item: ProtoMessage | tuple[str, int]) -> pb.disagg_pb2.H
     return pb.disagg_pb2.HandoffKey(ctx_instance_id=ctx_id, disagg_request_id=req_id)
 
 
-def _disagg_load_snapshot_to_camel_dict(disagg: DisaggLoadSnapshot) -> dict[str, int]:
-    return {
+def _disagg_load_snapshot_to_camel_dict(disagg: DisaggLoadSnapshot) -> dict[str, object]:
+    out: dict[str, object] = {
         "acceptedAggregated": disagg.accepted_aggregated,
         "acceptedContextOnly": disagg.accepted_context_only,
         "acceptedGenerationOnly": disagg.accepted_generation_only,
@@ -344,6 +406,9 @@ def _disagg_load_snapshot_to_camel_dict(disagg: DisaggLoadSnapshot) -> dict[str,
         "failedHandoffs": disagg.failed_handoffs,
         "genWatchdogFired": disagg.gen_watchdog_fired,
     }
+    if disagg.extra:
+        out["extra"] = {k: _thaw_obs_value(v) for k, v in disagg.extra}
+    return out
 
 
 def kv_event_proto_to_native(

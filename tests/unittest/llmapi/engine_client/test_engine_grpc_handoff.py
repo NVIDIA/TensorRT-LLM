@@ -162,11 +162,14 @@ def test_context_request_validation_edges() -> None:
     assert exc.value.field == "disagg.request_id"
     req_n2 = _req()
     req_n2.sampling.num_sequences = 2
+    with pytest.raises(EngineValidationError) as exc:
+        h.apply_context_request_disagg(req_n2, c_only)
+    assert exc.value.code == common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
     mm_dp = dataclasses.replace(c_only, multimodal_embedding_handles=[{"a": 1}])
-    for bad_r, bad_dp in ((req_n2, c_only), (_req(), mm_dp)):
-        with pytest.raises(EngineValidationError) as exc:
-            h.apply_context_request_disagg(bad_r, bad_dp)
-        assert exc.value.code == common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    with pytest.raises(EngineValidationError) as mm_exc:
+        h.apply_context_request_disagg(_req(), mm_dp)
+    assert mm_exc.value.code == common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert mm_exc.value.field == "encoder_handoff"
 
 
 def test_context_response_context_done_and_rich_payload() -> None:
