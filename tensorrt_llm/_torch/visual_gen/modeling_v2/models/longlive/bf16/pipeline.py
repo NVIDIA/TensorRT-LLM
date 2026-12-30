@@ -7,11 +7,11 @@ import html
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
     BasePipeline,
@@ -19,6 +19,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     SessionStreamSpec,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator
 from tensorrt_llm.llmapi.utils import download_hf_partial
 
 from ..checkpoint import WAN_COMPONENTS_ID, WAN_COMPONENTS_REVISION, load_denoiser_weights
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 SPATIAL_SCALE = 16
 TEMPORAL_SCALE = 4
 CHUNK_FRAMES = LATENT_CHUNK_FRAMES * TEMPORAL_SCALE
+# Match the default 128 latent frames in the upstream inference configuration.
 MAX_FRAMES = 128 * TEMPORAL_SCALE - (TEMPORAL_SCALE - 1)
 PROMPT_TOKENS = 512
 
@@ -79,6 +81,7 @@ class LongLive2Pipeline(BasePipeline):
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         if (
             pipeline_config.mapping.world_size != 1
+            or pipeline_config.parallel.n_workers != 1
             or pipeline_config.parallel.parallel_vae_size != 1
             or pipeline_config.quant_config.quant_algo is not None
             or (
@@ -109,7 +112,11 @@ class LongLive2Pipeline(BasePipeline):
         self.transformer.eval().requires_grad_(False)
 
     def load_standard_components(
-        self, checkpoint_dir: str, device: torch.device, skip_components: list | None = None
+        self,
+        checkpoint_dir: str,
+        device: torch.device,
+        skip_components: list | None = None,
+        **kwargs: Any,
     ) -> None:
         from diffusers import AutoencoderKLWan
         from transformers import AutoTokenizer, UMT5EncoderModel
@@ -274,7 +281,7 @@ class LongLive2Pipeline(BasePipeline):
         caps = self.session_capabilities(req)
         params = req.params
         prompt = self._encode_prompt(req.prompt[0], params.max_sequence_length)
-        generator = torch.Generator(device=self.device).manual_seed(params.seed)
+        generator = make_noise_generator(params.seed, self.device)
         # Match the reference RNG layout [batch, latent frames, channels, height, width].
         noise = torch.randn(
             (
@@ -284,10 +291,10 @@ class LongLive2Pipeline(BasePipeline):
                 params.height // SPATIAL_SCALE,
                 params.width // SPATIAL_SCALE,
             ),
-            device=self.device,
+            device=generator.device,
             dtype=self.dtype,
             generator=generator,
-        )
+        ).to(self.device)
         state = _GenerationState(
             noise=noise.permute(0, 2, 1, 3, 4),
             caches=self.transformer.new_cache(prompt),
@@ -348,11 +355,18 @@ class LongLive2Pipeline(BasePipeline):
         state.decode_history.clear()
 
     def infer(self, req: DiffusionRequest) -> PipelineOutput:
+        timer = CudaPhaseTimer()
+        timer.mark_pre_start()
         state, _ = self.open_session(req, None)
         try:
+            timer.mark_denoise_start()
             chunks = []
+            # Denoise time includes each chunk's VAE decode and pixel conversion.
             while state.frames_sent < state.requested_frames:
                 chunks.append(self._next_chunk(state))
-            return PipelineOutput(video=torch.cat(chunks, dim=1), frame_rate=req.params.frame_rate)
+            timer.mark_post_start()
+            video = torch.cat(chunks, dim=1)
+            timer.mark_end()
+            return timer.fill(PipelineOutput(video=video, frame_rate=req.params.frame_rate))
         finally:
             self.close_session(state)

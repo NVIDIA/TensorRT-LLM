@@ -16,7 +16,7 @@ _MAX_MEAN_LPIPS = 0.10
 _MAX_FRAME_LPIPS = 0.20
 
 
-def test_longlive2_example_streams_two_chunks(llm_root, llm_venv, tmp_path):
+def test_longlive2_example_streams_two_chunks(llm_root, llm_venv, tmp_path: Path) -> None:
     checkpoint = Path(get_checkpoint("LongLive-2.0-5B"))
     components = Path(get_checkpoint("Wan2.2-TI2V-5B-Diffusers"))
     bundle = tmp_path / "model"
@@ -44,7 +44,7 @@ def test_longlive2_example_streams_two_chunks(llm_root, llm_venv, tmp_path):
             "--output",
             str(output_path),
         ],
-        env={"HF_HUB_OFFLINE": "1"},
+        env={"HF_HUB_OFFLINE": "1", "TLLM_VISUALGEN_CPU_RNG": "0"},
         timeout=300,
     )
     if isinstance(output, bytes):

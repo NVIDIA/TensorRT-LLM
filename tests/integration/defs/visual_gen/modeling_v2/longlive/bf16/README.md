@@ -31,4 +31,4 @@ after multiplying by `255`. Store `indices` and `frames` in the compressed NumPy
 
 For CI, stage the merged `model_bf16.pt` in `LLM_MODELS_ROOT/LongLive-2.0-5B`.
 Stage the Diffusers Wan components in `LLM_MODELS_ROOT/Wan2.2-TI2V-5B-Diffusers`.
-Use the auxiliary-component revision in the [streaming example](../../../../../../examples/visual_gen/README.md#longlive-20-text-to-video-sessions).
+Use the auxiliary-component revision in the [streaming example](../../../../../../../examples/visual_gen/README.md#longlive-20-text-to-video-sessions).
