@@ -509,15 +509,8 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
         )
 
 
-def _case_params(cases: dict[str, BackendCase]) -> list:
-    return [
-        name if case.use_kv_cache_manager_v2 else pytest.param(name, marks=pytest.mark.post_merge)
-        for name, case in cases.items()
-    ]
-
-
-@pytest.mark.parametrize("name", _case_params(MODEL_CASES))
-def test_attention_backend(name):
+@pytest.mark.parametrize("name", list(MODEL_CASES))
+def test_attention_backend(name: str) -> None:
     case = MODEL_CASES[name]
     if case.is_sparse and getSMVersion() < 100:
         # The backend matrix includes the TRTLLM trtllm-gen sparse FMHA, which
@@ -552,12 +545,19 @@ def _nvrtc_page_cases():
 
 NVRTC_PAGE_CASES = _nvrtc_page_cases()
 
+PRE_MERGE_CELLS = {
+    "test_attention_backend": lambda params: MODEL_CASES[params["name"]].use_kv_cache_manager_v2,
+    "test_trtllm_native_page_sizes_outside_cubin_table": lambda params: NVRTC_PAGE_CASES[
+        params["name"]
+    ].use_kv_cache_manager_v2,
+}
+
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= getSMVersion() < 110,
     reason="trtllm-gen kernels need an SM100-family GPU",
 )
-@pytest.mark.parametrize("name", _case_params(NVRTC_PAGE_CASES))
+@pytest.mark.parametrize("name", list(NVRTC_PAGE_CASES))
 def test_trtllm_native_page_sizes_outside_cubin_table(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
