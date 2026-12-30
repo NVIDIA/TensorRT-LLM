@@ -161,6 +161,7 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  enable_kv_sleep: <bool>
   nixl_progress_thread_delay_us: <int>
   nixl_num_workers: <int>
   enable_nixl_numa_affinity: <bool>
@@ -171,6 +172,19 @@ cache_transceiver_config:
 `max_tokens_in_buffer` is best left unset. It bounds how many KV transfers a generation worker admits concurrently, and the built-in default is derived from the model's maximum sequence length, so a small hand-written value only throttles the transfer path.
 
 `kv_transfer_timeout_ms` bounds the KV transfer wait. The default is `60000`. In ownership-enabled configurations, expiry cancels logical work but does not itself authorize releasing memory that a transfer may still access.
+
+The Python transceiver applies these rules even with KV sleep off.
+
+- Context workers retain unclaimed publications for at least 120 seconds or their local transfer timeout, whichever is longer.
+- They retain cancellation and replay records for at least 600 seconds or twice the local timeout, whichever is longer.
+- A longer generation timeout extends only that request's publication lifetime and protects replay for twice that timeout from publication.
+- With generation-first scheduling and attention DP, even context ranks that do not serve the request retain its block IDs. Longer timeouts increase host memory use on those ranks.
+
+Above 120,000 ms, generation workers advertise their timeout in a field that older context workers reject. Older generation workers send a cancellation only once. If the retry queue fills or delivery times out, a lost reply can pin KV pages until restart.
+
+Drain traffic before upgrading. Upgrade context workers first. Then restart generation workers on the same release before resuming traffic.
+
+`enable_kv_sleep` defaults to `false`. To release KV pools, follow the [disaggregated KV sleep setup](sleep-wakeup.md#disaggregated-kv-sleep). For KV sleep, all communicating workers need `TRTLLM_NIXL_NUM_THREADS=0`. On workers that release KV, leave `UCX_RCACHE_ENABLE` unset or set it to `n`.
 
 Native multimodal encoder outputs can be published and consumed independently of
 serving protocols. The current path is validated for single-rank Qwen3-VL
@@ -200,9 +214,7 @@ Experimental in-flight cancellation (`TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1`) s
 
 The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) requires `use_kv_cache_manager_v2: true` in `kv_cache_config` and the NIXL backend. Using it with KV cache manager V1 raises an error during initialization. To use KV cache manager V1, set `use_kv_cache_manager_v2: false` and select `transceiver_runtime: CPP` for a model that supports V1.
 
-If the generation worker's outbound queue to a context worker fills, the Python transceiver fails the affected transfer so other requests can still run. Cancelling a request does not by itself release its destination pages. The generation worker must first confirm that the writers have finished.
-
-Drain traffic before upgrading context workers and restart generation workers before resuming traffic. Older generation workers send a cancellation only once. If a reply is dropped because the retry queue is full or its delivery deadline expires, an older generation worker can hold KV pages until restart.
+Generation workers use the same outbound queue for transfer requests and cancellation retries to each context rank. If the queue fills, the Python transceiver fails the affected request with a transfer error. This also applies when a bounce-enabled worker falls back to standard NIXL. Generation workers retain destination pages until writers confirm completion.
 
 `kv_cache_bounce_size_mb` (default `0`) sets the size, in MiB, of the KV-cache bounce buffer; `0` turns it off. Without the buffer, each KV fragment is a separate descriptor in the NIXL write. With it, the sender gathers an eligible write's fragments into the buffer and sends them in chunks, and the receiver scatters them into its KV cache. This helps when a write consists of many small fragments, which is typical when context and generation split attention heads differently (for example, context TP != generation TP, or attention DP).
 

@@ -178,7 +178,7 @@ first. New operations are also rejected during transitional and failed states.
 | `GUIDED_DECODER` | `guided_decoder` | Guided-decoding resources |
 | `SPEC_RESOURCES` | `spec_resource_manager` | Speculative-decoding resources |
 | `MODEL_EXTRA` | `model_extra` | Additional model resources |
-| `EXTRA_RESOURCES` | `executor_extra` | Additional executor resources |
+| `EXTRA_RESOURCES` | `executor_extra` | Additional executor resources except [resident transfer buffers](#allocation-ownership) |
 
 The enum also has `_no_capture_init_kv_cache` and
 `_no_capture_init_extra_resources`. These mark initialization stages whose
@@ -195,7 +195,8 @@ V1. Unsupported V2 KV sleep configurations fail explicitly instead. This changes
 behavior for configurations that previously used the automatic V1 fallback.
 There is no new automatic fallback for sleep.
 
-The Python V2 transceiver supports KV sleep with NIXL. Other transceivers,
+The Python V2 NIXL transceiver requires [`enable_kv_sleep=True`](#disaggregated-kv-sleep)
+for KV release. Other transceivers,
 KV-moving connectors and attached KV lenders prevent V2 KV release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
 when it has optional index-V buffers. Kimi K3 and GLM5-Next reject KV release
 when their manager selects fused KDA MTP replay, not ordinary KDA replay.
@@ -213,6 +214,15 @@ remains rejected during configuration validation until that combination is quali
 Release affects allocations captured by the TensorRT-LLM virtual-memory allocator
 and registered with a requested tag, plus native KV-cache manager V2 pools under
 the `KV_CACHE` tag.
+
+The C++ NIXL and Mooncake transceivers keep KV transfer buffers on the GPU
+during `release()` because peers retain their registrations. Budget for
+`max_tokens_in_buffer` per buffer and `TRTLLM_KVCACHE_SEND_MAX_CONCURRENCY_NUM`
+send buffers. With `TRTLLM_REQUEST_KV_CACHE_CONCURRENT=1`,
+`TRTLLM_KVCACHE_RECV_BUFFER_COUNT` sets the receive buffer count.
+Otherwise, the transceiver uses one receive buffer. Python NIXL also keeps
+its bounce buffer (`kv_cache_bounce_size_mb`) resident.
+With `TLLM_MEM_MONITOR=1`, check “KV cache transfer buffers” under “CUDA and library overhead”.
 
 In Modeling V1, multi-GPU MegaMoE (CuTe DSL and DeepGEMM) allocates symmetric
 communication buffers outside the tagged pools. These buffers stay on the GPU
@@ -309,11 +319,12 @@ Process restore and transport re-registration are separate capabilities.
 KV sleep is off by default. For a worker that releases KV memory, configure
 `SleepConfig()`, KV cache manager V2 and the Python NIXL transceiver with
 `CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON", enable_kv_sleep=True)`.
-This requires the C++ NIXL agent with UCX. Upgrade context workers first and set
-`TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
+This requires the C++ NIXL agent with UCX. Follow the
+[upgrade order and timeout rules](disagg-serving.md#trtllm-serve).
+Set `TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
 including resident peers. The sleeping worker checks its own setting at startup
 and each known context rank's progress mode before release. If a peer fails
-this check, restart it with shared UCX progress and route a request through
+this check, restart it with shared UCX progress. Route a request through
 its bootstrap address before retrying release. The request refreshes the
 peer's registration even if the address stayed the same. A successful new
 registration drops incompatible cached routes marked for refresh. Returning
@@ -333,21 +344,13 @@ transfers and keeps its agent, auxiliary registrations and listeners resident.
 A busy resource can refuse release before unmapping and reopen admission.
 A failure after unmapping begins can terminate the worker group. On `resume()`,
 each rank registers the remapped hot pools, including sparse DRAM pools.
-The preserved cold host tier is outside the transfer page table. The default
-transport rebuild budget is `cache_transceiver_config.kv_transfer_timeout_ms`
-(60,000 ms by default). Set this timeout above the time needed to register the
-restored pools. The protobuf client separately limits a resume call to 180 seconds.
-If registration overruns its deadline, the worker terminates all
-ranks in the group because native registration cannot be cancelled safely.
-
-Ordinary registration uses the two-frame v6 handshake. A decode worker with
-`kv_transfer_timeout_ms` above 120,000 includes its timeout in rank registration.
-Upgrade context workers first because older builds reject this additional field.
-Each context worker retains unclaimed publications for at least 120 seconds
-and at least the local transfer timeout. A longer decode timeout extends only
-that request's lifetime. Cancellation evidence is retained for at least 600
-seconds and twice the local timeout, and through twice the decode timeout
-from publication, so the receiver can request a replay after its deadline.
+The transfer page table excludes the cold host tier. The registration timeout uses
+`cache_transceiver_config.kv_transfer_timeout_ms` (default 60,000 ms).
+Set it above the time needed to register the restored pools.
+Only the protobuf control client limits resume to 180 seconds.
+The worker cannot safely cancel native registration. If registration
+exceeds its deadline, Open MPI terminates the entire job, including
+other executors in a split world.
 
 After a remap, decode
 rediscovers the context endpoints and verifies each writer's instance and rank
@@ -355,19 +358,21 @@ in its versioned refresh acknowledgement. Each destination carries the binding
 version and intended writer identity. Context checks both before submitting a
 write.
 
-PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
-mappings cannot be parked. While serving, decode retries cancellations it could
-not queue. Preparation retries all unresolved cancellations until the five-second
-drain deadline and limits replacement probes to available file descriptors.
-A matching terminal result or a quiescence acknowledgement from the original
-writer retires a write. A new instance on the same endpoint triggers discovery
-for future requests. Earlier writes still require proof of retirement.
-Silence leaves the pools mapped. Decode tracks up to 4,096
-unresolved request and rank pairs, including live writers that have yet to
-confirm retirement. If another pair exceeds that limit, receives
-continue but KV release stays disabled because retirement can no longer be
-proven. After overflow or permanent loss of a writer endpoint, stop the old
-writers and restart decode before attempting KV release.
+KV sleep excludes PACT physical ownership, the FP4 MLA ownership bridge
+and exported KV fabric mappings. Decode retries cancellations on the same
+queue as transfer requests. If the queue fills, decode fails the affected
+request with a transfer error. PREPARE retries unresolved cancellations
+for up to five seconds and limits probes to available file descriptors.
+Decode keeps the pools mapped until the original writer confirms retirement.
+A replacement at the same endpoint can handle future requests.
+
+Decode tracks up to 4,096 unresolved request/rank pairs. A missing reply
+or tracking overflow blocks KV release, graceful shutdown, forward hot
+reload and agent recovery. This also prevents retries that require a
+quiescent agent after a peer descriptor fails to load. A subsequent send
+recovery timeout can terminate the MPI job. After overflow, receives can continue, but the
+restrictions persist even if all tracked writers reply. After overflow or permanent writer loss, stop the
+old writers. Restart the decode process before attempting KV release.
 
 Shared progress can reduce split-transfer throughput. On a worker with
 `enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect
@@ -386,11 +391,6 @@ retryable error before replacing the peer's keys.
 This check does not reserve descriptors or bound socket growth. If a worker
 runs low, drain and restart it to reclaim the sockets. Raising the soft
 limit provides temporary headroom.
-
-Rebuilding only the sleeping agent cannot guarantee that a resident peer
-closes its UCX endpoints. Agent recovery is restricted to compatible direct
-transfers and would invalidate the auxiliary and bounce registrations that
-remain live during a KV-only release.
 
 ## Restore modes
 
