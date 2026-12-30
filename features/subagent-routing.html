@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/subagent-routing';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -549,9 +548,11 @@
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -564,6 +565,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -767,17 +769,52 @@ turns into full prefills. <code class="docutils literal notranslate"><span class
 keeps such a turn queued, in arrival order, until its rank has a slot; requests
 behind it are still admitted. <code class="docutils literal notranslate"><span class="pre">kv_cache_routing_strict_affinity_max_wait_iters</span></code>
 bounds that wait in scheduler iterations (0, the default, waits without limit).</p>
-<p>With KV cache manager V2 and chunked prefill, the router can also keep long
-uncached prefills from holding the token budget while short turns wait. It
-estimates each turn’s uncached prefill: the tokens added since the
-conversation’s previous prompt, or the whole prompt for a first turn. The
-environment variable <code class="docutils literal notranslate"><span class="pre">TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS</span></code> schedules a request
-estimated above that many tokens after the other context requests of each
-iteration, and <code class="docutils literal notranslate"><span class="pre">TLLM_V2_CTX_DEMOTE_MAX_ITERS</span></code> bounds how many consecutive
-iterations a request is demoted before it keeps its arrival order (0, the
-default, means no limit). Both default to off.</p>
+<section id="weight-cached-prompt-tokens-and-demote-long-prefills">
+<h3>Weight cached prompt tokens and demote long prefills<a class="headerlink" href="#weight-cached-prompt-tokens-and-demote-long-prefills" title="Link to this heading">#</a></h3>
+<p>The following example enables two independent policies. Both are off by default.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">enable_attention_dp</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">enable_chunked_prefill</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">kv_cache_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">use_kv_cache_manager_v2</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">attention_dp_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">kv_cache_routing_conversation_affinity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">kv_cache_routing_new_conv_placement</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">least_prefill</span>
+<span class="w">  </span><span class="nt">kv_cache_routing_cached_token_weight</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.01</span>
+<span class="w">  </span><span class="nt">kv_cache_routing_cached_token_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">24576</span>
+<span class="nt">scheduler_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">context_demote_uncached_tokens</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">24576</span>
+<span class="w">  </span><span class="nt">context_demote_max_iters</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">24</span>
+</pre></div>
+</div>
+<p><strong>Rank placement.</strong> The generic conversation router can account for cached
+or already processed tokens when choosing a rank with <code class="docutils literal notranslate"><span class="pre">least_prefill</span></code>.
+For each prompt whose <strong>total</strong> length exceeds
+<code class="docutils literal notranslate"><span class="pre">kv_cache_routing_cached_token_threshold</span></code> (default 0), it adds
+<code class="docutils literal notranslate"><span class="pre">floor(weight</span> <span class="pre">*</span> <span class="pre">max(0,</span> <span class="pre">prompt_length</span> <span class="pre">-</span> <span class="pre">pending_prefill))</span></code> to the pending work.
+For example, 32,768 cached tokens and eight pending tokens count as 335 at
+weight 0.01. The scheduler still sees eight uncached tokens. This does not
+move pinned conversations. The weight ranges from 0 (disabled) to 1.
+Model-specific routers such as Kimi K3.1 ignore these placement settings
+for cached tokens.</p>
+<p><strong>Context order.</strong> With chunked prefill and KV cache manager V2, the
+scheduler demotes requests whose <strong>estimated uncached</strong> tokens exceed
+<code class="docutils literal notranslate"><span class="pre">context_demote_uncached_tokens</span></code>. After <code class="docutils literal notranslate"><span class="pre">context_demote_max_iters</span></code> consecutive
+demotions, the request regains its arrival order. Zero disables demotion for
+the threshold and removes the limit for the iteration count. Omit either
+field or set it to <code class="docutils literal notranslate"><span class="pre">null</span></code> to use the corresponding environment variable,
+<code class="docutils literal notranslate"><span class="pre">TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS</span></code> or <code class="docutils literal notranslate"><span class="pre">TLLM_V2_CTX_DEMOTE_MAX_ITERS</span></code>.
+Both variables default to zero.</p>
+<p>Estimates come from attention DP with conversation affinity or active
+work-aware routing. Disaggregated context workers without attention DP
+can probe the local prefix cache. Aggregated TP-only workers and the default
+and KV-cache-aware ADP routers do not supply these estimates.
+Requests without estimates are not demoted, but can wait behind an earlier
+prefill that has started. Without preemption or a completion reservation,
+started prefills take priority over new ones so they can finish and release
+their cache pages.</p>
 <p>Use <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code> for both instance and ADP-rank affinity. The
 <code class="docutils literal notranslate"><span class="pre">/v1/completions</span></code> endpoint supports instance affinity only.</p>
+</section>
 </section>
 <section id="active-kv-placement">
 <h2>Active KV placement<a class="headerlink" href="#active-kv-placement" title="Link to this heading">#</a></h2>
@@ -982,7 +1019,10 @@ signature remains unchanged.</p>
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration">Configuration</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#weight-cached-prompt-tokens-and-demote-long-prefills">Weight cached prompt tokens and demote long prefills</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#active-kv-placement">Active KV placement</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#request-headers">Request headers</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#routing-scope">Routing scope</a></li>
@@ -1079,9 +1119,9 @@ signature remains unchanged.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

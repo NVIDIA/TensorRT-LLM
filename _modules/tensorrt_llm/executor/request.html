@@ -46,7 +46,7 @@
 
 
     <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../../_static/copybutton.js?v=65e89d2a"></script>
@@ -55,7 +55,6 @@
     <script>let toggleHintHide = 'Click to hide';</script>
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../../_static/togglebutton.js?v=b8b12719"></script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.12.1/dist/mermaid.esm.min.mjs";
 
@@ -419,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -900,9 +899,11 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/watermarking.html">Text Watermarking</a></li>
@@ -915,6 +916,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1274,6 +1276,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">priority</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">DEFAULT_REQUEST_PRIORITY</span><span class="p">,</span>
         <span class="n">kv_hints</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">KvHintsInput</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">prompt_embeds</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PromptEmbeds</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">keep_prompt_int32</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="k">if</span> <span class="n">prompt_adapter_request</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
@@ -1325,6 +1328,21 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">conversation_params</span> <span class="o">=</span> <span class="n">conversation_params</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">kv_hints</span> <span class="o">=</span> <span class="n">snapshot_kv_hints</span><span class="p">(</span><span class="n">kv_hints</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">prompt_embeds</span>
+        <span class="k">if</span> <span class="n">keep_prompt_int32</span><span class="p">:</span>
+            <span class="c1"># The caller relays the prompt as int32 bytes (a disaggregated</span>
+            <span class="c1"># context server's prompt_token_ids_b64). Encode it once, here: on</span>
+            <span class="c1"># the pickle transport __getstate__ sends these immutable bytes to</span>
+            <span class="c1"># the worker, and the relay reads the same bytes through</span>
+            <span class="c1"># _prompt_int32_bytes. The proto/ZMQ codec encodes the prompt</span>
+            <span class="c1"># itself.</span>
+            <span class="n">buf</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_prompt_token_ids_i32"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">buf</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_token_ids_wire</span> <span class="o">=</span> <span class="n">buf</span><span class="o">.</span><span class="n">tobytes</span><span class="p">()</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">encoded</span> <span class="o">=</span> <span class="n">GenerationRequest</span><span class="o">.</span><span class="n">_enc_tokens</span><span class="p">(</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_prompt_token_ids"</span><span class="p">))</span>
+                <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">encoded</span><span class="p">)</span> <span class="ow">is</span> <span class="nb">tuple</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_token_ids_wire</span> <span class="o">=</span> <span class="n">encoded</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_checkpoint_validation_token</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="n">cache_salt</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">cache_salt</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
@@ -1422,16 +1440,20 @@ window.runMermaid = runMermaid;</script>
             <span class="k">if</span> <span class="n">buf</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">ptids</span> <span class="o">=</span> <span class="n">buf</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_token_ids</span> <span class="o">=</span> <span class="n">ptids</span>  <span class="c1"># cache</span>
-        <span class="c1"># Callers that mutate this returned list in place must clear</span>
-        <span class="c1"># `_prompt_token_ids_i32`; base_worker assumes both forms stay synced.</span>
+        <span class="c1"># Writers assign a new list through the setter, which drops the int32</span>
+        <span class="c1"># buffer and the kept bytes, the forms the worker and the relay read</span>
+        <span class="c1"># first. No code edits this list in place, so neither goes stale:</span>
+        <span class="c1"># test_no_code_edits_a_prompt_list_in_place pins that.</span>
         <span class="k">return</span> <span class="n">ptids</span>
 
     <span class="nd">@prompt_token_ids</span><span class="o">.</span><span class="n">setter</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">prompt_token_ids</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">value</span><span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_token_ids</span> <span class="o">=</span> <span class="n">value</span>
-        <span class="c1"># base_worker hands the int32 buffer to the engine when it exists, so a</span>
-        <span class="c1"># replaced prompt must not leave the old tokens behind in it.</span>
+        <span class="c1"># base_worker hands the int32 buffer to the engine when it exists, and</span>
+        <span class="c1"># __getstate__ sends the kept bytes, so a replaced prompt must not leave</span>
+        <span class="c1"># the old tokens behind in either.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_token_ids_i32</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_prompt_token_ids_wire"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">num_prompt_tokens</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
@@ -1445,6 +1467,24 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_trimmed_prefix</span> <span class="o">+</span> <span class="nb">len</span><span class="p">(</span><span class="n">ptids</span><span class="p">)</span>
         <span class="n">buf</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_prompt_token_ids_i32"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_trimmed_prefix</span> <span class="o">+</span> <span class="p">(</span><span class="mi">0</span> <span class="k">if</span> <span class="n">buf</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">len</span><span class="p">(</span><span class="n">buf</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_prompt_int32_bytes</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bytes</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""The flat prompt as int32 bytes, without converting Python ints.</span>
+
+<span class="sd">        A disaggregated context server relays the prompt to the generation</span>
+<span class="sd">        server as these bytes (``prompt_token_ids_b64``). A request built with</span>
+<span class="sd">        ``keep_prompt_int32`` returns the bytes pickling sends its worker. A</span>
+<span class="sd">        request that holds its prompt as an int32 buffer returns its bytes.</span>
+<span class="sd">        Any other request, and one that holds only its prompt's tail, returns</span>
+<span class="sd">        None.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_trimmed_prefix</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="n">wire</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_prompt_token_ids_wire"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">wire</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">wire</span>
+        <span class="n">buf</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_prompt_token_ids_i32"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span> <span class="k">if</span> <span class="n">buf</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">buf</span><span class="o">.</span><span class="n">tobytes</span><span class="p">()</span>
 
     <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_enc_tokens</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
@@ -1472,6 +1512,7 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">__getstate__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="n">state</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
         <span class="n">buf</span> <span class="o">=</span> <span class="n">state</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_prompt_token_ids_i32"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">wire</span> <span class="o">=</span> <span class="n">state</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_prompt_token_ids_wire"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="n">tail</span> <span class="o">=</span> <span class="n">state</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_prompt_tail_tokens"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
         <span class="n">ptids</span> <span class="o">=</span> <span class="n">state</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_prompt_token_ids"</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">tail</span><span class="p">:</span>
@@ -1481,6 +1522,10 @@ window.runMermaid = runMermaid;</script>
             <span class="n">state</span><span class="p">[</span><span class="s2">"_prompt_token_ids"</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="n">GenerationRequest</span><span class="o">.</span><span class="n">_I32</span><span class="p">,</span>
                                           <span class="n">tail_ids</span><span class="o">.</span><span class="n">tobytes</span><span class="p">())</span>
             <span class="n">state</span><span class="p">[</span><span class="s2">"_prompt_trimmed_prefix"</span><span class="p">]</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span> <span class="o">-</span> <span class="n">tail</span>
+        <span class="k">elif</span> <span class="n">wire</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="c1"># The bytes kept at construction for the relay: the worker gets the</span>
+            <span class="c1"># same immutable bytes, and pickling does not convert the prompt.</span>
+            <span class="n">state</span><span class="p">[</span><span class="s2">"_prompt_token_ids"</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="n">GenerationRequest</span><span class="o">.</span><span class="n">_I32</span><span class="p">,</span> <span class="n">wire</span><span class="p">)</span>
         <span class="k">elif</span> <span class="n">ptids</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">state</span><span class="p">[</span><span class="s2">"_prompt_token_ids"</span><span class="p">]</span> <span class="o">=</span> <span class="n">GenerationRequest</span><span class="o">.</span><span class="n">_enc_tokens</span><span class="p">(</span><span class="n">ptids</span><span class="p">)</span>
         <span class="k">elif</span> <span class="n">buf</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -1667,9 +1712,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

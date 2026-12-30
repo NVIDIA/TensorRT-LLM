@@ -460,6 +460,13 @@ When offloading is enabled, `KvCacheConfig.cold_tier_offload_min_priority` contr
 
 With the V2 KV cache manager, `host_cache_bind_to_gpu_numa_node: true` (prototype) allocates the host tier only on the GPU's host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.
 
+The V2 KV cache manager also automatically enables internal block-granular deferred decode resize on eligible GPU-only configurations (`KVCacheManagerV2` and opted-in subclasses such as `CSA2CacheManager`, non-draft, `max_beam_width == 1`, `tokens_per_block > 1`, `enable_block_reuse: false`, no cache tier below GPU, `enable_kv_pool_rebalance: false`, `enable_swa_scratch_reuse: false`, and without KV sharing, helix CP, connectors, sparse offload, history-managing KV compression, or fresh-page fill), rounding decode capacity growth to block boundaries and deferring per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary.
+
+In addition, V2 provides opt-in (default-off, prototype) `KvCacheConfig` options for remote donation selection and disaggregated admission preallocation:
+
+- `remote_cache_config.donor.ranks` (default `None`, prototype): restricts remote KV cache donation to the listed per-server MPI ranks (`mapping.rank`), skips donation on unlisted ranks, and adjusts automatic host-tier sizing to subtract only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks across all servers so capacity rendezvous does not wait on skipped ranks.
+- `disagg_gen_prealloc_tokens` (default `0`, prototype): preallocates extra tokens on disaggregated generation admission, consumes that credit across early decode steps (returning speculative `rewind_len` back to credit rather than shrinking preallocated blocks), falls back to the base target under tight GPU memory, and reclaims unused preallocated blocks on demand if another active or resuming request needs GPU pages or resume headroom. It is ignored with a one-time warning on generation workers when `enable_block_reuse: true` (the default), `pipeline_parallel_size > 1`, draft managers, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV cache compression such as TriAttention, or a custom `prepare_disagg_gen_init` admission gate such as Kimi K3.1's decode headroom gate is active.
+
 Here is an [example](../../../examples/llm-api/llm_kv_cache_offloading.py) to show how to enable host offloading.
 
 ### Offloading to Disk (KV Cache Manager V2)
@@ -601,11 +608,21 @@ free on each node, and is published short when it does not fit; with
 `compact_host_memory: true` a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to `transfer_timeout_s`), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller's stream. The cost of the NIXL wait
-on decode step time has not been measured.
+transport.
+
+With the default lossless codec, TensorRT LLM copies KV pages directly between
+the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
+copies on the migration stream. It submits individual copies on legacy streams
+or if CUDA reports an unsupported operation or an invalid batch.
+
+Custom codecs use a pinned host staging buffer for encoding and decoding.
+Transfers between different fabric clients use this buffer to isolate read and
+write failures. The `staging_buffer_size` setting applies only when the manager
+allocates a staging buffer.
+
+NIXL transfers also use the staging buffer. In synchronous mode, the scheduling
+thread waits for each NIXL batch for up to `transfer_timeout_s`.
+This wait adds to the eviction time under host memory pressure.
 
 **Sizing.** The donors' published memory must cover the claims. A claimant splits
 `level.size` across layer groups (by the hot tier's split, or `level.pool_ratio`)

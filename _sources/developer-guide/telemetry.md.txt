@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-447 captured fields.
+465 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -43,7 +43,10 @@ unset or when the safety sanitizer rejects the runtime value.
 | `attention_dp_config.enable_kv_balanced_admission` | `bool` | `value` |  |
 | `attention_dp_config.enable_kv_cache_aware_routing` | `bool` | `value` |  |
 | `attention_dp_config.enable_packed_sync` | `bool` | `value` |  |
+| `attention_dp_config.enable_work_aware_routing` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_account_for_in_transfer` | `bool` | `value` |  |
+| `attention_dp_config.kv_cache_routing_cached_token_threshold` | `int` | `value` |  |
+| `attention_dp_config.kv_cache_routing_cached_token_weight` | `float` | `value` |  |
 | `attention_dp_config.kv_cache_routing_cold_start_warmup` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_conversation_affinity` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_fair_share_multiplier` | `float` | `value` |  |
@@ -123,6 +126,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `enable_return_routed_experts` | `bool` | `value` |  |
 | `enable_speculative_beam_history_d2h` | `bool` | `value` |  |
 | `enable_tokenization_cache` | `bool` | `value` |  |
+| `enable_tokenization_cache_split_encode` | `bool` | `value` |  |
 | `encode_only` | `bool` | `value` |  |
 | `encoder_cuda_graph_config.batch_sizes` | `list[int]\|none` | `value` |  |
 | `encoder_cuda_graph_config.enable_padding` | `bool` | `value` |  |
@@ -135,6 +139,13 @@ unset or when the safety sanitizer rejects the runtime value.
 | `encoder_cuda_graph_config.seq_lens` | `list[int]\|none` | `value` |  |
 | `encoder_max_batch_size` | `int\|none` | `value` |  |
 | `encoder_max_num_tokens` | `int\|none` | `value` |  |
+| `engram_config.fabric_sharing.discovery_timeout_s` | `float` | `value` |  |
+| `engram_config.fabric_sharing.num_export_shards` | `int\|none` | `value` |  |
+| `engram_config.fabric_sharing.role` | `literal\|none` | `categorical` | `gen_export`, `ctx_import` |
+| `executor_runtime_config.packed_postproc` | `bool` | `value` |  |
+| `executor_runtime_config.rank0_io_gate_ms` | `int` | `value` |  |
+| `executor_runtime_config.stage_responses` | `bool` | `value` |  |
+| `executor_runtime_config.stagger_stream_interval` | `bool` | `value` |  |
 | `force_dynamic_quantization` | `bool` | `value` |  |
 | `garbage_collection_gen0_threshold` | `int` | `value` |  |
 | `gather_generation_logits` | `bool` | `value` |  |
@@ -168,6 +179,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.copy_on_partial_reuse` | `bool` | `value` |  |
 | `kv_cache_config.cross_kv_cache_fraction` | `float\|none` | `value` |  |
 | `kv_cache_config.defer_generation_only_release` | `bool` | `value` |  |
+| `kv_cache_config.disagg_gen_prealloc_tokens` | `int` | `value` |  |
 | `kv_cache_config.disk_cache_size` | `int\|none` | `value` |  |
 | `kv_cache_config.disk_io_threads` | `int` | `value` |  |
 | `kv_cache_config.disk_keep_copy_after_restore` | `bool` | `value` |  |
@@ -201,6 +213,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.mamba_ssm_cache_dtype` | `literal` | `categorical` | `auto`, `float16`, `bfloat16`, `float32`, `int8` |
 | `kv_cache_config.mamba_ssm_philox_rounds` | `int` | `value` |  |
 | `kv_cache_config.mamba_ssm_stochastic_rounding` | `bool` | `value` |  |
+| `kv_cache_config.mamba_state_config.kda_2fp4_replay` | `bool` | `value` |  |
 | `kv_cache_config.mamba_state_config.periodic_snapshot_interval` | `int` | `value` |  |
 | `kv_cache_config.max_attention_window` | `list[int]\|none` | `value` |  |
 | `kv_cache_config.max_gpu_total_bytes` | `int` | `value` |  |
@@ -210,6 +223,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.mixed_precision_last_n` | `int` | `value` |  |
 | `kv_cache_config.mixed_precision_reuse` | `literal` | `categorical` | `default`, `strict`, `recompute` |
 | `kv_cache_config.pool_ratio` | `list[float]\|none` | `value` |  |
+| `kv_cache_config.remote_cache_config.donor.ranks` | `list[int]\|none` | `value` |  |
 | `kv_cache_config.remote_cache_config.donor.size` | `int` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.donor_wait_timeout_s` | `float` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.expected.claim_size` | `int` | `value` |  |
@@ -230,6 +244,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.tokens_per_block` | `int` | `value` |  |
 | `kv_cache_config.use_kv_cache_manager_v2` | `bool\|literal` | `categorical` | `auto` |
 | `kv_cache_config.use_uvm` | `bool` | `value` |  |
+| `kv_connector_config.admission_query.max_uncharged_parks` | `int` | `value` |  |
 | `kv_connector_config.connector` | `allowlist\|none` | `categorical` | `lmcache`, `lmcache-mp`, `kvbm`, `mooncake-store` |
 | `kv_connector_config.context_only` | `bool` | `value` |  |
 | `kv_connector_config.control_grace_sec` | `float` | `value` |  |
@@ -274,6 +289,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `moe_config.load_balancer.planner` | `literal` | `categorical` | `halo_q`, `halo_r` |
 | `moe_config.load_balancer.rows_per_expert` | `int` | `value` |  |
 | `moe_config.load_balancer.time_model` | `literal` | `categorical` | `auto`, `off` |
+| `moe_config.load_balancer.warmup_placement.cost_min_batch_size_per_rank` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.count_every_steps` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.deadline_step` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.decay` | `float` | `value` |  |
@@ -334,7 +350,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `ray_placement_config.defer_workers_init` | `bool` | `value` |  |
 | `ray_placement_config.per_worker_gpu_share` | `float\|none` | `value` |  |
 | `ray_placement_config.placement_bundle_indices` | `list[list[int]]\|none` | `value` |  |
-| `reasoning_parser` | `allowlist\|none` | `categorical` | `auto`, `deepseek-r1`, `poolside_v1`, `laguna`, `qwen3`, `qwen3_5`, `minimax_m2`, `minimax_m2_append_think`, `nano-v3`, `gemma4`, `kimi_k2`, `kimi_k25`, `k-exaone`, `beam_harmony_text`, `deepseek_v4`, `deepseek_v41`, `glm`, `glm45`, `glm47`, `glm_moe_dsa`, `inkling`, `kimi_k3`, `kimi_k31`, `minimax_m3`, `mistral_large_4`, `musespark`, `nemotron-v3`, `qwen4` |
+| `reasoning_parser` | `allowlist\|none` | `categorical` | `auto`, `deepseek-r1`, `poolside_v1`, `laguna`, `qwen3`, `qwen3_5`, `minimax_m2`, `minimax_m2_append_think`, `nano-v3`, `gemma4`, `kimi_k2`, `kimi_k25`, `k-exaone`, `beam_harmony_text`, `deepseek_v4`, `deepseek_v41`, `glm`, `glm45`, `glm47`, `glm_moe_dsa`, `inkling`, `kimi_k3`, `kimi_k31`, `minimax_m3`, `mistral_large_4`, `musespark`, `nemotron-v3`, `qwen4`, `ergo` |
 | `reorder_policy_config.policy_args.agent_inflight_seq_num` | `int` | `value` |  |
 | `reorder_policy_config.policy_args.agent_percentage` | `float` | `value` |  |
 | `reorder_policy_config.policy_name` | `literal\|none` | `categorical` | `AgentTree` |
@@ -346,6 +362,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `scheduler_config.context_chunk_cap.max_tokens_per_request` | `int` | `value` |  |
 | `scheduler_config.context_chunk_cap.min_waiting_requests` | `int` | `value` |  |
 | `scheduler_config.context_chunking_policy` | `enum[ContextChunkingPolicy]\|none` | `categorical` | `FIRST_COME_FIRST_SERVED`, `EQUAL_PROGRESS`, `FORCE_CHUNK` |
+| `scheduler_config.context_demote_max_iters` | `int\|none` | `value` |  |
+| `scheduler_config.context_demote_uncached_tokens` | `int\|none` | `value` |  |
 | `scheduler_config.context_scheduling_policy` | `enum[ContextSchedulingPolicy]` | `categorical` | `fcfs`, `shortest_uncached_first` |
 | `scheduler_config.context_starvation_iterations` | `int\|none` | `value` |  |
 | `scheduler_config.dynamic_batch_config.dynamic_batch_moving_average_window` | `int` | `value` |  |

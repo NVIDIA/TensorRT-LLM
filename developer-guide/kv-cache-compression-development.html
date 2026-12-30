@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer-guide/kv-cache-compression-development';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -549,9 +548,11 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -564,6 +565,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -858,6 +860,7 @@ KV between generation iterations.</p>
   -&gt; prepare method state
 
 prefill / chunked prefill
+  -&gt; observe each completed local chunk before positions advance
   -&gt; final context chunk completes
   -&gt; optional context-final compression
 
@@ -870,7 +873,7 @@ request completes or aborts
   -&gt; release method state
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">KVCacheCompressionManager</span></code> exposes five semantic hooks at these lifecycle
+<p><code class="docutils literal notranslate"><span class="pre">KVCacheCompressionManager</span></code> exposes six semantic hooks at these lifecycle
 points. Algorithms override only the hooks they need.</p>
 <section id="lifecycle-hooks">
 <h3>Lifecycle hooks<a class="headerlink" href="#lifecycle-hooks" title="Link to this heading">#</a></h3>
@@ -886,32 +889,66 @@ points. Algorithms override only the hooks they need.</p>
 <td><p>Before a request’s first prefill chunk</p></td>
 <td><p>Initialize request-local compression state</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">on_context_step_end(requests)</span></code></p></td>
-<td><p>After a request’s final prefill chunk</p></td>
-<td><p>Compress the completed context before generation, when needed</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">on_context_chunk_end(requests)</span></code></p></td>
+<td><p>After each local prefill forward, including the last chunk</p></td>
+<td><p>Accumulate per-request statistics from the current chunk</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">on_generation_step_begin(scheduled_batch)</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">on_context_step_end(requests)</span></code></p></td>
+<td><p>After the final prefill chunk, for requests that still own resources</p></td>
+<td><p>Compress the live context before generation</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">on_generation_step_begin(scheduled_batch)</span></code></p></td>
 <td><p>Before each scheduled forward iteration</p></td>
 <td><p>Prepare an iteration-level compression action, when needed</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">on_generation_step_end(scheduled_batch)</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">on_generation_step_end(scheduled_batch)</span></code></p></td>
 <td><p>After each scheduled forward iteration and KV-cache update</p></td>
 <td><p>Compress the updated KV state before the next iteration, when needed</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">on_request_finish(request)</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">on_request_finish(request)</span></code></p></td>
 <td><p>When a request completes or aborts</p></td>
 <td><p>Release request-local compression state</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>All five hooks default to no-op. For example, an algorithm that can derive all
-round inputs at generation end does not need a generation-begin snapshot.</p>
+<p>The chunk hook is optional. PyExecutor calls it after the caller stream joins a successful
+forward and before the next scheduling pass. An intermediate pipeline stage can complete
+without local logits. Warmup, dummy rows and cancelled forwards do not produce observations.</p>
+<p>Use this hook only to read inputs. Handle missing observations in the method.
+Track coverage by request and position if the algorithm requires a complete prompt.
+A replay can repeat a position. Release cancels the pending final-prefill callback
+for that execution, even if the same request has already restarted. Unexpected hook
+exceptions propagate to the execution loop like other resource callback failures.</p>
+<p>Register the same manager on every participating rank. All ranks confirm binding once per
+resource setup, even if only some stages exchange data during inference. Profiling borrows
+an injected manager. Release its temporary cache views in <code class="docutils literal notranslate"><span class="pre">unbind_kv_cache_managers()</span></code>
+and call the base implementation. On a partial bind, wait for the plugin’s own work
+before releasing its buffers. The executor decides when teardown is safe.
+Reserve <code class="docutils literal notranslate"><span class="pre">shutdown()</span></code> for final cleanup, including a failed startup.</p>
 <p>These lifecycle points reuse PyExecutor’s existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
 compression manager and invokes the corresponding hooks. Developers only need
 to subclass <code class="docutils literal notranslate"><span class="pre">KVCacheCompressionManager</span></code> and implement the hooks their method
 uses; the framework handles registration and callback wiring.</p>
+</section>
+<section id="token-eviction">
+<h3>Token eviction<a class="headerlink" href="#token-eviction" title="Link to this heading">#</a></h3>
+<p>Declare verified layouts and deployments in <code class="docutils literal notranslate"><span class="pre">EvictionCapabilities</span></code> and list supported speculative modes.
+Declare shared inputs and scores in <code class="docutils literal notranslate"><span class="pre">cross_rank_stages</span></code>. Each method owns its communication.
+Participants must process the same requests and enter collectives in the same order.
+A method that shortens KV based on local observations must agree on those decisions
+across ranks that share the request. Independent attention-DP workers can handle different requests.</p>
+<p>After KV writes, call <code class="docutils literal notranslate"><span class="pre">collect_eviction_requests</span></code> with next-step reservations.
+The policy decides when to evict in <code class="docutils literal notranslate"><span class="pre">should_evict</span></code>. On the ordered stream, call
+<code class="docutils literal notranslate"><span class="pre">prepare_inputs</span></code>, select increasing absolute positions and compact. Preserve committed
+history. Call <code class="docutils literal notranslate"><span class="pre">self.commit_eviction</span></code> after each successful move to update lengths and release unused pages.</p>
+<p>TriAttention requires head-major dense KV and rejects the Vanilla backend on both target and draft models.
+It preserves sliding windows. PP needs per-layer decisions.
+Replicated KV heads require union scoring. MLA compaction is unimplemented.
+KVCC checks the worker’s actual role before callback registration. Connectors that track
+only appended pages cannot safely follow shrinking and regrowth. This release excludes
+Mooncake Store with methods that shorten KV, including capacity-only roles.</p>
 </section>
 </section>
 <section id="storage-bound-methods">
@@ -1052,7 +1089,7 @@ initialization instead.</p>
 <section id="adding-a-compression-method">
 <h2>Adding a compression method<a class="headerlink" href="#adding-a-compression-method" title="Link to this heading">#</a></h2>
 <section id="define-the-configuration-and-telemetry">
-<h3>1. Define the configuration and telemetry<a class="headerlink" href="#define-the-configuration-and-telemetry" title="Link to this heading">#</a></h3>
+<span id="1-define-the-configuration-and-telemetry"></span><h3>1. Define the configuration and telemetry<a class="headerlink" href="#define-the-configuration-and-telemetry" title="Link to this heading">#</a></h3>
 <ol class="arabic simple">
 <li><p>Add a <code class="docutils literal notranslate"><span class="pre">KvCacheCompressionConfig</span></code> subclass in <code class="docutils literal notranslate"><span class="pre">llm_args.py</span></code>.</p></li>
 <li><p>Choose a unique <code class="docutils literal notranslate"><span class="pre">algorithm</span></code> value and keep method-specific fields on the
@@ -1071,7 +1108,7 @@ configuration is not complete until the manifest is updated deliberately.</p></l
 </ol>
 </section>
 <section id="register-python-admission-and-construction">
-<h3>2. Register Python admission and construction<a class="headerlink" href="#register-python-admission-and-construction" title="Link to this heading">#</a></h3>
+<span id="2-register-python-admission-and-construction"></span><h3>2. Register Python admission and construction<a class="headerlink" href="#register-python-admission-and-construction" title="Link to this heading">#</a></h3>
 <ol class="arabic simple">
 <li><p>Extend <code class="docutils literal notranslate"><span class="pre">validate_kv_cache_compression_compatibility()</span></code> with only the
 method’s real unsupported combinations.</p></li>
@@ -1091,7 +1128,7 @@ Change those shared components only when extending an algorithm-neutral
 framework contract.</p>
 </section>
 <section id="a-implement-an-iteration-driven-method">
-<h3>3A. Implement an iteration-driven method<a class="headerlink" href="#a-implement-an-iteration-driven-method" title="Link to this heading">#</a></h3>
+<span id="3a-implement-an-iteration-driven-method"></span><h3>3A. Implement an iteration-driven method<a class="headerlink" href="#a-implement-an-iteration-driven-method" title="Link to this heading">#</a></h3>
 <ol class="arabic simple">
 <li><p>Subclass <code class="docutils literal notranslate"><span class="pre">KVCacheCompressionManager</span></code>; retain the default
 <code class="docutils literal notranslate"><span class="pre">uses_iteration_lifecycle</span> <span class="pre">=</span> <span class="pre">True</span></code>.</p></li>
@@ -1102,7 +1139,7 @@ framework contract.</p>
 </ol>
 </section>
 <section id="b-implement-a-storage-bound-method">
-<h3>3B. Implement a storage-bound method<a class="headerlink" href="#b-implement-a-storage-bound-method" title="Link to this heading">#</a></h3>
+<span id="3b-implement-a-storage-bound-method"></span><h3>3B. Implement a storage-bound method<a class="headerlink" href="#b-implement-a-storage-bound-method" title="Link to this heading">#</a></h3>
 <ol class="arabic simple">
 <li><p>Set <code class="docutils literal notranslate"><span class="pre">provides_cold_page_codec</span> <span class="pre">=</span> <span class="pre">True</span></code>. Set
 <code class="docutils literal notranslate"><span class="pre">uses_iteration_lifecycle</span> <span class="pre">=</span> <span class="pre">False</span></code> when the method does not use iteration
@@ -1284,7 +1321,7 @@ and launched without the JIT dispatcher, directly on the KVCM stream.</p>
 </section>
 </section>
 <section id="add-method-specific-kernels">
-<h3>4. Add method-specific kernels<a class="headerlink" href="#add-method-specific-kernels" title="Link to this heading">#</a></h3>
+<span id="4-add-method-specific-kernels"></span><h3>4. Add method-specific kernels<a class="headerlink" href="#add-method-specific-kernels" title="Link to this heading">#</a></h3>
 <p>Keep the manager responsible for policy and the kernel responsible for a
 batched transform. Put Python launchers with the method implementation. Triton
 and CuTe DSL kernels can live in the method package; a CUDA implementation can
@@ -1301,7 +1338,7 @@ architecture error, and test the launcher separately before wiring it into a
 manager lifecycle.</p>
 </section>
 <section id="preserve-reuse-and-serving-compatibility-where-possible">
-<h3>5. Preserve reuse and serving compatibility where possible<a class="headerlink" href="#preserve-reuse-and-serving-compatibility-where-possible" title="Link to this heading">#</a></h3>
+<span id="5-preserve-reuse-and-serving-compatibility-where-possible"></span><h3>5. Preserve reuse and serving compatibility where possible<a class="headerlink" href="#preserve-reuse-and-serving-compatibility-where-possible" title="Link to this heading">#</a></h3>
 <p>KV-cache block reuse and disaggregated serving are important compression use
 cases. Preserve and test them when the algorithm’s semantics permit it; they
 are not unconditional requirements for every method. Declare
@@ -1311,7 +1348,7 @@ either feature. If a combination cannot be supported, reject it during
 compatibility validation and document the limitation.</p>
 </section>
 <section id="document-the-method">
-<h3>6. Document the method<a class="headerlink" href="#document-the-method" title="Link to this heading">#</a></h3>
+<span id="6-document-the-method"></span><h3>6. Document the method<a class="headerlink" href="#document-the-method" title="Link to this heading">#</a></h3>
 <p>Add a concise method section to the user-facing feature page and a complete,
 runnable example under <code class="docutils literal notranslate"><span class="pre">examples/kv_cache_compression/</span></code>. Document the method’s
 measured accuracy or output-quality impact, tested model and workload scope,
@@ -1332,7 +1369,7 @@ with automated regression tests.</p>
 </pre></div>
 </div>
 <section id="establish-the-accuracy-and-output-quality-contract">
-<h3>1. Establish the accuracy and output-quality contract<a class="headerlink" href="#establish-the-accuracy-and-output-quality-contract" title="Link to this heading">#</a></h3>
+<span id="1-establish-the-accuracy-and-output-quality-contract"></span><h3>1. Establish the accuracy and output-quality contract<a class="headerlink" href="#establish-the-accuracy-and-output-quality-contract" title="Link to this heading">#</a></h3>
 <p>Choose the uncompressed or full-KV path as the reference before measuring
 performance. Define the method’s acceptance criterion and evaluate the real
 end-to-end model path on representative models, cache layouts, context lengths,
@@ -1357,7 +1394,7 @@ limitations in the user-facing method documentation so users do not have to
 infer them from unit tests.</p>
 </section>
 <section id="prove-real-end-to-end-behavior-and-compatibility">
-<h3>2. Prove real end-to-end behavior and compatibility<a class="headerlink" href="#prove-real-end-to-end-behavior-and-compatibility" title="Link to this heading">#</a></h3>
+<span id="2-prove-real-end-to-end-behavior-and-compatibility"></span><h3>2. Prove real end-to-end behavior and compatibility<a class="headerlink" href="#prove-real-end-to-end-behavior-and-compatibility" title="Link to this heading">#</a></h3>
 <p>Run supported models through the production executor, model engine, KVCM, and
 native kernels. Prove that compression actually activated; a successfully
 parsed configuration is not activation evidence. Use counters, traces, or
@@ -1382,7 +1419,7 @@ limitation instead of silently disabling the feature. A kernel round-trip test
 alone does not establish end-to-end compatibility.</p>
 </section>
 <section id="measure-end-to-end-performance">
-<h3>3. Measure end-to-end performance<a class="headerlink" href="#measure-end-to-end-performance" title="Link to this heading">#</a></h3>
+<span id="3-measure-end-to-end-performance"></span><h3>3. Measure end-to-end performance<a class="headerlink" href="#measure-end-to-end-performance" title="Link to this heading">#</a></h3>
 <p>Measure performance only after the accuracy and functional gates pass. Start
 with an uninstrumented A/B comparison against the uncompressed path in which
 only the compression setting changes. Hold the model, workload, sampling
@@ -1400,7 +1437,7 @@ application wall time. Preserve the raw profiler artifacts and distinguish
 work that overlaps model execution from latency exposed to the request.</p>
 </section>
 <section id="turn-validated-behavior-into-regression-gates">
-<h3>4. Turn validated behavior into regression gates<a class="headerlink" href="#turn-validated-behavior-into-regression-gates" title="Link to this heading">#</a></h3>
+<span id="4-turn-validated-behavior-into-regression-gates"></span><h3>4. Turn validated behavior into regression gates<a class="headerlink" href="#turn-validated-behavior-into-regression-gates" title="Link to this heading">#</a></h3>
 <p>Automated tests should protect the contracts established above. Keep focused
 CPU tests fast, add native and kernel tests for data-path contracts, and retain
 small end-to-end smoke gates for activation and integration. These tests catch
@@ -1502,6 +1539,7 @@ declared lossless;</p></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration-and-construction">Configuration and construction</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#iteration-driven-methods">Iteration-driven methods</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#lifecycle-hooks">Lifecycle hooks</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#token-eviction">Token eviction</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#storage-bound-methods">Storage-bound methods</a><ul class="nav section-nav flex-column">
@@ -1627,9 +1665,9 @@ declared lossless;</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

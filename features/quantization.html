@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/quantization';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -72,14 +71,14 @@
 
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Sampling" href="sampling.html" />
+    <link rel="next" title="KDA 2FP4 checkpoint replay" href="kda-2fp4-replay.html" />
     <link rel="prev" title="Parallelism in TensorRT LLM" href="parallel-strategy.html" />
 
 
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -549,9 +548,11 @@
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -564,6 +565,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -731,6 +733,7 @@
 </section>
 <section id="usage">
 <h2>Usage<a class="headerlink" href="#usage" title="Link to this heading">#</a></h2>
+<p>For quantized Kimi KDA recurrent state, see <a class="reference internal" href="kda-2fp4-replay.html"><span class="std std-doc">KDA 2FP4 checkpoint replay</span></a>.</p>
 <p>The default PyTorch backend supports FP4 and FP8 quantization on the latest Blackwell and Hopper GPUs.</p>
 <section id="running-pre-quantized-models">
 <h3>Running Pre-quantized Models<a class="headerlink" href="#running-pre-quantized-models" title="Link to this heading">#</a></h3>
@@ -902,7 +905,7 @@ configuration that an inherited <code class="docutils literal notranslate"><span
 precedence over it.</p>
 </section>
 <section id="nvfp4-plus-moe-from-mxfp4-checkpoints">
-<h4>NVFP4_PLUS MoE from MXFP4 Checkpoints<a class="headerlink" href="#nvfp4-plus-moe-from-mxfp4-checkpoints" title="Link to this heading">#</a></h4>
+<span id="nvfp4_plus-moe-from-mxfp4-checkpoints"></span><h4>NVFP4_PLUS MoE from MXFP4 Checkpoints<a class="headerlink" href="#nvfp4-plus-moe-from-mxfp4-checkpoints" title="Link to this heading">#</a></h4>
 <p>On Rubin (SM107), the routed experts of an MXFP4 checkpoint can run as NVFP4_PLUS:
 E2M1 values with one UE5M3 scale per 32 values and no FP32 global scale. The E2M1
 weights load unchanged, every E8M0 scale becomes the UE5M3 scale of the same power
@@ -933,7 +936,7 @@ scripts/huggingface_example.sh<span class="w"> </span>--model<span class="w"> </
 </pre></div>
 </div>
 <section id="id1">
-<h4>NVFP4 KV Cache<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<span id="nvfp4-kv-cache-1"></span><h4>NVFP4 KV Cache<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <p>To generate the checkpoint for NVFP4 KV cache:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/NVIDIA/Model-Optimizer.git
 <span class="nb">cd</span><span class="w"> </span>Model-Optimizer/examples/llm_ptq
@@ -1392,11 +1395,11 @@ as with <code class="docutils literal notranslate"><span class="pre">mixed_nvfp4
       </div>
     </a>
     <a class="right-next"
-       href="sampling.html"
+       href="kda-2fp4-replay.html"
        title="next page">
       <div class="prev-next-info">
         <p class="prev-next-subtitle">next</p>
-        <p class="prev-next-title">Sampling</p>
+        <p class="prev-next-title">KDA 2FP4 checkpoint replay</p>
       </div>
       <i class="fa-solid fa-angle-right"></i>
     </a>
@@ -1532,9 +1535,9 @@ as with <code class="docutils literal notranslate"><span class="pre">mixed_nvfp4
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

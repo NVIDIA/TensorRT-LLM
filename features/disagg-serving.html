@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/disagg-serving';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -549,9 +548,11 @@
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -564,6 +565,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -730,6 +732,7 @@
 <li><p><a class="reference internal" href="#trtllm-serve">trtllm-serve</a></p></li>
 <li><p><a class="reference internal" href="#multiple-instances">Multiple Instances</a></p></li>
 <li><p><a class="reference internal" href="#coordinator-and-worker-fleet">Coordinator and Worker Fleet</a></p></li>
+<li><p><a class="reference internal" href="#deepseek-v4-1-host-engram-sharing">DeepSeek-V4.1 host Engram sharing</a></p></li>
 </ul>
 </li>
 <li><p><a class="reference internal" href="#environment-variables">Environment Variables</a></p></li>
@@ -1000,7 +1003,7 @@ when routing requests to the generation servers, the disaggregated server will m
 </section>
 <section id="launching-disaggregated-servers-on-slurm-clusters">
 <h4>Launching disaggregated servers on SLURM clusters<a class="headerlink" href="#launching-disaggregated-servers-on-slurm-clusters" title="Link to this heading">#</a></h4>
-<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
+<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
 </section>
 </section>
 <section id="multiple-instances">
@@ -1075,10 +1078,34 @@ when routing requests to the generation servers, the disaggregated server will m
 <p>With <code class="docutils literal notranslate"><span class="pre">output_length_prediction:</span> <span class="pre">{}</span></code> (predictor <code class="docutils literal notranslate"><span class="pre">ridge</span></code>, the default) or <code class="docutils literal notranslate"><span class="pre">{predictor:</span> <span class="pre">ridge_gbm}</span></code> at the top level of the disaggregated config, the coordinator learns reply lengths online and the orchestrator sets the <code class="docutils literal notranslate"><span class="pre">priority</span></code> of every completion and chat completion generation request from the predicted length (shorter first; <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> is never read). <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> requests have no <code class="docutils literal notranslate"><span class="pre">priority</span></code> field and are not predicted: with pooled dispatch (below) they wait for a seat at the prior’s priority, any <code class="docutils literal notranslate"><span class="pre">priority</span></code> the client sends with them is ignored, and generation servers give them the default priority. A reply with <code class="docutils literal notranslate"><span class="pre">n</span></code> sequences is learned as the length of one sequence. Replies without a conversation ID train the global models (median, ridge, trees) but have no per-conversation history (see the conversation-ID note below). A streamed request’s generation leg always asks for usage, which is how its length is learned; if the client did not ask for it, the final usage chunk is dropped from its stream, and a stream that ends without that chunk is not learned. In a fleet, a generation router placed by the coordinator gets the prediction inside <code class="docutils literal notranslate"><span class="pre">/select</span></code>, without an extra round trip; other fleets ask the coordinator’s <code class="docutils literal notranslate"><span class="pre">/output_length</span></code>, which also takes the finished replies’ lengths in batches and rejects lengths that are not numbers of tokens in [0, 2^24]. A request the coordinator fails to predict gets the prior’s priority, and so does a request that conditional disaggregation serves without a context phase. Prediction needs <code class="docutils literal notranslate"><span class="pre">schedule_style:</span> <span class="pre">context_first</span></code> (the prompt length comes from the context phase); the server refuses to start with <code class="docutils literal notranslate"><span class="pre">generation_first</span></code>. <code class="docutils literal notranslate"><span class="pre">ridge_gbm</span></code> adds a gradient-boosted tree ensemble, fitted in a separate process with scikit-learn, which is not a TensorRT-LLM dependency: the server checks at startup that it can fit and export the trees, and refuses to start otherwise. Generation servers order their waiting queue by the priority with <code class="docutils literal notranslate"><span class="pre">scheduler_config:</span> <span class="pre">{waiting_queue_policy:</span> <span class="pre">priority,</span> <span class="pre">waiting_queue_max_wait_s:</span> <span class="pre">60}</span></code>; the cap lets a request that waited that long go first.</p>
 <p>This priority queue and main’s GEN admission by original arrival (<code class="docutils literal notranslate"><span class="pre">TLLM_GEN_ADMISSION_TTFT_PERCENTILE</span></code> &gt; 0, see <a class="reference internal" href="#generation-slot-preemption-prototype">generation slot preemption</a>) are alternatives. With <code class="docutils literal notranslate"><span class="pre">waiting_queue_max_wait_s</span></code> set, a generation server that also has <code class="docutils literal notranslate"><span class="pre">TLLM_GEN_ADMISSION_TTFT_PERCENTILE</span></code> &gt; 0 refuses to start; without the cap, the admission by arrival replaces the priority queue and the predicted priorities are ignored (a warning says so). GEN slot preemption needs the admission by arrival in its auto mode (<code class="docutils literal notranslate"><span class="pre">0</span> <span class="pre">&lt;</span> <span class="pre">TLLM_GEN_ADMISSION_TTFT_PERCENTILE</span> <span class="pre">&lt;</span> <span class="pre">99</span></code>), so it is not available with the priority queue. Use the priority queue with output-length prediction to run short predicted replies first; use the admission by arrival, optionally with preemption, to order by arrival at the orchestrator toward a TTFT percentile.</p>
 <p><code class="docutils literal notranslate"><span class="pre">generation_servers.router:</span> <span class="pre">{type:</span> <span class="pre">load_balancing,</span> <span class="pre">max_requests_per_server:</span> <span class="pre">64,</span> <span class="pre">max_queue_wait_s:</span> <span class="pre">60}</span></code> additionally holds generation requests in the orchestrator until a server has a free seat (fewer than <code class="docutils literal notranslate"><span class="pre">max_requests_per_server</span></code> active requests), in the same order, with the cap also counted from the arrival at the orchestrator. Set <code class="docutils literal notranslate"><span class="pre">max_requests_per_server</span></code> to the number of requests a generation server runs at once: its <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> × <code class="docutils literal notranslate"><span class="pre">pipeline_parallel_size</span></code>, times <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code> (a seat counts requests per server URL, and an attention-DP server spreads them over its ranks). A smaller value leaves decode batch slots unused; with attention DP, <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> alone caps the server at one rank’s share. <code class="docutils literal notranslate"><span class="pre">max_queue_wait_s</span></code> requires <code class="docutils literal notranslate"><span class="pre">max_requests_per_server</span></code>. A request held there longer than the context servers’ <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.kv_transfer_timeout_ms</span></code>, less a 5% margin, fails with HTTP 503. A context server with the C++ transceiver (<code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">CPP</span></code>) counts that timeout from its KV send, a little before the request joins the queue, and has dropped the transfer by then (the margin covers that gap); the Python transceiver (the default) holds a send that its generation peer has not asked for up to three timeouts from the send, so there the bound is conservative (with <code class="docutils literal notranslate"><span class="pre">schedule_style:</span> <span class="pre">generation_first</span></code> the context server waits as long for the generation side); keep <code class="docutils literal notranslate"><span class="pre">max_queue_wait_s</span></code> at or below it. The orchestrator takes the smallest value the context servers report in <code class="docutils literal notranslate"><span class="pre">/server_info</span></code> (their own <code class="docutils literal notranslate"><span class="pre">--config</span></code>), and waits without a bound when they report <code class="docutils literal notranslate"><span class="pre">null</span></code> (no timeout); until a context server reports the key, it uses <code class="docutils literal notranslate"><span class="pre">context_servers.cache_transceiver_config.kv_transfer_timeout_ms</span></code> from the disaggregated config (<code class="docutils literal notranslate"><span class="pre">null</span></code> included), default 60000, and logs a warning. A seat is released when its request finishes. In a fleet, the worker sends that release to the coordinator in the background and retries it, with backoff of up to 5 s, until the coordinator accepts it: a full release queue or an unreachable coordinator delays it but does not drop it. The coordinator reclaims a seat by itself only after 6 hours (or <code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT</span></code>, if longer; that variable cannot shorten it, since a shorter expiry would hand on the seat of a generation still streaming). A seat waits for that expiry only when its release never arrives: the orchestrator worker died or was stopped before sending it (on shutdown a worker waits 5 s for pending releases), or the coordinator rejected it as malformed. A worker that gets no reply to a <code class="docutils literal notranslate"><span class="pre">/select</span></code> sends that release too, and a <code class="docutils literal notranslate"><span class="pre">/select</span></code> still waiting for a seat when its worker’s connection closes leaves the queue. The Slurm benchmark launcher (<code class="docutils literal notranslate"><span class="pre">examples/disaggregated/slurm/benchmark/submit.py</span></code>) copies its <code class="docutils literal notranslate"><span class="pre">router_config</span></code> to both roles without the generation-only keys for the context servers, and copies the context workers’ <code class="docutils literal notranslate"><span class="pre">kv_transfer_timeout_ms</span></code> (<code class="docutils literal notranslate"><span class="pre">null</span></code> included) into <code class="docutils literal notranslate"><span class="pre">context_servers</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">generation_servers.router.queue_order</span></code> picks which waiting request gets a freed seat:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">priority</span></code> (the default): the order above. You can also set it explicitly, on either router.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">shortest_previous_turn</span></code>: the request whose conversation’s previous turn held a seat for the shortest time goes first, ties in arrival order. In agentic traffic, a short tool-call turn then does not wait behind long ones.</p></li>
+</ul>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">generation_servers</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">router</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">load_balancing</span>
+<span class="w">    </span><span class="nt">max_requests_per_server</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">64</span>
+<span class="w">    </span><span class="nt">max_queue_wait_s</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">30</span>
+<span class="w">    </span><span class="nt">queue_order</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shortest_previous_turn</span>
+</pre></div>
+</div>
+<p>With <code class="docutils literal notranslate"><span class="pre">shortest_previous_turn</span></code>:</p>
+<ul class="simple">
+<li><p><strong>Conversation.</strong> The request’s <code class="docutils literal notranslate"><span class="pre">conversation_params.conversation_id</span></code>, from the body or a session header. With <code class="docutils literal notranslate"><span class="pre">subagent_affinity_scope:</span> <span class="pre">both</span></code>, sub-agents share their parent’s conversation. An ID generated for a single request sizes no conversation.</p></li>
+<li><p><strong>Turn length.</strong> The time the request held a seat, from placement to finish, streaming included. A slow client therefore makes its conversation look longer. When one conversation has several requests at once, the last to finish sets the length.</p></li>
+<li><p><strong>Which turns count.</strong> A turn counts when its reply ends normally, a token limit included. For chat and completions, that is the end of the stream, <code class="docutils literal notranslate"><span class="pre">data:</span> <span class="pre">[DONE]</span></code>, or a JSON reply. For <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code>, it is status <code class="docutils literal notranslate"><span class="pre">completed</span></code> or <code class="docutils literal notranslate"><span class="pre">incomplete</span></code>. Failed, cancelled and cut-off turns, and streams with an error event, keep the previous length.</p></li>
+<li><p><strong>New conversations.</strong> A request without a previous turn keeps its arrival position: no request that arrived later goes ahead of it.</p></li>
+<li><p><strong>Wait cap.</strong> <code class="docutils literal notranslate"><span class="pre">max_queue_wait_s</span></code> is required: requests that waited that long go first, in arrival order. They still wait for a free seat, so keep the cap at or below half of the context servers’ KV transfer timeout (30 s for the default 60000 ms). The orchestrator warns about a larger cap.</p></li>
+<li><p><strong>Limits.</strong> It requires <code class="docutils literal notranslate"><span class="pre">max_requests_per_server</span></code>, and cannot be combined with <code class="docutils literal notranslate"><span class="pre">output_length_prediction</span></code>, since it ignores the request priority. The orchestrator keeps the lengths of the 100000 most recent conversations and does not size IDs longer than 256 characters. A custom router plugin gets <code class="docutils literal notranslate"><span class="pre">queue_order</span></code> as written.</p></li>
+<li><p><strong>Fleets.</strong> Give the coordinator and every worker the same <code class="docutils literal notranslate"><span class="pre">generation_servers.router</span></code> settings and release. To turn it on in a running fleet, update the workers first, then the coordinator. Until then, a worker’s requests keep their arrival position, and the coordinator warns once.</p></li>
+<li><p><strong>Untrusted clients.</strong> A client that reuses another conversation’s ID changes that conversation’s length. When untrusted clients reach the server, a gateway in front of it should set or validate the ID.</p></li>
+</ul>
 <p>With prediction on, the client’s conversation ID sets the generation priority. The orchestrator replaces any <code class="docutils literal notranslate"><span class="pre">priority</span></code> the client sent with the predicted one. The prediction comes from the earlier replies of the conversation named by the request’s <code class="docutils literal notranslate"><span class="pre">conversation_params.conversation_id</span></code>, either sent in the body or taken from the session header (see <a class="reference internal" href="subagent-routing.html#request-headers"><span class="std std-ref">request headers</span></a>). A request without a conversation ID, or the first request of a conversation, is predicted from its prompt length and the replies of all conversations. A client that reuses another conversation’s ID therefore takes that conversation’s predicted priority, and its replies change that conversation’s later predictions. Treat the conversation ID as untrusted input: when untrusted clients reach the server, a gateway in front of it should set or validate the ID.</p>
 </section>
 <section id="example-implicit-coordinator-4-worker-fleet">
-<h4>Example: implicit coordinator + 4-worker fleet<a class="headerlink" href="#example-implicit-coordinator-4-worker-fleet" title="Link to this heading">#</a></h4>
+<span id="example-implicit-coordinator--4-worker-fleet"></span><h4>Example: implicit coordinator + 4-worker fleet<a class="headerlink" href="#example-implicit-coordinator-4-worker-fleet" title="Link to this heading">#</a></h4>
 <p>Extend the <code class="docutils literal notranslate"><span class="pre">disagg_config.yaml</span></code> from the <a class="reference internal" href="#trtllm-serve">trtllm-serve</a> example with <code class="docutils literal notranslate"><span class="pre">num_workers</span></code> and a router type:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">hostname</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">localhost</span>
 <span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8000</span>
@@ -1147,8 +1174,91 @@ when routing requests to the generation servers, the disaggregated server will m
 </div>
 </section>
 </section>
+<section id="deepseek-v4-1-host-engram-sharing">
+<span id="deepseek-v41-host-engram-sharing"></span><h3>DeepSeek-V4.1 host Engram sharing<a class="headerlink" href="#deepseek-v4-1-host-engram-sharing" title="Link to this heading">#</a></h3>
+<p>The PyTorch DeepSeek-V4.1 model can share host Engram tables across nodes in
+one multi-node NVLink (MNNVL) domain. This feature is off by default.
+Generation workers load the weights and scales into host NUMA memory.
+Context GPUs read those bytes directly through a read-only CUDA mapping.
+An import avoids a second pinned host table. Context workers still read the checkpoint for verification.
+With sharing enabled, <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">auto</span></code> selects the built-in DeepSeek-V4.1 model.
+Use <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">&quot;off&quot;</span></code> to select it explicitly. The <code class="docutils literal notranslate"><span class="pre">require</span></code> mode rejects sharing before loading weights.</p>
+<p>Use the same immutable checkpoint on both workers. Both workers must run as the same user.
+The GPUs must support host NUMA virtual memory management.
+Grant both workers access to the same IMEX channel.
+Keep node-local table sharing enabled. Leave <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENGRAM_DISABLE_NODE_SHARE</span></code> unset.
+Shared tables do not support in-place refit.</p>
+<p>Create a new private directory on a shared filesystem for each launch.
+Set its mode to <code class="docutils literal notranslate"><span class="pre">0700</span></code> before either worker starts.
+Use a literal absolute path without symbolic links or environment variables.
+Treat handle files as credentials. Restrict directory access to trusted workers.
+Serving infers the direction from the server role. An explicit role must match the server role.
+Outside serving, set <code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">gen_export</span></code> or <code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">ctx_import</span></code> in <code class="docutils literal notranslate"><span class="pre">fabric_sharing</span></code>.</p>
+<p>For generation TP4 and context TP2, add this block to the generation worker’s
+<code class="docutils literal notranslate"><span class="pre">--config</span></code> file.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">engram_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">fabric_sharing</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">directory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/shared/run-42/engram</span>
+<span class="w">    </span><span class="nt">num_export_shards</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span>
+</pre></div>
+</div>
+<p>Use the same directory in the context worker’s <code class="docutils literal notranslate"><span class="pre">--config</span></code> file.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">engram_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">fabric_sharing</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">directory</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/shared/run-42/engram</span>
+<span class="w">    </span><span class="nt">discovery_timeout_s</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">60</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>Set <code class="docutils literal notranslate"><span class="pre">num_export_shards</span></code> on generation workers to the context table parallelism.
+Context workers derive the count from their own Engram exchange group.
+A combined disaggregated configuration can use one top-level <code class="docutils literal notranslate"><span class="pre">engram_config</span></code> block.
+The launcher ignores workers with <code class="docutils literal notranslate"><span class="pre">num_instances:</span> <span class="pre">0</span></code> when it resolves roles and shard counts.
+For a generation-only launch, set <code class="docutils literal notranslate"><span class="pre">num_export_shards</span></code> explicitly.
+With both workers active and no context attention DP, the launcher can infer the shard count from the context TP size.
+With context attention DP, specify the generation shard count. The launcher rejects known layout conflicts before loading weights.
+With attention DP, table parallelism is the Engram exchange group size.
+The context table parallelism must divide the generation table parallelism. Place each group of consecutive generation ranks on one node.
+The ranks share one allocation through POSIX file descriptors.</p></li>
+<li><p>For attention DP, each Engram exchange group supplies one replica.
+Context workers discover all matching replicas in the directory.
+For example, 24 heads and generation DEP16 give two groups of eight ranks.
+Each owner publishes a separate mode <code class="docutils literal notranslate"><span class="pre">0600</span></code> file after it fills the table.
+Instances on the same node can share one owner. Its record disappears when the owner exits normally.
+An abrupt exit can leave a stale record.</p></li>
+<li><p>Start generation workers first. A context worker waits up to <code class="docutils literal notranslate"><span class="pre">discovery_timeout_s</span></code> seconds
+for each Engram table (0 to 3600, default 60). The waits are sequential.
+The two Flash tables can therefore wait up to 120 seconds with the default.
+Zero checks once. This limit applies to polling. Filesystem calls, CUDA calls,
+verification and local loading can take additional time.
+On NFS, prefer the default close-to-open consistency. With <code class="docutils literal notranslate"><span class="pre">nocto</span></code>, allow extra time
+for directory caching in <code class="docutils literal notranslate"><span class="pre">discovery_timeout_s</span></code>. Check the mount’s <code class="docutils literal notranslate"><span class="pre">acdirmax</span></code> value (default 60 seconds).
+Use a mount with close-to-open consistency if the total exceeds 3600 seconds.</p></li>
+<li><p>The context worker orders available records by its hostname and the record name.
+If only one publisher is ready, all readers can select it. The worker compares every weight
+and scale byte with its checkpoint in bounded chunks. It tries other available records
+after an invalid handle, a failed import or a mismatch. It tries each record once
+and continues polling for new records until it verifies a table or reaches the deadline.
+This includes replacement records from a restarted generation worker.</p></li>
+<li><p>A grouped allocation can fail before the generation worker publishes a handle.
+The owner tells the entire group to load per-rank tables. Only the local allocation can trigger
+the existing page-cache eviction policy. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0</span></code>
+to disable that policy. If no usable record is available by the deadline,
+the context worker logs a warning and loads locally. Reserve host memory for this case.</p></li>
+</ul>
+<p>A generation group can span NUMA nodes. Some generation GPUs then read the other
+NUMA node’s memory on every decode step. Context lookups also consume fabric bandwidth.
+Measure decode latency and prefill latency with your workload before enabling sharing in production.</p>
+<p><strong>Failure and restart.</strong> Local fallback is available only during loading.
+Context workers keep reading their imported tables. A generation worker exit,
+a node failure or an IMEX restart can invalidate a mapping. Affected context workers
+can stop and lose all in-flight requests. Drain and stop context workers first.
+Restart the generation workers before restarting the affected context workers.
+Remove the launch directory after all workers exit.
+To disable sharing, omit <code class="docutils literal notranslate"><span class="pre">fabric_sharing</span></code> from <code class="docutils literal notranslate"><span class="pre">engram_config</span></code> on both sides and restart.</p>
+</section>
 <section id="deepseek-v4-1-dspark-context-kv">
-<h3>DeepSeek-V4.1 DSpark context KV<a class="headerlink" href="#deepseek-v4-1-dspark-context-kv" title="Link to this heading">#</a></h3>
+<span id="deepseek-v41-dspark-context-kv"></span><h3>DeepSeek-V4.1 DSpark context KV<a class="headerlink" href="#deepseek-v4-1-dspark-context-kv" title="Link to this heading">#</a></h3>
 <p>For ordinary native KV transfer, enable the same DSpark configuration on both
 context and generation workers, with KV cache manager V2 and the Python/NIXL
 transceiver:</p>
@@ -1183,7 +1293,7 @@ worker. After correcting the context configuration, a new request revalidates
 the native handshake once the generation worker’s cached rejection expires.</p>
 </section>
 <section id="deepseek-v4-1-context-decoder-weights">
-<h3>DeepSeek-V4.1 context decoder weights<a class="headerlink" href="#deepseek-v4-1-context-decoder-weights" title="Link to this heading">#</a></h3>
+<span id="deepseek-v41-context-decoder-weights"></span><h3>DeepSeek-V4.1 context decoder weights<a class="headerlink" href="#deepseek-v4-1-context-decoder-weights" title="Link to this heading">#</a></h3>
 <p>Set <code class="docutils literal notranslate"><span class="pre">bounded_replay_on_generation:</span> <span class="pre">true</span></code> at the top level of the
 disaggregated serving YAML. The orchestrator passes it to both workers;
 <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">serve</span> <span class="pre">...</span> <span class="pre">--server_role</span> <span class="pre">context</span></code> then omits decoder weights on the
@@ -1347,7 +1457,7 @@ drafters, KV cache manager V1, or a cache transceiver runtime other than
 <section id="environment-variables">
 <h2>Environment Variables<a class="headerlink" href="#environment-variables" title="Link to this heading">#</a></h2>
 <p>TRT-LLM uses some environment variables to control the behavior of disaggregated service.</p>
-<ul class="simple">
+<ul>
 <li><p><code class="docutils literal notranslate"><span class="pre">TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">0</span></code> (off). Set it to <code class="docutils literal notranslate"><span class="pre">1</span></code> to skip unused
 prompt IDs when a disaggregated Helix generation worker broadcasts requests across ranks.
 The frontend still sends the full prompt to rank zero.
@@ -1359,6 +1469,20 @@ Each prompt ID occupies four bytes. The default is <code class="docutils literal
 Set it to <code class="docutils literal notranslate"><span class="pre">0</span></code> to include all eligible nonempty prompts.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT</span></code>: Set to <code class="docutils literal notranslate"><span class="pre">1</span></code> to request <a class="reference internal" href="#kv-transfer-lifecycle-enforcement-pact">PACT protection</a> for a supported Python/NIXL profile. Unset or <code class="docutils literal notranslate"><span class="pre">0</span></code> leaves context-first protection off; the existing FP4 bridge opt-in remains supported as described above. This setting is fixed at executor startup and does not release outstanding ownership claims.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP</span></code>: If set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, the generation worker will not overlap KV cache transfer with model inference. The default value is <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">0</span></code>. Only <code class="docutils literal notranslate"><span class="pre">1</span></code> enables it.
+Dedicated context workers can skip generation admission, receive and cancellation collectives.
+The executor rejects each generation-only request before scheduling. Other requests continue.
+Use identical settings on every rank. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_ROLE=context</span></code> on each executor rank.
+This role also activates other context-worker behavior. For MPI workers, set both variables in the worker configuration.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">context_servers</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">env_overrides</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">TRTLLM_DISAGG_ROLE</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">context</span>
+<span class="w">    </span><span class="nt">TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC</span><span class="p">:</span><span class="w"> </span><span class="s">"1"</span>
+</pre></div>
+</div>
+<p>If you already use top-level <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code>, move the shared settings into both server sections.
+Leave this switch off for workers that serve both request types.</p>
+</li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE</span></code>: Gen-only benchmark fill gate on the generation worker. <code class="docutils literal notranslate"><span class="pre">0</span></code>
 (default) disables it; a scalar <code class="docutils literal notranslate"><span class="pre">C</span></code> holds decoding once, until <code class="docutils literal notranslate"><span class="pre">C</span></code> requests are admitted and their
 KV transfers are complete. The first decode batch can still be partial. A schedule <code class="docutils literal notranslate"><span class="pre">C1,C2,...</span></code>
@@ -1371,8 +1495,16 @@ worker shifts later stages, and a stage left short of its fill target ends the w
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC</span></code>. A schedule requires <code class="docutils literal notranslate"><span class="pre">n=1</span></code> requests and one generation
 worker without pipeline parallelism; attention DP and context parallelism are untested. Stage
 transitions are logged as <code class="docutils literal notranslate"><span class="pre">[BENCH-STAGE]</span></code>. Under Slurm, set it inside the container (<code class="docutils literal notranslate"><span class="pre">env</span> <span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE=64,128</span> <span class="pre">...</span></code>); <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--export</span></code> splits comma-separated values.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_GPU_KEEPALIVE</span></code>: If set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, a generation worker that is waiting at the benchmark fill gate (<code class="docutils literal notranslate"><span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE</span></code>) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_SHM_POSTPROC_RELAY</span></code>: Opt-in Rank-0 shared-memory relay subprocess for local postprocess workers in the MPI/IPC <code class="docutils literal notranslate"><span class="pre">worker_main</span></code> path (<code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">&lt;=</span> <span class="pre">num_postprocess_workers</span> <span class="pre">&lt;=</span> <span class="pre">64</span></code>, Linux only). Accepts <code class="docutils literal notranslate"><span class="pre">1</span></code>/<code class="docutils literal notranslate"><span class="pre">true</span></code>/<code class="docutils literal notranslate"><span class="pre">on</span></code>/<code class="docutils literal notranslate"><span class="pre">yes</span></code> and <code class="docutils literal notranslate"><span class="pre">0</span></code>/<code class="docutils literal notranslate"><span class="pre">false</span></code>/<code class="docutils literal notranslate"><span class="pre">off</span></code>/<code class="docutils literal notranslate"><span class="pre">no</span></code> (raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> for unrecognized values on the MPI/IPC <code class="docutils literal notranslate"><span class="pre">worker_main</span></code> path); defaults to <code class="docutils literal notranslate"><span class="pre">0</span></code> (off), keeping <code class="docutils literal notranslate"><span class="pre">FusedIpcQueue</span></code> unchanged with no extra subprocess or <code class="docutils literal notranslate"><span class="pre">/dev/shm</span></code> usage. Ignored with a warning (including unrecognized values) on RPC/Ray workers, and inactive with a warning when <code class="docutils literal notranslate"><span class="pre">TLLM_ENGINE_PROTO_MODE</span></code> is not <code class="docutils literal notranslate"><span class="pre">off</span></code> (frontend postprocessing).</p>
+<ul class="simple">
+<li><p><strong>Container <code class="docutils literal notranslate"><span class="pre">/dev/shm</span></code> sizing</strong>: The ring plus a 4 KiB header is preallocated in <code class="docutils literal notranslate"><span class="pre">/dev/shm</span></code> via <code class="docutils literal notranslate"><span class="pre">posix_fallocate</span></code>. The relay child unlinks the name immediately after attaching (with Rank 0 also unlinking after the startup handshake as a fallback), leaving only a brief startup window before child attach where killing the entire job can leave a named segment behind on persistent <code class="docutils literal notranslate"><span class="pre">/dev/shm</span></code>. Because the default 64 MiB ring plus header exceeds Docker’s and Kubernetes’ default 64 MiB <code class="docutils literal notranslate"><span class="pre">/dev/shm</span></code>, run with <code class="docutils literal notranslate"><span class="pre">--ipc=host</span></code> or <code class="docutils literal notranslate"><span class="pre">--shm-size</span></code> with headroom (for example <code class="docutils literal notranslate"><span class="pre">--shm-size=128m</span></code>); otherwise initialization logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">FusedIpcQueue</span></code>.</p></li>
+<li><p><strong>Frame size and timeout limits</strong>: Only with the relay enabled, a single serialized response larger than <code class="docutils literal notranslate"><span class="pre">capacity</span> <span class="pre">-</span> <span class="pre">56</span></code> bytes fails that request with an <code class="docutils literal notranslate"><span class="pre">ErrorResponse</span></code> (increase <code class="docutils literal notranslate"><span class="pre">TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB</span></code> if large logprobs or payloads hit this limit). Ring pushes use a fixed 5 s timeout (not configurable); a push timeout is fatal, failing all in-flight requests and recording a sticky fatal error on the executor (the worker exits when the next request arrives, and health remains green until then).</p></li>
+<li><p><strong>Fault isolation scope</strong>: Each postprocess worker runs in its own single-worker pool so a crashed or exited worker, or a transport-level send stall/disconnect after the worker’s first accepted delivery, isolates only that lane and routes new requests to the remaining healthy lanes (if all lanes fault, the executor stops). A <code class="docutils literal notranslate"><span class="pre">PostprocWorker</span></code> that remains alive with a blocked Python loop is not detected because its receive socket uses an unbounded libzmq receive queue (<code class="docutils literal notranslate"><span class="pre">HWM=0</span></code>, matching <code class="docutils literal notranslate"><span class="pre">FusedIpcQueue</span></code>), and final responses already handed to a worker beyond the 256-entry per-lane recovery window before a crash may receive no <code class="docutils literal notranslate"><span class="pre">ErrorResponse</span></code> (also matching <code class="docutils literal notranslate"><span class="pre">FusedIpcQueue</span></code>).</p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB</span></code>: Size in MiB of the POSIX <code class="docutils literal notranslate"><span class="pre">/dev/shm</span></code> ring when <code class="docutils literal notranslate"><span class="pre">TRTLLM_SHM_POSTPROC_RELAY=1</span></code> is enabled. Defaults to <code class="docutils literal notranslate"><span class="pre">64</span></code> (valid integer range <code class="docutils literal notranslate"><span class="pre">1</span></code>–<code class="docutils literal notranslate"><span class="pre">2048</span></code>).</p></li>
 </ul>
 <p>There are some other useful environment variables that may help when encountering failures or performance issues.</p>
 <ul class="simple">
@@ -1435,7 +1567,7 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.</
 <section id="general-faqs">
 <h3>General FAQs<a class="headerlink" href="#general-faqs" title="Link to this heading">#</a></h3>
 <p><em>Q. What are the limitations of disaggregated serving in TRT-LLM?</em></p>
-<p>A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache.</p>
+<p>A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ. TensorRT LLM handles the heterogeneity of the KV cache. Both phases of a request must use the same <code class="docutils literal notranslate"><span class="pre">schedule_style</span></code>. The Python transceiver refuses either mismatched pairing. An unset <code class="docutils literal notranslate"><span class="pre">schedule_style</span></code> counts as <code class="docutils literal notranslate"><span class="pre">context_first</span></code>. On a refusal it writes no KV and fails the transfer and the generation request.</p>
 <p><em>Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?</em></p>
 <p>A. Yes, but it’s not recommended. TRT-LLM does not implement optimal scheduling for the case where the instance handles mixed context-only requests and generation-only requests. It’s better to run context-only requests and generation-only requests on sets of servers.</p>
 <p><em>Q. Does disaggregated serving in TRT-LLM support multi-gpu and multi-node?</em></p>
@@ -1671,6 +1803,7 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#example-external-coordinator">Example: external coordinator</a></li>
 </ul>
 </li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-v4-1-host-engram-sharing">DeepSeek-V4.1 host Engram sharing</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-v4-1-dspark-context-kv">DeepSeek-V4.1 DSpark context KV</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-v4-1-context-decoder-weights">DeepSeek-V4.1 context decoder weights</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#video-fast-seek">Video fast seek</a></li>
@@ -1781,9 +1914,9 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

@@ -106,7 +106,9 @@ after the `<nemo:img>` placeholder.
 The processor uses [OpenCV](#optional-dependencies) to resize images and video frames,
 so image requests for this model need that package too.
 
-For video, checkpoints with a single-frame video processor (`video_temporal_patch_size == 1`) support the chat template with a video content item.
+For video, checkpoints that set `video_temporal_patch_size` in `config.json` support the chat template with a video content item.
+When this value `T` is greater than 1, the model packs `T` consecutive frames into one tubelet (repeating the last frame if the final tubelet is incomplete), and each tubelet uses one frame's visual tokens.
+A checkpoint with `T > 1` must contain `model.video_patch_conv.weight` and must not set `separate_video_embedder` to `false`.
 When decoding video files or paths without caller-supplied sampling overrides, TensorRT-LLM samples video frames uniformly (by default, 2 FPS and up to 64 frames).
 The model adds timestamps from the source frame indices to the prompt. Set
 `multimodal_config.video_pruning_rate` to `0.0` to keep all visual tokens or

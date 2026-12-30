@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/kvcache';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -549,9 +548,11 @@
 <li class="toctree-l1"><a class="reference internal" href="multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -564,6 +565,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -743,7 +745,7 @@
 <p>TensorRT LLM takes advantage of layers with limited attention window size in order to reduce computations and memory usage. Blocks that leave the attention window are freed and placed on the radix search tree so they can be reused.</p>
 </section>
 <section id="mqa-gqa">
-<h2>MQA / GQA<a class="headerlink" href="#mqa-gqa" title="Link to this heading">#</a></h2>
+<span id="mqa--gqa"></span><h2>MQA / GQA<a class="headerlink" href="#mqa-gqa" title="Link to this heading">#</a></h2>
 <p>TensorRT LLM takes advantage of grouped query attention in order to save memory. KV cache will create blocks with only enough space to store state for the discrete query head groups. For MHA, there is one group per head, for MQA there is a single group for all the heads. GQA strikes a balance between these two.</p>
 </section>
 <section id="controlling-kv-cache-behavior">
@@ -759,7 +761,7 @@
 <p>Property <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code> is a ratio &gt; 0 and &lt; 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> is also set, KV cache will determine how much memory is needed to hold <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> and will allocate the lesser of <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> and <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code>.</p>
 </section>
 <section id="enable-disable-cross-request-reuse">
-<h3>Enable/Disable Cross Request Reuse<a class="headerlink" href="#enable-disable-cross-request-reuse" title="Link to this heading">#</a></h3>
+<span id="enabledisable-cross-request-reuse"></span><h3>Enable/Disable Cross Request Reuse<a class="headerlink" href="#enable-disable-cross-request-reuse" title="Link to this heading">#</a></h3>
 <p>Block reuse across requests is enabled by default, but can be disabled by setting <code class="docutils literal notranslate"><span class="pre">enable_block_reuse</span></code> to False.</p>
 <p><code class="docutils literal notranslate"><span class="pre">scheduler_config.enable_prefix_aware_scheduling</span></code> controls only scheduler-side use of prefix-reuse estimates. When it is
 <code class="docutils literal notranslate"><span class="pre">True</span></code> (the default), schedulers can use estimated reusable KV tokens to defer duplicate first-chunk context requests and
@@ -1145,11 +1147,11 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
 </section>
 <section id="deepseek-v4-1-swa-cache-dtype">
-<h3>DeepSeek v4.1 SWA Cache Dtype<a class="headerlink" href="#deepseek-v4-1-swa-cache-dtype" title="Link to this heading">#</a></h3>
+<span id="deepseek-v41-swa-cache-dtype"></span><h3>DeepSeek v4.1 SWA Cache Dtype<a class="headerlink" href="#deepseek-v4-1-swa-cache-dtype" title="Link to this heading">#</a></h3>
 <p>DeepSeek v4.1 CSA2 selects persistent sliding-window attention (SWA) storage from
 <code class="docutils literal notranslate"><span class="pre">KvCacheConfig.dtype</span></code>. With explicit <code class="docutils literal notranslate"><span class="pre">fp8</span></code>, each 512-dimensional SWA row contains
 512 E4M3 bytes at one process-wide power-of-two scale (unit by default;
@@ -1170,6 +1172,12 @@ storage scale: a peer with another <code class="docutils literal notranslate"><s
 <p>Before a block is evicted from GPU memory, it can optionally be offloaded to host (CPU) memory. The block remains reusable until it is evicted from host memory. When an offloaded block is reused, it is first copied back into GPU memory. Offloading is controlled with property <code class="docutils literal notranslate"><span class="pre">host_cache_size</span></code> which specifies how much host memory (in bytes) should be allocated for offloading. The default is 0.</p>
 <p>When offloading is enabled, <code class="docutils literal notranslate"><span class="pre">KvCacheConfig.cold_tier_offload_min_priority</span></code> controls which unreferenced blocks can be offloaded. Blocks below the threshold are discarded from GPU memory; blocks at or above it can move to a cold tier. The default threshold is 30. The old name, <code class="docutils literal notranslate"><span class="pre">secondary_offload_min_priority</span></code>, remains accepted as a deprecated alias.</p>
 <p>With the V2 KV cache manager, <code class="docutils literal notranslate"><span class="pre">host_cache_bind_to_gpu_numa_node:</span> <span class="pre">true</span></code> (prototype) allocates the host tier only on the GPU’s host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.</p>
+<p>The V2 KV cache manager also automatically enables internal block-granular deferred decode resize on eligible GPU-only configurations (<code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> and opted-in subclasses such as <code class="docutils literal notranslate"><span class="pre">CSA2CacheManager</span></code>, non-draft, <code class="docutils literal notranslate"><span class="pre">max_beam_width</span> <span class="pre">==</span> <span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">false</span></code>, no cache tier below GPU, <code class="docutils literal notranslate"><span class="pre">enable_kv_pool_rebalance:</span> <span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_swa_scratch_reuse:</span> <span class="pre">false</span></code>, and without KV sharing, helix CP, connectors, sparse offload, history-managing KV compression, or fresh-page fill), rounding decode capacity growth to block boundaries and deferring per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary.</p>
+<p>In addition, V2 provides opt-in (default-off, prototype) <code class="docutils literal notranslate"><span class="pre">KvCacheConfig</span></code> options for remote donation selection and disaggregated admission preallocation:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">remote_cache_config.donor.ranks</span></code> (default <code class="docutils literal notranslate"><span class="pre">None</span></code>, prototype): restricts remote KV cache donation to the listed per-server MPI ranks (<code class="docutils literal notranslate"><span class="pre">mapping.rank</span></code>), skips donation on unlisted ranks, and adjusts automatic host-tier sizing to subtract only donating co-located ranks. When using <code class="docutils literal notranslate"><span class="pre">remote_cache_config.level.expected.num_donors</span></code>, set it to the count of donating ranks across all servers so capacity rendezvous does not wait on skipped ranks.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">disagg_gen_prealloc_tokens</span></code> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>, prototype): preallocates extra tokens on disaggregated generation admission, consumes that credit across early decode steps (returning speculative <code class="docutils literal notranslate"><span class="pre">rewind_len</span></code> back to credit rather than shrinking preallocated blocks), falls back to the base target under tight GPU memory, and reclaims unused preallocated blocks on demand if another active or resuming request needs GPU pages or resume headroom. It is ignored with a one-time warning on generation workers when <code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">true</span></code> (the default), <code class="docutils literal notranslate"><span class="pre">pipeline_parallel_size</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>, draft managers, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV cache compression such as TriAttention, or a custom <code class="docutils literal notranslate"><span class="pre">prepare_disagg_gen_init</span></code> admission gate such as Kimi K3.1’s decode headroom gate is active.</p></li>
+</ul>
 <p>Here is an <a class="reference download internal" download="" href="../_downloads/289baa7eb9a76c4944f3e2800f51f4c4/llm_kv_cache_offloading.py"><span class="xref download myst">example</span></a> to show how to enable host offloading.</p>
 </section>
 <section id="offloading-to-disk-kv-cache-manager-v2">
@@ -1312,11 +1320,18 @@ free on each node, and is published short when it does not fit; with
 <code class="docutils literal notranslate"><span class="pre">compact_host_memory:</span> <span class="pre">true</span></code> a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to <code class="docutils literal notranslate"><span class="pre">transfer_timeout_s</span></code>), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller’s stream. The cost of the NIXL wait
-on decode step time has not been measured.</p>
+transport.</p>
+<p>With the default lossless codec, TensorRT LLM copies KV pages directly between
+the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
+copies on the migration stream. It submits individual copies on legacy streams
+or if CUDA reports an unsupported operation or an invalid batch.</p>
+<p>Custom codecs use a pinned host staging buffer for encoding and decoding.
+Transfers between different fabric clients use this buffer to isolate read and
+write failures. The <code class="docutils literal notranslate"><span class="pre">staging_buffer_size</span></code> setting applies only when the manager
+allocates a staging buffer.</p>
+<p>NIXL transfers also use the staging buffer. In synchronous mode, the scheduling
+thread waits for each NIXL batch for up to <code class="docutils literal notranslate"><span class="pre">transfer_timeout_s</span></code>.
+This wait adds to the eviction time under host memory pressure.</p>
 <p><strong>Sizing.</strong> The donors’ published memory must cover the claims. A claimant splits
 <code class="docutils literal notranslate"><span class="pre">level.size</span></code> across layer groups (by the hot tier’s split, or <code class="docutils literal notranslate"><span class="pre">level.pool_ratio</span></code>)
 and rounds each up to whole chunks, so it can claim slightly more than
@@ -1829,9 +1844,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

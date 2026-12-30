@@ -46,7 +46,7 @@
 
 
     <script src="../../../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../../../_static/copybutton.js?v=65e89d2a"></script>
@@ -55,7 +55,6 @@
     <script>let toggleHintHide = 'Click to hide';</script>
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../../../_static/togglebutton.js?v=b8b12719"></script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.12.1/dist/mermaid.esm.min.mjs";
 
@@ -419,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8" />
+  <meta name="docsearch:version" content="1.4.0rc9" />
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -900,9 +899,11 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/watermarking.html">Text Watermarking</a></li>
@@ -915,6 +916,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1073,6 +1075,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">traceback</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">weakref</span>
@@ -1095,7 +1098,8 @@ window.runMermaid = runMermaid;</script>
                                   <span class="n">reduce_prompt_logprobs</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...executor.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">EngineDeadError</span><span class="p">,</span> <span class="n">ErrorResponse</span><span class="p">,</span> <span class="n">ResponseWrapper</span><span class="p">,</span>
                                <span class="n">_build_perf_metrics_dict</span><span class="p">,</span> <span class="n">get_metrics_dict</span><span class="p">,</span>
-                               <span class="n">has_event_loop</span><span class="p">,</span> <span class="n">is_llm_response</span><span class="p">)</span>
+                               <span class="n">has_event_loop</span><span class="p">,</span> <span class="n">is_llm_response</span><span class="p">,</span>
+                               <span class="n">is_wrapped_result</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...logger</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...metrics</span><span class="w"> </span><span class="kn">import</span> <span class="n">MetricNames</span><span class="p">,</span> <span class="n">RequestEventTiming</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...metrics.perf</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">FINISH_REASON_LABEL</span><span class="p">,</span> <span class="n">PerfMetricsCollector</span><span class="p">,</span>
@@ -1120,6 +1124,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">...executor.request</span><span class="w"> </span><span class="kn">import</span> <span class="n">GenerationRequest</span><span class="p">,</span> <span class="n">PostprocParams</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">...executor.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">RawResponse</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">.executor</span><span class="w"> </span><span class="kn">import</span> <span class="n">GenerationExecutor</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">.postproc_worker</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostprocWorker</span>
 
@@ -1312,6 +1317,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">GenerationResultBase</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""This holds the core logic of the GenerationResult class."""</span>
+
+    <span class="n">_multimodal_hashes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
                  <span class="nb">id</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
@@ -1776,7 +1783,7 @@ window.runMermaid = runMermaid;</script>
                       <span class="n">color</span><span class="o">=</span><span class="s2">"red"</span><span class="p">,</span>
                       <span class="n">category</span><span class="o">=</span><span class="s2">"GenerationResultBase"</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_handle_response</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
-                         <span class="n">response</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="s2">"PostprocWorker.Output"</span><span class="p">,</span> <span class="n">tllm</span><span class="o">.</span><span class="n">Response</span><span class="p">,</span>
+                         <span class="n">response</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="s2">"PostprocWorker.Output"</span><span class="p">,</span> <span class="s2">"RawResponse"</span><span class="p">,</span>
                                          <span class="n">ResponseWrapper</span><span class="p">,</span> <span class="n">ErrorResponse</span><span class="p">]):</span>
 <span class="w">        </span><span class="sd">"""Update outputs, completion state, and handoff metadata from a response.</span>
 
@@ -1801,32 +1808,47 @@ window.runMermaid = runMermaid;</script>
                                                <span class="mi">0</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">ctx_first_begin</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">response</span><span class="p">,</span> <span class="s1">'ctx_first_begin'</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">ctx_num_chunks</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">response</span><span class="p">,</span> <span class="s1">'ctx_num_chunks'</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+            <span class="n">target_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="p">,</span> <span class="n">PostprocWorker</span><span class="o">.</span><span class="n">SequenceOutputs</span><span class="p">):</span>
-                <span class="k">for</span> <span class="n">seq_idx</span><span class="p">,</span> <span class="n">output</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="o">.</span><span class="n">outputs</span><span class="p">):</span>
-                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">output</span><span class="p">,</span> <span class="n">PostprocWorker</span><span class="o">.</span><span class="n">CompletionDelta</span><span class="p">):</span>
-                        <span class="n">_apply_completion_delta</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="n">seq_idx</span><span class="p">],</span> <span class="n">output</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">seq_idx</span><span class="p">,</span> <span class="n">seq_output</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="o">.</span><span class="n">outputs</span><span class="p">):</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">seq_output</span><span class="p">,</span> <span class="n">PostprocWorker</span><span class="o">.</span><span class="n">CompletionDelta</span><span class="p">):</span>
+                        <span class="n">_apply_completion_delta</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="n">seq_idx</span><span class="p">],</span>
+                                                <span class="n">seq_output</span><span class="p">)</span>
                     <span class="k">else</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="n">seq_idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">output</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="n">seq_idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">seq_output</span>
+                <span class="n">active_idx</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="o">.</span><span class="n">active_index</span>
+                <span class="n">target_output</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="n">active_idx</span><span class="p">]</span>
+                                 <span class="k">if</span> <span class="mi">0</span> <span class="o">&lt;=</span> <span class="n">active_idx</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">)</span> <span class="k">else</span>
+                                 <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
             <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="p">,</span> <span class="n">PostprocWorker</span><span class="o">.</span><span class="n">CompletionDelta</span><span class="p">):</span>
                 <span class="n">_apply_completion_delta</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="p">)</span>
+                <span class="n">target_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
             <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="p">,</span> <span class="n">CompletionOutput</span><span class="p">):</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">res</span>
+                <span class="n">seq_output</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">res</span>
+                <span class="n">seq_idx</span> <span class="o">=</span> <span class="n">seq_output</span><span class="o">.</span><span class="n">index</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">postproc_params</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="mi">0</span>
+                <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">sibling</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">):</span>
+                    <span class="k">if</span> <span class="n">idx</span> <span class="o">!=</span> <span class="n">seq_idx</span><span class="p">:</span>
+                        <span class="n">sibling</span><span class="o">.</span><span class="n">_last_token_ids_len</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">sibling</span><span class="o">.</span><span class="n">token_ids</span><span class="p">)</span>
+                        <span class="n">sibling</span><span class="o">.</span><span class="n">_last_logprobs_len</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">sibling</span><span class="o">.</span><span class="n">logprobs</span><span class="p">)</span>
+                        <span class="n">sibling</span><span class="o">.</span><span class="n">_last_text_len</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">sibling</span><span class="o">.</span><span class="n">text</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="n">seq_idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">seq_output</span>
+                <span class="n">target_output</span> <span class="o">=</span> <span class="n">seq_output</span>
             <span class="k">else</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">_postprocess_result</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">res</span>
+                <span class="n">target_output</span><span class="o">.</span><span class="n">_postprocess_result</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">res</span>
 
             <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">response</span><span class="p">,</span> <span class="s1">'context_logits'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_context_logits</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">context_logits</span>
 
-            <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span>
-                <span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">request_perf_metrics</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">request_perf_metrics</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">disaggregated_params</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="p">,</span> <span class="n">PostprocWorker</span><span class="o">.</span><span class="n">SequenceOutputs</span><span class="p">):</span>
+                <span class="n">target_output</span><span class="o">.</span><span class="n">request_perf_metrics</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">request_perf_metrics</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">target_output</span><span class="o">.</span><span class="n">disaggregated_params</span><span class="p">:</span>
                 <span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">disaggregated_params</span>
 
                 <span class="c1"># Generation only response has no disaggregated_params attached</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="n">disaggregated_params</span><span class="p">:</span>
                     <span class="n">disaggregated_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">disaggregated_params</span>
 
-                <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">disaggregated_params</span>
+                <span class="n">target_output</span><span class="o">.</span><span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">disaggregated_params</span>
 
             <span class="k">if</span> <span class="n">response</span><span class="o">.</span><span class="n">metrics</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">metrics_dict</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">metrics</span><span class="p">)</span>
@@ -1856,7 +1878,7 @@ window.runMermaid = runMermaid;</script>
                         <span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">token_ids</span> <span class="o">=</span> <span class="p">[</span>
                             <span class="o">-</span><span class="mi">1</span>
                         <span class="p">]</span> <span class="o">*</span> <span class="n">response</span><span class="o">.</span><span class="n">num_generated_tokens</span>  <span class="c1"># placeholder for tracing token_ids.length</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">do_tracing</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">req_perf_metrics_dict</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">do_tracing</span><span class="p">(</span><span class="n">target_output</span><span class="p">,</span> <span class="n">req_perf_metrics_dict</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="n">response</span><span class="o">.</span><span class="n">abort_sent</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_aborted</span> <span class="o">=</span> <span class="kc">True</span>
@@ -1873,7 +1895,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">return</span>  <span class="c1"># Never fall through to response.result</span>
 
             <span class="n">response_result</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">result</span>
-            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"_result"</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span>
+            <span class="k">if</span> <span class="n">is_wrapped_result</span><span class="p">(</span><span class="n">response_result</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span>
                     <span class="n">response_result</span><span class="o">.</span><span class="n">_result</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">):</span>
                 <span class="n">response_result</span><span class="o">.</span><span class="n">deserialize</span><span class="p">()</span>
 
@@ -1908,7 +1930,9 @@ window.runMermaid = runMermaid;</script>
                     <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="ow">or</span> <span class="n">DisaggregatedParams</span><span class="p">(),</span>
                     <span class="n">ctx_usage</span><span class="o">=</span><span class="n">ctx_usage</span><span class="p">,</span>
                 <span class="p">)</span>
-            <span class="k">if</span> <span class="n">context_phase_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">context_phase_params</span><span class="p">,</span> <span class="n">DisaggregatedParams</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="o">=</span> <span class="n">context_phase_params</span>
+            <span class="k">elif</span> <span class="n">context_phase_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">existing_disagg_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">disaggregated_params</span>
                 <span class="n">remote_tail_start</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span>
                                             <span class="s2">"remote_tail_start"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
@@ -1970,7 +1994,8 @@ window.runMermaid = runMermaid;</script>
             <span class="c1"># For context_only responses, carry the first gen token's</span>
             <span class="c1"># logprobs and generation logits so the generation_only side</span>
             <span class="c1"># can prepend them.</span>
-            <span class="k">if</span> <span class="p">(</span><span class="n">context_phase_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">context_phase_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span>
+                    <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">context_phase_params</span><span class="p">,</span> <span class="n">DisaggregatedParams</span><span class="p">)</span>
                     <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
                     <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">remote_tail_start</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">):</span>
                 <span class="n">first_gen_lp</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"first_gen_log_probs"</span><span class="p">,</span>
@@ -2019,7 +2044,8 @@ window.runMermaid = runMermaid;</script>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="n">response_result</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span><span class="p">)</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span> <span class="o">=</span> <span class="p">(</span>
-                    <span class="n">response_result</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span><span class="p">)</span>
+                    <span class="nb">getattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"mrope_position_deltas_handle"</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">))</span>
 
             <span class="c1"># Processing background errors here ASAF during generation.</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_background_error_handler</span> <span class="ow">and</span> <span class="p">(</span>
@@ -2316,7 +2342,10 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">abort</span><span class="p">()</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_handle_response</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">response</span><span class="p">:</span> <span class="s2">"GenerationExecutor.Response"</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_handle_response</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">response</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="s2">"PostprocWorker.Output"</span><span class="p">,</span> <span class="s2">"RawResponse"</span><span class="p">,</span>
+                              <span class="n">ResponseWrapper</span><span class="p">,</span> <span class="n">ErrorResponse</span><span class="p">]</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">raw_response</span> <span class="o">=</span> <span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">_response</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span>
             <span class="n">response</span><span class="p">,</span> <span class="n">ResponseWrapper</span><span class="p">)</span> <span class="k">else</span> <span class="n">response</span><span class="p">)</span>
         <span class="k">try</span><span class="p">:</span>
@@ -2539,6 +2568,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        executor (GenerationExecutor, optional): The executor that created this result. Defaults to None.</span>
 <span class="sd">    """</span>
 
+    <span class="n">_cached_prompt_logprobs</span><span class="p">:</span> <span class="n">TokenLogprobs</span> <span class="o">|</span> <span class="n">SimpleTokenLogprobs</span> <span class="o">|</span> <span class="kc">None</span>
+
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">generation_request</span><span class="p">:</span> <span class="s2">"GenerationRequest"</span><span class="p">,</span>
@@ -2563,6 +2594,7 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># for aborting the request</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_executor</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">weakref</span><span class="o">.</span><span class="n">ReferenceType</span><span class="p">[</span>
             <span class="s2">"GenerationExecutor"</span><span class="p">]]</span> <span class="o">=</span> <span class="n">weakref</span><span class="o">.</span><span class="n">ref</span><span class="p">(</span><span class="n">executor</span><span class="p">)</span> <span class="k">if</span> <span class="n">executor</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_postproc_terminal_published</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
 
         <span class="n">mm_input</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
             <span class="nb">getattr</span><span class="p">(</span><span class="n">generation_request</span><span class="p">,</span> <span class="s2">"multimodal_params"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
@@ -2886,9 +2918,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 27, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/dd6025c">dd6025c</a>.</p>
   
 </div></div>
       

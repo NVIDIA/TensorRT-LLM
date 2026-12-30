@@ -178,8 +178,8 @@ Conditioning references are supplied through the typed fields `image_reference`,
 
 | `format` | Content | Notes |
 |---|---|---|
-| `path` | A local file readable by the coordinator process | Bare path or `file://` URI. Over HTTP, only a regular file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`, of at most 200 MiB, and at most 512 MiB across the `path` references of one request; send a larger file as a multipart upload. |
-| `url` | An `http(s)` URL | Fetched on the coordinator through the SSRF-guarded loader. |
+| `path` | A local file readable by the coordinator process | Bare path or `file://` URI. Over HTTP, only a regular file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`. Video routes allow up to 200 MiB per file and 512 MiB across the `path` references of one request; send a larger file as a multipart upload. `/v1/images/edits` caps every input form (multipart upload, `path`, and `base64`) at 16 images, 50 MiB per image, and 256 MiB total. |
+| `url` | An `http(s)` URL | Fetched on the coordinator through the SSRF-guarded loader. Accepted on video routes; `/v1/images/edits` rejects `format="url"` with HTTP 400. |
 | `base64` | Base64 text | A `data:` URI is also accepted. |
 | `bytes` | Raw `bytes` | Python API only. |
 
@@ -413,6 +413,24 @@ pipeline_config:
   enable_fp8_block_fusions: true
 ```
 
+### Fused GEMM + All-Reduce (SM90)
+
+With tensor parallelism, `TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED=1` runs eligible row-parallel projections as one GEMM kernel that also all-reduces the output. The kernel needs SM90 GPUs with NVLink SHARP (NVLS) multicast support. The variable defaults to `0`. Set the same value on every rank.
+
+A projection is eligible when all of these conditions are true:
+
+- The output dtype is BF16 or FP16. The weights are unquantized, `FP8_BLOCK_SCALES` (BF16 output only) or `FP8_PER_CHANNEL_PER_TOKEN`.
+- The TP size is 2 to 8. Token-sharded TP (`tp_layout: token_sharded`) and layers with a custom shard layout do not use the fusion.
+- The output width is a multiple of 64. The input width of each rank is a multiple of 128, or of 16 for `FP8_PER_CHANNEL_PER_TOKEN`.
+
+The pipeline binds each eligible projection to NVLS buffers when it loads the model. Projections with the same output width, output dtype and weight format share a binding. Each GPU holds a maximum of 16 bindings. Each binding reserves an output buffer of `TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE` bytes. The default and minimum size is 128 MiB. At a TP size of 2, each binding also reserves a staging buffer of about the same size.
+
+Projections that are not eligible run the regular GEMM and then an all-reduce. This fallback also applies in these cases:
+
+- At load, no binding is free, the memory is not sufficient or NVLS is not supported.
+- The output of a call is larger than the output buffer.
+- An `FP8_PER_CHANNEL_PER_TOKEN` call has fewer than 128 rows (tokens).
+
 ### Quantized Attention
 
 In addition to linear-layer quantization, VisualGen exposes multiple backend-specific **quantized-attention** recipes that operate inside the attention kernel. They are configured through `AttentionConfig.quant_attention_config` and can be enabled independently with any linear layer configuration.  See [VisualGen Quantized Attention](../features/visualgen-quantized-attention.md) for the full recipe table, the V scale-granularity trade-off, and the block-scaled MXFP8 / NVFP4 recipes.
@@ -541,7 +559,7 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
       With the MiniMax-H3 BF16 configuration, the cross-host receive buffers reserve about 3.12 GiB per rank at Ulysses size 2, 1.56 GiB at size 4, and 0.78 GiB at size 8.
 
 - **Parallel VAE** (`parallel_vae_size: N`): Parallelizes the final VAE decode (constraint: `parallel_vae_size ≤ world_size`). WAN/Cosmos3 shard along a spatial axis; LTX-2, LTX-2.3, and MiniMax-H3 distribute independent tiles.
-- **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL` without DeCo-Attention, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
+- **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL`, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
     - **Attention2D** (`attn2d_size: [N, M]`): Shards the sequence axis across an `N × M` device mesh (CP degree = `N · M`; total SP degree = `N · M · ulysses_size`).
     - **Ring Attention** (`ring_size: N`): Shards the sequence axis across a 1D ring of `N` ranks, streaming K/V blocks (CP degree = `N`; total SP degree = `N · ulysses_size`; mutually exclusive with Attention2D).
 - **Tensor Parallelism** (`tp_size: N`): Splits attention heads and transformer MLPs across GPUs for faster compute and reduced memory usage.
