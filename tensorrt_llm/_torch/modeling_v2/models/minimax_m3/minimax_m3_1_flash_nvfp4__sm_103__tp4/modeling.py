@@ -78,7 +78,9 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
     MSA_REQUIRED_TOPK,
     msa_paged_kv,
 )
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8QuantizeRunner
+from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.moe_persistent_engine import new_state as _engine_state
@@ -152,6 +154,7 @@ from .ops.gemm.m3_mxfp8_gemm import m3_mxfp8_gemm
 from .ops.gemm.m3_mxfp8_linear import m3_mxfp8_linear
 from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from .ops.m3_router_gemv import m3_router_tc as _router_tc
+from .ops.moe.m3_front_topk import m3_front_topk
 from .ops.moe.m3_moe_engine import (
     ROUTED_SCALING,
     SHARED_ALPHA,
@@ -233,6 +236,9 @@ MOE_CUTE_FC2_ROWS = 16
 # cubin has this K tile.
 MOE_ENGINE_SPARE_SMS = 32
 MOE_ENGINE_FC2_TILE_K = 512
+# A finalized MoE call of this many rows up to the tensor-core router's takes its top-4 from `m3_front_topk`.
+# The trtllm-gen runner then takes it as `topk_ids` / `topk_weights`. Un-finalized calls keep their route.
+MOE_FRONT_TOPK_MIN_TOKENS = 16
 # Up to this many query rows the Q8KV4 select releases the sparse decode after it right after its own grid wait (the
 # decode reads the table after its own wait); wider steps keep the trigger at the select's exit.
 SELECT_RELEASE_MAX_ROWS = 16
@@ -329,6 +335,12 @@ ROUTER_TC = RowRange(
     m3_router_tc,
     _spec_rows("m"),
 )
+MOE_FRONT_TOPK = RowRange(
+    "m3_front_topk",
+    _rows(MOE_FRONT_TOPK_MIN_TOKENS, ROUTER_TC_MAX_TOKENS),
+    m3_front_topk,
+    _spec_rows("m", pdl=True),
+)
 # The GEMV paths are keyed (projection (N, K), rows): each projection runs its own split-K / ring / MMA configuration,
 # so a row count is certified per projection.
 MX_GEMV = RowRange(
@@ -357,6 +369,7 @@ FAST_PATHS: Tuple[RowRange, ...] = (
     MC_FINALIZE,
     MOE_ENGINE,
     ROUTER_TC,
+    MOE_FRONT_TOPK,
     MX_GEMV,
     MX_GEMV_BF16,
     QKV_FOLD,
@@ -969,7 +982,8 @@ def _routed_experts(core, i: int, x, x_sf, router_logits, do_finalize: bool):
     the SwiGLU-OAI persistent engine serves (`decode_moe.minimax2_engine_serves`: 9..48 rows) runs routing, FC1,
     SwiGLU-OAI, NVFP4 and FC2 as the routing op plus one persistent launch; any other call runs the trtllm-gen runner
     (FC2 of up to `MOE_CUTE_FC2_ROWS` un-finalized rows on the CuTe DSL low-M kernel where it reproduces the
-    tactic's cubin).
+    tactic's cubin). A finalized call of `MOE_FRONT_TOPK` rows runs `_prerouted_experts`, except in the AutoTuner's
+    tuning pass.
     """
     moe = core.moe[i]
     if x_sf is None:
@@ -1010,6 +1024,8 @@ def _routed_experts(core, i: int, x, x_sf, router_logits, do_finalize: bool):
                 spare_sms=MOE_ENGINE_SPARE_SMS,
                 release_after_wait=False,
             )
+    elif MOE_FRONT_TOPK.covers(rows) and not AutoTuner.get().is_tuning_mode:
+        return _prerouted_experts(core, i, x, x_sf, router_logits)
     outs = torch.ops.trtllm.fp4_block_scale_moe_runner(
         router_logits,
         core.w[f"l{i}_router_bias"],
@@ -1043,6 +1059,56 @@ def _routed_experts(core, i: int, x, x_sf, router_logits, do_finalize: bool):
         cute_fc2_rows=0 if do_finalize else MOE_CUTE_FC2_ROWS,
     )
     return outs[0] if do_finalize else outs
+
+
+def _prerouted_experts(core, i: int, x, x_sf, router_logits):
+    """The finalized routed experts on the top-4 of `m3_front_topk`, whose contract asks for finite router logits.
+
+    The trtllm-gen runner takes that top-4 as `topk_ids` / `topk_weights` and runs the GEMM tactic that the
+    AutoTuner resolves for the same call with router logits. The tuner profiles only that logits call, because
+    `_routed_experts` keeps it during the tuning pass. The tactic is resolved on every call, as the runner op does.
+    """
+    moe = core.moe[i]
+    ids, wts = m3_front_topk(router_logits, core.w[f"l{i}_router_bias"], core.use_pdl)
+    inputs = [
+        router_logits,
+        core.w[f"l{i}_router_bias"],
+        x,
+        x_sf.view(torch.float8_e4m3fn),
+        core.w[f"l{i}_e_w31"],
+        core.w[f"l{i}_e_s31"].view(torch.float8_e4m3fn),
+        None,
+        moe.act_alpha,
+        moe.act_beta,
+        moe.act_clamp,
+        core.w[f"l{i}_e_w2"],
+        core.w[f"l{i}_e_s2"].view(torch.float8_e4m3fn),
+        None,
+        moe.fc31_scale_c,
+        moe.fc31_alpha,
+        moe.fc2_alpha,
+    ]
+    runner = FP4BlockScaleMoERunner(
+        core.num_experts,
+        core.top_k,
+        None,
+        None,
+        core.moe_inter,
+        0,
+        core.num_experts,
+        core.routed_scaling_factor,
+        ROUTING_MINIMAX2,
+        True,
+        ACT_SWIGLU,
+        tune_max_num_tokens=core.max_num_tokens,
+        use_dp=False,
+    )
+    # The runner op's AutoTuner key for the logits call: router logits in slot 0, no top-k tensors.
+    runner, tactic = AutoTuner.get().choose_one(
+        "trtllm::fp4_block_scale_moe_runner", [runner], runner.tuning_config, [*inputs, None, None]
+    )
+    tactic = [-1, -1] if tactic == -1 else tactic
+    return runner([None, None, *inputs[2:], wts, ids], tactic=tactic)[0]
 
 
 def _split_chunk(rows: int, num_chunks: int) -> List[int]:
