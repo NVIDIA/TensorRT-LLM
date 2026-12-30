@@ -10345,6 +10345,17 @@ class PyExecutor:
         # The next forward runs on host tokens, like the loop's first iteration.
         self.has_previous_draft_tokens = False
 
+    @contextmanager
+    def _gpu_wait_intake_window(self):
+        """Let the request-intake thread parse while this thread waits on the GPU."""
+        self._intake_window_started = time.monotonic()
+        self._intake_window.set()
+        try:
+            yield
+        finally:
+            if not self.is_shutdown:
+                self._intake_window.clear()
+
     @nvtx_range("_wait_for_late_schedule_point")
     def _wait_for_late_schedule_point(self, lead_ms: float) -> None:
         """Wait for the latest mark of the in-flight forward whose recent remaining GPU
@@ -10357,7 +10368,10 @@ class PyExecutor:
             if self._mark_left_ms.get(offset, 0.0) >= lead_ms
         ]
         offset = min(covering) if covering else max(marks.events)
-        marks.events[offset].synchronize()
+        event = marks.events[offset]
+        if not event.query():
+            with self._gpu_wait_intake_window():
+                event.synchronize()
 
     def _release_settled_context_sends(self) -> None:
         """Free the pages of the context sends that settled during the in-flight
@@ -11574,13 +11588,8 @@ class PyExecutor:
                 self._run_postlaunch_admission()
 
                 if self.previous_batch is not None and should_process_previous_batch:
-                    self._intake_window_started = time.monotonic()
-                    self._intake_window.set()
-                    try:
+                    with self._gpu_wait_intake_window():
                         self._commit_overlap_samples(self.previous_batch)
-                    finally:
-                        if not self.is_shutdown:
-                            self._intake_window.clear()
                     if late is not None:
                         self._fold_inflight_marks()
                     # Turning off speculative decoding when Acceptance Rate is low.
@@ -11835,13 +11844,8 @@ class PyExecutor:
         assert prev is not None
         requests = prev.scheduled_requests
         protected = {id(r) for r in current.context_requests}
-        self._intake_window_started = time.monotonic()
-        self._intake_window.set()
-        try:
+        with self._gpu_wait_intake_window():
             ok = self._apply_context_sample(prev.sample_state)
-        finally:
-            if not self.is_shutdown:
-                self._intake_window.clear()
         if ok:
             if self.speculation_gate is not None:
                 self._update_batch_acceptance_rate(

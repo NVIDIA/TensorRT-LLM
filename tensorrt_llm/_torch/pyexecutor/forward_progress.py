@@ -8,6 +8,8 @@ from collections.abc import Callable
 
 import torch
 
+from ..host_completion import host_completion_event
+
 
 class ForwardMarks:
     """CUDA events after the decoder layers ``offsets`` before the last one, and one after the step."""
@@ -20,13 +22,14 @@ class ForwardMarks:
     def record(self, layer: int, num_layers: int) -> None:
         offset = num_layers - 1 - layer
         if offset in self.offsets and offset not in self.events:
-            event = torch.cuda.Event(enable_timing=True)
+            # The executor loop waits on the marks through most of a forward.
+            event = host_completion_event("result", enable_timing=True)
             event.record()
             self.events[offset] = event
 
     def finish(self, stream: torch.cuda.Stream) -> None:
         """Record the end event on ``stream`` after the step's last kernel."""
-        self.end = torch.cuda.Event(enable_timing=True)
+        self.end = host_completion_event("fence", enable_timing=True)
         self.end.record(stream)
 
     def remaining_ms(self) -> dict[int, float]:
