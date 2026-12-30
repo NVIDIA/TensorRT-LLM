@@ -8483,6 +8483,44 @@ class KVCacheManagerV2(BaseResourceManager):
             counts[int(pool_id)] += 1
         return dict(counts)
 
+    def prefetch_growth_fits(self, requests: Iterable[LlmRequest], free_blocks: int) -> bool:
+        """Protect outstanding decode growth when suspended pages cannot leave the GPU."""
+        if self.has_cache_tier_below_gpu or self._reserves_completion:
+            return True
+        # Charge each future logical block against every life cycle in its pool.
+        # This also bounds windowed layers, which can recycle stale pages sooner.
+        for req in requests:
+            cache = self.kv_cache_map.get(req.py_request_id)
+            if cache is None:
+                continue
+            end = self._completion_end(req) + self._completion_lead(req)
+            needed = ceil_div(end, self.tokens_per_block)
+            free_blocks -= max(0, needed - cache.num_blocks)
+            if free_blocks < 0:
+                return False
+        return True
+
+    @cached_property
+    def _gpu_pool_slot_counts(self) -> dict[int, int]:
+        """The manager fixes the GPU pool layout at construction."""
+        return self._gpu_slots_per_block()
+
+    def num_free_gpu_blocks(self) -> int:
+        """Return the number of one-block sequences that fit across all GPU pools."""
+        # Each lifecycle needs one slot per block. Coalesced layers share a
+        # lifecycle, while separate lifecycles can compete for the same pool.
+        slots_per_block = self._gpu_pool_slot_counts
+
+        # Available slots already exclude the guard's permanent reservation.
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        return min(
+            (
+                int(stats[pool_id].available) // slot_count
+                for pool_id, slot_count in slots_per_block.items()
+            ),
+            default=0,
+        )
+
     def get_num_free_blocks(self) -> int:
         """Estimate warmup block capacity under the active hot-reload keep-cache budget."""
         blocks = self._get_num_free_blocks_unclamped()
@@ -8502,19 +8540,7 @@ class KVCacheManagerV2(BaseResourceManager):
             "get_num_free_blocks is only used when the kv cache manager is empty"
         )
         if self.layer_specs is not None:
-            # Each lifecycle needs one slot per block. Coalesced layers share a
-            # lifecycle, while separate lifecycles can compete for the same pool.
-            slots_per_block = self._gpu_slots_per_block()
-
-            # Available slots already exclude the guard's permanent reservation.
-            stats = self._get_storage_statistics(GPU_LEVEL)
-            return min(
-                (
-                    int(stats[pool_id].available) // slot_count
-                    for pool_id, slot_count in slots_per_block.items()
-                ),
-                default=0,
-            )
+            return self.num_free_gpu_blocks()
 
         # Legacy managers estimate primary-pool capacity from page indices.
         max_num_pages = max(
@@ -13766,6 +13792,20 @@ class KVCacheManagerV2(BaseResourceManager):
             and not request.is_context_only_request
         )
 
+    @staticmethod
+    def _received_prompt_unverified(request: LlmRequest) -> bool:
+        """Whether a generation-only request's received prompt is not verified as written.
+
+        KvCacheTransceiverV2.commit_blocks_for_reuse admits a received prompt to the
+        reuse tree only on a verified receive (py_kv_transfer_verified). Two later
+        commits check this too: try_commit_generation_blocks and
+        MambaHybridCacheManagerV2.free_resources. The context-phase try_commit_blocks
+        does not.
+        """
+        return getattr(request, "is_generation_only_request", False) and not getattr(
+            request, "py_kv_transfer_verified", False
+        )
+
     def try_commit_generation_blocks(self, request: LlmRequest) -> None:
         """Commit the stable KV prefix produced by generation forwards."""
         should_commit = (
@@ -13790,6 +13830,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 tokens = tokens[start:stable_token_count]
             else:
                 # A generation-only request may still have an uncommitted prompt suffix.
+                if self._received_prompt_unverified(request):
+                    # Stop now, so sliding-window layers free the out-of-window pages
+                    # held for a commit. Later steps return here and never commit.
+                    kv_cache.stop_committing()
+                    return
                 tokens = self._augment_tokens_for_block_reuse(
                     tokens, request, start=start, end=stable_token_count
                 )
