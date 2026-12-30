@@ -66,6 +66,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     CompletionRequest,
+    DisaggregatedParams,
     DisaggScheduleStyle,
 )
 from tensorrt_llm.serve.router import (
@@ -1149,37 +1150,58 @@ async def test_offload_gen_first_rejects_media_only(offload_service) -> None:
     service._ctx_router.get_next_server.assert_awaited_once()
 
 
+class _LocalCtxParams(DisaggregatedParams):
+    """The test CTX client returns handles in memory. The HTTP schema rejects these fields."""
+
+    multimodal_embedding_handles: list[dict] | None = None
+    mrope_position_ids_handle: dict | None = None
+    mrope_position_deltas_handle: dict | None = None
+
+
 @pytest.mark.cpu_only
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "finish, tail, tokens, expected",
+    "finish, handoff, tokens, expected",
     [
-        ("length", None, {}, "reject"),
-        ("length", None, {"prompt_token_ids": [1]}, "gen"),
-        ("length", None, {"prompt_token_ids_b64": "AQAAAA=="}, "gen"),
-        ("stop", 0, {}, "reject"),
-        ("stop", None, {}, "ctx"),
+        ("length", {}, {}, "authoritative"),
+        ("length", {}, {"prompt_token_ids": [1]}, "gen"),
+        ("length", {}, {"prompt_token_ids_b64": "AQAAAA=="}, "gen"),
+        ("stop", {"remote_tail_start": 0}, {}, "authoritative"),
+        ("stop", {}, {}, "ctx"),
+        *[
+            pytest.param(
+                "length", {field: value}, {"prompt_token_ids": [1]}, "node-local", id=field
+            )
+            for field, value in (
+                ("multimodal_embedding_handles", [{"tensor_size": [1, 16]}]),
+                ("mrope_position_ids_handle", {"tensor_size": [3, 1, 3]}),
+                ("mrope_position_deltas_handle", {"tensor_size": [1, 1]}),
+            )
+        ],
     ],
 )
-async def test_offload_image_ctx_handoff(offload_service, finish, tail, tokens, expected) -> None:
+async def test_offload_image_ctx_handoff(
+    offload_service, finish, handoff, tokens, expected
+) -> None:
     service = offload_service
     service._gen_router._server_info = {"gen": {"kv_cache_enable_block_reuse": False}}
+    params_type = _LocalCtxParams if expected == "node-local" else DisaggregatedParams
     choice = {
         "index": 0,
         "message": {"role": "assistant", "content": "ok"},
         "finish_reason": finish,
-        "disaggregated_params": {
-            "request_type": "context_only",
-            "ctx_request_id": 2,
-            "disagg_request_id": 1,
-            "remote_tail_start": tail,
-        },
+        "disaggregated_params": params_type(
+            request_type="context_only",
+            ctx_request_id=2,
+            disagg_request_id=1,
+            **handoff,
+        ),
     }
     ctx = ChatCompletionResponse(model="test", choices=[choice], usage={}, **tokens)
     service._ctx_client.send_request.return_value = ctx
     run = service._send_disagg_request_ctx_first_impl(_image_request(), None, None)
-    if expected == "reject":
-        with pytest.raises(HTTPException, match="authoritative") as exc:
+    if expected in ("authoritative", "node-local"):
+        with pytest.raises(HTTPException, match=expected) as exc:
             await run
         assert exc.value.status_code == 400
     elif expected == "ctx":

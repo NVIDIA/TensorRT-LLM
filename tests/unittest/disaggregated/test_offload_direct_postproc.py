@@ -211,6 +211,39 @@ def test_offload_config_validation_url_rewrite_and_cpu_frontend(tmp_path, monkey
     assert captured["llm_args"]["gpus_per_node"] == 4 and captured["port"] == 19677
 
 
+def test_offload_ppw_uses_tokenizer_object_path(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    # GEN published the object's name_or_path without an explicit input or output path.
+    manifest = {
+        "disagg_launch": {"disagg_config_file": "gen.yaml"},
+        "model": "org/model",
+        "gpus_per_node": 1,
+        "input_tokenizer": None,
+        "postprocess_tokenizer_dir": None,
+        "tokenizer_dir": "local-tokenizer",
+        "tokenizer_dir_is_local_path": True,
+    }
+
+    def resolve() -> tuple[dict, str | None]:
+        return resolve_frontend_launch(
+            manifest,
+            local_port=19677,
+            coordinator_config_file=None,
+            fallback_model=str(tmp_path),
+            fallback_tokenizer_dir=None,
+            fallback_postprocess_tokenizer_dir=None,
+        )
+
+    with pytest.raises(ValueError, match="GEN tokenizer_dir"):
+        resolve()
+    (tmp_path / "local-tokenizer").mkdir()
+    spec, ppw_tok = resolve()
+    assert ppw_tok == "local-tokenizer"
+    assert spec["input_tokenizer"] is None and spec["postprocess_tokenizer_dir"] is None
+    del manifest["tokenizer_dir"]
+    assert resolve()[1] == manifest["model"]
+
+
 def test_worker_config_repr_keeps_credentials_private():
     from tensorrt_llm.executor.utils import WorkerCommIpcAddrs
 
@@ -600,7 +633,8 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
             outs0.extend(message.batch)
         assert heartbeat_seen
         assert all(isinstance(o, PostprocWorker.Output) for o in outs0)
-        assert {o.client_id for o in outs0} == {cid_r0, cid_r1} and not ppw_errs
+        assert sorted(o.client_id for o in outs0) == [cid_r0, cid_r1]
+        assert all(o.is_final for o in outs0)
     finally:
         if ppw_t.is_alive():
             try:

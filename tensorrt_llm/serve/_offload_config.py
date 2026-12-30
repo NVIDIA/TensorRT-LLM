@@ -405,12 +405,13 @@ def resolve_frontend_launch(
         coord_equivalent=fallback_model,
     )
     has_split_toks = "input_tokenizer" in manifest or "postprocess_tokenizer_dir" in manifest
+    raw_in_tok = manifest.get("input_tokenizer")
+    raw_ppw_out = manifest.get("postprocess_tokenizer_dir")
     eff_input_tok: Optional[str] = None
     eff_postproc_tok: Optional[str] = None
     if skip_tok:
         ppw_tokenizer_dir: Optional[str] = None
-    elif has_split_toks:
-        raw_in_tok = manifest.get("input_tokenizer")
+    elif raw_in_tok or raw_ppw_out:
         eff_input_tok = _resolve_effective_gen_asset(
             "tokenizer",
             raw_in_tok,
@@ -420,7 +421,6 @@ def resolve_frontend_launch(
                 eff_model if raw_in_tok and raw_in_tok == raw_manifest_model else None
             ),
         )
-        raw_ppw_out = manifest.get("postprocess_tokenizer_dir")
         same_ppw_resolved: Optional[str] = None
         if raw_ppw_out and raw_ppw_out == raw_manifest_model:
             same_ppw_resolved = eff_model
@@ -433,22 +433,23 @@ def resolve_frontend_launch(
             coord_equivalent=fallback_postprocess_tokenizer_dir,
             same_as_resolved=same_ppw_resolved,
         )
-        ppw_tokenizer_dir = eff_postproc_tok or eff_input_tok or eff_model
+        ppw_tokenizer_dir = eff_postproc_tok or eff_input_tok
     else:
+        # A tokenizer object's name_or_path is published only in tokenizer_dir.
         raw_manifest_tok = manifest.get("tokenizer_dir")
-        ppw_tokenizer_dir = (
-            None
-            if raw_manifest_tok is None
-            else _resolve_effective_gen_asset(
-                "tokenizer_dir",
-                raw_manifest_tok,
-                is_local_on_gen=manifest.get("tokenizer_dir_is_local_path"),
-                coord_equivalent=(
-                    fallback_postprocess_tokenizer_dir or fallback_tokenizer_dir or fallback_model
-                ),
-                same_as_resolved=(eff_model if raw_manifest_tok == raw_manifest_model else None),
-            )
+        coord_tok = fallback_postprocess_tokenizer_dir or fallback_tokenizer_dir
+        if not has_split_toks:
+            # Preserve the model fallback for legacy manifests.
+            coord_tok = coord_tok or fallback_model
+        ppw_tokenizer_dir = _resolve_effective_gen_asset(
+            "tokenizer_dir",
+            raw_manifest_tok,
+            is_local_on_gen=manifest.get("tokenizer_dir_is_local_path"),
+            coord_equivalent=coord_tok,
+            same_as_resolved=(eff_model if raw_manifest_tok == raw_manifest_model else None),
         )
+        if has_split_toks and ppw_tokenizer_dir is None:
+            ppw_tokenizer_dir = eff_model
 
     dl = manifest["disagg_launch"]
     local_cfg_file = coordinator_config_file or dl["disagg_config_file"]
