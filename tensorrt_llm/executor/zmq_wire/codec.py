@@ -242,6 +242,112 @@ def _raw_to_tensor(
         )
 
 
+def _choose_tensor_delivery(
+    total_bytes: int,
+    *,
+    delivery_pref: Sequence[int],
+    max_inline_bytes: int,
+    blob_store: Optional[_BlobStoreProtocol],
+) -> int:
+    for pref in delivery_pref:
+        if pref == pb.common_pb2.TENSOR_DELIVERY_INLINE:
+            if total_bytes <= max_inline_bytes:
+                return pref
+        elif pref == pb.common_pb2.TENSOR_DELIVERY_SHM:
+            return pref
+        elif pref == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH and blob_store is not None:
+            return pref
+    if blob_store is not None:
+        return pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH
+    return pb.common_pb2.TENSOR_DELIVERY_INLINE
+
+
+def encode_generation_logits_chunks_ref(
+    chunks: Sequence[object],
+    *,
+    delivery_pref: Sequence[int] = (
+        pb.common_pb2.TENSOR_DELIVERY_INLINE,
+        pb.common_pb2.TENSOR_DELIVERY_SHM,
+        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+    ),
+    max_inline_bytes: int = 256 * 1024,
+    blob_store: Optional[_BlobStoreProtocol] = None,
+    session_id: int = 0,
+    handle: Optional[int] = None,
+) -> pb.common_pb2.TensorRef:
+    """Encode ``[seq_chunk, beam_width, vocab]`` chunks directly as ``[beam_width, total_seq, vocab]``.
+
+    Writes each beam's chunk views directly into the SHM segment or payload
+    buffer so large multi-chunk generation logits do not allocate a full
+    concatenated intermediate tensor.
+    """
+    first = chunks[0]
+    dt = wc.dtype_from_tensor(first)
+    itemsize = wc.DTYPE_INFO[dt][2]
+    beam_width = int(first.shape[1])
+    vocab_size = int(first.shape[2])
+    total_seq = sum(int(c.shape[0]) for c in chunks)
+    shape = [beam_width, total_seq, vocab_size]
+    total_bytes = beam_width * total_seq * vocab_size * itemsize
+    device = int(first.device.index) if hasattr(first, "is_cuda") and first.is_cuda else None
+
+    def _iter_raw_views() -> Iterator[bytes | bytearray | memoryview]:
+        if beam_width == 1:
+            for chunk in chunks:
+                _, _, mv = wc.tensor_to_raw_view(chunk)
+                yield mv
+        else:
+            for beam_idx in range(beam_width):
+                for chunk in chunks:
+                    _, _, mv = wc.tensor_to_raw_view(chunk[:, beam_idx, :])
+                    yield mv
+
+    chosen = _choose_tensor_delivery(
+        total_bytes,
+        delivery_pref=delivery_pref,
+        max_inline_bytes=max_inline_bytes,
+        blob_store=blob_store,
+    )
+    ref = pb.common_pb2.TensorRef(dtype=dt, shape=shape)
+    if device is not None:
+        ref.device = device
+
+    if chosen == pb.common_pb2.TENSOR_DELIVERY_INLINE:
+        if total_bytes == 0:
+            ref.inline_bytes = b""
+        else:
+            buf = bytearray(total_bytes)
+            offset = 0
+            for mv in _iter_raw_views():
+                end = offset + len(mv)
+                buf[offset:end] = mv
+                offset = end
+            ref.inline_bytes = bytes(buf)
+    elif chosen == pb.common_pb2.TENSOR_DELIVERY_SHM:
+        if len(chunks) == 1 and beam_width == 1:
+            loc = wc.write_shm_bytes(next(_iter_raw_views()))
+        else:
+            loc = wc.write_shm_byte_chunks(_iter_raw_views(), total_bytes=total_bytes)
+        ref.shm.CopyFrom(loc)
+        if blob_store is not None and handle is not None:
+            blob_store.track_shm(session_id, handle, loc)
+            _record_tracked_shm(blob_store, int(session_id), int(handle), loc)
+        else:
+            _record_untracked_shm(loc)
+    elif chosen == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
+        assert blob_store is not None
+        buf = bytearray(total_bytes)
+        offset = 0
+        for mv in _iter_raw_views():
+            end = offset + len(mv)
+            buf[offset:end] = mv
+            offset = end
+        loc = blob_store.put_blob(buf, session_id=session_id, handle=handle)
+        _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
+        ref.blob.CopyFrom(loc)
+    return ref
+
+
 def encode_tensor_ref(
     tensor: object,
     *,
@@ -263,24 +369,12 @@ def encode_tensor_ref(
 
     # This encoder sends host bytes. CUDA IPC requires the original device allocation
     # and a producer that keeps it alive until the consumer releases it.
-    chosen = None
-    for pref in delivery_pref:
-        if pref == pb.common_pb2.TENSOR_DELIVERY_INLINE:
-            if len(raw_buf) <= max_inline_bytes:
-                chosen = pref
-                break
-        elif pref == pb.common_pb2.TENSOR_DELIVERY_SHM:
-            chosen = pref
-            break
-        elif pref == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH and blob_store is not None:
-            chosen = pref
-            break
-
-    if chosen is None:
-        if blob_store is not None:
-            chosen = pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH
-        else:
-            chosen = pb.common_pb2.TENSOR_DELIVERY_INLINE
+    chosen = _choose_tensor_delivery(
+        len(raw_buf),
+        delivery_pref=delivery_pref,
+        max_inline_bytes=max_inline_bytes,
+        blob_store=blob_store,
+    )
 
     ref = pb.common_pb2.TensorRef(dtype=dt, shape=shape)
     if device is not None:
@@ -4630,23 +4724,38 @@ def _build_frame_rows(
                     )
 
                 # Non-streaming final tensors (or routed_experts once on final).
-                # Read generation_logits only when emitting it (s_idx == 0) so
-                # multi-beam responses do not trigger redundant chunk joins.
+                # Read generation_logits only when emitting it (s_idx == 0) and
+                # stream chunked storage directly into the wire payload without
+                # concatenating a full intermediate tensor.
                 if not stream_segs and not is_streaming_handle and s_idx == 0:
-                    gen_logits = getattr(res, "generation_logits", None)
-                    if gen_logits is not None:
+                    gen_chunks = getattr(res, "generation_logits_chunks", None)
+                    gen_ref: pb.common_pb2.TensorRef | None = None
+                    if isinstance(gen_chunks, (list, tuple)) and len(gen_chunks) > 0:
+                        gen_ref = encode_generation_logits_chunks_ref(
+                            gen_chunks,
+                            delivery_pref=tensor_delivery,
+                            max_inline_bytes=max_inline_bytes,
+                            blob_store=blob_store,
+                            session_id=session_id,
+                            handle=handle,
+                        )
+                    else:
+                        gen_logits = getattr(res, "generation_logits", None)
+                        if gen_logits is not None:
+                            gen_ref = encode_tensor_ref(
+                                gen_logits,
+                                delivery_pref=tensor_delivery,
+                                max_inline_bytes=max_inline_bytes,
+                                blob_store=blob_store,
+                                session_id=session_id,
+                                handle=handle,
+                            )
+                    if gen_ref is not None:
                         fi.tensors.append(
                             pb.output_pb2.OutputTensor(
                                 kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
                                 token_range=pb.common_pb2.TokenRange(begin=0, end=len(toks)),
-                                ref=encode_tensor_ref(
-                                    gen_logits,
-                                    delivery_pref=tensor_delivery,
-                                    max_inline_bytes=max_inline_bytes,
-                                    blob_store=blob_store,
-                                    session_id=session_id,
-                                    handle=handle,
-                                ),
+                                ref=gen_ref,
                             )
                         )
                 add_gen = getattr(res, "additional_generation_outputs", None)

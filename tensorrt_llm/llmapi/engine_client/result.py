@@ -52,6 +52,7 @@ _REEXPORTS = (
     reduce_prompt_logprobs,
     get_metrics_dict,
 )
+_UNSET: Any = object()
 
 if TYPE_CHECKING:
     from ...executor.request import GenerationRequest, PostprocParams
@@ -411,7 +412,7 @@ class GenerationResultBase:
                          *,
                          output_token_ids=None,
                          request_perf_metrics=None,
-                         generation_logits: Optional[torch.Tensor] = None):
+                         generation_logits: Any = _UNSET):
         """Handle a single sequence in the response.
 
         ``output_token_ids``, ``request_perf_metrics``, and ``generation_logits``
@@ -583,9 +584,9 @@ class GenerationResultBase:
                 per_pos_accepted=response_tensors.per_pos_accepted,
                 spec_dec_totals=response_tensors.spec_dec_totals)
 
-            resolved_gen_logits = (generation_logits
-                                   if generation_logits is not None else
-                                   response_tensors.generation_logits)
+            resolved_gen_logits = (response_tensors.generation_logits
+                                   if generation_logits is _UNSET else
+                                   generation_logits)
             if resolved_gen_logits is not None:
                 output.generation_logits = resolved_gen_logits[
                     src_idx, :output.length]

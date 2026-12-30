@@ -1395,6 +1395,7 @@ class TestPpLoopDrainWiring:
         exe._forward_step.assert_called_once()
         exe._sample_async.assert_called_once()
         sampled = exe._sample_async.call_args.args[1]
+        assert FULL_CONTEXT_LOGITS_KEY not in outputs
         assert sampled["context_logits_handled"] is True
         assert sampled["logits"].data_ptr() != logits.data_ptr()
         assert sampled[FULL_CONTEXT_LOGITS_KEY].data_ptr() != full_context_logits.data_ptr()

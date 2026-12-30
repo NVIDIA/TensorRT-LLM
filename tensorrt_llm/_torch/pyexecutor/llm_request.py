@@ -161,6 +161,7 @@ class LogitsStorage:
             self._current_position = 0
             self._host_chunks: list[tuple[int, torch.Tensor]] = []
             self._total_host_capacity = 0
+            self._copy_event: torch.cuda.Event | None = None
 
     def _allocate_host_storage(
         self,
@@ -322,14 +323,8 @@ class LogitsStorage:
                                                        or self._storage.is_cuda)
             self._logits_indices.append((position, new_position))
 
-    def get(self, all_logits: bool, exclude_last: bool) -> torch.Tensor | None:
-        """Returns the used logits storage if there are any, otherwise, returns None.
-
-        Args:
-            all_logits: If True, return all logits; if False, return only the last chunk of logits.
-            exclude_last: If True, drop the entire last chunk. Requires at least 2 chunks to have been appended.
-                This is used when overlap scheduler is enabled to discard the extra iteration's logits.
-        """
+    def _get_slices(self, all_logits: bool,
+                    exclude_last: bool) -> list[torch.Tensor] | None:
         if self._storage is None:
             return None
 
@@ -340,7 +335,7 @@ class LogitsStorage:
             end = self._logits_indices[last][1]
             if not self.use_chunked_generation_logits or len(
                     self._host_chunks) <= 1:
-                return self._storage[start:end]
+                return [self._storage[start:end]]
             slices: list[torch.Tensor] = []
             for base, chunk in self._host_chunks:
                 chunk_end = base + chunk.size(0)
@@ -351,11 +346,36 @@ class LogitsStorage:
                 lo = max(start, base) - base
                 hi = min(end, chunk_end) - base
                 slices.append(chunk[lo:hi])
-            if len(slices) == 1:
-                return slices[0]
-            return torch.cat(slices, dim=0)
+            return slices
         except IndexError:
             return None
+
+    def wait_for_copy(self) -> None:
+        if self.use_chunked_generation_logits and self._copy_event is not None:
+            self._copy_event.synchronize()
+            self._copy_event = None
+
+    def get_chunks(self, all_logits: bool,
+                   exclude_last: bool) -> list[torch.Tensor] | None:
+        """Return contiguous chunk slices covering the requested range without concatenating."""
+        self.finalize_chunked_transfer()
+        self.wait_for_copy()
+        return self._get_slices(all_logits, exclude_last)
+
+    def get(self, all_logits: bool, exclude_last: bool) -> torch.Tensor | None:
+        """Returns the used logits storage if there are any, otherwise, returns None.
+
+        Args:
+            all_logits: If True, return all logits; if False, return only the last chunk of logits.
+            exclude_last: If True, drop the entire last chunk. Requires at least 2 chunks to have been appended.
+                This is used when overlap scheduler is enabled to discard the extra iteration's logits.
+        """
+        slices = self.get_chunks(all_logits, exclude_last)
+        if not slices:
+            return None
+        if len(slices) == 1:
+            return slices[0]
+        return torch.cat(slices, dim=0)
 
     def _add_fragment(self, logits: torch.Tensor):
         """Add a logits fragment to device storage"""
@@ -382,6 +402,7 @@ class LogitsStorage:
         self._ensure_chunked_capacity(end_pos, merged_logits.dtype)
         pos = self._current_position
         src_offset = 0
+        async_cuda_copy = False
         for base, chunk in self._host_chunks:
             chunk_end = base + chunk.size(0)
             if chunk_end <= pos:
@@ -393,8 +414,14 @@ class LogitsStorage:
             chunk[lo:lo + take].copy_(merged_logits[src_offset:src_offset +
                                                     take],
                                       non_blocking=True)
+            if merged_logits.is_cuda and not chunk.is_cuda:
+                async_cuda_copy = True
             pos += take
             src_offset += take
+
+        if async_cuda_copy:
+            self._copy_event = host_completion_event("result")
+            self._copy_event.record()
 
         # Update position and clear fragments
         self._logits_indices.append((self._current_position, end_pos))
@@ -520,6 +547,9 @@ class PyResult:
             cpu_fallback=True,
         ) if return_context_logits else None
         self._context_logits_copy_event: torch.cuda.Event | None = None
+        # Rows already stored before a beam-search pause; replay skips them so
+        # re-running prefill does not overflow the prompt-sized context buffer.
+        self._context_logits_skip_rows = 0
         self._generation_logits = LogitsStorage(
             seq_length=max_new_tokens,
             use_device_memory=use_device_memory,
@@ -580,6 +610,10 @@ class PyResult:
         serialized state still include only the captured prefixes.
         """
         self._wait_for_context_logits_copy()
+        if self._generation_logits is not None:
+            if not self._streaming:
+                self._generation_logits.finalize_chunked_transfer()
+            self._generation_logits.wait_for_copy()
         result = copy(self)
         if self.context_prompt_logprob_rows is not None:
             result.context_prompt_logprob_rows = self.context_prompt_logprob_rows.copy(
@@ -603,6 +637,7 @@ class PyResult:
             )
         if self._generation_logits is not None:
             result._generation_logits = copy(self._generation_logits)
+            result._generation_logits._copy_event = None
             result._generation_logits._logits_indices = (
                 self._generation_logits._logits_indices[-2:] if self._streaming
                 else self._generation_logits._logits_indices.copy())
@@ -655,6 +690,8 @@ class PyResult:
 
     def get_diff(self) -> Diff:
         self._wait_for_context_logits_copy()
+        if self._generation_logits is not None:
+            self._generation_logits.wait_for_copy()
         if self._context_logits is not None and self._context_logits._storage is not None:
             self.diff.context_logits_on_cpu = self.context_logits_on_cpu
         for i, context_logits in enumerate(self.diff.context_logits_list):
@@ -785,6 +822,13 @@ class PyResult:
             retain_owned: Keep the stored destination view in the rank diff.
         """
         if self._context_logits:
+            if self._context_logits_skip_rows > 0:
+                rows = context_logits.size(0)
+                if rows <= self._context_logits_skip_rows:
+                    self._context_logits_skip_rows -= rows
+                    return
+                context_logits = context_logits[self._context_logits_skip_rows:]
+                self._context_logits_skip_rows = 0
             self._context_logits.append(context_logits, reusable=reusable)
             stored = self._context_logits.get(all_logits=False,
                                               exclude_last=False)
@@ -812,11 +856,18 @@ class PyResult:
         Args:
             generation_logits: Logits tensor for the generated token(s).
             record_diff: Also append the rows to ``self.diff`` for PP relay;
-                pass ``False`` for rows that every PP rank stores locally.
+                pass ``False`` when no pipeline rank consumes it or every PP
+                rank stores the rows locally.
         """
         if self._generation_logits:
             self._generation_logits.append(generation_logits)
             if record_diff:
+                if (generation_logits.is_cuda
+                        and generation_logits.untyped_storage().nbytes()
+                        > generation_logits.nbytes):
+                    # Detach narrow views (such as the last context token) from a
+                    # full prefill logits buffer so the diff does not pin it on GPU.
+                    generation_logits = generation_logits.clone()
                 self.diff.generation_logits_list.append(generation_logits)
 
     def reset_generation_logits(self) -> None:
@@ -826,19 +877,25 @@ class PyResult:
         so a new ``LogitsStorage`` is allocated rather than mutating in place.
         """
         old = self._generation_logits
-        if old is None:
-            return
-        self._generation_logits = LogitsStorage(
-            seq_length=old.seq_length,
-            use_device_memory=old.use_device_memory,
-            extra_token_for_overlap_scheduler=False,
-            use_chunked_generation_logits=old.use_chunked_generation_logits,
-            chunk_size=old.chunk_size,
-            cpu_fallback=old._cpu_fallback,
-            fallback_warning_key=old._fallback_warning_key,
-            fallback_warning_message=old._fallback_warning_message,
-        )
-        self.diff.generation_logits_list = []
+        if old is not None:
+            old.wait_for_copy()
+            self._generation_logits = LogitsStorage(
+                seq_length=old.seq_length,
+                use_device_memory=old.use_device_memory,
+                extra_token_for_overlap_scheduler=False,
+                use_chunked_generation_logits=old.use_chunked_generation_logits,
+                chunk_size=old.chunk_size,
+                cpu_fallback=old._cpu_fallback,
+                fallback_warning_key=old._fallback_warning_key,
+                fallback_warning_message=old._fallback_warning_message,
+            )
+            self.diff.generation_logits_list = []
+
+    def prepare_context_logits_for_beam_replay(self) -> None:
+        """Record already-stored context rows so beam replay skips them."""
+        if self._context_logits is not None and self._context_logits._logits_indices:
+            self._context_logits_skip_rows = self._context_logits._logits_indices[
+                -1][1]
 
     def append_log_probs(self,
                          log_probs: list[TokenLogprobs]
@@ -957,6 +1014,15 @@ class PyResult:
             return None
         self._wait_for_context_logits_copy()
         return storage[:, 0]  # remove beam_width axis for context
+
+    @property
+    def generation_logits_chunks(self) -> list[torch.Tensor] | None:
+        """Chunk slices ``[seq_chunk, beam_width, vocab_size]`` without joining."""
+        if not self._generation_logits:
+            return None
+        return self._generation_logits.get_chunks(
+            all_logits=not self._streaming,
+            exclude_last=self._exclude_last_generation_logits)
 
     @property
     def generation_logits(self) -> torch.Tensor | None:
@@ -1108,6 +1174,12 @@ class LlmResult:
          'additional_context_outputs', 'additional_generation_outputs',
          'encoder_output', 'mrope_position_ids_handle',
          'mrope_position_deltas_handle'))
+
+    @property
+    def generation_logits_chunks(self) -> list[torch.Tensor] | None:
+        if 'generation_logits' in self.__dict__:
+            return None
+        return self._py_result.generation_logits_chunks
 
     def __init__(self,
                  result: Union[bytes, tensorrt_llm.bindings.executor.Result],
@@ -1688,6 +1760,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         if getattr(self, "py_beam_width", 1) > 1 and getattr(
                 self, "py_result", None) is not None:
             self.py_result.reset_generation_logits()
+            self.py_result.prepare_context_logits_for_beam_replay()
 
     def reset_for_recompute(self, max_input_len: int) -> None:
         """Reset Python-side execution state so the request can replay prefill."""

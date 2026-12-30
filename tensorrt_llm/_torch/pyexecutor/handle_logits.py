@@ -26,6 +26,7 @@ class HandleLogits:
         num_context_logits_prefix_sum: list[int],
         context_logits_handled: bool = False,
         full_context_logits: torch.Tensor | None = None,
+        record_generation_diff: bool = True,
     ):
         """Handles context and generation logits for a batch of requests.
 
@@ -40,6 +41,8 @@ class HandleLogits:
             full_context_logits: Every-token logits of the step, whose context
                 logits are stored here, when the forward copied the sampling
                 rows out of them
+            record_generation_diff: Record appended generation logits into
+                ``PyResult.diff`` for pipeline-parallel relay
         """
         if not any(r.py_return_context_logits or r.py_return_generation_logits
                    for r in chain(context_requests, generation_requests)):
@@ -76,10 +79,12 @@ class HandleLogits:
                 if beam_width > 1:
                     # Replicate logits across all beams
                     llm_req.py_result.append_generation_logits(
-                        torch.tile(logits_view, (1, beam_width, 1)))
+                        torch.tile(logits_view, (1, beam_width, 1)),
+                        record_diff=record_generation_diff)
                 else:
                     llm_req.py_result.append_generation_logits(
-                        logits_view.unsqueeze(1))
+                        logits_view.unsqueeze(1),
+                        record_diff=record_generation_diff)
 
         total_context_logits = num_context_logits_prefix_sum[-1]
         for batch_index, llm_req in enumerate(generation_requests):
@@ -98,7 +103,8 @@ class HandleLogits:
             if llm_req.py_return_generation_logits:
                 logits_view = logits[logits_begin:logits_end].reshape(
                     1, beam_width, -1)
-                llm_req.py_result.append_generation_logits(logits_view)
+                llm_req.py_result.append_generation_logits(
+                    logits_view, record_diff=record_generation_diff)
 
         # Finalize any remaining logits transfers for all requests in chunked mode
         for llm_req in chain(context_requests, generation_requests):

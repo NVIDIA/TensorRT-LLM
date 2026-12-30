@@ -6600,6 +6600,9 @@ class PyExecutor:
                                         value, torch.Tensor) else value
                                     for name, value in batch_outputs.items()
                                 }
+                                # Drop the uncloned full-context tensor once the
+                                # forward-stream clone has queued its read.
+                                batch_outputs.pop(FULL_CONTEXT_LOGITS_KEY, None)
                                 # The popped clones are freed while sample_stream still copies from them.
                                 _record_stream(batch_outputs_copy,
                                                self.sample_stream)
@@ -15696,7 +15699,24 @@ class PyExecutor:
                     "request %s: beam_width=%s is not supported.",
                     req.py_request_id, beam_width)
             else:
-                device = logits_device or torch.device('cuda', self.device_id)
+                if logits_device is not None:
+                    device = logits_device
+                else:
+                    dist = getattr(self, "dist", None)
+                    is_receiving_pp_rank = (
+                        dist is not None and getattr(dist, "pp_size", 1) > 1
+                        and not getattr(dist, "is_last_pp_rank", True))
+                    # Keep the first row on CPU on receiving PP ranks (subsequent
+                    # rows arrive on CPU via get_diff/apply_diff) and for chunked
+                    # streaming (so the first-token response reads host memory
+                    # without waiting on a non-blocking CUDA D2H copy).
+                    if is_receiving_pp_rank or (
+                            getattr(req, "streaming", False)
+                            and getattr(req, "py_use_chunked_generation_logits",
+                                        False)):
+                        device = torch.device("cpu")
+                    else:
+                        device = torch.device('cuda', self.device_id)
                 # The list holds one row per context sequence or beam; a beam-1 sequence needs one.
                 for logits_tensor in disagg_params.first_gen_logits[:1]:
                     # Every PP rank prepends the broadcast first_gen_logits locally,
@@ -16194,19 +16214,26 @@ class PyExecutor:
 
                 # A forward that sampled greedy tokens in place of the logits
                 # returns no logits; no request of such a batch asks for them.
-                HandleLogits()(scheduled_batch.context_requests,
-                               scheduled_batch.generation_requests,
-                               batch_outputs.get("logits"),
-                               beam_width,
-                               num_context_logits_prefix_sum,
-                               context_logits_handled=context_logits_handled,
-                               full_context_logits=batch_outputs.pop(
-                                   FULL_CONTEXT_LOGITS_KEY, None))
+                record_generation_diff = getattr(getattr(self, "dist", None),
+                                                 "pp_size", 1) > 1
+                HandleLogits()(
+                    scheduled_batch.context_requests,
+                    scheduled_batch.generation_requests,
+                    batch_outputs.get("logits"),
+                    beam_width,
+                    num_context_logits_prefix_sum,
+                    context_logits_handled=context_logits_handled,
+                    full_context_logits=batch_outputs.get(
+                        FULL_CONTEXT_LOGITS_KEY),
+                    record_generation_diff=record_generation_diff,
+                )
 
                 HandleAdditionalOutputs()(scheduled_batch.context_requests,
                                           scheduled_batch.generation_requests,
                                           batch_outputs, beam_width,
                                           num_context_tokens)
+
+                batch_outputs.pop(FULL_CONTEXT_LOGITS_KEY, None)
 
                 sample_state = self.sampler.sample_async(
                     scheduled_batch, batch_outputs,

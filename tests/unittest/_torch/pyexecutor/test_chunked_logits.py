@@ -8,6 +8,7 @@ logits handling through device-side fragments and batched host transfers.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -231,33 +232,44 @@ def test_pending_context_logits_host_copy(monkeypatch: pytest.MonkeyPatch,
 
 @pytest.mark.cpu_only
 def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
-) -> None:
-    """Beam recompute pause drops stale generation logits, and disagg prepend stays out of diff."""
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Beam pause replay, PP disagg prepend, chunked publication, and wire streaming."""
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-    # 1. Beam search pause replaces generation logits storage without mutating existing snapshots.
     from tensorrt_llm.bindings.executor import SamplingConfig
 
+    # 1. Beam search pause with both context and generation logits enabled and
+    # cache reuse disabled: replay re-runs prefill from position 0 without
+    # overflowing context storage, while dropping stale generation logits and
+    # keeping existing snapshots intact.
     beam_req = LlmRequest(
         request_id=99,
         max_new_tokens=3,
         input_tokens=[1, 2, 3, 4],
         sampling_config=SamplingConfig(beam_width=2),
         is_streaming=False,
+        return_context_logits=True,
         return_generation_logits=True,
+        return_logits_device_memory=False,
         use_chunked_generation_logits=True,
         logits_chunk_size=2,
     )
     beam_res = beam_req.py_result
+    ctx_orig = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    beam_res.append_context_logits(ctx_orig[:2])
+    beam_res.append_context_logits(ctx_orig[2:])
     beam_res.append_generation_logits(torch.full((1, 2, 4), 7.0))
     beam_res.append_generation_logits(torch.full((1, 2, 4), 8.0))
     snap = beam_res.snapshot(beam_width=2)
     beam_req.pause(16)
     assert beam_res.diff.generation_logits_list == []
+    # Replaying the full prompt (cache reuse disabled) skips already-stored context rows.
+    beam_res.append_context_logits(ctx_orig + 100.0)
+    assert beam_res.context_logits is not None
+    torch.testing.assert_close(beam_res.context_logits, ctx_orig)
     # Replaying max_new_tokens=3 rows after pause succeeds without overflow or overwriting snapshots.
     for i in range(3):
         beam_res.append_generation_logits(torch.full((1, 2, 4), float(i)))
-    beam_res.transfer_remaining_device_logits()
     snap_logits = snap.generation_logits
     assert snap_logits is not None and snap_logits.shape == (2, 2, 4)
     expected_snap = torch.cat(
@@ -271,22 +283,23 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
         dim=0).transpose(0, 1)
     torch.testing.assert_close(stored, expected_replay)
 
-    # 2. Disagg PP>1: local prepend does not record into diff, so rank 0 applies last-rank diff
-    # without exceeding max_tokens rows.
+    # 2. Disagg PP>1 non-streaming with default chunk_size=8 and no manual flush:
+    # receiving rank 0 keeps the prepended row on CPU (no CUDA/CPU mismatch on
+    # torch.cat when 8 rows flush), and a 3-token response publishes all 3 rows.
     rank0 = PyResult(prompt_len=4,
-                     max_new_tokens=3,
+                     max_new_tokens=10,
                      use_device_memory=True,
-                     streaming=True,
+                     streaming=False,
                      return_generation_logits=True,
                      use_chunked_generation_logits=True,
-                     chunk_size=1)
+                     chunk_size=8)
     last_rank = PyResult(prompt_len=4,
-                         max_new_tokens=3,
+                         max_new_tokens=10,
                          use_device_memory=True,
-                         streaming=True,
+                         streaming=False,
                          return_generation_logits=True,
                          use_chunked_generation_logits=True,
-                         chunk_size=1)
+                         chunk_size=8)
     first_rows = [
         torch.full((1, 1, 4), 10.0),
         torch.full((1, 1, 4), 20.0),
@@ -296,25 +309,68 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
     # sequence prepends only entry 0 so total stored rows stay within max_tokens.
     disagg_params = SimpleNamespace(first_gen_log_probs=None,
                                     first_gen_logits=first_rows)
-    exe = object.__new__(PyExecutor)
-    exe.device_id = 0
-    for res in (rank0, last_rank):
-        r = SimpleNamespace(py_request_id=1,
-                            py_disaggregated_params=disagg_params,
-                            py_result=res)
-        PyExecutor._maybe_prepend_logprobs_and_logits(
-            exe, r, beam_width=1, logits_device=torch.device("cpu"))
+    exe_rank0 = object.__new__(PyExecutor)
+    exe_rank0.device_id = 0
+    exe_rank0.dist = SimpleNamespace(pp_size=2, is_last_pp_rank=False)
+    req_rank0 = SimpleNamespace(py_request_id=1,
+                                streaming=False,
+                                py_use_chunked_generation_logits=True,
+                                py_disaggregated_params=disagg_params,
+                                py_result=rank0)
+    # Default logits_device=None must pick CPU on receiving PP rank 0.
+    PyExecutor._maybe_prepend_logprobs_and_logits(exe_rank0,
+                                                  req_rank0,
+                                                  beam_width=1)
+    exe_last = object.__new__(PyExecutor)
+    exe_last.device_id = 0
+    exe_last.dist = SimpleNamespace(pp_size=2, is_last_pp_rank=True)
+    req_last = SimpleNamespace(py_request_id=1,
+                               streaming=False,
+                               py_use_chunked_generation_logits=True,
+                               py_disaggregated_params=disagg_params,
+                               py_result=last_rank)
+    PyExecutor._maybe_prepend_logprobs_and_logits(
+        exe_last, req_last, beam_width=1, logits_device=torch.device("cpu"))
     assert last_rank.diff.generation_logits_list == []
-    # Simulate 2 generated decode steps on last rank relayed to rank 0 (total = 3 = max_tokens).
+    # Simulate 2 generated decode steps on last rank relayed to rank 0 (3 tokens < chunk_size=8).
     for val in (11.0, 12.0):
         last_rank.append_generation_logits(torch.full((1, 1, 4), val))
         rank0.apply_diff(last_rank.get_diff())
         last_rank.reset_diff()
-    rank0.transfer_remaining_device_logits()
-    all_rows = rank0._generation_logits.get(all_logits=True, exclude_last=False)
-    assert all_rows is not None and all_rows.shape == (3, 1, 4)
-    torch.testing.assert_close(all_rows[:, 0, 0],
+    # Snapshot and publish on rank 0 without any manual transfer_remaining_device_logits().
+    rank0_snap = rank0.snapshot(beam_width=1)
+    published = rank0_snap.generation_logits
+    assert published is not None and published.shape == (1, 3, 4)
+    torch.testing.assert_close(published[0, :, 0],
                                torch.tensor([10.0, 11.0, 12.0]))
+    # Continue to 8 total rows on rank 0 so chunk transfer executes torch.cat cleanly on CPU.
+    for val in range(13, 18):
+        last_rank.append_generation_logits(torch.full((1, 1, 4), float(val)))
+        rank0.apply_diff(last_rank.get_diff())
+        last_rank.reset_diff()
+    rank0_all = rank0.snapshot(beam_width=1).generation_logits
+    assert rank0_all is not None and rank0_all.shape == (1, 8, 4)
+    torch.testing.assert_close(rank0_all[0, :, 0],
+                               torch.arange(10.0, 18.0, dtype=torch.float32))
+
+    # Streaming chunked disagg prepend keeps first row on host by default (logits_device=None).
+    stream_res = PyResult(prompt_len=4,
+                          max_new_tokens=3,
+                          use_device_memory=True,
+                          streaming=True,
+                          return_generation_logits=True,
+                          use_chunked_generation_logits=True,
+                          chunk_size=1)
+    stream_req = SimpleNamespace(py_request_id=2,
+                                 streaming=True,
+                                 py_use_chunked_generation_logits=True,
+                                 py_disaggregated_params=disagg_params,
+                                 py_result=stream_res)
+    PyExecutor._maybe_prepend_logprobs_and_logits(exe_last,
+                                                  stream_req,
+                                                  beam_width=1)
+    assert stream_res.get_latest_logits_unexcluded() is not None
+    assert stream_res._generation_logits._copy_event is None
 
     # 3. Multi-chunk host-fallback context logits: get_diff clones partial views so PP pickling
     # relays only each chunk's storage rather than the full prompt buffer.
@@ -335,7 +391,8 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
     assert chunk2.untyped_storage().nbytes() == chunk2.nbytes
 
     # 4. Non-streaming beam search: GenerationResultBase._handle_response reads
-    # generation_logits once per response so all beams share one joined storage.
+    # generation_logits once per response (including when it is None) so all beams
+    # share one joined storage and never repeat property lookups.
     from tensorrt_llm.bindings import executor as tllm
     from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
@@ -375,9 +432,14 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
         time_breakdown_metrics = None
         context_logits = None
 
+        def __init__(self, source: PyResult | None) -> None:
+            self._source = source
+            self.logits_reads = 0
+
         @property
         def generation_logits(self) -> torch.Tensor | None:
-            return multi_chunk_res.generation_logits
+            self.logits_reads += 1
+            return None if self._source is None else self._source.generation_logits
 
     gen_result = GenerationResultBase(
         id=42,
@@ -387,8 +449,10 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
                                        max_tokens=10,
                                        return_generation_logits=True),
     )
+    beam_result = _BeamResponseResult(multi_chunk_res)
     gen_result._handle_response(
-        SimpleNamespace(has_error=lambda: False, result=_BeamResponseResult()))
+        SimpleNamespace(has_error=lambda: False, result=beam_result))
+    assert beam_result.logits_reads == 1
     beam0_logits = gen_result.outputs[0].generation_logits
     beam1_logits = gen_result.outputs[1].generation_logits
     assert beam0_logits is not None and beam1_logits is not None
@@ -396,20 +460,63 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
     assert beam0_logits.untyped_storage().data_ptr(
     ) == beam1_logits.untyped_storage().data_ptr()
 
+    none_beam_result = _BeamResponseResult(None)
+    gen_result_none = GenerationResultBase(
+        id=43,
+        sampling_params=SamplingParams(use_beam_search=True,
+                                       best_of=2,
+                                       n=2,
+                                       max_tokens=10),
+    )
+    gen_result_none._handle_response(
+        SimpleNamespace(has_error=lambda: False, result=none_beam_result))
+    assert none_beam_result.logits_reads == 1
+
+    # 5. ZMQ wire encoding writes multi-chunk generation_logits directly into the
+    # wire payload (SHM and inline) without concatenating a full intermediate tensor.
+    from tensorrt_llm.contracts.engine.v1 import bindings as pb
+    from tensorrt_llm.executor.zmq_wire import codec as zmq_codec
+
+    chunks = multi_chunk_res.generation_logits_chunks
+    assert chunks is not None and len(chunks) == 2
+    expected_wire = multi_chunk_res.generation_logits
+    assert expected_wire is not None
+    with monkeypatch.context() as mp:
+
+        def forbid_cat(*_args: Any, **_kwargs: Any) -> torch.Tensor:
+            raise AssertionError("wire chunk encoding must not call torch.cat")
+
+        mp.setattr(torch, "cat", forbid_cat)
+        shm_ref = zmq_codec.encode_generation_logits_chunks_ref(
+            chunks,
+            delivery_pref=(pb.common_pb2.TENSOR_DELIVERY_SHM, ),
+            max_inline_bytes=0,
+        )
+        inline_ref = zmq_codec.encode_generation_logits_chunks_ref(
+            chunks,
+            delivery_pref=(pb.common_pb2.TENSOR_DELIVERY_INLINE, ),
+            max_inline_bytes=1024 * 1024,
+        )
+    decoded_shm = zmq_codec.decode_tensor_ref(shm_ref, unlink_shm=True)
+    decoded_inline = zmq_codec.decode_tensor_ref(inline_ref)
+    torch.testing.assert_close(decoded_shm, expected_wire)
+    torch.testing.assert_close(decoded_inline, expected_wire)
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("path", [
     "direct_context", "handle_logits_full", "handle_logits_direct",
     "store_full_logits", "generation_non_chunked"
 ])
-def test_logits_storage_init_oom_falls_back_to_cpu(monkeypatch,
-                                                   path: str) -> None:
+def test_logits_storage_init_oom_falls_back_to_cpu(
+        monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     """Bypassing ContextLogitsPlan.prepare still falls back to host RAM on CUDA OOM."""
     original_empty = torch.empty
     cuda_attempts: list[tuple[int, ...]] = []
     pinned_requests: list[bool] = []
 
-    def fail_cuda_storage(shape, *args, **kwargs):
+    def fail_cuda_storage(shape: tuple[int, ...], *args: Any,
+                          **kwargs: Any) -> torch.Tensor:
         device = torch.device(kwargs.get("device", "cpu"))
         if device.type == "cuda":
             cuda_attempts.append(tuple(shape))
@@ -492,11 +599,12 @@ def test_logits_storage_init_oom_falls_back_to_cpu(monkeypatch,
 
 @pytest.mark.cpu_only
 def test_logits_storage_init_re_raises_oom_without_cpu_fallback(
-        monkeypatch) -> None:
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct LogitsStorage without cpu_fallback keeps raising CUDA OOM."""
     original_empty = torch.empty
 
-    def fail_cuda(shape, *args, **kwargs):
+    def fail_cuda(shape: tuple[int, ...], *args: Any,
+                  **kwargs: Any) -> torch.Tensor:
         if torch.device(kwargs.get("device", "cpu")).type == "cuda":
             raise torch.OutOfMemoryError("injected CUDA OOM")
         return original_empty(shape, *args, **kwargs)
@@ -515,7 +623,7 @@ def test_logits_storage_init_re_raises_oom_without_cpu_fallback(
 
 @pytest.mark.cpu_only
 def test_chunked_storage_grows_lazily_and_falls_back_from_pinned(
-        monkeypatch) -> None:
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Chunked host storage starts at chunk_size, doubles on demand, and degrades from pinned."""
     import tensorrt_llm._torch.pyexecutor.llm_request as llm_request_mod
 
@@ -523,7 +631,8 @@ def test_chunked_storage_grows_lazily_and_falls_back_from_pinned(
     original_empty = torch.empty
     alloc_shapes: list[tuple[tuple[int, ...], bool]] = []
 
-    def fail_pinned_empty(shape, *args, **kwargs):
+    def fail_pinned_empty(shape: tuple[int, ...], *args: Any,
+                          **kwargs: Any) -> torch.Tensor:
         pin = bool(kwargs.get("pin_memory", False))
         alloc_shapes.append((tuple(shape), pin))
         if pin:
@@ -563,13 +672,14 @@ def test_chunked_storage_grows_lazily_and_falls_back_from_pinned(
 
 @pytest.mark.cpu_only
 def test_chunked_storage_re_raises_non_oom_pin_memory_error(
-        monkeypatch) -> None:
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Non-OOM CUDA runtime errors during pinned allocation must not be swallowed."""
     import tensorrt_llm._torch.pyexecutor.llm_request as llm_request_mod
 
     monkeypatch.setattr(llm_request_mod, "prefer_pinned", lambda: True)
 
-    def fail_illegal_access(shape, *args, **kwargs):
+    def fail_illegal_access(shape: tuple[int, ...], *args: Any,
+                            **kwargs: Any) -> torch.Tensor:
         if kwargs.get("pin_memory", False):
             raise RuntimeError(
                 "CUDA error: an illegal memory access was encountered")
@@ -608,13 +718,15 @@ def test_chunked_storage_overflow_raises_value_error() -> None:
 
 
 @pytest.mark.cpu_only
-def test_pooling_completion_retains_owned_context_logits(monkeypatch) -> None:
+def test_pooling_completion_retains_owned_context_logits(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import \
         PoolingCompletion
 
     original_empty = torch.empty
 
-    def fail_cuda(shape, *args, **kwargs):
+    def fail_cuda(shape: tuple[int, ...], *args: Any,
+                  **kwargs: Any) -> torch.Tensor:
         if torch.device(kwargs.get("device", "cpu")).type == "cuda":
             raise torch.OutOfMemoryError("injected CUDA OOM")
         return original_empty(shape, *args, **kwargs)
@@ -637,14 +749,16 @@ def test_pooling_completion_retains_owned_context_logits(monkeypatch) -> None:
 
 @pytest.mark.cpu_only
 def test_sample_async_pops_full_context_logits_before_sampling() -> None:
-    """PyExecutor._sample_async drops FULL_CONTEXT_LOGITS_KEY once HandleLogits consumes it."""
+    """PyExecutor._sample_async drops FULL_CONTEXT_LOGITS_KEY after HandleAdditionalOutputs."""
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     executor = object.__new__(PyExecutor)
     executor._maybe_record_hang_diagnostic_phase = lambda *args, **kwargs: None
+    executor.dist = SimpleNamespace(pp_size=1)
     seen_keys: list[set[str]] = []
 
-    def fake_sample_async(scheduled_batch, batch_outputs, prefix_sum):
+    def fake_sample_async(scheduled_batch: Any, batch_outputs: dict[str, Any],
+                          prefix_sum: list[int]) -> SimpleNamespace:
         seen_keys.append(set(batch_outputs.keys()))
         return SimpleNamespace(sampled=True)
 
@@ -652,10 +766,16 @@ def test_sample_async_pops_full_context_logits_before_sampling() -> None:
         beam_width=lambda _reqs: 1,
         sample_async=fake_sample_async,
     )
+    # 1. With both context and generation logits enabled on pp_size=1, generation
+    # diff recording is skipped so the diff does not pin the prefill tensor, and
+    # FULL_CONTEXT_LOGITS_KEY is removed before sampler.sample_async.
     result = PyResult(prompt_len=2,
-                      max_new_tokens=1,
+                      max_new_tokens=2,
                       use_device_memory=False,
-                      return_context_logits=True)
+                      return_context_logits=True,
+                      return_generation_logits=True,
+                      use_chunked_generation_logits=True,
+                      chunk_size=8)
     req = SimpleNamespace(
         request_id=1,
         prepopulated_prompt_len=0,
@@ -665,8 +785,8 @@ def test_sample_async_pops_full_context_logits_before_sampling() -> None:
         py_return_context_logits=True,
         py_context_logits_explicit=True,
         py_prompt_logprobs=None,
-        py_return_generation_logits=False,
-        py_use_chunked_generation_logits=False,
+        py_return_generation_logits=True,
+        py_use_chunked_generation_logits=True,
         py_additional_outputs=None,
         is_last_context_chunk=True,
         py_result=result,
@@ -677,7 +797,7 @@ def test_sample_async_pops_full_context_logits_before_sampling() -> None:
         all_requests=lambda: [req],
     )
     full_logits = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    batch_outputs = {
+    batch_outputs: dict[str, Any] = {
         "logits": full_logits[-1:],
         "context_logits_handled": True,
         FULL_CONTEXT_LOGITS_KEY: full_logits,
@@ -687,17 +807,58 @@ def test_sample_async_pops_full_context_logits_before_sampling() -> None:
     assert sample_state is not None
     assert FULL_CONTEXT_LOGITS_KEY not in batch_outputs
     assert seen_keys == [{"logits", "context_logits_handled"}]
+    assert result.diff.generation_logits_list == []
     torch.testing.assert_close(result.context_logits, full_logits)
+
+    # 2. A custom additional output named FULL_CONTEXT_LOGITS_KEY still reaches
+    # HandleAdditionalOutputs even when both logits flags are disabled.
+    add_result = PyResult(prompt_len=2,
+                          max_new_tokens=1,
+                          use_device_memory=False,
+                          additional_outputs=[FULL_CONTEXT_LOGITS_KEY])
+    add_req = SimpleNamespace(
+        request_id=2,
+        prepopulated_prompt_len=0,
+        context_chunk_size=2,
+        context_current_position=0,
+        py_prompt_len=2,
+        py_return_context_logits=False,
+        py_context_logits_explicit=False,
+        py_prompt_logprobs=None,
+        py_return_generation_logits=False,
+        py_use_chunked_generation_logits=False,
+        py_additional_outputs=[FULL_CONTEXT_LOGITS_KEY],
+        is_last_context_chunk=True,
+        py_result=add_result,
+    )
+    add_batch = SimpleNamespace(
+        context_requests=[add_req],
+        generation_requests=[],
+        all_requests=lambda: [add_req],
+    )
+    custom_out = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    add_outputs: dict[str, Any] = {
+        "logits": custom_out[-1:],
+        FULL_CONTEXT_LOGITS_KEY: custom_out,
+    }
+    add_state = PyExecutor._sample_async(executor, add_batch, add_outputs)
+    assert add_state is not None
+    assert FULL_CONTEXT_LOGITS_KEY not in add_outputs
+    assert add_result.additional_context_outputs is not None
+    torch.testing.assert_close(
+        add_result.additional_context_outputs[FULL_CONTEXT_LOGITS_KEY],
+        custom_out)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_handle_logits_cuda_oom_falls_back_to_cpu_and_syncs_copy(
-        monkeypatch) -> None:
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Real CUDA HandleLogits path falls back to CPU on OOM and syncs D2H copy."""
     original_empty = torch.empty
 
-    def fail_context_storage(shape, *args, **kwargs):
+    def fail_context_storage(shape: tuple[int, ...], *args: Any,
+                             **kwargs: Any) -> torch.Tensor:
         if (tuple(shape) == (8, 1, 64)
                 and torch.device(kwargs.get("device", "cpu")).type == "cuda"):
             raise torch.OutOfMemoryError("injected CUDA OOM")
