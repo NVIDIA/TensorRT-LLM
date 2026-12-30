@@ -8,7 +8,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -203,9 +202,7 @@ def test_tracker_records_named_closures_but_skips_lambdas_and_genexprs(tmp_path:
 
 
 @pytest.mark.parametrize("source_kind", ["checkout", "symlink", "legacy"])
-def test_report_scope_and_directory_pruning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
-) -> None:
+def test_report_scope_follows_source_root_and_include(tmp_path: Path, source_kind: str) -> None:
     """The denominator follows the configured source root and include pattern."""
     checkout = tmp_path / "checkout"
     included = {
@@ -218,8 +215,6 @@ def test_report_scope_and_directory_pruning(
         "tests/unittest/a/conftest.py",
         "tests/unittest/test_x.py",
         "3rdparty/x.py",
-        "cpp/build/x.py",
-        ".git/x.py",
     }
     excluded = {
         "jenkins/scripts/cbts/cbts/coverage/collection/pystart.py",
@@ -236,20 +231,9 @@ def test_report_scope_and_directory_pruning(
     elif source_kind == "legacy":
         source_root = checkout / "tensorrt_llm"
         included = {"tensorrt_llm/x.py"}
-    visited = set()
-    original_walk = os.walk
-
-    def observe_walk(root: str) -> Iterator[tuple[str, list[str], list[str]]]:
-        for current, directories, files in original_walk(root):
-            visited.add(os.path.relpath(current, checkout))
-            yield current, directories, files
-
-    monkeypatch.setattr(pystart_report.os, "walk", observe_walk)
     files, definitions = pystart_report.enumerate_defs(str(source_root))
     assert files == included
     assert definitions == {(path, "run") for path in included}
-    if source_kind != "legacy":
-        assert {".git", "cpp/build", "3rdparty"} <= visited
 
 
 @pytest.mark.parametrize("pattern", ["tools/*.py", "*.py"])

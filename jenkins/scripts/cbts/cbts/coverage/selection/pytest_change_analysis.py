@@ -301,8 +301,8 @@ class PytestImpactIndex:
         self, path: str, source: str, changed: set[str], *, pre_source: str | None = None
     ) -> str:
         """Check both source images so removing a decorator cannot hide shared scope."""
-        # Product functions already use the existing coverage policy. The added
-        # repository-wide eligibility needs these extra test-infrastructure bounds.
+        # Product functions use the existing coverage policy. Other eligible paths
+        # need additional checks for shared pytest state.
         if path.startswith("tensorrt_llm/") and not any(
             is_pytest_module(path, image) for image in (source, pre_source) if image is not None
         ):

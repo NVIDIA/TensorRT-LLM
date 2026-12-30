@@ -49,6 +49,7 @@ from cbts.coverage.selection.touch_db import (
     _WORKER_SENTINEL,
     TouchDB,
     canon,
+    selection_decline,
     tests_by_family,
     unwrap_unittest,
 )
@@ -733,8 +734,8 @@ class CoverageSelector:
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
         for path in residual_files:
-            if not path.endswith(".py"):
-                return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
+            if reason := selection_decline(path):
+                return CoverageResult(ok=False, reason=reason)
 
         evidence = _ImpactEvidence()
         try:

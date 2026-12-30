@@ -82,7 +82,10 @@ def _fmt_pct(n: int, d: int) -> str:
 @click.option("--db", required=True, help="path to cbts_touchmap.sqlite")
 @click.option("--list-untrusted", is_flag=True, help="print every untrusted test")
 @click.option(
-    "--min-funcs", type=int, default=_MIN_FUNCS, help=f"near-empty floor (default {_MIN_FUNCS})"
+    "--min-funcs",
+    type=int,
+    default=_MIN_FUNCS,
+    help=f"near-empty library-function floor (default {_MIN_FUNCS})",
 )
 @click.option(
     "--test-db",
@@ -163,14 +166,14 @@ def _run(args: _Args) -> int:
         if any(m in split_stage(test)[0] for m in _UNTRUSTED_STAGE_MARKERS):
             return "untrusted stage (GPU worker uninstrumented)"
         if footprint[test] < args.min_funcs:
-            return f"near-empty (<{args.min_funcs} funcs)"
+            return f"near-empty (<{args.min_funcs} library functions)"
         return "worker-lost (drove inference, no py_executor)"
 
     print("\n## Coverage completeness")
     if footprint:
         print(
-            f"  per-test footprint (functions entered): min={min(footprint.values())} "
-            f"max={max(footprint.values())}  (few funcs => likely lost subprocess capture)"
+            f"  per-test footprint (library functions entered): min={min(footprint.values())} "
+            f"max={max(footprint.values())}  (few library functions => likely lost subprocess capture)"
         )
     else:
         print("  per-test footprint: none (no test != '' rows — no usable per-test coverage)")
@@ -199,7 +202,7 @@ def _run(args: _Args) -> int:
     if args.list_untrusted:
         print("\n## Untrusted tests")
         for t in sorted(untrusted):
-            print(f"  [{footprint[t]:>5} funcs] {t}\n      -> {reason(t)}")
+            print(f"  [{footprint[t]:>5} library functions] {t}\n      -> {reason(t)}")
 
     # -- HEAD coverage gap: cases on an instrumented stage with no DB row --
     if args.test_db and Path(args.test_db).is_dir() and Path(args.stage_config).is_file():

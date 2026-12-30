@@ -780,3 +780,36 @@ def test_uncovered_function_protects_declaration_only_file(tmp_path: Path) -> No
     assert result.ok, result.reason
     assert result.impacted == result.dependency_impacted == {"H100": {"load"}}
     assert not result.skippable["H100"]
+
+
+@pytest.mark.parametrize(
+    ("test_rows", "library_rows", "nested_rows", "trusted"),
+    [(40, 5, 0, False), (40, 0, 0, False), (0, 35, 0, True), (0, 10, 25, False)],
+)
+def test_library_footprint_ignores_test_and_nested_library_paths(
+    tmp_path: Path, test_rows: int, library_rows: int, nested_rows: int, trusted: bool
+) -> None:
+    touches = {
+        (path, f"f{i}")
+        for path, count in [
+            ("tests/helper.py", test_rows),
+            ("tensorrt_llm/model.py", library_rows),
+            ("examples/tensorrt_llm/helper.py", nested_rows),
+        ]
+        for i in range(count)
+    }
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="H100-1",
+        process_uid="worker",
+        touches={"test_case": touches},
+        outcomes={"test_case": "passed"},
+    )
+    merged = tmp_path / "merged.sqlite"
+    merge_databases([leaf], merged).close()
+    with TouchDB.open(merged) as db:
+        assert db.per_test_footprint() == {"H100-1/test_case": library_rows}
+        assert db.untrusted_tests("tensorrt_llm/worker.py", (), 30) == (
+            set() if trusted else {"H100-1/test_case"}
+        )

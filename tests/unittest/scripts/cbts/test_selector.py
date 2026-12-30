@@ -77,7 +77,11 @@ class _FakeDB:
 
 @pytest.mark.parametrize("kind", ["runtime", "uncovered_function", "test_consumer", "test_file"])
 def test_dedup_evidence_requires_direct_production_function_rows(tmp_path: Path, kind: str) -> None:
-    path = "tests/helper.py" if kind in ("test_file", "test_consumer") else "tensorrt_llm/helper.py"
+    path = (
+        "tests/test_common/helper.py"
+        if kind in ("test_file", "test_consumer")
+        else "tensorrt_llm/helper.py"
+    )
     old = "def caller():\n    return 1\n"
     new = "def caller():\n    return 2\n"
     if kind == "uncovered_function":
@@ -185,7 +189,7 @@ def test_isolation_entries_keep_impact_and_capture_checks(tmp_path: Path, unitte
         "examples/tensorrt_llm/helper.py",
     ],
 )
-def test_coverage_tier_uses_attributed_python_coverage_in_any_directory(
+def test_coverage_tier_uses_attributed_coverage_in_selection_scope(
     tmp_path: Path, path: str
 ) -> None:
     """A covered helper keeps its callers and allows unrelated test entries to be pruned."""
@@ -232,7 +236,7 @@ def test_coverage_tier_uses_attributed_python_coverage_in_any_directory(
         "tests/integration/defs/conftest.py",
         "tests/unittest/conftest.py",
         "tests/test_common/session_reuse.py",
-        "tests/plugins/shared.py",
+        "tests/test_common/plugins/shared.py",
     ],
 )
 def test_shared_session_fixture_requires_sanity_with_first_consumer_rows(
@@ -328,8 +332,13 @@ def test_selector_does_not_borrow_core_coverage_for_nested_package_path(tmp_path
     assert missing.no_diff_files == [path]
 
 
-def test_zero_touch_outside_collection_declines_even_with_sanity_retry(tmp_path: Path) -> None:
-    path = "tests/integration/defs/common.py"
+def test_zero_touch_outside_collection_declines_even_with_sanity_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "cbts.coverage.selection.selector._collection_patterns", lambda: ("tensorrt_llm/*.py",)
+    )
+    path = "tests/test_common/common.py"
     source = "def similarity_score(a, b):\n    return 0\n"
     diff = "@@ -1,2 +1,2 @@\n def similarity_score(a, b):\n-    return 1\n+    return 0\n"
 
@@ -1356,9 +1365,9 @@ def test_class_docstring_and_code_changes_preserve_coverage_decision(
 @pytest.mark.parametrize(
     ("path", "module"),
     [
-        ("jenkins/scripts/cbts/cbts/owner.py", "cbts.owner"),
-        ("tests/unittest/utils/owner.py", "utils.owner"),
-        ("tests/unittest/_torch/owner.py", "_torch.owner"),
+        ("scripts/owner.py", "scripts.owner"),
+        ("scripts/utils/owner.py", "scripts.utils.owner"),
+        ("scripts/_torch/owner.py", "scripts._torch.owner"),
     ],
 )
 def test_selector_keeps_binding_consumer_without_touch_rows(
@@ -1481,8 +1490,8 @@ def test_shared_fixture_imported_helper_requires_sanity(
 def test_unparsable_pytest_dependency_cannot_use_sanity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = "tests/helper.py"
-    (tmp_path / "tests").mkdir()
+    path = "tests/test_common/helper.py"
+    (tmp_path / "tests/test_common").mkdir(parents=True)
     (tmp_path / path).write_text("def caller():\n    return 2\n")
     (tmp_path / "tests/conftest.py").write_text("def invalid(")
     selector = CoverageSelector(
@@ -1792,3 +1801,27 @@ def test_missing_import_target_requires_full_run_even_with_sanity(
     assert not result.ok
     assert "import-executed change" in result.reason
     assert ("new_helper" if old_present else "old_helper") in result.reason
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "jenkins/scripts/run_tests.py",
+        "jenkins/scripts/ci_test_runner/execution.py",
+        "setup.py",
+        "cpp/kernels/fmha_v2/setup.py",
+        "tests/helper.py",
+    ],
+)
+def test_wider_collection_does_not_expand_selection_scope(tmp_path: Path, path: str) -> None:
+    class CoveredDB(_FakeDB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return True
+
+    reason = f"non-core-Python residual file: {path}"
+    result = CoverageSelector(CoveredDB(), tmp_path).decide([path], {})
+    assert not result.ok
+    assert result.reason == reason
+    residual, note = coverage_preflight(PRInputs(changed_files=[path], diffs={}), [], set())
+    assert residual == [path]
+    assert note == f"coverage tier declined: {reason}"

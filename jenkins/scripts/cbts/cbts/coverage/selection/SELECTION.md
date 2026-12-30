@@ -15,7 +15,7 @@ How the touch DB is turned into a decision about which cases to run. Collection 
 Tier 1  rules      every changed file claimed by a rule → narrow per the rule
    │               some file left unclaimed (residual)
    ▼
-Tier 2  coverage   Residual passes analysis and DB compatibility → scope=coverage
+Tier 2  coverage   Eligible residual passes analysis and DB compatibility → scope=coverage
    │               any condition unmet → decline
    ▼
         full fallback                                                     scope=null
@@ -55,6 +55,7 @@ of:
 | Gate | Condition |
 |---|---|
 | Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
+| Outside selection scope | `selection_decline` rejects ordinary Python paths outside `SELECTION_PATTERNS`, even when the DB contains attributed rows |
 | Outside collection | a residual file has no test-attributed rows and does not match the collector's include patterns |
 | Pytest dependency analysis failed | a dependency could not be read or parsed, or a standalone caller cannot schedule sanity for shared state |
 | **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
@@ -70,8 +71,10 @@ This includes imports before a test context exists. It does not trace arbitrary 
 Other Python changes still use symbol analysis. A vendor without any test-attributed row
 across both sets causes a full run.
 
-Python paths in `examples/`, `scripts/`, and other repository directories use the same
-coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.
+`SELECTION_PATTERNS` in `touch_db.py` limits ordinary Python selection to `tensorrt_llm/`, `examples/`, `scripts/`,
+`tests/test_common/` and conftest files. Both preflight and the selector use `selection_decline`.
+Other collected paths remain evidence only. Their execution rows do not bound all runtime consumers.
+Mapped vendor updates use the separate whole-file checks described above.
 
 A file without attributed rows can contribute zero local runtime cases within the collection scope.
 The selector checks the current [collector configuration](../collection/coveragerc.template).
@@ -259,7 +262,7 @@ The resulting stage set unions with every rule contribution, including
 |---|---|
 | `test_case_meta` reports incomplete | `outcome` is missing or not `passed`, or `tainted != 0` — the compact DB's logical completeness view |
 | Drove inference but has no `py_executor` rows | the coordinator ran but the worker's coverage never arrived |
-| Footprint < 30 functions | the record is near-empty |
+| Footprint < 30 library functions | the record is near-empty; count only paths under `tensorrt_llm/` |
 | On a `-Ray-` stage | the GPU worker is uninstrumented, only driver-side rows exist |
 
 Test paths do not imply that inference ran: neither `disaggregated/` integration tests nor

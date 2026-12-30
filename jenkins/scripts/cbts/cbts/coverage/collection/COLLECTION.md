@@ -23,10 +23,11 @@ No line numbers, no call counts, no call graph.
 
 The default runtime config collects Python under the checkout and the installed `tensorrt_llm`
 wheel, excluding the collector implementation and injectors themselves. Source roots bound physical paths; include patterns match repository-relative paths. Wheel paths map
-to `tensorrt_llm/...` and merge with checkout paths. Collection does not imply that every file can
-be safely used for selection: shared pytest state and incomplete attribution still need safeguards.
-Expanding the scope can change the per-test footprint heuristic and must be evaluated alongside
-selection rates, database size, and collection overhead.
+to `tensorrt_llm/...` and merge with checkout paths. Collection alone does not make a file safe for selection.
+Tier 2 uses `SELECTION_PATTERNS` in `coverage/selection/touch_db.py` to bound eligible paths.
+Shared pytest state and incomplete attribution still need safeguards.
+The near-empty check counts only library functions under `tensorrt_llm/`.
+When you widen the scope, measure selection rates, database size and collection overhead.
 
 ## 2. How
 

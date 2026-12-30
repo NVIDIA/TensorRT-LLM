@@ -70,12 +70,11 @@ collector implementation and its injectors.
 The Python bootstrap resolves `%(repository_root)s` from its own location in the checkout, so K8s
 and SLURM use the checkout visible to their test process. Include patterns match repository-relative
 paths with `fnmatch` semantics (`*` also matches `/`). Extending collection does not extend the
-coverage selector's core-Python eligibility rules.
+selection scope in `SELECTION_PATTERNS` (`coverage/selection/touch_db.py`).
 
 Source roots and filenames resolve symlinks before membership checks. Installed
 `site-packages/tensorrt_llm/` and `dist-packages/tensorrt_llm/` paths retain the same library
-identity even when the virtual environment is inside the checkout. The report skips unrelated
-top-level directories when the configured include patterns name literal top-level paths.
+identity even when the virtual environment is inside the checkout. The report prunes unrelated top-level directories only with a custom include list that names literal top-level paths.
 
 ## When it runs
 
