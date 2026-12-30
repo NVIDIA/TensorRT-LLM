@@ -414,9 +414,13 @@ captured graphs still point at the updated tensors. Check both addresses and
 values: an unchanged `data_ptr()` cannot detect stale scales.
 
 If a backend cannot refresh its tensors in place, set `cuda_graph_state_moved = True`
-on the module during the refit. The engine then releases the captured graphs and
-captures them again when no request or KV transfer owns KV pages. The FlashInfer B12x leaves use this
-mark, because FlashInfer keeps packed copies of the weights.
+on the module during the refit. Also declare `refit_moves_cuda_graph_state` on the
+module, so that a refit with parked memory fails before it moves state. The engine
+releases the captured graphs at the end of the refit. It captures them again if no
+request or KV transfer owns KV pages. Otherwise, it captures them at the next refit
+that finds no KV pages in use. The FlashInfer B12x leaves use this mark, because
+FlashInfer keeps packed copies of the weights. See
+[Weight refit and CUDA graphs](../../../../docs/source/features/ray-orchestrator.md#weight-refit-and-cuda-graphs).
 
 For EPLB migration from host copies, register each migrating weight, block
 scale, scalar and bias via `register_all_parameter_slot_and_to_fix_weight_fns`.

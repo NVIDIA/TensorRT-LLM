@@ -1803,7 +1803,7 @@ class PyExecutor:
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         # A refit released the CUDA graphs, and no capture replaced them yet.
-        self._cuda_graph_recapture_pending = False
+        self.cuda_graph_recapture_pending = False
         self.active_requests: List[LlmRequest] = []
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
@@ -17631,35 +17631,63 @@ class PyExecutor:
                 or self.disagg.has_retiring_gen_receives
                 or self._has_pending_connector_transfers())
 
-    def refresh_cuda_graphs_after_refit(self) -> None:
+    def check_memory_for_refit_finalize(self) -> None:
+        """Reject a refit that needs a CUDA graph capture while memory is parked.
+
+        All ranks must call this method together. All ranks raise if one rank
+        has parked memory, so the caller can resume the memory and try again.
+
+        Raises:
+            RuntimeError: Runtime memory is parked, and a refit of this model
+                moves memory that CUDA graphs address.
+        """
+        parked = bool(self._sleeping_memory_tags)
+        moves = self.model_engine.refit_moves_cuda_graph_state()
+        if self.dist.world_size > 1:
+            votes = self.dist.allgather((parked, moves))
+            parked = any(vote[0] for vote in votes)
+            moves = any(vote[1] for vote in votes)
+        if parked and moves:
+            raise RuntimeError(
+                "Cannot finalize the weight update while runtime memory is "
+                "parked, because this model must capture its CUDA graphs again. "
+                "Resume all runtime memory, then call update_weights(None).")
+
+    def refresh_cuda_graphs_after_refit(self, *, failed: bool = False) -> None:
         """Replace the CUDA graphs that address memory a refit moved.
 
         The caller must hold the control barrier and reset the prefix cache.
-        All ranks must call this method together.
+        All ranks must call this method together, also a rank whose refit failed.
 
-        The capture fills the KV cache with zeros. If KV pages are in use, the
-        engine releases the graphs and runs batches eagerly. The next refit
-        that finds no KV pages in use captures the graphs again.
+        The capture fills the KV cache with zeros. The engine thus captures only
+        if all ranks completed the refit, no KV pages are in use, and no runtime
+        memory is parked. Otherwise it releases the graphs and runs batches
+        eagerly. The next call that finds all ranks idle captures the graphs.
+
+        Args:
+            failed: Whether the refit failed on this rank.
         """
         moved = self.model_engine.take_cuda_graph_state_moved()
-        idle = not self._kv_pages_in_use()
+        idle = not (failed or self._sleeping_memory_tags
+                    or self._kv_pages_in_use())
         if self.dist.world_size > 1:
             votes = self.dist.allgather((moved, idle))
             moved = any(vote[0] for vote in votes)
             idle = all(vote[1] for vote in votes)
         if moved and self.model_engine.release_cuda_graphs_for_refit(
                 self.resource_manager):
-            self._cuda_graph_recapture_pending = True
-        if not self._cuda_graph_recapture_pending:
+            self.cuda_graph_recapture_pending = True
+        if not self.cuda_graph_recapture_pending:
             return
         if not idle:
-            if self._enable_remote_tail_adp:
+            if self._enable_remote_tail_adp and not self._sleeping_memory_tags:
                 # The release freed the reserved idle row that queueing needs.
                 self._initialize_remote_tail_adp()
             logger.warning(
-                "A refit released the CUDA graphs while requests or KV "
-                "transfers were in flight. Batches run eagerly until a refit "
-                "that finds the engine idle captures the graphs again.")
+                "A refit released the CUDA graphs, and the engine cannot capture "
+                "them now. KV pages are in use, runtime memory is parked, or the "
+                "refit failed. Batches run eagerly until a refit or a "
+                "reset_prefix_cache call finds the engine idle.")
             return
         logger.info("Recapturing CUDA graphs after refit")
         with self.warmup_scope():
@@ -17672,7 +17700,7 @@ class PyExecutor:
                 if self._enable_remote_tail_adp:
                     self._initialize_remote_tail_adp()
             torch.cuda.current_stream().wait_stream(self.execution_stream)
-        self._cuda_graph_recapture_pending = False
+        self.cuda_graph_recapture_pending = False
 
     def invalidate_v1_prefix_cache_for_sleep(
             self, tags: List[ExecutorMemoryType]) -> None:

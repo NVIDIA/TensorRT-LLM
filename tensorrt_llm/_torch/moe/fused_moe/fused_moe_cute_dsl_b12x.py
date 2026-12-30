@@ -361,6 +361,11 @@ class CuteDslB12xFusedMoEBase:
         self._b12x_weights: dict | None = None
         self.b12x_wrapper = None
 
+    @property
+    def refit_moves_cuda_graph_state(self) -> bool:
+        """Whether a refit of this leaf moves memory that captured CUDA graphs address."""
+        return self._b12x_use_cuda_graph
+
     def _get_quant_method(self) -> object:
         """The b12x-aware NVFP4 quant method; its ``transform_weights`` attaches
         the ``b12x_wrapper`` / ``_b12x_weights`` the decode path reads."""

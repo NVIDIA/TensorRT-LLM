@@ -19,6 +19,7 @@ import sys
 import types
 from collections.abc import Iterator
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -27,6 +28,7 @@ import torch
 from torch import nn
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, shared_cache
 
+from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm.llmapi import rlhf_utils
 from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 
@@ -192,7 +194,6 @@ def test_finish_weight_update_invalidates_cache_and_recaptures() -> None:
         model_engine=model_engine,
         resource_manager=resource_manager,
         reset_prefix_cache=MagicMock(),
-        refresh_cuda_graphs_after_refit=MagicMock(),
     )
     extension = WorkerExtension.__new__(WorkerExtension)
     extension.engine = engine
@@ -203,27 +204,35 @@ def test_finish_weight_update_invalidates_cache_and_recaptures() -> None:
     engine.reset_prefix_cache.assert_called_once_with()
     synchronize.assert_called_once_with()
     model_engine.restore_compiled_model_after_refit.assert_called_once_with(resource_manager)
-    engine.refresh_cuda_graphs_after_refit.assert_called_once_with()
 
 
-def _refresh_graphs_after_refit(
-    executor: SimpleNamespace, votes: list[tuple[bool, bool]] | None = None
-) -> None:
-    from tensorrt_llm._torch.pyexecutor import py_executor
-
+def _set_votes(executor: SimpleNamespace, votes: list[tuple[bool, bool]] | None) -> None:
     executor.dist = SimpleNamespace(
         world_size=len(votes or [()]), mapping=None, allgather=MagicMock(return_value=votes)
     )
+
+
+def _refresh_graphs_after_refit(
+    executor: SimpleNamespace,
+    votes: list[tuple[bool, bool]] | None = None,
+    failed: bool = False,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    _set_votes(executor, votes)
     with (
         patch("torch.cuda.current_stream"),
         patch("torch.cuda.stream", return_value=nullcontext()),
         patch.object(py_executor, "distributed_warmup_guard", return_value=nullcontext()),
     ):
-        py_executor.PyExecutor.refresh_cuda_graphs_after_refit(executor)
+        py_executor.PyExecutor.refresh_cuda_graphs_after_refit(executor, failed=failed)
 
 
 def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleNamespace:
-    """Build an executor stub. ``kv_owner`` names the owner of its KV pages, if any."""
+    """Build an executor stub.
+
+    ``kv_owner`` names the owner of its KV pages. ``"parked"`` parks runtime memory instead.
+    """
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     model_engine = MagicMock()
@@ -236,7 +245,8 @@ def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleName
         disagg=SimpleNamespace(has_retiring_gen_receives=kv_owner == "receive"),
         _num_inflight_kv_transfers=lambda: int(kv_owner == "send"),
         _has_pending_connector_transfers=lambda: kv_owner == "connector",
-        _cuda_graph_recapture_pending=False,
+        _sleeping_memory_tags={"model"} if kv_owner == "parked" else set(),
+        cuda_graph_recapture_pending=False,
         _enable_remote_tail_adp=False,
         _initialize_remote_tail_adp=MagicMock(),
         _reset_adp_packed_sync_for_warmup=MagicMock(),
@@ -257,6 +267,7 @@ def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleName
         (True, "failed_transfer", 0),
         (True, "receive", 0),
         (True, "connector", 0),
+        (True, "parked", 0),
     ],
 )
 def test_refit_that_moves_graph_state_releases_and_recaptures(
@@ -274,8 +285,12 @@ def test_refit_that_moves_graph_state_releases_and_recaptures(
 
 @pytest.mark.parametrize(
     "ranks,recaptures",
-    [([(False, None), (True, None)], 1), ([(True, None), (True, "request")], 0)],
-    ids=["one_rank_moved", "one_rank_busy"],
+    [
+        ([(False, None), (True, None)], 1),
+        ([(True, None), (True, "request")], 0),
+        ([(True, None), (False, "failed_refit")], 0),
+    ],
+    ids=["one_rank_moved", "one_rank_busy", "one_rank_failed"],
 )
 def test_ranks_agree_on_graph_release_and_recapture(
     ranks: list[tuple[bool, str | None]], recaptures: int
@@ -285,7 +300,7 @@ def test_ranks_agree_on_graph_release_and_recapture(
     for (moved, kv_owner), vote in zip(ranks, votes, strict=True):
         executor = _make_refit_executor(moved, kv_owner)
 
-        _refresh_graphs_after_refit(executor, votes)
+        _refresh_graphs_after_refit(executor, votes, failed=kv_owner == "failed_refit")
 
         executor.dist.allgather.assert_called_once_with(vote)
         engine = executor.model_engine
@@ -312,18 +327,69 @@ def test_idle_refit_recaptures_graphs_that_a_busy_refit_released() -> None:
     engine.recapture_cuda_graphs_after_refit.assert_called_once_with(executor.resource_manager)
 
 
+def test_busy_refit_restores_no_idle_row_in_parked_memory() -> None:
+    executor = _make_refit_executor(moved=True, kv_owner="parked")
+    executor._enable_remote_tail_adp = True
+
+    _refresh_graphs_after_refit(executor)
+
+    executor._initialize_remote_tail_adp.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "parked,moves,votes,rejected",
+    [
+        (True, True, None, True),
+        (True, False, None, False),
+        (False, True, None, False),
+        # One rank has parked memory, and a different rank has the B12x layers.
+        (True, False, [(True, False), (False, True)], True),
+    ],
+)
+def test_finalize_is_rejected_on_parked_memory(
+    parked: bool, moves: bool, votes: list[tuple[bool, bool]] | None, rejected: bool
+) -> None:
+    """Only a model that must capture its graphs again rejects parked memory."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    executor = _make_refit_executor(moved=False, kv_owner="parked" if parked else None)
+    executor.model_engine.refit_moves_cuda_graph_state.return_value = moves
+    _set_votes(executor, votes)
+
+    with pytest.raises(RuntimeError, match="Resume all") if rejected else nullcontext():
+        PyExecutor.check_memory_for_refit_finalize(executor)
+
+    if votes is not None:
+        executor.dist.allgather.assert_called_once_with((parked, moves))
+
+
+class _Encoder(MultimodalEncoderMixin, nn.Module):
+    def __init__(self) -> None:
+        nn.Module.__init__(self)
+        self._blocks_graph_runner = MagicMock()
+
+
 def test_model_engine_replaces_graphs_without_full_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The engine clears the marks, frees the dummies first, and only captures graphs."""
+    """The engine frees the dummies before each step and captures only what it released.
+
+    It keeps the encoder graphs, because only the engine setup captures them.
+    """
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
     from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 
     calls = MagicMock()
     monkeypatch.setattr(torch.cuda, "synchronize", calls.synchronize)
     graph_runner = calls.graph_runner
-    graph_runner.graphs = {"key": object()}
+    # Prefill graphs can exist without decode graphs.
+    graph_runner.graphs = {}
     runner = DecoderRunner.__new__(DecoderRunner)
     runner._graphs = calls.graphs
     runner._graphs.cuda_graph_runner = graph_runner
+    runner._graphs.skip_capture_warmup_requested = True
+    runner._graphs.capture_as_configured = partial(
+        DecoderCudaGraphs.capture_as_configured, runner._graphs
+    )
     runner._warmup = calls.warmup
     runner._host_uploader = runner._h2d_cache = None
     engine = ModelEngine.__new__(ModelEngine)
@@ -332,10 +398,17 @@ def test_model_engine_replaces_graphs_without_full_warmup(monkeypatch: pytest.Mo
     engine._torch_compile_backend = None
     engine._metrics = {}
     engine.warmup_scope = nullcontext
-    engine.model = nn.Sequential(nn.Identity(), nn.Identity())
+    encoder = _Encoder()
+    encoder_graphs = encoder._blocks_graph_runner
+    engine.model = nn.Sequential(nn.Identity(), nn.Identity(), encoder)
+    assert not engine.refit_moves_cuda_graph_state()
+    engine.model[0].clear_blocks_cuda_graph = MagicMock()
+    engine.model[1].refit_moves_cuda_graph_state = True
     engine.model[1].cuda_graph_state_moved = True
     resources = MagicMock()
+    resources.get_resource_manager.return_value.is_estimating_kv_cache = False
 
+    assert engine.refit_moves_cuda_graph_state()
     assert engine.take_cuda_graph_state_moved()
     assert not engine.take_cuda_graph_state_moved()
 
@@ -345,15 +418,21 @@ def test_model_engine_replaces_graphs_without_full_warmup(monkeypatch: pytest.Mo
         call.graph_runner.release_padding_dummies(resources),
         call.graphs.release(release_nccl_window_owners=True),
     ]
+    engine.model[0].clear_blocks_cuda_graph.assert_called_once()
+    assert encoder._blocks_graph_runner is encoder_graphs
+    encoder_graphs.clear.assert_not_called()
 
     calls.reset_mock()
     engine.recapture_cuda_graphs_after_refit(resources)
     assert calls.mock_calls == [
-        call.graphs.warmup_and_capture(resources),
+        call.graph_runner.release_padding_dummies(resources),
+        call.graphs.warmup_and_capture(
+            resources, allow_single_pass=True, warm_up_before_capture=False
+        ),
         call.graph_runner.preallocate_padding_dummies(resources),
     ]
 
-    graph_runner.graphs = {}
+    engine._runner = None
     assert not engine.release_cuda_graphs_for_refit(resources)
 
 
@@ -401,7 +480,9 @@ def _make_worker_extension(device_id: int = 0) -> tuple[WorkerExtension, nn.Modu
         control_action=lambda drain=True: nullcontext(),
         invalidate_multimodal_encoder_cache=MagicMock(),
         reset_prefix_cache=MagicMock(),
+        check_memory_for_refit_finalize=MagicMock(),
         refresh_cuda_graphs_after_refit=MagicMock(),
+        cuda_graph_recapture_pending=False,
         resource_manager=object(),
     )
     return extension, model, model_loader
@@ -423,22 +504,54 @@ def test_a_finalized_refit_turns_the_nonfinite_logits_check_on() -> None:
     _refit_with_nonfinite_check_off(extension)
 
     assert extension.engine.sampler.fail_nonfinite_logits
+    extension.engine.refresh_cuda_graphs_after_refit.assert_called_once_with(failed=False)
 
 
-@pytest.mark.parametrize("failing_step", ["finalize", "recapture"])
-def test_a_failed_refit_leaves_the_nonfinite_logits_check_off(failing_step: str) -> None:
+@pytest.mark.parametrize("failing_step", ["begin", "finalize", "restore"])
+def test_a_failed_refit_joins_the_graph_refresh_and_leaves_the_nonfinite_logits_check_off(
+    failing_step: str,
+) -> None:
     extension, _, model_loader = _make_worker_extension()
-    failing = (
-        model_loader.finalize_update_weights
-        if failing_step == "finalize"
-        else extension.engine.model_engine.restore_compiled_model_after_refit
-    )
+    model_engine = extension.engine.model_engine
+    failing = {
+        "begin": model_engine.unwrap_compiled_model_for_refit,
+        "finalize": model_loader.finalize_update_weights,
+        "restore": model_engine.restore_compiled_model_after_refit,
+    }[failing_step]
     failing.side_effect = RuntimeError("refit failed")
 
     with pytest.raises(RuntimeError, match="refit failed"):
         _refit_with_nonfinite_check_off(extension)
 
     assert not extension.engine.sampler.fail_nonfinite_logits
+    # The refresh is collective, so a failed rank must join it.
+    extension.engine.refresh_cuda_graphs_after_refit.assert_called_once_with(failed=True)
+
+
+def test_a_refit_rejected_on_parked_memory_can_finish_later() -> None:
+    extension, model, model_loader = _make_worker_extension()
+    model.first_pre_reload_weights = True
+    extension.engine.check_memory_for_refit_finalize.side_effect = [RuntimeError("parked"), None]
+
+    with pytest.raises(RuntimeError, match="parked"):
+        _refit_with_nonfinite_check_off(extension)
+    model_loader.abort_update_weights.assert_not_called()
+
+    _refit_with_nonfinite_check_off(extension)
+    model_loader.finalize_update_weights.assert_called_once_with()
+    # The second call continues the session and does not start a new one.
+    model_loader.begin_update_weights.assert_not_called()
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_prefix_cache_reset_captures_graphs_that_a_busy_refit_released(pending: bool) -> None:
+    extension, _, _ = _make_worker_extension()
+    extension.engine.cuda_graph_recapture_pending = pending
+
+    extension.reset_prefix_cache()
+
+    extension.engine.reset_prefix_cache.assert_called_once_with()
+    assert extension.engine.refresh_cuda_graphs_after_refit.call_count == int(pending)
 
 
 def _make_cuda_handle_args(

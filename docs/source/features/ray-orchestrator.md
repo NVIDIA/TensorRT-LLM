@@ -32,6 +32,32 @@ Currently available:
 - Performance optimization
 - Integration with RLHF frameworks, such as [Verl](https://github.com/volcengine/verl) and [NVIDIA NeMo-RL](https://github.com/NVIDIA-NeMo/RL).
 
+## Weight Refit and CUDA Graphs
+
+`WorkerExtension.update_weights` replaces the weights of a running model. Most models
+refresh their weights in place, so their CUDA graphs stay valid.
+
+A refit of an NVFP4 or W4A16 NVFP4 MoE model on the FlashInfer B12x backend moves memory
+that the CUDA graphs address. The final `update_weights(None)` call thus releases the
+decode and prefill graphs and captures them again. These rules apply to such a model:
+
+- The capture needs all ranks to be idle, because it fills the KV cache with zeros.
+- If requests or KV transfers are in flight, batches run without CUDA graphs after the
+  refit. An in-flight refit (`drain=False`) at each training step thus keeps decode eager.
+- The next refit that finds all ranks idle captures the graphs. To capture them between
+  refits, call `WorkerExtension.reset_prefix_cache` on all ranks. This call waits for the
+  active requests to finish.
+- Resume all runtime memory before `update_weights(None)`. The call raises an error if
+  memory is parked. See [Runtime Memory Checkpointing](sleep-wakeup.md).
+
+A framework that runs the refit hooks itself must do these steps on every rank, in one
+control action:
+
+1. Call `finalize_weight_update()`.
+2. Call `finish_weight_update()`.
+3. Call `engine.refresh_cuda_graphs_after_refit()`. If a previous step fails on a rank,
+   call it on that rank with `failed=True`.
+
 ## Architecture
 This feature introduces new classes such as [RayExecutor](source:tensorrt_llm/llmapi/engine_client/ray_executor.py) and [RayGPUWorker](source:tensorrt_llm/executor/ray/gpu_worker.py) for Ray actor lifecycle management and distributed inference. In Ray mode, collective ops run on [torch.distributed](https://docs.pytorch.org/tutorials/beginner/dist_overview.html) without MPI. We welcome contributions to improve and extend this support.
 

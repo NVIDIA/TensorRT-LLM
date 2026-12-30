@@ -459,6 +459,25 @@ class DecoderCudaGraphs:
         """Allocate the padding dummies while the KV cache is still empty."""
         self.cuda_graph_runner.preallocate_padding_dummies(resource_manager)
 
+    def capture_as_configured(self, resource_manager: ResourceManager) -> None:
+        """Run :meth:`warmup_and_capture` with the passes that the environment selects.
+
+        KV-cache estimation always uses both passes, so the KV-cache size ignores the
+        single-pass switch. ``TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1`` drops the
+        eager forward that each shape runs before its capture.
+
+        Args:
+            resource_manager: The resource manager that supplies the warmup requests.
+        """
+        kv_cache_manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        self.warmup_and_capture(
+            resource_manager,
+            allow_single_pass=not getattr(kv_cache_manager, "is_estimating_kv_cache", False),
+            warm_up_before_capture=not self.skip_capture_warmup_requested,
+        )
+
     def warmup_and_capture(
         self,
         resource_manager: ResourceManager,

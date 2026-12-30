@@ -34,6 +34,7 @@ from ..attention.backends.interface import AttentionMetadata, AttentionRuntimeFe
 from ..compilation.backend import Backend
 from ..distributed import Distributed
 from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
+from ..models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
 from ..models.modeling_utils import (
     DecoderModelForCausalLM,
@@ -1190,10 +1191,13 @@ class ModelEngine:
         self,
         *,
         release_nccl_window_owners: bool = True,
+        release_encoder_graphs: bool = True,
     ) -> None:
         model = getattr(self, "model", None)
         if model is not None:
             for module in model.modules():
+                if not release_encoder_graphs and isinstance(module, MultimodalEncoderMixin):
+                    continue
                 clear_blocks_graph = getattr(module, "clear_blocks_cuda_graph", None)
                 if clear_blocks_graph is not None:
                     clear_blocks_graph(release_nccl_window_owners=release_nccl_window_owners)
@@ -1329,24 +1333,33 @@ class ModelEngine:
             moved |= bool(module.__dict__.pop("cuda_graph_state_moved", False))
         return moved
 
+    def refit_moves_cuda_graph_state(self) -> bool:
+        """Return whether a refit of this model moves memory that CUDA graphs address."""
+        return any(
+            getattr(module, "refit_moves_cuda_graph_state", False)
+            for module in self.model.modules()
+        )
+
     def release_cuda_graphs_for_refit(self, resource_manager: ResourceManager) -> bool:
-        """Release all captured CUDA graphs and their padding dummies.
+        """Release the decode and prefill CUDA graphs and the padding dummies.
 
         Batches run eagerly until :meth:`recapture_cuda_graphs_after_refit`.
+        The block graphs of multimodal encoders stay. They read only weights that
+        a refit copies in place, and only the engine setup captures them.
 
         Args:
             resource_manager: The resource manager that owns the padding dummies.
 
         Returns:
-            Whether the engine had captured graphs to release.
+            Whether the engine has a decoder runner, which can capture the graphs again.
         """
         runner = self.cuda_graph_runner
-        if runner is None or not runner.graphs:
+        if runner is None:
             return False
         torch.cuda.synchronize()
         # Release the dummies first, because clear() does not free their KV blocks.
         runner.release_padding_dummies(resource_manager)
-        self._release_model_owned_cuda_graphs()
+        self._release_model_owned_cuda_graphs(release_encoder_graphs=False)
         self._release_cuda_graphs()
         return True
 
@@ -1361,9 +1374,13 @@ class ModelEngine:
             resource_manager: The resource manager that supplies the warmup requests.
         """
         assert isinstance(self._runner, DecoderRunner)
+        graph_runner = self._runner.cuda_graph_runner
+        # Eager steps after the release can allocate padding dummies again. The
+        # capture only drops its references to them, so free their KV blocks here.
+        graph_runner.release_padding_dummies(resource_manager)
         with self.warmup_scope():
             self._runner.recapture_graphs(resource_manager)
-        self.cuda_graph_runner.preallocate_padding_dummies(resource_manager)
+        graph_runner.preallocate_padding_dummies(resource_manager)
 
     # Back-compat aliases. Callers probe these names with getattr() and fall
     # back to doing nothing, so removing them would silently skip the unwrap

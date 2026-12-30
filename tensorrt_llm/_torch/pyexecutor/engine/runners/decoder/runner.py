@@ -595,7 +595,7 @@ class DecoderRunner(ScheduledModelRunner):
         Args:
             resource_manager: The resource manager that supplies the warmup requests.
         """
-        self._graphs.warmup_and_capture(resource_manager)
+        self._graphs.capture_as_configured(resource_manager)
         if self._h2d_cache is not None:
             self._h2d_cache.clear()
 

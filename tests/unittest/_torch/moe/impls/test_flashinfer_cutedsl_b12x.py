@@ -1065,6 +1065,7 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
             use_cuda_graph=True,
         )
         assert not hasattr(leaf, "cuda_graph_state_moved")
+        assert leaf.refit_moves_cuda_graph_state
         first_wrapper_id = id(leaf.b12x_wrapper)
         old_addr = leaf.b12x_wrapper._moe_output.data_ptr()
         buf_ref = weakref.ref(leaf.b12x_wrapper._moe_output)

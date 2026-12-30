@@ -4348,6 +4348,13 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 module.num_experts).to(torch.float32).contiguous())
             fc2_input_scale_b12x = (1.0 / fc2_input_scale).to(torch.float32)
 
+        # A refit replaces the wrapper, the alphas and the packed weight copies in
+        # FlashInfer. Captured CUDA graphs hold the addresses of this memory.
+        # Set the mark before the first replacement, because a later step can fail.
+        if (getattr(module, "b12x_wrapper", None) is not None
+                and getattr(module, "_b12x_use_cuda_graph", False)):
+            module.cuda_graph_state_moved = True
+
         # TRT-LLM packs 16 FP4 values per int64. flashinfer's internal
         # ``view(torch.float4_e2m1fn_x2)`` requires byte-contiguous storage
         # (stride[-1] == 1 in bytes); a uint8 view of the int64 tensor
@@ -4403,11 +4410,6 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 # Free the freshly allocated buffer; reuse the existing one.
                 wrapper._moe_output = shared
 
-        # A refit replaces the wrapper, the alphas and the packed weight copies in
-        # FlashInfer. Captured CUDA graphs hold the addresses of this memory.
-        if (getattr(module, "b12x_wrapper", None) is not None
-                and getattr(module, "_b12x_use_cuda_graph", False)):
-            module.cuda_graph_state_moved = True
         module.b12x_wrapper = wrapper
 
         logger.info_once(

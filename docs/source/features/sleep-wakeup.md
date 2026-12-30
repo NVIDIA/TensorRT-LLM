@@ -363,6 +363,9 @@ GMS loading. GMS mappings and sessions have a separate lifecycle.
   changing memory can put the worker in a terminal failed state because a
   partially changed distributed state cannot be safely reconciled.
 - A host-memory backup is usable only by the same live runtime process.
+- Resume all runtime memory before the final `update_weights(None)` call of a weight
+  refit. Some models capture their CUDA graphs again in this call. See
+  [Weight Refit and CUDA Graphs](ray-orchestrator.md#weight-refit-and-cuda-graphs).
 - Put `resume()` in a `finally` block if the LLM must remain usable when the
   caller's intervening work fails.
 

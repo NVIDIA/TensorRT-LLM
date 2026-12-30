@@ -414,7 +414,6 @@ class WorkerExtension:
         self.engine.reset_prefix_cache()
         torch.cuda.synchronize()
         self.engine.model_engine.restore_compiled_model_after_refit(self.engine.resource_manager)
-        self.engine.refresh_cuda_graphs_after_refit()
 
     def finalize_weight_update(self) -> None:
         """Finalize a refit and refresh post-load state safely for CUDA Graph replay."""
@@ -432,6 +431,43 @@ class WorkerExtension:
                 module, "_weights_removed", False
             ):
                 module.post_load_weights()
+
+    def _ensure_weight_update_started(self) -> None:
+        """Prepare the model on the first call of an update session."""
+        model = self.engine.model_engine.model
+        if not hasattr(model, "first_pre_reload_weights"):
+            self.begin_weight_update()
+            setattr(model, "first_pre_reload_weights", True)
+
+    def _finalize_refit(self) -> None:
+        """Run all finalize steps, then refresh the CUDA graphs on every rank.
+
+        The refresh is collective. A rank whose finalize steps fail must also
+        join it. Otherwise the other ranks wait for this rank.
+        """
+        failed = True
+        try:
+            self._ensure_weight_update_started()
+            self.finalize_weight_update()
+            moe_load_balancer = getattr(self.engine.model_engine, "moe_load_balancer", None)
+            if isinstance(moe_load_balancer, BaseMoeLoadBalancer):
+                moe_load_balancer.register_weight_slots_after_to_cuda()
+                logger.info("moe_load_balancer finalizing model...")
+                moe_load_balancer.finalize_model()
+                logger.info("moe_load_balancer finalize model done")
+            # Finalization can post-process weights; drop outputs encoded
+            # since the last bucket reload.
+            self.engine.invalidate_multimodal_encoder_cache()
+            delattr(self.engine.model_engine.model, "first_pre_reload_weights")
+
+            # Done once after all buckets to avoid per-bucket cleanup overhead.
+            gc.collect()
+            torch.cuda.ipc_collect()
+            torch.cuda.empty_cache()
+            self.finish_weight_update()
+            failed = False
+        finally:
+            self.engine.refresh_cuda_graphs_after_refit(failed=failed)
 
     @control_action_decorator
     def update_weights(self, ipc_handles: Optional[dict] = None):
@@ -452,13 +488,15 @@ class WorkerExtension:
         Raises:
             ValueError: If the current device's UUID is not found in ``ipc_handles`` or a
                         serialized handle payload is malformed or fails validation.
+            RuntimeError: If ``ipc_handles`` is ``None``, runtime memory is parked, and the
+                        model must capture its CUDA graphs again. The update session stays open.
             Exception: Re-raises any exception encountered during weight update.
         """
+        if ipc_handles is None:
+            self.engine.check_memory_for_refit_finalize()
         try:
-            if not hasattr(self.engine.model_engine.model, "first_pre_reload_weights"):
-                self.begin_weight_update()
-                setattr(self.engine.model_engine.model, "first_pre_reload_weights", True)
             if ipc_handles is not None:
+                self._ensure_weight_update_started()
                 logger.info("Update weights from IPC handles")
                 device_uuid = get_device_uuid(self.device_id)
 
@@ -497,23 +535,7 @@ class WorkerExtension:
                 torch.cuda.ipc_collect()
             else:
                 logger.info("Finalize update weights")
-                self.finalize_weight_update()
-                moe_load_balancer = getattr(self.engine.model_engine, "moe_load_balancer", None)
-                if isinstance(moe_load_balancer, BaseMoeLoadBalancer):
-                    moe_load_balancer.register_weight_slots_after_to_cuda()
-                    logger.info("moe_load_balancer finalizing model...")
-                    moe_load_balancer.finalize_model()
-                    logger.info("moe_load_balancer finalize model done")
-                # Finalization can post-process weights; drop outputs encoded
-                # since the last bucket reload.
-                self.engine.invalidate_multimodal_encoder_cache()
-                delattr(self.engine.model_engine.model, "first_pre_reload_weights")
-
-                # Done once after all buckets to avoid per-bucket cleanup overhead.
-                gc.collect()
-                torch.cuda.ipc_collect()
-                torch.cuda.empty_cache()
-                self.finish_weight_update()
+                self._finalize_refit()
                 self.engine.sampler.fail_nonfinite_logits = True
 
         except Exception as e:
@@ -530,8 +552,13 @@ class WorkerExtension:
         Drains in-flight requests first, like update_weights(): clearing the reuse state
         detaches the whole radix tree, and a request that is still holding blocks from it
         would go on committing into the detached subtree.
+
+        If an earlier refit released the CUDA graphs and could not capture them again, this
+        method captures them.
         """
         self.engine.reset_prefix_cache()
+        if self.engine.cuda_graph_recapture_pending:
+            self.engine.refresh_cuda_graphs_after_refit()
 
     @control_action_decorator
     def wait_for_engine_idle(self) -> None:
