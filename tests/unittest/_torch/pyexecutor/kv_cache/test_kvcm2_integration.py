@@ -9910,6 +9910,8 @@ class TestVetoedContextChunk:
         assert cache.capacity == context.prompt_len
         self._run(manager, released)
         assert cache.history_length == context.prompt_len
+        for request in (generation, context):
+            manager.free_resources(request)
 
     def test_chunk_dropped_after_scheduling_is_given_back(self, manager) -> None:
         """A chunk the scheduler grew but _schedule drops (here the KV-length cap) gives the growth
