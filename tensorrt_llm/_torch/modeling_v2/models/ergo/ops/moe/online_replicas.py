@@ -182,7 +182,10 @@ class OnlineReplicas:
             if vote and self._folds:
                 chosen = plan_replicas(self._history, self._held, _MARGIN, _MAX_MOVES)
                 digest = hashlib.sha256(repr(chosen).encode()).hexdigest()
-        except Exception as error:  # noqa: BLE001 - a rank that cannot plan votes None, so no rank moves
+        except (
+            ValueError,
+            IndexError,
+        ) as error:  # a rank that cannot plan votes None, so no rank moves
             logger.warning(
                 f"Ergo online replicas: planning failed ({error!r}); keeping the current replicas"
             )
@@ -199,10 +202,7 @@ class OnlineReplicas:
                     self._move(chosen)
             elif any(v is not None for v in votes):
                 logger.warning("Ergo online replicas: ranks disagree on the plan; skipping")
-        try:
-            self._take_snapshot()
-        except Exception as error:  # noqa: BLE001 - a missing snapshot only skips the next fold
-            logger.warning(f"Ergo online replicas: statistics snapshot failed ({error!r})")
+        self._take_snapshot()
 
     def _take_snapshot(self) -> None:
         # A snapshot that fails part way leaves no event, so the next fold skips it.
