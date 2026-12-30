@@ -230,6 +230,27 @@ class TestAsyncLoadAudio:
             assert sample_rate == rate == 16000
             np.testing.assert_array_equal(samples, expected.astype(np.float32), strict=True)
 
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_load_audio_from_http(self, tmp_path, use_async):
+        path = tmp_path / "input.wav"
+        _make_audio_file(str(path))
+        expected, rate = utils_module.load_audio(str(path))
+        data = path.read_bytes()
+        url = "https://example.test/input.wav"
+
+        if use_async:
+            with patch.object(utils_module, "_safe_aiohttp_get", return_value=data):
+                samples, sample_rate = await async_load_audio(url)
+        else:
+            response = Mock(content=data)
+            with patch.object(media_io_module, "_safe_request_get", return_value=response):
+                samples, sample_rate = utils_module.load_audio(url)
+
+        assert sample_rate == rate == 16000
+        assert samples.dtype == np.float32
+        np.testing.assert_array_equal(samples, expected, strict=True)
+
     @pytest.mark.asyncio
     async def test_cpu_work_runs_in_executor(self):
         """soundfile.read must not run on the event loop thread."""
