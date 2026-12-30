@@ -63,6 +63,7 @@ from .rank_state import RankIterStatsPayload, RankState
 if TYPE_CHECKING:
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings.executor import Request as ExecutorRequest
 
     from ..connectors.kv_cache_connector import KvCacheConnectorManager
     from ..executor_request_queue import RequestQueueItem
@@ -103,7 +104,7 @@ def _num_input_tokens(request) -> int:
     return len(getattr(request, "input_token_ids", [])) + trimmed
 
 
-def _prompt_array(request) -> np.ndarray:
+def _prompt_array(request: ExecutorRequest) -> np.ndarray:
     """The prompt as an int32 array: one memcpy, not the per-token list of ``input_token_ids``."""
     return request.get_input_token_ids_array()
 

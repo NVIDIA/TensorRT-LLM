@@ -931,7 +931,7 @@ def target_logprob_divisor(request: "LlmRequest",
     return params.temperature
 
 
-def _edits_shard_logits(request, max_bad_words: int) -> bool:
+def _edits_shard_logits(request: "LlmRequest", max_bad_words: int) -> bool:
     """Whether ``request`` edits its logits beyond a temperature and ``max_bad_words`` bad words:
     penalties, a bias, more bad words or a logits post-processor."""
     config = getattr(request, "sampling_config", None)
