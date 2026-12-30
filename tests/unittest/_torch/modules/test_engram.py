@@ -1850,6 +1850,38 @@ def test_ep2_p2p_wait_release_fake_and_record_stream_external() -> None:
         cudart.cudaFree(ptr)
 
 
+@torch.inference_mode()
+def test_engram_precompute_graph_replay() -> None:
+    config = EngramConfig(
+        max_ngram_size=2,
+        n_embed_per_ngram=8,
+        n_head_per_ngram=2,
+        hidden_size=8,
+        hc_mult=1,
+        dtype=torch.float32,
+    )
+    mod = engram_module.Engram(
+        1, config, vocab_sizes_flat=[4, 4], stream=torch.cuda.Stream()
+    ).cuda()
+    ids = torch.zeros((2, 2), dtype=torch.int64, device="cuda")
+    assert mod.sync_event is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        mod.precompute(ids)
+        stream.wait_event(mod.sync_event)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        embeddings = mod.precompute(ids)
+        stream.wait_event(mod.sync_event)
+        result = embeddings.clone()
+    for index in (1, 2):
+        ids.fill_(index)
+        graph.replay()
+        torch.testing.assert_close(result, mod.multi_head_embedding(ids).flatten(-2))
+
+
 @pytest.mark.cpu_only
 def test_engram_precompute_stream_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     """Engram.precompute gates side-stream execution and record_stream calls."""
@@ -1873,14 +1905,22 @@ def test_engram_precompute_stream_gating(monkeypatch: pytest.MonkeyPatch) -> Non
     side_stream = Mock(name="side_stream")
     sync_event = Mock(name="sync_event")
     entered_streams: list[object] = []
+    active_stream = caller_stream
+    operations: list[tuple[str, object]] = []
+    sync_event.record.side_effect = lambda: operations.append(("record", active_stream))
     capturing = False
 
     @contextlib.contextmanager
     def _fake_stream_ctx(stream: object):
+        nonlocal active_stream
         entered_streams.append(stream)
-        yield
+        previous, active_stream = active_stream, stream
+        try:
+            yield
+        finally:
+            active_stream = previous
 
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: caller_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: active_stream)
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
 
@@ -1888,9 +1928,12 @@ def test_engram_precompute_stream_gating(monkeypatch: pytest.MonkeyPatch) -> Non
     torch.nn.Module.__init__(mod)
     mod.stream = side_stream
     mod.sync_event = sync_event
-    mod.multi_head_embedding = lambda ids: _TrackedTensor(
-        torch.zeros((ids.shape[0], 2, 4), dtype=torch.float32)
-    )
+
+    def lookup(ids: _TrackedTensor) -> _TrackedTensor:
+        operations.append(("lookup", active_stream))
+        return _TrackedTensor(torch.zeros((ids.shape[0], 2, 4), dtype=torch.float32))
+
+    mod.multi_head_embedding = lookup
 
     cap = engram_module._ENGRAM_PRECOMPUTE_STREAM_MAX_TOKENS
 
@@ -1941,3 +1984,8 @@ def test_engram_precompute_stream_gating(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cap_out.recorded_streams == []
     sync_event.record.assert_called_once()
     assert cap_out.shape == (16, 8)
+    assert operations == [
+        (op, stream)
+        for stream in (caller_stream, caller_stream, side_stream, side_stream)
+        for op in ("lookup", "record")
+    ]
