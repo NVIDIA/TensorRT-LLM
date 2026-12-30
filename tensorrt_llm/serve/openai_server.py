@@ -2614,10 +2614,19 @@ class OpenAIServer:
                     poll_timeout = (0 if woken_by_timer
                                     and not self._is_external_grpc_engine() else
                                     0.5)
-                    for llm_stat in await asyncio.get_running_loop(
-                    ).run_in_executor(self._metrics_stats_executor,
-                                      self.generator.get_stats, poll_timeout):
-                        self._record_iteration_stat(llm_stat)
+                    loop = asyncio.get_running_loop()
+                    stats = await loop.run_in_executor(
+                        self._metrics_stats_executor, self.generator.get_stats,
+                        poll_timeout)
+                    for llm_stat in stats:
+                        # A full batch of Prometheus updates can stall the
+                        # next request. Yield between rows and keep their order.
+                        await loop.run_in_executor(self._metrics_stats_executor,
+                                                   self._record_iteration_stat,
+                                                   llm_stat)
+                        # Only the event loop appends to and drains /metrics.
+                        if self._iteration_stats_buffer is not None:
+                            self._iteration_stats_buffer.append(llm_stat)
                 except Exception as e:
                     # Log errors but continue collecting stats
                     logger.error(f"Error collecting iteration stats: {e}\n"
@@ -2655,10 +2664,6 @@ class OpenAIServer:
     def _record_iteration_stat(self, llm_stat: dict) -> None:
         self.metrics_collector.emit(
             PerfMetricsCollector.collect_iteration(llm_stat))
-        # Tee into the /metrics snapshot buffer so the HTTP handler can serve
-        # without competing for the engine queue (nvbug 6102381).
-        if self._iteration_stats_buffer is not None:
-            self._iteration_stats_buffer.append(llm_stat)
 
     def _check_prompt_embeds_allowed(
             self,

@@ -203,6 +203,43 @@ async def test_metrics_stats_read_runs_on_the_metrics_thread():
 
 
 @pytest.mark.asyncio
+async def test_collector_emits_on_metrics_thread_and_buffers_on_event_loop():
+    stats = [{"iter": 1}, {"iter": 2}]
+    server, generator = _make_server([stats])
+    server._iteration_stats_poll_interval = _GATE_TIMEOUT_S
+    server._iteration_stats_wakeup_event = asyncio.Event()
+    server._iteration_stats_wakeup_event.set()
+    buffered = asyncio.Event()
+    emitted = []
+
+    def emit(record):
+        emitted.append((record.iteration_stats(), threading.current_thread().name))
+
+    class Buffer(deque):
+        def append(self, row):
+            assert threading.current_thread() is loop_thread
+            super().append(row)
+            if len(self) == len(stats):
+                buffered.set()
+
+    loop_thread = threading.current_thread()
+    server.metrics_collector = SimpleNamespace(emit=emit)
+    server._iteration_stats_buffer = Buffer()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix=_METRICS_STATS_THREAD) as executor:
+        server._metrics_stats_executor = executor
+        task = asyncio.create_task(server._iteration_stats_collector_loop())
+        try:
+            await asyncio.wait_for(buffered.wait(), _GATE_TIMEOUT_S)
+            assert emitted == [(row, generator.stats_threads[0]) for row in stats]
+            assert _response_content(await server.get_iteration_stats()) == stats
+            assert _response_content(await server.get_iteration_stats()) == []
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.asyncio
 async def test_sustained_scraping_keeps_one_stats_read_in_flight():
     """Scrapes that arrive during a read return at once instead of queueing.
 
