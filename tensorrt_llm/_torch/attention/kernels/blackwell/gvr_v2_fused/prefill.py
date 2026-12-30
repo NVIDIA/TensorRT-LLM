@@ -119,6 +119,11 @@ class _Workspace:
         self.device = device
         self.capacity = capacity
         self.packed = packed
+        # Only the fixed model arena records graphs. Their addresses and geometry stay
+        # valid across plan eviction, so keep them until the arena itself is released.
+        self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] | None = (
+            {} if packed and _USE_GRAPH else None
+        )
         max_qb = max((capacity + 6) // 7, 2)
         p_cap = max_qb * 7
         key_capacity = (max_keys + 255) // 256 * 256
@@ -224,7 +229,6 @@ class _Pipeline:
         self.keys = keys
         self.route = "dual"
         self.staging: _Staging | None = None
-        self.graph: torch.cuda.CUDAGraph | None = None
         self.warm = False
         self.num_sms = torch.cuda.get_device_properties(self.dev_idx).multi_processor_count
 
@@ -490,26 +494,30 @@ class _Execution:
         self.last_mode = "none"
 
     def launch(self, plan: _Pipeline, capturing: bool) -> str:
+        graphs = plan.pool.graphs
+        key = (plan.rows, plan.keys)
         if capturing:
-            # An outer graph must record the kernels, never a nested private capture.
+            # A caller-owned graph records the five launches from a warmed make() handle.
             plan.run()
             mode = "external"
+        elif graphs is not None and key in graphs:
+            graphs[key].replay()
+            mode = "replay"
         elif not plan.warm:
             # Serialize first calls into the JIT launcher cache.
             with _CAPTURE_LOCK:
                 plan.run()
             plan.warm = True
-            mode = "warm" if _USE_GRAPH else "eager"
-        elif not _USE_GRAPH:
+            mode = "warm" if graphs is not None and len(graphs) < _MAX_PLANS else "eager"
+        elif graphs is None or len(graphs) >= _MAX_PLANS:
+            # Never destroy a graph on the forward path. Another thread may be capturing.
             plan.run()
             mode = "eager"
         else:
-            mode = "replay"
-            if plan.graph is None:
-                with _CAPTURE_LOCK:
-                    plan.graph = self._record(plan)
-                mode = "capture"
-            plan.graph.replay()
+            with _CAPTURE_LOCK:
+                graphs[key] = self._record(plan)
+            graphs[key].replay()
+            mode = "capture"
         self.calls[mode] += 1
         self.last_mode = mode
         return mode
@@ -546,7 +554,7 @@ class _Cache:
         pool = self.pool
         if pool is None or rows > pool.capacity:
             if pool is not None:
-                # Outstanding make() handles still own all tensors their graphs access.
+                # Outstanding make() handles retain their own workspace views.
                 self.evictions += len(self.plans)
                 self.plans.clear()
                 self.pool = None
@@ -599,10 +607,8 @@ class _WorkerLifetime:
 def _release_worker_caches(token: object) -> None:
     with _CACHE_LOCK:
         retired = [_CACHES.pop(k) for k in tuple(_CACHES) if k[0] is token]
-    # Coordinate graph destruction with private captures without holding the registry lock.
-    if retired:
-        with _CAPTURE_LOCK:
-            retired.clear()
+    # Release CUDA storage outside the registry lock.
+    retired.clear()
 
 
 def _cache(stream: torch.cuda.Stream) -> _Cache:
@@ -620,9 +626,7 @@ def _cache(stream: torch.cuda.Stream) -> _Cache:
         cache = _Cache(stream)
         old = _CACHES.popitem(last=False) if len(_CACHES) >= _MAX_STREAMS else None
         _CACHES[key] = cache
-    if old is not None:
-        with _CAPTURE_LOCK:
-            del old
+    del old
     return cache
 
 
@@ -637,13 +641,16 @@ def clear_cache() -> None:
         raise RuntimeError("Release plans outside graph capture")
     with _CACHE_LOCK:
         old = _CACHES.pop((_token(), stream.device, stream.cuda_stream), None)
-    if old is not None:
-        with _CAPTURE_LOCK:
-            del old
+    del old
 
 
 def graph_stats() -> dict[str, int | str]:
-    """Report launches for both APIs. Residency, hits and evictions cover staged plans only."""
+    """Report the current worker and stream's resident standalone cache entry.
+
+    Launch counts include prefill_topk() and make() handles from this entry. Handles
+    from an evicted or cleared entry keep their old counters. Residency, hits and
+    evictions cover staged plans only.
+    """
     stream = torch.cuda.current_stream()
     with _CACHE_LOCK:
         cache = _CACHES.get((_token(), stream.device, stream.cuda_stream))
@@ -656,7 +663,7 @@ def graph_stats() -> dict[str, int | str]:
         evictions=cache.evictions if cache else 0,
         captures=data["capture"],
         replays=data["replay"] + data["capture"],
-        graphs=sum(p.graph is not None for p in cache.plans.values()) if cache else 0,
+        graphs=0,  # Standalone calls never own private graphs.
     )
 
 
@@ -799,7 +806,10 @@ def prefill_topk(
 
 
 class PrefillWorkspace:
-    """Reserve one fixed arena per model before the engine sizes the KV cache."""
+    """Reserve one fixed arena per model before the engine sizes the KV cache.
+
+    Release the arena at model teardown, after replay finishes and outside CUDA capture.
+    """
 
     def __init__(self, device: torch.device, max_rows: int, max_keys: int = _MAX_KEYS) -> None:
         if not 1 <= max_rows <= _MAX_ROWS:

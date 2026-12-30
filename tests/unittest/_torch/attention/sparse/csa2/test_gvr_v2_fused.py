@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -324,7 +323,7 @@ def test_gvr_v2_fused_cutoff_ties_and_short_rows() -> None:
     _check_exact_output(prefill_topk(*args_tied), args_tied)
 
 
-def test_gvr_v2_fused_private_graph_and_external_capture() -> None:
+def test_gvr_v2_fused_eager_and_external_capture() -> None:
     from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import (
         clear_cache,
         graph_stats,
@@ -332,8 +331,7 @@ def test_gvr_v2_fused_private_graph_and_external_capture() -> None:
         prefill_topk,
     )
 
-    graph = os.environ.get("TLLM_GVR_V2_FUSED_GRAPH", "1") == "1"
-    for stage, expected in enumerate(("warm", "capture", "replay")):
+    for stage in range(3):
         args = _exact_inputs(49 + stage, 65537 + stage, seed=31 + stage)
         refs = [weakref.ref(arg) for arg in args]
         args[2].requires_grad_()
@@ -342,18 +340,19 @@ def test_gvr_v2_fused_private_graph_and_external_capture() -> None:
         _check_exact_output(ids, args)
         del args
         assert all(ref() is None for ref in refs), "A cached plan retained an input tensor"
-        stats = graph_stats()
-        assert stats["last_mode"] == (expected if graph else "eager"), stats
+        assert graph_stats()["last_mode"] == "eager"
     stats = graph_stats()
     assert stats["hits"] == 2 and stats["plans"] == 1
-    assert stats["captures"] == int(graph) and stats["replays"] == 2 * int(graph)
+    assert stats["eager"] == 3 and stats["captures"] == stats["replays"] == 0
     clear_cache()
 
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         args = _exact_inputs(73, 65543, seed=47)
         handle = make(*args)
-        handle()
+        for _ in range(2):
+            _check_exact_output(handle(), args)
+            assert handle.last_mode == "eager"
         outer = torch.cuda.CUDAGraph()
         outer.capture_begin(capture_error_mode="thread_local")
         try:
@@ -367,6 +366,8 @@ def test_gvr_v2_fused_private_graph_and_external_capture() -> None:
             outer.replay()
             _check_exact_output(ids, args)
         del outer
+        _check_exact_output(handle(), args)
+        assert graph_stats()["last_mode"] == "none"
     with pytest.raises(RuntimeError, match="stream"):
         handle()
 
@@ -575,6 +576,34 @@ def test_gvr_v2_fused_reserved_workspace() -> None:
     assert workspace.pool.capacity == 32
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_gvr_v2_fused_workspace_private_graph(enabled: bool) -> None:
+    """Evict the staged plan while keeping its graph and fixed buffer addresses alive."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+
+    with patch.object(prefill, "_USE_GRAPH", enabled), patch.object(prefill, "_MAX_PLANS", 1):
+        workspace = prefill.PrefillWorkspace(torch.device("cuda"), 32, max_keys=8448)
+
+        def check(keys: int, seed: int, expected: str) -> None:
+            args = _exact_inputs(32, keys, seed)
+            ids = workspace.try_topk(*args)
+            assert ids is not None
+            _check_exact_output(ids, args)
+            cache = workspace._cache
+            assert cache is not None and len(cache.plans) == 1
+            assert cache.execution.last_mode == (expected if enabled else "eager")
+
+        # Different logical widths share the 8448-key graph, including after eviction.
+        check(8193, 31, "warm")
+        check(8194, 32, "capture")
+        check(8195, 33, "replay")
+        check(8192, 34, "eager")
+        check(8192, 35, "eager")
+        check(8196, 36, "replay")
+        assert workspace._cache is not None and workspace._cache.evictions == 2
+        assert len(workspace.pool.graphs or {}) == int(enabled)
+
+
 def test_gvr_v2_fused_logical_key_limit() -> None:
     from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
 
@@ -598,9 +627,11 @@ def test_gvr_v2_fused_worker_exit() -> None:
         with torch.cuda.device(device):
             args = _exact_inputs(9, 8192, seed=37)
             handle = prefill.make(*args)
-            _check_exact_output(handle(), args)
-            _check_exact_output(prefill.prefill_topk(*args), args)
+            for _ in range(2):
+                _check_exact_output(handle(), args)
+                _check_exact_output(prefill.prefill_topk(*args), args)
             cache = prefill._cache(torch.cuda.current_stream())
+            assert cache.execution.calls["eager"] == 4
             return weakref.ref(cache.pool)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -651,7 +682,7 @@ def test_gvr_v2_fused_lifetime_and_concurrent_streams() -> None:
                     barrier.wait()
                     _check_exact_output(local_handle(), local_args)
                 stats = graph_stats()
-                assert stats["replays"] == (3 if prefill._USE_GRAPH else 0), stats
+                assert stats["eager"] == 4 and stats["replays"] == 0, stats
                 barrier.wait()
                 address = local_handle.ids.data_ptr()
                 clear_cache()

@@ -23,6 +23,7 @@ import pickle
 import sys
 import traceback
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import cloudpickle
 import numpy as np
@@ -332,14 +333,26 @@ def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> Non
         ctx.cp_prompt_len = length
         assert layer._use_gvr_v2(ctx, plan[0]) == (length >= span)
     ctx.cp_prompt_len = span
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(kvm.kvm, "batch_intervals_mapped", lambda *args, **kwargs: False)
+    with patch.object(kvm.kvm, "batch_intervals_mapped", return_value=False):
         assert not layer._use_gvr_v2(ctx, plan[0])
     assert layer._use_gvr_v2(ctx, plan[0])
     x = torch.randn(chunk, cfg.hidden_size, device=device, dtype=torch.bfloat16)[rows]
     q = torch.randn(chunk, 32, 128, device=device, dtype=torch.bfloat16)[rows]
-    arena = layer._gvr_v2.pool
-    layer._index_topk(ctx, x, q, ctx.pos)
+    workspace = layer._gvr_v2
+    arena = workspace.pool
+    try_topk = workspace.try_topk
+    fused_rows = 0
+
+    def checked_topk(*inputs: torch.Tensor) -> torch.Tensor:
+        nonlocal fused_rows
+        ids = try_topk(*inputs)
+        assert ids is not None, f"rank {mapping.tp_rank} fell back to dense selection"
+        fused_rows += len(ids)
+        return ids
+
+    with patch.object(workspace, "try_topk", checked_topk):
+        layer._index_topk(ctx, x, q, ctx.pos)
+    assert fused_rows == len(rows)
     assert layer._gvr_v2._cache.pool is arena
     picks = ctx.topk
     visible = (ctx.pos.long() + 1) // 2

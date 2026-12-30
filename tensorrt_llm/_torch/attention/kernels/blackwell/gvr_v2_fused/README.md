@@ -17,7 +17,8 @@ The standalone cache holds at most four worker/stream pairs across all devices. 
 A bound handle keeps its inputs and workspace alive even if the cache entry is evicted.
 Direct recovery ranks visible NaN scores below negative infinity. Equal scores can select different keys.
 Rows with fewer than 512 visible keys use `-1` for missing indices.
-For external CUDA graph capture, bind contiguous, 16-byte-aligned inputs with `make()` and warm up the handle before capture.
+Both standalone APIs launch the five kernels eagerly. For external CUDA graph capture, bind contiguous, 16-byte-aligned inputs with `make()` and warm up the handle before capture.
+`graph_stats()` counts calls through the current worker and stream's resident cache entry. A handle from an evicted or cleared entry continues to use its original counters.
 The model switch and prompt length threshold apply only to model dispatch.
 
 ## Pipeline Stages
@@ -68,5 +69,7 @@ To warm the fused kernels, submit a representative long prompt through the servi
 Other workers, other streams and groups above capacity keep the standard selector.
 The model skips this allocation when fusion is disabled, fewer than 1,024 tokens fit in a step or the configured sequence limit is at most 262,144 tokens. Admission reserves at least one output token.
 
-Private CUDA graphs are enabled by default. Set `TLLM_GVR_V2_FUSED_GRAPH=0` to disable them.
-`TLLM_GVR_V2_FUSED_PLANS` limits the number of cached staged plans per stream. Its default is 640. Valid values range from 1 to 1024.
+Only the fixed model workspace records private CUDA graphs. Set `TLLM_GVR_V2_FUSED_GRAPH=0` to disable recording.
+`TLLM_GVR_V2_FUSED_PLANS` limits staged plans per cache and separately limits recorded graphs per model workspace. Its default is 640. Valid values range from 1 to 1024.
+A recorded graph remains valid for its padded shape even if the staged plan is evicted. Once the graph limit is reached, new shapes run eagerly.
+Unload or replace the workspace after the last replay completes and outside CUDA graph capture, including global captures on other threads.
