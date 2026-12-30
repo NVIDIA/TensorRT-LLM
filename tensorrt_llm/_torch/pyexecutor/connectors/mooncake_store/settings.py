@@ -67,7 +67,7 @@ def apply_effective_settings(llm_args: "TorchLlmArgs") -> None:
     path = os.getenv(CONFIG_PATH_ENV) or provisioned_config_path(
         pool.run_dir if pool is not None else None
     )
-    effective = _read_client_config(path) if path else None
+    effective = _read_client_config(path, pool) if path else None
     if pool is not None and effective is not None:
         _restate_pool_block(pool, effective, path)
 
@@ -180,14 +180,16 @@ def disable_partial_reuse(kv_cache_config: "KvCacheConfig") -> None:
     kv_cache_config.enable_partial_reuse = False
 
 
-def _read_client_config(path: str) -> Optional[MooncakeStoreConnectorConfig]:
+def _read_client_config(
+    path: str, pool: Optional["MooncakeStoreConfig"] = None
+) -> Optional[MooncakeStoreConnectorConfig]:
     """The config at `path` as the workers will read it, or `None` if it will not.
 
     An unreadable config is left to the workers, which fail on it with the path
     and the parse error in hand.
     """
     try:
-        return MooncakeStoreConnectorConfig.from_file(path)
+        return MooncakeStoreConnectorConfig.from_file(path, pool)
     except (OSError, ValueError) as exc:
         logger.warning(
             f"mooncake-store: {path} could not be read ({exc}), so "
