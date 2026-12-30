@@ -7072,8 +7072,8 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
                 makoGpu: taskConfig ? taskConfig.gpu : values[0].tokenize('-')[0],
                 postTag: "-SubJob-RunTest",
                 sanityMode: "package",
-                // Bare Ubuntu needs tzdata to replace /etc/localtime; DLFW already has Python.
-                enrootExtraMounts: isDlfwImage ? [] : ["umount:/etc/localtime"],
+                // Bare Ubuntu needs tzdata to replace /etc/localtime; nofail+silent tolerates symlink-only Enroot hooks.
+                enrootExtraMounts: isDlfwImage ? [] : ["umount:/etc/localtime:nofail+silent"],
                 wheelSpec: [
                     wheelDir: wheelDir,
                     suffix: suffix,
