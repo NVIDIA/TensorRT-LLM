@@ -30,6 +30,7 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     glm5_next_tp_reduces,
 )
 from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
+    Glm5NextInputProcessor,
     Glm5NextVisionModelBase,
     Glm5NextVLM,
 )
@@ -99,6 +100,10 @@ def test_registered_vlm_text_forward():
                 parameter.normal_(0, 0.05)
 
     assert isinstance(model.llm, Glm5NextForCausalLM)
+    # The model fuses exactly the token ids that the input processor declares.
+    processor = object.__new__(Glm5NextInputProcessor)
+    processor._config = config
+    assert model.multimodal_token_ids.tolist() == processor.get_mm_token_ids().tolist()
     assert len(model.llm.model.layers) == 1
     layer = model.llm.model.layers[0].self_attn
     assert isinstance(layer, Glm5NextSparseAttention)
@@ -520,6 +525,34 @@ def test_full_predecoded_video_sampling(options: dict, expected_indices: list[in
     assert [frame[0, 0, 0].item() for frame in kwargs["videos"][0]] == expected_indices
 
 
+@pytest.mark.cpu_only
+def test_mixed_items_follow_the_prompt_markers():
+    from PIL import Image
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import SamplingParams
+
+    processor = Glm5NextInputProcessor("unused", _config(), tokenizer=Mock())
+    processor._processor = Mock(
+        image_token="<|image|>",
+        video_token="<|video|>",
+        video_processor=SimpleNamespace(do_sample_frames=False),
+        return_value={"input_ids": torch.tensor([[1, 2]])},
+    )
+    video = VideoData(frames=[torch.zeros(3, 28, 28)] * 2, metadata={})
+    _, extra = processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>then<|image|><|video|>",
+            "multi_modal_data": {"image": [Image.new("RGB", (28, 28))], "video": [video, video]},
+        },
+        SamplingParams(),
+    )
+    metadata = get_multimodal_item_metadata(extra["multimodal_data"])
+    assert metadata.item_refs == (("video", 0), ("image", 0), ("video", 1))
+
+
 @pytest.fixture
 def glm_processor():
     native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
@@ -543,11 +576,15 @@ def glm_processor():
     config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
     config.text_config.vocab_size = len(tokenizer)
     processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
-    processor._processor = native.Glm5NextProcessor(
+    hf_processor = native.Glm5NextProcessor(
         image_processor=Glm5NextImageProcessor(do_resize=False),
         video_processor=Glm5NextVideoProcessor(do_resize=False),
         tokenizer=tokenizer,
     )
+    processor._processor = hf_processor
+    processor.config.image_token_id = hf_processor.image_token_id
+    processor.config.video_token_id = hf_processor.video_token_id
+    processor.config.text_config.vocab_size = len(tokenizer)
     return processor
 
 
@@ -718,6 +755,7 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
     from PIL import Image
 
     from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
     from tensorrt_llm.llmapi import SamplingParams
 
     pil_image = Image.new("RGB", (28, 28), (64, 128, 192))
@@ -733,9 +771,12 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             )
         ],
     }
-    _, mixed = glm_processor.call_with_text_prompt(
-        {"prompt": "<|image|><|video|>", "multi_modal_data": media}, SamplingParams()
-    )
+    request = {
+        "prompt": "<|video|><|image|>",
+        "multi_modal_data": media,
+        "mm_item_order": [{"modality": m, "index": 0} for m in ("video", "image")],
+    }
+    _, mixed = glm_processor(request, SamplingParams())
     for modality in ("image", "video"):
         _, separate = glm_processor.call_with_text_prompt(
             {"prompt": f"<|{modality}|>", "multi_modal_data": {modality: media[modality]}},
@@ -745,6 +786,11 @@ def test_mixed_processor_matches_separate_inputs(glm_processor, tensor_images):
             torch.testing.assert_close(
                 mixed["multimodal_data"][modality][key], expected, rtol=0, atol=0
             )
+
+    # With matching representations the wrapper can bind both occurrences for reuse.
+    request["multi_modal_data"] = {**media, "image": [media["video"][0].frames[0]]}
+    _, hashed = create_input_processor_with_hash(glm_processor)(request, SamplingParams())
+    assert hashed["multimodal_input"].multimodal_run_lengths == [1, 1]
 
 
 @pytest.mark.cpu_only
@@ -913,6 +959,8 @@ def test_vision_item_costs_follow_local_indices() -> None:
     metadata = processor.get_mm_item_metadata([], data)
     assert metadata is not None
     assert metadata.encoder_token_lengths == (12, 8, 16)
+    # The identity search reads these lengths to place each item.
+    assert metadata.output_embedding_lengths == (3, 2, 4)
 
     data["video"] = {}
     assert processor.get_mm_item_metadata([], data) == record
@@ -2658,3 +2706,53 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     vit.post_load_weights()
     assert not vit._downsample_gemm_weight.is_inference()
     assert torch.equal(vit._downsample_gemm_weight, torch.full((4, 8), 2.0, dtype=torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_glm5_next_vision_rope_cache_is_per_tile_byte_bounded_and_cleared():
+    from collections import OrderedDict
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVisionModel
+
+    vit = Glm5NextVisionModel.__new__(Glm5NextVisionModel)
+    torch.nn.Module.__init__(vit)
+    vit.spatial_merge_size = 2
+    vit.head_dim = 64
+    freq_dim = vit.head_dim // 2
+    vit._rope_inv_freq_cpu = 1.0 / (
+        10000.0 ** (torch.arange(0, freq_dim, 2, dtype=torch.float32) / freq_dim)
+    )
+    vit._rope_inv_freq_by_device = {}
+    vit._rope_cache = OrderedDict()
+    vit._rope_cache_max_tiles = 64
+    vit._rope_cache_bytes = 0
+    vit._blocks_graph_runner = None
+    vit.patch_embed = torch.nn.Module()
+    vit.patch_embed.proj = torch.nn.Linear(1, 1, bias=False)
+
+    # Multi-image batches cache individual tiles rather than the whole batch tuple.
+    tile_bytes = (1 * 8 * 8) * vit.head_dim * 4 * 2
+    vit._rope_cache_max_bytes = tile_bytes + (1 * 8 * 6) * vit.head_dim * 4 * 2
+    cos_a, sin_a = vit.rot_pos_emb([[1, 8, 8], [1, 4, 4]])
+    assert set(vit._rope_cache.keys()) == {(1, 8, 8, None), (1, 4, 4, None)}
+    cos_single, sin_single = vit.rot_pos_emb([[1, 8, 8]])
+    assert cos_single is vit._rope_cache[(1, 8, 8, None)][0]
+    assert torch.equal(cos_a[:64], cos_single) and torch.equal(sin_a[:64], sin_single)
+
+    # Adding a third tile that pushes total bytes over the cap evicts the LRU tile ((1, 4, 4)),
+    # preserving the refreshed MRU tile ((1, 8, 8)).
+    vit.rot_pos_emb([[1, 8, 6]])
+    assert vit._rope_cache_bytes <= vit._rope_cache_max_bytes
+    assert (1, 8, 8, None) in vit._rope_cache
+    assert (1, 8, 6, None) in vit._rope_cache
+    assert (1, 4, 4, None) not in vit._rope_cache
+
+    # Oversize tiles bypass caching without evicting existing entries.
+    vit.rot_pos_emb([[3, 8, 8]])
+    assert (3, 8, 8, None) not in vit._rope_cache
+    assert (1, 8, 8, None) in vit._rope_cache
+
+    vit.clear_blocks_cuda_graph()
+    assert vit._rope_cache == {}
+    assert vit._rope_cache_bytes == 0
+    assert vit._rope_inv_freq_by_device == {}

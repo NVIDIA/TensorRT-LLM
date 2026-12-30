@@ -185,6 +185,7 @@ def test_token_inputs_coexistence_and_attention_dp_idle_unwritten_rows(
     )
 
     host = SimpleNamespace(
+        ctx_slot=None,
         lists=SimpleNamespace(
             input_ids=[] if adp_idle else [10, 11],
             draft_tokens=[20, 21, 22],
@@ -194,7 +195,7 @@ def test_token_inputs_coexistence_and_attention_dp_idle_unwritten_rows(
             extend_requests=[],
             extend_dummy_requests=[],
             unwritten_input_id_rows=[(0, 3)] if adp_idle else [(2, 3)],
-        )
+        ),
     )
     scheduled = SimpleNamespace(is_attention_dp_phase_idle=adp_idle)
     inp._copy_token_ids_to_device(
@@ -249,6 +250,7 @@ def test_spec_batch_slot_ids_coexistence(monkeypatch, use_copier):
     meta.temperatures = torch.ones(12, dtype=torch.float32)
     meta.batch_slot_ids = torch.zeros(4, dtype=torch.long)
     meta.prepare_rejection_sampling_buffers = lambda: None
+    meta.prepare_logprob_buffers = lambda: None
     meta.prepare_penalty_buffers = lambda: None
     meta.prepare_logit_edit_buffers = lambda: None
     meta.prepare_watermark_buffers = lambda: None

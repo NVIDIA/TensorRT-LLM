@@ -49,6 +49,7 @@ from .resource_manager import (BaseResourceManager, NoFreeSlotsError,
 from .sampler import SampleStateTensors
 from .sampler.sampler_common import SampleType
 from .scheduler import ScheduledRequests
+from .steady_graph import SteadyGraphs, SteadyStage
 
 if TYPE_CHECKING:
     from ..attention.backends.sparse.qsa.prims_ts_core import \
@@ -432,6 +433,8 @@ class CUDAGraphRunner:
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
     multistep_enabled = False
+    steady_program = False
+    keep_steady_graphs = False
     last_multistep_replay_key: KeyType | None = None
     _multistep_chain: "MultistepDecodeGraph | None" = None
     _multistep_chain_key: KeyType | None = None
@@ -475,6 +478,7 @@ class CUDAGraphRunner:
         # already hold the dummy slot.
         self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
+        self.steady_graphs = SteadyGraphs()
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
         self._step_input_prologue_keys: Dict[KeyType, Any] = {}
@@ -1414,6 +1418,7 @@ class CUDAGraphRunner:
         capture_scope: Callable[
             [], contextlib.AbstractContextManager] = contextlib.nullcontext,
         record_tensor_ptrs: bool = False,
+        allow_steady: bool = False,
     ) -> Any:
         """Warm up and/or capture the forward pass for a graph key.
 
@@ -1526,7 +1531,13 @@ class CUDAGraphRunner:
             if self.is_warmup_only:
                 return output
 
-            keep_graph = self._multistep_key_eligible(key)
+            keep_steady = (allow_steady and self.keep_steady_graphs
+                           and key.draft_len > 0 and not key.num_contexts
+                           and key.ragged_verify_bucket is None
+                           and self.fusible_engram_hook is not None and hasattr(
+                               attn_metadata, "_csa2_defer_decode_outputs")
+                           and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"))
+            keep_graph = keep_steady or self._multistep_key_eligible(key)
             graph = torch.cuda.CUDAGraph(
                 keep_graph=True) if keep_graph else torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
@@ -1580,6 +1591,8 @@ class CUDAGraphRunner:
                 raise
 
         self.graphs[key] = graph
+        if keep_steady and key not in self._hostfunc_graph_keys:
+            self.steady_graphs.captures[id(attn_metadata)] = graph
         if qsa_resources:
             self.graph_metadata[key]["qsa_prims_ts_resources"] = qsa_resources
         self.graph_outputs[key] = graph_output
@@ -1630,7 +1643,7 @@ class CUDAGraphRunner:
         *,
         position_id_offsets: Optional[torch.Tensor] = None,
         static_inputs_staged: int = 0,
-        pre_replay_staged: bool = False,
+        pre_replay_staged: bool | SteadyStage = False,
     ) -> Optional[torch.Tensor]:
         """Replay a graph, applying optional per-generation-token offsets to hooks.
 
@@ -1671,6 +1684,13 @@ class CUDAGraphRunner:
                       and position_id_offsets is not None
                       and self.fusible_engram_hook is not None)
 
+        stage = pre_replay_staged if isinstance(pre_replay_staged,
+                                                SteadyStage) else None
+        if stage is not None and (
+                not hooks_done or self.steady_graphs.captures.get(
+                    id(stored_meta["attn_metadata"])) is not self.graphs[key]):
+            stage.eager()
+            stage = None
         position_ids = current_inputs["position_ids"]
         # Hooks get their own corrected positions: the captured preprocessing
         # corrects the static ones itself.
@@ -1801,7 +1821,10 @@ class CUDAGraphRunner:
                 hook(key, seqlen, hook_tensors, current_inputs)
 
         try:
-            self.graphs[key].replay()
+            if stage is None:
+                self.graphs[key].replay()
+            else:
+                self.steady_graphs.replay(self.graphs[key], stage)
         finally:
             if prologue_pack is not None:
                 prologue_pack.on_graph_replay()
@@ -2516,6 +2539,8 @@ class CUDAGraphRunner:
         for key in tuple(self.graphs):
             if not matches(key):
                 continue
+            if (steady := getattr(self, "steady_graphs", None)) is not None:
+                steady.clear(self.graphs[key])
             self.graphs[key].reset()
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
@@ -2568,6 +2593,8 @@ class CUDAGraphRunner:
         }
         for device in devices:
             torch.cuda.synchronize(device)
+        if (steady := getattr(self, "steady_graphs", None)) is not None:
+            steady.clear()
         self._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             graph.reset()

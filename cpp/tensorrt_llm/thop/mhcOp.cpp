@@ -259,6 +259,25 @@ void mhcFusedHcOp(torch::Tensor x_prev, torch::Tensor residual_prev, torch::Tens
         norm_weight_ptr, static_cast<float>(norm_eps), stream, pre_ext_ptr, pre_out_ptr);
 }
 
+torch::Tensor lowMRouterOp(torch::Tensor const& x, torch::Tensor const& weight)
+{
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (x.size(0) == 2 || x.size(0) == 6) && x.size(1) == 5120
+            && x.scalar_type() == at::kBFloat16 && x.is_contiguous()
+            && reinterpret_cast<uintptr_t>(x.data_ptr()) % 32 == 0,
+        "SM103 low-M requires 32-byte aligned contiguous CUDA BF16 [2 or 6,5120]");
+    TORCH_CHECK(weight.device() == x.device() && weight.is_contiguous() && weight.scalar_type() == at::kBFloat16
+            && weight.sizes() == at::IntArrayRef({384, 5120})
+            && reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+        "Invalid SM103 low-M weight");
+    c10::cuda::CUDAGuard const guard(x.device());
+    TORCH_CHECK(sm103::isSupported(), "The low-M router requires SM103");
+    auto out = torch::empty({x.size(0), 384}, x.options().dtype(at::kFloat));
+    sm103::launchRouterSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(weight.data_ptr()), out.data_ptr<float>(), static_cast<int>(x.size(0)),
+        at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
 bool mhcSm103SupportedOp()
 {
     return sm103::isSupported();
@@ -586,6 +605,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "int tile_m=1, Tensor? norm_weight=None, float norm_eps=0.0, "
         "Tensor? pre_mix_ext=None, Tensor(h!)? pre_mix_out=None) -> ()");
 
+    m.def("low_m_router_sm103(Tensor x, Tensor weight) -> Tensor");
     m.def("mhc_sm103_supported() -> bool");
     m.def(
         "mhc_coef_sm103("
@@ -625,6 +645,7 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("mhc_hc_head_apply", &mhcHcHeadApplyOp);
     m.impl("mhc_post_mapping", &mhcPostMappingOp);
     m.impl("mhc_fused_hc", &mhcFusedHcOp);
+    m.impl("low_m_router_sm103", &lowMRouterOp);
     m.impl("mhc_coef_sm103", &mhcCoefSm103Op);
     m.impl("mhc_post_collapse_norm_sm103", &mhcPostCollapseNormSm103Op);
     m.impl("mhc_rms_norm_mxfp8_1280_sm103", &mhcRmsNormMxfp81280Sm103Op);
