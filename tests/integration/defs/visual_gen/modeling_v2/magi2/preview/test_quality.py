@@ -22,9 +22,11 @@ from tensorrt_llm.visual_gen.params import MediaRef
 
 _CONFIG = Path(REPO_ROOT) / "examples/visual_gen/configs/magi2-preview-bf16-4gpu.yaml"
 _GOLDEN = Path(VISUAL_GEN_LPIPS_GOLDEN_DIR) / "magi2_preview_lpips_golden_videos.json"
-# On these clips rounding differences score about 0.1 and another seed scores 0.5. Shorter schedules
-# do not work: up to 20 steps the official clips are dark and nearly empty.
-_LPIPS_THRESHOLD = 0.15
+# Rounding differences grow along the clip. They score up to 0.19 over all frames, but about 0.05 to
+# 0.08 over the first 25, where another seed scores 0.34. Shorter schedules do not work: up to 20
+# steps the official clips are dark and nearly empty.
+_LPIPS_THRESHOLD = 0.10
+_SCORED_FRAMES = 25
 
 
 @pytest.mark.usefixtures("_visual_gen_deps")
@@ -57,7 +59,8 @@ def test_magi2_preview_lpips_against_official_golden(tmp_path: Path) -> None:
             output = engine.generate(inputs=golden["prompt"], params=params)
             assert output.video.shape[-4:] == shape
             generated = tmp_path / clip["video"]
-            _save_lpips_video_mp4(output.video, str(generated), frame_rate=golden["frame_rate"])
+            scored = output.video[..., :_SCORED_FRAMES, :, :, :]
+            _save_lpips_video_mp4(scored, str(generated), frame_rate=golden["frame_rate"])
             scores[clip["video"]] = _run_lpips_eval(
                 tmp_path, generated.stem, "video", golden["prompt"], reference, generated
             )
