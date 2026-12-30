@@ -4271,10 +4271,6 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 "(B12xMoEWrapper, cute_dsl.utils.convert_sf_to_mma_layout). "
                 f"Original import error: {e}") from e
 
-        # ``_SHARED_MOE_OUTPUT_BUF`` lives next to the backend so all MoE
-        # layers across the model share one wrapper-owned output buffer.
-        from .fused_moe_cute_dsl_b12x import _SHARED_MOE_OUTPUT_BUF
-
         quant_config = getattr(module, "quant_config", None)
         is_w4a16_nvfp4 = (quant_config is not None
                           and quant_config.quant_algo == QuantAlgo.W4A16_NVFP4)
@@ -4398,7 +4394,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         if wrapper._moe_output is not None:
             buf = wrapper._moe_output
             key = (buf.shape[0], buf.shape[1], buf.dtype, str(buf.device))
-            shared = _SHARED_MOE_OUTPUT_BUF.setdefault(key, buf)
+            shared = module._b12x_output_pool.setdefault(key, buf)
             if shared is not buf:
                 # Free the freshly allocated buffer; reuse the existing one.
                 wrapper._moe_output = shared

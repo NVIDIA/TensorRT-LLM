@@ -29,11 +29,11 @@ import torch
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassNvfp4Impl
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
-    _SHARED_MOE_OUTPUT_BUF,
     CuteDslB12xFusedMoE,
     FlashinferCutedslNvfp4Impl,
     FlashinferCutedslW4a16Nvfp4Impl,
     _patch_flashinfer_w4a16_ultra_wide_fc2_tile_validation,
+    b12x_moe_output_pool,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoECommPlan,
@@ -885,23 +885,27 @@ def _install_fake_flashinfer_with_output_buf(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.utils", utils)
 
 
-def _build_b12x_leaf(
-    *,
-    leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
-    quant_algo: QuantAlgo,
-    max_num_tokens: int,
-    use_cuda_graph: bool,
-    hidden_size: int = 128,
-    intermediate_size: int = 256,
-) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
-    """Build a real B12x leaf from ``ModelConfig`` and run ``post_load_weights``."""
-    num_experts = 2
-    model_config = ModelConfig(
+def _b12x_model_config(
+    quant_algo: QuantAlgo, max_num_tokens: int, use_cuda_graph: bool = True
+) -> ModelConfig:
+    """Build the config of one model. Leaves with the same config share a model."""
+    return ModelConfig(
         quant_config=QuantConfig(quant_algo=quant_algo),
         max_num_tokens=max_num_tokens,
         use_cuda_graph=use_cuda_graph,
         skip_create_weights_in_init=True,
     )
+
+
+def _build_b12x_leaf(
+    *,
+    leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
+    model_config: ModelConfig,
+    hidden_size: int = 128,
+    intermediate_size: int = 256,
+) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
+    """Build a real B12x leaf from ``ModelConfig`` and run ``post_load_weights``."""
+    num_experts = 2
     leaf = leaf_cls(
         routing_method=RenormalizeMoeRoutingMethod(top_k=2),
         num_experts=num_experts,
@@ -952,36 +956,42 @@ def _build_b12x_leaf(
 def test_shared_output_buffer_reused_across_same_shape_layers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Same-shape CUDA-graph leaves share one output tensor; non-graph leaves
-    allocate no pool entry."""
-    _install_fake_flashinfer_with_output_buf(monkeypatch)
-    _SHARED_MOE_OUTPUT_BUF.clear()
-    try:
-        non_graph = _build_b12x_leaf(
-            leaf_cls=FlashinferCutedslNvfp4Impl,
-            quant_algo=QuantAlgo.NVFP4,
-            max_num_tokens=32,
-            use_cuda_graph=False,
-        )
-        assert non_graph.b12x_wrapper._moe_output is None
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 0
+    """Same-shape CUDA-graph leaves of one model share one output tensor.
 
-        layer_one = _build_b12x_leaf(
-            leaf_cls=FlashinferCutedslNvfp4Impl,
-            quant_algo=QuantAlgo.NVFP4,
-            max_num_tokens=32,
-            use_cuda_graph=True,
-        )
-        layer_two = _build_b12x_leaf(
-            leaf_cls=FlashinferCutedslNvfp4Impl,
-            quant_algo=QuantAlgo.NVFP4,
-            max_num_tokens=32,
-            use_cuda_graph=True,
-        )
-        assert layer_two.b12x_wrapper._moe_output is layer_one.b12x_wrapper._moe_output
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 1
-    finally:
-        _SHARED_MOE_OUTPUT_BUF.clear()
+    Leaves without CUDA graphs allocate no pool entry.
+    """
+    _install_fake_flashinfer_with_output_buf(monkeypatch)
+    eager_config = _b12x_model_config(QuantAlgo.NVFP4, 32, use_cuda_graph=False)
+    non_graph = _build_b12x_leaf(leaf_cls=NVFP4_LEAF, model_config=eager_config)
+    assert non_graph.b12x_wrapper._moe_output is None
+    assert len(b12x_moe_output_pool(eager_config)) == 0
+
+    config = _b12x_model_config(QuantAlgo.NVFP4, 32)
+    layer_one = _build_b12x_leaf(leaf_cls=NVFP4_LEAF, model_config=config)
+    # A drafter runs on the stream of the model, so it shares the buffer.
+    layer_two = _build_b12x_leaf(
+        leaf_cls=NVFP4_LEAF, model_config=config.deepcopy_with_shared_extra_attrs()
+    )
+    assert layer_two.b12x_wrapper._moe_output is layer_one.b12x_wrapper._moe_output
+    assert len(b12x_moe_output_pool(config)) == 1
+
+
+@pytest.mark.parametrize("leaf_cls,quant_algo", B12X_LEAVES, ids=LEAF_IDS)
+def test_output_buffer_not_shared_between_models(
+    leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
+    quant_algo: QuantAlgo,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two same-shape models in one process use different output buffers.
+
+    The models run on different streams and can overwrite a shared buffer.
+    """
+    _install_fake_flashinfer_with_output_buf(monkeypatch)
+    first, second = (
+        _build_b12x_leaf(leaf_cls=leaf_cls, model_config=_b12x_model_config(quant_algo, 64))
+        for _ in range(2)
+    )
+    assert first.b12x_wrapper._moe_output.data_ptr() != second.b12x_wrapper._moe_output.data_ptr()
 
 
 @pytest.mark.parametrize("leaf_cls,quant_algo", B12X_LEAVES, ids=LEAF_IDS)
@@ -990,59 +1000,30 @@ def test_shared_output_buffer_released_after_last_wrapper_is_collected(
     quant_algo: QuantAlgo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The shared pool keeps a buffer live while any wrapper references it and
-    releases both the entry and tensor once all strong references are gone."""
+    """The pool keeps a buffer while a wrapper references it.
+
+    The pool releases the entry and the tensor after the last reference goes.
+    """
     _install_fake_flashinfer_with_output_buf(monkeypatch)
-    _SHARED_MOE_OUTPUT_BUF.clear()
-    try:
-        layer_one = _build_b12x_leaf(
-            leaf_cls=leaf_cls,
-            quant_algo=quant_algo,
-            max_num_tokens=64,
-            use_cuda_graph=True,
-        )
-        layer_two = _build_b12x_leaf(
-            leaf_cls=leaf_cls,
-            quant_algo=quant_algo,
-            max_num_tokens=64,
-            use_cuda_graph=True,
-        )
-        buf_ref = weakref.ref(layer_one.b12x_wrapper._moe_output)
-        assert layer_two.b12x_wrapper._moe_output is buf_ref()
+    config = _b12x_model_config(quant_algo, 64)
+    pool = b12x_moe_output_pool(config)
+    layer_one = _build_b12x_leaf(leaf_cls=leaf_cls, model_config=config)
+    layer_two = _build_b12x_leaf(leaf_cls=leaf_cls, model_config=config)
+    buf_ref = weakref.ref(layer_one.b12x_wrapper._moe_output)
+    assert layer_two.b12x_wrapper._moe_output is buf_ref()
 
-        # Releasing one owner keeps the buffer live and reusable for a peer.
-        del layer_one
-        gc.collect()
-        assert buf_ref() is not None
-        layer_three = _build_b12x_leaf(
-            leaf_cls=leaf_cls,
-            quant_algo=quant_algo,
-            max_num_tokens=64,
-            use_cuda_graph=True,
-        )
-        assert layer_three.b12x_wrapper._moe_output is buf_ref()
+    # Releasing one owner keeps the buffer live and reusable for a peer.
+    del layer_one
+    gc.collect()
+    assert buf_ref() is not None
+    layer_three = _build_b12x_leaf(leaf_cls=leaf_cls, model_config=config)
+    assert layer_three.b12x_wrapper._moe_output is buf_ref()
 
-        # Releasing every owner drops the tensor and its pool entry.
-        del layer_two, layer_three
-        gc.collect()
-        assert buf_ref() is None
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 0
-
-        # A subsequent model with a different capacity also releases cleanly.
-        other_capacity = _build_b12x_leaf(
-            leaf_cls=leaf_cls,
-            quant_algo=quant_algo,
-            max_num_tokens=128,
-            use_cuda_graph=True,
-        )
-        other_ref = weakref.ref(other_capacity.b12x_wrapper._moe_output)
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 1
-        del other_capacity
-        gc.collect()
-        assert other_ref() is None
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 0
-    finally:
-        _SHARED_MOE_OUTPUT_BUF.clear()
+    # Releasing every owner drops the tensor and its pool entry.
+    del layer_two, layer_three
+    gc.collect()
+    assert buf_ref() is None
+    assert len(pool) == 0
 
 
 @pytest.mark.parametrize("leaf_cls,quant_algo", B12X_LEAVES, ids=LEAF_IDS)
@@ -1051,39 +1032,25 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
     quant_algo: QuantAlgo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Refitting the sole layer owning a pooled buffer preserves the output
-    tensor address across wrapper replacement and still releases it on teardown."""
+    """A refit replaces the wrapper but keeps the address of the pooled output."""
     _install_fake_flashinfer_with_output_buf(monkeypatch)
-    _SHARED_MOE_OUTPUT_BUF.clear()
-    try:
-        leaf = _build_b12x_leaf(
-            leaf_cls=leaf_cls,
-            quant_algo=quant_algo,
-            max_num_tokens=64,
-            use_cuda_graph=True,
-        )
-        first_wrapper_id = id(leaf.b12x_wrapper)
-        old_addr = leaf.b12x_wrapper._moe_output.data_ptr()
-        buf_ref = weakref.ref(leaf.b12x_wrapper._moe_output)
+    config = _b12x_model_config(quant_algo, 64)
+    leaf = _build_b12x_leaf(leaf_cls=leaf_cls, model_config=config)
+    first_wrapper = leaf.b12x_wrapper
+    buf_ref = weakref.ref(leaf.b12x_wrapper._moe_output)
 
-        with (
-            patch.object(
-                NVFP4CutlassFusedMoEMethod, "load_expert_weights_to_dst", return_value=None
-            ),
-            patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
-            patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
-        ):
-            leaf.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
-            leaf.post_load_weights()
+    with (
+        patch.object(NVFP4CutlassFusedMoEMethod, "load_expert_weights_to_dst", return_value=None),
+        patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
+        patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
+    ):
+        leaf.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
+        leaf.post_load_weights()
 
-        assert id(leaf.b12x_wrapper) != first_wrapper_id
-        assert leaf.b12x_wrapper._moe_output.data_ptr() == old_addr
-        assert leaf.b12x_wrapper._moe_output is buf_ref()
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 1
+    assert leaf.b12x_wrapper is not first_wrapper
+    assert leaf.b12x_wrapper._moe_output is buf_ref()
 
-        del leaf
-        gc.collect()
-        assert buf_ref() is None
-        assert len(_SHARED_MOE_OUTPUT_BUF) == 0
-    finally:
-        _SHARED_MOE_OUTPUT_BUF.clear()
+    del leaf, first_wrapper
+    gc.collect()
+    assert buf_ref() is None
+    assert len(b12x_moe_output_pool(config)) == 0

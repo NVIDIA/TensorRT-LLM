@@ -15,6 +15,7 @@
 
 import inspect
 from dataclasses import replace
+from typing import TypeAlias
 from weakref import WeakValueDictionary
 
 import torch
@@ -67,8 +68,8 @@ _B12X_CAPABILITIES = MoEStaticCapability(
 # Pinned rather than inherited, so a change in the CUTLASS parent cannot
 # retarget these leaves. ``B12xMoEWrapper`` keeps one workspace across calls
 # (FlashInfer caches it by shape even without CUDA graphs) and, with CUDA
-# graphs, returns a view of its output buffer, which ``_SHARED_MOE_OUTPUT_BUF``
-# also shares across layers.
+# graphs, returns a view of its output buffer, which ``b12x_moe_output_pool``
+# also shares across the layers of one model.
 _B12X_INPUT_REQUIREMENT = MoEInputRequirement(
     routing_scales_dtype=torch.float32, run_moe_reuses_buffers=True
 )
@@ -86,7 +87,7 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 
 
 # Shared MoE output buffer pool, keyed by (max_num_tokens, hidden_size, dtype,
-# device). ``B12xMoEWrapper.__init__`` allocates a private
+# device), one pool per model. ``B12xMoEWrapper.__init__`` allocates a private
 # ``(max_num_tokens, hidden_size)`` output tensor per instance; with one
 # wrapper per MoE layer that is ``num_layers * max_num_tokens * hidden_size``
 # bytes of GPU memory holding identical-shape buffers that are written
@@ -99,9 +100,28 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 # Weak values let live wrappers and any retained output views keep each shared
 # tensor alive, so the pool drops an entry automatically once all strong
 # references are gone.
-_SHARED_MOE_OUTPUT_BUF: WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor] = (
-    WeakValueDictionary()
-)
+# Each model owns one pool, because engines in one process run on different
+# streams. ``extra_attrs`` is one dict per model. The drafters that run on the
+# stream of the model share this dict.
+_OutputPool: TypeAlias = WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor]
+_OUTPUT_POOL_ATTR = "b12x_moe_output_pool"
+
+
+def b12x_moe_output_pool(model_config: object | None) -> _OutputPool:
+    """Return the output buffer pool of one model.
+
+    Args:
+        model_config: The config of the model. A config without ``extra_attrs``
+            gets a new, private pool.
+
+    Returns:
+        The pool that all layers of the model share.
+    """
+    extra_attrs = getattr(model_config, "extra_attrs", None)
+    if extra_attrs is None:
+        return WeakValueDictionary()
+    return extra_attrs.setdefault(_OUTPUT_POOL_ATTR, WeakValueDictionary())
+
 
 # ActivationType -> b12x activation string. b12x currently exposes "relu2"
 # (Nemotron-style x * relu(x)) and "silu" (SwiGLU-style x * silu(gate)).
@@ -355,9 +375,11 @@ class CuteDslB12xFusedMoEBase:
         # before delegating.
         model_config = kwargs.get("model_config", None)
         self._b12x_use_cuda_graph = bool(getattr(model_config, "use_cuda_graph", False))
+        output_pool = b12x_moe_output_pool(model_config)
 
         super().__init__(*args, **kwargs)
 
+        self._b12x_output_pool = output_pool
         self._b12x_weights: dict | None = None
         self.b12x_wrapper = None
 
