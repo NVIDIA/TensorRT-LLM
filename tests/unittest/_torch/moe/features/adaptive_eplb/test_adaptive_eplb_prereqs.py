@@ -15,7 +15,6 @@ pytestmark = pytest.mark.cpu_only
 ROOT = Path(__file__).resolve().parents[6]
 MOE = ROOT / "tensorrt_llm/_torch/moe"
 CUSTOM_OP = MOE / "custom_ops/cute_dsl_megamoe_custom_op.py"
-LOAD_BALANCER = MOE / "core/moe_load_balancer.py"
 
 
 def _load(path: Path, names: list, namespace: dict) -> dict:
@@ -99,19 +98,14 @@ def test_an_exact_tactic_of_the_slot_geometry_wins_over_the_home_one():
 def _eplb_mode(architecture: str, **balancer):
     """``moe_load_balancer_mode`` of ``architecture`` over 16 EP ranks with the load balancer
     config ``balancer``."""
-    names = [
-        "moe_model_arch_list",
-        "adaptive_only_moe_model_arch_list",
-        "per_layer_dynamic_only_moe_model_arch_list",
-        "_balances_architecture",
-    ]
-    namespace = _load(LOAD_BALANCER, [*names, "moe_load_balancer_mode"], {"Optional": object})
+    from tensorrt_llm._torch.moe.core.moe_load_balancer import moe_load_balancer_mode
+
     config = SimpleNamespace(
         moe_load_balancer=SimpleNamespace(**balancer),
         pretrained_config=SimpleNamespace(architectures=[architecture]),
     )
     mapping = SimpleNamespace(moe_ep_size=16, moe_cluster_size=1, moe_tp_size=1)
-    return namespace["moe_load_balancer_mode"](config, mapping)
+    return moe_load_balancer_mode(config, mapping)
 
 
 _STATIC = dict(mode="standard", layer_updates_per_iter=0)
