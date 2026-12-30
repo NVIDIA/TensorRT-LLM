@@ -26,9 +26,6 @@
 
 Reason: Resource maintenance. See jenkins/config/maintenance_stages.txt on the target branch for details.
 
-# Reason: H100_PCIe-PyTorch-Perf-1 was retired from main.
-H100_PCIe-PyTorch-Perf-1
-
 # Reason: AWS-PDX is unavailable for B300 tests during emergency maintenance.
 DGX_B300-*
 
