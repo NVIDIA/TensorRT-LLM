@@ -79,15 +79,25 @@ def extractCallerExpression = { String callerName ->
     return sliceNode(sourceLines, calls[0])
 }
 
-def renderAndObserve = { String callerExpr, String pipIndexUrl ->
+def renderAndObserve = { String callerExpr, String pipIndexUrl, boolean agent ->
     File tmpDir = File.createTempDir('l0-fat-pip-test-', '')
     try {
+        File config = new File(tmpDir, agent ? 'enroot-config-node' : 'job/enroot-config')
+        assert config.mkdirs()
+        new File(config, '.credentials').text = 'test registry entry'
         File bodyProbe = new File(tmpDir, 'fat_build_body_probe.sh')
-        bodyProbe.setText('#!/bin/bash\nprintf "%s" "${PIP_INDEX_URL:-UNSET}"\n', 'UTF-8')
+        bodyProbe.setText('''#!/bin/bash
+set -eu
+test "$ENROOT_CONFIG_PATH" = "$EXPECTED_CONFIG"
+test -s "$ENROOT_CONFIG_PATH/.credentials"
+printf "%s" "${PIP_INDEX_URL:-UNSET}"
+''', 'UTF-8')
         bodyProbe.setExecutable(true)
 
         Binding binding = new Binding([
             env: [PIP_INDEX_URL: pipIndexUrl],
+            enrootConfigDir: agent ? config.absolutePath : null,
+            enrootConfigDirNode: agent ? null : config.absolutePath,
             fatBuildLogPath: new File(tmpDir, 'fat_build.log').absolutePath,
             cluster: [fatBuilderArgs: '--nodes=1'],
             containerDir: new File(tmpDir, 'containers').absolutePath,
@@ -113,6 +123,8 @@ def renderAndObserve = { String callerExpr, String pipIndexUrl ->
         ProcessBuilder builder = new ProcessBuilder('/bin/bash', scriptFile.absolutePath)
         builder.environment().remove('PIP_INDEX_URL')
         builder.environment().remove('BASH_ENV')
+        builder.environment().put('ENROOT_CONFIG_PATH', 'unused-default')
+        builder.environment().put('EXPECTED_CONFIG', config.absolutePath)
         builder.redirectOutput(stdoutFile)
         builder.redirectError(stderrFile)
         Process proc = builder.start()
@@ -140,11 +152,11 @@ Map<String, String> callerExprs = callers.collectEntries { String name ->
 }
 
 callers.each { String callerName ->
-    String observed = renderAndObserve(callerExprs[callerName], dummyIndex)
+    String observed = renderAndObserve(callerExprs[callerName], dummyIndex, callerName == 'runLLMTestlistWithAgent')
     assert observed == dummyIndex : "${callerName}: expected ${dummyIndex}, got ${observed}"
-    println("PASS: ${callerName} forwarded configured PIP_INDEX_URL")
+    println("PASS: ${callerName} forwarded ENROOT_CONFIG_PATH and PIP_INDEX_URL")
 }
 
-String observedEmpty = renderAndObserve(callerExprs['runLLMTestlistWithSbatch'], '')
+String observedEmpty = renderAndObserve(callerExprs['runLLMTestlistWithSbatch'], '', false)
 assert observedEmpty == 'UNSET' : "empty control: expected UNSET, got ${observedEmpty}"
 println('PASS: empty PIP_INDEX_URL control observed UNSET')

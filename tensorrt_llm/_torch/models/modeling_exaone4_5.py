@@ -5,12 +5,14 @@ import copy
 from typing import Any, List, Optional, Tuple, Union
 
 import torch
+import transformers
 from transformers import (
     AutoConfig,
     AutoTokenizer,
     BatchEncoding,
     PretrainedConfig,
     PreTrainedModel,
+    PreTrainedTokenizerBase,
     ProcessorMixin,
 )
 from transformers.models.auto import CONFIG_MAPPING
@@ -173,8 +175,21 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
             "EXAONE4.5-VL does not use M-RoPE."
         )
 
+    def _detokenize_to_text_prompt(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> TextPrompt:
+        if inputs.get("multi_modal_data") is not None:
+            # The processor encodes the decoded text again, which can merge
+            # tokens the caller sent apart, with media and without.
+            raise ValueError(
+                "Cannot keep the prompt token IDs of a request with "
+                "multi_modal_data: the EXAONE 4.5 processor encodes the prompt "
+                "text itself. Send the prompt as text."
+            )
+        return super()._detokenize_to_text_prompt(inputs, sampling_params)
+
     @torch.inference_mode()
-    def __call__(
+    def call_with_text_prompt(
         self,
         inputs: TextPrompt,
         sampling_params: SamplingParams,
@@ -184,6 +199,16 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
             inputs.get("multi_modal_data", {}),
             inputs.get("mm_processor_kwargs", {}),
         )
+        # Before transformers 5.8, AutoProcessor has no EXAONE 4.5 processor
+        # and returns the tokenizer, which reads no media.
+        if isinstance(self.processor, PreTrainedTokenizerBase) and (
+            mm_data.get("image") or mm_data.get("video")
+        ):
+            raise ValueError(
+                "EXAONE 4.5 image and video inputs need its HF processor "
+                f"(transformers >= 5.8); transformers {transformers.__version__} "
+                f"loaded {type(self.processor).__name__}"
+            )
         processed_inputs = self._preprocess(text_prompt, mm_data, mm_processor_kwargs)
 
         multimodal_data = {}

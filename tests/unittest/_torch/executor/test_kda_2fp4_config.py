@@ -17,7 +17,6 @@ from tensorrt_llm._torch.modules.kimi_kda.kda_2fp4 import HISTORY_SIZE, STATE_BY
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm.llmapi.llm_args import (
     DSparkDecodingConfig,
     KvCacheConfig,
@@ -379,11 +378,11 @@ def test_2fp4_factory_keeps_decode_separate_from_mtp(
 ) -> None:
     captured = {}
 
-    class RecordingManager(MambaHybridCacheManagerV2):
+    class RecordingManager(KimiK3HybridCacheManager):
         def __init__(self, *args, **kwargs) -> None:
             captured.update(kwargs)
 
-    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.get_sm_version", lambda: 100)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
     spec = (
         DSparkDecodingConfig(max_draft_len=3)
         if mtp == "dspark"
@@ -436,11 +435,11 @@ def test_2fp4_factory_keeps_decode_separate_from_mtp(
 def test_2fp4_factory_rejects_what_its_kernels_do_not_run(
     monkeypatch: pytest.MonkeyPatch, sm, quant_config, conv_width, message
 ) -> None:
-    class RecordingManager(MambaHybridCacheManagerV2):
+    class RecordingManager(KimiK3HybridCacheManager):
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor._util.get_sm_version", lambda: sm)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: sm)
     model_config = _model_config()
     model_config.quant_config = quant_config
     model_config.pretrained_config.linear_attn_config["short_conv_kernel_size"] = conv_width

@@ -145,6 +145,7 @@ class _KVCacheManagerConfigFieldSpec:
     host_mem_backing: object = None
     cold_typical_step: object = None
     reuse_match_alignment: int = 1
+    _batch_host_restores: bool = False
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__

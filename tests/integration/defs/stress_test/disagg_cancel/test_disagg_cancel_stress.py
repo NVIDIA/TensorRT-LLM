@@ -43,8 +43,8 @@ _CONFIG_DIR = Path(__file__).parent / "configs"
 
 # Marathon configurations exercised by the parametrized test below.
 # Add a new entry here to wire an additional YAML into the suite.
-_MARATHON_CONFIGS: list[str] = [
-    "marathon_python_v2_deepseek.yaml",
+_MARATHON_CONFIGS = [
+    pytest.param("marathon_python_v2_deepseek.yaml", marks=pytest.mark.skip_less_device(6)),
 ]
 
 # ``trtllm-llmapi-launch`` exports these so an LLM created in the pytest process
