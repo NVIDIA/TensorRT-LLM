@@ -89,14 +89,23 @@ def test_certified_cells(cell, certifying):  # noqa: F811
             assert (got[:, 1:] > got[:, :-1]).all()
         return cand
 
-    if s.get("fused_prefix"):
-        check(reserve_gvr_v2_prefill(q.device, len(q)))
-        # The dense selector must fill all 17 rows when the workspace refuses the group.
-        small = reserve_gvr_v2_prefill(q.device, 8)
-        assert small.pool.capacity < len(q)
-        with patch.object(small, "try_topk", wraps=small.try_topk) as attempt:
-            check(small)
+    def check_workspace(rows, *, expect_fused):
+        workspace = reserve_gvr_v2_prefill(q.device, rows)
+        try_topk = workspace.try_topk
+
+        def checked_topk(*inputs):
+            ids = try_topk(*inputs)
+            assert (ids is not None) == expect_fused
+            return ids
+
+        with patch.object(workspace, "try_topk", side_effect=checked_topk) as attempt:
+            check(workspace)
         attempt.assert_called_once()
+
+    if s.get("fused_prefix"):
+        check_workspace(len(q), expect_fused=True)
+        # The dense selector must fill all 17 rows when the workspace refuses the group.
+        check_workspace(8, expect_fused=False)
         return
 
     cand = check(None)
