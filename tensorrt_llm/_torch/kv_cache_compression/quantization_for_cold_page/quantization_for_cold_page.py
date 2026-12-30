@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
+from tensorrt_llm._utils import binding_dtype_size
 from tensorrt_llm.logger import logger
 
 from ...pyexecutor.resource_manager import DataType, KVCacheCompressionManager
@@ -17,8 +18,9 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
     from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 
-_RUNTIME_TYPES = {DataType.HALF: 0, DataType.BF16: 1, DataType.FP8: 2}
-"""Runtime KV dtypes a cold-page quantizer reads, as the kernels' runtime type codes."""
+# The native codec ABI uses indices into this order.
+_RUNTIME_DTYPES = (DataType.HALF, DataType.BF16, DataType.FP8)
+_ELEMENT_BYTES = tuple(map(binding_dtype_size, _RUNTIME_DTYPES))
 
 # These models use contiguous RoPE: key-only buffers are MLA latents with RoPE
 # trailing; key+value buffers are partial-rotary GQA with RoPE leading. Adding a
@@ -82,10 +84,6 @@ class _ColdPageCodecState:
     runtime_type: int
     lifecycle_metadata: tuple = field(init=False)
     buffers: KVCCBuffers = field(init=False, repr=False)
-
-    @property
-    def element_bytes(self) -> int:
-        return 1 if self.runtime_type == 2 else 2
 
 
 class ColdPageQuantizationCompression(KVCacheCompressionManager):
@@ -205,6 +203,20 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
     def _page_index_location(self, native: Any) -> object:
         """Where KVCM places the Page-index pairs passed to encode and decode."""
         return native.ColdPageIndexLocation.HOST
+
+    def _attention_layers(self, cache_config, runtime_dtype: DataType):
+        """Resolve the native type once. State-only layers bypass the attention codec."""
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+
+        layers = [layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)]
+        if runtime_dtype not in _RUNTIME_DTYPES:
+            if not layers:
+                return layers, 0
+            raise RuntimeError(
+                f"{self._FORMAT_NAME} cold-page compression supports FP16, BF16, or FP8 "
+                f"Attention KV, not {runtime_dtype}"
+            )
+        return layers, _RUNTIME_DTYPES.index(runtime_dtype)
 
     def build_codec_state(
         self,
@@ -396,15 +408,14 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
             raise ValueError("DeepSeek-V4 CSA Page geometry must divide tokens_per_block by 4")
         tokens_per_page //= 4
 
-        element_bytes = 1 if runtime_type == 2 else 2
-        raw_bytes = tokens_per_page * _DEEPSEEK_V4_ROW_STRIDE * element_bytes
+        raw_bytes = tokens_per_page * _DEEPSEEK_V4_ROW_STRIDE * _ELEMENT_BYTES[runtime_type]
         configured_bytes = next(
             int(buffer.size)
             for buffer in layer.buffers
             if str(buffer.role) == _DEEPSEEK_V4_COMPRESS
         )
         footer_bytes = tokens_per_page * _DEEPSEEK_V4_FOOTER_SCALE_ROW_BYTES
-        if runtime_type == 2 and configured_bytes == footer_bytes:
+        if _RUNTIME_DTYPES[runtime_type] == DataType.FP8 and configured_bytes == footer_bytes:
             raise NotImplementedError(
                 f"{self._FORMAT_NAME} cold-page compression does not support DeepSeek-V4 "
                 "fp8_ds_mla footer-scale Pages"

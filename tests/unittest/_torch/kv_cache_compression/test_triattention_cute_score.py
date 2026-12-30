@@ -246,7 +246,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     )
 
     tri, _, prompts, lengths, _, _, _, _ = _build_case(
-        max_requests=2,
+        max_requests=3,
         num_layers=2,
         page_count=64,
         tokens_per_block=128,
@@ -256,12 +256,12 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         prompt_len=7000,
         seed=19,
     )
-    prompts.copy_(torch.tensor([7003, 4097], device="cuda", dtype=torch.int32))
+    prompts.copy_(torch.tensor([7003, 4097, 5111], device="cuda", dtype=torch.int32))
     lengths.copy_(prompts + 193)
     tri.compaction.prefix_lengths.copy_(prompts)
     tri.compaction.source_lengths.copy_(lengths)
     tri.compaction.logical_lengths.copy_(
-        torch.tensor([8192, 1048575], device="cuda", dtype=torch.int32)
+        torch.tensor([8192, 1048575, 16384], device="cuda", dtype=torch.int32)
     )
     compute_mean_phase(
         tri.compaction.logical_lengths,
@@ -271,7 +271,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         tri._mean_cos,
         tri._mean_sin,
         tri._decode_lengths_device,
-        request_count=2,
+        request_count=3,
     )
     cosine = torch.zeros_like(tri._mean_cos)
     sine = torch.zeros_like(tri._mean_sin)
@@ -316,8 +316,8 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             compact_scores=compact,
             buffers=buffers,
         )
-        launch(2)
-        for count in (0, 3):
+        launch(3)
+        for count in (0, 4):
             with pytest.raises(ValueError, match="request count"):
                 launch(count)
         reduce_per_head_scores(
@@ -328,7 +328,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri._row_inv_std,
             tri._selection_scores_rows,
             tri._selection_row_lengths,
-            request_count=2,
+            request_count=3,
             padded_head_columns=8,
             score_token_capacity=capacity,
             per_layer=False,
@@ -340,15 +340,18 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
     assert scratch_sizes[1] * 20 < scratch_sizes[0]
 
-    # Compare a full batch with multiple rounds under a tight score budget.
+    # Compare serial eviction with a full two-request round and a one-request tail.
     from types import SimpleNamespace
 
     from .conftest import make_request
 
-    layout = build_dense_kv_layout(tri.kv_cache_manager)
+    score_target = (
+        "tensorrt_llm._torch.kv_cache_compression.triattention.triattention."
+        "_SCORE_WORKSPACE_TARGET_BYTES"
+    )
     original_pools = [pool.clone() for pool in layout.layer_pools]
     original_offsets = tri.compaction.block_offsets.clone()
-    requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(2)]
+    requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(3)]
     batch = SimpleNamespace(generation_requests=requests)
     tri.kv_cache_manager._stream = torch.cuda.current_stream()
     tri._prepared_generation_batch = None
@@ -377,7 +380,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 pool.copy_(original)
             tri.buffers = KVCCBuffers()
             with mock.patch(
-                "tensorrt_llm._torch.kv_cache_compression.triattention.triattention._SCORE_WORKSPACE_TARGET_BYTES",
+                score_target,
                 1,
             ):
                 tri._initialize_dense_kv(layout)
@@ -408,7 +411,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                     history_length=int(prompts[i]),
                     resize=mock.Mock(return_value=True),
                 )
-                for i in range(2)
+                for i in range(3)
             }
             for request in requests:
                 request.py_num_compressed_tokens = 0
@@ -428,33 +431,45 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             ):
                 tri.on_generation_step_end(batch)
             torch.cuda.synchronize()
-            assert execute.call_count == 2
+            assert execute.call_count == 3
             assert [call.args[0][0].request for call in execute.call_args_list] == requests
             assert all(
                 len(call.args[0]) == 1 and not call.kwargs for call in execute.call_args_list
             )
             assert torch.cuda.max_memory_allocated() == allocated
-            for i, request in enumerate(requests):
-                assert request.py_num_compressed_tokens == 193 - tri.budget
-                tri.kv_cache_manager.kv_cache_map[i].resize.assert_called_once_with(
-                    int(prompts[i]) + tri.budget, None
-                )
+            serial_sizes = [request.py_num_compressed_tokens for request in requests]
+            serial_resizes = [
+                cache.resize.call_args_list for cache in tri.kv_cache_manager.kv_cache_map.values()
+            ]
             serial_pools = [pool.clone() for pool in layout.layer_pools]
 
-            # Bind the normal two-request workspace and run the same inputs.
+            # The tail must not reuse the second request's stale metadata.
+            score_bytes = tri._score_scratch.nbytes
             tri.buffers = KVCCBuffers()
-            tri._initialize_dense_kv(layout)
+            with mock.patch(
+                score_target,
+                2 * score_bytes,
+            ):
+                tri._initialize_dense_kv(layout)
             assert tri.compaction.max_requests_per_round == 2
-            for request in requests:
+            for i, request in enumerate(requests):
                 request.py_num_compressed_tokens = 0
+                tri.kv_cache_manager.kv_cache_map[i].resize.reset_mock()
             for pool, original in zip(layout.layer_pools, original_pools):
                 pool.copy_(original)
             with mock.patch.object(
                 tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
             ) as stage_batch:
                 tri.on_generation_step_end(batch)
-            stage_batch.assert_called_once()
-            assert len(stage_batch.call_args.args[0]) == 2
+            assert [len(call.args[0]) for call in stage_batch.call_args_list] == [2, 1]
+            assert (
+                [request.py_num_compressed_tokens for request in requests]
+                == serial_sizes
+                == [193 - tri.budget] * 3
+            )
+            for i, calls in enumerate(serial_resizes):
+                assert calls == [mock.call(int(prompts[i]) + tri.budget, None)]
+                assert tri.kv_cache_manager.kv_cache_map[i].resize.call_args_list == calls
             for pool, expected in zip(layout.layer_pools, serial_pools):
                 torch.testing.assert_close(pool, expected, rtol=0, atol=0)
 

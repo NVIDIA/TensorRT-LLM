@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import torch
 
-from tensorrt_llm._utils import current_cuda_stream
+from tensorrt_llm._utils import binding_to_torch_dtype, current_cuda_stream
 from tensorrt_llm.math_utils import pad_up
 
 from ...pyexecutor.resource_manager import DataType
@@ -21,7 +21,8 @@ from .quantization_for_cold_page import (
     _DEEPSEEK_V4_NOPE_DIM,
     _DEEPSEEK_V4_ROPE_DIM,
     _DEEPSEEK_V4_ROW_STRIDE,
-    _RUNTIME_TYPES,
+    _ELEMENT_BYTES,
+    _RUNTIME_DTYPES,
     ColdPageQuantizationCompression,
     _ColdPageBufferLayout,
     _ColdPageCodecState,
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
     from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 
-_TORCH_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
 _ALIGNMENT = 16
 _MAX_PIECES = 4
 _MAX_INSTANCE_WIDTH = 512
@@ -136,10 +136,6 @@ class _TurboQuantGeometry:
         return tuple(width for width, _ in self.groups)
 
     @property
-    def element_bytes(self) -> int:
-        return 1 if self.runtime_type == 2 else 2
-
-    @property
     def raw_elements(self) -> int:
         return self.stride - self.width
 
@@ -158,7 +154,9 @@ class _TurboQuantGeometry:
             offsets["mask"] = cursor
             cursor += pad_up(self.rows // self.tokens_per_page * self.width // 8, _ALIGNMENT)
         offsets["raw"] = cursor
-        cursor += pad_up(self.rows * self.raw_elements * self.element_bytes, _ALIGNMENT)
+        cursor += pad_up(
+            self.rows * self.raw_elements * _ELEMENT_BYTES[self.runtime_type], _ALIGNMENT
+        )
         offsets["end"] = cursor
         return offsets
 
@@ -472,19 +470,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         head_dim_per_layer: Sequence[int],
         is_draft: bool = False,
     ) -> _ColdPageCodecState:
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
-
-        runtime_type = _RUNTIME_TYPES.get(runtime_dtype)
-        attention_layers = [
-            layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)
-        ]
-        if attention_layers and runtime_type is None:
-            raise RuntimeError(
-                "TurboQuant cold-page compression supports FP16, BF16, or FP8 "
-                f"Attention KV, not {runtime_dtype}"
-            )
-        runtime_type = runtime_type if runtime_type is not None else 0
-
+        attention_layers, runtime_type = self._attention_layers(cache_config, runtime_dtype)
         skip_rope = self._skip_rope(is_draft)
 
         layouts: dict[int, _ColdPageLayerLayout] = {}
@@ -653,6 +639,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         # Geometry determines table and mask sizes. Reserve all groups before compiling kernels.
         # All launches in this codec use the same bit widths. Equal vector widths
         # share the read-only codebook, even across different page lengths.
+        element_bytes = _ELEMENT_BYTES[codec_state.runtime_type]
         capability = torch.cuda.get_device_capability()
         codebooks = {}
         layouts = []
@@ -664,7 +651,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                 layout = codec_state.layer_layouts[int(layer_id)]
                 rows = layout.num_kv_heads * layout.tokens_per_page
                 for buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
-                    layout, hot_buffers, codec_state.element_bytes
+                    layout, hot_buffers, element_bytes
                 ):
                     if not buffer.quantized_range_elements:
                         copied.append((raw_base, raw_slot_bytes, raw_bytes, cursor))
@@ -690,7 +677,6 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             for geometry, entries in quantized.items():
                 key = (index, geometry)
                 hot_base = min(base for base, _, _ in entries)
-                element_bytes = geometry.element_bytes
                 rows = [
                     ((base - hot_base) // element_bytes, slot_bytes // element_bytes, offset)
                     for base, slot_bytes, offset in entries
@@ -783,7 +769,11 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         # Compile now: configure() runs at KVCM construction, not on migration. The pointer
         # arguments are compiled for 16-byte aligned addresses, which every launch checks.
         # Triton warmup accepts dtypes for aligned pointer arguments.
-        pages, cold, hot = torch.int32, torch.uint8, _TORCH_DTYPES[geometry.runtime_type]
+        pages, cold, hot = (
+            torch.int32,
+            torch.uint8,
+            binding_to_torch_dtype(_RUNTIME_DTYPES[geometry.runtime_type]),
+        )
         if geometry.mode == "fractional":
             split, chosen = buffers[key, "split"], buffers[key, "chosen"]
             split.zero_()

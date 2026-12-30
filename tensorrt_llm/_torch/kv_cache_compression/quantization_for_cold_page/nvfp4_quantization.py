@@ -26,7 +26,7 @@ from .quantization_for_cold_page import (
     _DEEPSEEK_V4_HCA_ROLES,
     _DEEPSEEK_V4_NOPE_DIM,
     _DEEPSEEK_V4_ROW_STRIDE,
-    _RUNTIME_TYPES,
+    _ELEMENT_BYTES,
     ColdPageQuantizationCompression,
     _ColdPageBufferLayout,
     _ColdPageCodecState,
@@ -295,18 +295,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         head_dim_per_layer: Sequence[int],
         is_draft: bool = False,
     ) -> _ColdPageCodecState:
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
-
-        runtime_type = _RUNTIME_TYPES.get(runtime_dtype)
-        attention_layers = [
-            layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)
-        ]
-        if attention_layers and runtime_type is None:
-            raise RuntimeError(
-                "NVFP4 cold-page compression supports FP16, BF16, or FP8 "
-                f"Attention KV, not {runtime_dtype}"
-            )
-
+        attention_layers, runtime_type = self._attention_layers(cache_config, runtime_dtype)
         skip_rope = self._skip_rope(is_draft)
 
         deepseek_v4_layouts = {}
@@ -315,7 +304,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 cache_config,
                 attention_layers=attention_layers,
                 pp_layers=pp_layers,
-                runtime_type=runtime_type if runtime_type is not None else 0,
+                runtime_type=runtime_type,
                 is_draft=is_draft,
                 skip_rope=skip_rope,
             )
@@ -387,7 +376,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         return _ColdPageCodecState(
             layer_layouts=layouts_by_layer,
             layer_ids=tuple(sorted(layouts_by_layer)),
-            runtime_type=runtime_type if runtime_type is not None else 0,
+            runtime_type=runtime_type,
         )
 
     def build_lifecycle_metadata(
@@ -399,7 +388,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         buffers.reserve("integers", (*shape, _INTEGER_FIELDS), host=True)
         buffers.reserve("scales", (*shape, _SCALE_FIELDS), torch.float32, host=True)
         buffers.allocate()
-        element_bytes = codec_state.element_bytes
+        element_bytes = _ELEMENT_BYTES[codec_state.runtime_type]
         metadata = []
         for lifecycle, wide, integers, scales in zip(
             lifecycles, buffers["wide"], buffers["integers"], buffers["scales"], strict=True
