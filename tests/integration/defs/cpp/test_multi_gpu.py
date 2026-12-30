@@ -218,8 +218,13 @@ def test_fused_gemm_allreduce(build_google_tests, nprocs, build_dir):
 @pytest.mark.parametrize(
     "kvcache_type", [KVCacheType.NIXL, KVCacheType.UCX, KVCacheType.MOONCAKE],
     ids=["nixl_kvcache", "ucx_kvcache", "mooncake_kvcache"])
-@pytest.mark.parametrize("nprocs", [2, 8], ids=["2proc", "8proc"])
-def test_cache_transceiver(build_google_tests, nprocs, kvcache_type, build_dir):
+@pytest.mark.parametrize("nprocs", [
+    pytest.param(2, id="2proc", marks=pytest.mark.skip_less_mpi_world_size(2)),
+    pytest.param(8, id="8proc", marks=pytest.mark.skip_less_mpi_world_size(8)),
+])
+def test_cache_transceiver(build_google_tests: None, nprocs: int,
+                           kvcache_type: KVCacheType,
+                           build_dir: _pl.Path) -> None:
 
     if platform.system() != "Windows":
         run_cache_transceiver_tests(build_dir=build_dir,
