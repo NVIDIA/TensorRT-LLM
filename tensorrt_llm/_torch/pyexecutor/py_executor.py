@@ -1802,6 +1802,8 @@ class PyExecutor:
             0) if kv_cache_transceiver is not None else 0)
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
+        # A refit released the CUDA graphs, and no capture replaced them yet.
+        self._cuda_graph_recapture_pending = False
         self.active_requests: List[LlmRequest] = []
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
@@ -17618,30 +17620,46 @@ class PyExecutor:
         if route_capture is not None and not clear_routes_in_manager:
             route_capture.clear_shared()
 
+    def _kv_pages_in_use(self) -> bool:
+        """Return whether a request or a KV transfer on this rank owns KV pages.
+
+        A transfer can own pages after its request leaves ``active_requests``.
+        """
+        return (len(self.active_requests) > 0
+                or self._num_inflight_kv_transfers() > 0
+                or len(self._transfer_held_failures) > 0
+                or self.disagg.has_retiring_gen_receives
+                or self._has_pending_connector_transfers())
+
     def refresh_cuda_graphs_after_refit(self) -> None:
         """Replace the CUDA graphs that address memory a refit moved.
 
         The caller must hold the control barrier and reset the prefix cache.
         All ranks must call this method together.
 
-        The capture fills the KV cache with zeros. If requests stay active
-        across the refit (``drain=False``), the engine releases the graphs and
-        runs batches eagerly.
+        The capture fills the KV cache with zeros. If KV pages are in use, the
+        engine releases the graphs and runs batches eagerly. The next refit
+        that finds no KV pages in use captures the graphs again.
         """
         moved = self.model_engine.take_cuda_graph_state_moved()
-        idle = not self.active_requests
+        idle = not self._kv_pages_in_use()
         if self.dist.world_size > 1:
             votes = self.dist.allgather((moved, idle))
             moved = any(vote[0] for vote in votes)
             idle = all(vote[1] for vote in votes)
-        if not moved or not self.model_engine.release_cuda_graphs_for_refit(
+        if moved and self.model_engine.release_cuda_graphs_for_refit(
                 self.resource_manager):
+            self._cuda_graph_recapture_pending = True
+        if not self._cuda_graph_recapture_pending:
             return
         if not idle:
+            if self._enable_remote_tail_adp:
+                # The release freed the reserved idle row that queueing needs.
+                self._initialize_remote_tail_adp()
             logger.warning(
-                "The refit moved memory that captured CUDA graphs address while "
-                "requests were in flight. The graphs were released and batches "
-                "now run eagerly; drain requests before a refit to keep them.")
+                "A refit released the CUDA graphs while requests or KV "
+                "transfers were in flight. Batches run eagerly until a refit "
+                "that finds the engine idle captures the graphs again.")
             return
         logger.info("Recapturing CUDA graphs after refit")
         with self.warmup_scope():
@@ -17651,9 +17669,10 @@ class PyExecutor:
                     distributed_warmup_guard(self.dist, self.dist.mapping):
                 self.model_engine.recapture_cuda_graphs_after_refit(
                     self.resource_manager)
-                if getattr(self, "_enable_remote_tail_adp", False):
+                if self._enable_remote_tail_adp:
                     self._initialize_remote_tail_adp()
             torch.cuda.current_stream().wait_stream(self.execution_stream)
+        self._cuda_graph_recapture_pending = False
 
     def invalidate_v1_prefix_cache_for_sleep(
             self, tags: List[ExecutorMemoryType]) -> None:

@@ -1355,7 +1355,7 @@ class ModelEngine:
         """Capture the graphs that :meth:`release_cuda_graphs_for_refit` released.
 
         The capture runs placeholder inputs and fills the KV cache with zeros.
-        No request can be active during the capture.
+        No request or KV transfer can own KV pages during the capture.
 
         Args:
             resource_manager: The resource manager that supplies the warmup requests.

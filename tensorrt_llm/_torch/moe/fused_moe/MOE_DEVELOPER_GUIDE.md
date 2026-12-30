@@ -415,7 +415,7 @@ values: an unchanged `data_ptr()` cannot detect stale scales.
 
 If a backend cannot refresh its tensors in place, set `cuda_graph_state_moved = True`
 on the module during the refit. The engine then releases the captured graphs and
-captures them again when no request is active. The FlashInfer B12x leaves use this
+captures them again when no request or KV transfer owns KV pages. The FlashInfer B12x leaves use this
 mark, because FlashInfer keeps packed copies of the weights.
 
 For EPLB migration from host copies, register each migrating weight, block

@@ -20,7 +20,7 @@ import types
 from collections.abc import Iterator
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -206,23 +206,13 @@ def test_finish_weight_update_invalidates_cache_and_recaptures() -> None:
     engine.refresh_cuda_graphs_after_refit.assert_called_once_with()
 
 
-@pytest.mark.parametrize(
-    "moved,idle,recaptures", [(True, True, 1), (True, False, 0), (False, True, 0)]
-)
-def test_refit_that_moves_graph_state_releases_and_recaptures(
-    moved: bool, idle: bool, recaptures: int
+def _refresh_graphs_after_refit(
+    executor: SimpleNamespace, votes: list[tuple[bool, bool]] | None = None
 ) -> None:
-    """The executor releases stale graphs and captures them again only when idle."""
     from tensorrt_llm._torch.pyexecutor import py_executor
 
-    model_engine = MagicMock()
-    model_engine.take_cuda_graph_state_moved.return_value = moved
-    executor = MagicMock(
-        model_engine=model_engine,
-        active_requests=[] if idle else [object()],
-        dist=SimpleNamespace(world_size=1, mapping=None),
-        warmup_scope=nullcontext,
-        _enable_remote_tail_adp=False,
+    executor.dist = SimpleNamespace(
+        world_size=len(votes or [()]), mapping=None, allgather=lambda vote: votes
     )
     with (
         patch("torch.cuda.current_stream"),
@@ -231,8 +221,139 @@ def test_refit_that_moves_graph_state_releases_and_recaptures(
     ):
         py_executor.PyExecutor.refresh_cuda_graphs_after_refit(executor)
 
-    assert model_engine.release_cuda_graphs_for_refit.call_count == int(moved)
-    assert model_engine.recapture_cuda_graphs_after_refit.call_count == recaptures
+
+def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleNamespace:
+    """Build an executor stub. ``kv_owner`` names the owner of its KV pages, if any."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    model_engine = MagicMock()
+    model_engine.take_cuda_graph_state_moved.return_value = moved
+    executor = SimpleNamespace(
+        model_engine=model_engine,
+        resource_manager=object(),
+        active_requests=[object()] if kv_owner == "request" else [],
+        _transfer_held_failures={1: object()} if kv_owner == "failed_transfer" else {},
+        disagg=SimpleNamespace(has_retiring_gen_receives=kv_owner == "receive"),
+        _num_inflight_kv_transfers=lambda: int(kv_owner == "send"),
+        _has_pending_connector_transfers=lambda: kv_owner == "connector",
+        _cuda_graph_recapture_pending=False,
+        _enable_remote_tail_adp=False,
+        _initialize_remote_tail_adp=MagicMock(),
+        _reset_adp_packed_sync_for_warmup=MagicMock(),
+        execution_stream=MagicMock(),
+        warmup_scope=nullcontext,
+    )
+    executor._kv_pages_in_use = lambda: PyExecutor._kv_pages_in_use(executor)
+    return executor
+
+
+@pytest.mark.parametrize(
+    "moved,kv_owner,recaptures",
+    [
+        (True, None, 1),
+        (False, None, 0),
+        (True, "request", 0),
+        (True, "send", 0),
+        (True, "failed_transfer", 0),
+        (True, "receive", 0),
+        (True, "connector", 0),
+    ],
+)
+def test_refit_that_moves_graph_state_releases_and_recaptures(
+    moved: bool, kv_owner: str | None, recaptures: int
+) -> None:
+    """The executor releases stale graphs. It captures only when no KV page is in use."""
+    executor = _make_refit_executor(moved, kv_owner)
+
+    _refresh_graphs_after_refit(executor)
+
+    engine = executor.model_engine
+    assert engine.release_cuda_graphs_for_refit.call_count == int(moved)
+    assert engine.recapture_cuda_graphs_after_refit.call_count == recaptures
+
+
+@pytest.mark.parametrize(
+    "ranks,recaptures",
+    [([(False, None), (True, None)], 1), ([(True, None), (True, "request")], 0)],
+    ids=["one_rank_moved", "one_rank_busy"],
+)
+def test_ranks_agree_on_graph_release_and_recapture(
+    ranks: list[tuple[bool, str | None]], recaptures: int
+) -> None:
+    """Every rank acts on the votes of all ranks, not only on its own state."""
+    votes = [(moved, kv_owner is None) for moved, kv_owner in ranks]
+    for moved, kv_owner in ranks:
+        executor = _make_refit_executor(moved, kv_owner)
+
+        _refresh_graphs_after_refit(executor, votes)
+
+        engine = executor.model_engine
+        assert engine.release_cuda_graphs_for_refit.call_count == 1
+        assert engine.recapture_cuda_graphs_after_refit.call_count == recaptures
+
+
+def test_idle_refit_recaptures_graphs_that_a_busy_refit_released() -> None:
+    """A later idle refit captures the graphs, also when it moves no memory."""
+    executor = _make_refit_executor(moved=True, kv_owner="request")
+    executor._enable_remote_tail_adp = True
+    engine = executor.model_engine
+
+    _refresh_graphs_after_refit(executor)
+    engine.recapture_cuda_graphs_after_refit.assert_not_called()
+    # Queueing needs the reserved idle row while batches run eagerly.
+    executor._initialize_remote_tail_adp.assert_called_once_with()
+
+    executor.active_requests = []
+    engine.take_cuda_graph_state_moved.return_value = False
+    for _ in range(2):
+        _refresh_graphs_after_refit(executor)
+    engine.release_cuda_graphs_for_refit.assert_called_once_with(executor.resource_manager)
+    engine.recapture_cuda_graphs_after_refit.assert_called_once_with(executor.resource_manager)
+
+
+def test_model_engine_replaces_graphs_without_full_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine clears the marks, frees the dummies first, and only captures graphs."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
+    from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+
+    calls = MagicMock()
+    monkeypatch.setattr(torch.cuda, "synchronize", calls.synchronize)
+    graph_runner = calls.graph_runner
+    graph_runner.graphs = {"key": object()}
+    runner = DecoderRunner.__new__(DecoderRunner)
+    runner._graphs = calls.graphs
+    runner._graphs.cuda_graph_runner = graph_runner
+    runner._warmup = calls.warmup
+    runner._host_uploader = runner._h2d_cache = None
+    engine = ModelEngine.__new__(ModelEngine)
+    engine._cleanup_done = True
+    engine._runner = runner
+    engine._torch_compile_backend = None
+    engine._metrics = {}
+    engine.warmup_scope = nullcontext
+    engine.model = nn.Sequential(nn.Identity(), nn.Identity())
+    engine.model[1].cuda_graph_state_moved = True
+    resources = MagicMock()
+
+    assert engine.take_cuda_graph_state_moved()
+    assert not engine.take_cuda_graph_state_moved()
+
+    assert engine.release_cuda_graphs_for_refit(resources)
+    assert calls.mock_calls == [
+        call.synchronize(),
+        call.graph_runner.release_padding_dummies(resources),
+        call.graphs.release(release_nccl_window_owners=True),
+    ]
+
+    calls.reset_mock()
+    engine.recapture_cuda_graphs_after_refit(resources)
+    assert calls.mock_calls == [
+        call.graphs.warmup_and_capture(resources),
+        call.graph_runner.preallocate_padding_dummies(resources),
+    ]
+
+    graph_runner.graphs = {}
+    assert not engine.release_cuda_graphs_for_refit(resources)
 
 
 @torch.no_grad()
