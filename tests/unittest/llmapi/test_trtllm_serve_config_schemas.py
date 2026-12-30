@@ -271,6 +271,18 @@ _COLD_PAGE_FORMAT_CASES = [
             },
             False,
         ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "offload_generation_frontend": True,
+                "generation_servers": {
+                    "urls": ["10.0.0.2:8002"],
+                    "num_serve_frontends": 2,
+                    "num_postprocess_workers": 1,
+                },
+            },
+            False,
+        ),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend": True}, False),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend": "yes"}, False),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend_port": 0}, False),
@@ -989,6 +1001,29 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"orchestrator_type": "ray"},
+        {"orchestrator_type": "rpc"},
+        {"serve_frontend_affinity_port_stride": 1},
+    ],
+)
+def test_offload_inherited_gen_constraints(schemas: dict[str, dict], setting: dict) -> None:
+    config = {
+        **setting,
+        "internal_request_auth_key": "k",
+        "generation_servers": {
+            "urls": ["10.0.0.2:8002"],
+            "num_serve_frontends": 2,
+            "num_postprocess_workers": 1,
+        },
+    }
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert validator.is_valid(config)
+    assert not validator.is_valid({**config, "offload_generation_frontend": True})
 
 
 @pytest.mark.parametrize(

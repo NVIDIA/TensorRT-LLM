@@ -1092,11 +1092,17 @@ def generate_disagg_schema() -> dict:
         }
     )
     non_empty_str = {"type": "string", "minLength": 1}
+    # GEN inherits these options from the top level.
+    offload_gen_constraints = {
+        "orchestrator_type": {"not": {"enum": ["ray", "rpc"]}},
+        "serve_frontend_affinity_port_stride": {"type": "null"},
+    }
     schema["allOf"].append(
         {
             "if": _is_set_to("offload_generation_frontend", {"const": True}),
             "then": {
                 "properties": {
+                    **offload_gen_constraints,
                     "disagg_coordinator_url": {"type": "null"},
                     "disagg_cluster": {"type": "null"},
                     "generation_servers": {
@@ -1107,8 +1113,7 @@ def generate_disagg_schema() -> dict:
                                 "minItems": 1,
                                 "maxItems": 1,
                             },
-                            "orchestrator_type": {"not": {"enum": ["ray", "rpc"]}},
-                            "serve_frontend_affinity_port_stride": {"type": "null"},
+                            **offload_gen_constraints,
                             "num_serve_frontends": {"type": "integer", "minimum": 2},
                             "num_postprocess_workers": {"type": "integer", "minimum": 1},
                         },

@@ -26,10 +26,11 @@ from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import zmq  # type: ignore[import-not-found]
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
@@ -61,6 +62,12 @@ from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve._offload_config import serialize_effective_llm_args
 from tensorrt_llm.serve._offload_frontend import OffloadGenFrontendManager, _OffloadChildren
 from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    CompletionRequest,
+    DisaggScheduleStyle,
+)
 from tensorrt_llm.watermark.config import WatermarkConfig
 
 
@@ -398,9 +405,21 @@ def test_serialization_exception_releases_request_sender_reserved_slots(batch_re
 
 
 @pytest.mark.cpu_only
-def test_direct_registration_failure_is_service_unavailable() -> None:
-    from unittest.mock import Mock
+def test_offloaded_frontend_rejects_profile_control_before_dispatch() -> None:
+    proxy = Mock(spec=GenerationExecutorFrontendProxy)
+    proxy._proto_admin_client = None
+    proxy._is_remote_offload_frontend = True
+    proxy.doing_shutdown = False
+    proxy._submit_profile_control = GenerationExecutorProxy._submit_profile_control.__get__(proxy)
+    proxy._profile_control_executor = Mock()
+    for control in (GenerationExecutorProxy.start_profile, GenerationExecutorProxy.stop_profile):
+        with pytest.raises(RuntimeError, match="Use the GEN launcher"):
+            control(proxy)
+    proxy._profile_control_executor.submit.assert_not_called()
 
+
+@pytest.mark.cpu_only
+def test_direct_registration_failure_is_service_unavailable() -> None:
     proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
     proxy._engine_dead = False
     proxy._fatal_error = None
@@ -416,6 +435,10 @@ def test_direct_registration_failure_is_service_unavailable() -> None:
     coord = proxy._direct_meta_coordinator = Mock(is_closing_or_failed=False)
     coord.try_reserve_slot.return_value = True
     coord.submit_prepared_request.return_value = False
+    with pytest.raises(ValueError, match="raw context logits"):
+        proxy.submit(GenerationRequest([1], SamplingParams(return_context_logits=True)))
+    coord.try_reserve_slot.assert_not_called()
+    assert not proxy._results
     with pytest.raises(OffloadNotReadyError) as exc:
         proxy.submit(GenerationRequest([1], SamplingParams()))
     assert exc.value.http_status == 503
@@ -435,8 +458,6 @@ def test_direct_registration_failure_is_service_unavailable() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("batch_requests", [False, True])
 def test_remote_gen_reset_discards_failed_submissions(batch_requests: bool) -> None:
-    from unittest.mock import Mock
-
     proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
     proxy._is_remote_offload_frontend = True
     proxy._engine_dead = False
@@ -710,8 +731,6 @@ def _launcher_proxy() -> Any:
 
 @pytest.mark.cpu_only
 def test_launcher_dispatches_heartbeats_before_attach_without_local_requests() -> None:
-    from unittest.mock import Mock
-
     proxy = _launcher_proxy()
     proxy._num_frontends = 2
     proxy._offload_attach = {"offnode": True}
@@ -722,8 +741,6 @@ def test_launcher_dispatches_heartbeats_before_attach_without_local_requests() -
 
 @pytest.mark.cpu_only
 def test_launcher_resumes_reading_queued_heartbeats_before_expiring_a_lane() -> None:
-    from unittest.mock import Mock
-
     proxy = _launcher_proxy()
     proxy._offload_result_monitor = object()
     proxy._offload_result_had_peer = True
@@ -774,8 +791,6 @@ def test_launcher_resumes_reading_queued_heartbeats_before_expiring_a_lane() -> 
 def test_launcher_drains_disconnected_pipes_before_expiring_a_healthy_lane(
     reconnect_after: int,
 ) -> None:
-    from unittest.mock import Mock
-
     proxy = _launcher_proxy()
     proxy._offload_num_ppw = 3
     proxy._offload_result_monitor = object()
@@ -1024,6 +1039,153 @@ def test_standalone_manifest_strips_nested_watermark_key_and_secrets(tmp_path):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("offload", [False, True])
+def test_offload_rpc_overrides_pair_only_for_shared_workers(monkeypatch, offload: bool) -> None:
+    from tensorrt_llm.executor.rpc import RPCClient
+    from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
+    from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
+
+    monkeypatch.setenv("TLLM_LLMAPI_ZMQ_PAIR", "1")
+    worker = SimpleNamespace(
+        rank=0,
+        num_workers=1,
+        hmac_key=b"rpc-test",
+        rpc_addr=get_unique_ipc_addr(),
+        _offload_force_router_rpc=offload,
+        echo=lambda value: value,
+    )
+    RpcWorkerMixin.start_rpc_server(worker)
+    try:
+        with RPCClient(worker.rpc_addr, hmac_key=worker.hmac_key, force_router=offload) as first:
+            if not offload:
+                assert worker.rpc_server._client_socket.socket_type == zmq.PAIR
+                assert first._client_socket.socket_type == zmq.PAIR
+                assert first.echo(1).remote(timeout=2) == 1
+                return
+            with RPCClient(worker.rpc_addr, hmac_key=worker.hmac_key, force_router=True) as second:
+                assert first.echo(1).remote(timeout=2) == 1
+                assert second.echo(2).remote(timeout=2) == 2
+    finally:
+        worker.rpc_server.shutdown()
+
+
+def _image_request() -> ChatCompletionRequest:
+    image = {"type": "image_url", "image_url": {"url": "https://example.com/test.png"}}
+    return ChatCompletionRequest(model="test", messages=[{"role": "user", "content": [image]}])
+
+
+@pytest.fixture
+def offload_service(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = OpenAIDisaggregatedService.__new__(OpenAIDisaggregatedService)
+    service._config = SimpleNamespace(
+        offload_generation_frontend=True, conditional_disagg_config={}
+    )
+    service._schedule_style = DisaggScheduleStyle.CONTEXT_FIRST
+    service._strip_gen_message_history = False
+    service._subagent_affinity_scope = "both"
+    service._tokids_ctxbytes = False
+    service._output_length_priority = None
+    service._coordinator = SimpleNamespace(get_disagg_request_id=AsyncMock(return_value=1))
+    service._check_conditional_disagg = AsyncMock(
+        side_effect=AssertionError("unexpected GEN prefill")
+    )
+    service._ctx_router = SimpleNamespace(get_next_server=AsyncMock(return_value=("ctx", {})))
+    service._gen_router = SimpleNamespace(get_next_server=AsyncMock(return_value=("gen", {})))
+    service._ctx_client = SimpleNamespace(send_request=AsyncMock())
+    service._gen_client = SimpleNamespace(send_request=AsyncMock())
+    return service
+
+
+@pytest.mark.cpu_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy", ["gen-only", "bounded_replay", "prompt_embeds", "mRoPE", "block reuse"]
+)
+async def test_offload_rejects_nonportable_prefill(
+    offload_service, monkeypatch, policy: str
+) -> None:
+    service = offload_service
+    request = _image_request()
+    if policy == "gen-only":
+        monkeypatch.setenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", "1")
+    elif policy == "bounded_replay":
+        service._config.bounded_replay_on_generation = True
+    elif policy == "prompt_embeds":
+        request = CompletionRequest(model="test", prompt_embeds="AAAAAA==")
+    elif policy == "mRoPE":
+        service._ctx_router._server_info = {"ctx": {"use_mrope": True}}
+    else:
+        service._gen_router._server_info = {"gen": {"kv_cache_enable_block_reuse": True}}
+
+    with pytest.raises(HTTPException) as exc:
+        await service._send_disagg_request_ctx_first_impl(request, None, None)
+    assert exc.value.status_code == 400 and policy in exc.value.detail
+    service._coordinator.get_disagg_request_id.assert_not_awaited()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.asyncio
+async def test_offload_gen_first_rejects_media_only(offload_service) -> None:
+    service = offload_service
+    with pytest.raises(HTTPException, match="generation_first") as exc:
+        await service._send_disagg_request_gen_first(_image_request())
+    assert exc.value.status_code == 400
+    service._coordinator.get_disagg_request_id.assert_not_awaited()
+
+    service._ctx_router.get_next_server.side_effect = StopAsyncIteration
+    with pytest.raises(StopAsyncIteration):
+        await service._send_disagg_request_gen_first(CompletionRequest(model="test", prompt="text"))
+    service._ctx_router.get_next_server.assert_awaited_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish, tail, tokens, expected",
+    [
+        ("length", None, {}, "reject"),
+        ("length", None, {"prompt_token_ids": [1]}, "gen"),
+        ("length", None, {"prompt_token_ids_b64": "AQAAAA=="}, "gen"),
+        ("stop", 0, {}, "reject"),
+        ("stop", None, {}, "ctx"),
+    ],
+)
+async def test_offload_image_ctx_handoff(offload_service, finish, tail, tokens, expected) -> None:
+    service = offload_service
+    choice = {
+        "index": 0,
+        "message": {"role": "assistant", "content": "ok"},
+        "finish_reason": finish,
+        "disaggregated_params": {
+            "request_type": "context_only",
+            "ctx_request_id": 2,
+            "disagg_request_id": 1,
+            "remote_tail_start": tail,
+        },
+    }
+    ctx = ChatCompletionResponse(model="test", choices=[choice], usage={}, **tokens)
+    service._ctx_client.send_request.return_value = ctx
+    run = service._send_disagg_request_ctx_first_impl(_image_request(), None, None)
+    if expected == "reject":
+        with pytest.raises(HTTPException, match="authoritative") as exc:
+            await run
+        assert exc.value.status_code == 400
+    elif expected == "ctx":
+        assert await run is ctx
+    else:
+        assert await run is service._gen_client.send_request.return_value
+        service._gen_client.send_request.assert_awaited_once()
+        forwarded = service._gen_client.send_request.await_args.args[0]
+        assert forwarded.prompt_token_ids == tokens.get("prompt_token_ids")
+        assert forwarded.prompt_token_ids_b64 == tokens.get("prompt_token_ids_b64")
+    service._check_conditional_disagg.assert_not_awaited()
+    service._ctx_client.send_request.assert_awaited_once()
+    if expected != "gen":
+        service._gen_client.send_request.assert_not_awaited()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.asyncio
 async def test_ctx_first_offload_disabled_skips_raw_media_scan():
     """Context-first disagg must not walk request message trees when offload_generation_frontend=False."""
@@ -1076,7 +1238,7 @@ def test_tcp_attach_without_offload_uses_existing_request_key(supervised):
 
 
 @pytest.mark.cpu_only
-def test_offload_adp_rejects_proxy_batch_requests_early(monkeypatch):
+def test_offload_adp_rejects_proxy_batch_requests_early(monkeypatch, tmp_path):
     """TRTLLM_PROXY_BATCH_REQUESTS=1 must be rejected at config, manager, and proxy attach boundaries."""
     monkeypatch.setenv("TRTLLM_PROXY_BATCH_REQUESTS", "1")
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "off")
@@ -1111,8 +1273,27 @@ def test_offload_adp_rejects_proxy_batch_requests_early(monkeypatch):
             postproc_worker_config=None,
         )
 
-    # Confirm manager also checks envs.TRTLLM_PROXY_BATCH_REQUESTS before launching direct PPW.
-    assert hasattr(OffloadGenFrontendManager, "_run")
+    manager = OffloadGenFrontendManager(
+        str(tmp_path / "attach.json"), local_port=18677, auth_key="test-key"
+    )
+    manifest = {
+        "trust_remote_code": False,
+        "input_processor_runs_without_gpu": True,
+        "num_frontends": 2,
+        "attach_info": {"direct_postproc_active": True, "ppw_feedin_addrs": ["unused"]},
+    }
+    with (
+        patch.object(manager, "acquire_ownership"),
+        patch.object(manager, "_wait_for_live_manifest", return_value=(manifest, "session", 1)),
+        patch(
+            "tensorrt_llm.serve._offload_frontend.resolve_frontend_launch", return_value=({}, None)
+        ),
+        patch.object(manager, "_spawn_group") as spawn,
+    ):
+        manager._run()
+    assert isinstance(manager.startup_error, ValueError)
+    assert "TRTLLM_PROXY_BATCH_REQUESTS=1" in str(manager.startup_error)
+    spawn.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -1152,8 +1333,6 @@ async def test_stalled_output_isolated_before_stream_can_resume(tmp_path):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", ["ray", "rpc"])
 def test_offload_rejects_resolved_non_ipc_executor(monkeypatch, mode):
-    from unittest.mock import Mock
-
     from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
@@ -1188,8 +1367,6 @@ def test_offload_launcher_cannot_attach_to_an_existing_engine(monkeypatch, mode)
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", ["packed_postproc", "TRTLLM_SHM_POSTPROC_RELAY"])
 def test_offload_launcher_rejects_local_postprocessing_modes(monkeypatch, mode):
-    from unittest.mock import Mock
-
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "off")

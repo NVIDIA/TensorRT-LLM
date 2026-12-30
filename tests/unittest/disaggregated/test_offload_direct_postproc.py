@@ -32,6 +32,7 @@ from tensorrt_llm.executor._direct_codec import (
     FRAME_FALLBACK_RESPONSES,
     FRAME_RETIRE_ACK,
     _DirectPyResult,
+    _estimate_batch_bytes,
     build_direct_reg_fp_msg,
     decode_reg_fp_dp,
     pack_direct_frame,
@@ -209,6 +210,15 @@ def test_worker_config_repr_keeps_credentials_private():
     for obj in (cfg, worker, keys):
         assert "private-test-marker" not in repr(obj)
         assert repr(keys.direct_ppw) not in repr(obj)
+
+
+def test_direct_queue_accounts_for_native_tokens_and_serialized_payloads() -> None:
+    rsp = _synth_rsp(1, 1, [], False)
+    base = _estimate_batch_bytes([(1, rsp)])
+    rsp.result.get_result().output_token_ids = [[1], [2, 3]]
+    assert _estimate_batch_bytes([(1, rsp)]) == base + 3 * 16
+    rsp.result._result = bytes(1024)
+    assert _estimate_batch_bytes([(1, rsp)]) == 1024
 
 
 def test_direct_encoding_failure_keeps_sequence_and_request_scope():
@@ -501,7 +511,9 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
         rc.term()
 
         cid_lp = namespace_client_id(1, 1)
-        sp_lp = SamplingParams(max_tokens=2, logprobs=2, prompt_logprobs=1)
+        sp_lp = SamplingParams(
+            max_tokens=2, logprobs=2, prompt_logprobs=1, return_context_logits=True
+        )
         pp_lp = PostprocParams(post_processor=_lp_summary, postproc_args=PostprocArgs())
         req_lp = GenerationRequest([10, 11, 12], sp_lp, streaming=True, postproc_params=pp_lp)
         req_lp.set_id(cid_lp)
@@ -549,10 +561,13 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
             (ex0 if i % 2 == 0 else ex1)._gather_and_publish_responses(
                 [(200 + i, _synth_rsp(200 + i, cid, [7], True))]
             )
-        got2, dl = 0, time.monotonic() + 5.0
-        while got2 < n_reqs and time.monotonic() < dl:
-            got2 += len(lanes[2].get(timeout=2.0))
-        assert got2 == n_reqs
+        outs2, dl = [], time.monotonic() + 5.0
+        while len(outs2) < n_reqs and time.monotonic() < dl:
+            outs2.extend(lanes[2].get(timeout=2.0))
+        assert sorted(o.client_id for o in outs2) == [
+            namespace_client_id(2, i + 1) for i in range(n_reqs)
+        ]
+        assert all(o.is_final for o in outs2)
         dl = time.monotonic() + 5.0
         while worker._client_id_to_request_id and time.monotonic() < dl:
             time.sleep(0.02)

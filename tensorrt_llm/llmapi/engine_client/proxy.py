@@ -2905,6 +2905,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         ``add_done_callback`` until the worker finishes so interrupting the
         caller cannot drop tracking of a live profile control operation.
         """
+        if getattr(self, "_is_remote_offload_frontend", False):
+            raise RuntimeError(
+                f"{kind}_profile is unavailable on offloaded frontends. "
+                "Use the GEN launcher for profile control.")
         deadline = time.monotonic() + timeout
         with self._get_profile_control_lock():
             if self._engine_unreachable():

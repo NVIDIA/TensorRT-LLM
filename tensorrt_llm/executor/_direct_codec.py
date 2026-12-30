@@ -203,6 +203,9 @@ def _validate_mm_spans(
 
 def build_direct_reg_fp_msg(req: Any) -> tuple:
     sp, dp = req.sampling_params, req.disaggregated_params
+    # With prompt logprobs, the postprocessor consumes the logits and returns the scores.
+    if getattr(sp, "return_context_logits", False) and sp.prompt_logprobs is None:
+        raise ValueError("Direct postprocessing cannot return raw context logits.")
     if dp is not None and getattr(dp, "request_type", None) == "generation_only":
         base_dp = (
             "GD",
@@ -563,7 +566,11 @@ def _estimate_batch_bytes(responses: list[tuple[int, Any]]) -> int:
             total += 128
             continue
         raw = getattr(res, "_result", None)
-        total += len(raw) if isinstance(raw, (bytes, bytearray)) else 256
+        if isinstance(raw, (bytes, bytearray)):
+            total += len(raw)
+        else:
+            src = raw if raw is not None else res
+            total += 256 + 16 * sum(len(beam) for beam in getattr(src, "output_token_ids", ()))
         for attr in (
             "context_logits",
             "generation_logits",

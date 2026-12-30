@@ -13188,6 +13188,17 @@
               "urls"
             ],
             "type": "object"
+          },
+          "orchestrator_type": {
+            "not": {
+              "enum": [
+                "ray",
+                "rpc"
+              ]
+            }
+          },
+          "serve_frontend_affinity_port_stride": {
+            "type": "null"
           }
         },
         "required": [
