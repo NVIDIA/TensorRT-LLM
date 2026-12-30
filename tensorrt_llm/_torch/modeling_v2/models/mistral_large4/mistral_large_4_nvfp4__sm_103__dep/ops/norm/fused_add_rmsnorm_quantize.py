@@ -94,7 +94,7 @@ class FusedAddRmsnormFp8Fp4Quantize(OpWrapper):
         gscale: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         o_bf16, fp8_codes, fp8_scale, fp4_codes, fp4_scales, residual = (
             fused_add_rmsnorm_quantize_launch(
@@ -119,7 +119,7 @@ class FusedAddRmsnormFp8Fp4Quantize(OpWrapper):
         gscale: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         del use_pdl
         o_bf16, new_res = flashinfer_fused_add_rmsnorm.reference(x, residual, weight, eps)
@@ -135,7 +135,7 @@ class FusedAddRmsnormFp8Fp4Quantize(OpWrapper):
         gscale: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> None:
         del use_pdl
         _validate_common(x, residual, weight, eps)
@@ -174,7 +174,7 @@ class FusedAddRmsnormFp8Quantize(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         _, fp8_codes, fp8_scale, _, _, residual = fused_add_rmsnorm_quantize_launch(
             x,
@@ -195,7 +195,7 @@ class FusedAddRmsnormFp8Quantize(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         del use_pdl
         o_bf16, new_res = flashinfer_fused_add_rmsnorm.reference(x, residual, weight, eps)
@@ -209,7 +209,7 @@ class FusedAddRmsnormFp8Quantize(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> None:
         del use_pdl
         _validate_common(x, residual, weight, eps)
@@ -241,7 +241,7 @@ class FusedAddRmsnormBf16Fp8Quantize(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         o_bf16, fp8_codes, fp8_scale, _, _, residual = fused_add_rmsnorm_quantize_launch(
             x,
@@ -263,7 +263,7 @@ class FusedAddRmsnormBf16Fp8Quantize(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         del use_pdl
         o_bf16, new_res = flashinfer_fused_add_rmsnorm.reference(x, residual, weight, eps)
@@ -277,7 +277,7 @@ class FusedAddRmsnormBf16Fp8Quantize(OpWrapper):
         weight: torch.Tensor,
         eps: float,
         *,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> None:
         del use_pdl
         _validate_common(x, residual, weight, eps)
@@ -323,7 +323,7 @@ class Add2RmsnormFp8Quantize(OpWrapper):
         eps: float,
         *,
         emit_fp8: bool = True,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         return add2_rmsnorm_quantize_launch(
             routed,
@@ -344,7 +344,7 @@ class Add2RmsnormFp8Quantize(OpWrapper):
         eps: float,
         *,
         emit_fp8: bool = True,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         del use_pdl
         mlp = (routed.float() + shared.float()).to(torch.bfloat16)
@@ -366,7 +366,7 @@ class Add2RmsnormFp8Quantize(OpWrapper):
         eps: float,
         *,
         emit_fp8: bool = True,
-        use_pdl: bool | None = None,
+        use_pdl: bool = True,
     ) -> None:
         del emit_fp8, use_pdl
         _validate_common(routed, residual, weight, eps)

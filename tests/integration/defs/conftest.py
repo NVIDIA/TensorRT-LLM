@@ -743,14 +743,12 @@ def check_device_contain(keyword_list):
     return any(keyword in device for keyword in keyword_list)
 
 
-def is_ipc_nvls_supported():
-    if not torch.cuda.is_available():
-        return False
-    try:
-        from tensorrt_llm.bindings import ipc_nvls_supported
-        return ipc_nvls_supported()
-    except (RuntimeError, ImportError):
-        return False
+@pytest.fixture
+def require_nvls() -> None:
+    """Check NVLS hardware during setup, after pytest selects a dependent test."""
+    from test_common.multicast import check_multicast
+
+    check_multicast(None)
 
 
 skip_pre_ada = pytest.mark.skipif(
@@ -797,8 +795,7 @@ skip_device_contain_gb200 = pytest.mark.skipif(
     reason="This test is not supported on GB200 or GB100",
 )
 
-skip_no_nvls = pytest.mark.skipif(not is_ipc_nvls_supported(),
-                                  reason="NVLS is not supported")
+skip_no_nvls = pytest.mark.usefixtures("require_nvls")
 skip_no_hopper = pytest.mark.skipif(
     get_sm_version() != 90,
     reason="This test is only  supported in Hopper architecture")
@@ -1212,6 +1209,11 @@ def pytest_configure(config):
     # unfinished_test.txt and races out cleanup entries.
     if hasattr(config, "workerinput"):
         return
+
+    if os.environ.get("PERF_GUARD_REPORT_JSON"):
+        from .perf.function_guards.reporter import register_reporter
+
+        register_reporter(config)
 
     # Initialize PeriodicJUnitXML reporter if enabled
     output_dir = config.getoption("--output-dir", default=None)

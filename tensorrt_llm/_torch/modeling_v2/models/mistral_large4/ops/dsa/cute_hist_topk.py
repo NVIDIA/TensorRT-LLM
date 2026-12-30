@@ -27,7 +27,6 @@ import triton
 import triton.language as tl
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_decode_kernel import (
     BASE_MAX_SHARD,
@@ -308,14 +307,12 @@ def compile_hist_topk_kernel(
     next_n: int,
     world_size: int,
     rank: int,
-    use_pdl: bool | None = None,
+    use_pdl: bool = True,
     ctas_per_row: int = CTAS_PER_ROW,
     max_rows: int = MAX_ROWS,
     max_clusters: int | None = None,
 ) -> object:
     """Precompile ``Ml4DsaHistTopkKernel`` with symbolic row/column dims before CG capture."""
-    if use_pdl is None:
-        use_pdl = get_env_enable_pdl()
     if max_clusters is None:
         sm_count = torch.cuda.get_device_properties(device_id).multi_processor_count
         max_clusters = max(1, sm_count // int(ctas_per_row))

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# FORKED_FROM: mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/gemm/ml4_ix_q_fused.py
+# MV2-EXCEPTION(kernel): SM103 152-SM specialization of
+# mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/gemm/ml4_ix_q_fused.py promoted to family
+# level for SM103 TP/TEP/DEP while leaving sm_107__tp untouched.
 """Fused 1-launch Indexer Q projection for Mistral Large 4 on SM103 (GB300, 152 SMs).
 
 Fuses the per-leader-layer indexer Q path into a single tcgen05 CuTe DSL launch (128 CTAs <= 152
@@ -295,15 +297,6 @@ def _get_l2_workspace(device, split: int) -> tuple["torch.Tensor", "torch.Tensor
     return ws  # type: ignore[return-value]
 
 
-def _get_enable_pdl() -> bool:
-    try:
-        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
-        return bool(get_env_enable_pdl())
-    except ImportError:
-        return True
-
-
 def _run(
     x: "torch.Tensor",
     norm_weight: "torch.Tensor",
@@ -401,8 +394,7 @@ def _run(
     use_cluster = resolved.reduce_mode == "cluster"
     trigger_early = resolved.trigger_early
     max_m = 4 if m <= 4 else 8
-    if use_pdl is None:
-        use_pdl = _get_enable_pdl()
+    use_pdl = True if use_pdl is None else bool(use_pdl)
 
     key = (
         resolved.reduce_mode,
@@ -536,9 +528,6 @@ def precompile(
 
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper  # noqa: E402
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E402, E501
-    layer_norm_fp8_quantize_dg as _layer_norm_fp8_quantize_dg,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E402, E501
     ssmax_indexer_q_side_fused as _ssmax_q_side,
 )
@@ -547,6 +536,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequant
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import (  # noqa: E402
     layer_norm as _layer_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_dg_prologues import (  # noqa: E402, E501
+    layer_norm_fp8_quantize_dg as _layer_norm_fp8_quantize_dg,
 )
 
 from .ml4_mx_gemv import ml4_mx_gemv as _ml4_mx_gemv  # noqa: E402
@@ -663,7 +655,9 @@ class Ml4IxQFused(OpWrapper):
         else:
             qn = _layer_norm(x, norm_weight, norm_bias, eps)
             q = torch.reshape(
-                _ml4_mx_gemv(qn, weight, weight_scale, weight_scale_dg=weight_scale_dg),
+                _ml4_mx_gemv(
+                    qn, weight, weight_scale, weight_scale_dg=weight_scale_dg, use_pdl=use_pdl
+                ),
                 [rows, HEADS, -1],
             )
         if keys_ready is not None:
@@ -679,6 +673,7 @@ class Ml4IxQFused(OpWrapper):
             head_weight_scale,
             q_fp8_out,
             weights_out,
+            use_pdl=True if use_pdl is None else bool(use_pdl),
         )
         return True
 

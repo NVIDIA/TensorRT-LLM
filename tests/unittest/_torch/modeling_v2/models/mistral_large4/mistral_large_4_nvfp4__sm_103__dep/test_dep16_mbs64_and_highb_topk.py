@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import inspect
 import warnings
 from types import SimpleNamespace
 
@@ -245,13 +246,15 @@ def test_dep16_d33_and_dep8_d39_mbs64_capacity_and_prompt_tail_guard(
     spec = _native_dspark()
     units_per_page = sparse_units_per_page(1, SPARSE_PAGE_TOKENS)
     assert units_per_page == SPARSE_PAGE_TOKENS == 32
-    cells_per_buf = sparse_cache_cells(
+    sparse_cells_kwargs: dict[str, object] = dict(
         cache_factor=1.5,
         num_selected_units=INDEX_TOPK * VERIFY_TOKENS,
         units_per_cell=units_per_page,
-        max_in_flight_units=MAX_INPUT_TOKENS,
     )
-    assert cells_per_buf == 385  # ceil((1.5 * 8192 + 10) / 32)
+    if "max_in_flight_units" in inspect.signature(sparse_cache_cells).parameters:
+        sparse_cells_kwargs["max_in_flight_units"] = MAX_INPUT_TOKENS
+    cells_per_buf = sparse_cache_cells(**sparse_cells_kwargs)
+    assert cells_per_buf == 385  # ceil((1.5 * 8192 + in_flight) / 32)
 
     # GB300 Grace NUMA safe pinned limit: 420 GiB per 2-GPU NUMA socket (210 GiB/rank).
     numa_safe_per_socket = 420 * _GIB

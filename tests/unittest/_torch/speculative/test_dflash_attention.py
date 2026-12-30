@@ -215,3 +215,32 @@ def test_matches_fp32_masked_softmax(ctx_lens):
     ref = _fp32_reference(q, pool, tables, ctx_lens)
     rel = float((out - ref).abs().max() / ref.abs().max())
     assert rel < 1e-2, rel
+
+
+@pytest.mark.parametrize("ctx", [4095, 4096, 4097])
+def test_replayed_window_follows_the_current_page_table(ctx):
+    """A replay must use the current block table and ignore another request's pages."""
+    q = _sentinel_query(1)
+    pool, tables = _pool([ctx, ctx])
+    _place_sentinels(pool, tables, 0, ctx)
+    for page in tables[1].tolist():
+        pool[page, 0, :, :, 0] = 2.0
+        pool[page, 1] = _one_hot(10).unsqueeze(1).expand(HKV, PAGE, D)
+    lengths = torch.tensor([ctx], dtype=torch.int32, device="cuda")
+    own = tables[:1].clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        expected = read_window(q, pool, own, lengths)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+        out = read_window(q, pool, own, lengths)
+    for row in (0, 1, 0):
+        own.copy_(tables[row : row + 1])
+        graph.replay()
+        if row:
+            assert float((out[..., 10] - 1.0).abs().max()) < 2e-2
+        else:
+            assert torch.equal(out, expected)
+            assert float(out[..., 10].abs().max()) < 1e-3

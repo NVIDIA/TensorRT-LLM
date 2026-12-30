@@ -15,7 +15,6 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
@@ -612,12 +611,13 @@ class SSMaxScalingFusedQ(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         tokens, heads = q.shape[0], q.shape[1]
         if tokens == 0:
             return out
         hb = min(_HEADS_PER_PROGRAM, triton.next_power_of_2(heads))
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         apply_rope = bool(rope) and rope_table is not None
         table = rope_table if apply_rope else q
         max_pos = rope_table.shape[0] - 1 if apply_rope else 0
@@ -641,7 +641,9 @@ class SSMaxScalingFusedQ(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        del use_pdl
         """Fresh ``(out, tail)``: `ssmax_scaling`'s reference chain, then its rope half (optionally
         rotated with `rope_table`) or zeros; `out` and `tail` are not read."""
         scaled = ssmax_scaling.reference(q, positions, s, b)

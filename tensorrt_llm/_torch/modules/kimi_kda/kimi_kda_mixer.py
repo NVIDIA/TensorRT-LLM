@@ -42,6 +42,7 @@ from torch import nn
 from ....models.modeling_utils import QuantConfig
 from ....quantization import QuantAlgo
 from ...attention.backends import AttentionMetadata
+from ...attention.metadata.core import TrtllmCoreMetadata
 from ...cute_dsl_utils import sm_reserve
 from ...distributed import AllReduce, AllReduceStrategy
 from ...model_config import ModelConfig
@@ -219,7 +220,9 @@ def _extract_kda_extra_attrs(layer_idx: str):
     metadata_ref = extra_attrs.get("attention_metadata")
     assert metadata_ref is not None, "Attention metadata is not set"
     metadata = metadata_ref()
-    assert isinstance(metadata, AttentionMetadata), "Metadata must be AttentionMetadata"
+    assert isinstance(metadata, (AttentionMetadata, TrtllmCoreMetadata)), (
+        "Metadata must be AttentionMetadata or TrtllmCoreMetadata"
+    )
 
     kda_layers = extra_attrs.get("kda_layers")
     assert kda_layers is not None, "KDA layer registry is not set"
@@ -1247,12 +1250,28 @@ class KimiKDALinearAttention(nn.Module):
             kernel_state, kernel_state_indices, conv_src = staged_state, None, staged_conv
 
         # kda_decode is inplace-only. BCG supplies its graph-owned core buffer;
-        # eager decode uses a persistent buffer whose pointer remains stable
-        # across CUDA graph captures.
+        # outside BCG, reuse a single batch-sized buffer owned by mamba_metadata
+        # across all KDA layers (stable pointer across CUDA graph captures,
+        # never sized to the full state pool). Standalone callers with lightweight
+        # test metadata fall back to a per-module buffer sized by max_batch_size.
         if output is not None:
             kda_out = output.view(B, 1, H, hd)
         else:
-            if self._o_dense is None:
+            get_shared = getattr(mamba_metadata, "get_shared_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(B, H, hd, dtype=torch.bfloat16, device=x2d.device)
+                if shared is None:
+                    return self.forward_decode_fallback(
+                        x2d,
+                        conv_pool,
+                        ssm_pool,
+                        slot_indices,
+                        layer_cache,
+                        ssm_state_indices,
+                        replay_slot_indices=replay_slot_indices,
+                    )
+                self._o_dense = shared
+            elif self._o_dense is None:
                 if torch.cuda.is_current_stream_capturing():
                     return self.forward_decode_fallback(
                         x2d,
@@ -1263,8 +1282,14 @@ class KimiKDALinearAttention(nn.Module):
                         ssm_state_indices,
                         replay_slot_indices=replay_slot_indices,
                     )
+                meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                rows = (
+                    max(meta_rows, B)
+                    if isinstance(meta_rows, int) and meta_rows > 0
+                    else max(conv_pool.shape[0], B)
+                )
                 self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], B),
+                    rows,
                     1,
                     H,
                     hd,

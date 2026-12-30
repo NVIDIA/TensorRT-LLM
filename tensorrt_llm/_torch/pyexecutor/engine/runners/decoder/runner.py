@@ -21,6 +21,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
@@ -1031,6 +1032,7 @@ class DecoderRunner(ScheduledModelRunner):
                         enable_spec_decode=enable_spec_decode,
                         runtime_draft_len=runtime_draft_len,
                         is_dummy=is_dummy,
+                        trtllm_gen_jit_warmup=self._trtllm_gen_jit_warmup,
                         gather_context_logits=gather_context_logits,
                     )
                 observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
@@ -1238,7 +1240,7 @@ class DecoderRunner(ScheduledModelRunner):
             reclaimer.forward(metadata)
             if reclaimer is not None
             and not is_dummy
-            and isinstance(metadata, TrtllmAttentionMetadata)
+            and isinstance(metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
             else contextlib.nullcontext()
         )
         moe_reclaimer = self._moe_workspace_reclaimer
@@ -1578,6 +1580,12 @@ class DecoderRunner(ScheduledModelRunner):
         qualifies unless a separate draft KV manager is swapped in around it.
         """
         defer = getattr(attn_metadata, "defer_cuda_graph_decode_outputs", None)
+        prologue = self.runtime_hooks.decode_prologue
+        cp_supported = self._mapping.cp_size == 1 or (
+            self._mapping.has_cp_helix()
+            and enable_spec_decode
+            and bool(getattr(attn_metadata, "supports_helix_deferred_decode_outputs", False))
+        )
         if (
             defer is not None
             and isinstance(key, KeyType)
@@ -1593,7 +1601,8 @@ class DecoderRunner(ScheduledModelRunner):
             and not promoted_context_request_ids
             and not self._use_beam_search
             and self._deferred_decode_outputs_supported
-            and self._mapping.cp_size == 1
+            and prologue is None
+            and cp_supported
         ):
             return defer()
         return contextlib.nullcontext()

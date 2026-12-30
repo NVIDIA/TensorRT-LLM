@@ -41,7 +41,7 @@ class Nvfp4PreqLowMGemm(OpWrapper):
     - the tuned kernel is not yet compiled during CUDA graph capture
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch M=8 with pre-quantized NVFP4 activations",
@@ -52,8 +52,8 @@ class Nvfp4PreqLowMGemm(OpWrapper):
             spec=dict(rows=48, n=256, k=2048, with_act=True, tactic=(64, 4, 2)),
         ),
         Cell(
-            why="medium batch M=48 automatic tuned dispatch with allow_high_m=True",
-            spec=dict(rows=48, n=256, k=2048, with_act=False, allow_high_m=True, tactic=None),
+            why="small batch M=4 automatic tuned dispatch across both runners",
+            spec=dict(rows=4, n=256, k=4096, with_act=False, allow_high_m=True, tactic=None),
         ),
     )
 
@@ -68,6 +68,10 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         allow_high_m: bool = False,
         tactic: Optional[tuple[int, int, int]] = None,
     ) -> Optional[torch.Tensor]:
+        if x_q.shape[0] == 0:
+            return torch.empty((0, weight.shape[0]), dtype=torch.bfloat16, device=x_q.device)
+        if weight.shape[0] <= 0 or x_q.shape[1] <= 0:
+            return None
         if tactic is not None:
             return nvfp4_preq_low_m(
                 x_q,

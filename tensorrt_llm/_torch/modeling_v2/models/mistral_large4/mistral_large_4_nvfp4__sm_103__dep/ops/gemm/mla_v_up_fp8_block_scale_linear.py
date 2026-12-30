@@ -11,12 +11,12 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
-    v_up_fp8_quantize_dg,
-    v_up_fp8_quantize_into,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (  # noqa: E501
     fp8_prequantized_swap_ab_gemm,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_dg_prologues import (  # noqa: E501
+    v_up_fp8_quantize_dg,
+    v_up_fp8_quantize_into,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     fp8_quantize_1x128_packed_ue8m0,
@@ -40,7 +40,9 @@ __all__ = [
 ]
 
 
-def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def v_up_fp8_quantize(
+    lat: torch.Tensor, v_b_t: torch.Tensor, *, use_pdl: bool = True
+) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(bmm(lat, v_b_t) as [rows, heads * V])`` in one launch.
 
     Returns ``(codes, scale)`` where ``codes`` is e4m3 ``[rows, heads * V]`` contiguous and
@@ -48,7 +50,7 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
     MN-major packed UE8M0, padding rows zeroed). ``lat`` is bf16 ``[rows, heads, KV]`` (unit
     stride over KV), ``v_b_t`` bf16 ``[heads, KV, V]``.
     """
-    return v_up_fp8_quantize_dg(lat, v_b_t)
+    return v_up_fp8_quantize_dg(lat, v_b_t, use_pdl=use_pdl)
 
 
 class MlaVUpFp8BlockScaleLinear(OpWrapper):
@@ -95,8 +97,10 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         v_b_t: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
-        codes, scale = v_up_fp8_quantize(lat, v_b_t)
+        codes, scale = v_up_fp8_quantize(lat, v_b_t, use_pdl=use_pdl)
         return fp8_prequantized_swap_ab_gemm(
             codes, scale, weight, weight_scale, torch.bfloat16, True
         )
@@ -107,8 +111,11 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         v_b_t: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """Per-head fp32 product rounded once to bf16, exact 1x128 UE8M0 quantize, fp32 GEMM."""
+        del use_pdl
         with true_fp32_matmul():
             attn = torch.bmm(lat.transpose(0, 1).float(), v_b_t.float()).transpose(0, 1)
         attn = attn.to(torch.bfloat16).reshape(lat.shape[0], -1)
@@ -123,7 +130,10 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         v_b_t: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         if lat.dtype != torch.bfloat16 or lat.dim() != 3 or lat.stride(-1) != 1:
             raise ValueError(
                 f"lat must be 3-D bf16 with unit stride over the latent; got {lat.dtype}, "

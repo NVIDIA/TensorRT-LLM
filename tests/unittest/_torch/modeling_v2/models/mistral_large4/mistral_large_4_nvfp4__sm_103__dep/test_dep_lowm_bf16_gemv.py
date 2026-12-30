@@ -125,6 +125,10 @@ def _make_cpu_wkv_and_ix_fixtures(rows: int, *, hidden: int = 2048, is_rope: boo
         wkv_a=wkv_a,
         kv_norm=kv_norm,
         indexer=ix,
+        can_fused_wkv_append=True,
+        can_fused_ix_keys=True,
+        can_fused_q_absorb=False,
+        can_fused_ix_q=False,
     )
     step = dict(
         block_table=_aligned_fake_cuda((max(1, rows), 4), torch.int32),
@@ -465,7 +469,7 @@ def test_dep_decode_attention_end_to_end_lowm_dispatch(
     monkeypatch.setattr(
         M,
         "ssmax_indexer_q_side_fused",
-        lambda q, pos, s, b, tbl, kw_w, ws, q_fp8, weights: (
+        lambda q, pos, s, b, tbl, kw_w, ws, q_fp8, weights, **_kw: (
             seen_kw_shapes.append(tuple(kw_w.shape)),
             (q_fp8, weights),
         )[1],
@@ -607,28 +611,29 @@ def test_sm103_wkv_a_rmsnorm_rope_append_parity_and_graph_m16(m: int, is_rope: b
             rtol=2e-2,
         )
 
-    # CUDA-graph capture and multi-replay determinism.
-    pool_cg = torch.zeros_like(pool)
-    g_x = x.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        ml4_wkv_a_rmsnorm_rope_append(
-            g_x,
-            wkv_a_t,
-            kv_norm,
-            _EPS,
-            pos,
-            rope_table,
-            req_idx,
-            block_table,
-            pool_cg,
-            pool_row,
-            is_rope,
-        )
-    for _ in range(3):
-        pool_cg.zero_()
-        graph.replay()
-        assert torch.equal(pool_cg, pool)
+    # Capture once on wide boundary M=16 (base M<=8 graph capture is covered in ops/gemm).
+    if m == 16 and is_rope:
+        pool_cg = torch.zeros_like(pool)
+        g_x = x.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ml4_wkv_a_rmsnorm_rope_append(
+                g_x,
+                wkv_a_t,
+                kv_norm,
+                _EPS,
+                pos,
+                rope_table,
+                req_idx,
+                block_table,
+                pool_cg,
+                pool_row,
+                is_rope,
+            )
+        for _ in range(3):
+            pool_cg.zero_()
+            graph.replay()
+            assert torch.equal(pool_cg, pool)
 
 
 @_SM103
@@ -680,28 +685,31 @@ def test_sm103_ix_wk_wp_cache_update_parity_and_graph_m16(m: int, contiguous: bo
             rtol=1e-1,
         )
 
-    k_pool_cg = torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
-    out_cg = torch.empty((m, 32), dtype=torch.bfloat16, device="cuda")
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        ml4_ix_wk_wp_cache_update(
-            x,
-            wk_wp_t,
-            k_norm_w,
-            k_norm_b,
-            pos,
-            rope_table,
-            k_pool_cg,
-            slot_fp8,
-            slot_scale,
-            out_kw_w=out_cg,
+    if m == 16 and contiguous:
+        k_pool_cg = (
+            torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
         )
-    for _ in range(3):
-        k_pool_cg.zero_()
-        out_cg.fill_(float("nan"))
-        graph.replay()
-        assert torch.equal(out_cg, got_kw_w)
-        assert torch.equal(k_pool_cg.contiguous(), k_pool.contiguous())
+        out_cg = torch.empty((m, 32), dtype=torch.bfloat16, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ml4_ix_wk_wp_cache_update(
+                x,
+                wk_wp_t,
+                k_norm_w,
+                k_norm_b,
+                pos,
+                rope_table,
+                k_pool_cg,
+                slot_fp8,
+                slot_scale,
+                out_kw_w=out_cg,
+            )
+        for _ in range(3):
+            k_pool_cg.zero_()
+            out_cg.fill_(float("nan"))
+            graph.replay()
+            assert torch.equal(out_cg, got_kw_w)
+            assert torch.equal(k_pool_cg.contiguous(), k_pool.contiguous())
 
 
 def _time_cuda_graph(fn, *, warmup: int = 30, iters: int = 200) -> float:

@@ -571,6 +571,55 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
             return out
         return res
 
+    def is_valid(
+        self,
+        activation: torch.Tensor,
+        activation_scale: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        output_dtype: torch.dtype = torch.bfloat16,
+        disable_ue8m0_cast: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> None:
+        del disable_ue8m0_cast
+        if activation.dim() != 2 or weight.dim() != 2:
+            raise ValueError(
+                f"fp8_prequantized_swap_ab_gemm requires 2-D activation and weight, "
+                f"got {tuple(activation.shape)} and {tuple(weight.shape)}"
+            )
+        m, k = activation.shape
+        n, wk = weight.shape
+        if k != wk or k % 128 != 0 or n % 128 != 0:
+            raise ValueError(
+                f"fp8_prequantized_swap_ab_gemm requires matching K%128==0 and N%128==0, "
+                f"got activation {tuple(activation.shape)} and weight {tuple(weight.shape)}"
+            )
+        if activation.dtype != torch.float8_e4m3fn or weight.dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                f"fp8_prequantized_swap_ab_gemm requires float8_e4m3fn operands, "
+                f"got {activation.dtype} and {weight.dtype}"
+            )
+        if activation.stride(-1) != 1 or weight.stride(-1) != 1:
+            raise ValueError("fp8_prequantized_swap_ab_gemm requires unit last stride on operands")
+        if activation_scale.dim() != 2 or activation_scale.shape[0] != m:
+            raise ValueError(
+                f"fp8_prequantized_swap_ab_gemm requires 2-D activation_scale with {m} rows, "
+                f"got {tuple(activation_scale.shape)}"
+            )
+        if weight_scale.dim() != 2 or weight_scale.shape[0] != n:
+            raise ValueError(
+                f"fp8_prequantized_swap_ab_gemm requires 2-D weight_scale with {n} rows, "
+                f"got {tuple(weight_scale.shape)}"
+            )
+        if weight_scale.stride(-2) != 1 and n != 1:
+            raise ValueError("fp8_prequantized_swap_ab_gemm requires MN-major weight_scale")
+        if out is not None and (tuple(out.shape) != (m, n) or out.dtype != output_dtype):
+            raise ValueError(
+                f"fp8_prequantized_swap_ab_gemm out must be {(m, n)} {output_dtype}, "
+                f"got {tuple(out.shape)} {out.dtype}"
+            )
+
     def reference(
         self,
         activation: torch.Tensor,

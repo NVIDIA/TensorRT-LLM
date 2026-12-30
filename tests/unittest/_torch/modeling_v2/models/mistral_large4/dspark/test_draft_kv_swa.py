@@ -28,15 +28,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (
     modeling as sm103_tp_modeling,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep import (
-    modeling as sm107_dep_modeling,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tep import (
-    modeling as sm107_tep_modeling,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (
-    modeling as sm107_tp_modeling,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
     MistralLarge4CacheManager,
 )
@@ -69,6 +60,11 @@ _SWA_WINDOW = 2048
 _PAGE_SIZE = 32
 _DRAFT_SLOT_BYTES = 3 * (512 + 64) * 2 * _PAGE_SIZE
 _POOL_GRANULARITY = 2 << 20
+_HAS_SWA_DRAFT_KV_BUDGET = hasattr(KVCacheManagerV2, "_supports_joint_draft_kv_reuse")
+_REQUIRES_SWA_DRAFT_KV_BUDGET = pytest.mark.skipif(
+    not _HAS_SWA_DRAFT_KV_BUDGET,
+    reason="requires KVCacheManagerV2 SWA draft KV budget and joint-reuse opt-out support",
+)
 
 
 def _make_dspark_spec_config() -> DSparkDecodingConfig:
@@ -132,6 +128,7 @@ class _CustomNoJointReuseManager(KVCacheManagerV2):
     _supports_joint_draft_kv_reuse = False
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("is_disagg", [False, True], ids=["agg", "disagg"])
 @pytest.mark.parametrize(
@@ -304,33 +301,12 @@ def test_swa_draft_budget_split_reclaims_gpu_and_host_capacity(is_disagg, enable
             "build_dep_runtime_hooks",
             id="sm_103__dep",
         ),
-        pytest.param(
-            sm107_tp_modeling,
-            "ModelingV2MistralLarge4Nvfp4Sm107Tp",
-            "MistralLarge4TpModelingV2",
-            "build_tp_runtime_hooks",
-            id="sm_107__tp",
-        ),
-        pytest.param(
-            sm107_tep_modeling,
-            "ModelingV2MistralLarge4Nvfp4Sm107Tep",
-            "MistralLarge4TepModelingV2",
-            "build_tep_runtime_hooks",
-            id="sm_107__tep",
-        ),
-        pytest.param(
-            sm107_dep_modeling,
-            "ModelingV2MistralLarge4Nvfp4Sm107Dep",
-            "MistralLarge4DepModelingV2",
-            "build_dep_runtime_hooks",
-            id="sm_107__dep",
-        ),
     ],
 )
 def test_all_ml4_targets_propagate_ragged_attention_sliding_window_to_draft_cfg(
     monkeypatch, module, cls_name, core_attr, hooks_attr
 ):
-    """All 6 Mistral Large 4 targets (sm_103 and sm_107) stamp sliding_window=2048 on draft_cfg."""
+    """All SM103 Mistral Large 4 targets stamp sliding_window=2048 on draft_cfg."""
     cls = getattr(module, cls_name)
 
     def _fake_decoder_init(self, model, *, config, hidden_size, vocab_size):
@@ -566,6 +542,7 @@ def _make_stub_draft_v2_manager(
     return manager
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "enable_joint_reuse,mirror_uses_draft_view,expect_called",
@@ -638,6 +615,7 @@ def test_update_v2_context_resources_skips_mock_draft_without_view_attr():
     draft_mgr.update_context_resources.assert_not_called()
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "position,capacity,history_length,expected_history",
@@ -680,6 +658,7 @@ def test_unpaired_draft_update_context_resources_guards_history_bounds(
         )
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "history_length,resize_results,expected_calls,should_raise",
@@ -750,6 +729,7 @@ def test_prepare_draft_resources_shrinks_before_grow_when_combined_resize_fails(
     assert kv_cache.resize.call_args_list == expected_calls
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "mbs,mnt,is_disagg,disable_overlap_scheduler,expected_max_adm",
@@ -926,6 +906,7 @@ def _build_cpp_swa_draft_manager(
     return manager, draft_gpu
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for C++ KVCacheManagerV2")
 def test_cpp_v2_swa_draft_pool_agg_stress_32_active_32_retiring_16k_chunk():
     """Real C++ SWA draft pool survives 32 active + 31 retiring + dummy + 16k chunks & Fix 2."""
@@ -1014,6 +995,7 @@ def test_cpp_v2_swa_draft_pool_agg_stress_32_active_32_retiring_16k_chunk():
         manager.shutdown()
 
 
+@_REQUIRES_SWA_DRAFT_KV_BUDGET
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for C++ KVCacheManagerV2")
 def test_cpp_v2_swa_draft_pool_disagg_gen_stress_64_admitted_requests():
     """Real C++ Disagg-GEN SWA draft pool admits all 64 (2 * mbs) requests + dummy cleanly."""

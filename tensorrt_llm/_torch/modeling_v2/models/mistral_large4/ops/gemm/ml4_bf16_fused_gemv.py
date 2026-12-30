@@ -14,7 +14,6 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 __all__ = [
@@ -271,7 +270,7 @@ def precompile_wkv_a_append(
     tpb: int = 32,
     pos_dtype: torch.dtype = torch.int32,
     split_k: Optional[int] = None,
-    use_pdl: Optional[bool] = None,
+    use_pdl: bool = True,
     max_tokens: int = BF16_FUSED_MAX_TOKENS,
 ) -> None:
     """Precompile RoPE & NoPE ``Ml4WkvARmsnormRopeAppendKernel`` variants and workspace pool."""
@@ -279,8 +278,6 @@ def precompile_wkv_a_append(
         raise ValueError(
             f"precompile_wkv_a_append: max_tokens must be in {_SUPPORTED_MAX_TOKENS}, got {max_tokens}"
         )
-    if use_pdl is None:
-        use_pdl = get_env_enable_pdl()
     _pool_for(device)
     pos_i64 = pos_dtype == torch.int64
     resolved_sk = int(split_k) if split_k is not None else _default_wkv_split_k(k_in)
@@ -296,7 +293,7 @@ def precompile_ix_wk_wp(
     *,
     pos_dtype: torch.dtype = torch.int32,
     split_k: Optional[int] = None,
-    use_pdl: Optional[bool] = None,
+    use_pdl: bool = True,
     include_wp: bool = True,
     max_tokens: int = BF16_FUSED_MAX_TOKENS,
 ) -> None:
@@ -305,8 +302,6 @@ def precompile_ix_wk_wp(
         raise ValueError(
             f"precompile_ix_wk_wp: max_tokens must be in {_SUPPORTED_MAX_TOKENS}, got {max_tokens}"
         )
-    if use_pdl is None:
-        use_pdl = get_env_enable_pdl()
     _pool_for(device)
     pos_i64 = pos_dtype == torch.int64
     resolved_sk = (
@@ -432,12 +427,11 @@ class Ml4WkvARmsnormRopeAppend(OpWrapper):
         resolved_sk = int(split_k) if split_k is not None else _default_wkv_split_k(k)
         num_blocks, owners, tpb, _ = latent_pool.shape
         pos_i64 = positions.dtype == torch.int64
-        if use_pdl is None:
-            use_pdl = get_env_enable_pdl()
+        pdl = True if use_pdl is None else bool(use_pdl)
         max_tokens = _resolve_max_tokens(m)
 
         fn = _compile_wkv_a(
-            x.device, k, resolved_sk, bool(is_rope), int(tpb), pos_i64, bool(use_pdl), max_tokens
+            x.device, k, resolved_sk, bool(is_rope), int(tpb), pos_i64, pdl, max_tokens
         )
         red, bar = _pool_for(x.device).wkv_slot()
         stream = cuda_driver.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
@@ -628,8 +622,7 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             kw_w_ptr = 0
         cache_contiguous = bool(k_pool.is_contiguous())
         pos_i64 = positions.dtype == torch.int64
-        if use_pdl is None:
-            use_pdl = get_env_enable_pdl()
+        pdl = True if use_pdl is None else bool(use_pdl)
         max_tokens = _resolve_max_tokens(m)
 
         fn = _compile_ix_kw(
@@ -638,7 +631,7 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             resolved_sk,
             cache_contiguous,
             pos_i64,
-            bool(use_pdl),
+            pdl,
             bool(include_wp),
             max_tokens,
         )

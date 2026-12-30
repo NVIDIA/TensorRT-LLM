@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): extends
+# mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/attention/flash_mla_sparse_ctx.py with
+# SM103 chunked-prefill small-ctx decode overflow; kept separate so sm_107__dep stays untouched.
 """SM103 DEP sparse MLA context-group attention op selecting workspace prefill vs decode overflow."""
 
 from __future__ import annotations

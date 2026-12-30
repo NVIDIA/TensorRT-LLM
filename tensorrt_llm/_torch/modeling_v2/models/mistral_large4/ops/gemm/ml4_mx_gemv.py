@@ -16,7 +16,6 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul as _silu_and_mul,
@@ -480,8 +479,7 @@ def _run(
         ssmax_tail_sh = int(tail.stride(1))
         ssmax_pos_i64 = positions.dtype == torch.int64
 
-    if use_pdl is None:
-        use_pdl = get_env_enable_pdl()
+    use_pdl = True if use_pdl is None else bool(use_pdl)
 
     key = (
         n,
@@ -979,10 +977,9 @@ def _run_q_absorb(
     if a_tmem and base_dsl.tmem_cols(ring, 1, True, tiles, qa_dsl.Q_ABSORB_MMA_N) > 512:
         a_tmem = False
     pos_i64 = positions.dtype == torch.int64
-    if use_pdl is None:
-        use_pdl = get_env_enable_pdl()
+    use_pdl = True if use_pdl is None else bool(use_pdl)
 
-    key = (n, k, split, ring, contig, a_tmem, bool(is_rope), pos_i64, bool(use_pdl))
+    key = (n, k, split, ring, contig, a_tmem, bool(is_rope), pos_i64, use_pdl)
     dev = x.device
     w0 = weight.view(torch.uint8)
     wsf0 = weight_scale.view(torch.uint8).reshape(-1)

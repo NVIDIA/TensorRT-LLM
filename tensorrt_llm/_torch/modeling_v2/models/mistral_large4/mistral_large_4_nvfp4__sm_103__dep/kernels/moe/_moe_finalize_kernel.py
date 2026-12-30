@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): extends
+# ../../mistral_large_4_nvfp4__sm_107__dep/kernels/moe/_moe_finalize_kernel.py with skip_empty and
+# gdc_wait for SM103 DEP; sm_103 and sm_107 targets are maintained independently.
 """Triton kernel for weighted top-k MoE expert output finalization (SM103 DEP)."""
 
 from __future__ import annotations

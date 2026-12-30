@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# FORKED_FROM: mistral_large4/mistral_large_4_nvfp4__sm_107__tp/kernels/moe/_ml4_moe_dsl.py
+# MV2-EXCEPTION(kernel): SM103 152-SM single-domain specialization of
+# ../../mistral_large_4_nvfp4__sm_107__tp/kernels/moe/_ml4_moe_dsl.py (LOCALITY_MODE=0 and
+# sm103a scheduling); sm_103 and sm_107 targets are tuned independently.
 """Mistral Large 4 persistent CuTe DSL MoE kernel for 1..8 decode tokens on GB300 (SM103, 152 SMs).
 
 Single persistent kernel fusing:
@@ -29,8 +31,6 @@ from cutlass._mlir.dialects import llvm as _llvm
 from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
-
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 _CFG = globals().get("ML4_CONFIG") or {}
 
@@ -61,6 +61,7 @@ FUSED_ROUTER = bool(_cfg("fused_router", 1))
 NROUTE = E_LOCAL if FUSED_ROUTER else 0
 NGEMV = (NROUTE + NCTA - 1) // NCTA
 TIMING = bool(_cfg("timing", 0))
+USE_PDL = bool(_cfg("use_pdl", 1))
 LAG = _cfg("lag", 2)
 G_CAP = TOP_K * M_MAX
 NG_CAP = M_MAX
@@ -3793,5 +3794,5 @@ def ml4_moe(
         block=(THREADS, 1, 1),
         cluster=(1, 1, 1),
         stream=stream,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=USE_PDL,
     )

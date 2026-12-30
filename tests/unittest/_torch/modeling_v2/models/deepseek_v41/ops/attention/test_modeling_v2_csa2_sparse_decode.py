@@ -473,7 +473,7 @@ def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output(monkeypatch, forc
     )
 
     if force_cute:
-        monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _device: False)
+        monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _device: False)
     s = csa2_gen_fmha_decode.CELLS[0].spec
     c = _fmha_case(s, 1)
     n = c["q"].shape[0]

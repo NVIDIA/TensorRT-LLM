@@ -92,53 +92,39 @@ def _assert_fp8_fp4_bit_exact(
 
 @pytest.mark.cpu_only
 def test_decode_target_fused_quant_guard_and_fallback_conditions() -> None:
-    """Verify M-threshold and shape/dtype/device/stride/aliasing guards for fused decode quantization."""
+    """Verify load-time static weight/gscale guards and runtime M-threshold/aliasing guards."""
     assert M._DECODE_FUSED_QUANT_MIN_ROWS == 65
     w = _fake_cuda(torch.ones(256, dtype=torch.bfloat16))
     gs = _fake_cuda(torch.tensor([10.0], dtype=torch.float32))
 
-    # M-threshold crossover: M <= 64 falls back to overlapped C++ norm+quant; M >= 65 enables fused quant.
+    # Load-time static weight & gscale validation.
+    assert M._check_fused_quant_weight(w, 256)
+    assert M._check_fused_fp4_gscale(gs)
+    # Non-CUDA weight must fall back.
+    assert not M._check_fused_quant_weight(torch.ones(256, dtype=torch.bfloat16), 256)
+    # Hidden dim not divisible by 128 must fall back.
+    assert not M._check_fused_quant_weight(_fake_cuda(torch.ones(192, dtype=torch.bfloat16)), 192)
+    # Non-bf16 weight must fall back.
+    assert not M._check_fused_quant_weight(_fake_cuda(torch.ones(256, dtype=torch.float16)), 256)
+    # Invalid gscale must fall back on MoE FP4 path.
+    assert not M._check_fused_fp4_gscale(_fake_cuda(torch.ones(2, dtype=torch.float32)))
+    assert not M._check_fused_fp4_gscale(_fake_cuda(torch.ones(1, dtype=torch.bfloat16)))
+
+    # Runtime M-threshold crossover: M <= 64 falls back; M >= 65 enables fused quant.
     for low_rows in (1, 4, 16, 32, 64):
         lo_x = _fake_cuda(torch.randn(low_rows, 256, dtype=torch.bfloat16))
         lo_res = _fake_cuda(torch.randn(low_rows, 256, dtype=torch.bfloat16))
-        assert not M.DecodeTarget._can_use_fused_quant(lo_x, lo_res, w), f"M={low_rows}"
-        assert not M.DecodeTarget._can_use_fused_fp4_quant(lo_x, lo_res, w, gs), f"M={low_rows}"
+        assert not M.DecodeTarget._can_use_fused_quant_runtime(lo_x, lo_res), f"M={low_rows}"
     for high_rows in (65, 72, 96, 128):
         hi_x = _fake_cuda(torch.randn(high_rows, 256, dtype=torch.bfloat16))
         hi_res = _fake_cuda(torch.randn(high_rows, 256, dtype=torch.bfloat16))
-        assert M.DecodeTarget._can_use_fused_quant(hi_x, hi_res, w), f"M={high_rows}"
-        assert M.DecodeTarget._can_use_fused_fp4_quant(hi_x, hi_res, w, gs), f"M={high_rows}"
+        assert M.DecodeTarget._can_use_fused_quant_runtime(hi_x, hi_res), f"M={high_rows}"
 
     x = _fake_cuda(torch.randn(72, 256, dtype=torch.bfloat16))
     res = _fake_cuda(torch.randn(72, 256, dtype=torch.bfloat16))
-
-    assert M.DecodeTarget._can_use_fused_quant(x, res, w)
-    assert M.DecodeTarget._can_use_fused_fp4_quant(x, res, w, gs)
-
+    assert M.DecodeTarget._can_use_fused_quant_runtime(x, res)
     # Aliasing x and residual must fall back so in-place residual update cannot corrupt x.
-    assert not M.DecodeTarget._can_use_fused_quant(x, x, w)
-    # Non-CUDA tensor must fall back.
-    assert not M.DecodeTarget._can_use_fused_quant(
-        torch.randn(72, 256, dtype=torch.bfloat16), res, w
-    )
-    # Hidden dim not divisible by 128 must fall back.
-    bad_x = _fake_cuda(torch.randn(72, 192, dtype=torch.bfloat16))
-    bad_res = _fake_cuda(torch.randn(72, 192, dtype=torch.bfloat16))
-    bad_w = _fake_cuda(torch.ones(192, dtype=torch.bfloat16))
-    assert not M.DecodeTarget._can_use_fused_quant(bad_x, bad_res, bad_w)
-    # Non-bf16 dtype must fall back.
-    f16_x = _fake_cuda(torch.randn(72, 256, dtype=torch.float16))
-    assert not M.DecodeTarget._can_use_fused_quant(f16_x, res, w)
-    # Non-unit inner stride must fall back.
-    strided_x = _fake_cuda(torch.randn(72, 512, dtype=torch.bfloat16)[:, ::2])
-    assert not M.DecodeTarget._can_use_fused_quant(strided_x, res, w)
-    # Invalid gscale must fall back on MoE FP4 path.
-    assert not M.DecodeTarget._can_use_fused_fp4_quant(
-        x, res, w, _fake_cuda(torch.ones(2, dtype=torch.float32))
-    )
-    assert not M.DecodeTarget._can_use_fused_fp4_quant(
-        x, res, w, _fake_cuda(torch.ones(1, dtype=torch.bfloat16))
-    )
+    assert not M.DecodeTarget._can_use_fused_quant_runtime(x, x)
 
 
 @pytest.mark.cpu_only
@@ -345,6 +331,7 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
         topk=4,
         local_experts=16,
         expert_call_tokens=16,
+        _use_pdl=True,
         moe_comm=MoeCommHandle(
             lamport=object(),
             a2a=a2a_sentinel,
@@ -369,17 +356,17 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
     target._dense_prequant = lambda c, s, L, out=None: (calls.append("dense_prequant"), shared_out)[
         1
     ]
+    target._routed_experts_fn = lambda *a, **kw: routed_out
     monkeypatch.setattr(M, "_own_routing", lambda core, m, inp: ("ids", "wts"))
     monkeypatch.setattr(M, "moe_dispatch", lambda *a: ("gc", "gs", "gi", "gw"))
     monkeypatch.setattr(M, "moe_combine_payload", lambda *a: None)
-    monkeypatch.setattr(M, "_routed_experts", lambda *a, **kw: routed_out)
     monkeypatch.setattr(
         M, "a2a_moe_combine", lambda r, ws: (calls.append("a2a_combine"), routed_out)[1]
     )
     monkeypatch.setattr(
         M,
         "moe_combine_epilogue",
-        lambda r, s, res, nn, eps, *, emit_fp8=False: (
+        lambda r, s, res, nn, eps, *, emit_fp8=False, use_pdl=True: (
             calls.append(f"epilogue(emit_fp8={emit_fp8})"),
             (r + s + res, "ec", "es") if emit_fp8 else (r + s + res),
         )[1],
@@ -387,7 +374,7 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
     monkeypatch.setattr(
         M,
         "moe_combine",
-        lambda r, s, res, nn, eps, counts, comm, *, emit_fp8=False: (
+        lambda r, s, res, nn, eps, counts, comm, *, emit_fp8=False, use_pdl=True: (
             calls.append(f"moe_combine(emit_fp8={emit_fp8})"),
             (r + s + res, "mc", "ms") if emit_fp8 else (r + s + res),
         )[1],
@@ -421,7 +408,7 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
     lo_sh = _fake_cuda(torch.full((lo_rows, 128), 3.0, dtype=torch.bfloat16))
     lo_rt = _fake_cuda(torch.full((lo_rows, 128), 5.0, dtype=torch.bfloat16))
     target._dense_prequant = lambda c, s, L, out=None: (calls.append("dense_prequant"), lo_sh)[1]
-    monkeypatch.setattr(M, "_routed_experts", lambda *a, **kw: lo_rt)
+    target._routed_experts_fn = lambda *a, **kw: lo_rt
     monkeypatch.setattr(M, "a2a_moe_combine", lambda r, ws: (calls.append("a2a_combine"), lo_rt)[1])
     calls.clear()
     lo_pack = [lo_o, lo_o_fp8, lo_o_fp8_s, lo_fp4_c, lo_fp4_s]
@@ -463,7 +450,7 @@ def test_decode_target_forward_and_attention_fp8_threading(
     monkeypatch.setattr(
         M,
         "fused_add_rmsnorm_fp8_quantize",
-        lambda wo, res, w, eps: (
+        lambda wo, res, w, eps, *, use_pdl=True: (
             events.append("fused_dense0_prologue"),
             ("d0_fp8_c", "d0_fp8_s", res),
         )[1],
@@ -471,7 +458,7 @@ def test_decode_target_forward_and_attention_fp8_threading(
     monkeypatch.setattr(
         M,
         "fused_add_rmsnorm_bf16_fp8_quantize",
-        lambda dense_out, res, w, eps: (
+        lambda dense_out, res, w, eps, *, use_pdl=True: (
             events.append("fused_dense0_epilogue"),
             (dense_out, "l1_fp8_c", "l1_fp8_s", res),
         )[1],
@@ -479,7 +466,7 @@ def test_decode_target_forward_and_attention_fp8_threading(
     monkeypatch.setattr(
         M,
         "fused_add_rmsnorm_fp8_fp4_quantize",
-        lambda wo, res, w, gs, eps: (
+        lambda wo, res, w, gs, eps, *, use_pdl=True: (
             events.append("fused_moe_prologue"),
             (wo, "m_fp8_c", "m_fp8_s", "m_fp4_c", "m_fp4_s", res),
         )[1],
@@ -565,11 +552,15 @@ def test_decode_target_forward_and_attention_fp8_threading(
                 if is_moe
                 else None
             ),
+            can_fused_ffn_quant=True,
+            can_fused_next_quant=True,
+            can_fused_ffn_fp4_quant=is_moe,
         )
 
     target._layers = [_make_layer(0, False), _make_layer(1, True), _make_layer(2, True)]
     target.core = SimpleNamespace(
         eps=_EPS,
+        _use_pdl=True,
         heads=2,
         qk_dim=4,
         kv_lora=2,
@@ -639,6 +630,9 @@ def test_decode_target_forward_and_attention_fp8_threading(
 
     target._attention = spy_attn
 
+    monkeypatch.setattr(
+        M.AutoTuner, "get", classmethod(lambda cls: SimpleNamespace(is_tuning_mode=False))
+    )
     inputs_embeds = _fake_cuda(torch.ones((rows, hidden), dtype=torch.bfloat16))
     pos = torch.arange(rows, dtype=torch.int32)
     out = target.forward(None, position_ids=pos, inputs_embeds=inputs_embeds)

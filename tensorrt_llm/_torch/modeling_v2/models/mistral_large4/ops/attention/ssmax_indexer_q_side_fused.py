@@ -13,7 +13,6 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
@@ -362,11 +361,13 @@ class SSMaxIndexerQSideFused(OpWrapper):
         weight_scale: float,
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = q.shape[0]
         if tokens == 0:
             return q_fp8_out, weights_out
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         _ssmax_indexer_q_side_kernel[(tokens,)](
             q, q.stride(0), q.stride(1), positions, s, s.stride(0), b, b.stride(0), cos_sin,
             cos_sin.shape[0] - 1, wq, wq.stride(0), float(weight_scale), q_fp8_out, weights_out,
@@ -385,7 +386,10 @@ class SSMaxIndexerQSideFused(OpWrapper):
         weight_scale: float,
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        del use_pdl
         """Fresh ``(q_fp8, weights)``: `ssmax_scaling`'s reference chain, then interleaved RoPE,
         UE8M0 FP8 quantization and head-weight folding; `q_fp8_out` and `weights_out` are not
         read."""

@@ -19,7 +19,6 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling_fused_q import (  # noqa: E501
@@ -295,6 +294,7 @@ class SSMaxQAbsorbRope(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         tokens, heads = q.shape[0], q.shape[1]
         if tokens == 0:
@@ -304,7 +304,7 @@ class SSMaxQAbsorbRope(OpWrapper):
         m_tiles = triton.cdiv(tokens, block_m)
         block_n = 64 if heads >= 16 else 32
         n_tiles = KV_LORA_RANK // block_n
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         apply_rope = bool(rope) and rope_table is not None
         table = rope_table if apply_rope else s
         max_pos = rope_table.shape[0] - 1 if apply_rope else 0
@@ -352,8 +352,10 @@ class SSMaxQAbsorbRope(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """Unfused composition: ``ssmax_scaling_fused_q.reference`` followed by ``bmm_out``."""
+        del use_pdl
         scaled, ref_tail = ssmax_scaling_fused_q.reference(
             q, positions, s, b, q, fused_q[..., KV_LORA_RANK:], rope, rope_table=rope_table
         )
@@ -378,7 +380,9 @@ class SSMaxQAbsorbRope(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         if q.dim() != 3 or q.shape[2] != HEAD_DIM or q.dtype != torch.bfloat16:
             raise ValueError(f"ssmax_q_absorb_rope: q must be bf16 [M, H, 128], got {q.shape}")
         tokens, heads = q.shape[0], q.shape[1]

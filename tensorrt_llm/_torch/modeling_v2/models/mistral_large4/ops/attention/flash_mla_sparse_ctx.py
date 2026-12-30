@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): family-level counterpart of
+# mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/attention/flash_mla_sparse_ctx.py shared
+# across SM103 TP and TEP; sm_107__tp retains its own copy to stay isolated.
 """Family-level TP sparse MLA context attention op selecting workspace prefill vs decode overflow."""
 
 from __future__ import annotations

@@ -458,6 +458,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # Compute-tile metadata only: the shared converted-KV plan of an eager
     # context phase, or None for independent-query staging.
     shared_plan: CSA2SharedKVPlan | None = None
+    csa2_full_swa_window: bool = False
     # Compute-tile metadata only: the decoded MAIN bank of an eager PrimTS
     # context phase, or None to decode each selected row inside the kernel.
     prims_ts_main_bank: CSA2PrimsTSMainBank | None = None
@@ -1361,6 +1362,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             memo[memo_key] = (key, shared_plan, main_bank, context_lengths)
         return metadata
 
+    @staticmethod
+    def _csa2_stage_owner(metadata):
+        """Resolve the CSA2 request-state object that owns ``_csa2_stage_groups``."""
+        get_metadata = getattr(metadata, "get_metadata", None)
+        if get_metadata is not None:
+            from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+            owner = get_metadata(CSA2Metadata)
+            if owner is not None:
+                return owner
+        return metadata
+
     def _release_context_tiles(self) -> None:
         """Free the previous prepare's eager context tiles and their staging scratch, which this prepare
         replaces; each tile's native scratch waits for its family's next tile."""
@@ -1368,7 +1381,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if not tiles:
             return
         families = self.__dict__.setdefault("_csa2_family_workspaces", {})
-        groups = self.__dict__.get("_csa2_stage_groups", {})
+        owner = self._csa2_stage_owner(self)
+        groups = owner.__dict__.get("_csa2_stage_groups", {})
         for key in [k for k, t in tiles.items() if k[4] and not t._csa2_graph_reserved]:
             tile = tiles.pop(key)
             families[(*key[:2], *key[3:6], *key[8:])] = tile.workspace
@@ -1445,6 +1459,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         updated: ``"serial"`` for the compaction, ``"scale_serial"`` for the
         group's recorded main-row scale bits (``main_bits``).
         """
+        owner = self._csa2_stage_owner(source)
         arena = (
             source._graph_arena(_GRAPH_STAGE_ARENA)
             if isinstance(source, CSA2TrtllmMetadata)
@@ -1453,13 +1468,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             else None
         )
         groups = (
-            source.__dict__.setdefault("_csa2_stage_groups", {})
+            owner.__dict__.setdefault("_csa2_stage_groups", {})
             if arena is None
             else arena.setdefault("groups", {})
         )
         key = (group, self.prepared_lens.shape[0], self.num_sparse_topk)
         capturing = torch.cuda.is_current_stream_capturing()
-        frame = selection_forward_key(source)
+        frame = selection_forward_key(owner)
         entry = groups.get(key)
         if entry is None:
             if capturing:
@@ -2738,6 +2753,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 for start, floor in zip(replay_starts, self._csa2_pending_swa_floors)
             ]
             del self._csa2_pending_swa_floors
+        # A cold prefix clusters partial windows on a few CTAs under contiguous scheduling.
+        self.csa2_full_swa_window = (
+            self.num_contexts == 1 and int(starts[0]) - int(replay_starts[0]) >= _SWA_TILE - 1
+        )
         self.csa2_replay_signature = (
             None
             if replay is None

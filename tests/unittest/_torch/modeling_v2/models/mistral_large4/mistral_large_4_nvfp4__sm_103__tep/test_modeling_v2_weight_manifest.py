@@ -972,7 +972,7 @@ def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
         events.append("fp8_prequantized_swap_ab_gemm")
         return torch.zeros(24, heads * dim, dtype=torch.bfloat16)
 
-    def _fake_q_side_fused(q, pos, s, b, table, kw_w, weight_scale, q_fp8, weights):
+    def _fake_q_side_fused(q, pos, s, b, table, kw_w, weight_scale, q_fp8, weights, **kw):
         events.append("ssmax_indexer_q_side_fused")
         captured_kw_w.append(kw_w.clone())
         return q_fp8, weights
@@ -984,7 +984,7 @@ def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
     monkeypatch.setattr(
         sm103_tep,
         "cute_dsl_fp8_paged_mqa_logits",
-        lambda *a: (events.append("paged_mqa_logits"), torch.zeros(a[2].shape[0], 16))[1],
+        lambda *a, **kw: (events.append("paged_mqa_logits"), torch.zeros(a[2].shape[0], 16))[1],
     )
     monkeypatch.setattr(
         sm103_tep,
@@ -1092,10 +1092,11 @@ def test_tep_prefill_parity_and_no_c4_contract(monkeypatch):
     assert sm103_tep._TOPK_VERIFY_ROWS == tuple(range(4, 81, 4))
     assert not hasattr(sm103_tep, "_TOPK_VERIFY_CLUSTERS")
 
-    # 37c266828fb4 tuned V-up launch configs (2 CTAs/SM for rows > 128, never (64, 64, 8, 5)).
-    assert _v_up_launch_config(32) == (16, 128, 4, 4)
-    assert _v_up_launch_config(64) == (32, 64, 4, 4)
-    assert _v_up_launch_config(128) == (64, 64, 8, 4)
+    # GB300-tuned V-up launch configs (BLOCK_K=128 for rows <= 128, 2 CTAs/SM for rows > 128).
+    assert _v_up_launch_config(16) == (16, 128, 4, 4)
+    assert _v_up_launch_config(32) == (32, 128, 4, 3)
+    assert _v_up_launch_config(64) == (32, 128, 4, 3)
+    assert _v_up_launch_config(128) == (64, 128, 8, 3)
     assert _v_up_launch_config(256) == (128, 64, 8, 3)
 
     # Triton K-cache gather rejects CPU and below-threshold windows.

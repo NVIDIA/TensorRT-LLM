@@ -265,7 +265,7 @@ class SparseDecode:
         layout = manager.sparse_layout
         if layout is None:
             raise ValueError("Missing ML4 sparse layout")
-        if torch.cuda.is_current_stream_capturing():
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("ML4 sparse workspace must be bound before graph capture")
         self.manager = manager
         self.arena, origins = manager.sparse_arena()

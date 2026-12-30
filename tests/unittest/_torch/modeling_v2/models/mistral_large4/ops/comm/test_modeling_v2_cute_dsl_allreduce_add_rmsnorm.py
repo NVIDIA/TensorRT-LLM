@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from test_common.multicast import check_multicast
 
 __extra_import_path__ = ["../../../../comm"]
 import _rank_job  # noqa: E402 — needs the path declared above
@@ -62,6 +63,7 @@ def test_cute_dsl_allreduce_add_rmsnorm_op_matrix() -> None:
         pytest.skip(
             f"the Lamport all-reduce entries run on {_rank_job.WORLD_SIZE} sm_103/sm_107 GPUs"
         )
+    check_multicast(_rank_job.WORLD_SIZE)
     _rank_job.run("cute_dsl_allreduce_add_rmsnorm", directory=_HERE)
 
 

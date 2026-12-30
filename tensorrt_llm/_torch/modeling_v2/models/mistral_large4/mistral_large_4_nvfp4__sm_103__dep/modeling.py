@@ -181,10 +181,10 @@ from ..ops.gemm.ml4_bf16_fused_gemv import (
     precompile_ix_wk_wp,
     precompile_wkv_a_append,
 )
-from ..runtime_hooks import build_dep_runtime_hooks
+from ..ops.quantization.fp8_dg_prologues import v_up_fp8_quantize_into
+from ..runtime_hooks import build_dep_runtime_hooks, build_ml4_copy_plan
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
-from .kernels.moe.sm103_2cta_moe_runner import Sm103UltraMoeExecutor
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
 from .ops.activation.triton_widen_softcap import triton_widen_softcap
 from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
@@ -194,11 +194,9 @@ from .ops.comm.lamport_moe_combine import lamport_moe_combine_sparse
 from .ops.comm.moe_combine import moe_combine, moe_combine_epilogue
 from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
 from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
-from .ops.gemm.mla_v_up_fp8_block_scale_linear import (
-    mla_v_up_fp8_block_scale_linear,
-    v_up_fp8_quantize_into,
-)
+from .ops.gemm.mla_v_up_fp8_block_scale_linear import mla_v_up_fp8_block_scale_linear
 from .ops.moe.moe_finalize import moe_finalize
+from .ops.moe.sm103_ultra_moe import Sm103UltraMoeExecutor, sm103_ultra_moe
 from .ops.norm.fused_add_rmsnorm_quantize import (
     fused_add_rmsnorm_bf16_fp8_quantize,
     fused_add_rmsnorm_fp8_fp4_quantize,
@@ -341,7 +339,7 @@ def _use_sm103_ultra_ctx_moe(model_config: ModelConfig) -> bool:
     )
 
 
-def _routed_experts(
+def _routed_experts_ultra(
     core: "MistralLarge4DepModelingV2",
     m,
     gathered,
@@ -350,24 +348,39 @@ def _routed_experts(
     *,
     skip_empty: bool = False,
 ) -> torch.Tensor:
-    """Run this rank's NVFP4 expert window over dispatched rows in bounded chunks."""
+    """Run this rank's NVFP4 expert window through the SM103a 2-CTA Ultra MoE OpWrapper."""
+    del finalize, skip_empty
     codes, scales, ids, weights = gathered
-    if getattr(core, "_use_sm103_ultra_moe", False) and core._sm103_moe is not None:
-        return core._sm103_moe.run(
-            codes,
-            scales,
-            ids,
-            weights,
-            m.fc1_w,
-            m.fc1_s,
-            m.fc2_w,
-            m.fc2_s,
-            m.out1_gate,
-            m.gscale2,
-            m.out2,
-            out=out,
-            call_tokens=core.expert_call_tokens,
-        )
+    assert core._sm103_moe is not None
+    return sm103_ultra_moe(
+        core._sm103_moe,
+        codes,
+        scales,
+        ids,
+        weights,
+        m.fc1_w,
+        m.fc1_s,
+        m.fc2_w,
+        m.fc2_s,
+        m.out1_gate,
+        m.gscale2,
+        m.out2,
+        out=out,
+        call_tokens=core.expert_call_tokens,
+    )
+
+
+def _routed_experts_fp4(
+    core: "MistralLarge4DepModelingV2",
+    m,
+    gathered,
+    out=None,
+    finalize: bool = False,
+    *,
+    skip_empty: bool = False,
+) -> torch.Tensor:
+    """Run this rank's NVFP4 expert window via fp4_block_scale_moe_runner in bounded chunks."""
+    codes, scales, ids, weights = gathered
     total = codes.shape[0]
     sf_row = scales.numel() // total
     call = core.expert_call_tokens
@@ -387,7 +400,14 @@ def _routed_experts(
         )  # fmt: skip
         if finalize:
             permuted, _, idx = part
-            moe_finalize(permuted, idx, weights[lo:hi], routed_all[lo:hi], skip_empty=skip_empty)
+            moe_finalize(
+                permuted,
+                idx,
+                weights[lo:hi],
+                routed_all[lo:hi],
+                skip_empty=skip_empty,
+                use_pdl=core._use_pdl,
+            )
             del permuted, idx
             continue
         part = part[0]
@@ -414,6 +434,93 @@ def _run_parallel_in_capture(
         join_ev.record()
     join_ev.wait()
     return r0, r1
+
+
+def _check_fused_wkv_static(core: "MistralLarge4DepModelingV2", wkv_a, kv_norm, rope: bool) -> bool:
+    """Validate load-time weight/layout invariants for ml4_wkv_a_rmsnorm_rope_append once."""
+    hidden = getattr(core, "hidden", 0)
+    if (
+        wkv_a is None
+        or kv_norm is None
+        or core.kv_lora != 512
+        or core.rope_dim != 64
+        or hidden <= 0
+        or hidden % 2048 != 0
+    ):
+        return False
+    w_rm = wkv_a.t()
+    expected_n = 576 if rope else 512
+    rope_table = core._rope.indexer
+    return (
+        w_rm.is_cuda
+        and w_rm.dtype == torch.bfloat16
+        and w_rm.is_contiguous()
+        and w_rm.data_ptr() % 16 == 0
+        and tuple(w_rm.shape) == (expected_n, hidden)
+        and kv_norm.is_cuda
+        and kv_norm.dtype == torch.bfloat16
+        and kv_norm.is_contiguous()
+        and tuple(kv_norm.shape) == (512,)
+        and rope_table is not None
+        and rope_table.is_cuda
+        and rope_table.dtype == torch.float32
+        and rope_table.is_contiguous()
+    )
+
+
+def _check_fused_ix_static(core: "MistralLarge4DepModelingV2", ix) -> bool:
+    """Validate load-time weight/layout invariants for ml4_ix_wk_wp_cache_update once."""
+    hidden = getattr(core, "hidden", 0)
+    if (
+        ix is None
+        or core.idx_dim != 128
+        or core.rope_dim != 64
+        or hidden <= 0
+        or hidden % 2048 != 0
+        or ix.wk_wp is None
+        or ix.k_norm_w is None
+        or ix.k_norm_b is None
+    ):
+        return False
+    w_rm = ix.wk_wp.t()
+    table = core._rope.indexer if ix.rope else core._rope.identity
+    return (
+        table is not None
+        and table.is_cuda
+        and table.dtype == torch.float32
+        and table.is_contiguous()
+        and w_rm.is_cuda
+        and w_rm.dtype == torch.bfloat16
+        and w_rm.is_contiguous()
+        and w_rm.data_ptr() % 16 == 0
+        and tuple(w_rm.shape) == (160, hidden)
+        and ix.k_norm_w.is_cuda
+        and ix.k_norm_w.dtype == torch.float32
+        and ix.k_norm_w.is_contiguous()
+        and tuple(ix.k_norm_w.shape) == (128,)
+        and ix.k_norm_b.is_cuda
+        and ix.k_norm_b.dtype == torch.float32
+        and ix.k_norm_b.is_contiguous()
+        and tuple(ix.k_norm_b.shape) == (128,)
+    )
+
+
+def _check_fused_quant_weight(weight: torch.Tensor, hidden: int) -> bool:
+    """Validate load-time RMSNorm weight invariants for fused add+RMSNorm+quantize once."""
+    return (
+        hidden > 0
+        and hidden % 128 == 0
+        and weight.is_cuda
+        and weight.dim() == 1
+        and weight.shape[0] == hidden
+        and weight.dtype == torch.bfloat16
+        and weight.stride(0) == 1
+    )
+
+
+def _check_fused_fp4_gscale(gscale: torch.Tensor) -> bool:
+    """Validate load-time NVFP4 global scale invariants for fused add+RMSNorm+FP8+FP4 once."""
+    return gscale.is_cuda and gscale.dtype == torch.float32 and gscale.numel() == 1
 
 
 def _layer_views(core: "MistralLarge4DepModelingV2") -> list[SimpleNamespace]:
@@ -452,10 +559,16 @@ def _layer_views(core: "MistralLarge4DepModelingV2") -> list[SimpleNamespace]:
                 gscale2=(1.0 / w[p + "isc2"]).contiguous(),
                 **vars(_moe_scalars(w[p + "isc1"], w[p + "isc2"], w[p + "ws2_13"], w[p + "ws2_2"])),
             )
+        wkv_a = w[p + "wkv_a"].t() if owner else None
+        kv_norm = w[p + "kv_a_norm"] if owner else None
+        ffn_norm = w[p + "ffn_norm"]
+        next_norm = w[f"l{i + 1}_attn_norm"] if i + 1 < core.num_layers else w["final_norm"]
+        rope = not core.nope_layer[i]
+        can_ffn_quant = _check_fused_quant_weight(ffn_norm, core.hidden)
         layers.append(
             SimpleNamespace(
                 index=i,
-                rope=not core.nope_layer[i],
+                rope=rope,
                 nope=nope,
                 owner=owner,
                 kv_source=core.kv_source[i],
@@ -464,21 +577,26 @@ def _layer_views(core: "MistralLarge4DepModelingV2") -> list[SimpleNamespace]:
                 wq_s=w[p + "wq_s"].t(),
                 ssmax_s=w[p + "ssmax_s"],
                 ssmax_b=w[p + "ssmax_b"],
-                wkv_a=w[p + "wkv_a"].t() if owner else None,
-                kv_norm=w[p + "kv_a_norm"] if owner else None,
+                wkv_a=wkv_a,
+                kv_norm=kv_norm,
                 k_b=kvb[:hn].reshape(heads, nope, kv_lora),
                 v_b_t=torch.transpose(kvb[hn:].reshape(heads, v_dim, kv_lora), 1, 2),
                 wo=w[p + "wo"],
                 wo_s=w[p + "wo_s"].t(),
-                ffn_norm=w[p + "ffn_norm"],
+                ffn_norm=ffn_norm,
                 mlp_gu=w[p + "mlp_gu"],
                 mlp_gu_s=w[p + "mlp_gu_s"].t(),
                 mlp_dn=w[p + "mlp_dn"],
                 mlp_dn_s=w[p + "mlp_dn_s"].t(),
                 indexer=ix,
                 moe=moe,
-                next_norm=(
-                    w[f"l{i + 1}_attn_norm"] if i + 1 < core.num_layers else w["final_norm"]
+                next_norm=next_norm,
+                can_fused_wkv_append=_check_fused_wkv_static(core, wkv_a, kv_norm, rope),
+                can_fused_ix_keys=_check_fused_ix_static(core, ix),
+                can_fused_ffn_quant=can_ffn_quant,
+                can_fused_next_quant=_check_fused_quant_weight(next_norm, core.hidden),
+                can_fused_ffn_fp4_quant=(
+                    can_ffn_quant and moe is not None and _check_fused_fp4_gscale(moe.gscale)
                 ),
             )
         )
@@ -766,7 +884,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
 
 def _capped_logits(shell, hidden: torch.Tensor) -> torch.Tensor:
     """Soft-capped fp32 full-vocabulary logits in one pass."""
-    return triton_widen_softcap(shell.lm_head(hidden), shell.softcap)
+    return triton_widen_softcap(shell.lm_head(hidden), shell.softcap, use_pdl=shell._use_pdl)
 
 
 def _dspark_block(
@@ -981,8 +1099,15 @@ def _build_green_streams(
 class PrefillTarget:
     """Context-bearing steps (and mixed steps with generation rows behind context rows)."""
 
+    _routed_experts_fn = staticmethod(_routed_experts_fp4)
+    _allow_sparse_moe: bool = True
+
     def __init__(self, core: MistralLarge4DepModelingV2) -> None:
         self.core = core
+        self._routed_experts_fn = (
+            _routed_experts_ultra if core._sm103_moe is not None else _routed_experts_fp4
+        )
+        self._allow_sparse_moe = core._sm103_moe is None
         self._contract_pending = step_contract_enabled()
         self._layers = _layer_views(core)
         self._embed = core.w["embed"]
@@ -1074,14 +1199,14 @@ class PrefillTarget:
         if skip_ctx and skip_gen:
             return
         q = layer_norm_fp8_block_scale_linear(
-            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s
+            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s, use_pdl=core._use_pdl
         )
         q = torch.reshape(q, [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
         q_fp8, weights = ssmax_indexer_q_side_fused(
             q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-            core.idx_weight_scale, q_fp8, weights,
+            core.idx_weight_scale, q_fp8, weights, use_pdl=core._use_pdl,
         )  # fmt: skip
         del kw, q
         if tc and not skip_ctx:
@@ -1101,6 +1226,7 @@ class PrefillTarget:
                 step["indexer_k_cache_block_offsets"][ctx : ctx + num_gens],
                 step["scheduler_metadata_buffer"],
                 core._max_ctx_len,
+                use_pdl=core._use_pdl,
             )
             dsa_indexer_topk_decode(
                 logits, kv_lens, topk_buf[tc:], next_n,
@@ -1235,7 +1361,9 @@ class PrefillTarget:
             self._v_up_quantize_into(L, lat, codes, scale_buf, q0, scale_end)
 
     def _v_up_quantize_into(self, L, lat, codes, scale_buf, row_offset: int, scale_end: int):
-        v_up_fp8_quantize_into(lat, L.v_b_t, codes, scale_buf, row_offset, scale_end)
+        v_up_fp8_quantize_into(
+            lat, L.v_b_t, codes, scale_buf, row_offset, scale_end, use_pdl=self.core._use_pdl
+        )
 
     def _dense_prequant(self, o_fp8, o_fp8_s, L, out: torch.Tensor | None = None):
         gu = torch.empty(
@@ -1244,7 +1372,7 @@ class PrefillTarget:
         fp8_prequantized_swap_ab_gemm(
             o_fp8, o_fp8_s, L.mlp_gu, L.mlp_gu_s, torch.bfloat16, True, out=gu
         )
-        codes, scale = silu_and_mul_fp8_quantize(gu)
+        codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
         del gu
         return fp8_prequantized_swap_ab_gemm(
             codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True, out=out
@@ -1279,7 +1407,7 @@ class PrefillTarget:
             gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
             del codes, scales, weights
             skip_empty = max(counts) <= _PREFILL_SKIP_EMPTY_MAX_ROWS
-            routed_all = _routed_experts(
+            routed_all = self._routed_experts_fn(
                 core,
                 m,
                 gathered,
@@ -1329,7 +1457,13 @@ class PrefillTarget:
                     main.wait_event(self._moe_join)
                     del routed_all
                 res = moe_combine_epilogue(
-                    routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit_fp8
+                    routed,
+                    shared,
+                    residual,
+                    L.next_norm,
+                    core.eps,
+                    emit_fp8=emit_fp8,
+                    use_pdl=core._use_pdl,
                 )
                 del shared
                 self._moe_done.record(main)
@@ -1341,7 +1475,13 @@ class PrefillTarget:
                 shared = self._dense_prequant(o_fp8, o_fp8_s, L)
                 del o_fp8, o_fp8_s
                 res = moe_combine_epilogue(
-                    routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit_fp8
+                    routed,
+                    shared,
+                    residual,
+                    L.next_norm,
+                    core.eps,
+                    emit_fp8=emit_fp8,
+                    use_pdl=core._use_pdl,
                 )
                 del routed, shared
             if emit_fp8:
@@ -1369,7 +1509,7 @@ class PrefillTarget:
             one_shot
             and sum(counts) <= core.expert_call_tokens
             and core.topk <= 4
-            and not getattr(core, "_use_sm103_ultra_moe", False)
+            and self._allow_sparse_moe
         ):
             permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
             del gathered
@@ -1395,7 +1535,9 @@ class PrefillTarget:
                 x, x_fp8_c, x_fp8_s = res
                 return x, (x_fp8_c, x_fp8_s), residual
             return res, None, residual
-        routed_all = _routed_experts(core, m, gathered, moe_combine_payload(counts, core.moe_comm))
+        routed_all = self._routed_experts_fn(
+            core, m, gathered, moe_combine_payload(counts, core.moe_comm)
+        )
         del gathered, ids
         if overlap:
             main.wait_event(self._moe_join)
@@ -1409,6 +1551,7 @@ class PrefillTarget:
             counts,
             core.moe_comm,
             emit_fp8=emit_fp8,
+            use_pdl=core._use_pdl,
         )
         if emit_fp8:
             x, x_fp8_c, x_fp8_s = res
@@ -1520,7 +1663,7 @@ class PrefillTarget:
         rope_table = core._rope.indexer if (L.rope and L.owner) else None
         ssmax_scaling_fused_q(
             q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope,
-            rope_table=rope_table,
+            rope_table=rope_table, use_pdl=core._use_pdl,
         )  # fmt: skip
         bmm_out(
             torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
@@ -1632,14 +1775,14 @@ class PrefillTarget:
             del x, x_fp8_ref
             if L.moe is None:
                 o_fp8, o_fp8_s, residual = fused_add_rmsnorm_fp8_quantize(
-                    wo_out, residual, L.ffn_norm, core.eps
+                    wo_out, residual, L.ffn_norm, core.eps, use_pdl=core._use_pdl
                 )
                 del wo_out
                 dense_out = self._dense_prequant(o_fp8, o_fp8_s, L)
                 del o_fp8, o_fp8_s
                 if emit_next_fp8:
                     x, x_fp8_c, x_fp8_s, residual = fused_add_rmsnorm_bf16_fp8_quantize(
-                        dense_out, residual, L.next_norm, core.eps
+                        dense_out, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
                     )
                     x_fp8 = (x_fp8_c, x_fp8_s)
                     del x_fp8_c, x_fp8_s
@@ -1651,7 +1794,7 @@ class PrefillTarget:
             else:
                 o_pack = list(
                     fused_add_rmsnorm_fp8_fp4_quantize(
-                        wo_out, residual, L.ffn_norm, L.moe.gscale, core.eps
+                        wo_out, residual, L.ffn_norm, L.moe.gscale, core.eps, use_pdl=core._use_pdl
                     )
                 )
                 del wo_out
@@ -1698,8 +1841,11 @@ class PrefillTarget:
 class DecodeTarget:
     """Generation-only steps (including DSpark verification); CUDA-graph captured."""
 
+    _routed_experts_fn = staticmethod(_routed_experts_fp4)
+
     def __init__(self, core: MistralLarge4DepModelingV2) -> None:
         self.core = core
+        self._routed_experts_fn = _routed_experts_fp4
         self._contract_pending = step_contract_enabled()
         self._layers = _layer_views(core)
         self._embed = core.w["embed"]
@@ -1754,125 +1900,27 @@ class DecodeTarget:
     def _can_use_fused_wkv_append(
         self, step, x: torch.Tensor, pos: torch.Tensor, req_idx: torch.Tensor, L, sparse
     ) -> bool:
-        core = self.core
-        if sparse is not None or core._pool_row[L.index] < 0:
-            return False
-        hidden = getattr(core, "hidden", 0)
-        if (
-            not x.is_cuda
-            or x.dim() != 2
-            or x.shape[0] <= 0
-            or x.shape[0] > _DEP_BF16_FUSED_MAX_ROWS
-            or x.dtype != torch.bfloat16
-            or not x.is_contiguous()
-            or x.data_ptr() % 16 != 0
-            or core.kv_lora != 512
-            or core.rope_dim != 64
-            or x.shape[1] != hidden
-            or hidden <= 0
-            or hidden % 2048 != 0
-            or not pos.is_cuda
-            or pos.dtype != torch.int32
-            or not pos.is_contiguous()
-            or not req_idx.is_cuda
-            or req_idx.dtype != torch.int32
-            or not req_idx.is_contiguous()
-            or L.wkv_a is None
-            or L.kv_norm is None
-        ):
-            return False
-        w_rm = L.wkv_a.t()
-        expected_n = 576 if L.rope else 512
-        bt = step["block_table"]
-        pool = step["latent_pool"]
-        rope_table = core._rope.indexer
+        del pos, req_idx
         return (
-            w_rm.is_cuda
-            and w_rm.dtype == torch.bfloat16
-            and w_rm.is_contiguous()
-            and w_rm.data_ptr() % 16 == 0
-            and tuple(w_rm.shape) == (expected_n, hidden)
-            and L.kv_norm.is_cuda
-            and L.kv_norm.dtype == torch.bfloat16
-            and L.kv_norm.is_contiguous()
-            and tuple(L.kv_norm.shape) == (512,)
-            and rope_table is not None
-            and rope_table.is_cuda
-            and rope_table.dtype == torch.float32
-            and rope_table.is_contiguous()
-            and bt is not None
-            and bt.is_cuda
-            and bt.dtype == torch.int32
-            and bt.dim() == 2
-            and bt.stride(1) == 1
-            and pool is not None
-            and pool.is_cuda
-            and pool.dtype == torch.uint8
-            and pool.is_contiguous()
-            and pool.dim() == 4
-            and pool.shape[3] == 656
+            sparse is None
+            and L.can_fused_wkv_append
+            and self.core._pool_row[L.index] >= 0
+            and 0 < x.shape[0] <= _DEP_BF16_FUSED_MAX_ROWS
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+            and step["latent_pool"] is not None
         )
 
     def _can_use_fused_ix_keys(
         self, step, x: torch.Tensor, pos: torch.Tensor, table: torch.Tensor, L, k_pool: torch.Tensor
     ) -> bool:
-        core = self.core
-        ix = L.indexer
-        hidden = getattr(core, "hidden", 0)
-        if (
-            not x.is_cuda
-            or x.dim() != 2
-            or x.shape[0] <= 0
-            or x.shape[0] > _DEP_BF16_FUSED_MAX_ROWS
-            or x.dtype != torch.bfloat16
-            or not x.is_contiguous()
-            or x.data_ptr() % 16 != 0
-            or core.idx_dim != 128
-            or core.rope_dim != 64
-            or x.shape[1] != hidden
-            or hidden <= 0
-            or hidden % 2048 != 0
-            or not pos.is_cuda
-            or pos.dtype != torch.int32
-            or not pos.is_contiguous()
-            or table is None
-            or not table.is_cuda
-            or table.dtype != torch.float32
-            or not table.is_contiguous()
-            or ix.wk_wp is None
-            or ix.k_norm_w is None
-            or ix.k_norm_b is None
-        ):
-            return False
-        w_rm = ix.wk_wp.t()
-        slot_fp8 = step["slot_mapping_fp8"]
-        slot_scale = step["slot_mapping_scale"]
+        del step, pos, table
         return (
-            w_rm.is_cuda
-            and w_rm.dtype == torch.bfloat16
-            and w_rm.is_contiguous()
-            and w_rm.data_ptr() % 16 == 0
-            and tuple(w_rm.shape) == (160, hidden)
-            and ix.k_norm_w.is_cuda
-            and ix.k_norm_w.dtype == torch.float32
-            and ix.k_norm_w.is_contiguous()
-            and tuple(ix.k_norm_w.shape) == (128,)
-            and ix.k_norm_b.is_cuda
-            and ix.k_norm_b.dtype == torch.float32
-            and ix.k_norm_b.is_contiguous()
-            and tuple(ix.k_norm_b.shape) == (128,)
-            and slot_fp8 is not None
-            and slot_fp8.is_cuda
-            and slot_fp8.dtype == torch.int64
-            and slot_fp8.is_contiguous()
-            and slot_scale is not None
-            and slot_scale.is_cuda
-            and slot_scale.dtype == torch.int64
-            and slot_scale.is_contiguous()
+            L.can_fused_ix_keys
+            and 0 < x.shape[0] <= _DEP_BF16_FUSED_MAX_ROWS
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
             and k_pool is not None
-            and k_pool.is_cuda
-            and k_pool.dtype == torch.uint8
-            and k_pool.dim() == 4
         )
 
     def _latent(self, x, L, nope_lat):
@@ -1958,7 +2006,7 @@ class DecodeTarget:
         rows = x.shape[0]
         table = core._rope.indexer if ix.rope else core._rope.identity
         q = layer_norm_fp8_block_scale_linear(
-            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s
+            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s, use_pdl=core._use_pdl
         )
         q = torch.reshape(q, [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
@@ -1968,7 +2016,7 @@ class DecodeTarget:
         kw_w = kw if kw.shape[-1] == core.idx_heads else kw[:, core.idx_dim :]
         q_fp8, weights = ssmax_indexer_q_side_fused(
             q, pos, ix.ssmax_s, ix.ssmax_b, table, kw_w,
-            core.idx_weight_scale, q_fp8, weights,
+            core.idx_weight_scale, q_fp8, weights, use_pdl=core._use_pdl,
         )  # fmt: skip
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
@@ -1981,6 +2029,7 @@ class DecodeTarget:
             step["indexer_k_cache_block_offsets"][:num_gens],
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
+            use_pdl=core._use_pdl,
         )
         dsa_indexer_topk_decode(
             logits, kv_lens, topk_buf, next_n,
@@ -1995,7 +2044,7 @@ class DecodeTarget:
         fp8_prequantized_swap_ab_gemm(
             o_fp8, o_fp8_s, L.mlp_gu, L.mlp_gu_s, torch.bfloat16, True, out=gu
         )
-        codes, scale = silu_and_mul_fp8_quantize(gu)
+        codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
         del gu
         return fp8_prequantized_swap_ab_gemm(
             codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True, out=out
@@ -2006,36 +2055,12 @@ class DecodeTarget:
         return self._dense_prequant(o_fp8, o_fp8_s, L)
 
     @staticmethod
-    def _can_use_fused_quant(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor) -> bool:
+    def _can_use_fused_quant_runtime(x: torch.Tensor, residual: torch.Tensor) -> bool:
         return (
-            x.is_cuda
-            and residual.is_cuda
-            and weight.is_cuda
-            and x.dim() == 2
-            and residual.dim() == 2
-            and x.shape == residual.shape
-            and x.shape[0] >= _DECODE_FUSED_QUANT_MIN_ROWS
-            and x.shape[1] % 128 == 0
-            and x.dtype == torch.bfloat16
-            and residual.dtype == torch.bfloat16
-            and weight.dim() == 1
-            and weight.shape[0] == x.shape[1]
-            and weight.dtype == torch.bfloat16
+            x.shape[0] >= _DECODE_FUSED_QUANT_MIN_ROWS
             and x.stride(1) == 1
             and residual.stride(1) == 1
-            and weight.stride(0) == 1
             and x.data_ptr() != residual.data_ptr()
-        )
-
-    @staticmethod
-    def _can_use_fused_fp4_quant(
-        x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, gscale: torch.Tensor
-    ) -> bool:
-        return (
-            DecodeTarget._can_use_fused_quant(x, residual, weight)
-            and gscale.is_cuda
-            and gscale.dtype == torch.float32
-            and gscale.numel() == 1
         )
 
     def _moe(
@@ -2057,28 +2082,15 @@ class DecodeTarget:
             o = o_or_pack
             o_fp8 = o_fp8_s = codes = scales = None
         one_shot = use_one_shot(counts, core.moe_comm)
-        use_sparse = (
-            one_shot
-            and sum(counts) <= core.expert_call_tokens
-            and core.topk <= 4
-            and not getattr(core, "_use_sm103_ultra_moe", False)
-        )
-        emit = (
-            bool(emit_fp8)
-            and residual.is_cuda
-            and residual.dim() == 2
-            and residual.shape[0] >= _DECODE_FUSED_QUANT_MIN_ROWS
-            and residual.shape[1] % 128 == 0
-            and residual.dtype == torch.bfloat16
-            and residual.stride(1) == 1
-        )
+        use_sparse = one_shot and sum(counts) <= core.expert_call_tokens and core.topk <= 4
+        emit = bool(emit_fp8) and residual.shape[0] >= _DECODE_FUSED_QUANT_MIN_ROWS
         if not use_sparse:
             ids, weights = _own_routing(core, m, o)
             if not prequant:
                 codes, scales = _own_codes(m, o)
             gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
             del codes, scales, weights
-            routed_all = _routed_experts(
+            routed_all = self._routed_experts_fn(
                 core, m, gathered, moe_combine_payload(counts, core.moe_comm), finalize=False
             )
             del gathered, ids
@@ -2090,7 +2102,13 @@ class DecodeTarget:
                 if prequant:
                     del o_fp8, o_fp8_s
                 res = moe_combine_epilogue(
-                    routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit
+                    routed,
+                    shared,
+                    residual,
+                    L.next_norm,
+                    core.eps,
+                    emit_fp8=emit,
+                    use_pdl=core._use_pdl,
                 )
                 del routed, shared
                 if emit:
@@ -2109,6 +2127,7 @@ class DecodeTarget:
                 counts,
                 core.moe_comm,
                 emit_fp8=emit,
+                use_pdl=core._use_pdl,
             )
             del routed_all, shared
             if emit:
@@ -2260,13 +2279,28 @@ class DecodeTarget:
             if use_fused_q:
                 rope_table = core._rope.indexer if L.rope else None
                 ssmax_q_absorb_rope(
-                    q3, L.k_b, pos, L.ssmax_s, L.ssmax_b, fq, L.rope, rope_table=rope_table
+                    q3,
+                    L.k_b,
+                    pos,
+                    L.ssmax_s,
+                    L.ssmax_b,
+                    fq,
+                    L.rope,
+                    rope_table=rope_table,
+                    use_pdl=core._use_pdl,
                 )
                 if L.owner and not latent_on_main:
                     self._append_latent(step, x, pos, req_idx, L, s.nope_lat, sparse)
             else:
                 ssmax_scaling_fused_q(
-                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                    q3,
+                    pos,
+                    L.ssmax_s,
+                    L.ssmax_b,
+                    q3,
+                    fq[..., core.kv_lora :],
+                    L.rope,
+                    use_pdl=core._use_pdl,
                 )
                 bmm_out(
                     torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
@@ -2292,7 +2326,7 @@ class DecodeTarget:
             s.fused_q, kv, slots, sched, core.softmax_scale, None,
             topk_length=s.topk_len, s_q=s.s_q,
         )  # fmt: skip
-        return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
+        return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s, use_pdl=core._use_pdl)
 
     def forward(
         self,
@@ -2379,9 +2413,11 @@ class DecodeTarget:
                 )
                 del x, x_fp8_ref
                 if L.moe is None:
-                    if self._can_use_fused_quant(wo_out, residual, L.ffn_norm):
+                    if L.can_fused_ffn_quant and self._can_use_fused_quant_runtime(
+                        wo_out, residual
+                    ):
                         o_fp8, o_fp8_s, residual = fused_add_rmsnorm_fp8_quantize(
-                            wo_out, residual, L.ffn_norm, core.eps
+                            wo_out, residual, L.ffn_norm, core.eps, use_pdl=core._use_pdl
                         )
                         del wo_out
                         dense_out = self._dense_prequant(o_fp8, o_fp8_s, L)
@@ -2393,11 +2429,13 @@ class DecodeTarget:
                         del wo_out
                         dense_out = self._dense(o, L)
                         del o
-                    if emit_next_fp8 and self._can_use_fused_quant(
-                        dense_out, residual, L.next_norm
+                    if (
+                        emit_next_fp8
+                        and L.can_fused_next_quant
+                        and self._can_use_fused_quant_runtime(dense_out, residual)
                     ):
                         x, x_fp8_c, x_fp8_s, residual = fused_add_rmsnorm_bf16_fp8_quantize(
-                            dense_out, residual, L.next_norm, core.eps
+                            dense_out, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
                         )
                         x_fp8 = (x_fp8_c, x_fp8_s)
                         del x_fp8_c, x_fp8_s
@@ -2407,10 +2445,17 @@ class DecodeTarget:
                         )
                     del dense_out
                 else:
-                    if self._can_use_fused_fp4_quant(wo_out, residual, L.ffn_norm, L.moe.gscale):
+                    if L.can_fused_ffn_fp4_quant and self._can_use_fused_quant_runtime(
+                        wo_out, residual
+                    ):
                         o_pack = list(
                             fused_add_rmsnorm_fp8_fp4_quantize(
-                                wo_out, residual, L.ffn_norm, L.moe.gscale, core.eps
+                                wo_out,
+                                residual,
+                                L.ffn_norm,
+                                L.moe.gscale,
+                                core.eps,
+                                use_pdl=core._use_pdl,
                             )
                         )
                         del wo_out
@@ -2660,6 +2705,15 @@ class ModelingV2MistralLarge4Nvfp4Sm103Dep(
             enable_attention_dp=model_config.mapping.enable_attention_dp,
             allow_sparse_handoff=True,
             perf_hooks=True,
+        )
+        self.copy_plan = build_ml4_copy_plan(
+            use_cuda_graph=model_config.use_cuda_graph,
+            max_batch_size=model_config.max_batch_size,
+            max_draft_len=(
+                getattr(model_config.spec_config, "max_draft_len", 0)
+                if model_config.spec_config is not None
+                else 0
+            ),
         )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)

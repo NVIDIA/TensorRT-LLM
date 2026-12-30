@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# FORKED_FROM: mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/moe/ml4_moe_kernel.py
+# MV2-EXCEPTION(kernel): SM103 152-SM specialization of
+# ../../mistral_large_4_nvfp4__sm_107__tp/ops/moe/ml4_moe_kernel.py (ARCHS=SM_103, uniform
+# locality, and DeepGEMM FP8 scale packing); sm_103 and sm_107 targets are tuned independently.
 """Mistral Large 4 persistent CuTe DSL MoE engine for 1..8 decode tokens on GB300 (SM103, 152 SMs).
 
 Covers TP4 (``I=1536``), TP8 (``I=768``), and TP16 (``I=384``) with:
@@ -742,6 +744,7 @@ class Ml4MoeState:
         shared: bool = True,
         locality_mode: Literal["none", "auto"] = "none",
         early_ar_release: bool = False,
+        use_pdl: bool = True,
         pretiled: Optional[dict[tuple, torch.Tensor]] = None,
         tune_overrides: Optional[dict[str, int]] = None,
     ) -> None:
@@ -821,6 +824,7 @@ class Ml4MoeState:
             "nb2_cap": nb_cap,
             "fused_router": 1,
             "timing": 0,
+            "use_pdl": int(bool(use_pdl)),
             "i_tp": inter,
             "locality_mode": 0,
             "grid_ctas": grid_ctas,

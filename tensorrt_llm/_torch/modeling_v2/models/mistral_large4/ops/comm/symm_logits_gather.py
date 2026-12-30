@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same core implementation as
+# ../../mistral_large_4_nvfp4__sm_107__tp/ops/comm/symm_logits_gather.py (adds SM_103 ARCHS and
+# TP16 cells); sm_103 and sm_107 targets are maintained independently.
 """The vocabulary gather of the lm_head's column shards, widened to fp32 and soft-capped: every
 rank stores its bf16 shard into every rank's symmetric buffer over NVLink, executes a device
 barrier over the buffer's signal pads, then widens and soft-caps its own buffer locally.

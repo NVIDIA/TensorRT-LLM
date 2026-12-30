@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): extends
+# ../../mistral_large_4_nvfp4__sm_107__dep/ops/moe/moe_finalize.py with SM103 ARCHS, skip_empty,
+# and cached use_pdl; sm_103 and sm_107 targets are maintained independently.
 """SM103 MoE finalize: each token's top-k expert outputs, read out of the expert runner's
 permuted FC2 output and weighted, summed into its bf16 row. The same sum as the runner's own
 finalize kernel, launched as a Triton kernel that reads each row's indices and weights once."""
@@ -8,7 +11,6 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel, moe_finalize_row_kernel
@@ -75,12 +77,13 @@ class MoeFinalize(OpWrapper):
         out: torch.Tensor,
         *,
         skip_empty: bool = False,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         rows, topk = idx.shape
         hidden = out.shape[1]
         if rows:
             block_h, warps = _launch_config(rows)
-            pdl = get_env_enable_pdl()
+            pdl = bool(use_pdl)
             if skip_empty:
                 moe_finalize_row_kernel[(rows,)](
                     permuted,
@@ -122,8 +125,10 @@ class MoeFinalize(OpWrapper):
         out: torch.Tensor,
         *,
         skip_empty: bool = False,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """The k-ordered fp32 sum of the weighted rows, rounded to bf16."""
+        del use_pdl
         hidden = out.shape[1]
         acc = torch.zeros(idx.shape[0], hidden, dtype=torch.float32, device=out.device)
         for k in range(idx.shape[1]):
@@ -145,8 +150,9 @@ class MoeFinalize(OpWrapper):
         out: torch.Tensor,
         *,
         skip_empty: bool = False,
+        use_pdl: bool = True,
     ) -> None:
-        del skip_empty
+        del skip_empty, use_pdl
         assert permuted.dtype == torch.bfloat16 and permuted.stride(1) == 1, (
             f"permuted must be bf16 with unit stride over hidden; got {permuted.dtype}, "
             f"strides {tuple(permuted.stride())}"
