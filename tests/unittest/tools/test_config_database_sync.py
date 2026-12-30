@@ -266,7 +266,8 @@ class TestConfigDatabaseSync(unittest.TestCase):
         curated = REPO_ROOT / "examples/configs/curated/lookup.yaml"
         recipes = _module.CuratedRecipeList.from_yaml(curated)
         beam = [entry for entry in recipes if entry.arch == "BeamForCausalLM"]
-        self.assertEqual(len(beam), 3)
+        self.assertEqual(len([entry for entry in beam if not entry.disagg]), 3)
+        self.assertEqual(len([entry for entry in beam if entry.disagg]), 2)
         guide = Path("docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md")
         self.assertIn(guide.name, (REPO_ROOT / guide.with_name("index.rst")).read_text())
         content = (REPO_ROOT / guide).read_text()

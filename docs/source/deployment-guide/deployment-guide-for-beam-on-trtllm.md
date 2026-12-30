@@ -6,16 +6,16 @@ SPDX-License-Identifier: Apache-2.0
 # Deployment Guide for Beam on TensorRT LLM
 
 This guide serves the complete 52-layer Beam model with NVFP4 weights through the standard
-`trtllm-serve` command, using TensorRT LLM's ModelingV2 implementation. The same
-configuration is available to the Python `LLM` API.
-
-One node with four GB300 GPUs serves prefill and decode.
+`trtllm-serve` command, using TensorRT LLM's ModelingV2 implementation. Use one node with
+four GB300 GPUs for aggregated serving or the Python `LLM` API. For
+[disaggregated serving](#disaggregated-serving), use one four-GPU node for
+prefill and another for decode.
 
 The recipe uses DFlash2 speculative decoding. It stores the target's KV in FP8 with
 unit scales by default and the drafter's KV in BF16. The server provides streaming and
 non-streaming text chat completions through the native OpenAI-compatible server.
 
-The eager recipe provides a baseline. The `-go.yaml` recipe enables grouped GPU expert dispatch,
+The eager aggregated recipe provides a baseline. The `-go.yaml` recipe enables grouped GPU expert dispatch,
 decode CUDA graphs and DFlash2 overlap. At startup the executor captures eligible generation
 steps for batch sizes 1, 2, 4, 8, 16, 32 and 64. A batch can replay a padded graph if its draft
 cache is eligible. Steps that include context run eagerly.
@@ -79,6 +79,8 @@ Download the DFlash2 recipe for your deployment from `examples/configs/curated/`
 |---|---|
 | [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server |
 | [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode graphs and overlap |
+| [`beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml) | Disaggregated context worker for prefill |
+| [`beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml) | Disaggregated generation worker for decode |
 
 Set `max_num_tokens` to an integer from 1 through 8192; `null` is not supported.
 Paged-context attention (cache reuse, chunked prefill, or supported speculative decoding)
@@ -126,13 +128,13 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 
 | Variable | Value | Purpose |
 |---|---|---|
-| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | Leave unset for aggregated serving | Setting this to `1` skips the startup profiling pass used to estimate KV capacity. |
+| `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | Leave unset for both serving modes | Setting this to `1` skips the startup profiling pass used to estimate KV capacity. |
 | `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | Absolute JSON path (optional) | Supplies custom FP8 target scales. All ranks must agree at load time. |
 | `TLLM_LOG_LEVEL` | `info` (optional) | Shows the rank logs used in [Verify the deployment](#verify-the-deployment). |
 
 ### Capacity and batching
 
-Both recipes use the following limits.
+Both aggregated DFlash2 recipes use the following limits. The [disaggregated workers](#disaggregated-serving) use smaller limits.
 
 | Limit | Recipe value | Basis |
 |---|---|---|
@@ -272,6 +274,96 @@ print(reply.reasoning_content)  # the analysis-channel text
 llm.shutdown()
 ```
 
+## Disaggregated serving
+
+Use two nodes with four GB300 GPUs each. The context worker runs chunked prefill
+eagerly and transfers the prompt KV to the generation worker through the Python
+NIXL transceiver. The generation worker decodes with DFlash2, overlap and CUDA
+graphs for batch sizes 1, 2, 4 and 8. Both recipes set `max_batch_size: 8`,
+`max_seq_len: 131072` and `kv_cache_config.max_tokens: 1048576` per worker.
+
+Use the same TensorRT LLM build, checkpoint revisions and FP8 scales on both
+nodes. Follow the [disaggregated serving guide](../features/disagg-serving.md)
+to configure NIXL and network connectivity. Restrict the worker endpoints to
+the private network and keep the clocks synchronized.
+
+### Prepare the worker and router configurations
+
+Set `CTX_IP` and `GEN_IP` to the workers' private IP addresses in each shell.
+On the context node, run this once from the repository root. Replace the
+drafter path with one accessible on both nodes. The example creates a private
+directory containing a fresh authentication key shared by all three processes.
+Keep these files out of version control. Securely copy `gen.yaml` to the same
+relative path on the generation node if the directory is not shared.
+
+```bash
+export CTX_IP=10.0.0.1 GEN_IP=10.0.0.2
+export DRAFTER_CHECKPOINT=/path/to/beam-drafter
+python - <<'PY'
+import os
+import secrets
+from pathlib import Path
+
+import yaml
+
+out = Path("beam-private")
+out.mkdir(mode=0o700)
+key = secrets.token_hex(32)
+for role in ("ctx", "gen"):
+    recipe = Path(f"examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-{role}.yaml")
+    config = yaml.safe_load(recipe.read_text())
+    config["speculative_config"]["speculative_model"] = os.environ["DRAFTER_CHECKPOINT"]
+    config["internal_request_auth_key"] = key
+    (out / f"{role}.yaml").write_text(yaml.safe_dump(config))
+
+router = {
+    "hostname": "127.0.0.1",
+    "port": 18200,
+    "backend": "pytorch",
+    "internal_request_auth_key": key,
+    "context_servers": {"num_instances": 1, "urls": [os.environ["CTX_IP"] + ":18201"]},
+    "generation_servers": {"num_instances": 1, "urls": [os.environ["GEN_IP"] + ":18202"]},
+}
+(out / "router.yaml").write_text(yaml.safe_dump(router))
+PY
+```
+
+### Launch the workers and router
+
+Set `TARGET_CHECKPOINT` on each node as in [Prerequisites](#prerequisites).
+Both workers need `TRTLLM_DISAGG_SHARED_DRAFT_KV=1` so the transfer covers the
+five draft layers along with the 52 target layers.
+
+On the context node, start the prefill worker.
+
+```bash
+export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
+trtllm-serve "$TARGET_CHECKPOINT" --server_role CONTEXT \
+  --config beam-private/ctx.yaml --host "$CTX_IP" --port 18201 \
+  --chat_template "$TARGET_CHECKPOINT/chat_template.jinja" --served_model_name beam-nvfp4
+```
+
+On the generation node, start the decode worker.
+
+```bash
+export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
+trtllm-serve "$TARGET_CHECKPOINT" --server_role GENERATION \
+  --config beam-private/gen.yaml --host "$GEN_IP" --port 18202 \
+  --chat_template "$TARGET_CHECKPOINT/chat_template.jinja" --served_model_name beam-nvfp4
+```
+
+In a separate shell on the context node, start the router. Allow extra time
+for both workers to load the checkpoints and for generation to capture graphs.
+
+```bash
+trtllm-serve disaggregated -c beam-private/router.yaml \
+  --server_start_timeout 1200 --request_timeout 180
+```
+
+When `curl -f http://127.0.0.1:18200/health` succeeds, send the
+[chat requests](#send-chat-requests) to port `18200` on the context node.
+To shut down, stop the router first and then both workers.
+
 ## Verify the deployment
 
 With `TLLM_LOG_LEVEL=info`, each rank of a worker logs the facts that identify this
@@ -281,6 +373,8 @@ configuration:
 - `[modeling_v2] FP8 KV cache: {...}` with the source and all 52 target scales
 - `DFlash: binding the drafter ctx cache` with five layers and `torch.bfloat16`
 - `DFlash: target and draft KV layers share one KV cache manager (57 layers, disagg=False)`
+  for aggregated serving. For disaggregated serving, check for `disagg=True` and
+  `Using KvCacheTransceiverV2` on both workers.
 
 Check for `source` set to `default` and 52 unit scales, or the same file digest on every rank for a custom table.
 

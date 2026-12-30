@@ -50,7 +50,6 @@ def test_beam_requires_v2_cache():
         ("attn_backend", "FLASHINFER"),
         ("lora_config", object()),
         ("kv_connector_config", object()),
-        ("cache_transceiver_config", object()),
         ("enable_return_routed_experts", True),
         ("max_num_tokens", 0),
         ("max_num_tokens", 8193),
@@ -58,6 +57,29 @@ def test_beam_requires_v2_cache():
 )
 def test_unsupported_engine_option_is_refused(field, value):
     assert routing.engine_refusal(NS(**{field: value})) is not None
+
+
+@pytest.mark.parametrize(
+    "settings,reason",
+    [
+        ({"backend": "NIXL"}, None),
+        ({"backend": "NIXL", "transceiver_runtime": "auto"}, None),
+        ({"backend": "UCX"}, "NIXL"),
+        ({"backend": "NIXL", "transceiver_runtime": "CPP"}, "PYTHON"),
+        ({"backend": "NIXL", "kv_transfer_timeout_ms": None}, "finite kv_transfer_timeout_ms"),
+    ],
+)
+def test_disaggregated_route_requires_python_nixl(route_setup, settings, reason) -> None:
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    config, args, reads = route_setup
+    args.cache_transceiver_config = CacheTransceiverConfig(**settings)
+    if reason is None:
+        assert routing.route(config, args, (10, 3)) is Target
+    else:
+        with pytest.raises(NoTarget, match=reason):
+            routing.route(config, args, (10, 3))
+        assert reads == []
 
 
 @pytest.mark.parametrize("overlap", [False, True])

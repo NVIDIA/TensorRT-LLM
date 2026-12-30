@@ -22,7 +22,7 @@ implementation.
 | KV cache | BF16 by default. The target also supports FP8 E4M3 with unit or custom scales. The drafter uses BF16. Native `KVCacheManagerV2` supports full-block prefix reuse. |
 | Generation | Native `TorchSampler` for ordinary decoding; native DFlash worker and speculative sampler for optional DFlash2 greedy decoding |
 | Execution | Eager or decode CUDA graphs with overlap. Chunked prefill is enabled. |
-| Serving | One aggregated `trtllm-serve` server with streaming and non-streaming text |
+| Serving | Aggregated `trtllm-serve` or [disaggregated serving](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#disaggregated-serving) with one TP4 context worker and one TP4 generation worker |
 
 The graph-enabled recipe keeps expert routing and NVFP4 dispatch on the GPU.
 It requires grouped expert kernels so capture never falls back to host dispatch.

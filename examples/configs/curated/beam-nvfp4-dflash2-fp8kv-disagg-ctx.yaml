@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Beam context worker on four GB300 GPUs. Configure both workers and the router
+# together as described in docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md.
+modeling_v2: require
+reasoning_parser: beam_harmony_text
+tensor_parallel_size: 4
+moe_tensor_parallel_size: 4
+moe_expert_parallel_size: 1
+disable_overlap_scheduler: true
+enable_chunked_prefill: true
+cuda_graph_config: null
+max_batch_size: 8
+max_seq_len: 131072
+cache_transceiver_config:
+  backend: NIXL
+kv_cache_config:
+  enable_partial_reuse: false
+  max_tokens: 1048576
+  dtype: fp8
+speculative_config:
+  decoding_type: DFlash
+  max_draft_len: 7
+  speculative_model: <DRAFTER_CHECKPOINT>
+  attention_backend: TRTLLM

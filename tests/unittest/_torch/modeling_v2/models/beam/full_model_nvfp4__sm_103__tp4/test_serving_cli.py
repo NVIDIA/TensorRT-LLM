@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 import yaml
 
+from tensorrt_llm._torch.modeling_v2.models.beam import routing
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (  # noqa: E501
     weights,
 )
@@ -27,7 +28,7 @@ _ENV = weights.KV_CACHE_SCALES_ENV
 _REPO = Path(__file__).resolve().parents[7]
 _RECIPES = {
     mode: _REPO / f"examples/configs/curated/beam-nvfp4-dflash2-fp8kv-{mode}.yaml"
-    for mode in ("aggregated", "aggregated-go")
+    for mode in ("aggregated", "aggregated-go", "disagg-ctx", "disagg-gen")
 }
 _TARGET_SCALES = {"layers": 52, "scales": {str(i): 1.0 for i in range(52)}}
 
@@ -255,6 +256,7 @@ def _serve_llm_kwargs(model: str, config: str, *extra: str) -> dict:
 
     llm = mock.Mock()
     with (
+        mock.patch.dict(os.environ),
         mock.patch("tensorrt_llm.commands.serve.get_is_diffusion_only_model", return_value=False),
         mock.patch("tensorrt_llm.commands.serve.device_count", return_value=4),
         mock.patch("tensorrt_llm.commands.serve.PyTorchLLM", llm),
@@ -288,16 +290,26 @@ def cuda_shape(monkeypatch):
     monkeypatch.setattr("torch.cuda.get_device_capability", lambda *a, **k: (10, 3))
 
 
-def _check_settings(args: TorchLlmArgs, drafter: str, *, graphs: bool = False) -> None:
+def _check_settings(
+    args: TorchLlmArgs, drafter: str, *, graphs: bool = False, disagg: bool = False
+) -> None:
     assert args.modeling_v2 == "require" and args.checkpoint_format == "HF"
-    assert args.checkpoint_loader is None and args.cache_transceiver_config is None
+    assert args.checkpoint_loader is None
+    assert routing.engine_refusal(args, args.speculative_config) is None
+    transfer = args.cache_transceiver_config
+    if disagg:
+        assert transfer is not None
+        assert (transfer.backend, transfer.transceiver_runtime) == ("NIXL", "PYTHON")
+    else:
+        assert transfer is None
     assert args.reasoning_parser == "beam_harmony_text" and args.attn_backend == "TRTLLM"
     assert (args.tensor_parallel_size, args.pipeline_parallel_size) == (4, 1)
     assert (args.moe_tensor_parallel_size, args.moe_expert_parallel_size) == (4, 1)
     assert not args.enable_attention_dp and args.enable_chunked_prefill
-    assert (args.max_batch_size, args.max_seq_len, args.max_num_tokens) == (64, 1048576, 8192)
+    limits = (8, 131072, 8192) if disagg else (64, 1048576, 8192)
+    assert (args.max_batch_size, args.max_seq_len, args.max_num_tokens) == limits
     cache = args.kv_cache_config
-    assert cache.dtype == "fp8" and cache.max_tokens == 4456448
+    assert cache.dtype == "fp8" and cache.max_tokens == (1048576 if disagg else 4456448)
     assert cache.tokens_per_block == 32
     assert (
         cache.enable_block_reuse
@@ -311,7 +323,8 @@ def _check_settings(args: TorchLlmArgs, drafter: str, *, graphs: bool = False) -
     assert args.disable_overlap_scheduler is (not graphs)
     if graphs:
         assert args.cuda_graph_config is not None
-        assert args.cuda_graph_config.batch_sizes == [1, 2, 4, 8, 16, 32, 64]
+        sizes = [1, 2, 4, 8] if disagg else [1, 2, 4, 8, 16, 32, 64]
+        assert args.cuda_graph_config.batch_sizes == sizes
         assert args.cuda_graph_config.enable_padding
     else:
         assert args.cuda_graph_config is None
@@ -339,14 +352,18 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     model = _tokenizer_dir(tmp_path / "ckpt")
     drafter = _drafter_dir(tmp_path / "drafter")
     config = _materialize(_RECIPES[mode], tmp_path, drafter)
-    kwargs = _serve_llm_kwargs(model, config)
-    graphs = mode.endswith("-go")
+    role = {"disagg-ctx": "CONTEXT", "disagg-gen": "GENERATION"}.get(mode)
+    extra = ("--server_role", role) if role else ()
+    kwargs = _serve_llm_kwargs(model, config, *extra)
+    if role:
+        assert kwargs["env_overrides"]["TRTLLM_DISAGG_ROLE"] == role.lower()
+    graphs = mode in ("aggregated-go", "disagg-gen")
     assert (kwargs["cuda_graph_config"] is not None) == graphs
     assert kwargs["enable_chunked_prefill"] is True
     args = TorchLlmArgs(**kwargs)
     assert str(args.model) == model
     assert isinstance(_engine_tokenizer(args), TransformersTokenizer)
-    _check_settings(args, drafter, graphs=graphs)
+    _check_settings(args, drafter, graphs=graphs, disagg=role is not None)
 
 
 def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch):
