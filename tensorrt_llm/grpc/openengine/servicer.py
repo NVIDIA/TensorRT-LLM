@@ -124,9 +124,13 @@ class _PreparationLease:
 
     def __init__(self, admission: asyncio.Semaphore) -> None:
         self._admission = admission
+        self._acquired = False
         self._pending = 0
         self._closed = False
-        self._released = False
+
+    async def acquire(self) -> None:
+        await self._admission.acquire()
+        self._acquired = True
 
     def track(self, future: asyncio.Future) -> None:
         self._pending += 1
@@ -143,8 +147,8 @@ class _PreparationLease:
         self._release_if_idle()
 
     def _release_if_idle(self) -> None:
-        if self._closed and not self._released and self._pending == 0:
-            self._released = True
+        if self._closed and self._acquired and self._pending == 0:
+            self._acquired = False
             self._admission.release()
 
     async def run(self, executor: Executor | None, fn: Callable, *args: Any) -> Any:
@@ -753,10 +757,10 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     return work.run(
                         partial(self._llm.preprocess, inputs, sampling_params, disaggregated_params)
                     )
-                await self._media_admission.acquire()
                 lease = _PreparationLease(self._media_admission)
                 try:
                     if encoder_action == "consume":
+                        await lease.acquire()
                         cache = self._encoder_cache
                         assert cache is not None
                         work = local_request.preprocessing = _PreprocessingWork()
@@ -805,7 +809,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                         self._llm,
                     )
                     with BaseMediaIO.use_executor(self._media_executor, on_submit=lease.track):
-                        inputs = await _load_prepared_input(prepared_input, self._llm)
+                        inputs = await _load_prepared_input(
+                            prepared_input, self._llm, lease.acquire
+                        )
                     if (
                         validated_ids is not None
                         and isinstance(prepared_input.inputs, str)

@@ -10,6 +10,7 @@ import json
 import re
 import sys
 import threading
+import weakref
 from collections.abc import AsyncIterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -3613,3 +3614,106 @@ async def test_server_reads_media_preparation_limit(image_llm, monkeypatch) -> N
         assert server._inference._media_admission._value == 2
     finally:
         await server.stop(grace=0)
+
+
+async def _serve_image(server: OpenEngineInferenceServicer, index: int) -> None:
+    request = generation_pb2.GenerateRequest(
+        request_id=str(index), model="test", prompt="<image_1>"
+    )
+    request.media.add(modality=generation_pb2.MODALITY_IMAGE, url="https://example.com/image.png")
+    assert [event async for event in server.Generate(request, FakeServicerContext())]
+
+
+@pytest.mark.asyncio
+async def test_fetches_overlap_before_media_admission(image_llm, monkeypatch) -> None:
+    model, _ = image_llm
+    llm = _ImageLlm(model.input_processor, model._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    admission = server._media_admission
+    fetching = asyncio.Event()
+    decoding = asyncio.Event()
+    finish = asyncio.Event()
+    fetched = active = peak = 0
+
+    async def fetch(self: object, url: str) -> bytes:
+        nonlocal fetched
+        assert admission._value == 4
+        fetched += 1
+        if fetched == 5:
+            fetching.set()
+        await fetching.wait()
+        return b"image"
+
+    async def decode(self: object, data: bytes) -> bytes:
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        if active == 4:
+            decoding.set()
+        await finish.wait()
+        active -= 1
+        return data
+
+    monkeypatch.setattr(media_io.ImageMediaIO, "_fetch_request_bytes", fetch)
+    monkeypatch.setattr(media_io.ImageMediaIO, "async_load_bytes", decode)
+    requests = asyncio.gather(*(_serve_image(server, i) for i in range(5)))
+    try:
+        await asyncio.wait_for(decoding.wait(), 5)
+        assert admission.locked()
+    finally:
+        finish.set()
+        fetching.set()
+        results = await asyncio.wait_for(requests, 5)
+    assert peak == 4
+    assert len(results) == 5 and admission._value == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_cancel_before_media_admission(
+    waiting: bool, image_llm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Payload(bytearray):
+        pass
+
+    model, _ = image_llm
+    llm = _ImageLlm(model.input_processor, model._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test", max_media_preparations=1)
+    admission = server._media_admission
+    if waiting:
+        await admission.acquire()
+    reached = asyncio.Event()
+    buffers = []
+    budgets = []
+
+    async def fetch(loader: media_io.ImageMediaIO, url: str) -> bytearray:
+        budgets.append(loader._decoded_memory_reserver.__self__)
+        if not waiting:
+            reached.set()
+            await asyncio.Event().wait()
+        data = Payload(b"image")
+        buffers.append(weakref.ref(data))
+        return data
+
+    acquire = admission.acquire
+
+    async def wait_for_slot() -> bool:
+        assert waiting
+        reached.set()
+        return await acquire()
+
+    monkeypatch.setattr(media_io.ImageMediaIO, "_fetch_request_bytes", fetch)
+    monkeypatch.setattr(admission, "acquire", wait_for_slot)
+    task = asyncio.create_task(_serve_image(server, 0))
+    await asyncio.wait_for(reached.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert admission.locked() == waiting
+    if waiting:
+        admission.release()
+    assert not admission._waiters
+    (budget,) = budgets
+    assert budget._used == budget._reserved_retained == budget._retained == 0
+    assert len(buffers) == int(waiting)
+    assert all(ref() is None for ref in buffers)

@@ -84,8 +84,9 @@ class OpenEngineEncoderServicer(openengine_pb2_grpc.EncoderServicer):
 
 
 async def _prepare(owner, request, sampling, local_request):
-    prepared = _prepare_input_from_request(request, owner._llm, owner._media_capabilities)
-    await owner._media_admission.acquire()
+    prepared = _prepare_input_from_request(
+        request, owner._llm, owner._media_capabilities, policy=owner._media_policy
+    )
     lease = _PreparationLease(owner._media_admission)
     try:
         expands_ids = getattr(owner._llm.input_processor, "supports_token_id_mm_expansion", False)
@@ -99,7 +100,7 @@ async def _prepare(owner, request, sampling, local_request):
             owner._llm,
         )
         with BaseMediaIO.use_executor(owner._media_executor, on_submit=lease.track):
-            inputs = await _load_prepared_input(prepared, owner._llm)
+            inputs = await _load_prepared_input(prepared, owner._llm, lease.acquire)
         if ids is not None and isinstance(prepared.inputs, str) and expands_ids:
             assert isinstance(inputs, dict)
             inputs.pop("prompt")
@@ -188,8 +189,8 @@ async def encode(
             or (reservation is not None and reservation.aborted)
         ):
             await context.abort(grpc.StatusCode.CANCELLED, "Encode aborted before publication")
-        await owner._media_admission.acquire()
         lease = _PreparationLease(owner._media_admission)
+        await lease.acquire()
         publication = _PreprocessingWork(partial(_discard_publication, owner))
         is_published = False
         try:
