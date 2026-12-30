@@ -152,7 +152,7 @@ def _forward(
 
 
 @torch.inference_mode()
-def test_projection_boundary_preserves_fusion_and_lora_backend_lowm_fallback(
+def test_projection_boundary_checks_fusion_and_layout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(_DISABLE, raising=False)
@@ -177,13 +177,6 @@ def test_projection_boundary_preserves_fusion_and_lora_backend_lowm_fallback(
     module.o_proj = _projection(5120, 6144)
     module.mapping = Mapping(world_size=2, tp_size=2)
     assert isinstance(_forward(module, x, gate), torch.Tensor)
-    module.mapping = Mapping()
-    torch.testing.assert_close(_forward(module, x, gate, has_lora=True), expected, atol=0, rtol=0)
-    module.o_proj.use_cute_dsl_blockscaling_mm = True
-    torch.testing.assert_close(_forward(module, x, gate), expected, atol=0, rtol=0)
-    module.o_proj.use_cute_dsl_blockscaling_mm = False
-    module.o_proj.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=2048)
-    torch.testing.assert_close(_forward(module, x, gate), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("heads,kv_heads,hidden", [(24, 4, 5120), (16, 2, 4096)])
@@ -219,20 +212,35 @@ def test_attention_forward_passes_block_quant_to_output_projection(
     assert torch.equal(scales, expected_sf)
 
 
+@pytest.mark.parametrize("reason", ["lora", "cute_dsl", "low_m", "capture"])
 @torch.inference_mode()
-def test_projection_boundary_cuda_graph_keeps_native_gate() -> None:
+def test_projection_boundary_keeps_native_gate(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    monkeypatch.delenv(_DISABLE, raising=False)
     x = torch.randn((1025, 6144), device="cuda", dtype=torch.bfloat16)
     gate = torch.randn((1025, 24, 256), device="cuda", dtype=torch.bfloat16)
     module = _attention(x)
-    expected = _forward(module, x, gate, has_lora=True)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        captured = _forward(module, x, gate)
-    assert isinstance(captured, torch.Tensor) and captured.dtype == torch.bfloat16
-    graph.replay()
-    torch.cuda.synchronize()
-    torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+    expected = x.clone()
+    fused_sigmoid_mul_inplace(expected, gate)
+
+    if reason == "cute_dsl":
+        module.o_proj.use_cute_dsl_blockscaling_mm = True
+    elif reason == "low_m":
+        module.o_proj.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=2048)
+
+    if reason == "capture":
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = _forward(module, x, gate)
+        graph.replay()
+        torch.cuda.synchronize()
+    else:
+        actual = _forward(module, x, gate, has_lora=reason == "lora")
+
+    assert isinstance(actual, torch.Tensor) and actual.dtype == torch.bfloat16
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def _inputs(rows: int, stride: int = 16384) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
