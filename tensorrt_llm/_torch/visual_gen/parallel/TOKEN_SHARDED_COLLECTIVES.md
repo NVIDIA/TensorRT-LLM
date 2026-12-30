@@ -53,6 +53,7 @@ Do not infer complete-model parity from exact gather comparisons alone.
 Prepare eligible workspaces and warm kernels before CUDA graph capture.
 Reserve storage for the largest intended captured shape.
 Gather and reduce-scatter use separate pools, and captured addresses must remain stable.
+Stream changes wait for the previous compute stream before eager scratch reuse and graph replay input copies.
 After capture, shapes beyond reserved capacity use NCCL instead of growing those pools.
 An ordinary NCCL capture error must retain its original exception when no CE work is outstanding.
 

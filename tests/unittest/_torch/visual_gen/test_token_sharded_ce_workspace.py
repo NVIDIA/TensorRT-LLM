@@ -310,6 +310,121 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     return tp, state
 
 
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_workspace_handoff_precedes_slot_reset_and_graph_input_copy(
+    monkeypatch: pytest.MonkeyPatch, protocol: str
+) -> None:
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+
+    workspace, ce = _workspace()
+    tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    workspace.device = torch.device("cuda", 0)
+    streams = [SimpleNamespace(name=i, wait_stream=lambda previous: None) for i in range(2)]
+    current = streams[0]
+
+    def current_stream(device: torch.device) -> object:
+        assert device == workspace.device
+        return current
+
+    def wait_stream(previous: object) -> None:
+        ce.events.append(("handoff", previous, state._counter))
+
+    for stream in streams:
+        stream.wait_stream = wait_stream
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    state.begin_forward()
+    with workspace.boundary(state.next_slot()):
+        workspace.open(0, [])
+    assert workspace._last_stream is streams[0]
+    ce.events.clear()
+
+    current = streams[1]
+    state.begin_forward()
+    assert ce.events == [("handoff", streams[0], 1)]
+    assert state._counter == 0
+    with workspace.boundary(state.next_slot()):
+        workspace.open(0, [])
+    assert len([event for event in ce.events if event[0] == "handoff"]) == 1
+
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    forward = runner.wrap(
+        lambda x: pytest.fail("expected a cached graph"), replay_guard=tp.graph_replay
+    )
+    tensor, static = torch.ones(4), torch.zeros(4)
+    key = runner.get_graph_key(tensor)
+    runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))
+    runner.static_inputs[key] = ([static], {})
+    runner.graph_outputs[key] = static
+    copy = static.copy_
+
+    def copy_input(source: torch.Tensor) -> torch.Tensor:
+        ce.events.append("copy")
+        return copy(source)
+
+    monkeypatch.setattr(static, "copy_", copy_input)
+    ce.events.clear()
+    current = streams[0]
+    assert forward(tensor) is static
+    assert ce.events == [("handoff", streams[1], 1), "copy", "replay"]
+    assert torch.equal(static, tensor)
+    ce.events.clear()
+    forward(tensor)
+    assert ce.events == ["copy", "replay"]  # No wait on the same stream.
+    ce.events.clear()
+    current = streams[1]
+    state.begin_forward()
+    assert ce.events == [("handoff", streams[0], 1)]
+    assert workspace._last_stream is streams[1]
+    tp.close()
+
+
+@pytest.mark.parametrize("failure_at", ["current_stream", "wait_stream"])
+def test_workspace_stream_handoff_failure_is_fatal(
+    monkeypatch: pytest.MonkeyPatch, failure_at: str
+) -> None:
+    workspace, ce = _workspace()
+    workspace.device = torch.device("cuda", 0)
+    previous = object()
+    monkeypatch.setattr(workspace, "_last_stream", previous)
+
+    def fail(*_args: object) -> None:
+        raise RuntimeError("injected stream handoff failure")
+
+    current = SimpleNamespace(wait_stream=fail)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        fail if failure_at == "current_stream" else lambda device: current,
+    )
+    with pytest.raises(ws.CeRestartRequiredError, match="stream handoff failed"):
+        with workspace.graph_replay():
+            pytest.fail("graph input copies must not start after a failed handoff")
+    assert workspace._last_stream is previous
+    assert not workspace._replay_pending and workspace._replays == 0
+    assert not ce.events
+    with pytest.raises(ws.CeRestartRequiredError, match="stream handoff failed"):
+        workspace.require_ready()
+
+
+def test_workspace_capture_preserves_last_eager_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace, _ = _workspace()
+    workspace.device = torch.device("cuda", 0)
+    previous = object()
+    monkeypatch.setattr(workspace, "_last_stream", previous)
+    monkeypatch.setattr(ws, "_is_capturing", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device: pytest.fail("capture must not change stream ownership"),
+    )
+    with workspace.boundary(0):
+        workspace.open(0, [])
+    assert workspace._captured and workspace._last_stream is previous
+
+
 def test_pipeline_visits_shared_workspaces_once(monkeypatch: pytest.MonkeyPatch):
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
     from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, token_sharded_ce_workspaces

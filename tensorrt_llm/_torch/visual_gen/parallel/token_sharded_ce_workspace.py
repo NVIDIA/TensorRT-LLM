@@ -56,7 +56,7 @@ class _WorkspaceState(NamedTuple):
 class CeWorkspace:
     """Own layout views and graph-safe capacity for one shared transport.
 
-    Slots select payload storage; boundaries are serialized on the compute stream. The
+    Slots select payload storage; stream handoffs serialize reuse across compute streams. The
     transport owns copy streams, ready flags, completion fencing and interrupted recovery.
     Normal boundaries and graph replays check local readiness. Request entry, pool
     allocation, and shutdown agree on workspace state over Gloo. All TP ranks must enter
@@ -93,6 +93,7 @@ class CeWorkspace:
         self.ce_use_count = 0
         self._replay_pending = False
         self._boundary: AbstractContextManager[None] | None = None
+        self._last_stream: torch.cuda.Stream | None = None
         self._owns_control_group = (
             control_group is None and dist.get_backend(self.pool.group) != "gloo"
         )
@@ -309,7 +310,7 @@ class CeWorkspace:
             raise RuntimeError("CE workspace is closed.")
 
     def require_ready(self) -> None:
-        """Check that this rank can start a boundary or submit a graph."""
+        """Check readiness and order scratch reuse before a boundary or graph input copy."""
         self.require_usable()
         if any(self._in_flight):
             raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
@@ -319,6 +320,18 @@ class CeWorkspace:
             if _is_capturing():
                 raise RuntimeError("Recover CE eagerly before capturing another boundary.")
             self._fail_group("CE workspace was reused before collective recovery")
+        if self.device.type == "cuda" and not _is_capturing():
+            self._handoff_stream()
+
+    def _handoff_stream(self) -> None:
+        """Order shared scratch reuse after the previous compute stream."""
+        try:
+            compute = torch.cuda.current_stream(self.device)
+            if self._last_stream is not None and compute != self._last_stream:
+                compute.wait_stream(self._last_stream)
+        except RuntimeError as exc:
+            self._fail_group(f"CE workspace stream handoff failed: {exc}")
+        self._last_stream = compute
 
     @torch.inference_mode(False)
     def drain(self) -> None:

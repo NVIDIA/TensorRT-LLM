@@ -2170,6 +2170,88 @@ def _logic_compile_fullgraph_ce_rs(rank, world_size, device):
     tp.close()
 
 
+def _logic_ce_stream_handoff(rank: int, world_size: int, device: torch.device) -> None:
+    """Order consecutive eager forwards and cached graph input copies across two streams."""
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
+
+    d, b, s = 256, 1, 1024
+    tp, col, row = _fp8_rs_chain_parts(rank, world_size, device, d)
+    chain = _make_rs_chain(tp, col, row)
+    tp.begin(b, s)
+    _check_rs_modes(tp, device)
+    inputs = [_fp8_chain_inputs(tp, b, s, d, device)]
+    for scale in (0.5, 0.75, 1.25, 1.5):
+        inputs.append(tuple(tensor * scale for tensor in inputs[0]))
+    references = []
+    for args in inputs:
+        tp.begin(b, s)
+        references.append(tuple(tensor.clone() for tensor in chain(*args)))
+    static_args = [tensor.clone() for tensor in inputs[0]]
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = chain(*static_args)
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    forward = runner.wrap(chain, replay_guard=tp.graph_replay)
+    key = runner.get_graph_key(*static_args)
+    runner.graphs[key] = graph
+    runner.static_inputs[key] = (static_args, {})
+    runner.graph_outputs[key] = static_out
+    streams = [torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)]
+    torch.cuda.synchronize(device)
+    assert tp._ce_state is not None and tp._rs_state is not None
+    gather, reduce_scatter = tp._ce_state.transport, tp._rs_state.transport
+    assert gather is not None and reduce_scatter is not None
+    workspaces = [gather, reduce_scatter]
+    before = [workspace.ce_use_count for workspace in workspaces]
+    handoffs = []
+    wait_stream = torch.cuda.Stream.wait_stream
+
+    def observe_wait(current: torch.cuda.Stream, previous: torch.cuda.Stream) -> None:
+        if current in streams and previous in streams and current != previous:
+            handoffs.append((current, previous))
+        wait_stream(current, previous)
+
+    outputs = []
+    with patch.object(torch.cuda.Stream, "wait_stream", observe_wait):
+        for index, args in enumerate(inputs):
+            with torch.cuda.stream(streams[index % 2]):
+                if index in (2, 3):
+                    result = forward(*args)
+                else:
+                    tp.begin(b, s)
+                    result = chain(*args)
+                outputs.append(tuple(tensor.clone() for tensor in result))
+    # Synchronize only after submitting every forward and replay on alternating streams.
+    torch.cuda.synchronize(device)
+    expected = [
+        (streams[index % 2], streams[(index - 1) % 2])
+        for index in range(1, len(inputs))
+        for _ in workspaces
+    ]
+    _check(handoffs == expected, "missing CE scratch handoff between compute streams", device)
+    for index, (actual, reference) in enumerate(zip(outputs, references)):
+        _check(
+            all(torch.equal(a, r) for a, r in zip(actual, reference)),
+            f"cross-stream eager/graph output differs at forward {index}",
+            device,
+        )
+    _check(
+        all(
+            workspace.ce_use_count == count + len(inputs)
+            for workspace, count in zip(workspaces, before)
+        ),
+        "cross-stream test must execute both CE transports on every forward",
+        device,
+    )
+    runner.clear()
+    del graph, static_out
+    tp.close()
+
+
 def _logic_cuda_graph_ce_rs(rank, world_size, device):
     """CUDA-graph capture + replay of a gather + reduce-scatter chain with both copy-engine
     modes on: begin() reserves both pools eagerly, two eager boundaries precede the capture (the
@@ -2983,6 +3065,8 @@ def test_fp8_ce_reduce_scatter_nccl(world_size):
     chain at world sizes 2 and 4."""
     _requires_sm100f()
     checks = _RS_CHECKS + (_RS_GRAPH_CHECKS if world_size in (2, 4) else ())
+    if world_size == 2:
+        checks += (_logic_ce_stream_handoff,)
     _run(world_size, _checks(*checks), "nccl")
 
 
