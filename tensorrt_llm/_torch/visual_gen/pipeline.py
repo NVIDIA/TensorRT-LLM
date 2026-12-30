@@ -357,6 +357,9 @@ if TYPE_CHECKING:
 class CfgParallelError(RuntimeError):
     """A CFG rank may have left a collective unmatched."""
 
+    # The worker must exit, but the client still needs the original request failure.
+    request_failure: Optional[Tuple[str, Optional[str]]] = None
+
 
 @contextlib.contextmanager
 def _cfg_step() -> Iterator[None]:

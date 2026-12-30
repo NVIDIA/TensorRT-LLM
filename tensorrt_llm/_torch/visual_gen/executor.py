@@ -118,39 +118,58 @@ def _request_completion_rendezvous(
                 "Could not create the request status group. Restart the process group."
             ) from e
 
-    def agree(failed: bool, *, fatal: bool = False) -> None:
+    def agree(exc: Optional[Exception] = None) -> None:
         # A prepared auto plan can still take NCCL for this request. A peer
         # failure retires the group only if CE began or a rank is already fatal.
         ce_used = getattr(executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
-        status = torch.tensor([int(failed), int(ce_used or fatal)], dtype=torch.int32, device="cpu")
+        fatal = isinstance(exc, _FATAL_WORKER_ERRORS)
+        # Select the lowest failing CFG rank in the existing request collective.
+        source = world_size - executor.rank if isinstance(exc, CfgParallelError) else 0
+        status = torch.tensor(
+            [int(exc is not None), int(ce_used or fatal), source], dtype=torch.int32, device="cpu"
+        )
+        failure = None
+        if isinstance(exc, CfgParallelError):
+            cause = exc.__cause__ or exc
+            failure = (str(cause), executor.pipeline.classify_request_failure(cause))
         try:
-            if failed:
+            if exc is not None:
                 dist.set_timeout(timedelta(seconds=REQUEST_FAILURE_TIMEOUT), group)
             try:
-                dist.all_reduce(status, group=group)
+                dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
+                failed, retire, source = status.tolist()
+                if source:
+                    if exc is None:
+                        dist.set_timeout(timedelta(seconds=REQUEST_FAILURE_TIMEOUT), group)
+                    payload = [failure]
+                    dist.broadcast_object_list(payload, src=world_size - source, group=group)
+                    failure = payload[0]
             finally:
-                if failed:
+                if exc is not None or source:
                     dist.set_timeout(default_pg_timeout, group)
         except Exception as e:
-            raise group_error(
-                "Request completion agreement failed. Restart the process group."
-            ) from e
-        failed_ranks, retire = status.tolist()
-        if failed_ranks:
-            if retire:
-                raise group_error(
-                    "Request failed on this or another rank. Restart the process group."
-                )
-            if not failed:
-                raise RuntimeError("Request failed on another rank")
+            message = "Request completion agreement failed. Restart the process group."
+            if failure is not None:
+                error = CfgParallelError(message)
+                error.request_failure = failure
+                raise error from e
+            raise group_error(message) from e
+        if source:
+            error = CfgParallelError("CFG denoising failed. Restart the process group.")
+            error.request_failure = failure
+            raise error
+        if failed and retire:
+            raise group_error("Request failed on this or another rank. Restart the process group.")
+        if failed and exc is None:
+            raise RuntimeError("Request failed on another rank")
 
     try:
         yield
     except Exception as exc:
-        agree(failed=True, fatal=isinstance(exc, _FATAL_WORKER_ERRORS))
+        agree(exc)
         raise
     else:
-        agree(failed=False)
+        agree()
 
 
 # Default cap on the size of the iteration-stats snapshot buffer used by the
@@ -1189,12 +1208,18 @@ class DiffusionExecutor:
             logger.error(f"Worker {self.device_id}: Error: {e}")
             logger.error(traceback.format_exc())
             if self.rank == 0:
+                failure = (
+                    original_error.request_failure
+                    if isinstance(original_error, CfgParallelError)
+                    else None
+                )
+                message, error_type = failure or (str(e), self.pipeline.classify_request_failure(e))
                 for request_id in pending_request_ids:
                     self.response_queue.put(
                         DiffusionResponse(
                             request_id=request_id,
-                            error_msg=str(e),
-                            error_type=self.pipeline.classify_request_failure(e),
+                            error_msg=message,
+                            error_type=error_type,
                         )
                     )
             if isinstance(e, _FATAL_WORKER_ERRORS):

@@ -33,6 +33,7 @@ from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, CfgParallelError
+from tensorrt_llm._torch.visual_gen.utils import classify_worker_error
 
 pytestmark = pytest.mark.cpu_only
 
@@ -87,17 +88,26 @@ def test_request_waits_for_peer_completion_before_publishing(
         group_creations.append(kwargs)
         return status_group
 
-    def all_reduce(status: torch.Tensor, *, group: object) -> None:
+    def all_reduce(status: torch.Tensor, *, op: object, group: object) -> None:
         assert group is status_group
-        assert status.shape == (2,)
+        assert op == dist.ReduceOp.MAX
+        assert status.shape == (3,)
         if threading.current_thread().name == "rank0":
             rank_zero_waiting.set()
         with status_lock:
             statuses[threading.current_thread().name] = status.clone()
         barrier.wait(timeout=10)
-        status.copy_(torch.stack(list(statuses.values())).sum(dim=0))
+        status.copy_(torch.stack(list(statuses.values())).amax(dim=0))
         barrier.wait(timeout=10)
 
+    def broadcast(payload, *, src, group):
+        assert cfg and group is status_group and src == 1
+        if threading.current_thread().name == "rank1":
+            assert payload == [("CFG branch ran out of memory", "capacity")]
+        else:
+            payload[0] = ("CFG branch ran out of memory", "capacity")
+
+    monkeypatch.setattr(executor_module.dist, "broadcast_object_list", broadcast)
     monkeypatch.setattr(executor_module.dist, "new_group", new_group)
     monkeypatch.setattr(executor_module.dist, "all_reduce", all_reduce)
     monkeypatch.setattr(
@@ -128,7 +138,7 @@ def test_request_waits_for_peer_completion_before_publishing(
             prepare_request=lambda _: None,
             request_warmup_cache_key=lambda _: (None,),
             _warmed_up_shapes=set(),
-            classify_request_failure=lambda _: "server",
+            classify_request_failure=classify_worker_error if cfg else lambda _: "server",
         )
 
         def run_inference(_: object) -> SimpleNamespace:
@@ -190,24 +200,26 @@ def test_request_waits_for_peer_completion_before_publishing(
     assert all(call["backend"] == "gloo" for call in group_creations)
     assert all(call["timeout"] == executor_module.default_pg_timeout for call in group_creations)
     ce_used = int(failure_stage in ("none", "after_ce"))
-    assert statuses["rank0"].tolist() == [0, ce_used]
+    assert statuses["rank0"].tolist() == [0, ce_used, 0]
     retire = int(ce_used or failure_stage == "before_ce_fatal" or cfg)
-    assert statuses["rank1"].tolist() == [int(failure_stage != "none"), retire]
+    assert statuses["rank1"].tolist() == [int(failure_stage != "none"), retire, int(cfg)]
     response = executors[0].response_queue.get_nowait()
     assert executors[0].response_queue.empty()
     if failure_stage != "none":
         assert handoff_released.is_set()
-        assert set_timeouts == [
-            (timedelta(seconds=executor_module.REQUEST_FAILURE_TIMEOUT), status_group),
-            (executor_module.default_pg_timeout, status_group),
-        ]
+        timeout = (timedelta(seconds=executor_module.REQUEST_FAILURE_TIMEOUT), status_group)
+        reset = (executor_module.default_pg_timeout, status_group)
+        assert set_timeouts.count(timeout) == set_timeouts.count(reset) == (2 if cfg else 1)
         assert response.output is None
-        assert "another rank" in response.error_msg
         if cfg:
+            assert response.error_type == "capacity"
+            assert response.error_msg == "CFG branch ran out of memory"
             assert all(isinstance(errors[rank], CfgParallelError) for rank in (0, 1))
         elif failure_stage in ("after_ce", "before_ce_fatal"):
+            assert "another rank" in response.error_msg
             assert all(isinstance(errors[rank], CeTransportUnrecoverableError) for rank in (0, 1))
         else:
+            assert "another rank" in response.error_msg
             assert errors == {}
             assert response.error_type == "server"
     else:
@@ -288,6 +300,21 @@ def _run_gloo_request_recovery_rank(rank: int, rendezvous_file: str) -> None:
         # worker loop even though the peer cannot reach request completion.
         executor.pipeline._ulysses_ce_context = None
         executor.visual_gen_args = SimpleNamespace(parallel_config=SimpleNamespace(cfg_size=2))
+        executor.pipeline.classify_request_failure = classify_worker_error
+
+        # Both hosts finish. The failing branch can be local or remote to the client.
+        for failed_rank in (0, 1):
+            executor.pipeline.run_inference = (
+                (lambda _: _run_cfg_step(1)) if rank == failed_rank else run_inference
+            )
+            with pytest.raises(CfgParallelError):
+                executor.process_request(
+                    SimpleNamespace(request_id=3, batch_info=None, params=SimpleNamespace())
+                )
+            if rank == 0:
+                response = executor.response_queue.get_nowait()
+                assert response.error_type == "capacity"
+                assert response.error_msg == "CFG branch ran out of memory"
 
         executor.pipeline.run_inference = lambda _: _run_cfg_step(rank)
         with pytest.MonkeyPatch.context() as patch:
