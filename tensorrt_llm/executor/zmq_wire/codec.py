@@ -64,6 +64,8 @@ from .tensor_handles import (
     is_local_tensor_handle,
     release_external_tensor_handle,
     request_tensor_handles,
+    tensor_export_key,
+    validate_cpu_exports,
 )
 from .transport import StrictProtoWireError, UnsupportedCallableError
 
@@ -1644,21 +1646,27 @@ def _encode_legacy_multimodal_inputs(
             and ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj))
         )
 
-    def _restore_cpu_handles(handles: list[tuple[dict[str, object], object]]) -> None:
+    # Each group owns one increment, including dictionaries restored by value.
+    cpu_groups: dict[tuple, dict[int, dict]] = {}
+    restorable_cpu_handles: list[tuple[list[tuple[dict, dict]], object]] = []
+
+    def _restore_cpu_handles() -> None:
+        handles = restorable_cpu_handles
         if not handles:
             return
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
         failed_exc: Exception | None = None
-        for orig_dict, tensor in reversed(handles):
+        for aliases, tensor in reversed(handles):
             try:
                 rebuilt_dict = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
             except Exception as exc:
                 if failed_exc is None:
                     failed_exc = exc
                 continue
-            orig_dict.clear()
-            orig_dict.update(rebuilt_dict)
+            for orig_dict, properties in aliases:
+                orig_dict.update(rebuilt_dict)
+                orig_dict.update(properties)
         handles.clear()
         if failed_exc is not None:
             err = StrictProtoWireError(
@@ -1667,7 +1675,6 @@ def _encode_legacy_multimodal_inputs(
             err._unrecoverable_export = True
             raise err from failed_exc
 
-    restorable_cpu_handles: list[tuple[dict[str, object], object]] = []
     resolved_handles: dict[int, object] = {}
 
     def _resolve_shared_tensor_dict(obj: object) -> object:
@@ -1687,6 +1694,18 @@ def _encode_legacy_multimodal_inputs(
         is_cpu = method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU and isinstance(
             obj, dict
         )
+        aliases = []
+        if is_cpu:
+            for alias in cpu_groups[tensor_export_key(obj)].values():
+                properties = {
+                    k: alias[k] for k in ("host_id", "expires_at_unix_ms", "metadata") if k in alias
+                }
+                if "metadata" in properties and "trtllm_export_id" in properties["metadata"]:
+                    layout = dict(properties.pop("metadata"))
+                    layout.pop("trtllm_export_id")
+                    if layout:
+                        properties["metadata"] = layout
+                aliases.append((alias, properties))
         consumed_cpu = False
         try:
             container = SharedTensorContainer.from_dict(dict(obj))
@@ -1694,7 +1713,8 @@ def _encode_legacy_multimodal_inputs(
                 # from_dict() has consumed the one-shot CPU handle; clear in place so error
                 # cleanup cannot double-release it if get_local_view() fails.
                 consumed_cpu = True
-                obj.clear()
+                for alias, _ in aliases:
+                    alias.clear()
             tensor = container.get_local_view()
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             err = StrictProtoWireError(
@@ -1705,7 +1725,9 @@ def _encode_legacy_multimodal_inputs(
             raise err from exc
         resolved_handles[obj_id] = tensor
         if is_cpu:
-            restorable_cpu_handles.append((obj, tensor))
+            for alias, _ in aliases:
+                resolved_handles[id(alias)] = tensor
+            restorable_cpu_handles.append((aliases, tensor))
         return tensor
 
     def _validate_shared_tensor_dict(path: str, obj: object) -> None:
@@ -1717,6 +1739,16 @@ def _encode_legacy_multimodal_inputs(
         from tensorrt_llm._torch.shared_tensor.shared_tensor import (
             _SharedTensorRebuildMethodRegistry,
         )
+
+        if obj.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_CPU:
+            if not isinstance(obj, dict):
+                raise TypeError("Legacy CPU rollback requires mutable handle dictionaries")
+            group = cpu_groups.setdefault(tensor_export_key(obj), {})
+            if group and id(obj) not in group:
+                original = next(iter(group.values()))
+                if original != obj or tensor_export_key(obj)[0] == "untagged_cpu":
+                    raise ValueError("Conflicting or untagged CPU export copies")
+            group[id(obj)] = obj
 
         # CUDA IPC handles exported by this process cannot be reopened via get_local_view() in
         # the exporting process (cuIpcOpenEventHandle returns CUDA_ERROR_INVALID_CONTEXT). Reject
@@ -1845,7 +1877,7 @@ def _encode_legacy_multimodal_inputs(
             )
 
     _validate_model_inputs("", mm_data)
-    _record_encode_rollback(lambda: _restore_cpu_handles(restorable_cpu_handles))
+    _record_encode_rollback(_restore_cpu_handles)
     _flatten_model_inputs("", mm_data)
 
 
@@ -2148,6 +2180,32 @@ def _encode_multimodal(
     return msg
 
 
+def _index_cpu_exports(mm: pb.request_pb2.MultimodalInput) -> None:
+    """Give all copies of a CPU export one request index, including prebuilt fields."""
+    handles = list(external_tensor_handles_in(mm))
+    validate_cpu_exports(handles)
+    used = {h.request_export_index for h in handles if h.HasField("request_export_index")}
+    next_index = 0
+    indexed = {}
+    for handle in handles:
+        key = tensor_export_key(handle)
+        if key[0] != "cpu":
+            continue
+        if key in indexed:
+            original = indexed[key]
+            handle.request_export_index = original.request_export_index
+            handle.inferred_host_id = original.inferred_host_id
+            if handle != original:
+                raise ValueError("Conflicting descriptors for the same CPU export")
+        else:
+            if not handle.HasField("request_export_index"):
+                while next_index in used:
+                    next_index += 1
+                handle.request_export_index = next_index
+                next_index += 1
+            indexed[key] = handle
+
+
 def multimodal_requires_v1_3(mm: pb.request_pb2.MultimodalInput) -> bool:
     """Whether a peer before v1.3 would drop any multimodal request data."""
     return (
@@ -2273,6 +2331,8 @@ def _encode_requests_into(
                 raise ValueError(f"Duplicate handle {handle} within SubmitBatch")
             seen_handles.add(handle)
             batch.requests.append(req)
+            if req.HasField("mm"):
+                _index_cpu_exports(batch.requests[-1].mm)
             continue
 
         handle = getattr(req, "id", None)
@@ -2382,12 +2442,13 @@ def _encode_requests_into(
         encoded_handles: dict[int, pb.common_pb2.ExternalTensorHandle] = {}
         mm_params = getattr(req, "multimodal_params", None)
         pre_encoded_handles: list[object] = list(request_tensor_handles(req))
-        if isinstance(mm_params, pb.request_pb2.MultimodalInput):
-            pre_encoded_handles.extend(external_tensor_handles_in(mm_params))
-        elif mm_params is not None and not isinstance(mm_params, Mapping):
+        if mm_params is not None and not isinstance(
+            mm_params, (Mapping, pb.request_pb2.MultimodalInput)
+        ):
             pre_encoded_handles.extend(
                 _collect_external_tensor_handles(getattr(mm_params, "embeddings", None))
             )
+        validate_cpu_exports(pre_encoded_handles)
         used_indices: set[int] = {
             int(existing.request_export_index)
             for existing in pre_encoded_handles
@@ -2440,6 +2501,8 @@ def _encode_requests_into(
             disagg_codec.encode_request_multimodal(
                 dp, pb_req.mm, legacy_handoff=handoff, encode_handle=encode_handle
             )
+        if pre_encoded_handles and not legacy_multimodal:
+            _index_cpu_exports(pb_req.mm)
 
 
 # ============================================================================
@@ -2756,13 +2819,28 @@ def decode_request_proto(
         raise ValueError("Request missing required handle")
 
     decoded_handles: dict[int, tuple[pb.common_pb2.ExternalTensorHandle, dict]] = {}
+    cpu_handles: dict[tuple, dict] = {}
+
+    def decode_export(value: pb.common_pb2.ExternalTensorHandle) -> dict:
+        descriptor = decode_external_tensor_handle(value)
+        key = tensor_export_key(value)
+        if key[0] == "cpu":
+            original = cpu_handles.setdefault(key, descriptor)
+            if descriptor != original:
+                raise ValueError("Conflicting descriptors for the same CPU export")
+            return original
+        if key[0] == "untagged_cpu":
+            if key in cpu_handles:
+                raise ValueError("CPU export copies require trtllm_export_id")
+            cpu_handles[key] = descriptor
+        return descriptor
 
     def decode_handle(value: pb.common_pb2.ExternalTensorHandle) -> dict:
         if not value.HasField("request_export_index"):
-            return decode_external_tensor_handle(value)
+            return decode_export(value)
         index = value.request_export_index
         if index not in decoded_handles:
-            decoded_handles[index] = (value, decode_external_tensor_handle(value))
+            decoded_handles[index] = (value, decode_export(value))
         original, descriptor = decoded_handles[index]
         if value != original:
             raise ValueError("Conflicting descriptors for the same request export index")

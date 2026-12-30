@@ -10,9 +10,10 @@ import math
 import os
 import socket
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from uuid import UUID
 
+from tensorrt_llm._tensor_export import cpu_export_id, native_export_key
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1.wire_codec import DTYPE_INFO
 from tensorrt_llm.logger import logger
@@ -344,7 +345,7 @@ def encode_external_tensor_handle(
             desc.device_uuid = _text(value["device_uuid"], "device_uuid")
         _set_storage_metadata(msg, value, "dtype")
     elif method == _CPU:
-        _check_fields(value, _CPU_FIELDS, "expires_at_unix_ms", "host_id")
+        _check_fields(value, _CPU_FIELDS, "expires_at_unix_ms", "host_id", "trtllm_export_id")
         desc = msg.shm_or_blob.torch_shm
         desc.manager_handle = _from_base64(value["manager_handle"], "manager_handle")
         desc.storage_handle = _from_base64(value["storage_handle"], "storage_handle")
@@ -388,6 +389,13 @@ def encode_external_tensor_handle(
             msg.inferred_host_id = True
     if not for_release and "metadata" in value:
         _encode_properties(msg.metadata, value["metadata"])
+    if method == _CPU:
+        # v1.3+ already carries this reserved property. Keep it separate from
+        # layout in native dictionaries, including the release-only path.
+        if "trtllm_export_id" in value and not for_release:
+            _text(value["trtllm_export_id"], "trtllm_export_id")
+        if export_id := cpu_export_id(value):
+            msg.metadata.values["trtllm_export_id"].text = export_id
     _validate_handle(msg, for_release=for_release)
     return msg
 
@@ -443,6 +451,12 @@ def decode_external_tensor_handle(
             result["device_uuid"] = desc.device_uuid
     elif transport == "shm_or_blob" and msg.shm_or_blob.HasField("torch_shm"):
         desc = msg.shm_or_blob.torch_shm
+        if export_id := _wire_cpu_export_id(msg):
+            result["trtllm_export_id"] = export_id
+            if "metadata" in result:
+                result["metadata"].pop("trtllm_export_id", None)
+                if not result["metadata"]:
+                    del result["metadata"]
         result.update(
             method_key=_CPU,
             tensor_size=list(msg.shape),
@@ -481,6 +495,57 @@ def decode_external_tensor_handle(
     if desc.HasField("host_id"):
         result["host_id"] = desc.host_id
     return result
+
+
+def _wire_cpu_export_id(handle: pb.common_pb2.ExternalTensorHandle) -> str | None:
+    entry = handle.metadata.values.get("trtllm_export_id")
+    return entry.text if entry is not None and entry.text else None
+
+
+def tensor_export_key(handle: object) -> tuple:
+    """Identify a typed or native export without opening or validating storage."""
+    if isinstance(handle, pb.common_pb2.ExternalTensorHandle):
+        if handle.shm_or_blob.HasField("torch_shm"):
+            if export_id := _wire_cpu_export_id(handle):
+                return ("cpu", export_id)
+            desc = handle.shm_or_blob.torch_shm
+            return (
+                "untagged_cpu",
+                _to_base64(desc.manager_handle),
+                _to_base64(desc.storage_handle),
+            )
+        if handle.HasField("cuda_ipc"):
+            # Match native_export_key even when a prebuilt frame has its own index.
+            cuda = handle.cuda_ipc
+            return (
+                "cuda",
+                _to_base64(cuda.storage_handle),
+                _to_base64(cuda.ref_counter_handle),
+                cuda.ref_counter_offset,
+            )
+        if handle.HasField("request_export_index"):
+            return ("index", handle.request_export_index)
+    return native_export_key(handle)
+
+
+def validate_cpu_exports(handles: Iterable[object]) -> None:
+    """Reject ambiguous legacy copies before ownership can pass to another process.
+
+    Storage identifies an ambiguity, never a second increment. Old senders can
+    express aliases with a shared dictionary or a single request export index.
+    """
+    legacy = {}
+    for handle in handles:
+        key = tensor_export_key(handle)
+        if key[0] != "untagged_cpu":
+            continue
+        alias = ("object", id(handle))
+        if isinstance(handle, pb.common_pb2.ExternalTensorHandle) and handle.HasField(
+            "request_export_index"
+        ):
+            alias = ("index", handle.request_export_index)
+        if legacy.setdefault(key, alias) != alias:
+            raise ValueError("CPU export copies require trtllm_export_id")
 
 
 def is_external_tensor_handle(value: object) -> bool:
@@ -537,7 +602,11 @@ def iter_verified_tensor_handles(*roots: object) -> Iterator[VerifiedTensorHandl
 def request_tensor_handles(request: object) -> Iterator[object]:
     mm = getattr(request, "multimodal_params", None)
     dp = getattr(request, "disaggregated_params", None)
-    return _collect_external_tensor_handles(
+    if isinstance(mm, pb.request_pb2.MultimodalInput):
+        from .codec import external_tensor_handles_in
+
+        yield from external_tensor_handles_in(mm)
+    yield from _collect_external_tensor_handles(
         mm.get("multimodal_data")
         if isinstance(mm, Mapping)
         else getattr(mm, "multimodal_data", None),
@@ -549,7 +618,7 @@ def request_tensor_handles(request: object) -> Iterator[object]:
 
 
 def result_tensor_handles(result: object) -> Iterator[object]:
-    return _collect_external_tensor_handles(
+    yield from _collect_external_tensor_handles(
         getattr(result, "mm_embedding_handles", None),
         getattr(result, "mrope_position_ids_handle", None),
         getattr(result, "mrope_position_deltas_handle", None),
@@ -642,7 +711,7 @@ def _validate_native_release_descriptor(value: object) -> VerifiedTensorHandle |
         return descriptor
 
     if method == _CPU:
-        _check_fields(value, _CPU_FIELDS, "expires_at_unix_ms", "host_id")
+        _check_fields(value, _CPU_FIELDS, "expires_at_unix_ms", "host_id", "trtllm_export_id")
         manager_handle = _from_base64(value["manager_handle"], "manager_handle")
         storage_handle = _from_base64(value["storage_handle"], "storage_handle")
         if not manager_handle or not storage_handle:
@@ -662,6 +731,8 @@ def _validate_native_release_descriptor(value: object) -> VerifiedTensorHandle |
         _check_storage_bounds(
             shape, strides, itemsize, byte_size, tensor_storage_offset, storage_size_bytes
         )
+        if export_id := cpu_export_id(value):
+            descriptor["trtllm_export_id"] = export_id
         descriptor.update(
             method_key=_CPU,
             tensor_size=shape,
@@ -692,8 +763,8 @@ def _validate_native_release_descriptor(value: object) -> VerifiedTensorHandle |
     raise TypeError("Unknown external tensor handle transport or method_key")
 
 
-def release_external_tensor_handle(value: object) -> None:
-    """Reclaim a dropped export after validating the descriptor for native release."""
+def release_external_tensor_handle(value: object, *, claimed: set[tuple] | None = None) -> None:
+    """Reclaim a dropped export, sharing claims across aliases in one cleanup."""
     try:
         if isinstance(value, pb.common_pb2.ExternalTensorHandle):
             descriptor: VerifiedTensorHandle | None = decode_external_tensor_handle(
@@ -704,6 +775,13 @@ def release_external_tensor_handle(value: object) -> None:
         if descriptor is not None and "method_key" in descriptor:
             from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
+            if claimed is not None:
+                # Only a validated descriptor can claim the reference. Once native
+                # release starts, even an exception may follow a counter decrement.
+                key = native_export_key(descriptor)
+                if key in claimed:
+                    return
+                claimed.add(key)
             SharedTensorContainer.release_dict(descriptor)
     except (KeyError, ValueError, TypeError, OSError, RuntimeError) as exc:
         logger.warning("Could not release external tensor handle: %s", exc)

@@ -205,7 +205,8 @@ def test_ray_process_failure_requires_group_restart(
 ) -> None:
     """Post-dispatch failures require restart, including capacity-only failures."""
     executor = object.__new__(RayExecutor)
-    executor.doing_shutdown = True
+    executor.doing_shutdown = False
+    executor._rpc_results_lock = threading.Lock()
     executor._fatal_error = None
     executor._results = {}
     executor._memory_control_lock = threading.Lock()
@@ -291,7 +292,8 @@ def test_ray_process_long_control_allows_status_polling(
     blocked_operation: str,
 ) -> None:
     executor = object.__new__(RayExecutor)
-    executor.doing_shutdown = True
+    executor.doing_shutdown = False
+    executor._rpc_results_lock = threading.Lock()
     executor._fatal_error = None
     executor._results = {}
     executor._memory_control_lock = threading.Lock()

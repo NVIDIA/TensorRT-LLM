@@ -234,7 +234,12 @@ class EngineDeadError(RuntimeError):
     def __init__(self, root_cause: Optional[BaseException] = None):
         msg = "Engine has died"
         if root_cause is not None:
-            msg += f": {type(root_cause).__name__}: {root_cause}"
+            msg += f": {type(root_cause).__name__}"
+            try:
+                msg += f": {root_cause}"
+            except Exception:
+                # A remote exception may have lost custom formatter state.
+                pass
         super().__init__(msg)
         self.root_cause = root_cause
 

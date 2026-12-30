@@ -15,12 +15,15 @@
 """EngineDeadError, the pending-result broadcast, and queue-step fast-fail (no GPU)."""
 
 import asyncio
+import pickle
 import queue as _queue
 import threading
 import threading as _threading
 import time as _time
 from concurrent.futures import Future as _Future
-from unittest.mock import Mock
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 from unittest.mock import Mock as _Mock
 
 import pytest
@@ -33,6 +36,7 @@ from tensorrt_llm._startup_errors import (
     wrap_worker_startup_error,
 )
 from tensorrt_llm.executor import EngineDeadError
+from tensorrt_llm.executor import mpi_session as mpi
 from tensorrt_llm.executor import worker as worker_module
 from tensorrt_llm.executor.worker_process_monitor import WorkerProcessIdentity
 from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
@@ -74,6 +78,7 @@ class _FakeResult:
 
     def __init__(self):
         self.queue = _queue.Queue()
+        self.aqueue = None
 
 
 def _bare_proxy():
@@ -244,6 +249,7 @@ def test_worker_identities_are_registered_once_before_ready():
     proxy.mpi_session = object()
     proxy.worker_init_status_queue = _FakeWorkerInitStatusQueue([identity_status, ready_status])
     proxy._worker_process_monitor = _Mock()
+    proxy._worker_process_monitor.find_dead_worker.return_value = None
     proxy.mpi_futures = [_Future()]
     proxy._handle_background_error = _Mock()
 
@@ -616,6 +622,8 @@ def test_proxy_check_remote_worker_death_marks_engine_dead():
 
 def _teardown_proxy(engine_dead):
     proxy = _bare_proxy()
+    proxy.mpi_futures = []
+    proxy._worker_confirmed_dead = False
     proxy._error_queue = _queue.Queue()
     proxy.workers_started = True
     proxy.doing_shutdown = True  # skip pre_shutdown(); teardown path only
@@ -1098,6 +1106,19 @@ def test_mark_engine_dead_releases_exit_joins_immediately():
     proxy.mpi_session.release_exit_joins.assert_called_once_with()
 
 
+@pytest.mark.parametrize("completed", [True, False])
+def test_borrower_checks_its_own_batch_before_releasing_joins(completed):
+    proxy = _bare_proxy()
+    proxy._owns_mpi_session = False
+    proxy.mpi_session = _Mock(spec=proxy_module.MpiCommSession)
+    proxy.mpi_futures = [_Future(), _Future()]
+    proxy.mpi_futures[0].set_result(None)
+    if completed:
+        proxy.mpi_futures[1].set_result(None)
+    proxy._mark_engine_dead(RuntimeError("worker died"))
+    assert proxy.mpi_session.release_exit_joins.call_count == int(not completed)
+
+
 def test_mark_engine_dead_releases_external_sessions_too():
     """Ownership must not gate the exit-join release.
 
@@ -1171,10 +1192,8 @@ def _proxy_awaiting_worker_init(
     proxy._fatal_error = None
     proxy._owns_mpi_session = owns_session
     proxy.worker_cls = object
-    # The loop sets workers_started, so the __del__ -> shutdown() path at GC
-    # time is live: keep it out of pre_shutdown(), whose attributes (the
-    # worker-process monitor teardown, the request queue) this fixture does
-    # not seed.
+    # The fixture only seeds startup. Do not run full teardown at GC.
+    proxy.shutdown = Mock()
     proxy.doing_shutdown = True
 
     worker_future = _Future()
@@ -1199,6 +1218,335 @@ def _proxy_awaiting_worker_init(
         status_queue.get.return_value = ready_status
     proxy.worker_init_status_queue = status_queue
     return proxy
+
+
+def _local_pool() -> mpi.MpiPoolSession:
+    session = mpi.MpiPoolSession.__new__(mpi.MpiPoolSession)
+    session.mpi_pool = Mock(_pool=None)
+    session.mpi_pool.submit.side_effect = lambda *args: _Future()
+    session.n_workers = 2
+    session._wait_shutdown = False
+    return session
+
+
+def _started_borrower(session: object, *, owns: bool = False) -> GenerationExecutorProxy:
+    proxy = _teardown_proxy(engine_dead=False)
+    proxy._owns_mpi_session = owns
+    proxy.mpi_session = session
+    proxy._worker_process_monitor = Mock()
+    proxy._worker_process_monitor.find_dead_worker.return_value = None
+    proxy.worker_init_status_queue.get.return_value = (proxy.READY_SIGNAL, None)
+    proxy.worker_cls = object
+    proxy._start_executor_workers({})
+    return proxy
+
+
+def test_queued_ready_cannot_skip_owned_startup_abort() -> None:
+    proxy = _proxy_awaiting_worker_init(
+        True, ready_status=(GenerationExecutorProxy.READY_SIGNAL, None)
+    )
+    proxy.mpi_session.submit.return_value[0].set_exception(ValueError("before READY"))
+    with pytest.raises(RuntimeError, match="before READY"):
+        proxy._start_executor_workers({})
+    called = [c[0] for c in proxy.mpi_session.mock_calls]
+    assert called.index("shutdown_abort") < called.index("release_exit_joins")
+
+
+def test_rank_exit_with_completed_tasks_retires_before_notification() -> None:
+    session = _local_pool()
+    pool = session.mpi_pool
+    proxy = _started_borrower(SimpleNamespace(submit=session.submit))
+    first, last = proxy.mpi_futures
+    first.set_result(None)
+    monitor = proxy._worker_process_monitor
+    identity = WorkerProcessIdentity(1, 1234, 5678, "local", 1)
+    monitor.find_dead_worker.side_effect = [identity]
+    notified = []
+    proxy._results[1] = SimpleNamespace(
+        queue=SimpleNamespace(put=lambda error: notified.append((session._is_abandoned(), error)))
+    )
+    # The callback runs before the health poll. The monitor reports the exit only once.
+    last.set_result(ValueError("body"))
+    assert notified[0][0] and isinstance(notified[0][1].root_cause, ValueError)
+    proxy.shutdown()
+    monitor.close.assert_called_once_with()
+    pool.shutdown.assert_not_called()
+    session.shutdown()
+    pool.shutdown.assert_called_once_with(wait=False)
+
+
+def test_late_leader_exit_sweeps_response_shm_after_peer_failure(monkeypatch):
+    from tensorrt_llm.contracts.engine.v1 import wire_codec
+
+    session = _local_pool()
+    proxy = _started_borrower(session)
+    monitor = proxy._worker_process_monitor
+    first = WorkerProcessIdentity(1, 1234, 5678, "local", 1)
+    leader = WorkerProcessIdentity(0, 1233, 5678, "local", 1)
+    monitor.find_dead_worker.return_value = first
+    assert proxy._check_mpi_workers()
+    for future in proxy.mpi_futures:
+        future.set_exception(RuntimeError("worker died"))
+    proxy._serve_engine_wire_mode = "strict"
+    proxy._worker_response_shm_token = "response"
+    monitor.find_dead_worker.side_effect = lambda rank=None: leader if rank == 0 else first
+    sweep = Mock()
+    monkeypatch.setattr(wire_codec, "sweep_shm_token", sweep)
+    proxy.shutdown()
+    assert proxy._worker_exit is first
+    assert proxy._rank0_process_dead
+    sweep.assert_called_once_with("response")
+    monitor.close.assert_called_once_with()
+    session.shutdown()
+
+
+def test_rank_exit_survives_concurrent_monitor_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _local_pool()
+    proxy = _started_borrower(session)
+    for future in proxy.mpi_futures:
+        future.set_result(None)
+    monitor = proxy._worker_process_monitor
+    monitor.find_dead_worker.side_effect = [WorkerProcessIdentity(1, 1234, 5678, "local", 1)]
+    observed, resume = threading.Event(), threading.Event()
+    record = proxy._set_fatal_error
+
+    def pause_first_report(error: BaseException) -> None:
+        if not observed.is_set():
+            observed.set()
+            assert resume.wait(5)
+        record(error)
+
+    monkeypatch.setattr(proxy, "_set_fatal_error", pause_first_report)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        checking = executor.submit(proxy._check_mpi_workers)
+        try:
+            assert observed.wait(5)
+            proxy.shutdown()
+            monitor.close.assert_called_once_with()
+            assert session._is_abandoned()
+        finally:
+            resume.set()
+        assert checking.result(timeout=5)
+    session.shutdown()
+
+
+def test_shutdown_drains_monitor_even_after_pre_shutdown_started() -> None:
+    session = _local_pool()
+    pool = session.mpi_pool
+    proxy = _started_borrower(session)
+    for future in proxy.mpi_futures:
+        future.set_result(None)
+    monitor = proxy._worker_process_monitor
+    monitor.find_dead_worker.side_effect = [None, WorkerProcessIdentity(1, 1234, 5678, "local", 1)]
+    monitor.close.side_effect = lambda: pool.shutdown.assert_not_called()
+    proxy.shutdown()
+    assert "rank 1" in str(proxy._fatal_error)
+    session.shutdown()
+    pool.shutdown.assert_called_once_with(wait=False)
+
+
+@pytest.mark.parametrize("monitor_leader", [False, True])
+def test_retirement_stops_wait_but_preserves_unread_input(
+    monkeypatch: pytest.MonkeyPatch, monitor_leader: bool
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import zmq_wire
+
+    session = _local_pool()
+    proxy = _started_borrower(session)
+    proxy._serve_engine_wire_mode = "strict"
+    key = proxy._wire_session_key = object()
+    monitor = proxy._worker_process_monitor
+    monitor.is_monitoring_rank.return_value = monitor_leader
+    exited, closed = threading.Event(), threading.Event()
+
+    def observed_exit(rank: int | None = None) -> WorkerProcessIdentity | None:
+        if rank == 0:
+            if not exited.is_set():
+                return None
+            return WorkerProcessIdentity(0, 1233, 5678, "local", 1)
+        return WorkerProcessIdentity(1, 1234, 5678, "local", 1)
+
+    if monitor_leader:
+        monitor.find_dead_worker.side_effect = observed_exit
+        monitor.close.side_effect = closed.set
+    segment = object()
+    monkeypatch.setitem(zmq_wire._PROXY_PENDING_SHM, (key, 0), {5: [segment]})
+    cleanup = Mock()
+    monkeypatch.setattr(zmq_wire, "unlink_untracked_shm", cleanup)
+    session.release_exit_joins()
+    wait = Mock(side_effect=AssertionError("retired session waited for workers"))
+    monkeypatch.setattr(proxy_module.concurrent.futures, "wait", wait)
+    try:
+        proxy.shutdown()
+        proxy.shutdown()
+        assert proxy._engine_dead and not proxy._worker_confirmed_dead
+        cleanup.assert_not_called()
+        assert (key, 0) in zmq_wire._PROXY_PENDING_SHM
+        first, last = proxy.mpi_futures
+        first.set_result(None)
+        cleanup.assert_not_called()
+    finally:
+        exited.set()
+    if monitor_leader:
+        assert closed.wait(5)
+    else:
+        last.set_result(None)
+    cleanup.assert_called_once_with([segment])
+    assert (key, 0) not in zmq_wire._PROXY_PENDING_SHM
+    session.shutdown()
+
+
+def test_consumed_remote_death_still_fails_startup() -> None:
+    client = _bare_remote_client([mpi.RemoteWorkerDeath.from_exception(ValueError("remote died"))])
+    assert client.check_worker_error() is not None
+    assert client.check_worker_error() is None
+    proxy = _proxy_awaiting_worker_init(False)
+    proxy.mpi_session = client
+    proxy.mpi_futures = []
+    proxy._handle_background_error = Mock(side_effect=AssertionError("missed death"))
+    with pytest.raises(RuntimeError, match="remote died"):
+        proxy._wait_for_executor_workers_ready()
+
+
+def test_pending_startup_observes_borrowed_pool_retirement() -> None:
+    proxy = _proxy_awaiting_worker_init(False)
+    session = _local_pool()
+    proxy.mpi_session = session
+    proxy.mpi_futures = [_Future()]
+    proxy._handle_background_error = Mock(side_effect=AssertionError("missed retirement"))
+    session.release_exit_joins()
+    with pytest.raises(RuntimeError, match="retired"):
+        proxy._wait_for_executor_workers_ready()
+    session.shutdown()
+
+
+def test_shutdown_checks_remote_death_after_dispatcher_stops() -> None:
+    proxy = _teardown_proxy(engine_dead=False)
+    proxy._owns_mpi_session = False
+    client = proxy.mpi_session = _bare_remote_client([])
+
+    def stop_dispatcher(*, drain: bool) -> bool:
+        assert drain
+        client.queue._messages.append(
+            mpi.RemoteWorkerDeath.from_exception(ValueError("late death"))
+        )
+        assert client.check_worker_error() is not None
+        return True
+
+    proxy._stop_dispatch_thread = stop_dispatcher
+    proxy.shutdown()
+    assert "late death" in str(proxy._fatal_error)
+    assert client._is_abandoned() and not proxy._worker_confirmed_dead
+
+
+@pytest.mark.parametrize("factory", [False, True])
+def test_borrowed_worker_error_survives_pickle_and_retry(
+    monkeypatch: pytest.MonkeyPatch, factory: bool
+) -> None:
+    session = _local_pool()
+    pool = session.mpi_pool
+    wrapper = SimpleNamespace(submit=session.submit, shutdown=Mock(), abandon=Mock())
+    proxy = _started_borrower(wrapper if factory else session, owns=factory)
+    first, last = proxy.mpi_futures
+    _, task, args, kwargs = pickle.loads(pickle.dumps(pool.submit.call_args.args))
+    assert kwargs["_return_task_error"] is True
+    worker = MagicMock()
+    worker.block_subordinates.side_effect = ValueError("task body")
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 1)
+    monkeypatch.setattr(worker_module, "mpi_comm", Mock())
+    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", Mock())
+    kwargs.update(
+        worker_queues=Mock(frontend_result_queue_addrs=None),
+        worker_cls=Mock(return_value=worker),
+        log_level="error",
+    )
+    error = pickle.loads(pickle.dumps(task(*args, **kwargs)))
+    assert isinstance(error, ValueError)
+    worker.__exit__.assert_called_once()
+    first.set_result(None)
+    if factory:
+        # Poll once while the other rank is still returning.
+        assert proxy._check_mpi_futures()
+        assert not session._is_abandoned()
+    last.set_result(error)
+    assert proxy._error_queue.get_nowait() is error
+    if not factory:
+        assert proxy._check_mpi_futures()
+        assert proxy._fatal_error is error
+    proxy.shutdown()
+    assert wrapper.shutdown.call_count == int(factory)
+    wrapper.abandon.assert_not_called()
+    assert not session._is_abandoned()
+    retry = session.submit(abs, -2)
+    for future in retry:
+        future.set_result(2)
+    session.shutdown()
+    pool.shutdown.assert_called_once_with(wait=True)
+
+
+def test_only_borrowed_task_body_errors_can_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = MagicMock()
+    worker.block_subordinates.side_effect = ValueError("task body")
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 1)
+    monkeypatch.setattr(worker_module, "mpi_comm", Mock())
+    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", Mock())
+    queues = Mock(frontend_result_queue_addrs=None)
+    factory = Mock(return_value=worker)
+    with pytest.raises(ValueError, match="task body"):
+        worker_module.worker_main(queues, "error", worker_cls=factory)
+    worker.block_subordinates.side_effect = mpi.MPI.Exception(mpi.MPI.ERR_OTHER)
+    with pytest.raises(mpi.MPI.Exception):
+        worker_module.worker_main(queues, "error", worker_cls=factory, _return_task_error=True)
+    worker.block_subordinates.side_effect = ValueError("task body")
+    worker.__exit__.side_effect = RuntimeError("cleanup failed")
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        worker_module.worker_main(queues, "error", worker_cls=factory, _return_task_error=True)
+    worker.__enter__.side_effect = ValueError("setup failed")
+    with pytest.raises(ValueError, match="setup failed"):
+        worker_module.worker_main(queues, "error", worker_cls=factory, _return_task_error=True)
+
+
+def test_borrowed_leader_requires_successful_shutdown_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    queues = Mock(frontend_result_queue_addrs=None, resource_governor_queue_addr=None)
+    worker = MagicMock(await_response_thread=None)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(worker_module.logger, "set_level", Mock())
+    monkeypatch.setattr(worker_module, "mpi_comm", Mock())
+    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", Mock())
+    monkeypatch.setattr(worker_module, "get_zmq_wire_mode", lambda: "strict")
+    monkeypatch.setattr(worker_module, "IpcQueue", Mock())
+    monkeypatch.setattr(worker_module, "FusedIpcQueue", Mock())
+    monkeypatch.setattr(worker_module, "_incoming_requests", lambda *args: [object()])
+    monkeypatch.setattr(worker_bridge, "init_worker_response_shm_token", lambda: None)
+    monkeypatch.setattr(worker_bridge, "reset_worker_wire_state", Mock())
+    send = Mock(side_effect=[True, False])
+    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", send)
+    factory = Mock(return_value=worker)
+    error = worker_module.worker_main(queues, "error", worker_cls=factory, _return_task_error=True)
+    assert isinstance(error, ValueError) and "Unknown request" in str(error)
+    with pytest.raises(RuntimeError, match="Failed to deliver.*sentinel"):
+        worker_module.worker_main(queues, "error", worker_cls=factory, _return_task_error=True)
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_failed_delivery_retires_even_with_stale_return_marker(cancelled: bool) -> None:
+    session = _local_pool()
+    proxy = _started_borrower(session)
+    first, last = proxy.mpi_futures
+    first.set_result(None)
+    if cancelled:
+        assert last.cancel()
+    else:
+        error = ValueError("unpickle failed")
+        vars(error)["_mpi_rank_returned"] = True
+        last.set_exception(error)
+    assert proxy._engine_dead and session._is_abandoned()
+    proxy.shutdown()
+    session.shutdown()
 
 
 def test_worker_death_during_init_aborts_the_wedged_world():

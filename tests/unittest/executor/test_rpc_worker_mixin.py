@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import gc
 import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from queue import Queue
-from threading import Event, RLock
+from threading import Barrier, Event, RLock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -44,6 +46,8 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
     """
     proxy = object.__new__(GenerationExecutorRpcProxy)
     proxy._results = {}
+    proxy._rpc_results_lock = RLock()
+    proxy.doing_shutdown = False
     proxy.rpc_client = MagicMock()
     proxy._get_next_client_id = MagicMock(return_value=17)
     proxy._get_logprob_params = MagicMock(return_value=None)
@@ -212,6 +216,146 @@ def test_fetch_responses_dispatches_engine_responses_and_submission_errors(
     assert responses[-1] is submission_error
     assert engine_responses == original_responses
     assert worker._await_response_helper.temp_error_responses.empty()
+
+
+def test_concurrent_drains_share_one_batch() -> None:
+    worker = RpcWorkerMixin()
+    worker._response_queue = queue = Queue()
+    queue.put([1])
+    size = queue.qsize
+    readers = Barrier(2)
+
+    def snapshot() -> int:
+        count = size()
+        readers.wait(timeout=5)
+        return count
+
+    with patch.object(queue, "qsize", snapshot), ThreadPoolExecutor(2) as pool:
+        drains = [pool.submit(worker._drain_response_queue) for _ in range(2)]
+        try:
+            assert sorted(future.result(timeout=5) for future in drains) == [[], [1]]
+        finally:
+            queue.put([])  # Release a blocked reader on regression.
+
+
+def test_fatal_submit_waits_for_rejection_and_ends_response_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.rpc_worker import RpcWorker
+
+    worker = RpcWorker()
+    worker.rank = 0
+    worker._rpc_shutdown_state = "running"
+    worker.engine = engine = MagicMock()
+    monkeypatch.setattr(BaseWorker, "_enqueue_request", lambda *args, enqueue_guard=None: 42)
+    publishing, closing = Event(), Event()
+    errors = worker._await_response_helper.temp_error_responses
+    put = errors.put
+    wait_for = worker._engine_condition.wait_for
+
+    def publish(error: ErrorResponse) -> None:
+        publishing.set()
+        assert closing.wait(5)
+        put(error)
+
+    def wait_for_calls(predicate: Callable[[], bool]) -> None:
+        assert not predicate()
+        closing.set()
+        assert wait_for(predicate, timeout=5)
+
+    monkeypatch.setattr(errors, "put", publish)
+    monkeypatch.setattr(worker._engine_condition, "wait_for", wait_for_calls)
+    worker._error_queue.put(RequestError("rejected"))
+    with ThreadPoolExecutor(1) as pool:
+        rejected = pool.submit(worker.submit, _request(1))
+        try:
+            assert publishing.wait(5)
+            worker._error_queue.put(RuntimeError("postproc crashed"))
+            with pytest.raises(RuntimeError, match="postproc crashed"):
+                worker.submit(_request(2))
+            engine.shutdown.assert_called_once_with()
+        finally:
+            closing.set()
+        assert rejected.result(timeout=5) is None
+
+    async def consume() -> None:
+        stream = worker.fetch_responses_loop_async()
+        assert await stream.__anext__() == [ErrorResponse(1, "rejected", 1)]
+        with pytest.raises(RuntimeError, match="postproc crashed"):
+            await stream.__anext__()
+
+    asyncio.run(asyncio.wait_for(consume(), timeout=5))
+    assert not worker._results and not worker._client_id_to_request_id
+    worker.shutdown()
+    assert worker.shutdown_event.is_set()
+
+
+def test_long_poll_leaves_finals_and_rejections_for_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import rpc_worker
+
+    worker = rpc_worker.RpcWorker()
+    worker.rank = 0
+    worker._rpc_collective_shutdown = True
+    worker._rpc_shutdown_state = "running"
+    worker._results = {1: None}
+    monkeypatch.setattr(worker, "_pop_result", worker._results.pop)
+    stopped, polling, closing = Event(), Event(), Event()
+    crash = TimeoutError("engine failure")
+    engine = worker.engine = MagicMock(
+        shutdown_all_ranks=True, shutdown_event=stopped, execution_error=crash
+    )
+    rejection = ErrorResponse(2, "rejected", 2)
+
+    def poll(timeout: timedelta) -> list[str | None]:
+        if timeout.total_seconds() == 0:
+            assert stopped.is_set()
+            return ["final"]
+        polling.set()
+        assert timeout.total_seconds() <= worker.DEFAULT_FETCH_TIMEOUT
+        assert closing.wait(5)
+        return ["late", None]
+
+    def dispatch(batch: list) -> None:
+        worker._response_queue.put([*batch, rejection])
+
+    engine.await_responses.side_effect = poll
+    worker._await_response_helper = MagicMock()
+    worker._await_response_helper.responses_handler.side_effect = worker._response_queue.put
+    process = worker._await_response_helper.process_and_handle_responses
+    process.side_effect = dispatch
+    wait_for = worker._engine_condition.wait_for
+
+    def wait_for_calls(predicate: Callable[[], bool]) -> None:
+        closing.set()
+        assert wait_for(predicate, timeout=5)
+
+    monkeypatch.setattr(worker._engine_condition, "wait_for", wait_for_calls)
+    monkeypatch.setattr(rpc_worker, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(rpc_worker, "mpi_comm", lambda: SimpleNamespace(allgather=lambda x: [x]))
+    monkeypatch.setattr(
+        BaseWorker, "shutdown", MagicMock(side_effect=RuntimeError("early failure"))
+    )
+    with ThreadPoolExecutor(1) as pool:
+        fetch = pool.submit(worker.fetch_responses, timeout=600)
+        assert polling.wait(5)
+        with pytest.raises(rpc_worker.RpcCleanupError, match="early failure"):
+            worker.shutdown()
+        assert fetch.result(timeout=5) == []
+    assert worker.fetch_responses(timeout=600) == []
+    process.assert_not_called()
+
+    async def consume() -> None:
+        stream = worker.fetch_responses_loop_async()
+        stopped.set()
+        assert await stream.__anext__() == ["late", "final", rejection]
+        with pytest.raises(TimeoutError) as raised:
+            await stream.__anext__()
+        assert raised.value is crash
+
+    asyncio.run(asyncio.wait_for(consume(), timeout=5))
+    assert engine.await_responses.call_count == 2
+    process.assert_called_once_with(["final"])
+    assert not worker._results
 
 
 def test_fetch_responses_fails_pending_and_late_requests_after_loop_crash() -> None:

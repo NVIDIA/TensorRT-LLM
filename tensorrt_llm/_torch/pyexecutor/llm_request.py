@@ -891,6 +891,10 @@ def release_exported_handles(result: "PyResult | LlmResult") -> None:
         result.mrope_position_ids_handle,
         result.mrope_position_deltas_handle,
     ]
+    _release_output_handles(handles)
+
+
+def _release_output_handles(handles: Iterable[dict | None]) -> None:
     for handle in handles:
         if handle is not None:
             try:
@@ -904,8 +908,18 @@ def release_exported_handles(result: "PyResult | LlmResult") -> None:
 def release_undelivered_response(response: Any) -> None:
     """Consume the exported handles of a response that no client will receive.
 
-    Handles both native responses and responses decoded from the ZMQ wire.
+    Formatted outputs explicitly carry only the exports created for this frame.
+    Their handoff metadata can also contain borrowed request handles.
     """
+    if handles := getattr(response, "output_handles", None):
+        # The frontend formatter also accepts wire descriptors, including
+        # non-native leases that a local tensor container cannot release.
+        from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+            release_external_tensor_handle
+
+        for handle in handles:
+            release_external_tensor_handle(handle)
+        return
     has_error = getattr(response, "has_error", None)
     if callable(has_error) and has_error():
         return
@@ -918,8 +932,9 @@ def release_undelivered_response(response: Any) -> None:
             release_external_tensor_handle, result_tensor_handles)
 
         if isinstance(result, ZmqStepResult):
+            claimed: set[tuple] = set()
             for handle in result_tensor_handles(result):
-                release_external_tensor_handle(handle)
+                release_external_tensor_handle(handle, claimed=claimed)
 
 
 class LlmResult:

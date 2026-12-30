@@ -35,7 +35,14 @@ import zmq
 from ..._startup_errors import StartupErrorInfo, log_startup_error, wrap_worker_startup_error
 from ...contracts.engine.v1.wire_codec import sweep_shm_token
 from ...executor.ipc import IpcQueue
-from ...executor.mpi_session import MpiPoolSession, MpiSession, validate_session_world_size
+from ...executor.mpi_session import (
+    MpiPoolSession,
+    MpiSession,
+    RemoteMpiCommSessionClient,
+    check_batch_error,
+    is_pre_dispatch_failure,
+    validate_session_world_size,
+)
 from ...executor.utils import (
     PostprocWorkerConfig,
     SupervisedEngineConfig,
@@ -128,6 +135,10 @@ class EngineController:
         self._submitted = False
         self._submit_thread: threading.Thread | None = None
         self._submit_done = False
+        self._remote_error: BaseException | None = None
+        self._remote_stop = threading.Event()
+        self._remote_done = threading.Event()
+        self._remote_deadline: float | None = None
         self._teardown_started_while_submitting = False
         self._session_teardown_lock = threading.Lock()
         self._owner_ack_received = False
@@ -220,14 +231,17 @@ class EngineController:
                         self._check_startup(deadline)
                 with self._condition:
                     self._check_startup(deadline)
-                    # Submission can fail after the pool has already launched some ranks.
-                    self._submitted = True
                 submit_done = threading.Event()
                 submit_result: dict[str, object] = {}
 
                 def _run_submit() -> None:
                     late_reason: BaseException | None = None
                     try:
+                        # Thread.start() can be interrupted after the new thread
+                        # starts. The dispatching thread owns this transition.
+                        with self._condition:
+                            self._check_startup(deadline)
+                            self._submitted = True
                         futures = session.submit(
                             worker_main,
                             worker_cls=worker_cls,
@@ -245,12 +259,18 @@ class EngineController:
                         should_abort = False
                         with self._condition:
                             self._submit_done = True
+                            # A custom session can raise after dispatching a live leader.
+                            if is_pre_dispatch_failure(exc, session):
+                                self._submitted = False
+                            deferred_attach = self._deferred_shm_attach
                             self._deferred_shm_attach = None
-                            if self._teardown_started_while_submitting:
+                            if self._teardown_started_while_submitting and self._submitted:
                                 late_reason = self.failure or exc
                                 should_abort = True
                             submit_done.set()
                             self._condition.notify_all()
+                        if deferred_attach is not None and not self._submitted:
+                            deferred_attach(())
                         if should_abort and late_reason is not None:
                             with self._session_teardown_lock:
                                 self._abort_session(session, late_reason)
@@ -273,6 +293,8 @@ class EngineController:
                     if should_abort and late_reason is not None:
                         with self._session_teardown_lock:
                             self._abort_session(session, late_reason)
+                    elif isinstance(session, RemoteMpiCommSessionClient):
+                        self._watch_remote(session)
 
                 submit_thread = threading.Thread(
                     target=_run_submit, name="engine_mpi_submit", daemon=True
@@ -308,6 +330,24 @@ class EngineController:
             self._teardown()
             log_startup_error(exc, "Supervised engine initialization failed")
             raise
+
+        if isinstance(session, RemoteMpiCommSessionClient):
+            # The socket owner keeps the submit closure alive after READY.
+            del worker_kwargs, modules
+
+    def _watch_remote(self, session: RemoteMpiCommSessionClient) -> None:
+        """Keep health checks on the thread that sent the PAIR request."""
+        try:
+            while not self._remote_stop.wait(0.05):
+                if (error := session.peek_worker_error()) is not None:
+                    self._remote_error = error
+                    return
+            if self._remote_deadline is not None:
+                session._check_shutdown_health(self._remote_deadline)
+        except BaseException as exc:
+            self._remote_error = exc
+        finally:
+            self._remote_done.set()
 
     def _check_startup(self, deadline: float | None) -> float:
         if self._stop.is_set():
@@ -372,8 +412,9 @@ class EngineController:
         dead = self._processes.find_dead_worker()
         if dead is not None:
             return RuntimeError(f"MPI worker rank {dead.rank} (pid {dead.pid}) exited unexpectedly")
-        check = getattr(self.mpi_session, "check_worker_error", None)
-        return check() if check else None
+        if isinstance(self.mpi_session, RemoteMpiCommSessionClient):
+            return self._remote_error
+        return check_batch_error(self.mpi_session, self.mpi_futures)
 
     def _dead_marker_path(self) -> Path:
         return Path(self.config.ipc_dir).resolve() / supervised_dead_marker_name(
@@ -625,6 +666,15 @@ class EngineController:
                 if self._owner_ack_received and not pending:
                     for future in self.mpi_futures:
                         future.result(timeout=0)
+                    if isinstance(self.mpi_session, RemoteMpiCommSessionClient):
+                        # The ACK covers rank zero. Check for readable peer errors
+                        # without waiting for all remote ranks to finish.
+                        self._remote_deadline = deadline
+                        self._remote_stop.set()
+                        if not self._remote_done.wait(max(0, deadline - time.monotonic())):
+                            raise TimeoutError("Remote MPI health scan timed out")
+                        if self._remote_error is not None:
+                            raise self._remote_error
                     return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -659,11 +709,18 @@ class EngineController:
         request_token: str | None = self._request_shm_token
         if not response_token and not request_token:
             return
+
+        def publish_rejection() -> bool:
+            # The refusal can arrive after the first external marker.
+            return self._directory is not None or self._publish_external_dir_shutdown_marker()
+
         if (
             not self._submitted
             or self._processes.find_dead_worker(rank=0) is not None
             or self._owner_ack_received
         ):
+            if not self._submitted and not publish_rejection():
+                return
             if response_token:
                 sweep_worker_response_shm(response_token)
             if request_token:
@@ -717,6 +774,8 @@ class EngineController:
 
         def _attach_futures(new_futures: Sequence[Future]) -> None:
             if not new_futures:
+                if not self._submitted and publish_rejection():
+                    _sweep_once(check_publisher=False)
                 return
             to_watch: list[Future] = []
             with sweep_lock:
@@ -764,14 +823,12 @@ class EngineController:
             # process monitor).
             _attach_futures(tuple(pending))
         elif not futures:
-            late_futures: tuple[Future, ...] = ()
             with self._condition:
-                if self.mpi_futures:
-                    late_futures = tuple(self.mpi_futures)
-                elif not self._submit_done:
+                if self._submitted and not self._submit_done and not self.mpi_futures:
                     self._deferred_shm_attach = _attach_futures
-            if late_futures:
-                _attach_futures(late_futures)
+                    return
+                late_futures = tuple(self.mpi_futures)
+            _attach_futures(late_futures)
 
     @staticmethod
     def _abort_session(session: MpiSession, reason: BaseException) -> None:
@@ -840,17 +897,22 @@ class EngineController:
         if self.failure is not None:
             self._notify_frontends_worker_death(
                 self.failure,
-                leader_dead=self._owner_ack_received or self._leader_is_dead(),
+                leader_dead=not self._submitted
+                or self._owner_ack_received
+                or self._leader_is_dead(),
                 deadline=deadline,
             )
-        if self._submitted and self.failure is not None:
-            failure = self.failure
-            self._run_session_teardown(
-                lambda: self._abort_session(session, failure),
-                deadline,
-            )
-        else:
-            self._run_session_teardown(lambda: session.shutdown(wait=False), deadline)
+
+        def close() -> None:
+            # Consume the latest submission outcome when teardown takes ownership.
+            with self._condition:
+                failure = self.failure if self._submitted else None
+            if failure is not None:
+                self._abort_session(session, failure)
+            else:
+                session.shutdown(wait=False)
+
+        self._run_session_teardown(close, deadline)
 
     def _teardown(self) -> None:
         deadline = time.monotonic() + self.shutdown_timeout_s
@@ -900,6 +962,7 @@ class EngineController:
             self.failure = self.failure or exc
             logger.error(f"Engine cleanup failed: {exc}")
         finally:
+            self._remote_stop.set()
             with self._condition:
                 self._state = _State.FAILED if self.failure is not None else _State.STOPPED
                 self._condition.notify_all()

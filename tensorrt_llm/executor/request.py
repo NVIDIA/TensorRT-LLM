@@ -179,6 +179,19 @@ class PromptAdapterRequest:
 
 
 class GenerationRequest:
+    """A single submission, including any one-shot tensor exports.
+
+    Submit each export only once. RPC and Ray reclaim rejected inputs before
+    sending. A transport error or interruption can occur after dispatch.
+    Do not replay the request or release its handles, including saved copies,
+    after calling submit. The worker can still need them.
+
+    Copies of a CPU export must preserve trtllm_export_id. Each independent
+    export requires its own ID, even for the same view. Legacy CPU inputs
+    without IDs support a single dictionary per storage per submission.
+    Pass the same object everywhere or re-export before making copies.
+    """
+
     # Mirrors C++ Request::Impl::kMaxCacheSaltLength
     MAX_CACHE_SALT_LEN: int = 256
 
@@ -439,6 +452,9 @@ class GenerationRequest:
 
     def __getstate__(self):
         state = self.__dict__.copy()
+        # The public Mapping can be a read-only proxy that pickle cannot encode.
+        if state.get("trace_headers") is not None:
+            state["trace_headers"] = dict(state["trace_headers"])
         buf = state.pop("_prompt_token_ids_i32", None)
         wire = state.pop("_prompt_token_ids_wire", None)
         tail = state.pop("_prompt_tail_tokens", 0)

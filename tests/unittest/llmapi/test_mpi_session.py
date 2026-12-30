@@ -6,20 +6,22 @@ import ctypes
 import importlib.util
 import json
 import os
+import pickle
 import shlex
+import signal
 import subprocess  # nosec B404
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from subprocess import PIPE, Popen
 from types import ModuleType
 from typing import Literal
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import zmq
@@ -189,40 +191,163 @@ def test_mpi_comm_session_submit_runs_once_per_rank():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", [
+    "success", "error", "task_cancel", "unknown", "pending", "cancelled",
+    "manager_exit"
+])
+def test_mpi_comm_reuse_requires_all_ranks_to_finish(
+        monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    dispatcher = mpi._Rank0Dispatcher()
+    pool = Mock()
+    worker = Future()
+    pool.submit.return_value = worker
+    detach = Mock()
+    monkeypatch.setattr(mpi, "_abandon_mpi_pool_threads", detach)
+    monkeypatch.setattr(mpi, "ENABLE_MULTI_DEVICE", False)
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+
+    def attach(session: mpi.MpiCommSession) -> None:
+        session.mpi_pool = pool
+        session._rank0_dispatcher = dispatcher
+
+    monkeypatch.setattr(mpi.MpiCommSession, "_start_mpi_pool", attach)
+    session = mpi.MpiCommSession(n_workers=2)
+    try:
+        leader, peer = session.submit(abs, -1)
+        assert leader.result(timeout=2) == 1
+        if outcome == "success":
+            worker.set_result(1)
+        elif outcome in ("error", "task_cancel"):
+            task, args, kwargs = (Mock(side_effect=CancelledError()), (),
+                                  {}) if outcome == "task_cancel" else (
+                                      json.loads, ("{", ), {})
+            reply = mpi._run_on_each_rank(task, args, kwargs)
+            worker.set_result(pickle.loads(pickle.dumps(reply)))
+            expected = CancelledError if outcome == "task_cancel" else json.JSONDecodeError
+            assert not peer.cancelled() and isinstance(peer.exception(2),
+                                                       expected)
+        elif outcome == "unknown":
+            error = TypeError("failed to serialize")
+            vars(error)["_mpi_rank_returned"] = True
+            worker.set_exception(error)
+        elif outcome == "cancelled":
+            assert worker.cancel()
+            assert isinstance(peer.exception(2), CancelledError)
+            assert not futures_wait([peer], timeout=0).not_done
+        elif outcome == "manager_exit":
+            pool._pool.thread.is_alive.return_value = False
+            pool._pool = None
+            session.shutdown(wait=False)
+            with ThreadPoolExecutor(1) as closer:
+                try:
+                    with pytest.raises(RuntimeError,
+                                       match="MPI manager exited"):
+                        closer.submit(session.shutdown).result(timeout=2)
+                    assert not peer.done()
+                finally:
+                    session.release_exit_joins()
+        # Another borrower can be in the middle of an unrelated enqueue.
+        with dispatcher.lock.claim():
+            session.abandon()
+        with pytest.raises(RuntimeError, match="already shut down"):
+            session.submit(abs, -2)
+        other = mpi.MpiCommSession(n_workers=2)
+        if outcome in ("success", "error", "task_cancel"):
+            detach.assert_not_called()
+            pool.submit.return_value = Future()
+            pool.submit.return_value.set_result(2)
+            assert other.submit_sync(abs, -2) == [2, 2]
+        else:
+            with pytest.raises(RuntimeError, match="already shut down"):
+                other.submit(abs, -2)
+        other.shutdown()
+        pool.shutdown.assert_not_called()
+    finally:
+        if not worker.done():
+            worker.set_result(None)
+        dispatcher.executor.shutdown()
+
+
+@pytest.mark.cpu_only
 def test_mpi_pool_session_concurrent_submits_keep_copies_contiguous():
     """Each submission's copies must sit together in the pool's queue.
 
     The pinning barrier does not tell submissions apart, so interleaved
     copies would let workers of different submissions pass it together.
     """
-    import time
-    import types
-
     queue = []
+    entered = threading.Event()
+    release = threading.Event()
 
     def fake_submit(fn, task, *args, **kwargs):
         queue.append(task)
-        time.sleep(0.001)  # yield so concurrent submits would interleave
+        entered.set()
+        assert release.wait(5)
+        return Future()
 
     n_workers = 4
-    session = types.SimpleNamespace(
-        n_workers=n_workers,
-        mpi_pool=types.SimpleNamespace(submit=fake_submit),
-        _submit_lock=threading.Lock(),
-    )
+    session = MpiPoolSession.__new__(MpiPoolSession)
+    session.n_workers = n_workers
+    session.mpi_pool = Mock(submit=fake_submit)
     tasks = [f"task{i}" for i in range(8)]
-    threads = [
-        threading.Thread(target=MpiPoolSession.submit, args=(session, task))
-        for task in tasks
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    contended = threading.Event()
+    condition = session._get_submit_lock().condition
+    wait = condition.wait
+
+    def observe_wait(timeout=None):
+        contended.set()
+        return wait(timeout)
+
+    with patch.object(condition, "wait",
+                      observe_wait), ThreadPoolExecutor(len(tasks)) as executor:
+        submissions = [executor.submit(session.submit, task) for task in tasks]
+        try:
+            assert entered.wait(3) and contended.wait(3)
+        finally:
+            release.set()
+        for submission in submissions:
+            assert len(submission.result(timeout=3)) == n_workers
+    session.shutdown()
 
     runs = [queue[i:i + n_workers] for i in range(0, len(queue), n_workers)]
     assert all(len(set(run)) == 1 for run in runs), queue
     assert sorted(run[0] for run in runs) == tasks
+
+
+@pytest.mark.cpu_only
+def test_mpi_pool_partial_dispatch_never_serializes_a_worker_copy() -> None:
+    """A failed second enqueue must keep the first worker out of the barrier."""
+    import pickle
+
+    from tensorrt_llm.executor.mpi_session import is_pre_dispatch_failure
+
+    session = MpiPoolSession.__new__(MpiPoolSession)
+    session.n_workers = 2
+    session.mpi_pool = pool = Mock()
+    pool._pool = None
+    copies = []
+
+    # Match mpi4py versions where fn is not positional-only.
+    def submit(fn, *args, **kwargs):
+        if copies:
+            raise KeyboardInterrupt("second enqueue")
+        copies.append(manager.submit(pickle.dumps, (fn, args, kwargs)))
+        return Future()
+
+    pool.submit = submit
+    with ThreadPoolExecutor(max_workers=1) as manager:
+        with pytest.raises(KeyboardInterrupt, match="second enqueue") as error:
+            session.submit(dict, fn=7)
+        assert not is_pre_dispatch_failure(error.value)
+        with pytest.raises(CancelledError):
+            copies[0].result(timeout=2)
+        with pytest.raises(RuntimeError, match="already shut down"):
+            session.submit(dict)
+        pool.shutdown.assert_not_called()
+        session.shutdown()
+        pool.shutdown.assert_called_once_with(wait=False)
 
 
 def rendezvous_environment_probe():
@@ -625,6 +750,41 @@ def _forbid_client_sends(monkeypatch: pytest.MonkeyPatch,
 
 
 @pytest.mark.cpu_only
+def test_remote_mpi_affinity_rejection_and_interrupted_delivery(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor.mpi_session import is_pre_dispatch_failure
+
+    monkeypatch.setenv("TLLM_LLMAPI_ZMQ_DEBUG", "1")
+    received = threading.Event()
+
+    def receive(server: ZeroMqQueue, release: threading.Event) -> None:
+        assert [server.get(timeout=5).args for _ in range(2)] == [(-1, ),
+                                                                  (-3, )]
+        received.set()
+        assert release.wait(5)
+
+    with _remote_mpi_pair_session(monkeypatch, receive) as (client, executor):
+        client.submit(abs, -1)
+        with pytest.raises(RuntimeError, match="thread safety") as rejected:
+            executor.submit(client.submit, abs, -2).result(timeout=2)
+        assert is_pre_dispatch_failure(rejected.value)
+        send = client.queue.send_raw
+
+        def interrupt(data: bytes) -> None:
+            send(data)
+            raise KeyboardInterrupt("after send")
+
+        monkeypatch.setattr(client.queue, "send_raw", interrupt)
+        with pytest.raises(KeyboardInterrupt) as interrupted:
+            client.submit(abs, -3)
+        assert not is_pre_dispatch_failure(interrupted.value)
+        with pytest.raises(RuntimeError, match="abandoned"):
+            client.submit(abs, -4)
+        assert received.wait(5)
+        assert client.peek_worker_error() is None
+
+
+@pytest.mark.cpu_only
 def test_remote_mpi_submit_sync_raises_on_worker_death(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """submit_sync must raise RemoteWorkerDeath, preserve monitor delivery, and fail fast."""
@@ -898,11 +1058,15 @@ def test_remote_mpi_submit_after_check_worker_error_raises(
         deadline = time.monotonic() + 10
         error = None
         while error is None and time.monotonic() < deadline:
-            error = client.check_worker_error()
+            error = client.peek_worker_error()
             if error is None:
                 time.sleep(0.01)
         assert isinstance(error, RuntimeError)
         assert "rank 1 crashed" in str(error)
+        assert str(client.peek_worker_error()) == str(error)
+        assert str(client.check_worker_error()) == str(error)
+        assert client.check_worker_error() is None
+        assert str(client.peek_worker_error()) == str(error)
         death_reported.set()
         assert trailing_sent.wait(10)
         wait_until = time.monotonic() + 5
@@ -1559,6 +1723,43 @@ def test_process_start_time_live_and_gone():
     assert _process_start_time(child.pid) is None  # reaped: /proc entry gone
 
 
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not hasattr(os, "pidfd_open")
+                    or not hasattr(signal, "pidfd_send_signal"),
+                    reason="requires pidfd support")
+def test_terminate_pool_workers_checks_start_time() -> None:
+    from tensorrt_llm.executor.mpi_session import (_process_start_time,
+                                                   _terminate_pool_workers)
+
+    child = Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                  stdin=PIPE)
+    try:
+        start = _process_start_time(child.pid)
+        assert start is not None
+        # poll() alone can race signal delivery.
+        with patch.object(signal, "pidfd_send_signal") as send:
+            _terminate_pool_workers(((child.pid, b"stale"), ))
+            send.assert_not_called()
+        assert child.poll() is None
+        _terminate_pool_workers(((child.pid, start), ))
+        assert child.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        child.kill()
+        child.communicate()
+
+
+@pytest.mark.cpu_only
+def test_worker_identity_requires_matching_pid_domain() -> None:
+    from tensorrt_llm.executor.mpi_session import _pid_domain, _worker_identity
+
+    domain = _pid_domain()
+    assert domain is not None
+    boot_id, namespace = domain
+    assert _worker_identity(domain)[1] is not None
+    assert _worker_identity((boot_id, namespace + 1))[1] is None
+    assert _worker_identity((b"other boot", namespace))[1] is None
+
+
 def test_wait_workers_exit_returns_once_workers_are_gone():
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
@@ -1584,6 +1785,7 @@ def test_wait_workers_exit_bounded_by_timeout_on_live_worker():
 
 def _collect_identities(monkeypatch,
                         results,
+                        terminate=None,
                         pending=0,
                         n_workers=2,
                         observed_timeouts=None):
@@ -1606,20 +1808,16 @@ def _collect_identities(monkeypatch,
         return futs, never
 
     monkeypatch.setattr(m, "futures_wait", _fake_wait)
-    killed = []
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(m, "_terminate_pool_workers",
+                        terminate if terminate is not None else Mock())
     it = iter(futs + never)
-    stand_in = types.SimpleNamespace(
-        n_workers=n_workers,
-        mpi_pool=types.SimpleNamespace(submit=lambda *args, **kwargs: next(it),
-                                       shutdown=lambda wait=True: None),
-        submit=lambda task: MpiPoolSession.submit(stand_in, task),
-        _submit_lock=threading.Lock(),
-        _teardown_unidentified_pool=lambda ids: MpiPoolSession.
-        _teardown_unidentified_pool(stand_in, ids),
+    stand_in = MpiPoolSession.__new__(MpiPoolSession)
+    stand_in.n_workers = n_workers
+    stand_in.mpi_pool = types.SimpleNamespace(
+        submit=lambda *args, **kwargs: next(it),
+        shutdown=lambda wait=True: None,
     )
-    result = MpiPoolSession._collect_worker_identities(stand_in)
-    return result, killed
+    return MpiPoolSession._collect_worker_identities(stand_in)
 
 
 def test_identity_collection_complete_returns_identities(monkeypatch):
@@ -1627,8 +1825,10 @@ def test_identity_collection_complete_returns_identities(monkeypatch):
 
     me = (os.getpid(), _process_start_time(os.getpid()))
     other = (1, b"1")  # pid 1: exists but start_time won't match -> unique pid
-    ids, killed = _collect_identities(monkeypatch, [me, other])
-    assert set(ids) == {me, other} and not killed
+    terminate = Mock()
+    ids = _collect_identities(monkeypatch, [me, other], terminate=terminate)
+    assert set(ids) == {me, other}
+    terminate.assert_not_called()
 
 
 def test_identity_collection_fails_closed_on_timeout(monkeypatch):
@@ -1640,8 +1840,10 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
+    terminate = Mock()
     with _pytest.raises(RuntimeError, match="incomplete"):
-        _collect_identities(monkeypatch, [me], pending=1)
+        _collect_identities(monkeypatch, [me], pending=1, terminate=terminate)
+    terminate.assert_called_once_with((me, ))
 
 
 def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
@@ -1650,8 +1852,10 @@ def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
     me = (os.getpid(), _process_start_time(os.getpid()))
+    terminate = Mock()
     with _pytest.raises(RuntimeError, match="incomplete"):
-        _collect_identities(monkeypatch, [me, me])  # one worker answered twice
+        _collect_identities(monkeypatch, [me, me], terminate=terminate)
+    terminate.assert_called_once_with((me, me))
 
 
 def test_identity_collection_uses_configured_timeout(monkeypatch):
@@ -2072,3 +2276,808 @@ def test_shutdown_owned_executor_invokes_wait_true_once() -> None:
         for t in join_threads:
             t.join(timeout=5)
     assert calls == [False]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome",
+                         ["success", "delivery", "manager", "retire"])
+def test_mpi_comm_reuse_defers_native_enqueue(monkeypatch: pytest.MonkeyPatch,
+                                              outcome: str) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    session = mpi.MpiCommSession.__new__(mpi.MpiCommSession)
+    session.n_workers = 2
+    session.owns_mpi_pool = True
+    session.mpi_pool = pool = Mock()
+    session._rank0_dispatcher = dispatcher = mpi._Rank0Dispatcher()
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+    first, second = Future(), Future()
+    pool.submit.side_effect = [first, second]
+    try:
+        initial = session.submit(abs, -1)
+        assert initial[0].result(2) == 1
+        handles = session.submit(abs, -2)
+        deferred = handles.copy()
+        handles.clear()
+        assert session._rank_futures is not None
+        assert session._rank_futures.issuperset(deferred)
+        assert pool.submit.call_count == 1
+        if outcome == "success":
+            session.shutdown(wait=False)
+            pool.shutdown.assert_not_called()
+            first.set_result(1)
+            second.set_result(2)
+            assert [f.result(2) for f in deferred] == [2, 2]
+            assert pool.submit.call_count == 2
+        else:
+            if outcome == "manager":
+                pool._pool.thread.is_alive.return_value = False
+            elif outcome == "delivery":
+                first.set_exception(ValueError("cannot decode task"))
+            else:
+                session.release_exit_joins()
+            for future in deferred:
+                with pytest.raises(RuntimeError, match="retired"):
+                    future.result(2)
+            assert pool.submit.call_count == 1
+        assert dispatcher.drained.wait(2)
+        session.shutdown()
+    finally:
+        if not first.done():
+            first.set_result(None)
+        session.abandon()
+        dispatcher.executor.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_mpi_comm_reuse_rank_zero_callback_cannot_join_itself(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    session = mpi.MpiCommSession.__new__(mpi.MpiCommSession)
+    session.n_workers = 1
+    session.owns_mpi_pool = True
+    session.mpi_pool = Mock()
+    session._rank0_dispatcher = dispatcher = mpi._Rank0Dispatcher()
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+    gate = threading.Event()
+    done = Future()
+
+    def close(_: Future) -> None:
+        try:
+            session.shutdown()
+        except RuntimeError as error:
+            done.set_exception(error)
+        else:
+            done.set_result(None)
+
+    try:
+        task, = session.submit(gate.wait, 3)
+        task.add_done_callback(close)
+        gate.set()
+        with pytest.raises(RuntimeError, match="rank-zero"):
+            done.result(2)
+        assert session._rank0_dispatcher is dispatcher
+        # A finalizer on the same thread must arrange the close elsewhere.
+        gate.clear()
+        task, = session.submit(gate.wait, 3)
+        task.add_done_callback(lambda _: session._finalize())
+        gate.set()
+        assert session._get_shutdown_wait_done().wait(3)
+        assert not session._is_abandoned()
+        session.shutdown()
+        session.shutdown()
+    finally:
+        gate.set()
+        session.abandon()
+        dispatcher.executor.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_mpi_pool_partial_interrupted_manager_registration(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    _core = (sys.modules.get("mpi4py.futures._lib")
+             or sys.modules["mpi4py.futures._core"])
+    if _core.SharedPool is not None:
+        pytest.skip("Requires a private mpi4py spawn manager")
+    registered = []
+
+    class InterruptRegistration(dict):
+
+        def __setitem__(self, thread, queue):
+            super().__setitem__(thread, queue)
+            registered.append(thread)
+            raise KeyboardInterrupt("registered before activation")
+
+    registry = InterruptRegistration()
+    monkeypatch.setattr(_core, "THREADS_QUEUES", registry)
+    manager = Mock()
+    monkeypatch.setattr(_core, "_manager_spawn", manager)
+    session = mpi.MpiPoolSession(1)
+    pool = session.mpi_pool
+    try:
+        with pytest.raises(KeyboardInterrupt, match="before activation"):
+            session.submit(abs, -1)
+        assert session._is_abandoned() and getattr(pool, "_shutdown")
+        assert getattr(pool, "_pool") is None
+        thread, = registered
+        thread.join(2)
+        assert thread.daemon and not thread.is_alive()
+        assert not registry
+        manager.assert_not_called()
+    finally:
+        session.abandon()
+
+
+@pytest.mark.cpu_only
+def test_mpi_pool_partial_admission_interrupt_releases_only_own_token() -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    class Interrupted(mpi._Admission):
+
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "owner" and value is not None and self.interrupt:
+                self.interrupt = False
+                raise KeyboardInterrupt("after claim")
+
+    session = MpiPoolSession.__new__(MpiPoolSession)
+    session._submit_lock = gate = Interrupted()
+    session.n_workers = 1
+    session.mpi_pool = Mock()
+    session.mpi_pool.submit.return_value = Future()
+    gate.interrupt = True
+    with pytest.raises(KeyboardInterrupt) as raised:
+        session.submit(abs, -1)
+    assert mpi.is_pre_dispatch_failure(raised.value, session)
+    assert gate.owner is None
+    assert len(session.submit(abs, -2)) == 1
+    session.mpi_pool.submit.assert_called_once()
+    session.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_health_preserves_consumed_decode_failure() -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    client = object.__new__(RemoteMpiCommSessionClient)
+    client._is_shutdown = False
+    client._pending_responses = []
+    client._io_lock = threading.Lock()
+    client.queue = Mock()
+    client.queue.poll.side_effect = [
+        zmq.Again(),
+        True,
+        True,
+        True,
+        True,
+    ]
+    client.queue.get.side_effect = [[1],
+                                    ModuleNotFoundError("task type"), [3],
+                                    mpi.RemoteWorkerDeath("Error", "later")]
+    assert client.peek_worker_error() is None
+    assert "later" in str(client.peek_worker_error())
+    assert client.poll() == [1]
+    with pytest.raises(ModuleNotFoundError, match="task type"):
+        client.poll()
+    assert client.poll() == [3]
+    with pytest.raises(RuntimeError, match="later"):
+        client.poll()
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_refusal_retry_and_interrupted_exchange(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    replied = threading.Event()
+
+    def respond(server, release):
+        assert server.get(timeout=5).args == (-1, )
+        server.put(
+            mpi._RemoteRefusal(
+                mpi.RemoteWorkerDeath("RuntimeError", "start failed")))
+        assert server.get(timeout=5).args == (-2, )
+        server.put([2])
+        assert server.get(timeout=5).args == (-3, )
+        server.put([3])
+        replied.set()
+        assert release.wait(5)
+
+    with _remote_mpi_pair_session(monkeypatch, respond) as (client, executor):
+        with pytest.raises(RuntimeError, match="start failed"):
+            client.submit_sync(abs, -1)
+        assert client.submit_sync(abs, -2) == [2]
+        contended = threading.Event()
+        retry = Future()
+
+        def next_loader():
+            # The next caller must not be able to send before retirement.
+            if client._exchange_lock.acquire(blocking=False):
+                client._exchange_lock.release()
+                raise AssertionError("concurrent untagged exchanges")
+            contended.set()
+            return client.submit_sync(abs, -4)
+
+        def interrupt():
+            nonlocal retry
+            assert replied.wait(5)
+            _forbid_client_sends(monkeypatch, client)
+            retry = executor.submit(next_loader)
+            assert contended.wait(2)
+            raise KeyboardInterrupt
+
+        with patch.object(client, "poll", side_effect=interrupt):
+            with pytest.raises(KeyboardInterrupt):
+                client.submit_sync(abs, -3)
+        with pytest.raises(RuntimeError, match="abandoned"):
+            retry.result(2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("kind", ["pool", "comm"])
+def test_mpi_sync_checks_own_batch_after_manager_exit(
+        monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    cls = mpi.MpiCommSession if kind == "comm" else mpi.MpiPoolSession
+    session = cls.__new__(cls)
+    session.n_workers = 2
+    session.mpi_pool = Mock()
+    pending = Future()
+    manager = Mock()
+    manager.is_alive.return_value = False
+    session._shutdown_pool_thread = manager
+    session.mpi_pool._pool = None
+    unrelated = Future()
+    unrelated.set_result(None)
+    if kind == "comm":
+        assert isinstance(session, mpi.MpiCommSession)
+        session.owns_mpi_pool = False
+        session._rank0_dispatcher = mpi._Rank0Dispatcher()
+        session._peer_futures = {pending}
+        session._rank_futures = {pending}
+        # A pending local rank zero alone does not imply a failed batch.
+        assert mpi.check_batch_error(session, [Future(), unrelated]) is None
+    assert mpi.check_batch_error(session, [unrelated]) is None
+    monkeypatch.setattr(session, "submit", Mock(return_value=[pending]))
+    with ThreadPoolExecutor(1) as caller:
+        try:
+            with pytest.raises(RuntimeError, match="manager"):
+                caller.submit(session.submit_sync, abs, -1).result(2)
+            assert session._is_abandoned()
+        finally:
+            pending.set_result(1)
+            session.shutdown(wait=False)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("entry",
+                         ["submit", "start", "size", "retire", "publish"])
+def test_mpi_local_owned_manager_rollback(monkeypatch: pytest.MonkeyPatch,
+                                          entry: str) -> None:
+    """Exercise mpi4py's real exit registry, including its copied thread list."""
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    core = sys.modules.get(
+        "mpi4py.futures._lib") or sys.modules["mpi4py.futures._core"]
+    if core.SharedPool is not None:
+        pytest.skip("Requires a private mpi4py spawn manager")
+    registry = core.THREADS_QUEUES
+    release = threading.Event()
+    ready = threading.Event()
+    threads = []
+
+    class ObserveRegistry:
+        pop = registry.pop
+
+        def __setitem__(self, thread, queue) -> None:
+            registry[thread] = queue
+            threads.append(thread)
+            if entry == "submit":
+                raise KeyboardInterrupt("during registration")
+            if entry == "publish":
+                session.release_exit_joins()
+
+    def spawn(manager, options):
+        assert release.wait(5)
+
+    def wait(manager):
+        ready.set()
+        if entry != "retire":
+            raise KeyboardInterrupt("during readiness")
+        assert manager.event.wait(5)
+
+    monkeypatch.setattr(core, "THREADS_QUEUES", ObserveRegistry())
+    monkeypatch.setattr(core, "_manager_spawn", spawn)
+    monkeypatch.setattr(core.Pool, "wait", wait)
+    session = mpi.MpiPoolSession(1)
+    executor = session.mpi_pool
+    assert executor is not None
+    try:
+        if entry == "retire":
+            with ThreadPoolExecutor(2) as callers:
+                waiter = callers.submit(executor.bootup)  # codespell:ignore
+                assert ready.wait(2)
+                thread, = threads
+                assert thread in registry
+                copied_join = callers.submit(thread.join)
+                session.release_exit_joins()
+                with pytest.raises(RuntimeError, match="retired"):
+                    waiter.result(2)
+                copied_join.result(2)
+        elif entry == "publish":
+            with pytest.raises(RuntimeError, match="retired"):
+                executor.submit(abs, -1)
+        else:
+            with pytest.raises(KeyboardInterrupt, match="during"):
+                if entry == "submit":
+                    executor.submit(abs, -1)
+                elif entry == "start":
+                    executor.bootup(wait=True)  # codespell:ignore
+                else:
+                    getattr(executor, "_max_workers")
+        thread, = threads
+        assert thread.daemon and thread.name == "MpiPoolManager"
+        assert thread not in registry
+        assert getattr(executor, "_shutdown")
+    finally:
+        release.set()
+        session.abandon()
+        for thread in threads:
+            thread.join(2)
+            assert not thread.is_alive()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failed", [False, True])
+def test_mpi_local_manager_outcome_controls_cleanup(
+        monkeypatch: pytest.MonkeyPatch, failed: bool) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    session = mpi.MpiPoolSession.__new__(mpi.MpiPoolSession)
+    session.mpi_pool = pool = Mock()
+    session.n_workers = 1
+    session._worker_identities = ((101, b"local"), )
+    pool.submit.return_value = Future()
+    terminate = Mock()
+    monkeypatch.setattr(mpi, "_terminate_pool_workers", terminate)
+    work, = session.submit(abs, -1)
+    pool._pool.thread.is_alive.return_value = False
+    pool._pool.failed = failed
+    pool._pool.disconnected = not failed
+    if failed:
+        work.set_result(1)
+    session.shutdown()
+    if failed:
+        terminate.assert_called_once_with(session._worker_identities)
+    else:
+        session._on_shutdown_timeout()
+        terminate.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("identity", [(101, None), (101, b"local")])
+def test_mpi_local_server_waits_for_unknown_exit(
+        monkeypatch: pytest.MonkeyPatch, identity: tuple[int,
+                                                         bytes | None]) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    session = mpi.MpiPoolSession.__new__(mpi.MpiPoolSession)
+    session._owned_by_server = True
+    session.n_workers = 1
+    session.mpi_pool = pool = Mock()
+    session._identity_futures = (Future(), )
+    session._identity_futures[0].set_result(identity)
+    clock = [0.0]
+
+    def tick(delay: float) -> None:
+        clock[0] += delay
+        pool._pool.disconnected = True
+
+    terminate = Mock()
+    monkeypatch.setattr(mpi, "_terminate_pool_workers", terminate)
+    monkeypatch.setattr(mpi, "_process_record", lambda pid: None)
+    monkeypatch.setattr(mpi.os,
+                        "pidfd_open",
+                        Mock(side_effect=PermissionError()),
+                        raising=False)
+    monkeypatch.setattr(mpi.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mpi.time, "sleep", tick)
+    session.release_exit_joins()
+    session._finish_server_shutdown(0.2)
+    assert clock == [0.05]
+    terminate.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("stage", ["publication", "callback"])
+def test_mpi_local_abort_during_probe_publication(
+        monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    class Interrupted(mpi.MpiPoolSession):
+
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "_identity_futures" and value and stage == "publication":
+                raise KeyboardInterrupt("publishing probes")
+
+    session = Interrupted.__new__(Interrupted)
+    session.n_workers = 2
+    session.mpi_pool = pool = Mock()
+    session._identity_futures = None
+    probes = (Future(), Future())
+    requests = Mock()
+    monkeypatch.setattr(mpi, "_terminate_pool_workers", requests)
+
+    def enqueue(*args):
+        if pool.submit.call_count == 1:
+            session.abort()
+            return probes[0]
+        return probes[1]
+
+    pool.submit.side_effect = enqueue
+    if stage == "callback":
+        add = probes[1].add_done_callback
+
+        def interrupt(fn):
+            monkeypatch.setattr(probes[1], "add_done_callback", add)
+            raise KeyboardInterrupt("registering callback")
+
+        monkeypatch.setattr(probes[1], "add_done_callback", interrupt)
+    with pytest.raises(KeyboardInterrupt,
+                       match="publishing probes|registering callback"):
+        session.submit(abs, -1)
+    assert session._identity_futures == probes and pool.submit.call_count == 2
+    for i, probe in enumerate(probes):
+        probe.set_result((101 + i, b"local"))
+    assert [c.args[0] for c in requests.call_args_list] == [((101, b"local"), ),
+                                                            ((102, b"local"), )]
+    assert session._get_shutdown_done().wait(2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_mpi_local_abort_retries_only_unfinished_workers(
+        monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    session = mpi.MpiPoolSession.__new__(mpi.MpiPoolSession)
+    session.n_workers = 2
+    session.mpi_pool = Mock()
+    session._worker_identities = ((101, b"local"), (102, b"local"), (103, None))
+    monkeypatch.setattr(os, "getpid", lambda: 999)
+    opened = Mock(side_effect=[11, failure(), 12])
+    send = Mock()
+    monkeypatch.setattr(os, "pidfd_open", opened, raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
+    monkeypatch.setattr(mpi, "_process_start_time", lambda _: b"local")
+    with patch.object(os, "close"):
+        if failure is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt):
+                session.abort()
+        else:
+            session.abort()
+        session.abort()
+        session.abort()
+    assert [c.args[0] for c in opened.call_args_list] == [101, 102, 102]
+    assert [c.args[0] for c in send.call_args_list] == [11, 12]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("event", ["exit", "delivery", "cancel"])
+def test_mpi_local_borrowed_pool_retirement(monkeypatch: pytest.MonkeyPatch,
+                                            event: str) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    session = mpi.MpiPoolSession.__new__(mpi.MpiPoolSession)
+    session.mpi_pool = pool = Mock()
+    session.n_workers = 1
+    session._worker_identities = ((101, b"local"), )
+    monkeypatch.setattr(mpi, "_process_record", lambda _: (b"S", b"local"))
+    monkeypatch.setattr(mpi, "_terminate_pool_workers", Mock())
+    monkeypatch.setattr(mpi.threading, "Timer", Mock())
+    pool.submit.side_effect = [Future(), Future()]
+    work, = session.submit(dict, _return_task_error=True)
+    with pytest.raises(RuntimeError, match="still in use"):
+        session.submit(abs, -1)
+    work.set_result(ValueError("task returned"))
+    work, = session.submit(dict, _return_task_error=True)
+    if event == "exit":
+        work.set_result(None)
+        monkeypatch.setattr(mpi, "_process_record", lambda _: (b"Z", b"local"))
+    elif event == "cancel":
+        assert work.cancel()
+    else:
+        work.set_exception(TypeError("failed to encode"))
+    with pytest.raises(RuntimeError, match="exited|shut down"):
+        session.submit(abs, -2)
+    session.shutdown()
+    assert pool.submit.call_count == 2
+    pool.shutdown.assert_called_once_with(wait=False)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", ["start", "append", "abandon"])
+def test_mpi_comm_reuse_withdraws_only_local_work(
+        monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    from collections import deque
+
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    dispatcher = mpi._Rank0Dispatcher()
+    pool = Mock()
+    first, retry = Future(), Future()
+    pool.submit.side_effect = [first, retry]
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+
+    def borrow() -> mpi.MpiCommSession:
+        session = mpi.MpiCommSession.__new__(mpi.MpiCommSession)
+        session.n_workers = 2
+        session.owns_mpi_pool = False
+        session.mpi_pool = pool
+        session._rank0_dispatcher = dispatcher
+        return session
+
+    class InterruptedQueue(deque):
+
+        def append(self, item) -> None:
+            super().append(item)
+            raise KeyboardInterrupt("after append")
+
+    owner, borrower = borrow(), borrow()
+    try:
+        leader, peer = owner.submit(abs, -1)
+        assert leader.result(2) == 1
+        if failure == "abandon":
+            queued = borrower.submit(abs, -2)
+            borrower.abandon()
+            for target in queued:
+                with pytest.raises(RuntimeError, match="retired"):
+                    target.result(2)
+        else:
+            with monkeypatch.context() as scoped:
+                if failure == "start":
+                    scoped.setattr(threading.Thread, "start",
+                                   Mock(side_effect=KeyboardInterrupt))
+                else:
+                    scoped.setattr(dispatcher, "queued", InterruptedQueue())
+                with pytest.raises(KeyboardInterrupt) as exc:
+                    borrower.submit(abs, -2)
+                assert mpi.is_pre_dispatch_failure(exc.value, borrower)
+                assert not dispatcher.queued
+            borrower.shutdown()
+        assert dispatcher.drained.wait(2)
+        assert not borrower._rank_futures
+        assert not owner._is_abandoned() and pool.submit.call_count == 1
+        first.set_result(1)
+        assert peer.result(2) == 1
+        retry.set_result(3)
+        assert owner.submit_sync(abs, -3) == [3, 3]
+    finally:
+        if not first.done():
+            first.set_result(1)
+        owner.abandon()
+        borrower.abandon()
+        dispatcher.executor.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_mpi_comm_reuse_callback_cannot_block_sibling_delivery(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    dispatcher = mpi._Rank0Dispatcher()
+    session = mpi.MpiCommSession.__new__(mpi.MpiCommSession)
+    session.n_workers = 3
+    session.owns_mpi_pool = False
+    session.mpi_pool = pool = Mock()
+    session._rank0_dispatcher = dispatcher
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+    first, second = Future(), Future()
+    pool.submit.side_effect = [first, second]
+    entered = threading.Event()
+    finished = threading.Event()
+    release = threading.Event()
+
+    def block(future: Future) -> None:
+        entered.set()
+        release.wait(5)
+        finished.set()
+
+    try:
+        leader, peer, sibling = session.submit(abs, -1)
+        peer.add_done_callback(block)
+        assert leader.result(2) == 1
+        first.set_result(1)
+        assert entered.wait(2)
+        second.set_result(1)
+        assert sibling.result(2) == 1
+        assert not finished.is_set()
+        session.abandon()
+        assert not dispatcher.abandoned
+    finally:
+        release.set()
+        assert finished.wait(2)
+        dispatcher.executor.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_mpi_local_legacy_health_and_single_pass_batch() -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    class Forward(mpi.MpiCommSession):
+
+        def check_worker_error(self, futures=None):
+            return super().check_worker_error(futures)
+
+    session = Forward.__new__(Forward)
+    session.n_workers = 2
+    session.owns_mpi_pool = False
+    session.mpi_pool = pool = Mock()
+    session._rank0_dispatcher = mpi._Rank0Dispatcher()
+    leader, peer = Future(), Future()
+    session._rank_futures = {leader, peer}
+    session._peer_futures = {peer}
+    pool._pool.thread.is_alive.return_value = False
+    assert mpi.check_batch_error(session, [leader]) is None
+    session._abandoned = True
+    error = mpi.check_batch_error(session, iter([leader]))
+    assert isinstance(error, RuntimeError) and "retired" in str(error)
+    session._abandoned = False
+    calls = []
+
+    def legacy():
+        calls.append(True)
+        return None
+
+    with patch.object(session, "check_worker_error", legacy):
+        assert mpi.check_batch_error(session, [leader]) is None
+        leader.set_result(1)
+        with pytest.raises(RuntimeError, match="manager exited"):
+            session.shutdown()
+        assert len(calls) == 2
+
+    def failing(futures=None):
+        calls.append(True)
+        raise TypeError("inside provider")
+
+    with patch.object(session, "check_worker_error", failing):
+        with pytest.raises(TypeError, match="inside provider"):
+            mpi.check_batch_error(session, [peer])
+    assert len(calls) == 3
+
+
+@pytest.mark.cpu_only
+def test_mpi_local_interrupted_admission_release() -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    gate = mpi._Admission()
+    entered = threading.Event()
+    wait = gate.condition.wait
+    notify = gate.condition.notify_all
+
+    def observe(*args) -> bool:
+        entered.set()
+        return wait(*args)
+
+    def interrupt() -> None:
+        gate.condition.notify_all = notify
+        raise KeyboardInterrupt("before notification")
+
+    def claim() -> bool:
+        with gate.claim() as claimed:
+            return claimed
+
+    with patch.object(gate.condition, "wait",
+                      observe), ThreadPoolExecutor(1) as caller:
+        with pytest.raises(KeyboardInterrupt, match="before notification"):
+            with gate.claim():
+                waiter = caller.submit(claim)
+                assert entered.wait(2)
+                gate.condition.notify_all = interrupt
+        try:
+            assert waiter.result(2)
+        finally:
+            gate.wake()
+
+
+@pytest.mark.cpu_only
+def test_mpi_local_nonblocking_close_seals_dispatcher() -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    owner, borrower = (mpi.MpiCommSession.__new__(mpi.MpiCommSession)
+                       for _ in range(2))
+    dispatcher = mpi._Rank0Dispatcher()
+    pool = Mock()
+    for session in (owner, borrower):
+        session.mpi_pool = pool
+        session.n_workers = 2
+        session.owns_mpi_pool = session is owner
+        session._rank0_dispatcher = dispatcher
+    with dispatcher.lock.claim():
+        owner.shutdown(wait=False)
+        with pytest.raises(RuntimeError, match="shut down"):
+            borrower.submit(abs, -1)
+    owner.shutdown()
+    borrower.shutdown()
+    pool.submit.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_mpi_local_failed_manager_resubmission(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The initializer failure callback can submit without blocking the manager."""
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    core = sys.modules.get(
+        "mpi4py.futures._lib") or sys.modules["mpi4py.futures._core"]
+    if core.SharedPool is not None:
+        pytest.skip("Requires a private mpi4py spawn manager")
+    release = threading.Event()
+    finished = threading.Event()
+
+    def fail(manager, options) -> None:
+        assert release.wait(3)
+        manager.broken("initializer failed")
+        finished.set()
+
+    monkeypatch.setattr(core, "_manager_spawn", fail)
+    executor = mpi.create_mpi_pool_executor(1)
+    retry = Future()
+
+    def resubmit(future: Future) -> None:
+        try:
+            executor.submit(abs, -2)
+        except RuntimeError as error:
+            retry.set_result(error)
+
+    try:
+        first = executor.submit(abs, -1)
+        first.add_done_callback(resubmit)
+        release.set()
+        assert "initializer failed" in str(retry.result(2))
+        assert finished.wait(2)
+    finally:
+        release.set()
+        if finished.is_set():
+            executor.shutdown()
+        else:
+            mpi._abandon_mpi_pool_threads(executor)
+
+
+@pytest.mark.cpu_only
+def test_mpi_local_grouped_mpi_failure_is_not_a_task_reply(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    if sys.version_info < (3, 11):
+        pytest.skip("Exception groups require Python 3.11")
+    import builtins
+
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+    group = getattr(builtins, "ExceptionGroup")
+    nested = group("outer", [group("inner", [mpi.MPI.Exception(1)])])
+    with pytest.raises(group) as caught:
+        mpi._run_on_each_rank(Mock(side_effect=nested), (), {})
+    assert caught.value is nested
+
+
+@pytest.mark.cpu_only
+def test_mpi_local_failed_reply_encoding_releases_frames(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor import mpi_session as mpi
+
+    monkeypatch.setattr(mpi._utils, "comm", Mock(), raising=False)
+
+    def fail() -> None:
+        raise ValueError(lambda: None)
+
+    reply = mpi._run_on_each_rank(fail, (), {})
+    assert isinstance(reply, mpi._RankFailure)
+    with pytest.raises((AttributeError, pickle.PicklingError)):
+        pickle.dumps(reply)
+    assert reply.error.__traceback__ is None

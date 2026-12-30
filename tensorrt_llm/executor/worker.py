@@ -48,7 +48,7 @@ from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
                                 uses_collective_shutdown)
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
-from .mpi_session import set_mpi_session_cpp
+from .mpi_session import _contains_mpi_error, set_mpi_session_cpp
 from .packed_postproc import pack_postproc_responses, streaming_clients
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
@@ -742,7 +742,9 @@ def worker_main(
     hmac_key: bytes = b"",
     control_addr: Optional[str] = None,
     tokenizer_dir: Optional[Path] = None,
-) -> None:
+    *,
+    _return_task_error: bool = False,
+) -> Exception | None:
 
     # Keep this inline pre-barrier prelude in sync with
     # ``_run_worker_pre_barrier_prelude`` (used by ``direct_worker_main``).
@@ -1375,8 +1377,12 @@ def worker_main(
                 relay_postproc_pools.clear()
 
     control_server = None
+    # Only a borrowed local pool distinguishes a delivered task error from
+    # a failure to run, clean up, or deliver the worker task.
+    return_task_error = _return_task_error and supervised is None
     try:
         with worker:
+            in_task = not is_leader
             try:
                 worker.block_subordinates()
 
@@ -1445,6 +1451,9 @@ def worker_main(
                                 "Controller did not acknowledge READY")
                     elif not worker_init_status_queue.notify_with_retry(
                             ready_msg):
+                        if return_task_error:
+                            raise RuntimeError(
+                                "Failed to deliver READY to proxy")
                         logger.warning(
                             "Failed to deliver ready signal to proxy, continuing anyway"
                         )
@@ -1470,6 +1479,7 @@ def worker_main(
                         if owner_queue is not None else _incoming_requests(
                             request_queue, worker, serve_engine_wire_mode))
                     for req in requests:
+                        in_task = True
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
                         elif isinstance(req, StartProfileRequest):
@@ -1536,6 +1546,7 @@ def worker_main(
                         else:
                             raise ValueError(
                                 f"Unknown request type: {type(req)}")
+                        in_task = False
 
                     notify_proxy_threads_to_quit()
                     if supervised is not None:
@@ -1547,11 +1558,17 @@ def worker_main(
                 raise e
 
             except Exception as e:  # other critical errors
+                can_return = (
+                    return_task_error and in_task and not _contains_mpi_error(e)
+                    and not isinstance(e, (zmq.ZMQError, StrictProtoWireError)))
                 if is_leader:
-                    notify_proxy_threads_to_quit(raise_on_failure=False)
+                    notify_proxy_threads_to_quit(raise_on_failure=can_return)
                 logger.error(traceback.format_exc())
-                # This will be captured by mpi4py and handled by future.done_callback
-                raise e
+                if can_return:
+                    # Context exit and both finally blocks must succeed before
+                    # mpi4py can serialize the value. Cleanup errors propagate.
+                    return BaseException.with_traceback(e, None)
+                raise
             finally:
                 # Release bound methods before worker.__exit__ collects the
                 # engine. MPI workers can host another engine in this process.

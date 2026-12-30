@@ -324,6 +324,9 @@ class _ReusableSession:
         if self._dead or self._released:
             return
         self._released = True
+        if getattr(self._real, "_pool_dead", False) is True:
+            self._cache._retire(self._real)
+            return
         if self._cache.failed_items > self._failed_items_at_acquire:
             # The pool may carry worker-side state the health probe cannot
             # see (the failure fence's reason): never hand it out again.
@@ -502,6 +505,9 @@ class SessionReuseCache:
             return real_cls(n_workers=n_workers, wait_shutdown=True)
         with self._lock:
             real = self._pools.pop(n_workers, None)
+        if real is not None and getattr(real, "_pool_dead", False) is True:
+            self._retire(real)
+            real = None
         # Idle pools of other sizes still hold GPU memory.
         self.drain()
         if real is not None:

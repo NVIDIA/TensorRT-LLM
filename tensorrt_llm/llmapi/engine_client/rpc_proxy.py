@@ -12,15 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import json
 import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, wait
 from typing import List, Optional, Union
 
+from ...executor import mpi_session as mpi
 from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.mpi_session import (MpiPoolSession, MpiSession,
                                      validate_session_world_size)
-from ...executor.rpc.rpc_common import RPCError
-from ...executor.rpc_worker import RpcWorker
+from ...executor.rpc.rpc_client import StreamEnd
+from ...executor.rpc.rpc_common import RPCError, RPCTimeout
+from ...executor.rpc_worker import RpcCleanupError, RpcWorker
 from ...executor.utils import (PostprocWorkerConfig,
                                _check_collective_rpc_guard,
                                create_mpi_comm_session,
@@ -54,6 +59,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         is_llm_executor: whether this is an llm executor
         """
         self.init_rpc_executor()
+        self._shutdown_lock = threading.Lock()
 
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
@@ -67,27 +73,55 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         )
 
         self.model_world_size = model_world_size
-        self._create_mpi_session(model_world_size, mpi_session)
+        self.mpi_session = None
+        self._owns_mpi_session = mpi_session is None
+        launched = ready = False
+        try:
+            self._create_mpi_session(model_world_size, mpi_session)
+            self.worker_kwargs = dict(worker_kwargs, hmac_key=self.hmac_key)
+            if self.worker_kwargs.get("llm_args") is not None:
+                from ..._torch.pyexecutor.forward_hot_reload import \
+                    propagate_startup_environment
+                self.worker_kwargs["llm_args"] = propagate_startup_environment(
+                    self.worker_kwargs["llm_args"], copy_args=True)
 
-        from ..._torch.pyexecutor.forward_hot_reload import \
-            propagate_startup_environment
-        worker_kwargs = dict(worker_kwargs)
-        if worker_kwargs.get("llm_args") is not None:
-            worker_kwargs["llm_args"] = propagate_startup_environment(
-                worker_kwargs["llm_args"], copy_args=True)
+            if (self._uses_collective_shutdown()
+                    and not mpi.supports_rank_futures(self.mpi_session)):
+                raise ValueError(
+                    "Collective RPC shutdown requires worker completion futures. "
+                    "Use a local MPI session or disable per_layer_dynamic and "
+                    "adaptive EPLB when using pre-spawned remote MPI workers.")
 
-        # Inject the generated HMAC key into worker_kwargs for workers
-        worker_kwargs['hmac_key'] = self.hmac_key
-        self.worker_kwargs = worker_kwargs
-
-        self.launch_workers()
-
-        # Invoke model creation on the remote
-        # TBD: Move model creation to the mpi task, or left in RPC?
-        self.setup_engine_remote()
-
-        # Setup main loop after engine is ready
-        self._setup_mainloop_with_tasks()
+            # Schedule before dispatch, without tying interpreter exit to a
+            # possibly silent RPC peer. Only a proven rejection permits reuse.
+            setup = self.rpc_client._control_future("setup_engine")
+            launched = True
+            try:
+                self.launch_workers()
+            except BaseException as error:
+                launched = not mpi.is_pre_dispatch_failure(
+                    error, self.mpi_session)
+                raise
+            # An error reply does not prove the other ranks left setup.
+            self._wait_for_engine_setup(setup)
+            ready = True
+            self._setup_mainloop_with_tasks()
+        except BaseException as error:
+            if ready:
+                # No stream is guaranteed to have started. Rank zero still
+                # needs a normal shutdown after successful engine setup.
+                self._stream_end = None
+                try:
+                    self.shutdown()
+                except BaseException as cleanup_error:
+                    logger.warning(
+                        f"RPC shutdown after response thread failure: {cleanup_error}"
+                    )
+            if not self._shutdown_event.is_set():
+                self.doing_shutdown = True
+                self._abandon_session(error, launched=launched)
+                self._stop_response_loop()
+            raise
 
     def launch_workers(self):
         logger.debug("Launching workers")
@@ -98,12 +132,24 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                                       rpc_addr=self.rpc_addr,
                                                       **self.worker_kwargs)
 
+        if self._uses_collective_shutdown():
+            futures = self.worker_futures
+            if (not isinstance(futures, (list, tuple))
+                    or len(futures) != self.model_world_size
+                    or not all(isinstance(f, Future) for f in futures)
+                    or len({id(f)
+                            for f in futures}) != self.model_world_size):
+                raise RuntimeError(
+                    "MPI provider did not return one distinct completion future "
+                    "per rank after dispatch. Do not reuse this session.")
+
     def _setup_mainloop_with_tasks(self):
         """Setup mainloop with tasks needed for RpcProxy.
 
         Note: Stats and kv_events are now fetched on-demand via direct RPC calls
         (get_stats, aget_stats, get_kv_events, aget_kv_events), not via streaming loops.
         """
+        self._stream_end = StreamEnd(self._discard_responses)
         tasks = [
             self._fetch_responses_loop_async,
         ]
@@ -313,26 +359,149 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         """Get serialized DataTransceiverState from worker runtime via RPC."""
         return self.rpc_client.get_data_transceiver_state().remote()
 
-    def setup_engine_remote(self):
-        return self.rpc_client.setup_engine().remote(need_response=True)
+    def _borrowed_batch_returned(self):
+        # Late cleanup must not inspect or retire the next borrower's batch.
+        futures = getattr(self, "worker_futures", None)
+        session = self.mpi_session
+        pool = getattr(getattr(session, "submit", None), "__self__", None)
+        return (session is not None and not self._owns_mpi_session and futures
+                and isinstance(pool, (mpi.MpiCommSession, MpiPoolSession))
+                and all(mpi._rank_completed(future) for future in futures))
+
+    def _batch_error(self):
+        # A plain Future cancelled before dispatch need not wake wait().
+        if any(f.cancelled() for f in self.worker_futures):
+            return CancelledError("RPC worker future was cancelled")
+        if self._borrowed_batch_returned():
+            return None
+        return mpi.check_batch_error(self.mpi_session, self.worker_futures)
+
+    def _check_worker_failure(self) -> None:
+        for worker in self.worker_futures:
+            if worker.done():
+                worker.result()
+        error = self._batch_error()
+        if isinstance(error, BaseException):
+            raise error
+
+    def _wait_for_engine_setup(self, setup):
+        # Do not impose a deadline on healthy model loading. Non-collective
+        # followers can finish normally before rank zero replies.
+        workers = set(self.worker_futures)
+        while True:
+            done, _ = wait([setup, *workers],
+                           timeout=0.2,
+                           return_when=FIRST_COMPLETED)
+            if setup.done() and setup.exception() is not None:
+                return setup.result()
+            try:
+                self._check_worker_failure()
+            except Exception:
+                # A worker may fail immediately after sending its setup error.
+                if wait([setup],
+                        timeout=0.2)[0] and setup.exception() is not None:
+                    return setup.result()
+                raise
+            if setup.done():
+                return setup.result()
+            workers.difference_update(done)
+            if self.worker_futures and (not workers or
+                                        (self._uses_collective_shutdown()
+                                         and done)):
+                # A setup error can already be on its way from rank zero.
+                if wait([setup], timeout=2.0)[0]:
+                    return setup.result()
+                raise RuntimeError(
+                    "RPC worker exited before engine setup completed")
+
+    def _shutdown_call(self, method: str) -> None:
+        # Include send time. The server deadline alone cannot bound a stalled
+        # transport, nor detect an MPI worker or manager dying mid-call.
+        timeout = self._COLLECTIVE_SHUTDOWN_TIMEOUT_S
+        deadline = time.monotonic() + timeout
+        call = self.rpc_client._control_future(method, timeout)
+        try:
+            while True:
+                self._check_worker_failure()
+                if call.done():
+                    return call.result()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RPCTimeout(f"Timed out waiting for RPC {method}")
+                wait([call], timeout=min(0.1, remaining))
+        finally:
+            call.cancel()
+
+    def _drain_stream(self) -> None:
+        end = self._stream_end
+        if end is None:
+            return
+        deadline = time.monotonic() + self._COLLECTIVE_SHUTDOWN_TIMEOUT_S
+        while True:
+            self._check_worker_failure()
+            if isinstance(end, StreamEnd) and end.cancel_error is not None:
+                self._stream_drain_error = copy.copy(end.cancel_error)
+            if (isinstance(end, StreamEnd) and not end.send_started and
+                (end.cancel_error is not None or self._response_loop_finished)):
+                return
+            if end.is_set() or isinstance(self.rpc_client._reader_error,
+                                          BaseException):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if self._stream_drain_error is not None:
+                    return
+                raise TimeoutError("Timed out draining RPC worker responses")
+            end.wait(min(0.1, remaining))
+
+    def _shutdown_rank_local(self) -> None:
+        # Even after losing a peer manager, rank zero may still need this
+        # message. Bound the send independently of the worker join.
+        timeout = self._COLLECTIVE_SHUTDOWN_TIMEOUT_S
+        call = self.rpc_client._control_future("shutdown",
+                                               timeout,
+                                               need_response=False)
+        deadline = time.monotonic() + timeout
+        failure = None
+        try:
+            while not call.done():
+                if failure is None:
+                    error = self._batch_error()
+                    if isinstance(error, BaseException):
+                        failure = error
+                        deadline = min(deadline, time.monotonic() + 1.0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if failure is not None:
+                        raise failure
+                    raise RPCTimeout("Timed out sending RPC shutdown")
+                wait([call], timeout=min(0.1, remaining))
+            call.result()
+            if failure is not None:
+                raise failure
+        finally:
+            call.cancel()
 
     def _uses_collective_shutdown(self) -> bool:
         return uses_collective_shutdown(
             getattr(self, "worker_kwargs", {}).get("llm_args"))
 
-    def shutdown_remote(self):
+    def shutdown_remote(self) -> None:
+        """Drain acknowledged collective cleanup. Rank-local delivery is best effort."""
         logger_debug("Shutting down rpc remote", color="yellow")
         if not self._uses_collective_shutdown():
-            self.rpc_client.shutdown().remote(need_response=False)
+            self._shutdown_rank_local()
             return
-        # Cleanup must be acknowledged before main_task is allowed to close the
-        # server. The second RPC commits that acknowledged all-rank result; its
-        # response is sent before RpcWorker wakes main_task. The timeout keeps
-        # a dead rank zero from hanging the caller, e.g. an atexit shutdown.
-        timeout = self._COLLECTIVE_SHUTDOWN_TIMEOUT_S
-        self.rpc_client.shutdown().remote(timeout=timeout, need_response=True)
-        self.rpc_client.commit_shutdown().remote(timeout=timeout,
-                                                 need_response=True)
+        self._shutdown_call("shutdown")
+        self._cleanup_acknowledged = True
+        # After acknowledged cleanup the followers need the commit, even
+        # when the stream stalls or the caller interrupts the drain.
+        try:
+            self._drain_stream()
+        except BaseException as error:
+            self._stream_drain_error = error
+        self._shutdown_call("commit_shutdown")
+        self._remote_done = True
 
     def abort_request(self, request_id: int) -> None:
         return self.rpc_client.abort_request(request_id).remote()
@@ -360,119 +529,275 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
     def stop_profile(self) -> None:
         return self.rpc_client.stop_engine_profile().remote(need_response=True)
 
-    def shutdown(self):
-        if self._shutdown_event.is_set():
-            return
-        if not self._uses_collective_shutdown():
-            self._shutdown_rank_local()
-            return
-        self._shutdown_event.set()
-        logger_debug("Shutting down GenerationExecutorRpcProxy", color="yellow")
+    @property
+    def _shutdown_owner(self):
+        attempt = self._shutdown_attempt
+        return None if attempt is None else attempt.runner
 
-        # Keep the server, MPI workers, and retry gate live until every rank has
-        # acknowledged cleanup. RpcWorker resets its engine shutdown guard on a
-        # failed attempt, so the caller may invoke shutdown() again explicitly.
+    _stream_end = None
+    _stream_drain_error: Optional[BaseException] = None
+    _stream_error: Optional[BaseException] = None
+    _cleanup_acknowledged = False
+    _close_failed = False
+    _fatal_error: Optional[BaseException] = None
+
+    _remote_done = False
+    _workers_finished = False
+
+    def _teardown_complete(self):
+        event = getattr(self, "_shutdown_event", None)
+        return event is not None and event.is_set() and not self._close_failed
+
+    def _shutdown_backend(self):
         try:
-            self.shutdown_remote()
+            if self._close_failed:
+                self._close_client()
+            else:
+                self._shutdown_once()
+        except BaseException as error:
+            deferred = self._stream_drain_error
+            if deferred is not None and error is not deferred and error.__cause__ is None:
+                raise error from deferred
+            raise
+        finally:
+            self._stream_drain_error = None
+
+    def _arm_retry_drain(self) -> None:
+        # Cleanup may have stopped rank zero's stream. A retry needs the
+        # unary channel, so bound just this subscription in the background.
+        if self._response_loop_finished or not self.main_loop_thread:
+            self._fail_pending_results()
+            return
+        end = self._stream_end
+        if end is None or end.is_set():
+            return
+
+        def expire():
+            with self._shutdown_lock:
+                active = self._shutdown_attempt
+                if (self._retry_timer is not timer
+                        or (active is not None and active.timer is timer)
+                        or self._response_loop_finished or end.is_set()):
+                    return
+                error = TimeoutError(
+                    "Timed out draining RPC responses after cleanup failure")
+            # The reader may already hold a final that has no queue entry yet.
+            # Only the consumer can fail unmatched requests after that final.
+            self.rpc_client._cancel_stream(end, error)
+
+        timer = threading.Timer(self._COLLECTIVE_SHUTDOWN_TIMEOUT_S, expire)
+        timer.daemon = True
+        with self._shutdown_lock:
+            self._retry_timer = timer
+        try:
+            timer.start()
         except BaseException:
-            self._shutdown_event.clear()
+            # A failed timer must not orphan the consumer or mask the
+            # retryable cleanup error. Order its failure on the reader.
+            expire()
+
+    def _shutdown_once(self):
+        with self._rpc_results_lock:
+            self.doing_shutdown = True
+        try:
+            if not self._remote_done:
+                self.shutdown_remote()
+                self._remote_done = True
+        except BaseException as error:
+            if (not self._cleanup_acknowledged and isinstance(error, RPCError)
+                    and isinstance(error.cause, RpcCleanupError)):
+                try:
+                    self._check_worker_failure()
+                    self._arm_retry_drain()
+                except BaseException as terminal:
+                    self._retire_workers(terminal)
+                    raise
+                raise
+            self._retire_workers(error)
             raise
 
-        # Stop the response loop only after cleanup and commit are acknowledged.
-        if self.main_loop and self.main_loop_task_obj:
-            logger_debug("Cancelling main loop task.", color="yellow")
-            try:
-                self.main_loop.call_soon_threadsafe(
-                    self.main_loop_task_obj.cancel)
-            except Exception as e:
-                logger_debug(f"Error cancelling main loop task: {e}",
-                             color="yellow")
-
-        if self.main_loop_thread and threading.current_thread(
-        ) != self.main_loop_thread:
-            self.main_loop_thread.join(timeout=2.0)
-            if self.main_loop_thread.is_alive():
-                logger.warning("Main loop thread did not exit gracefully")
-
-        shutdown_errors = []
-        # Worker futures complete only after followers observe the commit and
-        # rank zero has joined its RPC server. Always converge them, including
-        # for an externally owned pool, before allowing that pool to be reused.
-        for future in getattr(self, "worker_futures", []):
-            try:
-                future.result()
-            except BaseException as error:
-                shutdown_errors.append(error)
-
-        if self.mpi_session is not None:
-            if self._owns_mpi_session:
-                logger_debug("Shutting down mpi session", color="yellow")
-                try:
-                    self.mpi_session.shutdown()
-                except BaseException as error:
-                    shutdown_errors.append(error)
-            logger_debug("Mpi session shutdown", color="yellow")
-            self.mpi_session = None
-
         try:
-            self.rpc_client.close()
+            if not self._workers_finished:
+                self._finish_shutdown()
+                self._workers_finished = True
         except BaseException as error:
-            shutdown_errors.append(error)
+            self._retire_workers(error)
+            raise
 
-        if shutdown_errors:
-            raise shutdown_errors[0]
-
-    def _shutdown_rank_local(self):
-        """Best-effort teardown for configurations without collective EP resources."""
-        self._shutdown_event.set()
-        logger_debug("Shutting down GenerationExecutorRpcProxy", color="yellow")
-
-        # 1. shutdown the rpc server (PyExecutor Rank 0 + RPC server)
-        self.shutdown_remote()
-
-        # 2. stop the main loop, so that no new rpc requests
-        if self.main_loop and self.main_loop_task_obj:
-            logger_debug("Cancelling main loop task.", color="yellow")
-            # The cancel() is thread-safe
+        close_error = self._stop_response_loop()
+        if self._stream_drain_error is not None:
+            raise self._stream_drain_error
+        if self._stream_error is not None:
+            # A request may retain the stream cause. Never attach a shutdown
+            # caller's traceback to that same exception.
             try:
-                self.main_loop.call_soon_threadsafe(
-                    self.main_loop_task_obj.cancel)
-            except Exception as e:
-                logger_debug(f"Error cancelling main loop task: {e}",
-                             color="yellow")
+                reported = copy.copy(self._stream_error)
+            except Exception:
+                reported = RPCError("RPC stream failed",
+                                    cause=self._stream_error)
+            raise reported
+        if close_error is not None:
+            raise close_error
 
-        # Only join if we're not calling from the main_loop_thread itself
-        # (e.g., during garbage collection in that thread)
-        if self.main_loop_thread and threading.current_thread(
-        ) != self.main_loop_thread:
-            self.main_loop_thread.join(timeout=2.0)
-            if self.main_loop_thread.is_alive():
-                logger.warning("Main loop thread did not exit gracefully")
+    def _retire_workers(self, error: BaseException) -> None:
+        # Release exit joins before cancelling any RPC callbacks. Let finals
+        # already in transit reach the reader even if the leader has failed.
+        self._abandon_session(error)
+        try:
+            if self._stream_end is not None and not self._response_loop_finished:
+                self._stream_end.wait(
+                    min(0.2, self._COLLECTIVE_SHUTDOWN_TIMEOUT_S))
+        except BaseException as drain_error:
+            logger.warning(
+                f"RPC drain after worker failure interrupted: {drain_error}")
+        finally:
+            self._stop_response_loop()
 
-        # 3. shutdown the mpi session, this should wait until all the PyExecutor
-        # processes are shutdown
-        if self.mpi_session is not None:
-            if self._owns_mpi_session:
-                logger_debug("Shutting down mpi session", color="yellow")
-                self.mpi_session.shutdown()
-            else:
-                # Externally owned (shared) session: leave the pool alive, but
-                # wait for this executor's worker tasks to finish so the next
-                # LLM on the pool doesn't race with PyExecutor teardown. Block
-                # without a timeout, mirroring the owned path above
-                # (mpi_session.shutdown() also waits indefinitely); a timeout
-                # that expires would just reintroduce the race it prevents.
-                for future in getattr(self, "worker_futures", []):
+    _response_loop_finished = False
+
+    async def _fetch_responses_loop_async(self):
+        error = None
+        try:
+            await super()._fetch_responses_loop_async()
+        except Exception as exc:
+            # Preserve the engine failure carried by an RPC error frame.
+            error = exc
+            if isinstance(exc, RPCError) and exc.cause is not None:
+                # A decoded custom exception may lack fields needed by its
+                # formatter. The wire wrapper keeps both message and cause.
+                cause = exc.cause
+                if (type(cause).__module__ == "builtins" or
+                    (type(cause).__str__ is BaseException.__str__
+                     and type(cause).__repr__ is BaseException.__repr__)):
+                    error = cause
+        finally:
+            with self._rpc_results_lock:
+                if not self.doing_shutdown:
+                    if error is None:
+                        error = ConnectionError(
+                            "RPC response stream ended unexpectedly")
+                    self._set_fatal_error(error)
+                if self._stream_error is None:
+                    self._stream_error = error
+            self._fail_pending_results()
+            # Consumer completion and a terminal frame on the wire are
+            # independent. Only the reader may signal the latter.
+            self._response_loop_finished = True
+            timer = self._retry_timer
+            if timer is not None:
+                timer.cancel()
+
+    def _fail_pending_results(self) -> None:
+        cause = self._stream_error
+        if cause is None:
+            cause = self._stream_drain_error
+        self._fail_rpc_results(cause if cause is not None else RuntimeError(
+            "RPC executor shut down"))
+
+    def _close_client(self):
+        self._close_failed = True
+        self.rpc_client.close(wait=False)
+        if self.rpc_client._transport_closed is False:
+            raise RuntimeError("RPC client deferred transport close")
+        self._close_failed = False
+
+    def _stop_response_loop(self) -> Optional[BaseException]:
+        self._close_failed = True
+        self._shutdown_event.set()
+        failure = None
+        try:
+            # Cancellation callbacks can themselves wait on this attempt.
+            self._close_client()
+        except BaseException as error:
+            self._close_failed = True
+            failure = error
+            logger.warning(f"Failed to close RPC client: {error}")
+
+        thread = self.main_loop_thread
+        if thread and thread.ident is not None and threading.current_thread(
+        ) != thread:
+            thread.join(timeout=2.0)
+        if thread and thread.is_alive() and not self._response_loop_finished:
+            end = self._stream_end
+            if end is None or not self._uses_collective_shutdown():
+                return failure
+            if (self._close_failed or self._stream_drain_error is None
+                    or self.rpc_client._has_pending_stream_data(end)):
+                # Cancellation follows real finals. Keep the consumer in
+                # charge of delivery, but never claim it finished dispatch.
+                return failure or TimeoutError(
+                    "RPC response dispatch is still running")
+        self._fail_pending_results()
+        return failure
+
+    def _abandon_session(self,
+                         error: BaseException,
+                         *,
+                         launched: bool = True) -> None:
+        returned = self._borrowed_batch_returned()
+        session, self.mpi_session = self.mpi_session, None
+        if session is None:
+            return
+        try:
+            if not launched:
+                # submit() handles partial dispatch. A pre-dispatch failure
+                # leaves a shared session (including the remote singleton) usable.
+                if self._owns_mpi_session:
+                    session.shutdown(wait=False)
+            elif self._owns_mpi_session:
+                session.shutdown_abort(reason=error)
+            elif not returned:
+                session.release_exit_joins()
+        except BaseException as cleanup_error:
+            logger.warning(f"Failed to retire RPC workers: {cleanup_error}")
+
+    def _finish_shutdown(self) -> None:
+        collective = self._uses_collective_shutdown()
+        futures = self.worker_futures
+        if collective:
+            deadline = time.monotonic() + self._COLLECTIVE_SHUTDOWN_TIMEOUT_S
+            pending = set(futures)
+            while pending:
+                self._check_worker_failure()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for RPC worker exit")
+                _, pending = wait(pending,
+                                  timeout=min(0.1, remaining),
+                                  return_when=FIRST_COMPLETED)
+            self._check_worker_failure()
+        elif not self._owns_mpi_session:
+            pending = set(futures)
+            while pending:
+                error = self._batch_error()
+                if isinstance(error, BaseException):
+                    raise error
+                done, pending = wait(pending,
+                                     timeout=0.1,
+                                     return_when=FIRST_COMPLETED)
+                for future in done:
                     try:
                         future.result()
-                    except Exception as e:
+                    except Exception as error:
                         logger.warning(
-                            f"RPC worker task raised during shutdown on "
-                            f"shared MPI session: {e}")
-            logger_debug("Mpi session shutdown", color="yellow")
-            self.mpi_session = None
+                            f"RPC worker failed during shutdown: {error}")
 
-        self.rpc_client.close()
+        if self.mpi_session is not None and self._owns_mpi_session:
+            if collective and isinstance(self.mpi_session, MpiPoolSession):
+                # Converged. The watchdog now owns the only disconnect.
+                try:
+                    self.mpi_session.shutdown_abort(
+                        grace=self._COLLECTIVE_SHUTDOWN_TIMEOUT_S,
+                        raise_on_timeout=True)
+                except Exception:
+                    # The watchdog reported a completed failure. A cancellation
+                    # before it starts instead leaves the session for retirement.
+                    self.mpi_session = None
+                    raise
+                self.mpi_session = None
+                return
+            self.mpi_session.shutdown()
+        self.mpi_session = None
 
     def __enter__(self):
         return self
@@ -482,12 +807,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
     def _create_mpi_session(self, model_world_size: int,
                             mpi_session: Optional[MpiSession]):
-        # Ownership is decided here, next to the create-vs-adopt branch: a
-        # session this proxy created is shut down by it; an external one is
-        # owned (and shut down) by the caller.
         mpi_process_pre_spawned: bool = get_spawn_proxy_process_env()
         if mpi_session is None:
-            self._owns_mpi_session = True
             if mpi_process_pre_spawned:
                 logger_debug('[proxy] create comm session ...\n', "yellow")
                 self.mpi_session = create_mpi_comm_session(model_world_size)
@@ -496,6 +817,5 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                 self.mpi_session = MpiPoolSession(n_workers=model_world_size)
         else:
             validate_session_world_size(mpi_session, model_world_size)
-            self._owns_mpi_session = False
             logger_debug('[proxy] using external mpi session ...\n', "yellow")
             self.mpi_session = mpi_session

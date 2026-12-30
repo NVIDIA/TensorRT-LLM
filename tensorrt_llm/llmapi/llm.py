@@ -115,33 +115,21 @@ def _handoff_exports(
 def _release_unsubmitted_exports(
         multimodal_params: Optional[MultimodalParams],
         handoff: Optional[DisaggregatedParams]) -> None:
-    """Release exports when frontend setup fails before ``_executor.generate_async``.
-
-    Detaches exports owned by ``multimodal_params`` first so subsequent cleanup
-    is idempotent, then matches them one-for-one against ``handoff`` so
-    duplicate independent exports (e.g. two CPU handles for the same view) each
-    receive their own release while an export shared across both views is
-    released once.
-    """
-    detached: list[dict[str, Any]] = []
-    if multimodal_params is not None:
-        try:
-            detached = multimodal_params._detach_handles()
-        except Exception as error:
-            logger.error(
-                f"Failed to detach unsubmitted request exports: {error}")
-    _release_unused_exports(detached, [])
-    _release_unused_exports(_handoff_exports(handoff), detached)
+    from tensorrt_llm.inputs.multimodal import release_unsubmitted_exports
+    release_unsubmitted_exports(multimodal_params, handoff)
 
 
 def _release_unused_exports(handles: list[dict[str, Any]],
                             retained: list[dict[str, Any]]) -> None:
-    """Match aliases one for one. Independent exports can have equal descriptors."""
+    """Keep all aliases of a retained export and release each unused export once."""
+    from tensorrt_llm._tensor_export import native_export_key
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    seen = {native_export_key(h) for h in retained}
     for handle in handles:
-        if handle in retained:
-            retained.remove(handle)
+        key = native_export_key(handle)
+        if key in seen:
             continue
+        seen.add(key)
         try:
             SharedTensorContainer.release_dict(handle)
         except Exception as error:
@@ -2437,17 +2425,45 @@ class BaseLLM:
 
     @set_api_status("beta")
     def shutdown(self) -> None:
+        """Stop the executor and release resources owned by this LLM.
+
+        Do not call this synchronously from a signal handler. Notify the
+        lifecycle owner and wake it even if it is waiting for results. Run
+        shutdown in normal cleanup after submission returns or unwinds,
+        including on errors, without waiting for generation to finish.
+        """
         try:
             self._shutdown_resources()
         finally:
             self._record_usage_shutdown()
+            # A worker Future or a session may retain this exception's
+            # traceback until process exit. Leave only the owned handles.
+            del self
 
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
-        if hasattr(self, "_executor") and self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
+        executor = getattr(self, "_executor", None)
+        if executor is not None and hasattr(type(executor),
+                                            "_shutdown_with_owner"):
+            from .engine_client.executor_shutdown import OwnerCleanup
 
+            cleanup = self.__dict__.setdefault("_owner_cleanup",
+                                               OwnerCleanup(self))
+            session = getattr(self, "mpi_session", None)
+            del self
+            executor._shutdown_with_owner(cleanup, session)
+            return
+        cleanup = self.__dict__.get("_owner_cleanup")
+        if cleanup is not None:
+            del self
+            cleanup()
+            return
+        if executor is not None:
+            executor.shutdown()
+            self._executor = None
+        self._release_owner_resources()
+
+    def _release_owner_resources(self) -> None:
         if hasattr(self,
                    "_encoder_executor") and self._encoder_executor is not None:
             self._encoder_executor.shutdown()
@@ -2571,7 +2587,26 @@ class BaseLLM:
         raise RuntimeError("LLM object can not be pickled.")
 
     def __del__(self):
-        self.shutdown()
+        # GC may be running on a thread that holds the RPC submission lock.
+        # Queue only the handles needed for cleanup, never the frontend.
+        executor = getattr(self, "_executor", None)
+        cleanup = self.__dict__.get("_owner_cleanup")
+        if executor is not None and hasattr(type(executor),
+                                            "_shutdown_with_owner"):
+            from .engine_client.executor_shutdown import OwnerCleanup
+
+            if cleanup is None:
+                cleanup = OwnerCleanup(self)
+            threading.Thread(target=executor._shutdown_with_owner,
+                             args=(cleanup, cleanup.session),
+                             daemon=True).start()
+        elif cleanup is not None:
+            if cleanup.encoder is not None or cleanup.session is not None:
+                threading.Thread(target=cleanup, daemon=True).start()
+        else:
+            self.shutdown()
+            return
+        self._record_usage_shutdown()
 
 
 @append_docstring(TORCH_LLM_DOCSTRING)

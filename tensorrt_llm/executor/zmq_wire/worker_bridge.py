@@ -1505,14 +1505,13 @@ def worker_decode_raw_frame(
 def _cleanup_failed_request_resources(req_proto: pb.request_pb2.Request) -> None:
     """Clean up SHM segments and external tensor handles for a failed request decode."""
     unlink_untracked_shm(shm_locations_in(req_proto))
-    released_exports: set[int] = set()
-    for tensor_handle in external_tensor_handles_in(req_proto.mm):
-        if tensor_handle.HasField("request_export_index"):
-            index = tensor_handle.request_export_index
-            if index in released_exports:
-                continue
-            released_exports.add(index)
-        release_external_tensor_handle(tensor_handle)
+    _release_wire_exports(req_proto.mm)
+
+
+def _release_wire_exports(message: ProtoMessage) -> None:
+    claimed: set[tuple] = set()
+    for tensor_handle in external_tensor_handles_in(message):
+        release_external_tensor_handle(tensor_handle, claimed=claimed)
 
 
 def _decode_and_reconstruct_or_error(
@@ -1918,8 +1917,7 @@ def _release_frame_exports(smsg_bytes: bytes) -> None:
         return
     if smsg.WhichOneof("payload") != "frame":
         return
-    for tensor_handle in external_tensor_handles_in(smsg.frame):
-        release_external_tensor_handle(tensor_handle)
+    _release_wire_exports(smsg.frame)
 
 
 def _is_context_done_response(res: object) -> bool:

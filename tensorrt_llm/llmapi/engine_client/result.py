@@ -277,6 +277,8 @@ class GenerationResultBase:
         # is permanently failed: result()/aresult()/_exception() re-raise it on
         # every subsequent call instead of looking successful.
         self._terminal_error: Optional[BaseException] = None
+        self._rpc_shutdown_event: threading.Event | None = None
+        self._ray_route = None
         self._prompt_logprob_tail_id: int | None = None
         self._aborted = False
         # Per-output string stop reasons matched during detokenization.
@@ -334,6 +336,28 @@ class GenerationResultBase:
         access (e.g. GenerationResult) override to also cancel on the executor.
         """
         self._aborted = True
+
+    def _abort_on_local_stop(self) -> None:
+        """Cancel generation only while the executor can still serve requests."""
+        from ...executor.rpc.rpc_common import RPCCancelled
+
+        executor_ref = getattr(self, "_executor", None)
+        executor = executor_ref() if executor_ref is not None else None
+        terminal = getattr(self, "_rpc_shutdown_event", None)
+        if ((hasattr(self, "_executor") and executor is None)
+                or (terminal is not None and terminal.is_set())):
+            self._aborted = True
+            return
+        if executor is not None and hasattr(type(executor), "_abort_ray_stop"):
+            executor._abort_ray_stop(self)
+            self._aborted = True
+            return
+        try:
+            self.abort()
+        except RPCCancelled:
+            if terminal is None or not terminal.is_set():
+                raise
+            self._aborted = True
 
     def aborted(self) -> bool:
         """Return whether the generation request is aborted.
@@ -808,7 +832,7 @@ class GenerationResultBase:
             if response.abort_sent:
                 self._aborted = True
             elif response.should_abort and not self._aborted:
-                self.abort()
+                self._abort_on_local_stop()
 
         elif is_llm_response(response):
             if response.has_error():
@@ -1258,14 +1282,6 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
         # tokenizer by this result's creator; None when unconfigured.
         self._post_processor_hook = post_processor_hook
 
-    def _abort_on_local_stop(self) -> None:
-        executor_ref = getattr(self, '_executor', None)
-        if hasattr(self, '_executor') and (executor_ref is None
-                                           or executor_ref() is None):
-            self._aborted = True
-            return
-        self.abort()
-
     def _handle_response(
         self, response: Union["PostprocWorker.Output", "RawResponse",
                               ResponseWrapper, ErrorResponse]
@@ -1547,7 +1563,12 @@ class GenerationResult(GenerationResultBase):
         """Abort the generation request.
         """
         assert self._executor is not None, "The executor is not set for this result."
-        self._executor().abort_request(self.request_id)
+        executor = self._executor()
+        if self._ray_route is None:
+            executor.abort_request(self.request_id)
+        else:
+            abort_wire = getattr(executor, "_abort_wire_request")
+            abort_wire(self._ray_route.wire_id)
         super().abort()
 
     def clear_logprob_params(self) -> None:
@@ -1562,25 +1583,22 @@ class GenerationResult(GenerationResultBase):
         # indefinitely.
         # Raises `queue.Empty` on timeout; `result()` turns that into a `TimeoutError`.
         response = self.queue.get(timeout=timeout)
-        # Fast-fail: when a worker dies, the proxy enqueues EngineDeadError onto
-        # every pending result so this get() unblocks instead of hanging forever
-        # on a queue whose producer is gone. Record it as the sticky terminal
-        # error and mark the result done before raising, so subsequent
-        # result()/aresult()/_exception() calls keep surfacing the failure
-        # instead of re-blocking on an empty queue or looking successful.
-        if isinstance(response, EngineDeadError):
-            self._terminal_error = response
-            self._done = True
-            raise response
-        self._handle_response(response)
+        self._consume_response(response)
 
     async def _aresult_step(self):
         assert self.aqueue is not None, "The asyncio event loop was not present during initialization, so async operations are not available."
         response = await self.aqueue.get()
         global_tracer().log_instant("result_step.get")
+        self._consume_response(response)
+
+    def _consume_response(self, response) -> None:
         if isinstance(response, EngineDeadError):
+            # Publish the sticky error before notifying a potentially reentrant hook.
             self._terminal_error = response
             self._done = True
+            hook = getattr(self, "_post_processor_hook", None)
+            if hook is not None:
+                end_post_processor_hook(hook, self.id, "error")
             raise response
         self._handle_response(response)
 

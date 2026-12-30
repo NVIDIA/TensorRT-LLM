@@ -35,15 +35,15 @@ except ImportError:
     # Older Ray re-exported it from ray.util.placement_group
     from ray.util.placement_group import PlacementGroupSchedulingStrategy
 
-from tensorrt_llm._utils import nvtx_range_debug
 from tensorrt_llm.executor.ray.utils import unwrap_ray_errors
 from tensorrt_llm.logger import logger
 
 from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.ray.gpu_worker import RayGPUWorker, RayWorkerWrapper
 from ...executor.request import GenerationRequest
-from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
-                               RequestRejectedError)
+from ...executor.rpc.rpc_client import StreamEnd
+from ...executor.rpc.rpc_common import RPCCancelled
+from ...executor.utils import EngineDeadError, PostprocWorkerConfig
 from ..utils import logger_debug
 from .executor import GenerationExecutor
 from .result import GenerationResult
@@ -74,7 +74,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         super().__init__(model_world_size, postproc_worker_config,
                          is_llm_executor)
 
-        self._memory_control_lock = threading.Lock()
+        self._memory_control_lock = threading.RLock()
+        self._stream_end = None
         self._memory_control_failed = False
         self._memory_operation_active: str | None = None
         self._memory_parked_tags: set[str] = set()
@@ -117,6 +118,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 is_llm_executor=is_llm_executor)
 
             self.init_rpc_executor()
+            self._stream_end = StreamEnd(self._discard_responses)
             # Inject the generated HMAC key into worker_kwargs for workers
             self.worker_kwargs['hmac_key'] = self.hmac_key
             self.worker_kwargs['rpc_addr'] = self.rpc_addr
@@ -257,27 +259,29 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                              report_group_state: bool = False) -> list[Any]:
         if target_ranks is None:
             target_ranks = unique_reply_rank
-        workers = (self.workers if target_ranks is None else
-                   [self.workers[rank] for rank in target_ranks] if isinstance(
-                       target_ranks, list) else [self.workers[target_ranks]])
         kwargs = kwargs or {}
-
+        workers = self.workers
+        status = None
         if method == "get_memory_status":
             with self._memory_control_lock:
-                state = ("failed" if self._memory_control_failed else
-                         self._memory_operation_active
-                         if report_group_state else None)
-                parked_tags = sorted(self._memory_parked_tags)
-            if state:
-                # Report the group gate without queueing behind a blocking actor
-                # operation. Recovery checks must still query the actual worker.
-                status: dict[str, object] = {
-                    "state": state,
-                    "parked_tags": parked_tags,
-                }
-                if state == "failed":
-                    status.update(parked_tags=[], failure_reason="sleep_wakeup")
-                return [ray.put(status) for _ in workers]
+                # A failed group can still report its latched status without
+                # dispatching work to actors that have been killed.
+                if report_group_state and (self.doing_shutdown
+                                           or not self._memory_control_failed):
+                    self._check_rpc_admission()
+                workers = self.workers
+                if self._memory_control_failed:
+                    status = dict(state="failed",
+                                  parked_tags=[],
+                                  failure_reason="sleep_wakeup")
+                elif report_group_state and self._memory_operation_active:
+                    status = dict(state=self._memory_operation_active,
+                                  parked_tags=sorted(self._memory_parked_tags))
+        if target_ranks is not None:
+            workers = ([workers[rank] for rank in target_ranks] if isinstance(
+                target_ranks, list) else [workers[target_ranks]])
+        if status is not None:
+            return [ray.put(status) for _ in workers]
 
         refs = []
         for w in workers:
@@ -319,6 +323,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         with unwrap_ray_errors():
             await self._run_memory_operation_async("sleep", (sleep_tags, ))
 
+    def _check_rpc_admission(self) -> None:
+        if self.doing_shutdown or self._fatal_error is not None:
+            raise EngineDeadError(
+                self._fatal_error
+                or RuntimeError("Ray executor is shutting down")
+            ) from self._fatal_error
+
     @contextmanager
     def _memory_control(self,
                         *,
@@ -334,8 +345,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         Raises:
             RuntimeError: A transition is active or the worker group failed.
         """
-        self._memory_control_lock.acquire()
-        try:
+        with self._memory_control_lock:
             if self._memory_operation_active:
                 raise RuntimeError(
                     "Ray sleep/wakeup is in progress: admission transition "
@@ -343,12 +353,11 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if self._memory_control_failed:
                 raise RuntimeError(
                     "Ray sleep/wakeup failed; restart the entire worker group.")
+            self._check_rpc_admission()
             if require_running and self._memory_parked_tags:
                 raise RuntimeError(
                     "Cannot enqueue requests while runtime memory is parked.")
             yield
-        finally:
-            self._memory_control_lock.release()
 
     @contextmanager
     def _memory_operation(self, method: str) -> Iterator[None]:
@@ -387,18 +396,14 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             error = RuntimeError(
                 "Ray sleep/wakeup failed; restart the entire worker group.")
             self._set_fatal_error(error)
-            pending = list(self._results.values())
             workers = list(self.workers or [])
         try:
-            for result in pending:
-                try:
-                    result.queue.put(EngineDeadError(error))
-                except Exception as notification_error:
-                    # A closed client loop must not prevent other notifications
-                    # or termination of actors with uncertain memory state.
-                    logger.error(
-                        f"Could not notify a pending result: {notification_error}"
-                    )
+            # Keep received finals ahead of the failure. The pump owns pending
+            # results once it has started, including while it exits.
+            if getattr(self, "main_loop_thread", None) is not None:
+                self.rpc_client._cancel_stream(self._stream_end, error)
+            else:
+                self._fail_rpc_results(error)
         finally:
             for worker in workers:
                 try:
@@ -699,36 +704,32 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         config = self.collective_rpc("get_engine_config", target_ranks=0)
         return config[0] if config and isinstance(config[0], dict) else {}
 
-    def submit(self, request: "GenerationRequest") -> "GenerationResult":
-        """
-        Low-level API to the executor. Return a "future" GenerationResult
-        which can be waited. Forwards the request to the workers through RPC.
-        """
-        if request.prompt_adapter_request is not None:
-            raise RequestRejectedError(
-                "Prompt adapters are not supported by the PyTorch executor.")
-        if request.id is None:
-            request.set_id(self._get_next_client_id())
-        logprob_params = self._get_logprob_params(request)
+    def submit(self, request: GenerationRequest) -> GenerationResult:
+        """Keep the memory gate closed until the RPC send has finished.
 
-        with nvtx_range_debug("rpc_submit"):
-            with self._memory_control(require_running=True):
-                result = GenerationResult(
-                    request,
-                    background_error_handler=self._handle_background_error,
-                    executor=self,
-                    disaggregated_params=request.disaggregated_params,
-                    logprob_params=logprob_params)
-                # Publish the result before the RPC can return a rejection or
-                # the memory controller can terminate the worker group.
-                self._results[request.id] = result
-                try:
-                    self.rpc_client.submit(request).remote(need_response=False)
-                except Exception:
-                    self._results.pop(request.id, None)
-                    raise
+        Do not release or replay input handles, even on a send error.
+        Call shutdown from normal cleanup after submit returns or unwinds.
+        """
+        return self._submit_rpc(request,
+                                self._memory_control(require_running=True),
+                                preserve_id=True)
 
-        return result
+    async def _fetch_responses_loop_async(self) -> None:
+        error = None
+        try:
+            await super()._fetch_responses_loop_async()
+        except Exception as exc:
+            error = exc
+        finally:
+            # Mark admission closed before retiring unmatched registrations.
+            # Explicit shutdown remains responsible for the actors.
+            with self._memory_control_lock:
+                if not self.doing_shutdown:
+                    self._set_fatal_error(error or ConnectionError(
+                        "Ray response stream ended unexpectedly"))
+                cause = self._fatal_error or error or RuntimeError(
+                    "Ray executor shut down")
+            self._fail_rpc_results(cause)
 
     def start(self):
         pass
@@ -762,7 +763,39 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                                             async_call=False)
         return sorted(gpu_ids)
 
+    def _abort_ray_stop(self, result) -> None:
+        """Order cancellation dispatch before actor retirement, without blocking the pump."""
+        route = getattr(result, "_ray_route", None)
+        with self._memory_control_lock:
+            if self.doing_shutdown or not getattr(self, "workers", None):
+                return
+            if route is not None:
+                # A context final may still have an outstanding KV transfer.
+                context = getattr(result.disaggregated_params, "request_type",
+                                  None) == "context_only"
+                if route.abort_sent or (route.backend_final and not context):
+                    return
+            leader = self.workers[0]
+            wire_id = result.request_id if route is None else route.wire_id
+            pending = leader.abort_request.remote(request_id=wire_id)
+            if route is not None:
+                route.abort_sent = True
+        try:
+            ray.get(pending, timeout=30.0)
+        except ray.exceptions.RayActorError:
+            # This exact actor died while the cancel was in flight.
+            return
+
     def abort_request(self, request_id: int) -> None:
+        with self._rpc_results_lock:
+            route = getattr(self._results.get(request_id), "_ray_route", None)
+            if route is None and self._ray_routes is not None and request_id in self._ray_routes:
+                # A stale public ID can equal a different request's private ID.
+                return
+        self._abort_wire_request(
+            route.wire_id if route is not None else request_id)
+
+    def _abort_wire_request(self, request_id: int) -> None:
         self.call_all_ray_workers("abort_request",
                                   leader_only=True,
                                   async_call=False,
@@ -773,28 +806,59 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         for result in list(self._results.values()):
             result.abort()
 
-    def shutdown(self):
-        if hasattr(self, '_shutdown_event') and self._shutdown_event.is_set():
-            return
-        if hasattr(self, '_shutdown_event'):
-            self._shutdown_event.set()
+    _workers_stopped = False
+    _response_closed = False
+    _transport_closed = False
 
-        logger_debug(f"Shutting down RayExecutor", color="yellow")
+    def _teardown_complete(self):
+        return self._workers_stopped and self._response_closed
 
-        if hasattr(self, 'main_loop') and self.main_loop and hasattr(
-                self, 'main_loop_task_obj') and self.main_loop_task_obj:
-            logger_debug("Cancelling main loop task.", color="yellow")
-            try:
-                self.main_loop.call_soon_threadsafe(
-                    self.main_loop_task_obj.cancel)
-            except Exception as e:
-                logger_debug(f"Error cancelling main loop task: {e}",
-                             color="yellow")
+    def _shutdown_backend(self):
+        with self._memory_control_lock:
+            self.doing_shutdown = True
+        try:
+            if not self._workers_stopped:
+                self._shutdown_workers()
+                self._workers_stopped = True
+                if hasattr(self, "_shutdown_event"):
+                    self._shutdown_event.set()
+        finally:
+            close_error = None if self._response_closed else self._stop_response_loop(
+            )
+        if close_error is not None:
+            raise close_error
 
-            if hasattr(self, 'main_loop_thread'):
-                self.main_loop_thread.join()
+    def _stop_response_loop(self) -> BaseException | None:
+        failure = None
+        client = getattr(self, "rpc_client", None)
+        thread = getattr(self, "main_loop_thread", None)
+        try:
+            if client is not None and not self._transport_closed:
+                if thread is not None and getattr(self, "_stream_end",
+                                                  None) is not None:
+                    client._cancel_stream(
+                        self._stream_end,
+                        RPCCancelled("Ray executor shut down"))
+                client.close(wait=False)
+                if client._transport_closed is False:
+                    raise RuntimeError(
+                        "Ray RPC client deferred transport close")
+                self._transport_closed = True
+        except Exception as error:
+            failure = error
+            logger.warning(f"Failed to close Ray RPC client: {error}")
+        if thread is not None and thread.ident is not None:
+            thread.join(timeout=4.0)
+            if thread.is_alive():
+                return failure or TimeoutError(
+                    "Ray response dispatch is still running")
+        if getattr(self, "_results", None):
+            self._fail_rpc_results(RuntimeError("Ray executor shut down"))
+        self._response_closed = failure is None
+        return failure
 
-        # Then, shutdown the workers
+    def _shutdown_workers(self) -> None:
+        logger_debug("Shutting down RayExecutor", color="yellow")
         if hasattr(self, 'workers') and self.workers is not None:
             if uses_collective_shutdown(
                     getattr(self, "worker_kwargs", {}).get("llm_args")):
@@ -823,12 +887,6 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                     ray.kill(worker, no_restart=True)
                 except Exception as e:
                     logger.warning(f"Error killing worker: {e}")
-
-        if hasattr(self, 'rpc_client') and self.rpc_client is not None:
-            try:
-                self.rpc_client.close()
-            except Exception as e:
-                logger_debug(f"Suppressed error during RPC client close: {e}")
 
         self.workers = None
         if hasattr(self,
@@ -892,7 +950,6 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             # Preserve the actors and placement group. RayGPUWorker resets its
             # own shutdown guard on failure, so a later explicit call can retry
             # after all pending refs have converged.
-            self._shutdown_event.clear()
             raise shutdown_errors[0][1]
 
     def _wait_for_cluster_resource_release(self, timeout: float = 30.0) -> None:

@@ -17,14 +17,16 @@ from enum import Enum, auto
 from itertools import accumulate
 from operator import itemgetter
 from types import SimpleNamespace
-from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
-                    Optional, Sequence, Tuple, Union, cast)
+from typing import (TYPE_CHECKING, Any, Callable, Container, Dict, Hashable,
+                    Iterable, List, NamedTuple, Optional, Sequence, Tuple,
+                    Union, cast)
 
 import numpy as np
 import torch
 import transformers as _hf
 from blake3 import blake3 as default_hasher  # noqa: F401
 
+from tensorrt_llm._tensor_export import native_export_key
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.tokenization import MediaTokenizer as _MediaTokenizer
 from tensorrt_llm.inputs.tokenization import (_can_defer_tokenization,
@@ -36,6 +38,9 @@ from .multimodal_data import MMHashResult as MMHashResult  # noqa: F401
 from .multimodal_data import MultimodalHasher
 from .multimodal_data import VideoData as VideoData  # noqa: F401
 from .multimodal_data import has_multimodal_input
+
+if TYPE_CHECKING:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
@@ -1260,7 +1265,7 @@ class MultimodalParams:
         if isinstance(input_data, dict):
             if operation in ("to_tensor", "detach_handles", "release_handles"
                              ) and self._is_shared_tensor_dict(input_data):
-                key = id(input_data)
+                key = native_export_key(input_data)
                 if operation == "detach_handles":
                     seen = kwargs["seen"]
                     if key not in seen:
@@ -1422,7 +1427,7 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to restore
 
-        resolved: dict[int, torch.Tensor | None] = {}
+        resolved: dict[tuple, torch.Tensor | None] = {}
         try:
             restored_data = self._apply_tensor_operation(data,
                                                          "to_tensor",
@@ -1900,3 +1905,46 @@ def validate_mm_inputs(prompt_token_ids: Union[torch.Tensor, List[int],
                     f"Multimodal chunk {chunk_idx} at position {start_pos} with length {chunk_len} "
                     f"overlaps with chunk {chunk_idx + 1} at position {next_start}"
                 )
+
+
+def release_unsubmitted_exports(
+    multimodal_params: MultimodalParams | None,
+    handoff: "DisaggregatedParams | None",
+    *,
+    release: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    """Detach one-shot exports from both views of a rejected request.
+
+    Copies of a CPU export must preserve its ID. A legacy producer can
+    transfer only one untagged reference per storage in a request.
+    """
+    if release is None:
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+        release = SharedTensorContainer.release_dict
+
+    handles = []
+    if multimodal_params is not None:
+        try:
+            handles = multimodal_params._detach_handles()
+        except Exception as error:
+            logger.error(
+                f"Failed to detach unsubmitted request exports: {error}")
+    if handoff is not None:
+        handles.extend(handle for handle in (
+            *(handoff.multimodal_embedding_handles or ()),
+            handoff.mrope_position_ids_handle,
+            handoff.mrope_position_deltas_handle,
+        ) if handle is not None)
+        handoff.multimodal_embedding_handles = None
+        handoff.mrope_position_ids_handle = handoff.mrope_position_deltas_handle = None
+
+    seen = set()
+    for handle in handles:
+        try:
+            key = native_export_key(handle)
+            if key not in seen:
+                seen.add(key)
+                release(handle)
+        except Exception as error:
+            logger.error(
+                f"Failed to release an unsubmitted request export: {error}")

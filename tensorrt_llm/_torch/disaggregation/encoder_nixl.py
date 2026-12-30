@@ -32,6 +32,7 @@ from .encoder_output import (
     _encoder_input_params,
     _encoder_output_params,
     _input_digest,
+    _open_encoder_exports,
     _release,
     _validate_handoff_metadata,
     take_encoder_exports,
@@ -289,14 +290,11 @@ class NixlEncoderCache:
                     raise ValueError("incomplete encoder output")
                 if len(pending) > _MAX_TENSORS:
                     raise ValueError("too many encoder output tensors")
-                views = []
-                for handle in list(pending):
-                    tensor = SharedTensorContainer.from_dict(handle).get_local_view()
-                    pending.pop(0)
+                views = _open_encoder_exports(pending)
+                for tensor in views:
                     total += tensor.numel() * tensor.element_size()
                     if total > self._max_tensor_bytes:
                         raise ValueError("encoder output exceeds the tensor limit")
-                    views.append(tensor)
                 with self._lock:
                     self._healthy()
                     self._collect()

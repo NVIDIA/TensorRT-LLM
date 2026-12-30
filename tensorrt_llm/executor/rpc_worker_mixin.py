@@ -16,10 +16,13 @@
 import asyncio
 import os
 import time
+from collections.abc import Callable
+from concurrent.futures import Future, InvalidStateError
 from queue import Empty, Queue
 from threading import Event
-from typing import TYPE_CHECKING, AsyncGenerator, Optional
+from typing import TYPE_CHECKING, AsyncGenerator, Optional, TypeVar
 
+from .._torch.pyexecutor.llm_request import release_undelivered_response
 from .._utils import nvtx_range_debug
 from ..llmapi.utils import logger_debug, logger_debug_enabled
 from ..logger import logger
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
     from .base_worker import BaseWorker as _WorkerBase
 else:
     _WorkerBase = object
+
+
+_PollResult = TypeVar("_PollResult", list, tuple[list, BaseException | None, bool])
 
 
 class RpcWorkerMixin(_WorkerBase):
@@ -50,6 +56,15 @@ class RpcWorkerMixin(_WorkerBase):
     NUM_WORKERS = 6
     # IPC workers can reuse stats RPC without initializing a response stream.
     _response_queue: Optional[Queue] = None
+
+    @property
+    def _rpc_stream_disposers(self) -> dict[str, Callable[[list], None]]:
+        return {"fetch_responses_loop_async": self._discard_response_batch}
+
+    @staticmethod
+    def _discard_response_batch(batch: list) -> None:
+        for response in batch:
+            release_undelivered_response(response)
 
     def init_rpc_worker(self, rank: int, rpc_addr: Optional[str], hmac_key: bytes):
         if rpc_addr is None:
@@ -200,6 +215,7 @@ class RpcWorkerMixin(_WorkerBase):
                         break
                     # fetch_responses drains _response_queue batch-wise; Output
                     # batches ride the RPC stream exactly like final responses.
+                    self._cancel_formatted_stops(batch)
                     self._response_queue.put(batch)
             finally:
                 try:
@@ -211,6 +227,24 @@ class RpcWorkerMixin(_WorkerBase):
             target=_collect_postproc_outputs, name="rpc_worker_postproc_collector", daemon=True
         )
         self._postproc_collector_thread.start()
+
+    def _cancel_formatted_stops(self, batch):
+        """Cancel at rank zero before the frontend retires a locally completed request."""
+        from ..llmapi.engine_client.postproc_worker import PostprocWorker
+
+        for index, output in enumerate(batch):
+            if (
+                isinstance(output, PostprocWorker.Output)
+                and output.should_abort
+                and not output.abort_sent
+            ):
+                try:
+                    self.abort_request(output.client_id)
+                except Exception as exc:
+                    # Leave the cancellation to the consumer of this frame.
+                    logger.warning(f"Failed to cancel formatted stop: {exc}")
+                else:
+                    batch[index] = output._replace(abort_sent=True)
 
     def shutdown_postproc_workers(self) -> None:
         """Best-effort teardown of the local postproc pool (idempotent)."""
@@ -294,25 +328,34 @@ class RpcWorkerMixin(_WorkerBase):
             actual_timeout = (
                 timeout if timeout is not None else getattr(self, "_fetch_timeout", 0.1)
             )
-            # The engine sets shutdown_event only after publishing its last
-            # response, so reading it before the poll lets the poll drain them first.
-            loop_error = (
-                self.engine.execution_error if self.engine.shutdown_event.is_set() else None
-            )
-            responses = super().await_responses(timeout=actual_timeout)
-            responses = self._await_response_helper.process_and_handle_responses(responses)
-            if loop_error is not None:
-                self._fail_pending_requests(loop_error)
-            logger_debug(f"[worker] Fetched {len(responses)} responses", color="green")
+            responses, loop_error = self._poll_engine(actual_timeout)
+            return self._dispatch_responses(responses, loop_error)
 
+    def _dispatch_responses(self, responses: list, loop_error: BaseException | None) -> list:
+        self._await_response_helper.process_and_handle_responses(responses)
+        if loop_error is not None:
+            self._fail_pending_requests(loop_error)
+        return self._drain_response_queue()
+
+    def _poll_engine(self, timeout: float):
+        # The engine sets shutdown_event only after publishing its last
+        # response. Read it before polling so that the poll drains those first.
+        loop_error = self.engine.execution_error if self.engine.shutdown_event.is_set() else None
+        return super().await_responses(timeout=timeout), loop_error
+
+    def _drain_response_queue(self) -> list:
         assert self._response_queue is not None
         qsize = self._response_queue.qsize()
         logger_debug(f"[worker] RpcWorker returning {qsize} responses", color="yellow")
 
         all_responses = []
         for _ in range(qsize):
-            # The queue contains batches of responses, so extend the list
-            all_responses.extend(self._response_queue.get())
+            try:
+                batch = self._response_queue.get_nowait()
+            except Empty:
+                # Another fetch can take the last batch after the size check.
+                break
+            all_responses.extend(batch)
         return all_responses
 
     def _fail_pending_requests(self, error: BaseException) -> None:
@@ -333,12 +376,30 @@ class RpcWorkerMixin(_WorkerBase):
             [ErrorResponse(client_id, error_msg, -1) for client_id in client_ids]
         )
 
+    async def _poll_responses(self, fetch: Callable[[], _PollResult]) -> _PollResult:
+        # The poll can finish after cancellation, even after the RPC loop
+        # exits. Only this fetch owns the batch it took from the shared queue.
+        handoff: Future[list] = Future()
+
+        def poll() -> _PollResult:
+            result = fetch()
+            batch = result[0] if isinstance(result, tuple) else result
+            try:
+                handoff.set_result(batch)
+            except InvalidStateError:
+                self._discard_response_batch(batch)
+            return result
+
+        try:
+            return await asyncio.to_thread(poll)
+        except asyncio.CancelledError:
+            if not handoff.cancel():
+                self._discard_response_batch(handoff.result())
+            raise
+
     async def fetch_responses_async(self, timeout: Optional[float] = None) -> list:
-        """Async version of fetch_responses using asyncio.to_thread."""
-        # Use asyncio.to_thread to avoid blocking the event loop
-        # This is similar to fetch_stats_async and fetch_kv_cache_events_async
-        responses = await asyncio.to_thread(self.fetch_responses, timeout=timeout)
-        return responses
+        """Fetch a response batch and release its exports if cancellation wins."""
+        return await self._poll_responses(lambda: self.fetch_responses(timeout=timeout))
 
     async def fetch_responses_loop_async(self) -> AsyncGenerator[list, None]:
         """Stream responses in a loop until shutdown."""

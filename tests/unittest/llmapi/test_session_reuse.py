@@ -102,6 +102,19 @@ def test_reuse_hands_back_same_pool(reuse_cache):
     assert len(reuse_cache.prefetch.restocks) == 1  # reuse does not create a shadow
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_never_reissue_retired_pool(reuse_cache, late):
+    first = reuse_cache.acquire(_FakePool, 2)
+    real = first._real
+    if late:
+        first.shutdown()
+    real._pool_dead = True
+    first.shutdown()
+    assert reuse_cache.acquire(_FakePool, 2)._real is not real
+    assert not reuse_cache.resets
+    assert _wait(lambda: real.shut)
+
+
 def test_cached_handover_reaps_in_flight_retires(reuse_cache):
     # Two same-size pools released back-to-back (concurrent LLMs in one
     # test): the duplicate is retired in a BACKGROUND thread while holding

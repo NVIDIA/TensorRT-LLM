@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tensorrt_llm.executor.rpc.rpc_client import RPCClient
+from tensorrt_llm.executor.rpc.rpc_client import RPCClient, RPCNotSent
 from tensorrt_llm.executor.rpc.rpc_common import (
     RPCCancelled,
     RPCError,
@@ -106,6 +106,28 @@ async def test_fire_and_forget_does_not_register_response(client: RPCClient) -> 
     client._client_socket.put_async.side_effect = send
     assert await client._call_async("method", __rpc_params=RPCParams(need_response=False)) is None
     client._client_socket.put_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("need_response", [True, False])
+async def test_reader_exit_cancels_only_active_sends(
+    client: RPCClient, need_response: bool
+) -> None:
+    client._streaming_queues_lock = threading.Lock()
+    client._streaming_queues = {}
+    error = ConnectionError("reader stopped")
+
+    async def send(request):
+        # Queue the reader's cancellation and return before the callback runs.
+        client._reader_stopped(error)
+
+    client._client_socket.put_async.side_effect = send
+    if need_response:
+        with pytest.raises(ConnectionError, match="reader stopped"):
+            await client._call_async("method")
+    else:
+        await client._call_async("method", __rpc_params=RPCParams(need_response=False))
+    await asyncio.sleep(0)  # The caller's next await must still run.
 
 
 @pytest.mark.asyncio
@@ -286,11 +308,25 @@ async def test_pickle_timeout_is_not_a_response_timeout() -> None:
     with RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key") as rpc_client:
 
         async def call() -> None:
-            with pytest.raises(TimeoutError) as raised:
+            with pytest.raises(RPCNotSent) as raised:
                 await rpc_client._call_async("method", Unserializable())
-            assert raised.value is error
+            assert raised.value.__cause__ is error
             assert not rpc_client._pending_futures
             assert not rpc_client._sending_tasks
 
         result = asyncio.run_coroutine_threadsafe(call(), rpc_client._loop)
         await asyncio.wait_for(asyncio.wrap_future(result), timeout=2)
+
+
+def test_request_snapshots_read_only_headers_for_pickle() -> None:
+    import pickle
+    from types import MappingProxyType
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    headers = MappingProxyType({"traceparent": "trace"})
+    request = GenerationRequest([1], SamplingParams(max_tokens=1), trace_headers=headers)
+    restored = pickle.loads(pickle.dumps(request))
+    assert request.trace_headers is headers
+    assert type(restored.trace_headers) is dict and restored.trace_headers == headers

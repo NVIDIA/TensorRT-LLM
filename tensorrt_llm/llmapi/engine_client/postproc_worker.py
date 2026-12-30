@@ -3,15 +3,17 @@
 import asyncio
 import traceback
 from collections import OrderedDict
+from copy import copy
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
 
 import zmq
 
+from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
-from ...executor.ipc import ZeroMqQueue
+from ...executor.ipc import IpcSendState, ZeroMqQueue
 from ...executor.packed_postproc import PackedPostprocDelivery
 from ...executor.request import PostprocArgs, PostprocParams
 from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
@@ -41,7 +43,11 @@ __all__ = [
 
 
 class PostprocProcessor:
-    """Stateful response transformation shared by IPC workers and frontend shards."""
+    """Transform responses for IPC workers and frontend shards.
+
+    Non-streaming formatters receive metadata for buffered sequences.
+    Only the frame that invokes the formatter can supply new tensor exports.
+    """
 
     def __init__(
         self,
@@ -101,8 +107,8 @@ class PostprocProcessor:
                 self._records[
                     req_id]._post_processor_hook = self._post_processor_hook
                 if input.disaggregated_params is not None:
-                    self._records[
-                        req_id]._disaggregated_params = input.disaggregated_params
+                    self._records[req_id]._disaggregated_params = copy(
+                        input.disaggregated_params)
 
             record = self._records[req_id]
             record._handle_response(input.rsp)  # inplace
@@ -171,8 +177,31 @@ class PostprocProcessor:
             response_result = inp.rsp.result if is_llm_response(
                 inp.rsp) else None
             is_final = getattr(response_result, "is_final", True)
+            # Capture output ownership before the record merges request metadata.
+            embeddings = getattr(response_result, "mm_embedding_handles", None)
+            ids = getattr(response_result, "mrope_position_ids_handle", None)
+            deltas = getattr(response_result, "mrope_position_deltas_handle",
+                             None)
+            handles = tuple(handle
+                            for handle in (*(embeddings or ()), ids, deltas)
+                            if handle is not None)
+            if handles and client_id in self._records:
+                # Earlier frontend chunks can still reference the previous handoff.
+                record = self._records[client_id]
+                record._disaggregated_params = copy(record.disaggregated_params)
             processed = self._handle_record(inp, client_id, request)
             if processed is None:
+                if handles:
+                    # The caller releases this frame before the formatter runs.
+                    # The record and its active sequence share a private handoff.
+                    params = self._records[client_id].disaggregated_params
+                    if params is not None:
+                        if params.multimodal_embedding_handles is embeddings:
+                            params.multimodal_embedding_handles = None
+                        if params.mrope_position_ids_handle is ids:
+                            params.mrope_position_ids_handle = None
+                        if params.mrope_position_deltas_handle is deltas:
+                            params.mrope_position_deltas_handle = None
                 return None
             res, metrics, perf_metrics, disaggregated_params = processed
             record = self._records.get(client_id)
@@ -199,7 +228,10 @@ class PostprocProcessor:
             context_logits = (record._context_logits if record is not None
                               and getattr(self, "_allow_logits", False) else
                               None)
+            if handles and record is not None:
+                disaggregated_params = record.disaggregated_params
             output = PostprocWorker.Output(
+                output_handles=handles,
                 client_id=client_id,
                 res=res,
                 is_final=is_final,
@@ -307,6 +339,7 @@ class PostprocWorker(PostprocProcessor):
         abort_sent: bool = False
         context_logits: Any = None
         stop_string_matched: bool = False
+        output_handles: tuple[dict, ...] = ()
 
     _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
 
@@ -365,19 +398,29 @@ class PostprocWorker(PostprocProcessor):
                     await pipe.put_async(None)
                 break
             assert isinstance(batch, list)
-            if len(self._push_pipes) == 1:
-                await self._push_pipes[0].put_async(batch)
-                continue
-            for frontend_id, sub_batch in enumerate(
-                    bucket_responses_by_frontend(batch, len(self._push_pipes))):
+            batches = ([batch] if len(self._push_pipes) == 1
+                       else bucket_responses_by_frontend(
+                           batch, len(self._push_pipes)))
+            for frontend_id, sub_batch in enumerate(batches):
                 if sub_batch:
-                    await self._push_pipes[frontend_id].put_async(sub_batch)
+                    state = IpcSendState()
+                    try:
+                        await self._push_pipes[frontend_id].put_async(
+                            sub_batch, send_state=state)
+                    except BaseException:
+                        # A queued frame can still arrive after cancellation.
+                        first_unsent = frontend_id + int(state.submitted)
+                        for unsent in batches[first_unsent:]:
+                            for output in unsent:
+                                release_undelivered_response(output)
+                        raise
 
     async def _mainloop(self):
         ''' The loop for handle_response and keep producing outputs. '''
 
-        async def handle_single_input(inp: PostprocWorker.Input,
-                                      batch: List[PostprocWorker.Output]):
+        def handle_single_input(
+                inp: PostprocWorker.Input,
+                batch: list[PostprocWorker.Output | ErrorResponse]) -> None:
             assert isinstance(
                 inp, PostprocWorker.Input
             ), f"Expect PostprocWorker.Input, got {type(inp)}."
@@ -395,11 +438,18 @@ class PostprocWorker(PostprocProcessor):
                         inp.rsp) else None
                     if response_result is None or response_result.is_final:
                         locally_finished.pop(client_id, None)
+                    release_undelivered_response(inp.rsp)
                     return
-            output = self.process(inp, client_id)
-            if output is None:
-                return
-            batch.append(output)
+            transferred = False
+            try:
+                output = self.process(inp, client_id)
+                if output is None:
+                    return
+                batch.append(output)
+                transferred = isinstance(output, PostprocWorker.Output)
+            finally:
+                if not transferred and is_llm_response(inp.rsp):
+                    release_undelivered_response(inp.rsp)
             if (isinstance(output, PostprocWorker.Output)
                     and output.is_final and not getattr(
                         getattr(inp.rsp, "result", None), "is_final", True)):
@@ -409,28 +459,44 @@ class PostprocWorker(PostprocProcessor):
                     locally_finished.popitem(last=False)
 
         while not self._to_stop.is_set():
-            batch = []
-            inputs: Optional[List[PostprocWorker.Input]
-                             | PostprocWorker.
-                             Input] = await self._pull_pipe.get_async()
+            batch: list[PostprocWorker.Output | ErrorResponse] = []
+            inputs = await self._pull_pipe.get_async()
+            pending = iter(inputs if isinstance(inputs, list) else [inputs])
+            try:
+                for inp in pending:
+                    if inp is None:
+                        self._to_stop.set()
+                        break
+                    if isinstance(inp, PackedPostprocDelivery):
+                        responses = iter(inp.responses())
+                        try:
+                            for response in responses:
+                                handle_single_input(
+                                    PostprocWorker.Input(response,
+                                                         streaming=True), batch)
+                        finally:
+                            for response in responses:
+                                release_undelivered_response(response)
+                    else:
+                        handle_single_input(inp, batch)
+            except BaseException:
+                # No pipe owns this batch until the yield below.
+                for output in batch:
+                    release_undelivered_response(output)
+                raise
+            finally:
+                for inp in pending:
+                    if isinstance(inp, PackedPostprocDelivery):
+                        for response in inp.responses():
+                            release_undelivered_response(response)
+                    elif isinstance(inp, PostprocWorker.Input):
+                        release_undelivered_response(inp.rsp)
 
-            if not isinstance(inputs, list):
-                inputs = [inputs]
-
-            for inp in inputs:
-                if inp is None:
-                    self._to_stop.set()
-                    yield None
-                    break
-                if isinstance(inp, PackedPostprocDelivery):
-                    for response in inp.responses():
-                        await handle_single_input(
-                            PostprocWorker.Input(response, streaming=True),
-                            batch)
-                else:
-                    await handle_single_input(inp, batch)
-
-            yield batch
+            if batch or not self._to_stop.is_set():
+                yield batch
+            if self._to_stop.is_set():
+                yield None
+                return
 
     def start(self):
         ''' Start the workflow in the current thread. '''
