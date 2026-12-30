@@ -618,16 +618,11 @@ def request_tensor_handles(request: object) -> Iterator[object]:
 
 
 def result_tensor_handles(result: object) -> Iterator[object]:
-    seen = set()
-    for handle in _collect_external_tensor_handles(
+    yield from _collect_external_tensor_handles(
         getattr(result, "mm_embedding_handles", None),
         getattr(result, "mrope_position_ids_handle", None),
         getattr(result, "mrope_position_deltas_handle", None),
-    ):
-        key = tensor_export_key(handle)
-        if key not in seen:
-            seen.add(key)
-            yield handle
+    )
 
 
 def is_local_tensor_handle(value: object) -> bool:
@@ -768,8 +763,8 @@ def _validate_native_release_descriptor(value: object) -> VerifiedTensorHandle |
     raise TypeError("Unknown external tensor handle transport or method_key")
 
 
-def release_external_tensor_handle(value: object) -> None:
-    """Reclaim a dropped export after validating the descriptor for native release."""
+def release_external_tensor_handle(value: object, *, claimed: set[tuple] | None = None) -> None:
+    """Reclaim a dropped export, sharing claims across aliases in one cleanup."""
     try:
         if isinstance(value, pb.common_pb2.ExternalTensorHandle):
             descriptor: VerifiedTensorHandle | None = decode_external_tensor_handle(
@@ -780,6 +775,13 @@ def release_external_tensor_handle(value: object) -> None:
         if descriptor is not None and "method_key" in descriptor:
             from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 
+            if claimed is not None:
+                # Only a validated descriptor can claim the reference. Once native
+                # release starts, even an exception may follow a counter decrement.
+                key = native_export_key(descriptor)
+                if key in claimed:
+                    return
+                claimed.add(key)
             SharedTensorContainer.release_dict(descriptor)
     except (KeyError, ValueError, TypeError, OSError, RuntimeError) as exc:
         logger.warning("Could not release external tensor handle: %s", exc)

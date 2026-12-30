@@ -932,8 +932,9 @@ def release_undelivered_response(response: Any) -> None:
             release_external_tensor_handle, result_tensor_handles)
 
         if isinstance(result, ZmqStepResult):
+            claimed: set[tuple] = set()
             for handle in result_tensor_handles(result):
-                release_external_tensor_handle(handle)
+                release_external_tensor_handle(handle, claimed=claimed)
 
 
 class LlmResult:

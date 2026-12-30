@@ -61,12 +61,9 @@ from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     unsupported_request_reason,
 )
 from tensorrt_llm.executor.zmq_wire.tensor_handles import (
-    encode_external_tensor_handle,
-    is_external_tensor_handle,
     is_local_tensor_handle,
     release_external_tensor_handle,
     request_tensor_handles,
-    tensor_export_key,
     validate_cpu_exports,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
@@ -634,38 +631,27 @@ def proxy_send_request(
                 )
                 if h is not None
             )
-        seen_exports: set[tuple] = set()
-        all_handles = (*unmaterializable_handles, *request_tensor_handles(request))
+        # Preserve distinct aliases until release validates their descriptors.
+        # A malformed copy must not hide a usable reference in another field.
+        all_handles = tuple(request_tensor_handles(request))
         for h in all_handles:
-            key = tensor_export_key(h)
-            local = is_local_tensor_handle(h)
-            if local:
-                try:
-                    encoded = encode_external_tensor_handle(h, for_release=True)
-                    key = ("local", encoded.local.producer_pid, encoded.local.local_token)
-                except (KeyError, TypeError, ValueError):
-                    # An invalid alias must not mask a valid local token.
-                    key = ("object", id(h))
-            if key not in seen_exports:
-                seen_exports.add(key)
-                if local and not any(h is item for item in unmaterializable_handles):
-                    local_handles.append(h)
-                else:
-                    handles.append(h)
+            if is_local_tensor_handle(h) and not any(
+                h is item for item in unmaterializable_handles
+            ):
+                local_handles.append(h)
+            else:
+                handles.append(h)
     export_lock = threading.Lock() if (handles or local_handles) else None
 
     def _release_exports(*, include_local: bool = True) -> None:
         if export_lock is not None:
             with export_lock:
+                claimed: set[tuple] = set()
                 while handles:
-                    handle = handles.pop()
-                    if is_external_tensor_handle(handle):
-                        release_external_tensor_handle(handle)
+                    release_external_tensor_handle(handles.pop(), claimed=claimed)
                 if include_local:
                     while local_handles:
-                        handle = local_handles.pop()
-                        if is_external_tensor_handle(handle):
-                            release_external_tensor_handle(handle)
+                        release_external_tensor_handle(local_handles.pop(), claimed=claimed)
 
     strict = mode == "strict"
     try:
@@ -786,12 +772,10 @@ def proxy_send_request(
                 if not legacy_materialized_cpu or restored_released:
                     return
                 restored_released = True
-                seen_restored: set[tuple] = set()
+                claimed: set[tuple] = set()
                 for restored in request_tensor_handles(request):
-                    key = tensor_export_key(restored)
-                    if not is_local_tensor_handle(restored) and key not in seen_restored:
-                        seen_restored.add(key)
-                        release_external_tensor_handle(restored)
+                    if not is_local_tensor_handle(restored):
+                        release_external_tensor_handle(restored, claimed=claimed)
 
             if legacy_materialized_cpu:
                 release_restored_on_abort = _release_restored_legacy_handles

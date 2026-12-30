@@ -69,7 +69,6 @@ from .tensor_handles import (
     is_external_tensor_handle,
     iter_verified_tensor_handles,
     release_external_tensor_handle,
-    tensor_export_key,
 )
 from .transport import (
     ChannelTag,
@@ -1510,17 +1509,9 @@ def _cleanup_failed_request_resources(req_proto: pb.request_pb2.Request) -> None
 
 
 def _release_wire_exports(message: ProtoMessage) -> None:
-    released_exports: set[tuple] = set()
-    request = isinstance(message, pb.request_pb2.MultimodalInput)
+    claimed: set[tuple] = set()
     for tensor_handle in external_tensor_handles_in(message):
-        key = tensor_export_key(tensor_handle)
-        # Request indices are scoped to one submission. A response frame
-        # can contain rows for several unrelated requests.
-        if key[0] in ("cpu", "untagged_cpu", "cuda") or (request and key[0] == "index"):
-            if key in released_exports:
-                continue
-            released_exports.add(key)
-        release_external_tensor_handle(tensor_handle)
+        release_external_tensor_handle(tensor_handle, claimed=claimed)
 
 
 def _decode_and_reconstruct_or_error(

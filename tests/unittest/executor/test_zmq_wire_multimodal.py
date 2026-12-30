@@ -470,14 +470,73 @@ def test_strict_rejection_releases_typed_and_native_cuda_alias_once(monkeypatch)
     assert sorted(h["ref_counter_offset"] for h in released) == [4, 5]
 
 
+@pytest.mark.parametrize("path", ["decode", "strict", "pickle", "result"])
+@pytest.mark.parametrize("native_error", [False, True])
+def test_invalid_alias_does_not_consume_cuda_release(monkeypatch, path, native_error):
+    calls = []
+
+    def release(desc):
+        calls.append(desc["ref_counter_offset"])
+        if path == "pickle" and len(calls) == 1:
+            drop()  # Re-entry must not release the remaining alias.
+        if native_error:
+            raise RuntimeError("counter update outcome unknown")
+
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", staticmethod(release))
+    mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS)
+    # Both traversal orders encounter an invalid alias before the valid pair.
+    for index in range(4):
+        item = mm.embedding_items.add().handle
+        item.CopyFrom(encode_external_tensor_handle(_cuda_handle()))
+        item.request_export_index = index
+        if index in (0, 3):
+            item.byte_size += 1
+
+    req = _request(cast(MultimodalParams, mm))
+    if path == "decode":
+        msg = encode_generation_requests([_request()], strict=True)
+        msg.submit_batch.requests[0].mm.CopyFrom(mm)
+        queue = _Queue()
+        raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, msg.SerializeToString(), queue.hmac_key)
+        (error,) = worker_decode_raw_frame(raw, queue.hmac_key)
+        assert isinstance(error, ErrorResponse)
+    elif path == "strict":
+        with pytest.raises(StrictProtoWireError, match="protocol v1.3"):
+            proxy_send_request(_Queue(), req, mode="strict", peer_protocol_minor=2)
+    elif path == "pickle":
+        from unittest.mock import Mock
+
+        from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+
+        proxy = SimpleNamespace(
+            _request_sender=Mock(), _frontend_postproc_pool=None, _serve_engine_wire_mode="off"
+        )
+        assert GenerationExecutorProxy._send_request(proxy, req)
+        drop = proxy._request_sender.send.call_args.kwargs["on_drop"]
+        drop()
+        drop()
+    else:
+        result = ZmqStepResult(
+            output_token_ids=[[]],
+            is_final=True,
+            mm_embedding_handles=[item.handle for item in mm.embedding_items],
+        )
+        release_undelivered_response(ZmqStepResponse(89, 89, result=result))
+    assert calls == [4]
+
+
+@pytest.mark.parametrize("invalid_alias", [False, True])
 def test_prebuilt_cpu_drop_accounts_for_copies_and_distinct_exports(
     monkeypatch: pytest.MonkeyPatch,
+    invalid_alias: bool,
 ) -> None:
     released = _record_releases(monkeypatch)
     view = torch.ones(2)
     first, second = [SharedTensorContainer.from_tensor(view).dump_to_dict() for _ in range(2)]
     mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS)
     mm.embedding_items.add().handle.CopyFrom(encode_external_tensor_handle(first))
+    if invalid_alias:
+        mm.embedding_items[0].handle.byte_size += 1
     dp = DisaggregatedParams(multimodal_embedding_handles=[dict(first), second])
     with pytest.raises(StrictProtoWireError, match="protocol v1.3"):
         proxy_send_request(

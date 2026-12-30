@@ -2674,18 +2674,24 @@ class GenerationExecutorProxy(GenerationExecutor):
                               or request.disaggregated_params is not None):
             from ...executor.zmq_wire.tensor_handles import (
                 release_external_tensor_handle, request_tensor_handles,
-                tensor_export_key, validate_cpu_exports)
+                validate_cpu_exports)
 
             # Keep only the descriptors in the payload. The caller can
             # discard its input containers after serialization.
             handles = list(request_tensor_handles(request))
-            pending = {tensor_export_key(h): h for h in handles}
 
-            def release_pending() -> None:
-                while pending:
-                    release_external_tensor_handle(pending.popitem()[1])
+            if handles:
+                pending_lock = threading.Lock()
 
-            if pending:
+                def release_pending() -> None:
+                    # Detach all aliases together before invoking native code.
+                    nonlocal handles
+                    with pending_lock:
+                        pending, handles = handles, []
+                    claimed: set[tuple] = set()
+                    for handle in pending:
+                        release_external_tensor_handle(handle, claimed=claimed)
+
                 on_drop = release_pending
                 if wire_mode == "off":
                     try:
