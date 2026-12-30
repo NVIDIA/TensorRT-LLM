@@ -2005,7 +2005,9 @@ def test_shared_projection_mixed_load(deferred, inverse_first, monkeypatch) -> N
     assert loader._stage_partial_raw_pairs(raw) == raw
     with pytest.raises(ValueError, match="BF16"):
         loader._stage_partial_raw_pairs({"layers.0.ffn.shared_experts.w2.scale": torch.ones(1, 1)})
-    down.load_weights([{"weight": next(iter(raw.values()))}])
+    # The vanilla BF16 loader normally stages its shard on CUDA before copying.
+    with patch.object(linear, "_to_device", side_effect=lambda tensor, device: tensor):
+        down.load_weights([{"weight": next(iter(raw.values()))}])
     assert (down.weight == 1).all()
     weight = torch.full((128, 128), 1.125).to(torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="BF16"):
@@ -2084,6 +2086,8 @@ def test_shared_projection_scalar_and_first_update() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("rank", [0, 1])
 def test_shared_projection_global_grid(rank: int) -> None:
+    from tensorrt_llm._torch.modules.shared_expert_scales import finish_shared_refit
+
     shared = _shared_projection_mlp(tp=2, rank=rank, intermediate=2304)
     gu = shared.gate_up_proj
     gu.weight_scale.fill_(42)
@@ -2101,8 +2105,31 @@ def test_shared_projection_global_grid(rank: int) -> None:
         "weight": torch.ones(2304, 128).to(torch.float8_e4m3fn),
         "weight_scale_inv": torch.ones(18, 1, 1, 1),
     }
-    gu.load_weights([good, good])
-    assert (gu.weight_scale == 1).all()
+    # Rank 0 owns rows 0..8. Both ranks must reject a bad value in row 9.
+    raw = torch.full((18, 1, 1, 1), 127, dtype=torch.uint8)
+    raw[9] = 255
+    numeric = torch.ones(18, 1)
+    numeric[9] = torch.nan
+    for warm in (False, True):
+        for alias, grid in (("weight_scale_inv", raw), ("weight_scale", numeric)):
+            bad_gate = {"weight": good["weight"], alias: grid}
+            with pytest.raises(ValueError, match="finite nonnegative"):
+                gu.load_weights([bad_gate, good], allow_partial_loading=warm)
+            assert gu.shared_expert_refit.loaded == warm
+            assert (gu.weight_scale == 42).all()
+            finish_shared_refit(shared, abort=True)
+        if not warm:
+            gu.load_weights([good, good])
+            assert (gu.weight_scale == 1).all()
+            gu.weight_scale.fill_(42)
+
+    # Down projects along the other TP axis. A scale-only bucket is validated immediately.
+    down = shared.down_proj
+    down.load_weights([{"weight": good["weight"].T, "weight_scale": torch.ones(1, 18)}])
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        down.load_weights([{"weight_scale": numeric.T}], allow_partial_loading=True)
+    assert (down.weight_scale == 1).all()
+    finish_shared_refit(shared, abort=True)
 
 
 @pytest.mark.cpu_only

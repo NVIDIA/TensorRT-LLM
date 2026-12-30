@@ -126,7 +126,7 @@ class SharedExpertRefit:
         """Check the global grid before TP slicing. Retain only owned shards."""
         for name, group in zip(self.names, groups, strict=True):
             shard = name if len(self.names) > 1 else None
-            for key in ("weight", "weight_scale_inv", "weight_scale", "input_scale"):
+            for key in ("weight_scale_inv", "weight_scale", "weight", "input_scale"):
                 if key not in group or (key == "input_scale" and shard is not None):
                     continue
                 pair = self.pending.setdefault(name, {})
@@ -151,8 +151,14 @@ class SharedExpertRefit:
                         raise ValueError(
                             f"Invalid global shared expert {name} {key} shape: expected {expected}, got {shape}"
                         )
-                if wrapped:
-                    tensor = tensor[:, 0, :, 0]
+                if scale:
+                    # Validate the whole grid on every owner. A reserved byte or NaN on
+                    # a peer's shard must also stop this rank before it commits a refit.
+                    if wrapped:
+                        tensor = tensor[:, 0, :, 0]
+                    elif not isinstance(tensor, torch.Tensor):
+                        tensor = tensor[:]
+                    tensor = decode_scales(tensor)
                 part = module.load_shard(tensor, scale_span=128 if scale else None, name=shard)
                 pair[key] = part.detach().to(device="cpu", copy=True)
                 if key == "weight_scale_inv":
@@ -191,9 +197,7 @@ class SharedExpertRefit:
             normalize = not cold and (
                 live.dtype != torch.float32 or getattr(module, "round_block_scales_to_ue8m0", False)
             )
-            weight, scale = prepare_shared_tiles(
-                pair["weight"], decode_scales(source), normalize=normalize
-            )
+            weight, scale = prepare_shared_tiles(pair["weight"], source, normalize=normalize)
             updates.append((module.weight[start : start + rows], weight))
             blocks = slice(start // 128, (start + rows + 127) // 128)
             cache = getattr(module, "weight_scale_block128", None)
