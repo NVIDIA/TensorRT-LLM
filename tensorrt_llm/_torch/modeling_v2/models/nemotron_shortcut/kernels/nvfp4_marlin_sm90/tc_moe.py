@@ -76,6 +76,8 @@ _GROUP_PAIRS = 8
 _TILE_N = 64
 #: Smallest pair block of the grouping kernel.
 _MIN_SORT_BLOCK = 16
+#: All pair block sizes of the grouping kernel, up to the 10-bit pair-index limit.
+_SORT_BLOCKS = (16, 32, 64, 128, 256, 512, 1024)
 #: Compile options of the FC1 and FC2 kernels.
 _COMPILE_OPTIONS = "--opt-level 3 --gpu-arch sm_90a"
 #: Compiled FC1 and FC2 launchers, keyed by ("fc1" or "fc2", warps per CTA).
@@ -472,7 +474,21 @@ def _max_i32(a, b):
     return tl.maximum(a, b)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["n_slots", "topk", "num_local", "ep_offset"],
+    do_not_specialize_on_alignment=[
+        "expert_ids_ptr",
+        "scores_ptr",
+        "tmp_exp_ptr",
+        "tmp_flag_ptr",
+        "grp_exp_ptr",
+        "grp_cnt_ptr",
+        "grp_tok_ptr",
+        "grp_slot_ptr",
+        "grp_scr_ptr",
+        "num_grps_ptr",
+    ],
+)
 def _group_pairs_kernel(
     expert_ids_ptr,
     scores_ptr,
@@ -485,8 +501,8 @@ def _group_pairs_kernel(
     grp_scr_ptr,
     num_grps_ptr,
     n_slots,
-    topk: tl.constexpr,
-    num_local: tl.constexpr,
+    topk,
+    num_local,
     ep_offset,
     BS: tl.constexpr,
 ):
@@ -1088,7 +1104,7 @@ Nvfp4MarlinTcFc2Kernel.kernel.set_name_prefix(
 
 
 def precompile(device: torch.device) -> None:
-    """Compile FC1 and FC2 for 4 and 8 warps per CTA, on ``device``.
+    """Compile FC1, FC2 and the pair-grouping kernel on ``device``.
 
     Call this at load, before CUDA graph capture. A variant that is already compiled is not
     compiled again.
@@ -1121,6 +1137,35 @@ def precompile(device: torch.device) -> None:
                     stream,
                     options=_COMPILE_OPTIONS,
                 )
+        expert_ids = torch.zeros(1, dtype=torch.int32, device=device)
+        scores = torch.zeros(1, dtype=torch.float32, device=device)
+        tmp_exp = torch.empty(_SORT_BLOCKS[-1], dtype=torch.int32, device=device)
+        tmp_flag = torch.empty(_SORT_BLOCKS[-1], dtype=torch.int32, device=device)
+        grp_exp = torch.empty(1, dtype=torch.int32, device=device)
+        grp_cnt = torch.empty(1, dtype=torch.int32, device=device)
+        grp_tok = torch.empty(_GROUP_PAIRS, dtype=torch.int32, device=device)
+        grp_slot = torch.empty(_GROUP_PAIRS, dtype=torch.int32, device=device)
+        grp_scr = torch.empty(_GROUP_PAIRS, dtype=torch.float32, device=device)
+        num_grps = torch.empty(1, dtype=torch.int32, device=device)
+        for block in _SORT_BLOCKS:
+            _group_pairs_kernel[(1,)](
+                expert_ids,
+                scores,
+                tmp_exp,
+                tmp_flag,
+                grp_exp,
+                grp_cnt,
+                grp_tok,
+                grp_slot,
+                grp_scr,
+                num_grps,
+                1,
+                topk=1,
+                num_local=1,
+                ep_offset=0,
+                BS=block,
+                num_warps=4 if block <= 256 else 8,
+            )
 
 
 def _compiled(kind: str, grid_ctas: int) -> Any:

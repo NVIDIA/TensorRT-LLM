@@ -597,23 +597,45 @@ class Nvfp4TcDenseKernel:
                     for nt in cutlass.range_constexpr(self.nt_per_warp):
                         s_lo = sl0_list[nt] if cutlass.const_expr(w_idx < 2) else sl1_list[nt]
                         s_hi = sh0_list[nt] if cutlass.const_expr(w_idx < 2) else sh1_list[nt]
-                        alo = _e2m1x8_scaled_to_bf16x2_strided4(wl_snap[nt][w_idx], s_lo)
-                        ahi = _e2m1x8_scaled_to_bf16x2_strided4(wh_snap[nt][w_idx], s_hi)
+                        a_lo = _e2m1x8_scaled_to_bf16x2_strided4(wl_snap[nt][w_idx], s_lo)
+                        a_hi = _e2m1x8_scaled_to_bf16x2_strided4(wh_snap[nt][w_idx], s_hi)
                         c0[nt], c1[nt], c2[nt], c3[nt] = _mma_m16n8k16_bf16(
-                            alo[0], ahi[0], alo[1], ahi[1], p0, p1, c0[nt], c1[nt], c2[nt], c3[nt]
+                            a_lo[0],
+                            a_hi[0],
+                            a_lo[1],
+                            a_hi[1],
+                            p0,
+                            p1,
+                            c0[nt],
+                            c1[nt],
+                            c2[nt],
+                            c3[nt],
                         )
                         c0[nt], c1[nt], c2[nt], c3[nt] = _mma_m16n8k16_bf16(
-                            alo[2], ahi[2], alo[3], ahi[3], p2, p3, c0[nt], c1[nt], c2[nt], c3[nt]
+                            a_lo[2],
+                            a_hi[2],
+                            a_lo[3],
+                            a_hi[3],
+                            p2,
+                            p3,
+                            c0[nt],
+                            c1[nt],
+                            c2[nt],
+                            c3[nt],
                         )
             else:
                 for w_idx in cutlass.range_constexpr(4):
-                    alo_list = []
-                    ahi_list = []
+                    a_lo_list = []
+                    a_hi_list = []
                     for nt in cutlass.range_constexpr(self.nt_per_warp):
                         s_lo = sl0_list[nt] if cutlass.const_expr(w_idx < 2) else sl1_list[nt]
                         s_hi = sh0_list[nt] if cutlass.const_expr(w_idx < 2) else sh1_list[nt]
-                        alo_list.append(_e2m1x8_scaled_to_bf16x2_strided4(wl_snap[nt][w_idx], s_lo))
-                        ahi_list.append(_e2m1x8_scaled_to_bf16x2_strided4(wh_snap[nt][w_idx], s_hi))
+                        a_lo_list.append(
+                            _e2m1x8_scaled_to_bf16x2_strided4(wl_snap[nt][w_idx], s_lo)
+                        )
+                        a_hi_list.append(
+                            _e2m1x8_scaled_to_bf16x2_strided4(wh_snap[nt][w_idx], s_hi)
+                        )
                     x_w_off = x_k_off + Uint64(w_idx * 16)
                     for mt in cutlass.range_constexpr(self.m_tiles):
                         m_row = m0_cta + Int32(mt * 8) + gid
@@ -628,13 +650,13 @@ class Nvfp4TcDenseKernel:
                         p0, p1, p2, p3 = _bf16x8_to_strided4(x0, x1, x2, x3)
                         for nt in cutlass.range_constexpr(self.nt_per_warp):
                             idx = nt * self.m_tiles + mt
-                            alo = alo_list[nt]
-                            ahi = ahi_list[nt]
+                            a_lo = a_lo_list[nt]
+                            a_hi = a_hi_list[nt]
                             c0[idx], c1[idx], c2[idx], c3[idx] = _mma_m16n8k16_bf16(
-                                alo[0],
-                                ahi[0],
-                                alo[1],
-                                ahi[1],
+                                a_lo[0],
+                                a_hi[0],
+                                a_lo[1],
+                                a_hi[1],
                                 p0,
                                 p1,
                                 c0[idx],
@@ -643,10 +665,10 @@ class Nvfp4TcDenseKernel:
                                 c3[idx],
                             )
                             c0[idx], c1[idx], c2[idx], c3[idx] = _mma_m16n8k16_bf16(
-                                alo[2],
-                                ahi[2],
-                                alo[3],
-                                ahi[3],
+                                a_lo[2],
+                                a_hi[2],
+                                a_lo[3],
+                                a_hi[3],
                                 p2,
                                 p3,
                                 c0[idx],

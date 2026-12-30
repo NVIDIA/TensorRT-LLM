@@ -137,11 +137,13 @@ nvfp4_sm90_clamped_relu2 = Nvfp4Sm90ClampedRelu2()
 def warm_up_clamped_relu2(widths: Iterable[int], device: torch.device) -> None:
     """Compile the kernel variants that activations of `widths` columns launch, at load.
 
-    Triton specializes the element count on its divisibility by 16, so one row and 16 rows of
-    each width give every variant a step of any row count launches.
+    Triton specializes the element count and the input pointer on 16-byte alignment. Each width
+    runs 1 and 16 rows on aligned and 1-element-offset views.
     """
-    for width in sorted(set(widths)):
-        for rows in (1, 16):
-            nvfp4_sm90_clamped_relu2(
-                torch.zeros((rows, width), dtype=torch.bfloat16, device=device), 1.0
-            )
+    with torch.cuda.device(device):
+        for width in sorted(set(widths)):
+            for rows in (1, 16):
+                numel = rows * width
+                buf = torch.zeros(numel + 1, dtype=torch.bfloat16, device=device)
+                nvfp4_sm90_clamped_relu2(buf[:numel].view(rows, width), 1.0)
+                nvfp4_sm90_clamped_relu2(buf[1:].view(rows, width), 1.0)
