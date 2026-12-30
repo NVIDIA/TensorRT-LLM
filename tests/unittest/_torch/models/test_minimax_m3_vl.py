@@ -2438,7 +2438,7 @@ def test_fast_path_expand_timed_video_writes_timestamps():
     text outside the multimodal mask, so each video still counts 8 tokens and
     the timed one splits into one run per bracket.
     """
-    from tensorrt_llm.inputs.multimodal import _compute_mm_masks, _find_mm_token_runs_from_mask
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 
     proc = _make_minimax_m3_vl_fast_path_processor()
     proc._tokenizer = _CharTokenizer()
@@ -2465,39 +2465,34 @@ def test_fast_path_expand_timed_video_writes_timestamps():
         *bracket,
         300,
     ]
-    mm_mask, _, _ = _compute_mm_masks(
-        torch.tensor(expanded), None, proc.get_mm_token_ids(), proc.get_mm_special_token_ids()
-    )
-    item_run_cu_offsets, _, run_lengths = _find_mm_token_runs_from_mask(mm_mask, [8, 8])
-    assert item_run_cu_offsets == [0, 2, 3]
-    assert run_lengths == [4, 4, 8]
+    refs = [("video", 0), ("video", 1)]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[4, 4])
+    _, layout = proc.find_mm_item_positions(expanded, refs, metadata)
+    assert layout.multimodal_item_run_cu_offsets == [0, 2, 3]
+    assert layout.multimodal_run_lengths == [4, 4, 8]
 
 
 @pytest.mark.cpu_only
-def test_video_token_count_is_one_bracket_per_temporal_patch():
-    """``grid_t * (grid_h*grid_w/merge^2 + 2)`` for the processor's grid.
+def test_typed_vision_delimiter_stays_out_of_the_item():
+    """A VISION_START or VISION_END typed next to an image or a video is text."""
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 
-    ``find_mm_token_lengths`` passes the grid as a ``[1, 3]`` row; a 1-D
-    tensor and a plain triple are accepted too. 10 frames at 224x224 give
-    grid [5, 16, 16]: 5 brackets of 64 video tokens plus framing, 330.
-    """
     proc = _make_minimax_m3_vl_fast_path_processor()
-    assert (
-        proc.get_num_tokens_per_video(video=[], video_grid_thw=torch.tensor([[5, 16, 16]])) == 330
-    )
-    assert proc.get_num_tokens_per_video(video=[], video_grid_thw=torch.tensor([5, 16, 16])) == 330
-    assert proc.get_num_tokens_per_video(video=[], video_grid_thw=(5, 16, 16)) == 330
-    assert proc.get_num_tokens_per_video(video=[], video_grid_thw=[[1, 4, 6]]) == 8
-    with pytest.raises(RuntimeError, match="requires precomputed video_grid_thw"):
-        proc.get_num_tokens_per_video(video=[])
+    image = [_VS_TOK, _IMG_TOK, _IMG_TOK, _VE_TOK]
+    video = [_VS_TOK, _VID_TOK, _VE_TOK, _VS_TOK, _VID_TOK, _VE_TOK]
+    # VISION_END typed directly before the image, VISION_START directly after
+    # the video of two brackets.
+    ids = [100, _VE_TOK, *image, 200, *video, _VS_TOK, 300]
+    refs = [("image", 0), ("video", 0)]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[2, 2])
+    _, layout = proc.find_mm_item_positions(ids, refs, metadata)
+    assert layout.multimodal_positions == [2, 7]
+    assert layout.multimodal_lengths == [4, 6]
 
 
 @pytest.mark.cpu_only
 def test_fast_path_expand_rejects_mixed_image_and_video():
-    """Single-modality only: the registry's ``_get_single_mm_token_lengths``
-    returns only one modality's counts, so mixing image + video in one
-    request must fail loudly rather than silently corrupting the prompt.
-    """
+    """The model fast path requires a single modality."""
     proc = _make_minimax_m3_vl_fast_path_processor()
     with pytest.raises(ValueError, match="mixed image \\+ video"):
         proc.expand_prompt_token_ids_for_mm(
@@ -2561,23 +2556,30 @@ def test_token_id_request_takes_the_fast_path_without_detokenizing():
 
     def fake_call_with_text_prompt(inputs, sampling_params=None):
         text_calls.append(dict(inputs))
-        return [], {"multimodal_data": {"image": {"image_grid_thw": grid}}}
+        return [_VS_TOK, *([_IMG_TOK] * 4), _VE_TOK], {
+            "multimodal_data": {"image": {"image_grid_thw": grid}}
+        }
 
     proc.call_with_text_prompt = fake_call_with_text_prompt
     # grid [1, 4, 4] at merge 2 -> 4 placeholders + the two framing tokens.
-    proc.get_num_tokens_per_image = lambda *, image, **kwargs: 6
 
     ids, extra = proc(
-        {"prompt_token_ids": [1, _IMG_TOK, 2], "multi_modal_data": {"image": [image]}},
+        {
+            "prompt_token_ids": [1, _IMG_TOK, 2],
+            "multi_modal_data": {"image": [image]},
+            "chat_template_applied": True,
+        },
         SamplingParams(),
     )
 
     assert ids == [1, _VS_TOK] + [_IMG_TOK] * 4 + [_VE_TOK, 2]
     assert torch.equal(extra["multimodal_data"]["image"]["image_grid_thw"], grid)
     # The vision tower ran once, on the dummy placeholder prompt with the
-    # real image, not on a detokenized copy of the request.
+    # real image, not on a detokenized copy of the request. The placeholder
+    # text is not a templated prompt.
     assert [c.get("prompt") for c in text_calls] == [""]
     assert text_calls[0]["multi_modal_data"] == {"image": [image]}
+    assert "chat_template_applied" not in text_calls[0]
 
 
 # ---------------------------------------------------------------------------
@@ -2683,11 +2685,17 @@ def _serve_style_prompt(tokenizer, text: str, media: Dict[str, list]) -> dict:
     }
 
 
-def _tokenizer_only_processor(monkeypatch, auto_processor_result, *, tokenizer=None):
+def _tokenizer_only_processor(
+    monkeypatch: pytest.MonkeyPatch,
+    auto_processor_result: object,
+    *,
+    tokenizer: object | None = None,
+    enable_tokenization_cache: bool = False,
+) -> tuple[Any, list[tuple]]:
     """Construct the input processor while recording AutoProcessor loads."""
     loads = []
 
-    def fake_from_pretrained(*args, **kwargs):
+    def fake_from_pretrained(*args: Any, **kwargs: Any) -> object:
         loads.append(args)
         return auto_processor_result
 
@@ -2701,8 +2709,110 @@ def _tokenizer_only_processor(monkeypatch, auto_processor_result, *, tokenizer=N
     )
     if tokenizer is None:
         tokenizer = _WordTokenizer()
-    proc = cls(model_path="/m3-model-dir", config=config, tokenizer=tokenizer)
+    proc = cls(
+        model_path="/m3-model-dir",
+        config=config,
+        tokenizer=tokenizer,
+        enable_tokenization_cache=enable_tokenization_cache,
+    )
     return proc, loads
+
+
+@pytest.mark.cpu_only
+def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, processors
+    from transformers import BatchEncoding, PreTrainedTokenizerFast
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    start, end = MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN
+    options = dict(
+        tokenizer_object=backend,
+        pad_token="]!p~[",
+        additional_special_tokens=["]~b]", "[e~[", start, end, "]<]image[>[", "<think>"],
+    )
+    plain = PreTrainedTokenizerFast(**options)
+
+    class MiniMaxVLProcessor(_ValidImageProcessor):
+        __module__ = "fixture.processing_minimax"
+        tokenizer = plain
+
+    off, _ = _tokenizer_only_processor(monkeypatch, MiniMaxVLProcessor(), tokenizer=plain)
+    assert off.processor.tokenizer is plain
+    slow = SimpleNamespace(
+        is_fast=False,
+        num_special_tokens_to_add=plain.num_special_tokens_to_add,
+        convert_tokens_to_ids=plain.convert_tokens_to_ids,
+    )
+    proc, loads = _tokenizer_only_processor(
+        monkeypatch, MiniMaxVLProcessor(), tokenizer=slow, enable_tokenization_cache=True
+    )
+    assert proc.get_prefix_token_cache() is None
+    assert not loads
+    cached = proc.processor.tokenizer
+    parts = ["system text]~b]", "user" + start, "]<]image[>[" * 3 + end, "describe"]
+    prompt = "".join(parts)
+    assert type(cached([prompt])) is BatchEncoding
+    assert list(reversed(cached._cache._segments)) == parts
+    for text in [prompt, prompt.replace("user", "edit"), "literal ]~b" + start + "e~["]:
+        assert cached([text]) == plain([text])
+    assert cached._cache.hits == 2
+    short = cached(["short"])
+    assert short == plain(["short"]) and short.encodings is not None
+    assert cached([prompt], truncation=True, max_length=3) == plain(
+        [prompt], truncation=True, max_length=3
+    )
+    assert cached._cache.requests == 4
+
+    adds_bos = PreTrainedTokenizerFast(**options)
+    adds_bos.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="]~b] $A", special_tokens=[("]~b]", plain.convert_tokens_to_ids("]~b]"))]
+    )
+    assert adds_bos.num_special_tokens_to_add() == 1
+    for inner in (plain, adds_bos):
+        hf = MiniMaxVLProcessor()
+        hf.tokenizer = inner
+        owner, _ = _tokenizer_only_processor(
+            monkeypatch, hf, tokenizer=adds_bos, enable_tokenization_cache=True
+        )
+        assert owner.get_prefix_token_cache() is None
+        actual = owner.processor.tokenizer
+        assert isinstance(actual, type(cached)) == (inner is plain)
+        assert actual([prompt]).input_ids == inner([prompt]).input_ids
+
+    class OtherTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    for name, module in [
+        ("Other", MiniMaxVLProcessor.__module__),
+        ("MiniMaxVLProcessor", "fixture.other"),
+    ]:
+        hf = type(name, (MiniMaxVLProcessor,), {"__module__": module})()
+        proc.media_tokenizer.install(hf)
+        assert hf.tokenizer is plain
+    hf = MiniMaxVLProcessor()
+    hf.tokenizer = OtherTokenizer(**options)
+    proc.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is OtherTokenizer
+    hf = MiniMaxVLProcessor()
+    hf.tokenizer = PreTrainedTokenizerFast(**options)
+    hf.tokenizer.backend_tokenizer.post_processor = None
+    proc.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is type(cached)
+    hf.tokenizer = PreTrainedTokenizerFast(**options)
+    hf.tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A")
+    proc.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is PreTrainedTokenizerFast
+    for content in (start + "x", "other"):
+        hf = MiniMaxVLProcessor()
+        hf.tokenizer = original = PreTrainedTokenizerFast(**options)
+        original.add_tokens([AddedToken(content, normalized=False)])
+        proc.media_tokenizer.install(hf)
+        assert hf.tokenizer is original
 
 
 @pytest.mark.cpu_only
@@ -2860,6 +2970,29 @@ def test_framed_marker_is_reduced_to_the_bare_marker(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_one_image_publishes_its_embedding_length(monkeypatch):
+    # The checkpoint processor rewrites a literal of its own into an image
+    # token. One image publishes its length too, so such a slot is one too many.
+    from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY
+
+    proc, _ = _tokenizer_only_processor(monkeypatch, _ValidImageProcessor())
+    ids, extra = proc.call_with_text_prompt(
+        {
+            "prompt": "user: ]<]image[>[ assistant:",
+            "multi_modal_data": {"image": [Image.new("RGB", (32, 32))]},
+            "chat_template_applied": True,
+        },
+        SimpleNamespace(),
+    )
+    metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.output_embedding_lengths == (1,)
+    refs = [("image", 0)]
+    assert proc.find_mm_item_positions(ids, refs, metadata) is not None
+    typed = [*ids, _VS_TOK, _IMG_TOK, _VE_TOK]
+    assert proc.find_mm_item_positions(typed, refs, metadata) is None
+
+
+@pytest.mark.cpu_only
 def test_marker_and_media_count_mismatch_is_rejected(monkeypatch):
     """More markers than media is a request error, before the HF processor runs.
 
@@ -2886,21 +3019,6 @@ def test_marker_and_media_count_mismatch_is_rejected(monkeypatch):
         )
     assert proc.tokenizer.template_calls == 1
     assert valid.calls == []
-
-
-@pytest.mark.cpu_only
-def test_image_token_count_accepts_every_media_io_format(monkeypatch):
-    """``get_num_tokens_per_image`` reads the size of PIL, CHW tensor and HWC array input.
-
-    The hashing path (``find_mm_token_lengths``) accepts the default PIL image
-    and explicit tensor or array input. A 56x84 image has a 4x6 patch grid
-    and produces 24 patches / 4 + 2 framing = 8 tokens.
-    """
-    proc, _ = _tokenizer_only_processor(monkeypatch, _ValidImageProcessor())
-    pil = Image.new("RGB", (84, 56))
-    tensor = torch.zeros(3, 56, 84)
-    array = np.zeros((56, 84, 3), dtype=np.uint8)
-    assert [proc.get_num_tokens_per_image(image=m) for m in (pil, tensor, array)] == [8, 8, 8]
 
 
 @pytest.mark.cpu_only

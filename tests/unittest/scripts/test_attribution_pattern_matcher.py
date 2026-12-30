@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -181,14 +182,143 @@ def test_per_parent_version_cache_for_shared_vendored_dep() -> None:
 
 def test_narrowed_tensorrt_llm_project_alias(matcher: PatternMatcher) -> None:
     native_hdr = f"/work/{REPO_ROOT.name}/tensorrt_llm/executor/native/engineWire.h"
-    vendored_hdr = (
-        f"/work/{REPO_ROOT.name}/tensorrt_llm/_torch/modules/minimax_m3/"
-        "csrc/msa_vllm_topk/topk_select.cuh"
-    )
+    # A directory below tensorrt_llm/ that has no rule stays unmatched.
+    unlisted_hdr = f"/work/{REPO_ROOT.name}/tensorrt_llm/_torch/modules/example/csrc/kernel.cuh"
+    # The Modeling V2 source directories are first-party. A copy of code from a different project
+    # in these directories keeps the name of that project. These paths are examples.
+    # tests/unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py examines the
+    # headers of the repository.
+    models = f"/work/{REPO_ROOT.name}/tensorrt_llm/_torch/modeling_v2/models"
+    first_party_hdr = f"{models}/example_family/csrc/exampleKernel.cuh"
+    vendored_hdr = f"{models}/example_family/csrc/msa_vllm_topk/exampleTopk.cuh"
+
     native_match = matcher.match(native_hdr)
     assert native_match is not None
     assert native_match.dependency == "tensorrt-llm"
-    assert matcher.match(vendored_hdr) is None
+    assert matcher.match(unlisted_hdr) is None
+    first_party_match = matcher.match(first_party_hdr)
+    assert first_party_match is not None
+    assert first_party_match.dependency == "tensorrt-llm"
+    vendored_match = matcher.match(vendored_hdr)
+    assert vendored_match is not None
+    assert vendored_match.dependency == "msa-vllm"
+
+
+def test_pattern_files_load_with_no_warning(capfd: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("jsonschema")
+    PatternMatcher(METADATA_DIR)
+    # The matcher reports a pattern file that it cannot use as a warning on stderr.
+    assert "Warning:" not in capfd.readouterr().err
+
+
+def test_pattern_file_version_is_the_version_of_its_files(tmp_path: Path) -> None:
+    (tmp_path / "example.yml").write_text(
+        "name: example\n"
+        "description: Example entry with a version\n"
+        "version: 1.2.3\n"
+        "directory_matches:\n"
+        "- example_dir\n"
+    )
+    mapping = PatternMatcher(tmp_path).match("/work/project/example_dir/include/example.h")
+    assert mapping is not None
+    assert (mapping.dependency, mapping.version) == ("example", "1.2.3")
+
+
+def test_pattern_file_version_does_not_replace_a_fetched_version(tmp_path: Path) -> None:
+    (tmp_path / "example.yml").write_text(
+        "name: example\n"
+        "description: Example entry for a fetched dependency\n"
+        "version: 1.2.3\n"
+        "directory_matches:\n"
+        "- example_dir\n"
+    )
+    fetch_content_json = tmp_path / "fetch_content.json"
+    fetch_content_json.write_text(
+        json.dumps({"dependencies": [{"name": "example", "git_tag": "v2.0.0"}]})
+    )
+    matcher = PatternMatcher(tmp_path, fetch_content_json)
+    # The tag of the fetched dependency has priority over the version of the pattern file.
+    for path in (
+        "/work/project/example_dir/include/example.h",
+        "/work/build/_deps/example-src/include/example.h",
+    ):
+        mapping = matcher.match(path)
+        assert mapping is not None
+        assert (mapping.dependency, mapping.version) == ("example", "v2.0.0")
+
+
+def test_pattern_file_version_does_not_replace_the_tag_of_the_fetched_tree(tmp_path: Path) -> None:
+    (tmp_path / "copied.yml").write_text(
+        "name: copied\n"
+        "description: Example entry for a copy of code\n"
+        "version: 1.2.3\n"
+        "directory_matches:\n"
+        "- copied_dir\n"
+    )
+    fetch_content_json = tmp_path / "fetch_content.json"
+    fetch_content_json.write_text(
+        json.dumps({"dependencies": [{"name": "example", "git_tag": "v2.0.0"}]})
+    )
+    matcher = PatternMatcher(tmp_path, fetch_content_json)
+    # A file below the source tree of a fetched dependency gets the tag of that dependency.
+    in_tree = matcher.match("/work/build/_deps/example-src/copied_dir/copied.h")
+    assert in_tree is not None
+    assert (in_tree.dependency, in_tree.version) == ("copied", "v2.0.0")
+    in_project = matcher.match("/work/project/copied_dir/copied.h")
+    assert in_project is not None
+    assert (in_project.dependency, in_project.version) == ("copied", "1.2.3")
+
+
+def test_two_versions_for_one_name_give_a_warning(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    for name, version, directory in (("a", "1.0.0", "copy_one"), ("b", "2.0.0", "copy_two")):
+        (tmp_path / f"{name}.yml").write_text(
+            "name: example\n"
+            "description: Example entry with a version\n"
+            f"version: {version}\n"
+            "directory_matches:\n"
+            f"- {directory}\n"
+        )
+    PatternMatcher(tmp_path)
+    # A version key applies to the name, so two entries of one name cannot have two versions.
+    assert "Second version '2.0.0' for 'example' in b.yml" in capfd.readouterr().err
+
+
+def test_one_version_for_two_entries_of_one_name_gives_no_warning(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    for name, directory in (("a", "copy_one"), ("b", "copy_two")):
+        (tmp_path / f"{name}.yml").write_text(
+            "name: example\n"
+            "description: Example entry with a version\n"
+            "version: 1.0.0\n"
+            "directory_matches:\n"
+            f"- {directory}\n"
+        )
+    matcher = PatternMatcher(tmp_path)
+    assert capfd.readouterr().err == ""
+    for directory in ("copy_one", "copy_two"):
+        mapping = matcher.match(f"/work/project/{directory}/example.h")
+        assert mapping is not None
+        assert (mapping.dependency, mapping.version) == ("example", "1.0.0")
+
+
+def test_pattern_file_version_with_a_slash_gives_a_warning(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("jsonschema")
+    (tmp_path / "_schema.yml").write_text((METADATA_DIR / "_schema.yml").read_text())
+    (tmp_path / "example.yml").write_text(
+        "name: example\n"
+        "description: Example entry with a version that is a tag with a slash\n"
+        "version: release/v1.2.3\n"
+        "directory_matches:\n"
+        "- example_dir\n"
+    )
+    PatternMatcher(tmp_path)
+    # The record key of the attribution database is "<name>/<version>".
+    assert "Validation error in example.yml" in capfd.readouterr().err
 
 
 def test_leaf_file_under_vendor_marker_not_inferred(matcher: PatternMatcher) -> None:

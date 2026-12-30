@@ -72,7 +72,8 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings import ModelConfig as ModelConfigCpp
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig,
-                                              LoraConfig, SparseAttentionConfig,
+                                              LoraConfig, MTPDecodingConfig,
+                                              SparseAttentionConfig,
                                               SpeculativeConfig)
 
 TConfig = TypeVar("TConfig", bound=transformers.PretrainedConfig)
@@ -862,11 +863,11 @@ class ModelConfig(Generic[TConfig]):
         return False
 
     def get_quant_config(self, name: Optional[str] = None) -> QuantConfig:
-        if name is None or self.per_layer_quant_configs is None:
+        if name is None or self.quant_config_dict is None:
             return self.quant_config
 
-        if name in self.per_layer_quant_configs:
-            return self.per_layer_quant_configs[name]
+        if name in self.quant_config_dict:
+            return self.quant_config_dict[name]
 
         raise ValueError(f'quant config of {name} is not found')
 
@@ -2665,12 +2666,13 @@ class ModelConfig(Generic[TConfig]):
         num_attention_layers = self.get_num_attention_layers()
         if (self.spec_config is not None
                 and self.spec_config.spec_dec_mode.is_mtp_one_model()):
-            assert self.spec_config.num_nextn_predict_layers is not None, (
+            mtp_config: "MTPDecodingConfig" = self.spec_config
+            assert mtp_config.num_nextn_predict_layers is not None, (
                 "num_nextn_predict_layers must be set from model config before building ModelConfig. "
                 "Ensure update_spec_config_from_model_config() has been called."
             )
-            num_layers += self.spec_config.num_nextn_predict_layers
-            num_attention_layers += self.spec_config.num_nextn_predict_layers
+            num_layers += mtp_config.num_nextn_predict_layers
+            num_attention_layers += mtp_config.num_nextn_predict_layers
 
         model_config_cpp = ModelConfigCpp(
             vocab_size=self.pretrained_config.vocab_size,

@@ -24,7 +24,7 @@ import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -46,22 +46,26 @@ from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
 from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
-from ..disaggregated_params import DisaggScheduleStyle
+from ..disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
                                     value_range)
 from ..llmapi.engine_client.executor import GenerationExecutor
 from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
-from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
+from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType, TorchLlmArgs
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
 from ..sampling_params import SamplingParams
 from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
                                 uses_collective_shutdown)
+from .context_cancellation import (CancellationReceipt,
+                                   ContextCancellationReservations)
 from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
+from .packed_postproc import (PackedPostprocBucket, PackedPostprocDelivery,
+                              StreamingClients, is_wire_id, postproc_lane)
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
@@ -74,7 +78,6 @@ if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from .._torch.pyexecutor.checkpoint import NativeCheckpoint
     from .._torch.pyexecutor.py_executor import PyExecutor
-    from ..disaggregated_params import DisaggregatedParams
 
 __all__ = [
     "BaseWorker",
@@ -149,6 +152,7 @@ class BaseWorker(GenerationExecutor):
     # with the built engine's verdict (None when it takes them).
     _speculative_prompt_embeds_reason: Optional[
         str] = "the engine is not set up"
+    _streaming_clients: Optional[StreamingClients] = None
 
     class WorkerExit(GeneratorExit):
         pass
@@ -159,7 +163,7 @@ class BaseWorker(GenerationExecutor):
         is_llm_executor: Optional[bool] = None,
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
-        llm_args: Optional[BaseLlmArgs] = None,
+        llm_args: Optional[TorchLlmArgs] = None,
     ) -> None:
         # Direct worker construction also bypasses BaseLLM/worker_main.
         launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -213,6 +217,8 @@ class BaseWorker(GenerationExecutor):
         # Requests already answered with an error by _maybe_wrap_response and
         # aborted; their remaining engine responses are dropped.
         self._refused_client_ids: Set[int] = set()
+        self._context_cancellation_reservations = ContextCancellationReservations(
+        )
         self._await_response_helper = AwaitResponseHelper(weakref.proxy(self))
         self._backend = None if llm_args is None else llm_args.backend
         self._lora_config = llm_args.lora_config if llm_args is not None else None
@@ -291,12 +297,14 @@ class BaseWorker(GenerationExecutor):
         self._lora_manager: Optional[LoraManager] = None
 
         if self._lora_config is not None:
-            from tensorrt_llm._torch.pyexecutor.resource_manager import \
-                ResourceManagerType
-            peft_cache_manager = self.engine.resource_manager.resource_managers.get(
+            from tensorrt_llm._torch.pyexecutor.resource_manager import (
+                PeftCacheManager, ResourceManager, ResourceManagerType)
+            engine: "PyExecutor" = self.engine
+            resources: ResourceManager = engine.resource_manager
+            peft_cache_manager: PeftCacheManager = resources.resource_managers.get(
                 ResourceManagerType.PEFT_CACHE_MANAGER)
             self._lora_manager = peft_cache_manager.get_lora_manager()
-            lora_model_config = self.engine.model_engine.lora_model_config
+            lora_model_config = engine.model_engine.lora_model_config
             assert lora_model_config is not None
             self._lora_model_config = lora_model_config
 
@@ -400,6 +408,66 @@ class BaseWorker(GenerationExecutor):
         if self.result_queue is not None:
             return self.result_queue
         return self._results[client_id].queue
+
+    def supports_logical_context_cancellation(self) -> bool:
+        """Report the running executor's independent context-retirement capability.
+
+        Returns:
+            True only when the executor owner supports this cancellation contract.
+        """
+        supported = getattr(self.engine,
+                            "supports_logical_context_cancellation", None)
+        return self.rank == 0 and callable(supported) and supported() is True
+
+    def _check_context_cancellation_capability(self) -> None:
+        """Reject the native cancellation interface outside the qualified profile.
+
+        Raises:
+            ValueError: Independent context retirement is not supported.
+        """
+        if not self.supports_logical_context_cancellation():
+            raise ValueError(
+                "Native context cancellation is not supported by this worker")
+
+    def reserve_context_cancellation(self, request_id: int,
+                                     authorization_id: str,
+                                     authorization_expires_at_ms: int) -> str:
+        """Reserve cancellation routing before a context POST can be admitted.
+
+        Args:
+            request_id: Immutable pairing ID for the new context request.
+            authorization_id: Signed nonce, identical for duplicate delivery.
+            authorization_expires_at_ms: Signed UTC authorization expiry.
+
+        Returns:
+            A worker-incarnation-bound, single-use admission token.
+
+        Raises:
+            ValueError: The worker does not support independent CTX retirement.
+            RuntimeError: Admission is closed or reservations are full.
+        """
+        self._check_context_cancellation_capability()
+        if not self.engine.can_enqueue_requests():
+            raise RuntimeError("Context request admission is closed")
+        return self._context_cancellation_reservations.reserve(
+            request_id, authorization_id, authorization_expires_at_ms)
+
+    def cancel_context_cancellation(self, token: str) -> CancellationReceipt:
+        """Queue exact-instance cancellation without waiting for KV retirement.
+
+        Args:
+            token: The token obtained before context dispatch.
+
+        Returns:
+            A routing receipt, not a worker-handled or physically-retired result.
+
+        Raises:
+            ValueError: The token or runtime capability is invalid.
+            RuntimeError: The executor cannot accept cancellation.
+        """
+        self._check_context_cancellation_capability()
+        return self._context_cancellation_reservations.cancel(
+            token, self.engine.cancel_context_request)
 
     def abort_request(self, client_id: int) -> None:
         # NOTE: the request_id is the request_id generated by cpp runtime, not the client_id
@@ -637,9 +705,13 @@ class BaseWorker(GenerationExecutor):
             ]
         return callbacks
 
-    def _enqueue_request(self,
-                         request: GenerationRequest,
-                         result_wait_queue=None) -> int:
+    def _enqueue_request(
+            self,
+            request: GenerationRequest,
+            result_wait_queue=None,
+            *,
+            enqueue_guard: Optional[AbstractContextManager[None]] = None
+    ) -> int:
         assert request.id is not None
         if request.prompt_adapter_request is not None:
             raise RequestRejectedError(
@@ -690,8 +762,6 @@ class BaseWorker(GenerationExecutor):
             if request.multimodal_params.multimodal_input is not None:
                 multimodal_input = request.multimodal_params.multimodal_input.to_binding(
                     tllm)
-            # NOTE: Setting to None here to avoid sending multimodal_input again through the Python input payload
-            request.multimodal_params.multimodal_input = None
 
         assert request.id is not None
 
@@ -894,11 +964,12 @@ class BaseWorker(GenerationExecutor):
                 ),
             )
 
-            if result_wait_queue is not None:
-                req_id = self.engine.enqueue_request(
-                    executor_request, result_wait_queue=result_wait_queue)
-            else:
-                req_id = self.engine.enqueue_request(executor_request)
+            with enqueue_guard if enqueue_guard is not None else nullcontext():
+                if result_wait_queue is not None:
+                    req_id = self.engine.enqueue_request(
+                        executor_request, result_wait_queue=result_wait_queue)
+                else:
+                    req_id = self.engine.enqueue_request(executor_request)
             # The input envelope now owns the restored media tensors.
             request.multimodal_params = None
             return req_id
@@ -1054,7 +1125,27 @@ class BaseWorker(GenerationExecutor):
 
         enqueued = False
         try:
-            request_id = self._enqueue_request(request)
+            params = request.disaggregated_params
+            token = None if params is None else params.context_cancellation_token
+            if token is None:
+                request_id = self._enqueue_request(request)
+            else:
+                from ..disaggregated_params import DisaggScheduleStyle
+                try:
+                    self._check_context_cancellation_capability()
+                    if (params.request_type != "context_only"
+                            or params.schedule_style
+                            != DisaggScheduleStyle.CONTEXT_FIRST):
+                        raise ValueError(
+                            "Cancellation tokens require context-first CTX requests"
+                        )
+                    with self._context_cancellation_reservations.admission(
+                            token, params.disagg_request_id) as enqueue_guard:
+                        request_id = self._enqueue_request(
+                            request, enqueue_guard=enqueue_guard)
+                except ValueError as error:
+                    # Admission rejection is request-local, not worker death.
+                    raise RequestError(str(error)) from error
             enqueued = True
         finally:
             if not enqueued:
@@ -2008,6 +2099,9 @@ class BaseWorker(GenerationExecutor):
         """Retire the result and return it, or None if another path already retired it."""
         lock = getattr(self, "_results_lock", None) or nullcontext()
         with lock:
+            clients = getattr(self, "_streaming_clients", None)
+            if clients is not None and is_wire_id(client_id):
+                clients.discard(client_id)
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
@@ -2068,6 +2162,7 @@ class AwaitResponseHelper:
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
         self.worker = worker
+        self.io_gate: Optional[Callable[[], None]] = None
         self.handler_kind: AwaitResponseHelper.HandlerKind = AwaitResponseHelper.HandlerKind.unknown
         self.enable_postprocprocess_parallel = self.worker.enable_postprocess_parallel
         # The error responses when submit request failed will be put here
@@ -2155,6 +2250,8 @@ class AwaitResponseHelper:
             # _await_any_response) is also a clear signal to broadcast
             # and stop the thread.
             return self._broadcast_event_loop_error(e)
+        if responses and (wait_for_io := self.io_gate) is not None:
+            wait_for_io()
         self.process_and_handle_responses(responses)
 
         # Even when await_responses returned normally (e.g. via
@@ -2300,6 +2397,23 @@ class AwaitResponseHelper:
         if async_queues:
             _SyncQueue.notify_many(event_loop, async_queues)
 
+    def _forward_packed_updates(self, responses: Iterable,
+                                batches: list[list[PostprocWorker.Input
+                                                   | PackedPostprocDelivery]],
+                                clients: StreamingClients) -> Iterable:
+        """Keep fallback records in place relative to each lane's packed updates."""
+        for response in responses:
+            if not isinstance(response, PackedPostprocBucket):
+                yield response
+            elif (not self.worker._has_background_error()
+                  and not self.worker._refused_client_ids
+                  and not getattr(self.worker.postproc_queues[0], "relay", None)
+                  and clients.accepts(response.metadata, response.lane,
+                                      len(batches))):
+                batches[response.lane].append(response.delivery)
+            else:
+                yield from response.delivery.responses()
+
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
         prepared_fallback: list[object] = []
@@ -2338,8 +2452,13 @@ class AwaitResponseHelper:
                           postproc_batches=postproc_batches,
                           rsp_batch=rsp_batch)
         else:
-            for response in responses:
-
+            records = responses
+            if postproc_batches and (clients := getattr(
+                    self.worker, "_streaming_clients", None)) is not None:
+                records = self._forward_packed_updates(responses,
+                                                       postproc_batches,
+                                                       clients)
+            for response in records:
                 if isinstance(response, PackedResponses):
                     packed.append(response)
                     continue
@@ -2578,6 +2697,26 @@ def _send_rsp_to_postproc(
     else:
         sampling_params, postproc_params, disaggregated_params = (
             _get_params_for_first_rsp(worker, response.client_id))
+        # A streaming request can finish in its first response. _get_logprobs
+        # already cleared that result's temporary logprob parameters.
+        if (sampling_params is not None and
+            (clients := getattr(worker, "_streaming_clients", None)) is not None
+                and type(response) is LlmResponse
+                and response.result is not None and not response.result.is_final
+                and response.client_id is not None and result._streaming
+                and result._logprob_params is None
+                and not sampling_params.return_perf_metrics
+                and is_wire_id(response.client_id)):
+            clients.add(response.client_id)
+        if (sampling_params is not None
+                and not isinstance(response, ErrorResponse)
+                and is_llm_response(response)
+                and not response.has_error() and getattr(
+                    response.result, "mm_embedding_handles", None) is not None
+                and result._multimodal_hashes is not None):
+            disaggregated_params = dataclasses.replace(
+                disaggregated_params or DisaggregatedParams(),
+                multimodal_hashes=result._multimodal_hashes)
         inp = PostprocWorker.Input(
             response,
             # sampling_params is necessary for creating fake GenerationResult
@@ -2605,11 +2744,11 @@ def _send_rsp_to_postproc(
                 pid = relay.pick_lane(response.client_id)
                 result._postproc_lane = pid
             else:
-                pid = response.client_id % n_workers
+                pid = postproc_lane(response.client_id, n_workers)
         else:
             pid = relay.pick_lane(response.client_id)
     else:
-        pid = response.client_id % n_workers
+        pid = postproc_lane(response.client_id, n_workers)
 
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)

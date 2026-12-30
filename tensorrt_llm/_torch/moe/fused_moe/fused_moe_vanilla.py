@@ -40,6 +40,7 @@ class VanillaMoE(nn.ModuleList):
 
     #: Declared explicitly because the resolver may return this ModuleList.
     capabilities = MoEStaticCapability()
+    _supports_non_divisible_ep = False
 
     # What ``forward_chunk`` executes: the gated arm via ``GatedMLP`` (SiLU),
     # and the non-gated Relu2 arm.

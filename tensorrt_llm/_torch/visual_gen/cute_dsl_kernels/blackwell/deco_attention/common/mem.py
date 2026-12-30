@@ -74,3 +74,16 @@ def mbar_wait(addr, parity):
     done = cutlass.Boolean(False)
     while not done:
         done = cute.arch.mbarrier_try_wait(ptr, parity)
+
+
+def tok_addr(p, bb, row, hh, S, pitch):
+    """Return the global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, heads, 128] BF16
+    tensor at p. Its tokens are `pitch` bytes apart: 256 heads for a contiguous tensor, the row of the fused
+    projection for a view."""
+    return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * 256
+
+
+def row_addr(p, bb, row, hh, S, H, pitch):
+    """Return the global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row
+    at p."""
+    return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch

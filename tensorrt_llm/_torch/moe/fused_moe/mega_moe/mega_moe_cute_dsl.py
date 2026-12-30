@@ -169,6 +169,7 @@ from .ugpu_weights import (
 
 if TYPE_CHECKING:
     from ....custom_ops.router_logit_partials import RouterLogitPartials
+    from ..per_layer_dynamic_eplb.layer import PerLayerDynamicMoeLayerLoadBalancer
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route, dsv4_route_nvfp4_quant
@@ -781,12 +782,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # The FP8 shared expert runs inside the fused kernel once fuse_shared_expert succeeds.
         self.num_fused_shared_expert = type(self).fused_shared_expert_count(model_config)
         if self.num_fused_shared_expert and not (
-            combine_format == "bf16"
+            combine_format in ("bf16", "16e2m1xbf16")
             and self.activation_type is ActivationType.Swiglu
             and self.act_alpha is None
             and self.act_beta is None
         ):
-            _warn_shared_expert_fusion_ignored("needs the bf16 combine and a plain SwiGLU")
+            _warn_shared_expert_fusion_ignored(
+                "needs bf16 or 16e2m1xbf16 combine and a plain SwiGLU"
+            )
             self.num_fused_shared_expert = 0
         self._shared_expert: Optional[dict] = None
         # (launch bucket, live tokens) of the last MXFP8 quantization of the shared expert's input.
@@ -922,7 +925,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         layer_load_balancer = self.layer_load_balancer
         if layer_load_balancer is None or not layer_load_balancer.produces_replica_plan:
             return resident_experts
-        return resident_experts + int(layer_load_balancer.helper_slots_per_rank)
+        planner: "PerLayerDynamicMoeLayerLoadBalancer" = layer_load_balancer
+        return resident_experts + int(planner.helper_slots_per_rank)
 
     # ------------------------------------------------------------------
     # Backend facts the per-layer dynamic EPLB layer handle reads
@@ -1564,6 +1568,20 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         elif n_shared_experts != 1:
             reason = "needs exactly one shared expert"
         else:
+            # A parent MoE graph captures the overlap scope of the separate shared expert.
+            balancer = model_config.moe_load_balancer
+            per_layer_dynamic = getattr(balancer, "mode", None) == "per_layer_dynamic"
+            if per_layer_dynamic and model_config.extra_attrs.get(
+                "breakable_prefill_cuda_graph", False
+            ):
+                from ..per_layer_dynamic_eplb.registry import PER_LAYER_DYNAMIC_PLANNERS
+
+                planner = PER_LAYER_DYNAMIC_PLANNERS[getattr(balancer, "planner", "halo_q")]
+                if planner.uses_parent_moe_graph:
+                    _warn_shared_expert_fusion_ignored(
+                        "the breakable prefill parent graph needs a separate shared expert"
+                    )
+                    return 0
             return 1
         _warn_shared_expert_fusion_ignored(reason)
         return 0
@@ -2900,9 +2918,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         elif replica_plan is not None and launch_max_T == self._parent_graph_bucket:
             # Eager requests in the graph's launch bucket share its symmetric
             # barrier. Keep the same kernel and local phase counter.
-            generation_tensor = self.layer_load_balancer.reuse_graph_generation(
-                replica_plan.ready_generation
-            )
+            planner: "PerLayerDynamicMoeLayerLoadBalancer" = self.layer_load_balancer
+            generation_tensor = planner.reuse_graph_generation(replica_plan.ready_generation)
 
         # Hand the symmetric profiling scratch (or a deferred factory) to the
         # op for tuning-mode profiling launches; cleared in the ``finally`` so

@@ -45,6 +45,7 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.utils import get_device_uuid
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -121,7 +122,7 @@ def test_twoshot_fallback_warning_once():
         "TLLM_LOG_LEVEL_BY_MODULE": "warning:thop",
     }
     # Fresh workers give this test its own process-wide warning state.
-    with MPIPoolExecutor(max_workers=2, env=worker_env) as executor:
+    with create_mpi_pool_executor(max_workers=2, env=worker_env) as executor:
         logs = list(executor.map(_run_twoshot_fallback_warning, range(2)))
     assert len(logs) == 2
     for log in logs:
@@ -1435,9 +1436,8 @@ def test_mhc_allreduce_boundary_matches_allreduce_then_boundary(
 def run_mhc_moe_boundary_behind_lowm_fc2_single_rank(tp_size: int):
     """Captured layers of [attention boundary -> FC1-only MoE -> CuTe FC2 -> MoE boundary] on one
     MNNVL workspace, the MoE boundaries prefetching an o_b weight into L2, give the eager bits."""
-    from _torch.moe.test_moe_lowm_fc2 import (_DSV41_EP_RANK,
-                                              _DSV41_ROUTED_SCALE,
-                                              _bitwise_tactics, _dsv41_inputs)
+    from _torch.moe.kernels.serial.decode.test_moe_lowm_fc2 import (
+        _DSV41_EP_RANK, _DSV41_ROUTED_SCALE, _bitwise_tactics, _dsv41_inputs)
 
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
         FP4BlockScaleMoERunner

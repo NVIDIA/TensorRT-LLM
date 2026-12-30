@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .._deco_eligibility import indexed_device as _indexed
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
 from .runtime import Basis, not_under_capture
@@ -40,6 +41,12 @@ _MIN_PRIORITIES = 1 << 16
 # Two are kept: the rows of Q and the rows of K of a call may be draws of two rates.
 _KEPT_DRAWS = 2
 _token_draws = []
+# Recent row orders, newest first. Each entry is (tensors, key, order, ready).
+# Four entries hold the Q and K orders of two cross-attention calls.
+_KEPT_ORDERS = 4
+_row_orders = []
+# Recent prefix bool masks derived from caller key_padding_mask tensors, newest first.
+_prefix_masks = []
 
 
 class Compensation(NamedTuple):
@@ -153,14 +160,6 @@ def _sample_count(s: int, pair: tuple[int, int], rate: float | None, min_rows: i
     return max(rows, min_rows)
 
 
-def _indexed(device: torch.device | str) -> torch.device:
-    """Return the device with its index ("cuda": the current CUDA device), so that cached tensors stay per device."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return device
-
-
 def _version(tensor: torch.Tensor | None) -> int | None:
     """Return the version counter of a tensor, which a write in place advances; None for no tensor and for an
     inference tensor, which has none."""
@@ -192,6 +191,39 @@ def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> 
         if not stream.is_capturing():
             stream.wait_event(ready)
     return tensor
+
+
+def _cached_lookup(
+    entries: list,
+    tensors: tuple[torch.Tensor | None, ...],
+    key: tuple[object, ...],
+    device: torch.device,
+):
+    """Look up a recent cached result by tensor identity and value key across CUDA streams."""
+    for kept_tensors, kept_key, value, ready in entries:
+        if kept_key == key and all(a is b for a, b in zip(kept_tensors, tensors)):
+            if ready is not None:
+                # Wait for the producer and keep this storage live on the consumer after eviction.
+                stream = torch.cuda.current_stream(device)
+                stream.wait_event(ready)
+                for tensor in value if isinstance(value, tuple) else (value,):
+                    tensor.record_stream(stream)
+            return value
+    return None
+
+
+def _cached_store(
+    entries: list,
+    limit: int,
+    tensors: tuple[torch.Tensor | None, ...],
+    key: tuple[object, ...],
+    value: object,
+    device: torch.device,
+) -> None:
+    """Record a CUDA ready event for ``value`` and retain the newest ``limit`` entries."""
+    ready = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+    entries.insert(0, (tensors, key, value, ready))
+    del entries[limit:]
 
 
 def sample_rows(
@@ -236,31 +268,24 @@ def sample_rows(
     # Even a hit in the draw cache must warm the rank table needed by a subsequent capture.
     rank_table = _permutation_ranks(s, device)
     token_version = _version(tokens)
-    key = None
+    cache_key = None
     if graph is None and token_version is not None:
-        key = (tokens, token_version, s, device, m)
-        for kept, rows, drawn in _token_draws:
-            if kept[0] is tokens and kept[1:] == key[1:]:
-                if drawn is not None:
-                    # Wait for the producer and keep this storage live on the consumer after cache eviction.
-                    stream = torch.cuda.current_stream(device)
-                    stream.wait_event(drawn)
-                    rows.record_stream(stream)
-                return rows
+        cache_key = (token_version, s, device, m)
+        cached = _cached_lookup(_token_draws, (tokens,), cache_key, device)
+        if cached is not None:
+            return cached
     token_counts = tokens.to(device=device, dtype=torch.bool).sum(-1, keepdim=True)
-    tokens = torch.arange(s, device=device) < token_counts
+    tokens_prefix = torch.arange(s, device=device) < token_counts
     k = min(m, s)
     priority = _on_current_stream(rank_table)
-    drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
+    drawn_rows = torch.where(tokens_prefix, priority, s).topk(k, largest=False).indices
     num_drawn = token_counts.clamp(max=m)
     # Slot j holds draw j modulo the number drawn: a short draw repeats.
     index = torch.arange(m, device=device) % num_drawn.clamp(min=1)
     rows = drawn_rows.gather(-1, index)
     rows = rows.masked_fill(num_drawn == 0, 0).to(torch.int32)
-    if key is not None:
-        drawn = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
-        _token_draws.insert(0, (key, rows, drawn))
-        del _token_draws[_KEPT_DRAWS:]
+    if cache_key is not None:
+        _cached_store(_token_draws, _KEPT_DRAWS, (tokens,), cache_key, rows, device)
     return rows
 
 
@@ -355,7 +380,29 @@ _Selection = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def _ordered_rows(
     tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
 ) -> _Selection:
-    """Pack all valid text/audio in sequence order, then valid visuals in priority order."""
+    """Pack all valid non-visual rows in sequence order, then valid visuals in priority order.
+
+    Outside capture, reuse a recent order if the tags and tokens tensors and versions match."""
+    tags_version, tokens_version = _version(tags), _version(tokens)
+    cache_key = None
+    if (
+        capture_graph(device) is None
+        and tags_version is not None
+        and (tokens is None or tokens_version is not None)
+    ):
+        cache_key = (tags_version, tokens_version, device)
+        cached = _cached_lookup(_row_orders, (tags, tokens), cache_key, device)
+        if cached is not None:
+            return cached
+    order = _order_rows(tags, tokens, device)
+    if cache_key is not None:
+        _cached_store(_row_orders, _KEPT_ORDERS, (tags, tokens), cache_key, order, device)
+    return order
+
+
+def _order_rows(
+    tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
+) -> _Selection:
     seq_len = tags.numel()
     tags = tags.to(device).reshape(-1)
     capacity = max(_MIN_PRIORITIES, 1 << (seq_len - 1).bit_length())
@@ -767,6 +814,31 @@ def modality_grams_and_k_mean(
         return grams, k_mean
 
 
+def _prefix_mask(
+    tokens: torch.Tensor | None,
+    valid_seq_lens: torch.Tensor,
+    seq_len_kv: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build ``arange(seq_len_kv) < valid_seq_lens[:, None]``, reusing it by caller mask identity."""
+    mask_version = _version(tokens)
+    cache_key = None
+    if capture_graph(device) is None and tokens is not None and mask_version is not None:
+        cache_key = (mask_version, seq_len_kv, device)
+        cached = _cached_lookup(_prefix_masks, (tokens,), cache_key, device)
+        if cached is not None:
+            return cached
+    if cache_key is not None:
+        # The row-order cache needs a version counter. Inference tensors do not have one.
+        with torch.inference_mode(False):
+            positions = torch.arange(seq_len_kv, dtype=torch.int32, device=device)
+            prefix = positions < valid_seq_lens.clone()[:, None]
+        _cached_store(_prefix_masks, _KEPT_DRAWS, (tokens,), cache_key, prefix, device)
+        return prefix
+    positions = torch.arange(seq_len_kv, dtype=torch.int32, device=device)
+    return positions < valid_seq_lens[:, None]
+
+
 def smoothing_basis_inputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -811,8 +883,7 @@ def smoothing_basis_inputs(
     )
     if token_tags is not None or kv_token_tags is not None:
         if valid_seq_lens is not None:
-            positions = torch.arange(seq_len_kv, dtype=torch.int32, device=q.device)
-            tokens = positions < valid_seq_lens[:, None]
+            tokens = _prefix_mask(tokens, valid_seq_lens, seq_len_kv, q.device)
         if qk_smoothing:
             grams, k_mean = modality_grams_and_k_mean(
                 q,

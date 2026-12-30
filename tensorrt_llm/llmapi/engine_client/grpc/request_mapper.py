@@ -10,8 +10,6 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeGuard
 
-from google.protobuf.message import Message as ProtoMessage
-
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
@@ -238,7 +236,7 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 def _materialize_logit_bias(
     logit_bias: Mapping[object, object] | None,
     embedding_bias: object | None,
-) -> list[ProtoMessage]:
+) -> list[pb.request_pb2.LogitBias]:
     """Convert sparse/dense embedding_bias and/or HTTP logit_bias to repeated LogitBias."""
     merged: dict[int, float] = {}
     if embedding_bias is not None:
@@ -678,7 +676,7 @@ class RequestMapper:
 
     def _fill_sampling(
         self,
-        req: ProtoMessage,
+        req: pb.request_pb2.Request,
         sp: object | None,
         *,
         logit_bias: Mapping[object, object] | None,
@@ -873,7 +871,7 @@ class RequestMapper:
 
     def _fill_stop(
         self,
-        req: ProtoMessage,
+        req: pb.request_pb2.Request,
         sp: object | None,
         tokenizer: object,
     ) -> list[tuple[int | str, tuple[int, ...]]]:
@@ -1008,7 +1006,7 @@ class RequestMapper:
 
     def _fill_output(
         self,
-        req: ProtoMessage,
+        req: pb.request_pb2.Request,
         sp: object | None,
         *,
         return_time_breakdown: bool,
@@ -1101,7 +1099,7 @@ class RequestMapper:
         if any_set:
             req.output.CopyFrom(out)
 
-    def _fill_guided(self, req: ProtoMessage, sp: object | None) -> None:
+    def _fill_guided(self, req: pb.request_pb2.Request, sp: object | None) -> None:
         if sp is None:
             return
         gp = getattr(sp, "guided_decoding", None)
@@ -1153,7 +1151,7 @@ class RequestMapper:
 
     def _fill_scheduling(
         self,
-        req: ProtoMessage,
+        req: pb.request_pb2.Request,
         *,
         priority: float | None,
         scheduling_params: object | None,

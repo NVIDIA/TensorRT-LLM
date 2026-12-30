@@ -987,9 +987,10 @@ class _Layer(nn.Module):
         )[1]
 
     def publish_global(self, residual: torch.Tensor, pre_mix: torch.Tensor, ctx) -> None:
-        """Bounded-replay boundary (the last unpooled KV owner, stock's `prepare_ced_global_kv`): publish the compressed
-        KV and index-key rows of every row of the step from the resolved stream, normalized by the layer's own attention
-        boundary, before the rows are narrowed to the final window."""
+        """Normalize the full attention input at the last unpooled KV owner.
+
+        Publish the live KV and index-key rows before reducing the input to the final window.
+        """
         h = self._boundary("attn", None, residual, None, None, pre_mix)[4]
         self.attn.publish_global(h, ctx)
 
@@ -1621,10 +1622,12 @@ class ModelingV2Core(DecoderModel):
         return flashinfer_rmsnorm(h, self.norm, self.norm_eps)
 
     def _enter_decoder(self, layer, st: _HcState, ctx: StepCtx, plan, attn_metadata):
-        """The bounded-replay boundary, stock's `_enter_bounded_replay`: the decoder row counts (under attention DP,
-        every rank's); where the rows or window floors change, the stream is resolved, the owner layer's compressed rows
-        of every row are published, only the plan's rows are kept (the last `window` rows of each prompt chunk, every
-        generation row) and the plan's per-request SWA floors apply. -> (state, ctx, kept rows or None)"""
+        """Apply the decoder row counts and per-request SWA floors at the bounded-replay boundary.
+
+        If local metadata changes, resolve the stream and publish the owner's live rows.
+        Keep the last `window` rows of each prompt chunk and all generation rows.
+        Return the state, context and retained row indices, or None for the indices if all rows remain.
+        """
         if plan.replay_all_rank_num_tokens is not None:
             attn_metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
         if not plan.updates_local_metadata:
@@ -1794,11 +1797,10 @@ class ModelingV2Core(DecoderModel):
         # a context step's Encoder recovery: per request its Global end and the floor of its SWA reads
         hist_end = floor = None
         if not paged and self._recovery is not None:
-            hist_end, floor = (
-                maybe_pin_memory(torch.tensor(v, dtype=torch.int64)).to(
-                    step.positions.device, non_blocking=True
-                )
-                for v in self._recovery
+            ends, floors = self._recovery
+            hist_end = ends if any(ends) else None
+            floor = maybe_pin_memory(torch.tensor(floors, dtype=torch.int64)).to(
+                step.positions.device, non_blocking=True
             )
         swa = engine_swa_tables(attn_metadata, self.cfg.num_hidden_layers)
         return StepCtx(

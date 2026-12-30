@@ -32,11 +32,13 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     GraphVariant,
     KeyType,
     SampleType,
+    _draft_loop_advances_host_lens,
     _restore_spec_decode_capture_state,
     _save_spec_decode_capture_state,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import (
@@ -380,18 +382,63 @@ class CaptureStateTestCase(unittest.TestCase):
         attn_metadata = Mock()
         attn_metadata.num_seqs = 1
         attn_metadata.kv_lens_cuda = torch.tensor([4095], dtype=torch.int32)
+        attn_metadata.kv_lens_runtime = torch.tensor([4096, 7], dtype=torch.int32)
 
-        saved_kv_lens_cuda = _save_spec_decode_capture_state(attn_metadata, enable_spec_decode=True)
+        saved = _save_spec_decode_capture_state(
+            attn_metadata, enable_spec_decode=True, save_host_lens=True
+        )
 
         # CUDA graph capture performs two eager warmup forwards. A speculative
         # draft loop may advance the static attention metadata during each
-        # forward, but the next warmup must start from the original input.
+        # forward, but the next warmup must start from the original input. That
+        # holds for the host lengths too, which bound the device lengths.
         for _ in range(2):
             attn_metadata.kv_lens_cuda.add_(1)
-            _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens_cuda)
+            attn_metadata.kv_lens_runtime.add_(1)
+            _restore_spec_decode_capture_state(attn_metadata, saved)
             self.assertEqual(attn_metadata.kv_lens_cuda.tolist(), [4095])
+            self.assertEqual(attn_metadata.kv_lens_runtime.tolist(), [4096, 7])
 
         self.assertEqual(attn_metadata.on_update_kv_lens.call_count, 2)
+
+    def test_spec_decode_capture_leaves_the_host_lengths_of_other_drafters(self) -> None:
+        attn_metadata = Mock()
+        attn_metadata.num_seqs = 1
+        attn_metadata.kv_lens_cuda = torch.tensor([4095], dtype=torch.int32)
+        attn_metadata.kv_lens_runtime = torch.tensor([4096, 7], dtype=torch.int32)
+
+        saved = _save_spec_decode_capture_state(attn_metadata, enable_spec_decode=True)
+        attn_metadata.kv_lens_cuda.add_(1)
+        attn_metadata.kv_lens_runtime.add_(1)
+        _restore_spec_decode_capture_state(attn_metadata, saved)
+
+        self.assertEqual(attn_metadata.kv_lens_cuda.tolist(), [4095])
+        self.assertEqual(attn_metadata.kv_lens_runtime.tolist(), [4097, 8])
+
+    def test_only_one_model_drafters_with_a_draft_loop_advance_host_lengths(self) -> None:
+        for mode, expected in (
+            (SpeculativeDecodingMode.EAGLE3_ONE_MODEL, True),
+            (SpeculativeDecodingMode.DRAFT_TARGET_ONE_MODEL, True),
+            (SpeculativeDecodingMode.MTP, False),
+            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
+            (SpeculativeDecodingMode.NGRAM, False),
+            (SpeculativeDecodingMode.NONE, False),
+        ):
+            with self.subTest(mode=mode):
+                spec_config = SimpleNamespace(spec_dec_mode=mode)
+                self.assertEqual(_draft_loop_advances_host_lens(spec_config), expected)
+        self.assertFalse(_draft_loop_advances_host_lens(None))
+
+    def test_spec_decode_capture_without_host_lengths_restores_the_device_lengths(self) -> None:
+        attn_metadata = Mock()
+        attn_metadata.num_seqs = 1
+        attn_metadata.kv_lens_cuda = torch.tensor([4095], dtype=torch.int32)
+
+        saved = _save_spec_decode_capture_state(attn_metadata, enable_spec_decode=True)
+        attn_metadata.kv_lens_cuda.add_(1)
+        _restore_spec_decode_capture_state(attn_metadata, saved)
+
+        self.assertEqual(attn_metadata.kv_lens_cuda.tolist(), [4095])
 
 
 @pytest.mark.parametrize("fusion_enabled", [False, True])
@@ -648,6 +695,30 @@ def test_captured_feature_metadata_avoids_eager_metadata_build() -> None:
     runner.retire_staging.assert_not_called()
 
 
+@pytest.mark.usefixtures("host_completion_mode")
+def test_token_encoder_replay_records_staging_retirement_on_a_blocking_event(
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
+) -> None:
+    # The next replay waits on this event before reusing the staging buffers.
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    key = (1, 4, 4)
+    metadata = object()
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.feature_mode = False
+    runner._staging_retirement_event = None
+    runner._capture_h2d_copy = True
+    runner._stage_inputs = Mock()
+    runner.graph_metadata = {key: {"attn_metadata": metadata}}
+    runner.graphs = {key: Mock()}
+    runner.graph_outputs = {key: "outputs"}
+
+    assert runner.replay(key, {"attn_metadata": metadata}) == "outputs"
+
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}]
+    runner._staging_retirement_event.record.assert_called_once_with(stream)
+
+
 @pytest.mark.parametrize(
     ("padding_enabled", "feature_mode", "expect_zero_fill"),
     [
@@ -799,6 +870,7 @@ def _decoder_runner(
         batch_size=2,
         max_beam_width=1,
         max_num_tokens=2,
+        num_seq_slots=2,
         use_mrope=False,
         spec_config=None,
         enable_attention_dp=False,
@@ -811,6 +883,18 @@ def _decoder_runner(
         private_metadata_buffers=private_metadata_buffers,
     )
     return CUDAGraphRunner(config)
+
+
+def test_decoder_config_preserves_positional_arguments() -> None:
+    mapping = Mapping()
+    args = (True, False, [1, 2], 2, 1, 8, None, True, 0, False, False, 4, mapping, None, {1: 2})
+    config = CUDAGraphRunnerConfig(*args, num_seq_slots=6)
+
+    assert config.spec_config is None
+    assert config.use_mrope
+    assert config.mapping is mapping
+    assert config.dynamic_draft_len_mapping == {1: 2}
+    assert config.num_seq_slots == 6
 
 
 def test_runner_can_clear_after_static_input_initialization_fails(

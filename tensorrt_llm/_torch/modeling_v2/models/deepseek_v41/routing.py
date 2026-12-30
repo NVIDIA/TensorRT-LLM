@@ -94,6 +94,8 @@ def route(
     Each target is imported where it is returned, so declining costs no import
     of modeling code.
     """
+    if llm_args.engram_config is not None and llm_args.engram_config.fabric_sharing is not None:
+        raise NoTarget("engram_config.fabric_sharing requires the built-in DeepSeek-V4.1 model")
     pretrained_config = model_config.pretrained_config
     # A vision-bearing checkpoint arrives as a composite config: the text model is nested.
     text = getattr(pretrained_config, "text_config", None) or pretrained_config

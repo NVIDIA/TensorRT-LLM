@@ -34,7 +34,51 @@ from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
 from .fast_custom_op import fast_custom_op
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
+
+    class _MoETacticRunner(Protocol):
+        """The native NVFP4 and BF16 runners use the same tactic query."""
+
+        def get_valid_configs(
+            self,
+            top_k: int,
+            hidden_size: int,
+            intermediate_size: int,
+            num_local_experts: int,
+            num_tokens: int,
+            /,
+        ) -> List[List[int]]:
+            ...
+
+    class _Bf16NativeRunner(_MoETacticRunner, Protocol):
+
+        def run_moe(
+            self,
+            routing_logits: Optional[torch.Tensor],
+            routing_bias: Optional[torch.Tensor],
+            hidden_states: torch.Tensor,
+            gemm1_weights: torch.Tensor,
+            gemm2_weights: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            n_group: Optional[int],
+            topk_group: Optional[int],
+            intermediate_size: int,
+            local_expert_offset: int,
+            local_num_experts: int,
+            routed_scaling_factor: Optional[float],
+            routing_method_type: int,
+            do_finalize: bool,
+            tactic: List[int],
+            topk_weights: Optional[torch.Tensor],
+            topk_ids: Optional[torch.Tensor],
+            output: Optional[torch.Tensor],
+            /,
+        ) -> List[torch.Tensor]:
+            ...
+
 
 _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
     "TRTLLM_GEN_MOE_AUTOTUNE_DUMMY_DISTRIBUTION")
@@ -1580,9 +1624,12 @@ def fp4_block_scale_fake_output_without_finalize(
     top_k: int,
     routing_bias: Optional[torch.Tensor],
 ):
+    if isinstance(hidden_states,
+                  Fp4QuantizedTensor) or hidden_states.dtype == torch.uint8:
+        # The runtime tactic and routing path determine the FC2 rows and return layout.
+        raise NotImplementedError("Unfinalized packed NVFP4 MoE is eager-only")
     num_tokens = hidden_states.shape[0]
-    hidden_size = hidden_states.shape[1] * (2 if isinstance(
-        hidden_states, Fp4QuantizedTensor) else 1)
+    hidden_size = hidden_states.shape[1]
 
     # Use the max possible tile tokens dimension
     tile_tokens_dim = 128
@@ -3458,7 +3505,7 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
         return (self.top_k, self.intermediate_size, self.local_num_experts,
                 self.act_type)
 
-    def get_runner(self) -> torch.ScriptObject:
+    def get_runner(self) -> "_Bf16NativeRunner":
         instance_key = (self.act_type, )
         if instance_key not in Bf16MoERunner.runner_dict:
             Bf16MoERunner.runner_dict[

@@ -38,7 +38,6 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modeling_v2._native import load_family_ops
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
@@ -47,9 +46,6 @@ _PDL = bool(get_env_enable_pdl())
 
 __all__ = [
     "LogitsGather",
-    "ShardedFastSample",
-    "build_sharded_fast_sample",
-    "self_check_sharded_fast_sample",
     "build",
     "check_shard",
     "logits_allgather",
@@ -445,130 +441,3 @@ class LogitsAllgatherOp(OpWrapper):
 
 
 logits_allgather = LogitsAllgatherOp()
-
-
-def _unregister_sharded_fast_sample(device_index: int, shard_cols: int) -> None:
-    from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as _sampler_custom
-
-    register_shape = getattr(_sampler_custom, "register_sharded_fast_sample_shape", None)
-    if register_shape is not None:
-        register_shape(device_index, shard_cols, 0)
-    ops = load_family_ops(__name__)
-    ops.register_sharded_fast_sample(device_index, 0, 0, 0, 0, 0, 0, 0)
-
-
-@dataclass(frozen=True)
-class ShardedFastSample:
-    """TP4 sharded-vocab `fastSplitTopKSample` state over `IpcMemory` (8 splits/rank, epoch-tagged
-    64-bit candidate packets + per-row fallback shard slots)."""
-
-    rank: int
-    world: int
-    shard_cols: int
-    max_rows: int
-    device_index: int
-    ipc: object
-    workspace_bytes: int
-
-    def unregister(self) -> None:
-        _unregister_sharded_fast_sample(self.device_index, self.shard_cols)
-
-    def takes(self, local: torch.Tensor) -> bool:
-        return (
-            local.dtype == torch.bfloat16
-            and local.dim() == 2
-            and 1 <= local.shape[0] <= self.max_rows
-            and local.shape[1] == self.shard_cols
-            and local.is_contiguous()
-        )
-
-
-def build_sharded_fast_sample(mapping, shard_cols: int, max_rows: int) -> ShardedFastSample:
-    """Allocate TP4 IPC candidate/fallback slots and register the sharded fast sampler on this
-    rank's CUDA device. Collective over `mapping`'s TP group."""
-    from tensorrt_llm._ipc_utils import IpcMemory, cuda
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as _sampler_custom
-
-    register_shape = getattr(_sampler_custom, "register_sharded_fast_sample_shape", None)
-    if (
-        register_shape is None
-        or getattr(_sampler_custom, "register_fast_top_k_sampler", None) is None
-    ):
-        raise RuntimeError(
-            "pyexecutor.sampler.ops.custom does not expose fast top-k sampler registration"
-        )
-    ops = load_family_ops(__name__)
-    rank, world = mapping.tp_rank, mapping.tp_size
-    assert world == 4, f"sharded fast sample addresses 4 TP ranks, got {world}"
-    assert 1 <= max_rows <= 16 and shard_cols >= 16384 and shard_cols % 64 == 0
-    dev_idx = torch.cuda.current_device()
-    dev = torch.device("cuda", dev_idx)
-    ops.fast_sample_warmup(dev_idx)
-    nbytes = int(ops.sharded_fast_sample_ipc_bytes(int(max_rows), int(shard_cols)))
-    ipc = IpcMemory(mapping, nbytes, open_ipc=True, label="sharded fast sample slots")
-    init_err, registered = None, False
-    try:
-        assert ipc.open_ipc, "the TP group spans nodes: no CUDA IPC"
-        (status,) = cuda.cuMemsetD32(ipc.local_ptr, 0, nbytes // 4)
-        if status != cuda.CUresult.CUDA_SUCCESS:
-            raise RuntimeError(f"cuMemsetD32 of sharded fast sample slots: {status!r}")
-        peers = [int(p) for p in ipc.peer_ptrs]
-        assert len(peers) == 4 and all(p != 0 and p % 16 == 0 for p in peers), peers
-        ops.register_sharded_fast_sample(
-            dev_idx, rank, int(shard_cols), int(max_rows), peers[0], peers[1], peers[2], peers[3]
-        )
-        register_shape(dev_idx, int(shard_cols), int(max_rows))
-        registered = True
-        torch.cuda.synchronize(dev)
-    except Exception as exc:  # noqa: BLE001 - coordinate failure before any rank falls back
-        init_err = f"{type(exc).__name__}: {exc}"
-    init_errs = Distributed.get(mapping).tp_allgather(init_err)
-    bad_init = [(r, e) for r, e in enumerate(init_errs) if e is not None]
-    if bad_init:
-        if registered:
-            _unregister_sharded_fast_sample(dev_idx, int(shard_cols))
-        raise RuntimeError(f"sharded fast sample init failed: {bad_init}")
-    return ShardedFastSample(rank, world, int(shard_cols), int(max_rows), dev_idx, ipc, nbytes)
-
-
-def self_check_sharded_fast_sample(
-    sfs: ShardedFastSample, stock_gather, mapping, seed: int = 19157
-) -> dict:
-    """Collective self-check across `rows = 1..max_rows` twice (both slots), covering stochastic
-    `top_k=20, top_p=0.95`, greedy (`temp=0` and `top_k=1`), mixed fallback (`top_k=100`,
-    `min_p=0.05`), and NaN/special-bit shards (`check_shard`)."""
-    dev = torch.device("cuda", sfs.device_index)
-    ops = load_family_ops(__name__)
-    op = ops.fast_sample_from_logits
-    int32_max = (1 << 31) - 1
-    diffs: list[int] = []
-    for pass_idx in range(2):
-        row_seq = range(1, sfs.max_rows + 1) if pass_idx == 0 else range(sfs.max_rows, 0, -1)
-        for rows in row_seq:
-            step_seed = seed + pass_idx * 97 + rows
-            gen = torch.Generator(device="cpu").manual_seed(step_seed * 7919 + sfs.rank + 1)
-            x = (torch.randn(rows, sfs.shard_cols, generator=gen) * 2.5).to(torch.bfloat16).to(dev)
-            if rows == sfs.max_rows:
-                x = check_shard(rows, sfs.shard_cols, sfs.rank, step_seed, dev)
-            temps = torch.full((rows,), 0.6, dtype=torch.float32, device=dev)
-            top_ks = torch.full((rows,), 20, dtype=torch.int32, device=dev)
-            top_ps = torch.full((rows,), 0.95, dtype=torch.float32, device=dev)
-            min_ps = torch.zeros((rows,), dtype=torch.float32, device=dev)
-            if rows >= 2:
-                temps[1] = 0.0
-                top_ks[1] = int32_max
-            if rows >= 3:
-                top_ks[2] = 1
-            if rows >= 4:
-                top_ks[3] = 100
-            if rows >= 5:
-                min_ps[4] = 0.05
-            seeds = torch.full((rows,), 424242 + pass_idx, dtype=torch.int64, device=dev)
-            offsets = torch.arange(rows, dtype=torch.int64, device=dev) + pass_idx * 64
-            got = op(x, temps, top_ks, top_ps, min_ps, seeds, offsets, 0.0)
-            full = stock_gather(x)
-            want = op(full, temps, top_ks, top_ps, min_ps, seeds, offsets, 0.0)
-            diffs.append(int((got != want).sum().item()))
-    torch.cuda.synchronize(dev)
-    return {"diffs": diffs}

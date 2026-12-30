@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import prefer_pinned
 
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
+    kv_cache_manager: DeepseekV4CacheManager | None
+    _footer_scale_pools: dict[tuple[int, DeepseekV4AttentionType, int, int], torch.Tensor]
     # The set of compress ratios for the layers
     compress_ratio_set: Set[int]
     # The set of (compress ratio, attention type) for the layers
@@ -457,14 +460,12 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
             num_contexts=self.num_contexts,
             num_seqs=self.num_seqs,
         )
-        self.indexer_k_cache_block_offsets[: self.num_seqs].copy_(
+        self._copy_clamped_rows(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            self.indexer_k_cache_block_offsets,
             self.host_indexer_k_cache_block_offsets[: self.num_seqs],
-            non_blocking=True,
+            self.num_seqs,
         )
-        # Columns beyond each sequence's allocated indexer blocks contain BAD_PAGE_INDEX (-1).
-        # CUDA-graph padded token slots may still compute scatter addresses from those columns
-        # before being ignored, so map them to block 0, matching the base DSA metadata path.
-        self.indexer_k_cache_block_offsets.clamp_(min=0)
 
     def prepare_for_block_tables(self):
         """Prepare block tables for sliding-window and compressed attention."""
@@ -753,12 +754,13 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # its block offsets, and populate the dedicated DSv4 draft sparse table.
         draft_mgr = self.draft_kv_cache_manager
         if draft_mgr is not None and hasattr(draft_mgr, "compute_sliding_block_tables"):
-            draft_mgr.compute_sliding_block_tables(
+            sliding_manager: DeepseekV4CacheManager = draft_mgr
+            sliding_manager.compute_sliding_block_tables(
                 self.request_ids,
                 self.num_contexts,
             )
             if self.draft_sliding_block_tables is not None:
-                draft_mgr.copy_batch_sliding_block_tables(
+                sliding_manager.copy_batch_sliding_block_tables(
                     self.draft_sliding_block_tables,
                     self.request_ids,
                     self.num_contexts,

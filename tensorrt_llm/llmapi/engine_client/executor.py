@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from queue import Empty, Queue
-from typing import (TYPE_CHECKING, Any, AsyncIterable, Dict, Generator, List,
+from typing import (TYPE_CHECKING, AsyncIterable, Dict, Generator, List,
                     Optional, Union)
 
 import numpy as np
@@ -104,7 +104,8 @@ class GenerationExecutor(ABC):
         self._fatal_error: Optional[BaseException] = None
 
         self._last_client_id: int = 1
-        self._results: Dict[int, Any] = {}
+        # Workers store None when the proxy owns the result.
+        self._results: dict[int, GenerationResult | None] = {}
 
         # whether it's the executor instance of LLM API
         self._is_llm_executor = is_llm_executor
@@ -678,10 +679,6 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor)
 
         if engine_endpoint is not None:
-            if postproc_worker_config.enabled:
-                raise ValueError(
-                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
-                    "not support num_postprocess_workers > 0")
             from .grpc_proxy import (GenerationExecutorGrpcProxy,
                                      validate_engine_endpoint)
 
@@ -738,6 +735,18 @@ class GenerationExecutor(ABC):
                     f"TLLM_EXECUTOR_FRONTEND_ID must be an integer, got {raw_fe_id!r}"
                 ) from exc
 
+            effective_postproc_config = postproc_worker_config
+            if (postproc_worker_config.enabled
+                    and postproc_worker_config.postprocess_tokenizer_dir is None
+                    and resolved_tok_dir is not None):
+                effective_postproc_config = PostprocWorkerConfig(
+                    num_postprocess_workers=postproc_worker_config.
+                    num_postprocess_workers,
+                    postprocess_tokenizer_dir=str(resolved_tok_dir),
+                    post_processor_hook=postproc_worker_config.
+                    post_processor_hook,
+                )
+
             logger.info(
                 f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
             )
@@ -752,7 +761,7 @@ class GenerationExecutor(ABC):
                                                   ()),
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
-                postproc_worker_config=postproc_worker_config,
+                postproc_worker_config=effective_postproc_config,
                 is_llm_executor=is_llm_executor,
                 server_role=resolved_role,
                 frontend_id=frontend_id)

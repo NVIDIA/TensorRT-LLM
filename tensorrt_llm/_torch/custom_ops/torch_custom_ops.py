@@ -2669,7 +2669,9 @@ _ROUTER_GEMM_AUTOTUNED_OP = "trtllm::router_gemm_autotuned::gemm"
 
 
 def small_m_applies_on_tuning_group(
-        runner: TunableRunner, inputs: List[Optional[torch.Tensor]]) -> bool:
+        runner: Union[FP8BlockScaleGemmRunner, RouterGemmRunner,
+                      "FP8BlockScaleSwigluGemmRunner"],
+        inputs: List[Optional[torch.Tensor]]) -> bool:
     """``runner.small_m_applies(inputs)``; while tuning, on every rank of the tuning group, whose
     ``choose_one`` all-gathers and so must run on all of them or none."""
     applies = runner.small_m_applies(inputs)

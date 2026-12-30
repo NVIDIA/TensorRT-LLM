@@ -25,6 +25,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32
 
+from ..rubin_tcgen05 import is_sm107
 from . import act_quant
 from .act_quant import NONE, NVFP4, QuantConstants, quantize_vector, store_codes, store_scale
 from .aten_reduce import VECTOR, mean_factor, vectorized_row_block
@@ -44,8 +45,12 @@ _SMEM_LIMIT = 40 * 1024
 _LOAD_BATCH = 4
 
 
-def row_split(tokens: int) -> int:
-    """CTAs per token row: largest power-of-2 split that fits 1 wave on SM103 (148 SMs)."""
+def row_split(tokens: int, device: Optional[torch.device] = None) -> int:
+    """CTAs per token row: largest power-of-2 split that fits 1 wave on target SMs."""
+    if device is not None and is_sm107(device):
+        if tokens <= 8:
+            return 4
+        return 2 if tokens <= 32 else 1
     if tokens <= 36:
         return 4
     return 2 if tokens <= 74 else 1
@@ -400,7 +405,6 @@ class WideResidualKernel:
             for r in cutlass.range_constexpr(self.num_reads):
                 if tid < offset:
                     partial[r, tid] = add_rn(partial[r, tid], partial[r, tid + offset])
-        cute.arch.sync_threads()
         # Slots below ``run`` now hold ATen's last-warp values t = rank * run + u.
         if cutlass.const_expr(self.split > 1):
             cute.arch.cluster_arrive()
@@ -415,6 +419,7 @@ class WideResidualKernel:
             cute.arch.cluster_wait()
             last = gather
         else:
+            cute.arch.sync_threads()
             last = partial
         if tid < 32:
             for rj in cutlass.range_constexpr(self.num_reads):
@@ -485,7 +490,9 @@ def _compile(
     groups: tuple[tuple[int, ...], ...],
     update_parts: int,
     quants: tuple[int, ...],
+    target_cap: Optional[tuple[int, int]] = None,
 ):
+    del target_cap
     # Sizes stay symbolic in the compiled signature (and kernel name); the kernel object
     # carries the widths it loops over.
     rows, width, wide, count = (
@@ -734,31 +741,36 @@ def launch_wide_residual_reads(
     quants = tuple(quants_list)
     # A pending write materializes the streams before the reference mixes them.
     groups = mix_groups(tokens, broadcast and pending is None, n)
-    kernel = _compile(
-        hidden,
-        n,
-        pending is not None,
-        store,
-        broadcast,
-        len(reads),
-        block,
-        row_split(tokens),
-        groups,
-        parts,
-        quants,
-    )
-    second = (*reads[1], outs[1]) if len(reads) == 2 else (None, None, None)
-    kernel(
-        source,
-        *write,
-        new_streams,
-        *reads[0],
-        outs[0],
-        *second,
-        *q_args,
-        mean_factor(tokens, hidden),
-        eps,
-    )
+    target_cap = torch.cuda.get_device_capability(0)
+    if is_sm107(device) and target_cap != (10, 7):
+        return None
+    with torch.cuda.device(device):
+        kernel = _compile(
+            hidden,
+            n,
+            pending is not None,
+            store,
+            broadcast,
+            len(reads),
+            block,
+            row_split(tokens, device),
+            groups,
+            parts,
+            quants,
+            target_cap,
+        )
+        second = (*reads[1], outs[1]) if len(reads) == 2 else (None, None, None)
+        kernel(
+            source,
+            *write,
+            new_streams,
+            *reads[0],
+            outs[0],
+            *second,
+            *q_args,
+            mean_factor(tokens, hidden),
+            eps,
+        )
     if pending is None or (store and not broadcast):
         out_streams = streams
     elif store:

@@ -43,7 +43,7 @@ from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from ._health import OpenEngineHealthServicer
 from ._reload_connection import publish_reload_connection
 from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
-from .capabilities import remote_engine_capabilities
+from .capabilities import remote_engine_capabilities, resolve_kv_transfer_backend
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
 from .encoder_nixl import NixlEncoderCache
@@ -51,6 +51,7 @@ from .encoder_transfer import EncoderTransferServicer
 from .encoding import OpenEngineEncoderServicer
 from .kv_events import KvEventsUnavailableError, _format_host_port, events_config
 from .metrics import MetricsDirectory, OpenEngineMetrics
+from .request_mapping import _media_options
 from .servicer import OpenEngineInferenceServicer
 
 __all__ = ["OpenEngineServer", "launch_server"]
@@ -89,22 +90,14 @@ def _is_loopback(host: str) -> bool:
 
 
 def _kv_transfer_backend(llm: Any) -> str:
-    """Name of the KV cache transfer backend, or "" when disaggregation is off.
+    """Name of the KV cache transfer backend, or ``""`` when disaggregation is off.
 
-    Remote frontends serve aggregated requests only. For local engines,
-    presence is decided by the config object. Its `backend` field is
-    Optional and defaults to None, and leaving it unset is the documented way to
-    take the default transceiver. Keying on it would make a correctly configured
-    disagg worker advertise kv_connector.enabled=False, so a router doing
-    capability discovery would never send it a remote prefill.
+    For remote ``trtllm.engine.v1`` frontends, this reflects the live
+    ``Capabilities.disagg.transfer_backend`` when disaggregated phases are
+    advertised (and ``""`` for non-disagg remote engines). For local engines,
+    presence is decided by ``cache_transceiver_config``.
     """
-    if remote_engine_capabilities(llm) is not None:
-        return ""
-    cache_config = getattr(getattr(llm, "args", None), "cache_transceiver_config", None)
-    if cache_config is None:
-        return ""
-    backend = getattr(cache_config, "backend", None)
-    return str(backend) if backend else "DEFAULT"
+    return resolve_kv_transfer_backend(llm)
 
 
 class OpenEngineServer:
@@ -132,16 +125,13 @@ class OpenEngineServer:
         subagent_affinity_auth_key: str | None = None,
         max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
+        media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if remote_engine_capabilities(llm) is not None:
             if events_config(llm) is not None:
                 raise ValueError(
                     "Remote OpenEngine does not support "
                     "kv_cache_config.kv_events_config.enable_kv_cache_events with publisher=zmq"
-                )
-            if getattr(llm.args, "_enable_routing_load", False):
-                raise ValueError(
-                    "Remote OpenEngine does not support --openengine-enable-load-metrics"
                 )
         if max_media_preparations is None:
             max_media_preparations = int(
@@ -182,6 +172,7 @@ class OpenEngineServer:
             metrics=metrics,
             input_executor=self._input_executor,
             media_executor=self._media_executor,
+            media_io_kwargs=media_io_kwargs,
             max_media_preparations=max_media_preparations,
         )
         openengine_pb2_grpc.add_InferenceServicer_to_server(inference, self._server)
@@ -234,6 +225,17 @@ class OpenEngineServer:
                 raise KvEventsUnavailableError(
                     "KV events are configured but the loaded engine has no streaming publisher; "
                     "set kv_cache_config.use_kv_cache_manager_v2: true and use a supported model"
+                )
+        if (
+            remote_engine_capabilities(self._llm) is not None
+            and self._control._load_reporting_enabled
+        ):
+            load_snapshot = await asyncio.to_thread(self._llm._executor.get_kv_cache_load)
+            if not load_snapshot:
+                logger.warning(
+                    "Remote engine returned an empty KV-cache load snapshot at startup; "
+                    "Control.GetLoad (and Control.GetServerInfo for DP-targeting engines) "
+                    "will answer UNAVAILABLE until the engine reports KV cache totals."
                 )
         if self._metrics is not None:
             await self._metrics.start()
@@ -378,6 +380,7 @@ def launch_server(
     subagent_affinity_auth_key: str | None = None,
     metrics_host: str | None = None,
     metrics_port: int = 8001,
+    media_io_kwargs: dict[str, Any] | None = None,
 ) -> None:
     """Launch the dedicated OpenEngine gRPC server.
 
@@ -391,10 +394,12 @@ def launch_server(
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus.
+        media_io_kwargs: Server defaults for media decoding.
     """
     # Never write into the caller's mapping; the nested serve() below edits
     # this copy.
     llm_args = dict(llm_args)
+    media_io_kwargs = _media_options(media_io_kwargs, from_server=True)
     _warn_if_python_protobuf()
 
     async def serve() -> None:
@@ -593,6 +598,7 @@ def launch_server(
                 model=model,
                 frontend=frontend,
                 instance_id=instance_id,
+                media_io_kwargs=media_io_kwargs,
                 subagent_affinity_auth_key=subagent_affinity_auth_key,
                 metrics=metrics,
             )
