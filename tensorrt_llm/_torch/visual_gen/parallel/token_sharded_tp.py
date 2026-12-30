@@ -1546,9 +1546,9 @@ class TokenShardedSequenceSharder(SequenceSharder):
     def graph_capture_for_shape(
         self, batch_size: int, seq_len: int
     ) -> AbstractContextManager[None]:
-        """Resolve auto reduce-scatter eligibility before whole-model capture setup."""
+        """Resolve CE eligibility and captured capacity before whole-model capture setup."""
         plan = None
-        if self._tp.reduce_scatter_mode == "auto":
+        if self._tp.copy_engine_requested:
             plan = self._tp._plan_for_shape(batch_size, seq_len)
         return self._tp.graph_capture(plan=plan)
 

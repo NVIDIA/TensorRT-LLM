@@ -957,17 +957,43 @@ def test_gather_pool_sizes_only_eligible_fp8_consumers(monkeypatch, state_exists
     tp.close()
 
 
-@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
-def test_oversized_shape_keeps_captured_pool_and_uses_nccl(monkeypatch, protocol):
+@pytest.mark.parametrize(
+    "protocol,reduce_scatter_mode",
+    [
+        ("gather", "nccl"),
+        ("gather", "auto"),
+        ("gather", "copy_engine"),
+        ("reduce_scatter", "copy_engine"),
+    ],
+)
+def test_oversized_shape_keeps_captured_pool_and_uses_nccl(
+    monkeypatch: pytest.MonkeyPatch, protocol: str, reduce_scatter_mode: str
+) -> None:
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import CeAllGather
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
         CeReduceScatter,
     )
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
+        TokenShardedSequenceSharder,
+        TokenShardPlan,
+    )
 
+    warmed = TokenShardPlan.build(1, 8, 2, 0)
+    oversized = TokenShardPlan.build(1, 32, 2, 0)
     ce = _Transport()
     cls = CeAllGather if protocol == "gather" else CeReduceScatter
     workspace = cls(ce, 2, 0, torch.device("cpu"))
     tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    tp.reduce_scatter_mode = reduce_scatter_mode
+    tp._plans = {(1, 8): warmed, (1, 32): oversized}
+    sharder = TokenShardedSequenceSharder(tp)
+    if protocol == "gather" and reduce_scatter_mode == "copy_engine":
+        other_workspace = CeReduceScatter(_Transport(), 2, 0, torch.device("cpu"))
+        _, other_state = _tp_with_workspace(monkeypatch, "reduce_scatter", other_workspace)
+        other_state.note_row_consumer(128, 128)
+        other_state.prepare(warmed)
+        other_workspace._captured = True
+        tp._rs_state = other_state
     if protocol == "gather":
         state.note_consumer(128)
     else:
@@ -976,14 +1002,13 @@ def test_oversized_shape_keeps_captured_pool_and_uses_nccl(monkeypatch, protocol
     allocation = ce.pool.layout
     view = workspace.view((0, "captured"), lambda: torch.ones(4))
     workspace._captured = True  # simulate a graph retaining the warmed-up addresses
-    oversized = SimpleNamespace(local_rows=16)
-    error = RuntimeError("NCCL capture setup failed")
-    with pytest.raises(RuntimeError) as caught, tp.graph_capture(plan=oversized):
+    error = torch.OutOfMemoryError("NCCL capture setup failed")
+    with pytest.raises(RuntimeError) as caught, sharder.graph_capture_for_shape(1, 32):
         raise error
     assert caught.value is error
     for capturing in (False, True):
         with patch.object(ws, "_is_capturing", return_value=capturing):
-            with tp.graph_capture(plan=SimpleNamespace(local_rows=16)):
+            with sharder.graph_capture_for_shape(1, 32):
                 if protocol == "gather":
                     tp._ce_begin(SimpleNamespace(local_rows=16))
                 else:
