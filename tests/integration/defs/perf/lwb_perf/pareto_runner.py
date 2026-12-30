@@ -295,6 +295,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         tokens_per_block=128,
         kv_cache_dtype="fp8",
         modeling_v2="require",
+        default_kv_max_tokens=1_500_000,
         supports_module_probe=False,
     ),
     "inkling2": ModelSpec(
