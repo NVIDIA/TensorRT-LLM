@@ -8116,30 +8116,31 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Slots: [gpuType, cpuArch, isDlfw, pipInstallImage, extraPytorchInstall, platName, slurmPlatform?]
     x86SanityCheckConfigs = [
         "PY312-DLFW": [
-            "B200_PCIe",
+            "DGX_H100",
             X86_64_TRIPLE,
             true,
             DLFW_IMAGE,
             false,
             'manylinux_2_39_x86_64',
+            "auto:dgx-h100-x1",
         ],
         "PY312-UB2404": [
-            "DGX_A100",
+            "DGX_H100",
             X86_64_TRIPLE,
             false,
             UBUNTU_24_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
-            "auto:dgx-a100-x1",
+            "auto:dgx-h100-x1",
         ],
         "PY314-UB2604": [
-            "DGX_A100",
+            "DGX_B200",
             X86_64_TRIPLE,
             false,
             UBUNTU_26_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
-            "auto:dgx-a100-x1",
+            "auto:dgx-b200-flex",
         ],
     ]
 
@@ -8448,12 +8449,12 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
             config: LINUX_AARCH64_CONFIG,
         ],
         "NGC Release Image amd64": [
-            name: "NGC-Release-Image-amd64-Sanity-Test-DGX_A100",
-            gpuType: "dgx_a100",
+            name: "NGC-Release-Image-amd64-Sanity-Test-DGX_H100",
+            gpuType: "dgx_h100",
             k8sArch: "amd64",
             wheelInstalled: true,
             config: VANILLA_CONFIG,
-            slurmPlatform: "auto:dgx-a100-x1",
+            slurmPlatform: "auto:dgx-h100-x1",
             slurmGpuCount: 1,
         ],
         "NGC Release Image arm64": [

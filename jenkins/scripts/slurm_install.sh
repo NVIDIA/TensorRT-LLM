@@ -156,6 +156,58 @@ _sync_hf_cache() {
     fi
 }
 
+_install_cuda_compat_if_needed() {
+    local toolkit_pkg="${1:-}"
+    if [[ ! "$toolkit_pkg" =~ ^cuda-toolkit-([0-9]+)-([0-9]+)$ ]]; then
+        return 0
+    fi
+    local toolkit_major="${BASH_REMATCH[1]}"
+    local toolkit_minor="${BASH_REMATCH[2]}"
+    local compat_pkg="cuda-compat-${toolkit_major}-${toolkit_minor}"
+
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        return 0
+    fi
+    local smi_out driver_cuda driver_major
+    smi_out="$(nvidia-smi -q 2>/dev/null || true)"
+    driver_cuda="$(awk -F: '!found && /^[[:space:]]*CUDA Version[[:space:]]*:/ { gsub(/[[:space:]]/, "", $2); print $2; found=1 }' <<< "$smi_out")"
+    if [[ ! "$driver_cuda" =~ ^([0-9]+)\.[0-9]+$ ]]; then
+        echo "Could not determine host driver CUDA version; skipping ${compat_pkg}" >&2
+        return 0
+    fi
+    driver_major="${BASH_REMATCH[1]}"
+    # CUDA minor version compatibility covers same-major drivers; install compat only for older majors.
+    if (( 10#$driver_major >= 10#$toolkit_major )); then
+        echo "Host driver CUDA ${driver_cuda} supports ${toolkit_pkg}; skipping ${compat_pkg}"
+        return 0
+    fi
+
+    echo "Host driver CUDA ${driver_cuda} is older than ${toolkit_pkg}; installing ${compat_pkg}"
+    retry_command apt-get install -y "$compat_pkg"
+
+    local compat_base="${CUDA_COMPAT_BASE_DIR:-/usr/local}"
+    local compat_dir="" candidate
+    for candidate in \
+        "${compat_base}/cuda-${toolkit_major}.${toolkit_minor}/compat" \
+        "${compat_base}/cuda/compat"; do
+        if [ -d "$candidate" ]; then
+            compat_dir="$candidate"
+            break
+        fi
+    done
+    if [ -z "$compat_dir" ]; then
+        echo "ERROR: ${compat_pkg} installed but compat directory not found under ${compat_base}" >&2
+        return 1
+    fi
+
+    # The cuda-compat package does not ship an ld.so.conf.d entry; register it ahead of system libs.
+    local ld_conf_dir="${CUDA_COMPAT_LD_CONF_DIR:-/etc/ld.so.conf.d}"
+    mkdir -p "$ld_conf_dir"
+    printf '%s\n' "$compat_dir" > "${ld_conf_dir}/00-cuda-compat.conf"
+    ldconfig
+    ldconfig -p 2>/dev/null | grep 'libcuda\.so\.1' || true
+}
+
 _install_sanity_environment() {
     local apt_pkgs
     export DEBIAN_FRONTEND=noninteractive
@@ -199,6 +251,7 @@ _install_sanity_environment() {
             rm -f "$cuda_deb"
             retry_command apt-get update
             retry_command apt-get install -y "${SANITY_CUDA_TOOLKIT_PKG:?SANITY_CUDA_TOOLKIT_PKG is required}"
+            _install_cuda_compat_if_needed "${SANITY_CUDA_TOOLKIT_PKG}"
             if [ -d /usr/local/cuda/bin ]; then
                 export PATH="/usr/local/cuda/bin:$PATH"
             fi

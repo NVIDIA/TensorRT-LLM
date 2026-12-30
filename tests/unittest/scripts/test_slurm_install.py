@@ -1962,3 +1962,77 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
     if expected_extra is not None:
         assert expected_extra in parts
     assert values["UCX_TLS"] == ""
+
+
+@pytest.mark.parametrize(
+    ("driver_cuda", "create_compat_dir", "expect_install", "expect_rc"),
+    (
+        ("12.2", True, True, 0),
+        ("13.0", True, False, 0),
+        ("12.2", False, True, 1),
+    ),
+    ids=("older-driver-installs", "same-major-skips", "missing-compat-dir-fails"),
+)
+def test_slurm_install_cuda_compat_activation(
+    tmp_path: Path,
+    driver_cuda: str,
+    create_compat_dir: bool,
+    expect_install: bool,
+    expect_rc: int,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    compat_base = tmp_path / "usr_local"
+    compat_dir = compat_base / "cuda-13.5" / "compat"
+    ld_conf_dir = tmp_path / "ld.so.conf.d"
+    apt_log = tmp_path / "apt.log"
+    ldconfig_log = tmp_path / "ldconfig.log"
+
+    _write_executable(
+        bin_dir / "nvidia-smi",
+        f'#!/bin/bash\nprintf "CUDA Version   : {driver_cuda}\\n"\n',
+    )
+    apt_body = f'mkdir -p "{compat_dir}"\n' if create_compat_dir else ""
+    _write_executable(
+        bin_dir / "apt-get",
+        f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{apt_log}"\n{apt_body}',
+    )
+    _write_executable(
+        bin_dir / "ldconfig",
+        f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{ldconfig_log}"\n',
+    )
+
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV" and not k.startswith("SLURM_")}
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "SLURM_INSTALL": str(SLURM_INSTALL),
+            "CUDA_COMPAT_BASE_DIR": str(compat_base),
+            "CUDA_COMPAT_LD_CONF_DIR": str(ld_conf_dir),
+        }
+    )
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$SLURM_INSTALL" && _install_cuda_compat_if_needed cuda-toolkit-13-5',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == expect_rc, proc.stderr
+
+    conf_file = ld_conf_dir / "00-cuda-compat.conf"
+    if not expect_install:
+        assert not apt_log.exists()
+        assert not conf_file.exists()
+        assert not ldconfig_log.exists()
+    elif expect_rc == 0:
+        assert apt_log.read_text(encoding="utf-8").splitlines() == ["install -y cuda-compat-13-5"]
+        assert conf_file.read_text(encoding="utf-8").strip() == str(compat_dir)
+        assert "" in ldconfig_log.read_text(encoding="utf-8").splitlines()
+    else:
+        assert "compat directory not found" in proc.stderr
+        assert not conf_file.exists()
