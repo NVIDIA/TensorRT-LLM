@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import math
 import threading
 import time
@@ -24,13 +25,16 @@ from tensorrt_llm.executor.utils import ResponseWrapper, is_context_length_excee
 from tensorrt_llm.executor.worker_capabilities import resolve_worker_vocab_size
 from tensorrt_llm.executor.worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from tensorrt_llm.logger import logger
+from tensorrt_llm.sampling_params import SamplingParams
 
+from .blob_service import DirectBlobService
 from .direct_adapter import (
     CancelOutcome,
     DirectResponseItem,
     DirectWorkerAdapter,
     _engine_fatal_error,
 )
+from .disagg_handoff import DisaggHandoffManager, release_worker_kv_handoff
 from .request_mapper import RequestMappingMeta, map_request_bytes
 
 __all__ = [
@@ -41,6 +45,14 @@ __all__ = [
 
 _NO_REPLACE_FROM = 0xFFFFFFFF
 _NO_STOP_INDEX = -1
+_CONTEXT_RETRYABLE_DISAGG_CODES: frozenset[int] = frozenset(
+    {
+        int(pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND),
+        int(pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE),
+        int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED),
+        int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT),
+    }
+)
 _FINISH_REASON_TO_PROTO: dict[tllm.FinishReason, int] = {
     tllm.FinishReason.NOT_FINISHED: int(pb.common_pb2.FINISH_REASON_NOT_FINISHED),
     tllm.FinishReason.END_ID: int(pb.common_pb2.FINISH_REASON_END_ID),
@@ -77,6 +89,9 @@ class _SessionEventProto(Protocol):
     session_id: int
     frontend_label: str
     close_reason: str
+    want_iteration_stats: bool
+    consumed_frame_seq: int
+    undelivered_done_handles: Sequence[int]
 
 
 class _NativeServerProto(Protocol):
@@ -184,6 +199,8 @@ class _RequestTrack:
     buffered_tokens: dict[int, list[int]] = dataclasses.field(default_factory=dict)
     buffered_logprobs: dict[int, list[object]] = dataclasses.field(default_factory=dict)
     recent_tokens: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    effective_max_tokens: int = 0
+    max_tokens_clamped: bool = False
     request_done: bool = False
     cancel_reason: int = int(pb.common_pb2.CANCEL_REASON_UNSPECIFIED)
 
@@ -274,6 +291,70 @@ def _finish_reason_int(reason: tllm.FinishReason | None, *, is_final: bool) -> i
     )
 
 
+def _extract_native_context_handoff(
+    raw_response: object,
+    track: _RequestTrack,
+    item: DirectResponseItem,
+    toks: Sequence[int],
+    metrics: _ResultMetrics,
+) -> pb.disagg_pb2.KvHandoff:
+    """Build a KvHandoff proto from a terminal context-only worker response."""
+    inner = raw_response._response if isinstance(raw_response, ResponseWrapper) else raw_response
+    res = getattr(inner, "result", None) if inner is not None else None
+    cp = getattr(res, "context_phase_params", None) if res is not None else None
+    dp = getattr(res, "disaggregated_params", None) if res is not None else None
+    disagg_id = track.meta.disagg_request_id or int(item.client_id)
+    opaque_raw = getattr(cp, "opaque_state", None) or getattr(dp, "opaque_state", None) or b""
+    first_toks_raw = (
+        getattr(cp, "first_gen_tokens", None) or getattr(dp, "first_gen_tokens", None) or list(toks)
+    )
+    draft_toks_raw = getattr(cp, "draft_tokens", None) or getattr(dp, "draft_tokens", None) or ()
+    ctx_endpoint = str(
+        getattr(cp, "disagg_info_endpoint", None)
+        or getattr(cp, "ctx_info_endpoint", None)
+        or getattr(dp, "ctx_info_endpoint", None)
+        or ""
+    )
+    raw_req_id = getattr(cp, "req_id", None)
+    if raw_req_id is None:
+        raw_req_id = getattr(cp, "ctx_request_id", None)
+    if raw_req_id is None:
+        raw_req_id = getattr(dp, "ctx_request_id", None)
+    ctx_engine_req_id = (
+        int(raw_req_id)
+        if isinstance(raw_req_id, int) and not isinstance(raw_req_id, bool)
+        else int(item.client_id)
+    )
+    ctx_dp_rank = getattr(cp, "ctx_dp_rank", None)
+    if ctx_dp_rank is None:
+        ctx_dp_rank = getattr(dp, "ctx_dp_rank", None)
+    handoff = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=int(disagg_id),
+        ctx_engine_request_id=ctx_engine_req_id,
+        ctx_endpoint=ctx_endpoint,
+        opaque_state=bytes(opaque_raw) if isinstance(opaque_raw, (bytes, bytearray)) else b"",
+        schedule_style=(
+            track.meta.schedule_style
+            if track.meta.schedule_style != int(pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED)
+            else int(pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST)
+        ),
+        first_gen_tokens=[int(t) for t in first_toks_raw],
+        draft_tokens=[int(t) for t in draft_toks_raw],
+    )
+    if isinstance(ctx_dp_rank, int) and not isinstance(ctx_dp_rank, bool):
+        handoff.ctx_dp_rank = ctx_dp_rank
+    admitted = metrics.admitted_max_tokens
+    eff_max = admitted if admitted > 0 else track.effective_max_tokens
+    requested = track.meta.requested_max_tokens
+    if eff_max > 0:
+        handoff.effective_max_tokens.value = int(eff_max)
+        if track.max_tokens_clamped or (requested is not None and requested > eff_max):
+            handoff.effective_max_tokens.clamped = True
+    elif requested is not None and requested > 0:
+        handoff.effective_max_tokens.value = int(requested)
+    return handoff
+
+
 class DirectSessionSink:
     """Thread-safe SPSC SessionSink serializing worker step batches into one SessionOutbox."""
 
@@ -285,12 +366,16 @@ class DirectSessionSink:
         native_server: _NativeServerProto,
         *,
         egress_ring_capacity: int | None = None,
+        disagg_manager: DisaggHandoffManager | None = None,
+        worker: object | None = None,
     ) -> None:
         self.session_id = int(session_id)
         self.stream_id = f"session-{self.session_id}"
         self._outbox = outbox
         self._ring_mod = ring_mod
         self._server = native_server
+        self._disagg = disagg_manager
+        self._worker = worker
         # Per-session lock enforces strict SPSC producer serialization on SessionOutbox.
         self._lock = threading.Lock()
         self._step_seq = 0
@@ -305,6 +390,7 @@ class DirectSessionSink:
             ring_cap = 8192
         self._max_push_chunk = max(1, ring_cap // 2)
         self._tracks: dict[int, _RequestTrack] = {}
+        self._forced_terminated: set[int] = set()
         self._closed = False
         self._closed_by_outbox = False
 
@@ -314,6 +400,7 @@ class DirectSessionSink:
         generation_request: GenerationRequest | None = None,
     ) -> None:
         with self._lock:
+            self._forced_terminated.discard(meta.handle)
             self._tracks[meta.handle] = _RequestTrack(
                 meta=meta, generation_request=generation_request
             )
@@ -357,9 +444,13 @@ class DirectSessionSink:
         close_slow = False
         pushed_ok = False
         with self._lock:
-            if self._closed:
+            if self._closed or handle in self._forced_terminated:
                 return
-            self._tracks.pop(handle, None)
+            if handle in self._tracks:
+                if len(self._forced_terminated) >= 4096:
+                    self._forced_terminated.pop()
+                self._forced_terminated.add(handle)
+                self._tracks.pop(handle, None)
             self._step_seq = (self._step_seq + 1) & 0xFFFFFFFF
             pushed_ok, close_slow = self._push_rows_locked((step_row,), step_seq=self._step_seq)
         if close_slow:
@@ -397,6 +488,160 @@ class DirectSessionSink:
         )
         self._push_direct_terminal_row(handle, int(pb.common_pb2.FINISH_REASON_CANCELLED), extra)
 
+    def _resolve_terminal_error(
+        self,
+        item: DirectResponseItem,
+        *,
+        is_context_phase: bool,
+        is_gen_phase: bool,
+    ) -> tuple[int, int, bool]:
+        """Return ``(error_code, retry_scope, engine_fatal)`` for a failed terminal item."""
+        err_msg = item.error_message or "Engine request failed"
+        if item.error_cause == "engine_dead":
+            scope = (
+                pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+                if is_gen_phase
+                else (
+                    pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+                    if is_context_phase
+                    else pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+                )
+            )
+            return int(pb.common_pb2.ERROR_CODE_ENGINE_DEAD), int(scope), True
+        if item.error_cause == "rejected":
+            code = (
+                pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+                if is_context_length_exceeded_message(err_msg)
+                else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            )
+            scope = (
+                pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+                if is_gen_phase
+                else pb.common_pb2.RETRY_SCOPE_NONE
+            )
+            return int(code), int(scope), False
+        classified = (
+            self._disagg.classify_runtime_error(err_msg)
+            if (self._disagg is not None and (is_gen_phase or is_context_phase))
+            else int(pb.common_pb2.ERROR_CODE_INTERNAL)
+        )
+        if is_gen_phase:
+            scope = pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+        elif is_context_phase and classified in _CONTEXT_RETRYABLE_DISAGG_CODES:
+            scope = pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+        else:
+            scope = pb.common_pb2.RETRY_SCOPE_NONE
+        return classified, int(scope), False
+
+    def _build_context_done_extra_locked(
+        self,
+        item: DirectResponseItem,
+        track: _RequestTrack,
+        metrics: _ResultMetrics,
+        toks: Sequence[int],
+        extra_msg: pb.output_pb2.RowExtra | None,
+    ) -> tuple[int, pb.output_pb2.RowExtra, tuple[int, int, int] | None]:
+        """Build CONTEXT_DONE (or tombstoned CANCELLED) RowExtra without yet registering handoff."""
+        disagg = self._disagg
+        if disagg is None:
+            raise RuntimeError("Context-done row requested without DisaggHandoffManager")
+        disagg_id = track.meta.disagg_request_id or int(item.client_id)
+        if disagg.check_context_tombstone(disagg_id):
+            out_extra = extra_msg if extra_msg is not None else pb.output_pb2.RowExtra()
+            out_extra.final_info.usage.prompt_tokens = track.meta.prompt_len
+            out_extra.final_info.usage.completion_tokens = 0
+            out_extra.final_info.cancel_reason = int(pb.common_pb2.CANCEL_REASON_HANDOFF_RELEASED)
+            return int(pb.common_pb2.FINISH_REASON_CANCELLED), out_extra, None
+        handoff = _extract_native_context_handoff(item.raw_response, track, item, toks, metrics)
+        handoff_extra = disagg.build_context_done_row_extra(
+            handoff,
+            prompt_tokens=track.meta.prompt_len,
+            cached_tokens=metrics.cached_tokens,
+            request_bytes=track.meta.raw_request_bytes,
+        )
+        if extra_msg is not None:
+            extra_msg.MergeFrom(handoff_extra)
+            out_extra = extra_msg
+        else:
+            out_extra = handoff_extra
+        return (
+            int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
+            out_extra,
+            (item.handle, disagg_id, int(item.client_id)),
+        )
+
+    @staticmethod
+    def _build_prompt_info_extra_locked(
+        item: DirectResponseItem,
+        track: _RequestTrack,
+        metrics: _ResultMetrics,
+    ) -> pb.output_pb2.RowExtra:
+        extra_msg = pb.output_pb2.RowExtra()
+        extra_msg.prompt_info.engine_request_id = item.client_id
+        extra_msg.prompt_info.prompt_len = track.meta.prompt_len
+        admitted = metrics.admitted_max_tokens
+        wire_eff = getattr(track.generation_request, "_wire_effective_max_tokens", None)
+        wire_limit = (
+            wire_eff
+            if isinstance(wire_eff, int) and not isinstance(wire_eff, bool) and wire_eff > 0
+            else 0
+        )
+        limit = admitted if admitted > 0 else wire_limit
+        requested = track.meta.requested_max_tokens
+        if limit > 0:
+            extra_msg.prompt_info.max_tokens = limit
+            track.effective_max_tokens = limit
+            sp = getattr(track.generation_request, "sampling_params", None)
+            prefix = getattr(sp, "_decoder_output_token_prefix", ()) or ()
+            prefix_len = len(prefix) if isinstance(prefix, Sized) else 0
+            if requested is not None and (requested - prefix_len) > limit:
+                extra_msg.prompt_info.max_tokens_clamped = True
+                track.max_tokens_clamped = True
+        else:
+            extra_msg.prompt_info.max_tokens = requested or 0
+        track.generation_request = None
+        return extra_msg
+
+    def _populate_final_info_extra_locked(
+        self,
+        item: DirectResponseItem,
+        track: _RequestTrack,
+        metrics: _ResultMetrics,
+        completion_tokens: int,
+        extra_msg: pb.output_pb2.RowExtra | None,
+        *,
+        is_context_phase: bool,
+        is_gen_phase: bool,
+    ) -> pb.output_pb2.RowExtra:
+        out_extra = extra_msg if extra_msg is not None else pb.output_pb2.RowExtra()
+        out_extra.final_info.usage.prompt_tokens = track.meta.prompt_len
+        out_extra.final_info.usage.completion_tokens = completion_tokens
+        out_extra.final_info.usage.cached_tokens = metrics.cached_tokens
+        out_extra.final_info.decoding.decoding_iter = metrics.decoding_iter
+        if metrics.avg_decoded_tokens_per_iter is not None:
+            out_extra.final_info.decoding.avg_decoded_tokens_per_iter = (
+                metrics.avg_decoded_tokens_per_iter
+            )
+        if item.is_error:
+            if is_context_phase and self._disagg is not None:
+                self._disagg.mark_context_failed_or_cancelled(self.session_id, item.handle)
+            code, scope, engine_fatal = self._resolve_terminal_error(
+                item, is_context_phase=is_context_phase, is_gen_phase=is_gen_phase
+            )
+            out_extra.error.code = code
+            out_extra.error.retry_scope = scope
+            if engine_fatal:
+                out_extra.error.engine_fatal = True
+            out_extra.error.message = item.error_message or "Engine request failed"
+            return out_extra
+        if item.is_cancelled:
+            if is_context_phase and self._disagg is not None:
+                self._disagg.mark_context_failed_or_cancelled(self.session_id, item.handle)
+            out_extra.final_info.cancel_reason = track.cancel_reason or int(
+                pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+            )
+        return out_extra
+
     def _build_step_row_locked(
         self,
         item: DirectResponseItem,
@@ -413,6 +658,7 @@ class DirectSessionSink:
         lp_slot: int = 0,
         override_lp_seq: object = None,
         stop_match_tokens: Sequence[int] | None = None,
+        pending_context_done: list[tuple[int, int, int]] | None = None,
     ) -> object:
         rm = self._ring_mod
         finish_val = (
@@ -430,61 +676,35 @@ class DirectSessionSink:
             flags |= rm.ROW_FLAG_FIRST_ROW
             track.first_row_emitted.add(seq)
             if seq == 0:
-                extra_msg = pb.output_pb2.RowExtra()
-                extra_msg.prompt_info.engine_request_id = item.client_id
-                extra_msg.prompt_info.prompt_len = track.meta.prompt_len
-                admitted = metrics.admitted_max_tokens
-                wire_eff = getattr(track.generation_request, "_wire_effective_max_tokens", None)
-                wire_limit = (
-                    wire_eff
-                    if isinstance(wire_eff, int) and not isinstance(wire_eff, bool) and wire_eff > 0
-                    else 0
-                )
-                limit = admitted if admitted > 0 else wire_limit
-                requested = track.meta.requested_max_tokens
-                if limit > 0:
-                    extra_msg.prompt_info.max_tokens = limit
-                    sp = getattr(track.generation_request, "sampling_params", None)
-                    prefix = getattr(sp, "_decoder_output_token_prefix", ()) or ()
-                    prefix_len = len(prefix) if isinstance(prefix, Sized) else 0
-                    if requested is not None and (requested - prefix_len) > limit:
-                        extra_msg.prompt_info.max_tokens_clamped = True
-                else:
-                    extra_msg.prompt_info.max_tokens = requested or 0
-                track.generation_request = None
+                extra_msg = self._build_prompt_info_extra_locked(item, track, metrics)
         if is_seq_final:
             flags |= rm.ROW_FLAG_SEQ_FINAL
             track.finished_seqs.add(seq)
-            if extra_msg is None:
-                extra_msg = pb.output_pb2.RowExtra()
-            extra_msg.final_info.usage.prompt_tokens = track.meta.prompt_len
-            extra_msg.final_info.usage.completion_tokens = completion_tokens
-            extra_msg.final_info.usage.cached_tokens = metrics.cached_tokens
-            extra_msg.final_info.decoding.decoding_iter = metrics.decoding_iter
-            if metrics.avg_decoded_tokens_per_iter is not None:
-                extra_msg.final_info.decoding.avg_decoded_tokens_per_iter = (
-                    metrics.avg_decoded_tokens_per_iter
+            is_context_phase = track.meta.phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+            is_gen_phase = track.meta.phase == int(pb.common_pb2.PHASE_GENERATION_ONLY)
+            is_context_done = (
+                is_context_phase
+                and not item.is_error
+                and not item.is_cancelled
+                and self._disagg is not None
+                and self._disagg.enabled
+            )
+            if is_context_done:
+                finish_val, extra_msg, pending_cd = self._build_context_done_extra_locked(
+                    item, track, metrics, toks, extra_msg
                 )
-            if item.is_error:
-                err_msg = item.error_message or "Engine request failed"
-                if item.error_cause == "engine_dead":
-                    extra_msg.error.code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
-                    extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-                    extra_msg.error.engine_fatal = True
-                elif item.error_cause == "rejected":
-                    extra_msg.error.code = (
-                        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
-                        if is_context_length_exceeded_message(err_msg)
-                        else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
-                    )
-                    extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_NONE
-                else:
-                    extra_msg.error.code = pb.common_pb2.ERROR_CODE_INTERNAL
-                    extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_NONE
-                extra_msg.error.message = err_msg
-            elif item.is_cancelled:
-                extra_msg.final_info.cancel_reason = track.cancel_reason or int(
-                    pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                if pending_cd is not None and pending_context_done is not None:
+                    pending_context_done.append(pending_cd)
+                toks = []
+            else:
+                extra_msg = self._populate_final_info_extra_locked(
+                    item,
+                    track,
+                    metrics,
+                    completion_tokens,
+                    extra_msg,
+                    is_context_phase=is_context_phase,
+                    is_gen_phase=is_gen_phase,
                 )
             if is_request_done:
                 flags |= rm.ROW_FLAG_REQUEST_DONE
@@ -557,7 +777,15 @@ class DirectSessionSink:
             lp_topk_logprobs=lp_vals,
         )
 
-    def _build_rows_for_item_locked(self, item: DirectResponseItem) -> list[object]:
+    def _build_rows_for_item_locked(
+        self,
+        item: DirectResponseItem,
+        pending_context_done: list[tuple[int, int, int]] | None = None,
+    ) -> list[object]:
+        if item.handle in self._forced_terminated:
+            if item.is_final or item.is_cancelled or item.is_error:
+                self._forced_terminated.discard(item.handle)
+            return []
         track = self._tracks.get(item.handle)
         if track is None:
             track = _RequestTrack(
@@ -575,6 +803,10 @@ class DirectSessionSink:
             self._tracks[item.handle] = track
         if track.request_done:
             return []
+        if self._disagg is not None and track.meta.phase == int(
+            pb.common_pb2.PHASE_GENERATION_ONLY
+        ):
+            self._disagg.clear_gen_wait(self.session_id, item.handle)
 
         metrics = _extract_result_metrics(item.raw_response)
         if item.is_error:
@@ -595,6 +827,7 @@ class DirectSessionSink:
                 completion_tokens=track.emitted_tokens.get(seq, 0),
                 is_seq_final=True,
                 is_request_done=True,
+                pending_context_done=pending_context_done,
             )
             self._tracks.pop(item.handle, None)
             return [row]
@@ -625,6 +858,7 @@ class DirectSessionSink:
                         reason_enum=reason_enum,
                         replace_from=0,
                         lp_slot=beam_idx,
+                        pending_context_done=pending_context_done,
                     )
                 )
             if track.request_done:
@@ -704,34 +938,84 @@ class DirectSessionSink:
                 reason_enum=reason_enum,
                 override_lp_seq=override_lp_seq,
                 stop_match_tokens=stop_match_tokens,
+                pending_context_done=pending_context_done,
             )
         )
         if track.request_done:
             self._tracks.pop(item.handle, None)
         return rows
 
+    def _release_undelivered_context_handoffs(
+        self, pending_context_done: Sequence[tuple[int, int, int]]
+    ) -> None:
+        for cd_handle, cd_disagg_id, cd_cid in pending_context_done:
+            if self._disagg is not None:
+                self._disagg.mark_context_failed_or_cancelled(self.session_id, cd_handle)
+            if self._worker is not None:
+                try:
+                    release_worker_kv_handoff(self._worker, cd_disagg_id, client_id=cd_cid)
+                except Exception as exc:
+                    logger.warning(
+                        f"Failed to release KV handoff {cd_disagg_id} after outbox push failure: {exc}"
+                    )
+
     def try_push_batch(self, items: Sequence[DirectResponseItem]) -> bool:
         chunk_size = self._max_push_chunk
+        pending_context_done: list[tuple[int, int, int]] = []
+        pushed_all = False
         with self._lock:
-            if self._closed:
-                return False
-            rows: list[object] = []
-            for item in items:
-                rows.extend(self._build_rows_for_item_locked(item))
-            if not rows:
-                return True
-            self._step_seq = (self._step_seq + 1) & 0xFFFFFFFF
-            step_seq = self._step_seq
-            n_rows = len(rows)
-            # Hold _lock across chunks so concurrent terminal pushes cannot interleave
-            # ahead of remaining rows from this step batch.
-            for offset in range(0, n_rows, chunk_size):
-                chunk = rows if n_rows <= chunk_size else rows[offset : offset + chunk_size]
-                pushed_ok, _ = self._push_rows_locked(chunk, step_seq=step_seq)
-                if not pushed_ok:
-                    return False
-                if offset + chunk_size < n_rows:
-                    self._server.notify_session_egress(self.session_id)
+            outbox_closed = self._closed
+            if not outbox_closed and getattr(self._outbox, "is_closed", False):
+                self._closed = True
+                self._closed_by_outbox = True
+                outbox_closed = True
+            if outbox_closed:
+                ctx_phase = int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+                for item in items:
+                    track = self._tracks.pop(item.handle, None)
+                    if (
+                        track is not None
+                        and track.meta.phase == ctx_phase
+                        and (item.is_final and not item.is_error and not item.is_cancelled)
+                    ):
+                        did = int(track.meta.disagg_request_id or item.client_id)
+                        if did != 0:
+                            pending_context_done.append((item.handle, did, int(item.client_id)))
+            else:
+                rows: list[object] = []
+                for item in items:
+                    rows.extend(self._build_rows_for_item_locked(item, pending_context_done))
+                if not rows:
+                    return True
+                self._step_seq = (self._step_seq + 1) & 0xFFFFFFFF
+                step_seq = self._step_seq
+                n_rows = len(rows)
+                pushed_all = True
+                # Hold _lock across chunks so concurrent terminal pushes cannot interleave
+                # ahead of remaining rows from this step batch.
+                for offset in range(0, n_rows, chunk_size):
+                    chunk = rows if n_rows <= chunk_size else rows[offset : offset + chunk_size]
+                    pushed_ok, _ = self._push_rows_locked(chunk, step_seq=step_seq)
+                    if not pushed_ok:
+                        pushed_all = False
+                        break
+                    if offset + chunk_size < n_rows:
+                        self._server.notify_session_egress(self.session_id)
+        if not pushed_all:
+            self._release_undelivered_context_handoffs(pending_context_done)
+            return False
+        if pending_context_done and self._disagg is not None:
+            for cd_handle, cd_disagg_id, cd_cid in pending_context_done:
+                if not self._disagg.mark_context_done(
+                    self.session_id, cd_handle, cd_disagg_id, client_id=cd_cid
+                ):
+                    if self._worker is not None:
+                        try:
+                            release_worker_kv_handoff(self._worker, cd_disagg_id, client_id=cd_cid)
+                        except Exception as exc:
+                            logger.warning(
+                                f"Failed to release suppressed KV handoff {cd_disagg_id}: {exc}"
+                            )
         self._server.notify_session_egress(self.session_id)
         return True
 
@@ -740,9 +1024,41 @@ class DirectSessionSink:
             closed_by_outbox = self._closed_by_outbox
             self._closed = True
             self._tracks.clear()
+            self._forced_terminated.clear()
         self._outbox.close()
         if not closed_by_outbox:
             self._server.close_session_slow_consumer(self.session_id, reason)
+
+
+class _ProbeSink:
+    """Internal SessionSink capturing a single 1-token Health(probe=true) response."""
+
+    __slots__ = ("_done", "ok", "message")
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+        self.ok = False
+        self.message = ""
+
+    def try_push_batch(self, items: Sequence[DirectResponseItem]) -> bool:
+        for item in items:
+            if item.is_error:
+                self.ok = False
+                self.message = item.error_message or "health probe failed"
+                self._done.set()
+            elif item.is_final or item.is_cancelled:
+                self.ok = not item.is_cancelled
+                self.message = "probe cancelled" if item.is_cancelled else "probe ok"
+                self._done.set()
+        return True
+
+    def on_backpressure_disconnect(self, reason: str) -> None:
+        self.ok = False
+        self.message = reason
+        self._done.set()
+
+    def wait(self, timeout_s: float) -> bool:
+        return self._done.wait(timeout=max(0.01, float(timeout_s)))
 
 
 class DirectRuntime:
@@ -759,6 +1075,8 @@ class DirectRuntime:
         config: DirectRuntimeConfig | None = None,
         egress_ring_capacity: int = 8192,
         vocab_size: int | None = None,
+        disagg_manager: DisaggHandoffManager | None = None,
+        blob_service: DirectBlobService | None = None,
     ) -> None:
         self._worker = worker
         self._server = native_server
@@ -775,7 +1093,11 @@ class DirectRuntime:
         self.set_vocab_size(
             vocab_size if vocab_size is not None else resolve_worker_vocab_size(worker)
         )
+        self._disagg = disagg_manager
+        self._blob_service = blob_service
         self._ring = native_server.ring_bridge()
+        self._probe_seq = 0
+        self._probe_lock = threading.Lock()
 
         self._sinks: dict[int, DirectSessionSink] = {}
         self._deferred_cancels: dict[int, dict[int, tuple[int, int]]] = {}
@@ -813,11 +1135,58 @@ class DirectRuntime:
             else None
         )
 
-    def publish_metrics_once(self) -> None:
-        """Refresh KV capacity and load snapshots on the native ControlService.
+    def cancel_request(self, session_id: int, handle: int, reason: int) -> None:
+        """Cancel a live request from the control plane (e.g. ReleaseHandoffs tombstone)."""
+        sink = self._sinks.get(int(session_id))
+        if sink is None:
+            return
+        sink.note_cancel_reason(int(handle), int(reason))
+        self._adapter.cancel(sink.stream_id, int(handle))
 
-        Read failures are logged and leave the last published sample intact.
-        """
+    def run_health_probe(self, timeout_s: float = 5.0) -> tuple[bool, str]:
+        """Run an internal 1-token local probe through DirectWorkerAdapter for Health(probe=true)."""
+        with self._probe_lock:
+            self._probe_seq += 1
+            stream_id = f"__health_probe_{self._probe_seq}"
+        sink = _ProbeSink()
+        try:
+            self._adapter.register_stream(stream_id, sink)
+        except Exception as exc:
+            return False, f"probe stream registration failed: {exc}"
+        try:
+            probe_req = GenerationRequest(
+                prompt_token_ids=[1],
+                sampling_params=SamplingParams(max_tokens=1, detokenize=False),
+                streaming=False,
+            )
+            self._adapter.submit_request(stream_id, 1, probe_req)
+            if not sink.wait(timeout_s):
+                self._adapter.cancel(stream_id, 1)
+                return False, f"health probe timed out after {timeout_s:.2f}s"
+            return sink.ok, sink.message
+        except Exception as exc:
+            return False, f"health probe failed: {exc}"
+        finally:
+            self._adapter.unregister_stream(stream_id)
+
+    def publish_metrics_once(self) -> None:
+        """Refresh KV capacity, load snapshots, disagg counters, and watchdogs."""
+        if self._disagg is not None and self._disagg.enabled:
+            release_fn = functools.partial(release_worker_kv_handoff, self._worker)
+            self._disagg.sweep_expired(release_kv_fn=release_fn)
+            for sid, handle in self._disagg.check_gen_watchdog():
+                sink = self._sinks.get(sid)
+                if sink is not None:
+                    sink.push_direct_error(
+                        handle,
+                        int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT),
+                        "Generation KV transfer exceeded gen_max_wait_ms watchdog",
+                        retry_scope=int(pb.common_pb2.RETRY_SCOPE_FROM_PREFILL),
+                    )
+                    self._adapter.cancel(sink.stream_id, handle)
+        if self._blob_service is not None:
+            self._blob_service.drain_native_release_events()
+            self._blob_service.sweep_expired()
         update_cap = getattr(self._server, "update_kv_capacity_bytes", None)
         if callable(update_cap):
             try:
@@ -830,6 +1199,8 @@ class DirectRuntime:
         if callable(update_load):
             try:
                 load = read_load_info_proto(self._worker)
+                if self._disagg is not None and self._disagg.enabled:
+                    load.disagg.CopyFrom(self._disagg.to_load_info_proto())
                 if load.ListFields():
                     update_load(load.SerializeToString())
             except Exception as exc:
@@ -860,6 +1231,8 @@ class DirectRuntime:
                     ring_mod=self._ring_mod,
                     native_server=self._server,
                     egress_ring_capacity=self._egress_ring_capacity,
+                    disagg_manager=self._disagg,
+                    worker=self._worker,
                 )
                 try:
                     self._adapter.register_stream(sink.stream_id, sink)
@@ -872,6 +1245,15 @@ class DirectRuntime:
                 sink = self._sinks.pop(sid, None)
                 if sink is not None:
                     self._adapter.unregister_stream(sink.stream_id)
+                if self._disagg is not None and self._disagg.enabled:
+                    undelivered = getattr(ev, "undelivered_done_handles", ()) or ()
+                    self._disagg.reclaim_undelivered_on_disconnect(
+                        sid,
+                        undelivered,
+                        release_kv_fn=functools.partial(release_worker_kv_handoff, self._worker),
+                    )
+                if self._blob_service is not None:
+                    self._blob_service.on_session_closed(sid)
         return len(events)
 
     def _drain_cancel_events(self) -> int:
@@ -918,11 +1300,13 @@ class DirectRuntime:
             )
             return
         self._maybe_wait_intake_window()
+        allow_disagg = bool(self._disagg is not None and self._disagg.enabled)
         try:
             mapped = map_request_bytes(
                 item.payload,
                 prompt_tokens_override=item.prompt_tokens,
                 vocab_size=self._vocab_size,
+                allow_disagg=allow_disagg,
             )
         except (DecodeError, ValueError) as exc:
             logger.warning(f"Direct submit mapping failed for handle={handle}: {exc}")
@@ -938,17 +1322,60 @@ class DirectRuntime:
                 f"Internal request mapping error: {exc}",
             )
             return
+        if self._disagg is not None and self._disagg.enabled:
+            if (
+                mapped.meta.phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+                and mapped.meta.disagg_request_id != 0
+                and self._disagg.check_context_tombstone(mapped.meta.disagg_request_id)
+            ):
+                sink.push_direct_cancelled(
+                    mapped.meta.handle, int(pb.common_pb2.CANCEL_REASON_HANDOFF_RELEASED)
+                )
+                return
+            ok_adm, err_code, err_msg = self._disagg.record_accepted(
+                mapped.meta.phase,
+                session_id=sid,
+                handle=mapped.meta.handle,
+                disagg_request_id=mapped.meta.disagg_request_id,
+            )
+            if not ok_adm:
+                sink.push_direct_error(
+                    mapped.meta.handle,
+                    err_code,
+                    err_msg,
+                    retry_scope=int(pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID),
+                )
+                return
         sink.register_request(mapped.meta, mapped.generation_request)
         try:
-            self._adapter.submit_request(
+            cid = self._adapter.submit_request(
                 sink.stream_id, mapped.meta.handle, mapped.generation_request
             )
+            if (
+                self._disagg is not None
+                and self._disagg.enabled
+                and mapped.meta.phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+                and mapped.meta.disagg_request_id != 0
+            ):
+                self._disagg.set_client_id(mapped.meta.disagg_request_id, cid)
         except Exception as exc:
             logger.warning(
                 f"Direct submit rejected by adapter for session={sid} handle={handle}: {exc}"
             )
+            if self._disagg is not None:
+                if mapped.meta.phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY):
+                    self._disagg.mark_context_failed_or_cancelled(sid, mapped.meta.handle)
+                elif mapped.meta.phase == int(pb.common_pb2.PHASE_GENERATION_ONLY):
+                    self._disagg.clear_gen_wait(sid, mapped.meta.handle)
             sink.push_direct_error(
-                mapped.meta.handle, int(pb.common_pb2.ERROR_CODE_INTERNAL), str(exc)
+                mapped.meta.handle,
+                int(pb.common_pb2.ERROR_CODE_INTERNAL),
+                str(exc),
+                retry_scope=(
+                    int(pb.common_pb2.RETRY_SCOPE_FROM_PREFILL)
+                    if mapped.meta.phase == int(pb.common_pb2.PHASE_GENERATION_ONLY)
+                    else int(pb.common_pb2.RETRY_SCOPE_NONE)
+                ),
             )
 
     def _fatal_drain_error_if_active(self, engine_err: object) -> str | None:
@@ -995,6 +1422,8 @@ class DirectRuntime:
         """Synchronously drain pending session/cancel events and one batch of ingress items."""
         handled = self._drain_session_events()
         handled += self._drain_cancel_events()
+        if self._blob_service is not None:
+            handled += self._blob_service.drain_native_release_events()
         items = self._ring.drain_ingress(self._config.drain_batch_size)
         for item in items:
             self._handle_ingress_item(item)
