@@ -23,7 +23,8 @@ from tensorrt_llm.llmapi import tracing
 
 from ..._utils import nvtx_range_debug
 from ...bindings import executor as tllm
-from ...disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from ...disaggregated_params import (DisaggregatedParams, DisaggScheduleStyle,
+                                     is_text_only_handoff)
 from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
                                   TokenLogprobs, compute_prompt_logprobs,
                                   prompt_logprobs_from_reduced,
@@ -857,6 +858,14 @@ class GenerationResultBase:
                     ctx_usage=ctx_usage,
                 )
             if isinstance(context_phase_params, DisaggregatedParams):
+                # The remote engine encodes empty spans as absent.
+                if (is_text_only_handoff(self._disaggregated_params)
+                        and context_phase_params.multimodal_positions is None
+                        and context_phase_params.multimodal_input is None):
+                    context_phase_params = dataclasses.replace(
+                        context_phase_params,
+                        multimodal_positions=[],
+                        multimodal_lengths=[])
                 self._disaggregated_params = context_phase_params
             elif context_phase_params is not None:
                 existing_disagg_params = self.disaggregated_params
@@ -1548,8 +1557,7 @@ class GenerationResult(GenerationResultBase):
             self._disaggregated_params = dataclasses.replace(
                 disaggregated_params,
                 multimodal_input=deepcopy(mm_input),
-                multimodal_prompt_length=len(
-                    generation_request.prompt_token_ids),
+                multimodal_prompt_length=generation_request.num_prompt_tokens,
                 multimodal_positions=list(mm_input.multimodal_positions),
                 multimodal_lengths=list(mm_input.multimodal_lengths),
             )

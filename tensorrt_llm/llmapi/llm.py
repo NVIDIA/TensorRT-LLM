@@ -319,15 +319,15 @@ def _normalize_decode_inputs(
 
 
 def _context_mrope(params: DisaggregatedParams, prompt_len: int) -> dict:
-    """Check the context positions before the worker imports them."""
+    """Check the handle metadata. Admission checks the decoded positions."""
     ids = params.mrope_position_ids_handle
     delta = params.mrope_position_deltas_handle
     if ids is None and delta is None:
         return {}
-    from tensorrt_llm._torch.shared_tensor import (
-        SharedTensorContainer, _SharedTensorRebuildMethodRegistry)
+    from tensorrt_llm._torch.shared_tensor import \
+        _SharedTensorRebuildMethodRegistry
 
-    values = []
+    portable = 0
     for handle, shape in ((ids, [3, 1, prompt_len]), (delta, [1, 1])):
         if (not isinstance(handle, dict) or handle.get("tensor_size") != shape
                 or any(type(dim) is not int for dim in handle["tensor_size"])):
@@ -348,17 +348,9 @@ def _context_mrope(params: DisaggregatedParams, prompt_len: int) -> dict:
         data = handle.get("data")
         if not isinstance(data, str) or len(data) != (length + 2) // 3 * 4:
             raise ValueError("Invalid mRoPE payload length")
-        try:
-            values.append(
-                SharedTensorContainer.from_dict(handle).get_local_view())
-        except (RuntimeError, ValueError) as error:
-            raise ValueError("Invalid mRoPE position data") from error
-    if values:
-        if len(values) != 2 or not prompt_len:
-            raise ValueError("Expected two portable mRoPE tensors")
-        low, high = torch.aminmax(values[0])
-        if low < 0 or int(high) + 1 != prompt_len + int(values[1].item()):
-            raise ValueError("Inconsistent mRoPE positions and delta")
+        portable += 1
+    if portable and (portable != 2 or not prompt_len):
+        raise ValueError("Expected two portable mRoPE tensors")
     return {
         "mrope_config": {
             "mrope_position_ids": copy.deepcopy(ids),

@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,7 +21,10 @@ from typing import Any
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm._torch.shared_tensor import (
+    SharedTensorContainer,
+    _SharedTensorRebuildMethodRegistry,
+)
 from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
@@ -216,6 +219,13 @@ def release_encoder_result(result: Any) -> bool:
     return _release(list(pending.values()))
 
 
+def _needs_release(handle: Any) -> bool:
+    return handle is not None and not (
+        isinstance(handle, Mapping)
+        and handle.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_BYTES
+    )
+
+
 class PrefillResultExports:
     """Reclaim native mRoPE exports omitted from portable prefill responses."""
 
@@ -237,31 +247,28 @@ class PrefillResultExports:
                 if isinstance(value, dict):
                     input_handles.append(value)
         self._seen = {
-            json.dumps(handle, sort_keys=True) for handle in input_handles if handle is not None
+            json.dumps(handle, sort_keys=True) for handle in input_handles if _needs_release(handle)
         }
 
     @staticmethod
+    def _exports(result: Any) -> Iterator[dict]:
+        for params in _result_disaggregated_params(result):
+            for handle in (params.mrope_position_ids_handle, params.mrope_position_deltas_handle):
+                if _needs_release(handle):
+                    yield handle
+
+    @staticmethod
     def has_exports(result: Any) -> bool:
-        return any(
-            params.mrope_position_ids_handle is not None
-            or params.mrope_position_deltas_handle is not None
-            for params in _result_disaggregated_params(result)
-        )
+        return next(PrefillResultExports._exports(result), None) is not None
 
     def release(self, result: Any) -> bool:
         pending = []
-        with _EXPORT_LOCK:
-            for params in _result_disaggregated_params(result):
-                for handle in (
-                    params.mrope_position_ids_handle,
-                    params.mrope_position_deltas_handle,
-                ):
-                    if handle is None:
-                        continue
-                    key = json.dumps(handle, sort_keys=True)
-                    if key not in self._seen:
-                        self._seen.add(key)
-                        pending.append(handle)
+        for handle in self._exports(result):
+            key = json.dumps(handle, sort_keys=True)
+            with _EXPORT_LOCK:
+                if key not in self._seen:
+                    self._seen.add(key)
+                    pending.append(handle)
         return _release(pending)
 
 

@@ -69,6 +69,7 @@ from tensorrt_llm._torch.utils import (
 )
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -1094,7 +1095,8 @@ def test_context_prompt_lookahead_stops_at_prompt_boundary() -> None:
 
 
 @pytest.mark.cpu_only
-def test_context_only_mrope_is_exported_once_on_last_chunk() -> None:
+@pytest.mark.parametrize("generation_first", [False, True])
+def test_context_only_mrope_is_exported_once_on_last_chunk(generation_first: bool) -> None:
     """A chunked context-only prefill copies its mRoPE state for decode only once."""
     position_ids = torch.tensor([0, 1, 1, 1, 2]).expand(3, 1, 5)
     request = LlmRequest(
@@ -1111,6 +1113,10 @@ def test_context_only_mrope_is_exported_once_on_last_chunk() -> None:
             }
         },
     )
+    if generation_first:
+        request.py_disaggregated_params = DisaggregatedParams(
+            request_type="context_only", schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        )
     export = Mock(wraps=request.py_result.set_mrope_position)
     request.py_result.set_mrope_position = export
     preparer = _input_preparer()
@@ -1130,7 +1136,13 @@ def test_context_only_mrope_is_exported_once_on_last_chunk() -> None:
             request.context_chunk_size = end - begin
             prompt_tokens = request.get_tokens(0)[begin:end]
             preparer._pack_context_multimodal(host, request, begin, end, begin, prompt_tokens, 0)
-            assert export.call_count == (1 if end == 5 else 0)
+            assert export.call_count == int(end == 5 and not generation_first)
+            assert (request._host_mrope_positions is None) == (end == 5)
+
+    if generation_first:
+        assert request.py_result.mrope_position_ids_handle is None
+        assert request.py_result.mrope_position_deltas_handle is None
+        return
 
     exported = SharedTensorContainer.from_dict(request.py_result.mrope_position_ids_handle)
     assert torch.equal(exported.get_local_view(), position_ids)

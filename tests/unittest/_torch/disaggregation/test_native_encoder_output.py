@@ -106,6 +106,16 @@ def test_shared_metadata_rejection_preserves_unclaimed_output(tmp_path, invalid)
     assert not path.exists()
 
 
+def test_portable_prefill_handles_need_no_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    handle = SharedTensorContainer.from_tensor_bytes(torch.zeros(1, 1)).dump_to_dict()
+    params = DisaggregatedParams(request_type="context_only", mrope_position_deltas_handle=handle)
+    result = SimpleNamespace(disaggregated_params=params)
+    monkeypatch.setattr(oe.json, "dumps", lambda *a, **kw: pytest.fail("Serialized portable data"))
+    owner = oe.PrefillResultExports(params)
+    assert not owner.has_exports(result)
+    assert owner.release(result)
+
+
 @pytest.mark.parametrize("location", ["top", "output", "both"])
 @pytest.mark.parametrize("input_source", ["params", "prepared"])
 def test_prefill_result_reclaims_new_exports_once_and_leaves_consumed_inputs(

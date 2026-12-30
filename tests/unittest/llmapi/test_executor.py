@@ -276,7 +276,7 @@ def test_context_result_preserves_multimodal_spans() -> None:
                                multimodal_run_positions=[1, 3, 5],
                                multimodal_run_lengths=[1, 1, 1])
     media = MultimodalParams(mm_input, {"special_token_offsets": [1]})
-    request = GenerationRequest(prompt_token_ids=ids,
+    request = GenerationRequest(prompt_token_ids=np.array(ids, dtype=np.int32),
                                 sampling_params=SamplingParams(max_tokens=1),
                                 multimodal_params=media)
     request.set_id(42)
@@ -318,6 +318,7 @@ def test_context_result_preserves_multimodal_spans() -> None:
     assert params.multimodal_prompt_length == len(ids)
     mm_input.multimodal_hashes[0][0] = 99
     assert params.multimodal_input.multimodal_hashes[0][0] == 0
+    assert request._prompt_token_ids is None
     assert request.prompt_token_ids == ids
 
 

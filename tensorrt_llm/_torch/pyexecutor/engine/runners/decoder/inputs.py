@@ -89,6 +89,7 @@ from tensorrt_llm._utils import (
     prefer_pinned,
     wait_event,
 )
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
@@ -2231,7 +2232,12 @@ class DecoderInputPreparer:
                 and request.is_last_context_chunk
                 and request._host_mrope_positions is not None
             ):
-                request.py_result.set_mrope_position(*request._host_mrope_positions, portable=True)
+                params = request.py_disaggregated_params
+                if params is None or params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
+                    request.py_result.set_mrope_position(
+                        *request._host_mrope_positions, portable=True
+                    )
+                request._host_mrope_positions = None
 
     def _classify_generation_requests(
         self,
