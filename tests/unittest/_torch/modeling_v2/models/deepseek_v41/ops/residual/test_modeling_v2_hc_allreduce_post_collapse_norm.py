@@ -232,7 +232,8 @@ def _replica_boundary_graph():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     # Warm the BF16 mode too. Change capacity and prefetch on just the
     # middle replica, and make a selected expert read beyond the original end.
-    op(shard, *args, regular)
+    for got, want in zip(op(shard, *args, regular), shard_ref, strict=True):
+        torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
     capacity = full.fc2.shape[0]
     expanded = torch.cat((full.fc2, full.fc2[:1].clone()))
     full.perm[2, 0] = capacity
@@ -248,9 +249,15 @@ def _replica_boundary_graph():
     for x, y in zip(actual, expected):
         assert torch.equal(x.view(torch.int16), y.view(torch.int16))
 
+    # Each Lamport slot must see different data on successive uses within a replay.
+    other, *_ = _operands(6, 84, mapping.tp_rank, True)
+    other_shard = MoeUnfinalized(
+        other.shared[rows], other.fc2, other.scales[rows], other.perm[rows], replica
+    )
+    shards = (shard, other_shard)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        outputs = [op(shard, *args, regular) for _ in range(39)]
+        outputs = [op(shards[i % 2], *args, regular) for i in range(39)]
         packed = quantized(shard)
     for step in range(4):
         # Keep the captured views alive and change the payload on each replay.
@@ -258,11 +265,14 @@ def _replica_boundary_graph():
         full.fc2[:capacity].copy_(new.fc2)
         full.fc2[capacity].copy_(new.fc2[step])
         full.shared.copy_(new.shared)
-        expected = op(full, *args, regular)
+        other.fc2.copy_(new.fc2.flip(0))
+        other.shared.copy_(-new.shared)
+        references = (op(full, *args, regular), op(other, *args, regular))
+        assert not torch.equal(references[0][0], references[1][0])
         graph.replay()
         check_quantized(packed)
-        for actual in outputs:
-            for x, y in zip(actual, expected):
+        for i, actual in enumerate(outputs):
+            for x, y in zip(actual, references[i % 2], strict=True):
                 assert torch.equal(x.view(torch.int16), y.view(torch.int16))
 
 

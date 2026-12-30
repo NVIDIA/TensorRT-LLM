@@ -1035,9 +1035,11 @@ class MPIDist(Distributed):
             max_rank_needed = self.mapping.world_size
 
             if max_rank_needed > actual_world_size:
+                replicas = getattr(self.mapping, "moe_replica_size", 1)
+                factor = f" * moe_replica_size={replicas}" if replicas > 1 else ""
                 raise RuntimeError(
                     f"Mapping requires world_size={max_rank_needed} "
-                    f"(tp_size={self.mapping.tp_size} * pp_size={self.mapping.pp_size} * cp_size={self.mapping.cp_size}), "
+                    f"(tp_size={self.mapping.tp_size} * pp_size={self.mapping.pp_size} * cp_size={self.mapping.cp_size}{factor}), "
                     f"but MPI world size is only {actual_world_size}. ")
 
     def _profile_group(

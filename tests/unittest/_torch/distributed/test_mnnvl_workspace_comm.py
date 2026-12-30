@@ -655,6 +655,27 @@ def test_replica_v1_admission_and_refit(monkeypatch, case):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("replicas", [1, 3])
+def test_tp_comm_insufficient_mpi_ranks(mpi_mode, monkeypatch, replicas):
+    from tensorrt_llm._torch.distributed import communicator
+    from tensorrt_llm.mapping import Mapping
+
+    mapping = Mapping(world_size=8 * replicas, tp_size=8, rank=0, moe_replica_size=replicas)
+    available = 8 if replicas == 3 else 4
+    monkeypatch.setattr(communicator, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(communicator, "mpi_world_size", lambda: available)
+    monkeypatch.setattr(communicator, "mpi_comm", Mock())
+    dist = communicator.MPIDist(mapping)
+    with pytest.raises(RuntimeError) as exc:
+        _ = dist.tp_comm
+    suffix = " * moe_replica_size=3" if replicas == 3 else ""
+    assert str(exc.value).strip() == (
+        f"Mapping requires world_size={8 * replicas} (tp_size=8 * pp_size=1 * cp_size=1{suffix}), "
+        f"but MPI world size is only {available}."
+    )
+
+
+@pytest.mark.cpu_only
 def test_replica_borrows_active_tp_without_replacing_ordinary_split(mpi_mode, monkeypatch):
     from types import SimpleNamespace
 

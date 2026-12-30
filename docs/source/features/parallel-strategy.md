@@ -228,7 +228,8 @@ Use one pipeline stage and one context-parallel rank.
 Enable multi-stream CUDA Graph execution for single-request decode.
 The split mHC boundary requires a coefficient stream and six rows.
 Each group computes two FFN rows and shares them with all three groups before the next layer.
-Eager execution, bounded decoder replay and the final FFN use all rows.
+Multi-stream graph warmup can also use the split.
+Ordinary eager execution, bounded decoder replay and the final FFN use all rows.
 Prefill, multiple requests and other row counts also use all rows.
 For DSpark, corresponding TP ranks share the first replica's accepted tokens, lengths and draft tokens before the next step.
 Warm up before graph capture. The three groups use per-hop TP gathers for Markov sampling.
