@@ -64,9 +64,11 @@ def _isolate_global_staging_state():
         k: dict(v) for k, v in DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY.items()
     }
     saved_writer_fins = dict(DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS)
+    saved_pending_retirements = list(DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS)
     DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS.clear()
     DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY.clear()
     DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS.clear()
+    DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS.clear()
     try:
         yield
     finally:
@@ -76,6 +78,9 @@ def _isolate_global_staging_state():
         DSAtrtllmAttentionMetadata._forget_writer_storages(None)
         DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY.update(saved_writers)
         DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS.update(saved_writer_fins)
+        DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS.extend(
+            saved_pending_retirements
+        )
 
 
 class _DummyIndexMapper:
@@ -154,6 +159,7 @@ class _DummyPool:
     """Weak-referenceable stand-in for a private ``Buffers`` pool."""
 
     _dsa_staging_rings: dict[tuple[int, torch.dtype, torch.dtype], _DSAStagingRing]
+    _dsa_preserving_storages: set[tuple[int, int]]
 
 
 def _make_metadata(
@@ -1421,3 +1427,169 @@ def test_copy_plan_interop_forget_copy_records_and_tensor_mapper_beam_stride():
     exp_bt, exp_ix = _reference_tables(cm_beam, [50], [64], [1], 4)
     assert torch.equal(md_beam.block_table, exp_bt)
     assert torch.equal(md_beam.indexer_k_cache_block_offsets, exp_ix)
+
+
+def test_cross_stream_writer_ordering_lockfree_gc_and_pinned_source_lifetimes():
+    # (1) Cross-stream ordering: same owner + same stream -> 0 waits; same owner + different
+    # stream -> 1 wait; different owner + overlapping byte range -> 1 wait + invalidation.
+    class _FakeStream:
+        def __init__(self, handle: int):
+            self.cuda_stream = handle
+            self.waited: list[object] = []
+
+        def wait_event(self, ev: object) -> None:
+            self.waited.append(ev)
+
+    owner_a = _DummyPool()
+    owner_b = _DummyPool()
+    bt_backing = torch.full((4, 8), -1, dtype=torch.int32)
+    ix_backing = torch.zeros((4, 8), dtype=torch.int32)
+    recorded_events: list[_FakeEvent] = []
+
+    def _make_fake_event():
+        ev = _FakeEvent()
+        recorded_events.append(ev)
+        return ev
+
+    stream_1 = _FakeStream(101)
+    stream_2 = _FakeStream(202)
+    active_stream = [stream_1]
+
+    with (
+        patch.object(torch.Tensor, "is_cuda", property(lambda _s: True)),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(torch.cuda, "current_stream", side_effect=lambda _d=None: active_stream[0]),
+        patch.object(torch.cuda, "Event", side_effect=_make_fake_event),
+    ):
+        DSAtrtllmAttentionMetadata._record_writer_access(owner_a, bt_backing, ix_backing)
+        assert len(recorded_events) == 1
+        ev_a = recorded_events[0]
+
+        # Same owner, same stream: no event wait.
+        DSAtrtllmAttentionMetadata._order_and_invalidate_overlapping_writers(
+            owner_a, bt_backing, ix_backing, has_overlap=False
+        )
+        assert stream_1.waited == []
+
+        # Same owner, different stream: waits exactly once on prior event.
+        active_stream[0] = stream_2
+        DSAtrtllmAttentionMetadata._order_and_invalidate_overlapping_writers(
+            owner_a, bt_backing, ix_backing, has_overlap=False
+        )
+        assert stream_2.waited == [ev_a]
+
+        # Different owner with overlapping slice: waits exactly once on owner_a's event.
+        stream_3 = _FakeStream(303)
+        active_stream[0] = stream_3
+        overlap_bt = bt_backing[1:3]
+        overlap_ix = ix_backing[1:3]
+        assert DSAtrtllmAttentionMetadata._has_other_writer_overlap(owner_b, overlap_bt, overlap_ix)
+        DSAtrtllmAttentionMetadata._order_and_invalidate_overlapping_writers(
+            owner_b, overlap_bt, overlap_ix, has_overlap=True
+        )
+        assert stream_3.waited == [ev_a]
+
+    # (2) GC finalizer never acquires _STORAGE_WRITER_LOCK: safe even if GC runs while locked.
+    ephemeral_owner = _DummyPool()
+    ephemeral_id = id(ephemeral_owner)
+    bt_gc = torch.full((2, 4), -1, dtype=torch.int32)
+    ix_gc = torch.zeros((2, 4), dtype=torch.int32)
+    DSAtrtllmAttentionMetadata._record_writer_access(ephemeral_owner, bt_gc, ix_gc)
+    with DSAtrtllmAttentionMetadata._STORAGE_WRITER_LOCK:
+        del ephemeral_owner
+        gc.collect()
+        assert any(
+            oid == ephemeral_id
+            for oid, _ in DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS
+        )
+    # Next locked operation drains the retirement queue and removes the dead owner.
+    assert not DSAtrtllmAttentionMetadata._has_other_writer_overlap(_DummyPool(), bt_gc, ix_gc)
+    assert ephemeral_id not in DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS
+    assert (
+        int(bt_gc.untyped_storage().data_ptr())
+        not in DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY
+    )
+
+    # (3a) Private local host_bt disables raw cudaMemcpy2DAsync so PyTorch tracks source lifetime.
+    cm = _DummyCacheManager(max_requests=8, max_cols=8, tokens_per_block=64, page_scale=2)
+    cm.set_request_blocks(1, 0, [5, 6])
+    cm.set_request_blocks(2, 1, [7, 8])
+    draft_md = _make_metadata(cm, _DummyPool(), max_num_sequences=4, max_cols=8)
+    draft_md._snapshot_draft_host_copies = True
+    _set_batch(draft_md, [1, 2], [64, 64], [1, 1])
+    h2d_calls: list[dict] = []
+    real_h2d = dsa_metadata._async_h2d_copy
+
+    def _spy_h2d(dst, src, **kwargs):
+        h2d_calls.append(kwargs)
+        return real_h2d(dst, src, **kwargs)
+
+    with (
+        patch.object(dsa_metadata, "_async_h2d_copy", side_effect=_spy_h2d),
+        patch.object(
+            dsa_metadata,
+            "_cuda_memcpy_2d_h2d_async",
+            side_effect=AssertionError("raw cudaMemcpy2DAsync must not run on private host_bt"),
+        ),
+    ):
+        draft_md.prepare_for_indexer_k_cache()
+    assert h2d_calls and h2d_calls[-1].get("use_runtime_2d") is False
+    assert draft_md.block_table[0, :2].tolist() == [5, 6]
+    assert draft_md.block_table[1, :2].tolist() == [7, 8]
+
+    # (3b) One-shot overflow staging slot stays retained until its recorded DMA event completes.
+    ring = _DSAStagingRing(
+        num_slots=1, is_cuda=False, pin=False, bt_dtype=torch.int32, ix_dtype=torch.int32
+    )
+    oneshot_ev = _FakeEvent(ready_on_query=False)
+    orig_new_slot = ring._new_slot
+
+    def _new_slot_with_event():
+        s = orig_new_slot()
+        s.event = oneshot_ev
+        return s
+
+    with (
+        patch.object(ring, "_new_slot", side_effect=_new_slot_with_event),
+        patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=7)),
+    ):
+        with ring.checkout(torch.device("cpu")) as _held:
+            with ring.checkout(torch.device("cpu")) as overflow:
+                overflow.reserve(8, 0)
+                buf = overflow.alloc_bt_1d(4)
+                buf.fill_(1)
+                overflow.submitted = True
+    assert len(ring._retired_oneshot_slots) == 1
+    assert ring._retired_oneshot_slots[0].bt is not None
+    assert ring.allocated_bytes() > 0
+
+    # Still retained while event is in-flight, pruned once event completes.
+    with ring.checkout(torch.device("cpu")):
+        pass
+    assert len(ring._retired_oneshot_slots) == 1
+    oneshot_ev.ready = True
+    with ring.checkout(torch.device("cpu")):
+        pass
+    assert ring._retired_oneshot_slots == []
+
+    # (4) Production byte-preservation fallback (when _dsa_tables_byte_preserving is unset).
+    prod_pool = _DummyPool()
+    prod_md = _make_metadata(cm, prod_pool, max_num_sequences=4, max_cols=8)
+    delattr(prod_md, "_dsa_tables_byte_preserving")
+    bt_s = prod_md.block_table.untyped_storage()
+    ix_s = prod_md.indexer_k_cache_block_offsets.untyped_storage()
+    bt_key = (int(bt_s.data_ptr()), int(bt_s.nbytes()))
+    ix_key = (int(ix_s.data_ptr()), int(ix_s.nbytes()))
+
+    bt_t = prod_md.block_table
+    ix_t = prod_md.indexer_k_cache_block_offsets
+    with patch.object(dsa_metadata, "_has_active_or_registered_sleep_pools", return_value=False):
+        assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=True)[2] is False
+        assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=False)[2] is True
+    with patch.object(dsa_metadata, "_has_active_or_registered_sleep_pools", return_value=True):
+        assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=True)[2] is False
+        assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=False)[2] is False
+        prod_pool._dsa_preserving_storages = {bt_key, ix_key}
+        assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=True)[2] is True
+        assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=False)[2] is True

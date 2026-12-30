@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 import weakref
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, ClassVar, FrozenSet, List, Optional, Protocol, Tuple
@@ -339,6 +340,7 @@ class _DSAStagingRing:
         ]
         self.next_idx: int = 0
         self._orphaned_buffers: list[tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+        self._retired_oneshot_slots: list[_DSAStagingSlot] = []
 
     def _new_slot(self) -> _DSAStagingSlot:
         return _DSAStagingSlot(
@@ -348,11 +350,27 @@ class _DSAStagingRing:
             ix_dtype=self._ix_dtype,
         )
 
+    def _prune_retired_oneshot_slots_locked(self) -> None:
+        if not self._retired_oneshot_slots:
+            return
+        still_busy: list[_DSAStagingSlot] = []
+        for s in self._retired_oneshot_slots:
+            ev = s.event
+            if ev is None:
+                continue
+            try:
+                if not ev.query():
+                    still_busy.append(s)
+            except RuntimeError:
+                pass
+        self._retired_oneshot_slots = still_busy
+
     @contextmanager
     def checkout(self, device: torch.device):
         slot: Optional[_DSAStagingSlot] = None
         slot_idx = -1
         with self._lock:
+            self._prune_retired_oneshot_slots_locked()
             for off in range(self._num_slots):
                 cand_idx = (self.next_idx + off) % self._num_slots
                 cand = self.slots[cand_idx]
@@ -388,21 +406,26 @@ class _DSAStagingRing:
                         fence_exc = exc
                 elif body_exc is not None:
                     orphan = True
-            if orphan:
-                self._orphaned_buffers.append((slot.bt, slot.ix))
-            if slot_idx >= 0:
-                with self._lock:
+            with self._lock:
+                if orphan:
+                    self._orphaned_buffers.append((slot.bt, slot.ix))
+                if slot_idx >= 0:
                     if orphan and self.slots[slot_idx] is slot:
                         self.slots[slot_idx] = self._new_slot()
                     else:
                         slot.in_use = False
+                elif handle.submitted and not orphan and slot.event is not None:
+                    # Keep one-shot pinned buffers alive until their DMA event completes.
+                    slot.in_use = False
+                    self._retired_oneshot_slots.append(slot)
             if fence_exc is not None and body_exc is None:
                 raise fence_exc
 
     def allocated_bytes(self) -> int:
         total = 0
         with self._lock:
-            for s in self.slots:
+            self._prune_retired_oneshot_slots_locked()
+            for s in (*self.slots, *self._retired_oneshot_slots):
                 if s.bt is not None:
                     total += s.bt.numel() * s.bt.element_size()
                 if s.ix is not None:
@@ -412,7 +435,8 @@ class _DSAStagingRing:
     def pinned_bytes(self) -> int:
         total = 0
         with self._lock:
-            for s in self.slots:
+            self._prune_retired_oneshot_slots_locked()
+            for s in (*self.slots, *self._retired_oneshot_slots):
                 if s.bt is not None and s.bt.is_pinned():
                     total += s.bt.numel() * s.bt.element_size()
                 if s.ix is not None and s.ix.is_pinned():
@@ -434,6 +458,17 @@ class _DSAStagingRing:
                 s.bt = None
                 s.ix = None
                 s.used = False
+            for s in self._retired_oneshot_slots:
+                if s.used and s.event is not None and not sys.is_finalizing():
+                    try:
+                        if not s.event.query():
+                            s.event.synchronize()
+                    except RuntimeError:
+                        pass
+                s.bt = None
+                s.ix = None
+                s.used = False
+            self._retired_oneshot_slots.clear()
             self.next_idx = 0
 
 
@@ -2809,6 +2844,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     _STORAGE_WRITER_LOCK: ClassVar[threading.Lock] = threading.Lock()
     _STORAGE_WRITER_REGISTRY: ClassVar[dict] = {}
     _STORAGE_WRITER_FINALIZERS: ClassVar[dict] = {}
+    _PENDING_WRITER_OWNER_RETIREMENTS: ClassVar[deque[tuple[int, object]]] = deque()
 
     @classmethod
     def _detach_shadow_finalizers(cls, shadow: Optional[dict]) -> None:
@@ -2867,24 +2903,51 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 cls._pop_global_ix_bt_shadow(key)
 
     @classmethod
+    def _retire_writer_owner(cls, owner_id: int, token: object) -> None:
+        """Queue an owner ID for lock-free cleanup from a GC finalizer."""
+        cls._PENDING_WRITER_OWNER_RETIREMENTS.append((owner_id, token))
+
+    @classmethod
+    def _remove_writer_owner_locked(cls, owner_id: int) -> None:
+        empty_ptrs = []
+        for sptr, owners in cls._STORAGE_WRITER_REGISTRY.items():
+            owners.pop(owner_id, None)
+            if not owners:
+                empty_ptrs.append(sptr)
+        for sptr in empty_ptrs:
+            cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+
+    @classmethod
+    def _drain_retired_writer_owners_locked(cls) -> None:
+        while True:
+            try:
+                owner_id, token = cls._PENDING_WRITER_OWNER_RETIREMENTS.popleft()
+            except IndexError:
+                return
+            entry = cls._STORAGE_WRITER_FINALIZERS.get(owner_id)
+            if entry is None or entry[0] is not token:
+                continue
+            cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
+            cls._remove_writer_owner_locked(owner_id)
+
+    @classmethod
     def _forget_writer_owner(cls, owner_id: int) -> None:
         with cls._STORAGE_WRITER_LOCK:
-            cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
-            empty_ptrs = []
-            for sptr, owners in cls._STORAGE_WRITER_REGISTRY.items():
-                owners.pop(owner_id, None)
-                if not owners:
-                    empty_ptrs.append(sptr)
-            for sptr in empty_ptrs:
-                cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+            cls._drain_retired_writer_owners_locked()
+            entry = cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
+            if entry is not None:
+                entry[1].detach()
+            cls._remove_writer_owner_locked(owner_id)
 
     @classmethod
     def _forget_writer_storages(cls, storage_ptrs: Optional[set[int]]) -> None:
         with cls._STORAGE_WRITER_LOCK:
+            cls._drain_retired_writer_owners_locked()
             if storage_ptrs is None:
+                cls._PENDING_WRITER_OWNER_RETIREMENTS.clear()
                 cls._STORAGE_WRITER_REGISTRY.clear()
-                for fin in cls._STORAGE_WRITER_FINALIZERS.values():
-                    fin.detach()
+                for entry in cls._STORAGE_WRITER_FINALIZERS.values():
+                    entry[1].detach()
                 cls._STORAGE_WRITER_FINALIZERS.clear()
                 return
             for sptr in storage_ptrs:
@@ -2997,6 +3060,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         bt_sptr, bt_lo, bt_hi = _tensor_byte_range(dev_bt)
         ix_sptr, ix_lo, ix_hi = _tensor_byte_range(dev_ix)
         with cls._STORAGE_WRITER_LOCK:
+            cls._drain_retired_writer_owners_locked()
             for sptr, lo, hi in ((bt_sptr, bt_lo, bt_hi), (ix_sptr, ix_lo, ix_hi)):
                 owners = cls._STORAGE_WRITER_REGISTRY.get(sptr)
                 if not owners:
@@ -3025,6 +3089,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         bt_sptr, bt_lo, bt_hi = _tensor_byte_range(dev_bt)
         ix_sptr, ix_lo, ix_hi = _tensor_byte_range(dev_ix)
         events_to_wait: list[torch.cuda.Event] = []
+        seen_event_ids: set[int] = set()
         other_owners: list[object] = []
         capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         cur_stream = (
@@ -3032,6 +3097,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         cur_stream_handle = int(cur_stream.cuda_stream) if cur_stream is not None else None
         with cls._STORAGE_WRITER_LOCK:
+            cls._drain_retired_writer_owners_locked()
             for sptr, lo, hi in ((bt_sptr, bt_lo, bt_hi), (ix_sptr, ix_lo, ix_hi)):
                 owners = cls._STORAGE_WRITER_REGISTRY.get(sptr)
                 if not owners:
@@ -3050,10 +3116,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                             and cur_stream is not None
                             and o_sh is not None
                             and o_sh != cur_stream_handle
+                            and id(o_ev) not in seen_event_ids
                         ):
+                            seen_event_ids.add(id(o_ev))
                             events_to_wait.append(o_ev)
                     else:
-                        if o_ev is not None and cur_stream is not None:
+                        if (
+                            o_ev is not None
+                            and cur_stream is not None
+                            and id(o_ev) not in seen_event_ids
+                        ):
+                            seen_event_ids.add(id(o_ev))
                             events_to_wait.append(o_ev)
                         other_owners.append(other_obj)
         if cur_stream is not None:
@@ -3088,9 +3161,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             ev.record(stream)
         owner_ref = weakref.ref(owner)
         with cls._STORAGE_WRITER_LOCK:
-            if owner_id not in cls._STORAGE_WRITER_FINALIZERS:
-                cls._STORAGE_WRITER_FINALIZERS[owner_id] = weakref.finalize(
-                    owner, cls._forget_writer_owner, owner_id
+            cls._drain_retired_writer_owners_locked()
+            existing = cls._STORAGE_WRITER_FINALIZERS.get(owner_id)
+            if existing is None or existing[2]() is not owner:
+                if existing is not None:
+                    existing[1].detach()
+                    cls._remove_writer_owner_locked(owner_id)
+                token = object()
+                cls._STORAGE_WRITER_FINALIZERS[owner_id] = (
+                    token,
+                    weakref.finalize(owner, cls._retire_writer_owner, owner_id, token),
+                    owner_ref,
                 )
             for sptr, lo, hi in ((bt_sptr, bt_lo, bt_hi), (ix_sptr, ix_lo, ix_hi)):
                 owners = cls._STORAGE_WRITER_REGISTRY.setdefault(sptr, {})
@@ -3861,7 +3942,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             host_bt.masked_fill_(pad_mask, -1)
             if device_copy.is_open():
                 device_copy.barrier()
-            _async_h2d_copy(dst, host_bt, site=CopySite.DSA_BLOCK_TABLE)
+            # Keep PyTorch host-allocator event tracking active for this local pinned source.
+            _async_h2d_copy(dst, host_bt, site=CopySite.DSA_BLOCK_TABLE, use_runtime_2d=False)
         if dev_bt is not None and dev_ix is not None:
             self._record_writer_access(table_owner, dev_bt, dev_ix)
 
