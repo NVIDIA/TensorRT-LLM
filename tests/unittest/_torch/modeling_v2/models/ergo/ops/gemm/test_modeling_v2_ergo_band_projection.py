@@ -28,12 +28,15 @@ def test_band_projection(
     cell: Cell,
     certifying: Callable[[OpWrapper], None],  # noqa: F811
 ) -> None:
-    certifying(ergo_band_projection)
     spec = cell.spec
     rows, k, n, projection = spec["rows"], spec["k"], spec["n"], spec["projection"]
+    device = torch.device("cuda", torch.cuda.current_device())
+    # Skip before certifying arms the cell: a device with few SMs, such as a partition, has bands too wide.
+    if not BandProjection.fits(device, n):
+        pytest.skip(f"the bands of {n} channels do not fit this device's SMs")
+    certifying(ergo_band_projection)
     captured = spec.get("captured", True)
     pdl = get_env_enable_pdl()
-    device = torch.device("cuda", torch.cuda.current_device())
     plans = {(rows, projection): BandProjection(device, rows, k, n, pdl)}
     rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     x = torch.randn(rows, k, device="cuda", generator=rng).bfloat16()

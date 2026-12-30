@@ -27,10 +27,21 @@ class BandProjection:
                 device
             ) != (10, 3):
                 raise RuntimeError("Prepare band projections on SM103 before capture")
-            ctas = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
-            self.kernel = ErgoPairBandProjectionKernel(rows, k, n, ctas, enable_pdl)
+            self.kernel = ErgoPairBandProjectionKernel(rows, k, n, self._ctas(device), enable_pdl)
             self.launch = compile_projection(self.kernel)
         self.rows, self.k, self.n = rows, k, n
+
+    @staticmethod
+    def _ctas(device: torch.device) -> int:
+        """One CTA per SM of `device`, in whole pairs."""
+        return torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
+
+    @classmethod
+    def fits(cls, device: torch.device, n: int) -> bool:
+        """Whether the bands of `n` output channels fit the SMs of `device`."""
+        from ...kernels.band_projection import fits_bands
+
+        return fits_bands(n, cls._ctas(device))
 
 
 class ErgoBandProjection(OpWrapper):

@@ -38,6 +38,12 @@ RING_BUDGET = 224 * 1024
 TMEM_COLUMNS = 128
 
 
+def fits_bands(n: int, ctas: int) -> bool:
+    """Whether `bands(n, ctas)` covers `n` with bands of at most one MMA tile."""
+    narrow = n // ctas // 8 * 8
+    return n % 8 == 0 and narrow > 0 and narrow + 8 <= TILE_M
+
+
 def bands(n: int, ctas: int) -> tuple[int, int, int]:
     """(narrow width, wide width, narrow count): `ctas` bands of two widths eight apart covering `n`."""
     narrow = n // ctas // 8 * 8
