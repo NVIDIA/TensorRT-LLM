@@ -21,7 +21,8 @@ import socket
 import threading
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
@@ -89,6 +90,20 @@ from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
 from .utils import (append_docstring, exception_handler, logger_debug,
                     set_api_status)
+
+
+@contextmanager
+def _processor_option_errors(
+        options: Mapping[str, Any] | None) -> Iterator[None]:
+    """Classify rejections only while the processor applies request options."""
+    try:
+        yield
+    except Exception as error:
+        # Processors can reject options with model-specific exception types.
+        if not options:
+            raise
+        reason = str(error) or type(error).__name__
+        raise RequestRejectedError(f"mm_processor_kwargs: {reason}") from error
 
 
 def _has_mm_handoff(handoff: Optional[DisaggregatedParams]) -> bool:
@@ -1561,7 +1576,9 @@ class BaseLLM:
                             "worker that encodes it.")
                 input_processor_with_hash = create_input_processor_with_hash(
                     self.input_processor)
-                with nvtx_range_debug("input_processor_with_hash"):
+                with nvtx_range_debug(
+                        "input_processor_with_hash"), _processor_option_errors(
+                            inputs.get("mm_processor_kwargs")):
                     prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
                         inputs, sampling_params)
             elif 'multi_modal_embeddings' in inputs:
@@ -1574,7 +1591,9 @@ class BaseLLM:
                     prompt_token_ids, extra_processed_inputs,
                     cast(BaseMultimodalInputProcessor, self.input_processor))
             else:
-                with nvtx_range_debug("input_processor"):
+                with nvtx_range_debug(
+                        "input_processor"), _processor_option_errors(
+                            inputs.get("mm_processor_kwargs")):
                     prompt_token_ids, extra_processed_inputs = self.input_processor(
                         inputs, sampling_params)
             prompt = inputs.get(

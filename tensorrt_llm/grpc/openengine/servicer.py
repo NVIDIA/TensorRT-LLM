@@ -845,9 +845,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 ):
                     raise
                 except Exception as error:
-                    # HTTP chat treats processor failures with request options as bad input.
-                    if prepared_input.mm_processor_kwargs:
-                        raise ValueError(str(error)) from error
+                    if is_request_rejection(error):
+                        await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+                        return
                     if request_metrics is not None:
                         request_metrics.engine_failed()
                     logger.error(f"OpenEngine request {request_id} could not be prepared: {error}")

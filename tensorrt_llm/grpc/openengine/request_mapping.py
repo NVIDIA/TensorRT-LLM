@@ -28,6 +28,7 @@ from tensorrt_llm.inputs.media_io import (
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, ImageData
 from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
+from tensorrt_llm.llmapi.llm import _processor_option_errors
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
 from .bindings import encoding_pb2, generation_pb2
@@ -620,16 +621,16 @@ def _video_loader_factory(
     )
     options["decoded_memory_reserver"] = budget.reserve
     defaults = (prepared.media_defaults or {}).get("video")
-    # Share the default loader. Request metadata can give each video its own frame plan.
+    # Share the default loader. Options can give each clip its own video_metadata record.
     loaders = {}
     video_io = None
-    for index, (_, handler) in enumerate(prepared.media):
-        if handler.name != "video":
-            continue
+    video_indices = (i for i, (_, handler) in enumerate(prepared.media) if handler.name == "video")
+    for clip, index in enumerate(video_indices):
         if video_io is None or prepared.mm_processor_kwargs:
-            selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
-                getattr(llm, "input_processor", None), prepared.mm_processor_kwargs, len(loaders)
-            )
+            with _processor_option_errors(prepared.mm_processor_kwargs):
+                selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
+                    getattr(llm, "input_processor", None), prepared.mm_processor_kwargs, clip
+                )
             runtime = options if selector is None else {**options, "select_video_frames": selector}
             video_io = _media_io_for_model(llm, "video", VideoMediaIO, runtime, defaults)
         loaders[index] = video_io
@@ -740,7 +741,7 @@ def _prepare_input_from_request(
     media_capabilities: MediaCapabilities | None = None,
     media_defaults: dict[str, dict[str, Any]] | None = None,
 ) -> _PreparedInput:
-    """Validate request media without starting any fetch or decode work."""
+    """Parse request options and validate media before fetching or decoding it."""
     media_kwargs = None
     mm_processor_kwargs = None
     if isinstance(request, generation_pb2.GenerateRequest) and not request.kv.HasField("session"):
@@ -890,7 +891,7 @@ def _validate_media_placeholders(
 
 
 async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict[str, Any]:
-    """Fetch and decode media from an already validated request plan."""
+    """Attach processor options and load media from the validated request plan."""
     if not prepared.media and not prepared.mm_processor_kwargs:
         return prepared.inputs
     mapped: dict[str, Any] = (

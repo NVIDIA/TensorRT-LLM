@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 import torch
-from huggingface_hub.errors import StrictDataclassFieldValidationError
 
 grpc = pytest.importorskip(
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.67.1,<2")'
@@ -54,9 +53,15 @@ from tensorrt_llm.inputs.registry import (  # noqa: E402
     DefaultInputProcessor,
     create_input_processor_with_hash,
 )
-from tensorrt_llm.llmapi.llm import PreprocessedInputs  # noqa: E402
+from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _stub_image_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        media_io.ImageMediaIO, "async_load_bytes", AsyncMock(return_value=np.zeros((1, 1, 3)))
+    )
 
 
 def _ignore_synthetic_decoded_size(monkeypatch) -> None:
@@ -1344,7 +1349,7 @@ async def test_processor_options_without_media(
 @pytest.mark.asyncio
 async def test_processor_options_require_json_object_text() -> None:
     request = generation_pb2.GenerateRequest(prompt="hello")
-    for value in (None, 1, [], {}, "{", "[]", "false"):
+    for value in (None, 1, [], {}, "{", "[]", "false", "[" * 100_000):
         request.extra.update({"mm_processor_kwargs": value})
         with pytest.raises(
             ValueError, match="mm_processor_kwargs.*a JSON object encoded as a string"
@@ -1483,7 +1488,9 @@ async def test_video_byte_limit_applies_to_selected_frames(image_video_llm, monk
 
 
 @pytest.mark.asyncio
-async def test_processor_options_select_frames_per_clip(image_video_llm, monkeypatch) -> None:
+async def test_processor_options_select_frames_per_clip(
+    image_video_llm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from tensorrt_llm.inputs.video import VideoFrameSampler
 
     sampler = VideoFrameSampler()
@@ -1497,16 +1504,25 @@ async def test_processor_options_select_frames_per_clip(image_video_llm, monkeyp
         sampler, "select", lambda _, spec, source, cap: [int(source.fps)] * spec.num_frames
     )
 
-    async def load(loader, data):
+    async def load(loader: media_io.VideoMediaIO, data: bytes) -> list[int]:
+        assert loader._select_video_frames is not None
         return loader._select_video_frames(10, 1, 4)
 
     monkeypatch.setattr(media_io.VideoMediaIO, "async_load_bytes", load)
+    _stub_image_decode(monkeypatch)
     options = {"videos_kwargs": {"num_frames": 2}, "video_metadata": [{"fps": 3}, {"fps": 5}]}
-    request = generation_pb2.GenerateRequest(prompt="<video_1><video_2>")
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(
+        request_id="mixed", model="test", prompt="<image_1><video_1><video_2>"
+    )
     request.extra.update({"mm_processor_kwargs": json.dumps(options)})
+    request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
     for _ in range(2):
         request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
-    mapped = await request_mapping._input_from_request(request, image_video_llm)
+    async for _ in server.Generate(request, FakeServicerContext()):
+        pass
+    mapped = llm.generate_kwargs["inputs"]
     assert mapped["multi_modal_data"]["video"] == [[3, 3], [5, 5]]
     assert mapped["mm_processor_kwargs"] == options
 
@@ -1799,7 +1815,7 @@ async def test_image_sources_share_the_digest_of_python_input(image_llm, monkeyp
     def digests(inputs):
         return process(inputs, None)[1]["multimodal_input"].multimodal_hashes
 
-    async def served(extra=None, **source):
+    async def served(extra: dict[str, str] | None = None, **source: str | bytes) -> list[list[int]]:
         item = generation_pb2.MediaItem(
             modality=generation_pb2.MODALITY_IMAGE, uuid="item", **source
         )
@@ -2610,38 +2626,20 @@ async def test_media_preprocessing_is_offloaded_and_abort_aware(
         (ValueError("invalid processor input"), grpc.StatusCode.INVALID_ARGUMENT, None),
         (TypeError("processor contract changed"), grpc.StatusCode.INTERNAL, None),
         (RuntimeError("processor failed"), grpc.StatusCode.INTERNAL, None),
-        (
-            StrictDataclassFieldValidationError("max_pixels", TypeError("expected int")),
-            grpc.StatusCode.INVALID_ARGUMENT,
-            {"max_pixels": "big"},
-        ),
-        (TypeError("expected a mapping"), grpc.StatusCode.INVALID_ARGUMENT, {"images_kwargs": "x"}),
-        (
-            ZeroDivisionError(),
-            grpc.StatusCode.INVALID_ARGUMENT,
-            {"images_kwargs": {"patch_size": 0}},
-        ),
+        (RuntimeError("worker failed"), grpc.StatusCode.INTERNAL, {"max_pixels": 4096}),
     ],
 )
 async def test_preprocessing_errors_are_classified(
-    image_llm, monkeypatch, error, expected_code, options
+    image_llm: tuple[SimpleNamespace, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    expected_code: grpc.StatusCode,
+    options: dict[str, int] | None,
 ) -> None:
     capability_llm, _ = image_llm
     llm = _ImageLlm(capability_llm.input_processor, capability_llm._hf_model_config)
-
-    class _ImageIo(_ImageLoader):
-        @classmethod
-        def create(cls, defaults, runtime):
-            return cls()
-
-        async def async_load_bytes(self, data):
-            return np.zeros((1, 1, 3), dtype=np.uint8)
-
-    def preprocess(*args):
-        raise error
-
-    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
-    monkeypatch.setattr(llm, "preprocess", preprocess)
+    _stub_image_decode(monkeypatch)
+    monkeypatch.setattr(llm, "preprocess", Mock(side_effect=error))
     outcomes = []
     metrics = SimpleNamespace(record_outcome=lambda *args: outcomes.append(args))
     servicer = OpenEngineInferenceServicer(llm, model="image-model", metrics=metrics)
@@ -2668,6 +2666,43 @@ async def test_preprocessing_errors_are_classified(
     assert outcomes == [("aggregated", expected_outcome)]
     assert llm.generate_kwargs is None
     assert servicer.active_request_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_image", [False, True])
+async def test_processor_option_rejection(
+    image_video_llm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, with_image: bool
+) -> None:
+    from functools import partial
+
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    processor = Mock(side_effect=ZeroDivisionError())
+    monkeypatch.setattr(llm.input_processor, "call_with_text_prompt", processor)
+    model = Mock(spec=BaseLLM, input_processor=llm.input_processor)
+    model.args = SimpleNamespace(disable_mm_encoder=False)
+    model._copy_prompt_inputs.side_effect = BaseLLM._copy_prompt_inputs
+    monkeypatch.setattr(llm, "preprocess", partial(BaseLLM._preprocess, model))
+    outcomes = []
+    metrics = SimpleNamespace(record_outcome=lambda *args: outcomes.append(args))
+    server = OpenEngineInferenceServicer(llm, "test", metrics=metrics)
+    request = generation_pb2.GenerateRequest(
+        request_id="invalid",
+        model="test",
+        prompt="<image_1>" if with_image else "hello",
+        extra={"mm_processor_kwargs": '{"patch_size": 0}'},
+    )
+    if with_image:
+        _stub_image_decode(monkeypatch)
+        request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        async for _ in server.Generate(request, context):
+            pass
+    processor.assert_called_once()
+    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "ZeroDivisionError" in context.abort_details
+    assert outcomes == [("aggregated", "rejected")]
+    assert llm.generate_kwargs is None
 
 
 @pytest.mark.asyncio

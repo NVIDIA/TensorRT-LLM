@@ -1253,7 +1253,9 @@ def test_cli_passes_media_defaults_to_openengine(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("with_options", [False, True])
-def test_cli_warns_once_for_unused_smg_media_options(monkeypatch, tmp_path, with_options) -> None:
+def test_cli_warns_once_for_unused_smg_media_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_options: bool
+) -> None:
     from click.testing import CliRunner
 
     import tensorrt_llm.commands.serve as serve_mod
