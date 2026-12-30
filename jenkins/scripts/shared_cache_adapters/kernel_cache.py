@@ -67,21 +67,27 @@ def runtime():
 
 def pools(module, root: Path, local: Path) -> dict:
     """Return compatibility and local directories keyed by sub-cache name."""
+    # Do not take ownership of a per-worker or explicitly configured cache.
+    if os.environ.get("TRTLLM_LOCAL_CACHE_DIR") or os.environ.get("TRITON_CACHE_DIR") not in (
+        None,
+        "",
+        str(local / "triton"),
+    ):
+        return {}
     if module:
         versions = module.node_versions()
         if not versions:
             return {}
+        # Use the runtime's compatibility key, but keep CI archives outside its CAS layout.
+        # Triton keys individual kernels by source, compiler options and target.
         sources = module.source_digests()
-        dirs = module.cache_dirs(local, sources)
-        return {
-            kind.cache.subdir: (kind.path.relative_to(root / module.LAYOUT), dirs[name], kind.cache)
-            for name, kind in module.unit_types(root, versions, sources).items()
-            if "none" not in kind.key.values()
-            and os.environ.get(name, str(dirs[name])) == str(dirs[name])
-        }
-    # The base image can run Triton without the optional unified kernel runtime.
-    if os.environ.get("TRITON_CACHE_DIR", str(local / "triton")) != str(local / "triton"):
-        return {}
+        dirs = module.cache_dirs(local, sources, module.nvcc_digest(os.environ))
+        kind = module.unit_types(root, versions, sources).get("TRITON_CACHE_DIR")
+        if kind is None or "none" in kind.key.values():
+            return {}
+        rel = kind.path.relative_to(root / module.LAYOUT)
+        return {"triton": (rel, dirs[kind.cache.env], kind.cache)}
+    # Images without the optional runtime use the same Triton pool key.
     cuda = (
         os.environ.get("CUDA_VERSION")
         or json.loads(Path("/usr/local/cuda/version.json").read_text())["cuda"]["version"]
@@ -107,7 +113,7 @@ def check_path(path: Path, root: Path) -> None:
 def unit(module, cache, name: str) -> str:
     if cache:
         return module.unit_key(cache, Path(name))
-    return name.split("/")[0]
+    return name.split("/")[0] + "/"
 
 
 def unpack(pool, record, dest, module, cache, policy):
@@ -159,7 +165,8 @@ def load(root: Path, local: Path, app: dict, module) -> dict:
     local.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=local.parent) as work:
         stage = Path(work)
-        for name, (rel, directory, cache) in pools(module, root, stage).items():
+        for name, (rel, runtime_dir, cache) in pools(module, root, local).items():
+            directory = stage / runtime_dir.relative_to(local)
             policy = app["sub_caches"][name]
             pool = root / rel
             if not policy["enabled"]:
@@ -205,8 +212,6 @@ def load(root: Path, local: Path, app: dict, module) -> dict:
         if not loaded:
             return {"state": "cold"}
         count = sum(len(x["files"]) for x in loaded.values())
-        if count and module:
-            module.settle_ninja_sources()
         (stage / READY).write_text(json.dumps(loaded))
         stage.rename(local)
     return {"state": "warm" if count else "cold", "files": count}
@@ -281,17 +286,25 @@ def triton_units(directory: Path) -> dict:
             continue
         try:
             children = json.loads(group.read_text())["child_paths"]
-        except (KeyError, ValueError, OSError):
+        except (KeyError, TypeError, ValueError, OSError):
             continue
-        if not isinstance(children, dict) or not children:
+        if not isinstance(children, (dict, list)) or not children:
             continue
         names = [group.name, *children]
         if any(
-            Path(f).name != f or f in ("", "..") or f.endswith((".tmp", ".lock", ".partial"))
+            not isinstance(f, str)
+            or not f
+            or "\x00" in f
+            or Path(f).name != f
+            or f in (".", "..")
+            or f.endswith((".tmp", ".lock", ".partial"))
             for f in names
         ):
             continue
-        if any(path != str(group.parent / filename) for filename, path in children.items()):
+        # Older Triton versions persist absolute paths. Newer versions store just names.
+        if isinstance(children, dict) and any(
+            path != str(group.parent / filename) for filename, path in children.items()
+        ):
             continue
         files = {str(Path(group.parent.name) / n): group.parent / n for n in names}
         if all(p.resolve() == p and p.is_file() for p in files.values()):
@@ -304,7 +317,6 @@ def inspect_local(root, local, app, module, identity=None):
     marker = local / READY
     check_path(marker, local)
     loaded = json.loads(marker.read_text())
-    available = module.collect_units(local, module.source_digests()) if module and identity else {}
     result = {}
     for name, (rel, directory, cache) in pools(module, root, local).items():
         if (
@@ -317,15 +329,19 @@ def inspect_local(root, local, app, module, identity=None):
             continue
         old = loaded[name]["files"]
         used = [
-            sha
-            for f, sha in old.items()
+            f
+            for f in old
             if not Path(f).is_absolute()
             and ".." not in Path(f).parts
             and (directory / f).resolve() == directory / f
             and (directory / f).is_file()
             and (directory / f).stat().st_atime_ns > (directory / f).stat().st_mtime_ns
         ]
-        result[name] = {"loaded": len(old), "observed_reads": len(used)}
+        result[name] = {
+            "loaded": len(old),
+            "observed_reads": len(used),
+            "observed_units": len({unit(module, cache, f) for f in used}),
+        }
         if not identity:
             if os.environ.get("jobWorkspace"):
                 output = (
@@ -333,10 +349,12 @@ def inspect_local(root, local, app, module, identity=None):
                     / f"cache_usage_{os.environ['SLURM_JOB_ID']}_{os.environ['SLURM_NODEID']}_{name}.json"
                 )
                 output.write_text(
-                    json.dumps({"loaded": list(old.values()), "observed_reads": used})
+                    json.dumps(
+                        {"loaded": list(old.values()), "observed_reads": [old[f] for f in used]}
+                    )
                 )
             continue
-        units = triton_units(directory) if name == "triton" else available.get(cache.env, {})
+        units = triton_units(directory)
         files = {}
         for group in units.values():
             if any(item in old for item in group):
@@ -371,7 +389,10 @@ def main() -> None:
     operation = args.operation
     start = time.time_ns() // 1000000
     if operation == "store":
-        if not os.statvfs(LOCAL.parent).f_flag & os.ST_RDONLY or os.statvfs(ROOT).f_flag & os.ST_RDONLY:
+        if (
+            not os.statvfs(LOCAL.parent).f_flag & os.ST_RDONLY
+            or os.statvfs(ROOT).f_flag & os.ST_RDONLY
+        ):
             raise ValueError("Expected read-only local inputs and a writable shared cache")
     module = runtime()
     if operation == "load":

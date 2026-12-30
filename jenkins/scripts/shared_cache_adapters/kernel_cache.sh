@@ -15,7 +15,7 @@
 # limitations under the License.
 
 # Sourced by each test rank after the load barrier.
-export TRTLLM_KERNEL_CACHE_DIR="$1"
-if [[ -z "${TRITON_CACHE_DIR:-}" ]]; then
+# The pilot manages only Triton. Leave other runtimes and per-worker caches alone.
+if [[ -z "${TRITON_CACHE_DIR:-}" && -z "${TRTLLM_LOCAL_CACHE_DIR:-}" ]]; then
     export TRITON_CACHE_DIR="$1/triton"
 fi

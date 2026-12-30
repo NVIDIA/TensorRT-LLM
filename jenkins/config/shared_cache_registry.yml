@@ -21,3 +21,15 @@ apps:
     sub_caches:
       - name: triton
         enabled: true
+      - name: inductor
+        enabled: false
+      - name: flashinfer
+        enabled: false
+      - name: trtllm_cute_dsl
+        enabled: false
+      - name: cuda
+        enabled: false
+      - name: trtllm_gen
+        enabled: false
+      - name: deep_gemm
+        enabled: false

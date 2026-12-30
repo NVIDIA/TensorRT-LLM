@@ -20,6 +20,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -46,15 +47,16 @@ def resolve(**overrides) -> dict:
 
 @pytest.mark.parametrize("build", ["", "123"])
 def test_read_only_mount_and_switches(build: str) -> None:
-    result = resolve(post_merge_build_number=build, disabled_apps="kernel_cache.triton")
+    result = resolve(post_merge_build_number=build)
     [entry] = result["apps"]
     assert entry["name"] == "kernel_cache" and "writer" not in entry
     app = json.loads(base64.b64decode(entry["policy"]))["app"]
-    assert not app["sub_caches"]["triton"]["enabled"]
+    assert [k for k, v in app["sub_caches"].items() if v["enabled"]] == ["triton"]
     assert app["sub_caches"]["flashinfer"]["owner"] == app["owner"]
     for args in (
         {"disable_shared_cache": "1"},
         {"disabled_apps": "kernel_cache"},
+        {"disabled_apps": "kernel_cache.triton"},
         {"cluster_name": "other"},
         {"resource": "cpu"},
         {"stage_name": "GB300-PerfSanity"},
@@ -91,7 +93,6 @@ def test_invalid_policy(tmp_path: Path, bad: dict) -> None:
 
 def test_stage_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(registry.ADAPTERS, "assets", ())
-    monkeypatch.setitem(registry.ADAPTERS, "kernel_cache", ("triton",))
     app = yaml.safe_load(Path(registry.DEFAULT_REGISTRY_FILE).read_text())["apps"][0]
     app["sub_caches"][0]["stages"] = {"include": ["*PyTorch*"], "exclude": ["*Ray*"]}
     other = dict(app, name="assets", stages={}, sub_caches=[])
@@ -179,16 +180,39 @@ def test_writer_rejects_writable_input(tmp_path: Path, monkeypatch: pytest.Monke
         adapter.main()
 
 
+def test_triton_group_validation(tmp_path: Path) -> None:
+    unit = tmp_path.resolve() / "hash"
+    unit.mkdir()
+    group = unit / "__grp__kernel.json"
+    (unit / "kernel.cubin").touch()
+    for children in (["missing"], ["../outside"], {"kernel.cubin": "/stale/kernel.cubin"}):
+        group.write_text(json.dumps({"child_paths": children}))
+        assert not adapter.triton_units(unit.parent)
+    group.write_text(json.dumps({"child_paths": ["kernel.cubin"]}))
+    assert len(adapter.triton_units(unit.parent)["hash"]) == 2
+
+
 def test_bundle_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = registry.load_and_validate_registry()["apps"][0]
     root = tmp_path.resolve() / "store"
     root.mkdir()
+    monkeypatch.delenv("TRTLLM_LOCAL_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    env = "TRITON_CACHE_DIR"
+    cache = SimpleNamespace(env=env)
     rel = Path("sm100-abi/triton/key")
-    monkeypatch.setattr(
-        adapter, "pools", lambda module, root, local: {"triton": (rel, local / "triton", None)}
+    kind = SimpleNamespace(cache=cache, key={"triton": "3.9"}, path=root / "layout-2" / rel)
+    runtime = SimpleNamespace(
+        unit_key=lambda cache, relative: relative.parts[0] + "/",
+        LAYOUT="layout-2",
+        node_versions=lambda: {"nvcc": "none"},
+        source_digests=dict,
+        nvcc_digest=lambda environ: "none",
+        cache_dirs=lambda root, sources, nvcc: {env: root / "triton"},
+        unit_types=lambda root, versions, sources: {env: kind},
     )
     first = root.parent / "first"
-    assert adapter.load(root, first, app, None)["state"] == "cold"
+    assert adapter.load(root, first, app, runtime)["state"] == "cold"
     unit = first / "triton" / "hash"
     unit.mkdir(parents=True)
     (unit / "__grp__kernel.json").write_text(
@@ -196,16 +220,20 @@ def test_bundle_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     )
     (unit / "kernel.so").write_bytes(b"jit")
     (unit / "kernel.lock").touch()
-    result = adapter.inspect_local(root, first, app, None, "101_A_1_0")
+    result = adapter.inspect_local(root, first, app, runtime, "101_A_1_0")
     assert result["triton"]["published"] == 2
     second = root.parent / "second"
-    assert adapter.load(root, second, app, None)["state"] == "warm"
+    assert adapter.load(root, second, app, runtime)["state"] == "warm"
     assert (second / "triton/hash/kernel.so").read_bytes() == b"jit"
     assert not (second / "triton/hash/kernel.lock").exists()
-    assert "published" not in adapter.inspect_local(root, second, app, None, "102_B_2_0")["triton"]
+    assert (
+        "published" not in adapter.inspect_local(root, second, app, runtime, "102_B_2_0")["triton"]
+    )
     quarantine = root / rel / "quarantine"
     quarantine.mkdir()
     (quarantine / hashlib.sha256(b"jit").hexdigest()).touch()
-    assert adapter.load(root, root.parent / "third", app, None)["state"] == "cold"
+    assert adapter.load(root, root.parent / "third", app, runtime)["state"] == "cold"
     next((root / rel).glob("*.tar.zst")).write_bytes(b"invalid")
-    assert adapter.load(root, root.parent / "fourth", app, None)["state"] == "cold"
+    assert adapter.load(root, root.parent / "fourth", app, runtime)["state"] == "cold"
+    monkeypatch.setenv(env, "/custom/triton")
+    assert not adapter.pools(runtime, root, first)
