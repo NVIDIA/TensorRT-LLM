@@ -12,6 +12,7 @@ The default widths are representative per-rank output widths.
 import argparse
 import os
 import statistics
+import sys
 
 import torch
 import torch.distributed as dist
@@ -126,7 +127,11 @@ def main():
 
             reference, actual = independent(), shared()
             equal = torch.tensor(
-                int(all(torch.equal(a, b) for a, b in zip(actual, reference))), device=device
+                int(
+                    len(actual) == len(reference) == len(weights)
+                    and all(torch.equal(a, b) for a, b in zip(actual, reference))
+                ),
+                device=device,
             )
             dist.all_reduce(equal, op=dist.ReduceOp.MIN)
             if not equal.item():
@@ -135,8 +140,20 @@ def main():
             if rank == 0:
                 print(f"{rows},{plan.local_rows},{a:.3f},{b:.3f},{a / b:.3f},3,1", flush=True)
     finally:
-        state.close()
-        dist.destroy_process_group()
+        original_error = sys.exception()
+        cleanup_error = None
+        for cleanup in (state.close, dist.destroy_process_group):
+            try:
+                cleanup()
+            except BaseException as exc:
+                if original_error is not None:
+                    original_error.add_note(f"Cleanup failed: {exc!r}")
+                elif cleanup_error is None:
+                    cleanup_error = exc
+                else:
+                    cleanup_error.add_note(f"Cleanup failed: {exc!r}")
+        if original_error is None and cleanup_error is not None:
+            raise cleanup_error
 
 
 if __name__ == "__main__":

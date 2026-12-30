@@ -16,6 +16,7 @@ staging bytes. Repeat on each target topology before lowering the conservative c
 import argparse
 import os
 import statistics
+import sys
 
 import torch
 import torch.distributed as dist
@@ -79,6 +80,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--bias", action="store_true")
     parser.add_argument(
+        "--native-waits",
+        action="store_true",
+        help="Use individual native waits in the copy-engine comparison.",
+    )
+    parser.add_argument(
         "--chunk-rows",
         type=int,
         default=rs.CHUNK_ROWS,
@@ -114,13 +120,17 @@ def main():
             torch.full((args.n,), 0.25, device="cuda", dtype=torch.bfloat16) if args.bias else None
         )
         state.note_row_consumer(args.k_local, args.n)
-        state.prepare(TokenShardPlan.build(1, rs.CHUNK_ROWS * tp, tp, rank))
+        state.prepare(TokenShardPlan.build(1, max(args.rows), tp, rank))
         if not state.effective:
             raise RuntimeError(state.reason)
+        assert state.ce is not None
+        if args.native_waits:
+            state.ce._fused_waits = False
         if rank == 0:
             print(
                 f"# gpu={torch.cuda.get_device_name()} torch={torch.__version__} tp={tp} "
-                f"K_local={args.k_local} N={args.n} bias={args.bias} chunk_rows={rs.CHUNK_ROWS}",
+                f"K_local={args.k_local} N={args.n} bias={args.bias} chunk_rows={rs.CHUNK_ROWS} "
+                f"fused_waits={state.ce.fused_waits}",
                 flush=True,
             )
             print(
@@ -166,8 +176,20 @@ def main():
                     flush=True,
                 )
     finally:
-        state.close()
-        dist.destroy_process_group()
+        original_error = sys.exception()
+        cleanup_error = None
+        for cleanup in (state.close, dist.destroy_process_group):
+            try:
+                cleanup()
+            except BaseException as exc:
+                if original_error is not None:
+                    original_error.add_note(f"Cleanup failed: {exc!r}")
+                elif cleanup_error is None:
+                    cleanup_error = exc
+                else:
+                    cleanup_error.add_note(f"Cleanup failed: {exc!r}")
+        if original_error is None and cleanup_error is not None:
+            raise cleanup_error
 
 
 if __name__ == "__main__":
