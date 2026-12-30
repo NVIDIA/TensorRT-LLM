@@ -2,16 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import load_file
 
 # Importing models applies every family's pipeline registration.
 from tensorrt_llm._torch.visual_gen import models  # noqa: F401
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.magi2.preview.pipeline import (
     Magi2PreviewPipeline,
+    _scheduler,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline
 from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -61,15 +65,40 @@ def test_unsupported_options_fail_before_the_weights_load(checkpoint, option, na
         Magi2PreviewPipeline(config)
 
 
-def test_video_and_audio_have_their_own_guidance() -> None:
-    def transformer(video, audio, text, *_):
-        return video + text, audio + text
+def _toy_transformer(video, audio, text, timestep, *_):
+    """A smooth flow that depends on all that the denoising loop controls."""
+    audio_flow = torch.sin(0.3 * audio - text + timestep)
+    return torch.cos(0.3 * video + text + 2 * timestep + audio.mean()), audio_flow
 
-    pipeline = SimpleNamespace(branches=[0, 1], cfg_group=None, transformer=transformer)
-    video, audio = torch.zeros(2, 1, 1, 1), torch.zeros(3, 2)
-    texts = [torch.tensor(2.0), torch.tensor(1.0)]
-    video_flow, audio_flow = Magi2PreviewPipeline._predict_flow(
-        pipeline, video, audio, texts, torch.tensor(0.5), 5.0, None, None
+
+def test_denoising_matches_the_official_sampler() -> None:
+    """Noise, noise levels, guidance and solver over 100 steps, with a toy in place of the model."""
+    pipeline = SimpleNamespace(
+        device=torch.device("cpu"),
+        config=SimpleNamespace(video_channels=4, audio_channels=2),
+        scheduler=_scheduler(),
+        audio_scheduler=_scheduler(),
+        transformer=_toy_transformer,
+        branches=[0, 1],
+        cfg_group=None,
+        validate_resolution=lambda *_: None,
+        validate_parallel_vae_resolution=lambda *_: None,
+        _encode_text=lambda prompt: (torch.tensor(float(prompt)), None),
+        _profile_denoise_steps=enumerate,
+        _release_workspaces=lambda: None,
+        decode_latents=lambda latents, _: latents,
+        _decode=None,
     )
-    assert torch.equal(video_flow, torch.full_like(video, 6.0))
-    assert torch.equal(audio_flow, torch.full_like(audio, 8.0))
+    pipeline._predict_flow = partial(Magi2PreviewPipeline._predict_flow, pipeline)
+    output = Magi2PreviewPipeline.forward(
+        pipeline,
+        "0.5",
+        negative_prompt="0.2",
+        height=16,
+        width=32,
+        num_frames=125,
+        num_inference_steps=100,
+        seed=42,
+    )
+    official = load_file(Path(__file__).parents[1] / "official_outputs.safetensors")
+    torch.testing.assert_close(output.video, official["denoised"], rtol=0, atol=2e-5)

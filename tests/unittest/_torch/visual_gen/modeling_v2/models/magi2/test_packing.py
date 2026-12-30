@@ -1,9 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+
 import pytest
 import torch
+from safetensors.torch import load_file
 
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.magi2.components.transformer import (
+    rope_tables,
+    time_embedding,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.magi2.packing import (
     TokenLayout,
     patchify_video,
@@ -51,6 +58,20 @@ def test_positions_and_noise_flags_follow_the_token_order(layout) -> None:
         assert mark.tolist() == [[frames + 2, -1.5, -2.0]]
     for expected, flags in zip((True, False, True, False, False), noisy.split(layout.segments)):
         assert (flags == expected).all()
+
+
+@pytest.mark.parametrize(
+    "name, text, image", [("image", 31, (4, 6)), ("text", 1, None), ("empty", 0, None)]
+)
+def test_rope_and_time_rows_match_the_official_code(name, text, image) -> None:
+    official = load_file(Path(__file__).with_name("official_outputs.safetensors"))
+    layout = TokenLayout(video=(4, 4, 6), audio=26, text=text, image=image)
+    device = torch.device("cpu")
+    cos, sin = rope_tables(layout.positions(device), head_dim=128)
+    rope = torch.cat([sin, cos], dim=1)[:, ::5]
+    times = time_embedding(torch.tensor([0.0, 0.7]), 8)[layout.is_noisy(device).long()]
+    torch.testing.assert_close(rope, official[f"rope.{name}"], rtol=0, atol=1e-5)
+    torch.testing.assert_close(times, official[f"times.{name}"], rtol=0, atol=1e-4)
 
 
 def test_patchify_round_trip() -> None:

@@ -35,8 +35,8 @@ Ulysses splits the tokens and the attention heads, and also the 12 expert heads.
 ## Numerics to keep
 
 - The Sinkhorn epsilon stays at 1e-30. In some layers the entries that decide the result are near 1e-22, and the kernel adds the epsilon to every entry. With 1e-12 the output is wrong.
-- The VAE encoder stays in FP32. A BF16 first frame moves the video visibly away from the official result.
-- Rounding differences between two attention backends grow over the denoising steps. Compare single transformer calls for parity, and full videos only at the default 100 steps: with few steps the model produces black frames.
+- The VAE encoder stays in FP32, as in the official code.
+- Rounding changes which experts a token uses, and the differences grow over the denoising steps. For parity, compare single transformer calls or one-step videos. A video at the default 100 steps only shows whether the output is clearly broken.
 
 ## Not supported
 

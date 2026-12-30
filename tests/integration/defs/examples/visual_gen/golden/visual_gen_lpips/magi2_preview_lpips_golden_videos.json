@@ -3,17 +3,25 @@
   "model_revision": "2dea51b64db47ee5b4402d36fd90829a0c58913b",
   "source": "Latents denoised with the official code (github.com/SandAI-org/MAGI-2-preview, Apache-2.0) and decoded with Diffusers AutoencoderKLWan (Wan 2.2 TI2V-5B VAE) in FP32",
   "source_commit": "f68a0f9bbccbea56e0177a9bd912abc3b18ffe61",
-  "source_changes": "The Hopper-only FlashAttention-3 kernel of the official code was replaced with FlashAttention-2, which computes the same softmax attention and log-sum-exp",
+  "source_changes": "The Hopper-only FlashAttention-3 kernel of the official code was replaced with FlashAttention-2, which computes the same softmax attention and log-sum-exp. The attention-sink correction of its MagiAttention package was replaced with the same formula",
   "clips": [
+    {
+      "video": "magi2_preview_t2v_one_step_lpips_golden_video.mp4",
+      "image": null,
+      "sha256": "19cde21383b016fc3ba2797c084f6f4df1326df626e4f196738a51f9efceb94d",
+      "num_inference_steps": 1
+    },
+    {
+      "video": "magi2_preview_i2v_one_step_lpips_golden_video.mp4",
+      "image": "magi2_preview_i2v_lpips_input.jpeg",
+      "sha256": "73bd1c691a7e44eecace6e4dbd59d444f5dd86edcdac9300139f7618e0583dbe",
+      "num_inference_steps": 1
+    },
     {
       "video": "magi2_preview_t2v_lpips_golden_video.mp4",
       "image": null,
-      "sha256": "e7439aba24030229ee0de0d4992d3b847bcb31c113aef18eeaf4a9e806039780"
-    },
-    {
-      "video": "magi2_preview_i2v_lpips_golden_video.mp4",
-      "image": "magi2_preview_i2v_lpips_input.jpeg",
-      "sha256": "9e2a24ad71f75d6eacabb6e98d7e248851cdac3f27bffd101d3bd6da9ff12e4b"
+      "sha256": "e7439aba24030229ee0de0d4992d3b847bcb31c113aef18eeaf4a9e806039780",
+      "num_inference_steps": 100
     }
   ],
   "prompt_source": "assets/sample_000.txt of the official repository; the I2V input is assets/sample_000.jpeg",
@@ -22,7 +30,6 @@
   "width": 448,
   "num_frames": 125,
   "frame_rate": 12.5,
-  "num_inference_steps": 100,
   "seed": 42,
   "lpips_net": "alex",
   "gpu": "NVIDIA B200",

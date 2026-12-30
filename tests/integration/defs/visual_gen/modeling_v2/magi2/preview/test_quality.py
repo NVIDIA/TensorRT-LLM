@@ -22,11 +22,11 @@ from tensorrt_llm.visual_gen.params import MediaRef
 
 _CONFIG = Path(REPO_ROOT) / "examples/visual_gen/configs/magi2-preview-bf16-4gpu.yaml"
 _GOLDEN = Path(VISUAL_GEN_LPIPS_GOLDEN_DIR) / "magi2_preview_lpips_golden_videos.json"
-# Rounding differences grow along the clip. They score up to 0.19 over all frames, but about 0.05 to
-# 0.08 over the first 25, where another seed scores 0.34. Shorter schedules do not work: up to 20
-# steps the official clips are dark and nearly empty.
-_LPIPS_THRESHOLD = 0.10
-_SCORED_FRAMES = 25
+# LPIPS limits by number of denoising steps. After one step, correct code scores up to 0.04, but
+# 5 % more guidance, shifted time positions or one expert fewer score at least 0.06 on one of the
+# clips. Missing attention sinks stay below the limit; the unit tests catch them. Over 100 steps,
+# rounding alone reaches 0.2, so that limit only catches clearly broken videos.
+_MAX_LPIPS = {1: 0.05, 100: 0.30}
 
 
 @pytest.mark.usefixtures("_visual_gen_deps")
@@ -48,7 +48,7 @@ def test_magi2_preview_lpips_against_official_golden(tmp_path: Path) -> None:
                 height=golden["height"],
                 width=golden["width"],
                 num_frames=golden["num_frames"],
-                num_inference_steps=golden["num_inference_steps"],
+                num_inference_steps=clip["num_inference_steps"],
                 seed=golden["seed"],
             )
             if clip["image"]:
@@ -59,12 +59,11 @@ def test_magi2_preview_lpips_against_official_golden(tmp_path: Path) -> None:
             output = engine.generate(inputs=golden["prompt"], params=params)
             assert output.video.shape[-4:] == shape
             generated = tmp_path / clip["video"]
-            scored = output.video[..., :_SCORED_FRAMES, :, :, :]
-            _save_lpips_video_mp4(scored, str(generated), frame_rate=golden["frame_rate"])
-            scores[clip["video"]] = _run_lpips_eval(
+            _save_lpips_video_mp4(output.video, str(generated), frame_rate=golden["frame_rate"])
+            scores[clip["video"], clip["num_inference_steps"]] = _run_lpips_eval(
                 tmp_path, generated.stem, "video", golden["prompt"], reference, generated
             )
     finally:
         engine.shutdown()
-    for name, score in scores.items():
-        _assert_lpips_below_threshold(score, _LPIPS_THRESHOLD, name)
+    for (name, steps), score in scores.items():
+        _assert_lpips_below_threshold(score, _MAX_LPIPS[steps], name)
