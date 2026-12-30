@@ -666,7 +666,9 @@ def _register_fake():
           state: torch.Tensor,
           push_ctas: int = 128,
           spin_ns: int = 16,
-          use_pdl: bool = True) -> None:
+          use_pdl: bool = True,
+          timeout_ns: int = 0) -> None:
+        torch._check(timeout_ns >= 0)
         return None
 
     @torch.library.register_fake("trtllm::ep2_p2p_wait")

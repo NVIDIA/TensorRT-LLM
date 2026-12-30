@@ -264,6 +264,14 @@ The same flag can select the existing no-retry FP4 MLA generation-first bridge w
 
 The sender and receiver retain resources until access is proven safe. An unresolved failure, cancellation or timeout starts the existing non-resettable quiescence grace (also `kv_transfer_timeout_ms`); expiry retains those resources and fail-stops the executor, potentially the entire shared MPI launcher job. This does not provide automatic replacement or generalized in-flight cancellation delivery.
 
+For the protected native context-first HTTP path, configure the same `internal_request_auth_key` on the coordinator, serving frontends, and CTX workers, and keep their UTC clocks synchronized. Before it accepts a CTX endpoint, each signing process sends an authenticated, read-only probe; this does not reserve a request ID, allocate KV, or dispatch GEN. Each actual reservation is still authenticated and checked against the worker's clock. A frontend signs an expiry 60 seconds ahead; when the worker receives it, that expiry must be in the future and no more than 120 seconds away. This UTC window protects **admission**; it is not the transfer timeout or the physical-quiescence grace period. A cancellation receipt means admission was closed or cancellation was queued, not that the worker has already released KV.
+
+If a metadata poll fails or the etcd autoscaling watch reports a disconnect, the coordinator stops placing new protected CTX requests. For an etcd watch, reconnecting is not enough: the coordinator must read the current registrations and verify each worker again before routing to it, even if its address and registration did not change. Fleet frontends that use local round-robin routing can still select a cached CTX address until their next coordinator refresh. The receiving worker still checks each reservation. Requests already accepted keep their original owners for cancellation and retirement.
+
+On the classic executor IPC path, `TLLM_ENGINE_PROTO_MODE=auto` sends a CTX request that carries a cancellation token through the existing pickle transport. The protobuf frame cannot carry the token. A `strict` proxy therefore does not advertise protected CTX cancellation and rejects a token-bearing request before sending it. Requests without a token keep their existing transport selection.
+
+Configure the final worker URL when sending internally signed HTTP requests. The frontend does not follow redirects for these requests, including signed GEN handoffs when lifecycle enforcement is off. An unexpected redirect returns `502` to the client. Unsigned worker requests retain their existing redirect behavior.
+
 #### Basic serving example
 
 The following example illustrates general serving setup, not the ownership-enabled profile above. You could launch two context servers and one generation server as follows:
@@ -711,10 +719,15 @@ then reuse KV from the other decode. The handoff does not compare how the two
 servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
 deployment that cannot accept this.
 
-Servers started with `--grpc` and the servers that
-`trtllm-serve disaggregated_mpi_worker` launches do not apply
-`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
-every server of a deployment that includes them.
+OpenEngine servers apply `--media_io_kwargs`.
+For every schedule style, set the same video options, including
+`enable_fast_seek`, on the context and generation servers.
+Upgrade both roles together because earlier releases ignore
+`--media_io_kwargs` on the OpenEngine route.
+
+Servers that use `--grpc-protocol smg` and servers that
+`trtllm-serve disaggregated_mpi_worker` launches ignore `--media_io_kwargs`.
+Keep `enable_fast_seek` off on every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
 
@@ -848,6 +861,21 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
   If you already use top-level `env_overrides`, move the shared settings into both server sections.
   Leave this switch off for workers that serve both request types.
+
+Two optional settings let context workers overlap host work with GPU execution.
+Both default to off. Set them consistently across ranks. Use `1` to enable a setting or `0` to disable it.
+The worker must have the context role, a cache transceiver, KV cache manager V2, and pipeline parallel size 1.
+Attention DP, external KV connectors, and pipelined KV transfer use the default schedule.
+Chunked prefill is supported. Workers check switch agreement at startup.
+Inconsistent choices disable the optimization. Invalid boolean values cause a startup error.
+
+* `TLLM_EARLY_HOST_WORK` applies when `disable_overlap_scheduler: true`.
+  The worker commits context KV before waiting for sampling. It also queues incoming requests without waiting for a full batch.
+  A positive batch wait timeout disables early intake. Cancellation and control messages stay in order for the next scheduling pass.
+* `TLLM_OVERLAP_CTX_FINISH_FIRST` applies when `disable_overlap_scheduler: false`.
+  The worker finishes the previous context batch before it launches the next one.
+  Both batches must contain only context requests and must have disjoint logical request IDs.
+  Pending cancellations and multistep decode use the default order.
 
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their

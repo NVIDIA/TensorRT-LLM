@@ -94,6 +94,10 @@ ROUTERS: tuple[RouterSpec, ...] = (
     RouterSpec(
         "tensorrt_llm.serve.api.ops.worker_profiles.api_router", roles=frozenset({RoleGroup.LLM})
     ),
+    RouterSpec(
+        "tensorrt_llm.serve.api.ops.context_cancellation.api_router",
+        roles=frozenset({RoleGroup.LLM}),
+    ),
 )
 
 

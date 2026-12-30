@@ -60,6 +60,34 @@ models:
       worker_id: {kind: extension, type: str, default: null, status: prototype, required: true}
       target_profile: {kind: extension, type: str, default: null, status: prototype, required: true}
       expected_epoch: {kind: extension, type: int, default: null, status: prototype, required: true}
+  tensorrt_llm.serve.openai_protocol.control.ContextCancellationReservationRequest:
+    fields:
+      authorization_id:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
+      authorization_expires_at_ms:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+      disagg_request_id:
+        kind: extension
+        type: int
+        default: null
+        status: prototype
+        required: true
+  tensorrt_llm.serve.openai_protocol.control.ContextCancellationRequest:
+    fields:
+      token:
+        kind: extension
+        type: str
+        default: null
+        status: prototype
+        required: true
   StartProfileRequest:
     fields:
       output_dir:

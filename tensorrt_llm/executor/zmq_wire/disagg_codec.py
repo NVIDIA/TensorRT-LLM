@@ -169,6 +169,8 @@ def unsupported_request_reason(req: object) -> Optional[str]:
         return f"its disaggregated request_type {request_type!r} is unknown"
     if getattr(dp, "worker_assignment", None) is not None:
         return "its worker profile assignment has no serve_engine.v1 field"
+    if getattr(dp, "context_cancellation_token", None) is not None:
+        return "its disaggregated_params.context_cancellation_token has no serve_engine.v1 field"
     if getattr(dp, "prompt_embeds", None) is not None:
         return "its disaggregated_params.prompt_embeds has no serve_engine.v1 field"
     signed_handoff = getattr(dp, "signed_handoff", None)
