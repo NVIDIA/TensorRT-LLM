@@ -16,6 +16,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+const COMMAND_PREFIXES = ['/bot skip --comment', '/bot reuse-pipeline'];
+const SKIP_STATUS_PREFIX = 'Jenkins checks skipped';
+const REUSE_STATUS_PREFIX = 'Reused the latest unedited full CI PASS';
+
 function parseAllowedActors(workflow) {
   // Use the same allowlist as the Blossom trigger, from the trusted checkout.
   const match = workflow.match(/fromJson\('(\[[\s\S]*?\])'\),\s*github\.actor\)/);
@@ -24,6 +28,11 @@ function parseAllowedActors(workflow) {
     throw new Error('Cannot read the Blossom CI actor allowlist.');
   }
   return actors;
+}
+
+function isAllowedActor(allowedActors, login) {
+  return typeof login === 'string' &&
+    allowedActors.some((actor) => actor.toLowerCase() === login.toLowerCase());
 }
 
 function parseCommand(body) {
@@ -67,7 +76,7 @@ function parseCommand(body) {
     const allowed = action === 'skip' ? ['--comment', '--ok-to-test-commit'] : ['--ok-to-test-commit'];
     if (!allowed.includes(name) ||
         Object.hasOwn(options, name) || value === undefined) {
-      throw new Error(`Invalid or duplicate bot option: ${name}`);
+      throw new Error(`Invalid or duplicate bot option: ${name}.`);
     }
     options[name] = value;
   }
@@ -85,11 +94,12 @@ const CI_BOT_ID = 90828364;
 const RESULT_HEADER = /^\[PR_Github #\d+\]\([^\r\n]+\) \[ run \] completed with state `([A-Z_]+)`\. Commit: `([0-9a-f]{7,40})`[ \t]*$/;
 const L0_RESULT = /^\[\/LLM\/[^/\s]+\/L0_MergeRequest_PR pipeline #\d+([^\]\r\n]*)\]\((https:\/\/[^\s)]+)\) completed with status: '([A-Z_]+)'[ \t]*$/gm;
 const CI_RESULT_COMMENT = /^\[PR_Github(?:\b|\/)[^\]\r\n]*\]\([^\r\n]+\) (?:\[ run \] completed with state\b|was \*\*force-killed\*\*)/;
+const PARTIAL_RESULT = /\b(?:partly tested|partial(?:ly)? (?:tested|pass(?:ed)?)|test coverage reduced|affected stages|resource maintenance)\b/i;
 
 function latestCiResult(comments) {
   return comments.filter((comment) =>
     comment.user?.login === CI_BOT_LOGIN && comment.user.id === CI_BOT_ID &&
-    CI_RESULT_COMMENT.test(comment.body)
+    (CI_RESULT_COMMENT.test(comment.body || '') || comment.updated_at !== comment.created_at)
   ).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)[0];
 }
 
@@ -97,26 +107,34 @@ function hasNewerBotCommand(comments, currentCommentId, allowedActors) {
   if (typeof currentCommentId !== 'number') return false;
   return comments.some((comment) =>
     typeof comment.id === 'number' && comment.id > currentCommentId &&
-    allowedActors.includes(comment.user?.login) &&
+    isAllowedActor(allowedActors, comment.user?.login) &&
     typeof comment.body === 'string' &&
-    (comment.body.startsWith('/bot skip --comment') || comment.body.startsWith('/bot reuse-pipeline'))
+    COMMAND_PREFIXES.some((prefix) => comment.body.startsWith(prefix))
   );
 }
 
-async function findReusableResult(github, issue, { currentCommentId, allowedActors = [] } = {}) {
+async function findReusableResult(github, issue, { currentCommentId, allowedActors, initialComments } = {}) {
+  if (!Array.isArray(allowedActors)) {
+    throw new TypeError('allowedActors must be an array.');
+  }
   const list = () => github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
-  const initialComments = await list();
-  if (hasNewerBotCommand(initialComments, currentCommentId, allowedActors)) {
+  const comments = initialComments ?? await list();
+  if (hasNewerBotCommand(comments, currentCommentId, allowedActors)) {
     return { superseded: true };
   }
-  const latest = latestCiResult(initialComments);
+  const latest = latestCiResult(comments);
   if (!latest) throw new Error('No CI result comment from tensorrt-cicd was found.');
+  if (latest.updated_at !== latest.created_at) {
+    throw new Error(CI_RESULT_COMMENT.test(latest.body || '')
+      ? `The latest CI result comment was edited: ${latest.html_url}`
+      : `A tensorrt-cicd comment after the latest CI result was edited: ${latest.html_url}`);
+  }
   const header = latest.body.split(/\r?\n/, 1)[0].match(RESULT_HEADER);
   const results = [...latest.body.matchAll(L0_RESULT)];
   if (!header || header[1] !== 'SUCCESS' || results.length !== 1 || results[0][3] !== 'SUCCESS') {
     throw new Error(`The latest CI result is not a full PASS: ${latest.html_url}`);
   }
-  if (/\b(?:partly tested|partial(?:ly)? (?:tested|pass(?:ed)?)|test coverage reduced)\b/i.test(latest.body)) {
+  if (results[0][1].trim() !== '' || PARTIAL_RESULT.test(latest.body)) {
     throw new Error(`The latest CI result is partial and cannot be reused: ${latest.html_url}`);
   }
   const { node } = await github.graphql(`
@@ -145,17 +163,25 @@ async function findReusableResult(github, issue, { currentCommentId, allowedActo
       current.created_at !== current.updated_at) {
     throw new Error('The latest CI result changed while checking it. Send the reuse command again.');
   }
-  return latest;
+  return { ...latest, commit: header[2] };
 }
 
 async function handleCommand({ github, context, core }) {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/blossom-ci.yml'), 'utf8');
   const allowedActors = parseAllowedActors(workflow);
-  if (!allowedActors.includes(context.actor)) {
+  if (!isAllowedActor(allowedActors, context.actor)) {
     core.notice(`Ignoring bot command from unauthorized actor ${context.actor}.`);
     return;
   }
   const issue = { ...context.repo, issue_number: context.issue.number };
+  const currentCommentId = context.payload.comment?.id;
+  const existingComments = typeof currentCommentId === 'number'
+    ? await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 })
+    : null;
+  if (existingComments && hasNewerBotCommand(existingComments, currentCommentId, allowedActors)) {
+    core.notice(`Skipping superseded bot command comment ${currentCommentId}.`);
+    return;
+  }
   const reject = async (message) => {
     core.setFailed(message);
     await github.rest.issues.createComment({ ...issue, body: `Cannot process bot command: ${message}` });
@@ -164,7 +190,7 @@ async function handleCommand({ github, context, core }) {
   try {
     command = parseCommand(context.payload.comment.body);
   } catch (error) {
-    await reject(error.message);
+    await reject(`${error.message} Put only the command in the PR comment, and quote a reason that has spaces.`);
     return;
   }
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number });
@@ -173,7 +199,8 @@ async function handleCommand({ github, context, core }) {
     return;
   }
   const sha = pr.head.sha;
-  if (pr.author_association !== 'MEMBER' && command.sha === undefined) {
+  const trustedAuthor = pr.author_association === 'MEMBER' || isAllowedActor(allowedActors, pr.user?.login);
+  if (!trustedAuthor && command.sha === undefined) {
     await reject('This PR requires --ok-to-test-commit <full PR head SHA>.');
     return;
   }
@@ -181,34 +208,24 @@ async function handleCommand({ github, context, core }) {
     await reject('The reviewed commit is not the latest PR head. Review it and send the command again.');
     return;
   }
-  const currentCommentId = context.payload.comment?.id;
-  if (typeof currentCommentId === 'number' && typeof github.paginate === 'function' && github.rest.issues.listComments) {
-    const existing = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
-    if (hasNewerBotCommand(existing, currentCommentId, allowedActors)) {
-      core.notice(`Skipping superseded bot command comment ${currentCommentId}.`);
-      return;
-    }
-  }
   const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
   const status = (state, description, target = runUrl) => github.rest.repos.createCommitStatus({
     ...context.repo, sha, context: 'blossom-ci', state, description, target_url: target,
   });
   let source;
   if (command.action === 'reuse-pipeline') {
-    await status('pending', 'Checking the latest full L0 result for reuse');
     try {
-      source = await findReusableResult(github, issue, { currentCommentId, allowedActors });
+      source = await findReusableResult(github, issue, {
+        currentCommentId,
+        allowedActors,
+        initialComments: existingComments,
+      });
     } catch (error) {
-      if (typeof currentCommentId === 'number') {
-        const latestComments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
-        if (hasNewerBotCommand(latestComments, currentCommentId, allowedActors)) {
-          core.notice(`Skipping failure status for superseded reuse command ${currentCommentId}.`);
-          return;
-        }
-      }
       core.setFailed(error.message);
-      await status('failure', 'No verified, unedited full CI PASS is available for reuse');
-      await github.rest.issues.createComment({ ...issue, body: `Cannot reuse CI: ${error.message}` });
+      await github.rest.issues.createComment({
+        ...issue,
+        body: `Cannot reuse CI: ${error.message} The \`blossom-ci\` status was not changed.`,
+      });
       return;
     }
     if (source?.superseded) {
@@ -216,17 +233,27 @@ async function handleCommand({ github, context, core }) {
       return;
     }
   }
-  await status('success', source ? 'Reused the latest unedited full CI PASS' :
-    'Jenkins checks skipped; GitHub Actions checks run independently', source?.html_url ?? runUrl);
+  await status('success', source ? `${REUSE_STATUS_PREFIX} (${source.commit})` :
+    `${SKIP_STATUS_PREFIX}; GitHub Actions checks run independently`, source?.html_url ?? runUrl);
   await github.rest.issues.createComment({
     ...issue,
-    body: source ? `Reusing the full CI PASS in [this result comment](${source.html_url}) for commit \`${sha}\`.\n\n` +
-      'No new Jenkins job was started. GitHub Actions checks run independently. ' +
-      'Existing Jenkins runs are not stopped (send `/bot kill` to cancel one); any in-progress run for this commit will post its comment for reference without overwriting this status.' :
-      `Jenkins checks skipped for commit \`${sha}\` by @${context.actor}.\n\n` +
-      `Reason: ${command.reason}\n\nGitHub Actions checks run independently. ` +
-      'Existing Jenkins runs are not stopped (send `/bot kill` to cancel one); any in-progress run for this commit will post its comment for reference without overwriting this status.',
+    body: source
+      ? `Reusing the full CI PASS of commit \`${source.commit}\` in [this result comment](${source.html_url}) for commit \`${sha}\`.\n\n` +
+        'No new Jenkins job started. GitHub Actions checks run independently. ' +
+        'This command does not stop running Jenkins jobs. ' +
+        'A running Jenkins job for this commit posts its comment for reference without replacing this status.'
+      : `Jenkins checks skipped for commit \`${sha}\` by @${context.actor}.\n\n` +
+        `Reason: ${command.reason}\n\n` +
+        'GitHub Actions checks run independently. This command does not stop running Jenkins jobs. ' +
+        'A running Jenkins job for this commit posts its comment for reference without replacing this status.',
   });
 }
 
-module.exports = { handleCommand, parseAllowedActors, parseCommand, latestCiResult, findReusableResult, hasNewerBotCommand };
+module.exports = {
+  COMMAND_PREFIXES,
+  SKIP_STATUS_PREFIX,
+  REUSE_STATUS_PREFIX,
+  handleCommand,
+  parseAllowedActors,
+  parseCommand,
+};

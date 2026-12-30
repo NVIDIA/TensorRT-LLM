@@ -59,27 +59,32 @@ python3 scripts/check_cpp_licenses.py --files cpp/include/tensorrt_llm/executor/
 ```
 
 The workflow runs on pull requests and supports manual runs against a specified
-ref. A license failure fails the same job as a pre-commit failure. Keep
-**Pre-commit Check** and **Check Test List** required in the repository ruleset.
+ref. A license failure fails the same job as a pre-commit failure. Before you
+rely on GitHub Actions alone for skipped PRs, add **Pre-commit Check** and
+**Check Test List** as required checks in the repository ruleset.
 
-`/bot skip --comment "reason"` is handled by the **Bot-Command** GitHub Actions
-workflow without starting Jenkins. It uses the Blossom actor allowlist and marks
-`blossom-ci` as skipped successfully for the current PR head; the required GHA
-checks still run independently. PRs authored by non-members also require
-`--ok-to-test-commit <full PR head SHA>`. Existing Jenkins runs are not stopped
-(send `/bot kill` if you want to cancel one); if an in-progress run finishes for
-the same commit, it posts its result comment for reference without overwriting
-the `blossom-ci` status.
-`/bot reuse-pipeline` is also handled entirely by GHA. It uses the latest actual
-CI result comment from `tensorrt-cicd`, requiring both the bot job and its L0
-pipeline to report `SUCCESS`, with no `(Partly Tested)` marker or resource
-maintenance warning that test coverage was reduced. That comment must never
-have been edited; GitHub's `lastEditedAt` metadata is checked before
-reuse. A newer failed, aborted, force-killed, partial or edited result prevents
-falling back to an older PASS. A successful reuse marks `blossom-ci` successful
-on the current PR head and links to the original result comment; it does not
-start or stop Jenkins jobs, and an in-progress run for the same commit will not
-overwrite it. Authorization and reviewed-SHA checks are the same as for skip.
+### Skipping and reusing CI
+
+The **Bot-Command** GitHub Actions workflow handles `/bot skip --comment "reason"`
+without starting Jenkins. It checks the Blossom actor allowlist and marks
+`blossom-ci` as successful for the current PR head. GitHub Actions checks run
+independently. PR authors outside public NVIDIA organization membership and the
+Blossom allowlist require `--ok-to-test-commit <full PR head SHA>`. This command
+does not stop running Jenkins jobs. A running Jenkins job for the same commit
+posts its comment for reference without replacing `blossom-ci`.
+
+GitHub Actions also handles `/bot reuse-pipeline` without starting or stopping
+Jenkins jobs. It inspects the latest `tensorrt-cicd` CI result comment and
+requires both the wrapper job and L0 pipeline to report `SUCCESS`. Any text
+after the pipeline number in the L0 result line blocks reuse. Maintenance or
+partial-coverage notes also block reuse. The workflow verifies GitHub's
+`lastEditedAt` metadata so an edited PASS cannot pass validation. A newer
+failed, aborted, force-killed, partial, or edited `tensorrt-cicd` comment blocks
+fallback to an older PASS. Reuse does not detect a deleted result comment. A
+valid reuse marks `blossom-ci` successful on the current PR head and links to
+the original result comment. A running Jenkins job for the same commit does not
+replace that status. Authorization, reviewed-SHA rules, and workflow re-run
+limits match `/bot skip`.
 
 ## Test definitions
 
