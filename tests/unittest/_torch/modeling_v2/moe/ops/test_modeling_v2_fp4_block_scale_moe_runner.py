@@ -4,6 +4,7 @@
 
 import zlib
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 
 import pytest
 import torch
@@ -96,6 +97,7 @@ def _release_reference_layers() -> Iterator[None]:
     finally:
         _DSV3 = _DSR1 = None
         _DSV41_SLICE.clear()
+        _ml4_layer.cache_clear()
 
 
 # The token column certified at the R1 geometry. 8192 is trtllm's default
@@ -1920,6 +1922,12 @@ def test_strided_inputs_are_silently_wrong():
     print("  test_strided_inputs_are_silently_wrong OK")
 
 
+@lru_cache(maxsize=1)
+def _ml4_layer(local: int, inter: int) -> tuple[dict, dict]:
+    """Keep only the current rank's weights. One expert stack takes several GiB."""
+    return _build(local, 6144, inter, seed=10000 + local * 100 + inter // 64)
+
+
 # The shared layer each cell's (num_experts, hidden, intermediate) names.
 def _cell_layer(spec: dict, layer_factory: Callable[[], tuple[dict, dict]]) -> tuple[dict, dict]:
     """The shared layer and reference a cell's geometry names."""
@@ -1985,6 +1993,31 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             ),
         ),
     ),
+    "mistral_large4/mistral_large_4_nvfp4__sm_10x__default": tuple(
+        Cell(
+            why=f"ML4 {layout}, {tokens} tokens, offset {offset}",
+            spec=dict(
+                hidden=6144,
+                intermediate=inter,
+                num_experts=128,
+                top_k=4,
+                routing="renormalized",
+                tokens=tokens,
+                local_expert_offset=offset,
+                local_num_experts=local,
+            ),
+        )
+        # TP2 x EP2 spans both expert windows and the permutation, finalize and GEMM tile
+        # boundaries. The other layouts cover decode and the largest prefill on four ranks.
+        for layout, inter, local, offset, counts in (
+            ("MoE TP2xEP2", 3072, 64, 0, (1, 2, 4, 5, 8, 13, 16, 256, 4096, 8192, 32768)),
+            ("MoE TP2xEP2", 3072, 64, 64, (16, 50, 1024, 8193, 32768)),
+            ("TP4", 1536, 128, 0, (16, 32768)),
+            ("TEP4", 6144, 32, 96, (16, 32768)),
+            ("DEP4", 6144, 32, 0, (64, 131072)),
+        )
+        for tokens in counts
+    ),
     "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default": (
         Cell(
             why="qwen4_exp decode: one token over 512 experts, top-10 renormalized, H 2560 / I 640",
@@ -2026,7 +2059,6 @@ def test_certified_cells(cell, certifying, many_expert_layer):  # noqa: F811
     """
     certifying(moe)
     spec = cell.spec
-    args, ref = _cell_layer(spec, many_expert_layer)
     off, n = spec["local_expert_offset"], spec["local_num_experts"]
     num_experts, hidden, top_k = spec["num_experts"], spec["hidden"], spec["top_k"]
     gen = torch.Generator(device=DEV).manual_seed(zlib.crc32(cell.why.encode()) % 2**31)
@@ -2035,18 +2067,38 @@ def test_certified_cells(cell, certifying, many_expert_layer):  # noqa: F811
     data, sf, x = _rand_activation(spec["tokens"], hidden, g1, gen)
     routing = _renorm_routing if spec.get("routing") == "renormalized" else _routing
     ids, wts = routing(spec["tokens"], num_experts, top_k, gen)
-    g2 = _calibrate_g2(x, ids, ref)
-    s1, sg, s2 = _scalars(num_experts, g1, g2)
-
-    win_args = args if n == num_experts else _window_args(args, off, n)
-    win_ref = ref if n == num_experts else _window_ref(ref, off, n)
+    tokens = spec["tokens"]
+    ml4 = (num_experts, hidden) == (128, 6144)
+    rows: slice | torch.Tensor = slice(None)
+    if ml4:
+        win_args, win_ref = _ml4_layer(n, spec["intermediate"])
+        # Experts 56..63 straddle the 2**31-element FC1 offset. Even a single decode
+        # token must exercise a local expert for calibration.
+        if n == 64 and tokens == 16:
+            ids[:2] = torch.arange(off + 56, off + 64, device=DEV).reshape(2, top_k)
+        elif not ((ids[:2048] >= off) & (ids[:2048] < off + n)).any():
+            ids[0, 0] = off
+        g2 = _calibrate_g2(x[:2048], ids[:2048] - off, win_ref)
+        # Run the full kernel. Bound the FP32 work for the largest prefills.
+        if tokens > 8193:
+            rows = torch.cat(
+                [
+                    torch.arange(start, start + 512, device=DEV)
+                    for start in (0, tokens // 2 - 256, tokens - 512)
+                ]
+            )
+    else:
+        args, ref = _cell_layer(spec, many_expert_layer)
+        g2 = _calibrate_g2(x, ids, ref)
+        win_args = args if n == num_experts else _window_args(args, off, n)
+        win_ref = ref if n == num_experts else _window_ref(ref, off, n)
 
     # 1. The entry's reference against this file's, on identical inputs.
     with true_fp32_matmul():
         entry_ref = moe.reference(
-            x,
-            ids,
-            wts,
+            x[rows],
+            ids[rows],
+            wts[rows],
             win_ref["up"],
             win_ref["gate"],
             win_ref["down"],
@@ -2054,24 +2106,118 @@ def test_certified_cells(cell, certifying, many_expert_layer):  # noqa: F811
             local_expert_offset=off,
             local_num_experts=n,
         )
-    local_ref = _ref_moe(x, ids, wts, win_ref, g2, offset=off, num_local=n)
+    local_ref = _ref_moe(x[rows], ids[rows], wts[rows], win_ref, g2, offset=off, num_local=n)
     torch.testing.assert_close(entry_ref, local_ref, rtol=0.0, atol=0.0)
 
     # 2. The entry's reference against the kernel, through the entry's gate.
-    y = _call(
-        data,
-        sf,
-        win_args,
-        num_experts,
-        top_k,
-        local_expert_offset=off,
-        local_num_experts=n,
-        topk_ids=ids,
-        topk_weights=wts,
-        **_window_scalars(s1, sg, s2, off, n),
-    )[0]
-    assert y.shape == (spec["tokens"], hidden), y.shape
-    _compare(y, entry_ref.to(torch.bfloat16))
+    kwargs = _window_scalars(*_scalars(num_experts, g1, g2), off, n)
+    if ml4:
+        kwargs["tune_max_num_tokens"] = max(32768, tokens)
+
+    def run(count: int) -> torch.Tensor:
+        return _call(
+            data[:count],
+            sf[: count * hidden // SV],
+            win_args,
+            num_experts,
+            top_k,
+            local_expert_offset=off,
+            local_num_experts=n,
+            topk_ids=ids[:count],
+            topk_weights=wts[:count],
+            **kwargs,
+        )[0]
+
+    y = run(tokens)
+    assert y.shape == (tokens, hidden), y.shape
+    _compare(y[rows], entry_ref.to(torch.bfloat16))
+    if ml4:
+        active = ((ids >= off) & (ids < off + n)).any(dim=1)
+        assert torch.isfinite(y).all() and y[~active].count_nonzero() == 0
+        if tokens == 8193:
+            # Changing the batch size across a kernel boundary must preserve the prefix.
+            boundaries = (4, 12, 49, 128, 256, 512, 1024, 2048)
+            counts = [size for edge in boundaries for size in (edge, edge + 1)]
+            for count in (1, *counts, 8192):
+                assert torch.equal(run(count), y[:count]), count
+
+
+def test_ml4_tp2_ep2_sum_matches_unsplit_experts(certifying) -> None:  # noqa: F811
+    """The four rank contributions must reconstruct the full 128-expert layer.
+
+    All ranks share one FC2 scale and cut the weights before layout conversion.
+    Run the stateless partials on one GPU. The distributed tests cover transport.
+    """
+    certifying(moe)
+    hidden, experts, top_k = 6144, 128, 4
+    gen = torch.Generator(device=DEV).manual_seed(202604)
+    inputs = torch.randn(256, hidden, generator=gen, device=DEV, dtype=torch.bfloat16)
+    g1 = E4M3_MAX * E2M1_MAX / inputs.float().abs().max().item()
+    data, sf = torch.ops.trtllm.fp4_quantize(
+        inputs, torch.tensor([g1], device=DEV), SV, False, False
+    )
+    x = _unpack_activation(data, sf, hidden, g1)
+    ids, weights = _renorm_routing(len(x), experts, top_k, gen)
+    expected = torch.zeros_like(x)
+    parts = []
+    g2 = None
+
+    def shard(tensor: torch.Tensor, dim: int, tp: int) -> torch.Tensor:
+        return tensor.chunk(2, dim)[tp].contiguous()
+
+    for offset in (0, 64):
+        up, us, uc = _rand_nvfp4(64, hidden, hidden, gen)
+        gate, gs, gc = _rand_nvfp4(64, hidden, hidden, gen)
+        down, ds, dc = _rand_nvfp4(64, hidden, hidden, gen)
+        if g2 is None:
+            g2 = _calibrate_g2(x, ids, dict(up=(uc, us), gate=(gc, gs)))
+        with true_fp32_matmul():
+            expected += moe.reference(
+                x,
+                ids,
+                weights,
+                (uc, us),
+                (gc, gs),
+                (dc, ds),
+                g2,
+                local_expert_offset=offset,
+                local_num_experts=64,
+            )
+
+        for tp in (0, 1):
+            w1, s1 = _prep_fc1(
+                shard(up, 1, tp), shard(gate, 1, tp), shard(us, 1, tp), shard(gs, 1, tp)
+            )
+            w2, s2 = _prep_fc2(shard(down, 2, tp), shard(ds, 2, tp))
+            args = dict(
+                gemm1_weights=w1,
+                gemm1_weights_scale=s1,
+                gemm2_weights=w2,
+                gemm2_weights_scale=s2,
+                intermediate_size=3072,
+            )
+            parts.append(
+                _call(
+                    data,
+                    sf,
+                    args,
+                    experts,
+                    top_k,
+                    local_expert_offset=offset,
+                    local_num_experts=64,
+                    topk_ids=ids,
+                    topk_weights=weights,
+                    tune_max_num_tokens=32768,
+                    **_window_scalars(*_scalars(64, g1, g2), 0, 64),
+                )[0]
+            )
+
+    _compare(torch.stack(parts).float().sum(0).bfloat16(), expected.bfloat16())
+    _compare(sum(parts), expected.bfloat16())
+    # Negative control for the error band on the same activations and weights.
+    for missing in range(4):
+        _, rms = _dev(sum(parts[:missing] + parts[missing + 1 :]), expected.bfloat16())
+        assert rms > 50, (missing, rms)
 
 
 # The (width, offset, total) windows a DeepSeek-R1 rank runs its gathered or received rows
