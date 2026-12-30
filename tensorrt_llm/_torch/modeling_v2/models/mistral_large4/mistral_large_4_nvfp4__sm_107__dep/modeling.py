@@ -154,7 +154,7 @@ from ..common import _prefill_logits_budget as _shared_prefill_logits_budget
 from ..common import _step_common as _shared_step_common
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel as _BaseDraftModel
-from ..runtime_hooks import build_dep_runtime_hooks
+from ..runtime_hooks import build_dep_runtime_hooks, build_sm107_copy_plan
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 from .ops.activation.triton_widen_softcap import triton_widen_softcap
@@ -1518,6 +1518,15 @@ class ModelingV2MistralLarge4Nvfp4Sm107Dep(
             model_config.mapping,
             use_cuda_graph=model_config.use_cuda_graph,
             enable_attention_dp=model_config.mapping.enable_attention_dp,
+        )
+        self.copy_plan = build_sm107_copy_plan(
+            use_cuda_graph=model_config.use_cuda_graph,
+            max_batch_size=model_config.max_batch_size,
+            max_draft_len=(
+                getattr(model_config.spec_config, "max_draft_len", 0)
+                if model_config.spec_config is not None
+                else 0
+            ),
         )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)
