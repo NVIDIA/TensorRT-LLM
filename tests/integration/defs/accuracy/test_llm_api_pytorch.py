@@ -4112,7 +4112,8 @@ class TestQwen3_8_2_4T_A95B(LlmapiAccuracyTestHarness):
 
     def _run_nvfp4(self, tensor_parallel_size: int, ep_size: int,
                    attention_dp: bool, moe_tactic: str,
-                   max_draft_len: Optional[int], mocker: MockerFixture) -> None:
+                   max_draft_len: Optional[int], mocker: MockerFixture,
+                   **llm_kwargs) -> None:
         model_path = f"{llm_models_root()}/Inferact-Qwen3.8-2.4T-A95B-NVFP4"
         if not os.path.exists(model_path):
             pytest.fail(f"Model directory {model_path} does not exist")
@@ -4132,6 +4133,7 @@ class TestQwen3_8_2_4T_A95B(LlmapiAccuracyTestHarness):
                                            moe_tactic=moe_tactic)
 
         with LLM(model_path,
+                 **llm_kwargs,
                  trust_remote_code=True,
                  tensor_parallel_size=tensor_parallel_size,
                  moe_expert_parallel_size=ep_size,
@@ -4155,13 +4157,20 @@ class TestQwen3_8_2_4T_A95B(LlmapiAccuracyTestHarness):
     @pytest.mark.skip_less_mpi_world_size(8)
     @pytest.mark.skipif(get_sm_version() not in (103, 107),
                         reason="This test is supported only on SM103 and SM107")
-    def test_nvfp4_tp8_mtp3_trtllm(self, mocker):
+    @pytest.mark.parametrize("attn_metadata", [
+        pytest.param(None, id=pytest.HIDDEN_PARAM),
+        pytest.param(
+            ("v2", 8), id="metadata_v2", marks=pytest.mark.private_mpi_session),
+    ])
+    def test_nvfp4_tp8_mtp3_trtllm(self, mocker: MockerFixture,
+                                   metadata_config: dict) -> None:
         self._run_nvfp4(tensor_parallel_size=8,
                         ep_size=1,
                         attention_dp=False,
                         moe_tactic="trtllm_gen",
                         max_draft_len=3,
-                        mocker=mocker)
+                        mocker=mocker,
+                        **metadata_config)
 
     @skip_x86
     @pytest.mark.skip_less_mpi_world_size(16)
