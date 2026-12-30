@@ -21,6 +21,7 @@ from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.kernels.blackwell.utils import st_global_zero_v4
 from tensorrt_llm._torch.moe.kernels.rubin.custom_pipeline import PipelineCpAsyncUmma
 from tensorrt_llm._torch.moe.kernels.rubin.inline_ptx import (
@@ -865,13 +866,13 @@ class RubinGatherUpClampedRelu2Kernel:
             barrier_id=1,
             num_threads=self.threads_per_cta,
         )
-        self.epilog_sync_barrier = pipeline.NamedBarrier(
+        self.epilog_sync_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=32 * len(self.epilog_warp_id),
         )
         # tmem_alloc_barrier participants: epi (allocator) + mma (consumer)
         # + transform warps (STTM producers, need TMEM ptr to write SFA).
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=3,
             num_threads=32
             * len(
@@ -882,7 +883,7 @@ class RubinGatherUpClampedRelu2Kernel:
                 )
             ),
         )
-        self.sched_sync_barrier = pipeline.NamedBarrier(
+        self.sched_sync_barrier = SubsetNamedBarrier(
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
@@ -2700,7 +2701,7 @@ class RubinGatherUpClampedRelu2Kernel:
             if cutlass.const_expr(True):
                 # Transform warps wait for TMEM alloc and compute
                 # sfa_tmem_ptr = acc_tmem_ptr + offset for STTM destination.
-                tmem.wait_for_alloc()
+                self.tmem_alloc_barrier.arrive_and_wait()
                 acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 sfa_tmem_ptr = cute.recast_ptr(
                     acc_tmem_ptr + self.sfa_tmem_offset,
@@ -3033,7 +3034,7 @@ class RubinGatherUpClampedRelu2Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -3405,7 +3406,7 @@ class RubinGatherUpClampedRelu2Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
