@@ -1366,6 +1366,31 @@ def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str
         raise RuntimeError(f"{what} failed on another rank; see the other ranks' logs.")
 
 
+def _is_lockstep_disk_mapping(mapping: Mapping) -> bool:
+    """Return whether ranks schedule the same requests in lock step (TP without ADP, PP, or CP)."""
+    return bool(
+        mapping.has_pp()
+        or mapping.has_cp()
+        or (mapping.has_tp() and mapping.tp_group_shares_requests)
+    )
+
+
+def _disk_host_reserve_fraction(
+    kv_cache_config: KvCacheConfig, host_quota: int, *, lock_step_disk_io: bool = False
+) -> float:
+    """Return the opt-in host-reserve fraction when async disk I/O is eligible."""
+    configured = float(getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0))
+    if (
+        configured > 0.0
+        and not lock_step_disk_io
+        and host_quota > 0
+        and kv_cache_config.disk_io_threads > 0
+        and not kv_cache_config.disk_write_through
+    ):
+        return configured
+    return 0.0
+
+
 def _check_disk_tier_space(path: str, quota: int, mapping: Mapping) -> None:
     """Fail on every rank together when the disk tier cannot be preallocated.
 
@@ -4272,27 +4297,49 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         self._donation_prefers_gpu_node = host_tier_numa_node is None
+        self._lock_step_disk_io = _is_lockstep_disk_mapping(mapping)
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
+            write_through = bool(kv_cache_config.disk_write_through)
+            direct_io = bool(getattr(kv_cache_config, "disk_direct_io", False))
+            host_reserve_fraction = _disk_host_reserve_fraction(
+                kv_cache_config, int(host_quota), lock_step_disk_io=self._lock_step_disk_io
+            )
+            if self._lock_step_disk_io and (
+                write_through
+                or float(getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0)) > 0.0
+            ):
+                logger.warning(
+                    "KV cache manager v2 disk tier: disabling write_through and host_reserve_fraction "
+                    "on lock-step ranks (TP without attention DP, PP, or CP) so eviction timing stays "
+                    "aligned across peers."
+                )
+                write_through = False
+                host_reserve_fraction = 0.0
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),
                     path=disk_cache_path,
                     num_io_threads=kv_cache_config.disk_io_threads,
                     keep_copy_after_restore=kv_cache_config.disk_keep_copy_after_restore,
-                    write_through=kv_cache_config.disk_write_through,
+                    write_through=write_through,
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
+                    direct_io=direct_io,
+                    host_reserve_fraction=host_reserve_fraction,
+                    lock_step_disk_io=self._lock_step_disk_io,
                 )
             )
             logger.info(
                 f"KV cache manager v2 disk cache quota set to {disk_cache_size / (1 << 30):.2f}GiB "
                 f"at {disk_cache_path} (io_threads={kv_cache_config.disk_io_threads}, "
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
-                f"write_through={kv_cache_config.disk_write_through}, "
-                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
+                f"write_through={write_through}, "
+                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
+                f"direct_io={direct_io}, host_reserve_fraction={host_reserve_fraction}, "
+                f"lock_step_disk_io={self._lock_step_disk_io})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:

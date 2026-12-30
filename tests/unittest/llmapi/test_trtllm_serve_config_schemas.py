@@ -145,6 +145,14 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_io_threads": -1}}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_io_threads": 257}}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_write_through": "yes"}}, False),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_direct_io": "yes"}}, False),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_host_reserve_fraction": -0.1}}, False),
+        (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_host_reserve_fraction": 1.0}}, False),
+        (
+            generator.DISAGG_SCHEMA,
+            {"context_servers": {"kv_cache_config": {"disk_host_reserve_fraction": 1.0}}},
+            False,
+        ),
         (
             generator.SERVE_SCHEMA,
             {
@@ -154,6 +162,20 @@ _COLD_PAGE_FORMAT_CASES = [
                     "disk_io_threads": 16,
                     "disk_keep_copy_after_restore": True,
                     "disk_write_through": True,
+                    "disk_direct_io": True,
+                    "disk_host_reserve_fraction": 0.1,
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "kv_cache_config": {
+                        "disk_direct_io": True,
+                        "disk_host_reserve_fraction": 0.1,
+                    }
                 }
             },
             True,
