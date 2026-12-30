@@ -84,11 +84,8 @@ jobs:
             });
             const current = combined.statuses.find((s) => s.context === 'blossom-ci');
             const desc = current?.description || '';
-            if (current?.state === 'success' && (
-              desc.startsWith('Jenkins checks skipped') ||
-              desc.startsWith('Reused the latest unedited full CI PASS')
-            )) {
-              core.info(`Skipping blossom-ci status update for ${sha}: already marked by GitHub Actions skip/reuse.`);
+            if (current?.state === 'success' && desc.startsWith('Jenkins checks skipped')) {
+              core.info(`Skipping blossom-ci status update for ${sha}: already marked by GitHub Actions skip.`);
               return;
             }
             const testResult = (process.env.TEST_RESULT || '').toLowerCase();
@@ -184,11 +181,8 @@ jobs:
             });
             const current = combined.statuses.find((s) => s.context === 'blossom-ci');
             const desc = current?.description || '';
-            if (current?.state === 'success' && (
-              desc.startsWith('Jenkins checks skipped') ||
-              desc.startsWith('Reused the latest unedited full CI PASS')
-            )) {
-              core.info(`Skipping blossom-ci status update for ${sha}: already marked by GitHub Actions skip/reuse.`);
+            if (current?.state === 'success' && desc.startsWith('Jenkins checks skipped')) {
+              core.info(`Skipping blossom-ci status update for ${sha}: already marked by GitHub Actions skip.`);
               return;
             }
             await github.rest.repos.createCommitStatus({
