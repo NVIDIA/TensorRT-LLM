@@ -53,7 +53,7 @@ from ...utils import (
     is_torch_compiling,
 )
 from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
-from ..fp8_block_fusion import GDN_SHAPE, can_fuse_gdn_norm, single_rank_projection
+from ..fp8_block_fusion import can_fuse_gdn_norm, single_rank_projection
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -1368,11 +1368,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # copy.
         attn_out = attn_out.reshape(-1, self.head_v_dim)
         if (
-            self.head_v_dim == GDN_SHAPE[1]
-            and self.value_dim_per_tp == GDN_SHAPE[0] * GDN_SHAPE[1]
+            z.shape[1:] == (self.num_v_heads_per_tp, self.head_v_dim)
             and single_rank_projection(self.mapping)
             and not self._out_proj_fp8_per_token
             and can_fuse_gdn_norm(self.norm, self.out_proj, attn_out, z)
+            and self.out_proj.weight.shape[0] == self.hidden_size
         ):
             from ...kernels.fused_ops.fp8_block_quant import gdn_norm_fp8_block_quant
 

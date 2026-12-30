@@ -26,7 +26,7 @@ import triton.language as tl
 from ...attention.kernels.fused_qk_norm_rope_gate import _fused_sigmoid_mul_kernel, _sigmoid_mul_pdl
 from ...modules.mamba.layernorm_gated import _row_sum_sq
 from ..fp8_block_layout import allocate_packed_fp8, quantize_packed_fp8
-from .add_rmsnorm_fp8_quant import _add_rmsnorm_fp8_quant_kernel
+from .add_rmsnorm_fp8_quant import _add_rmsnorm_fp8_quant_kernel, add_rmsnorm_fp8_quant_supported
 
 
 @triton.jit(do_not_specialize=["M", "LD"])
@@ -99,14 +99,16 @@ def _fake_gate(input: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, t
 
 
 @triton.jit(do_not_specialize=["M", "LD"])
-def _gdn_norm_quant_kernel(X, Z, W, Q, SF, M, LD, ZS, EPS: tl.constexpr, R: tl.constexpr) -> None:
+def _gdn_norm_quant_kernel(
+    X, Z, W, Q, SF, M, LD, ZS, K: tl.constexpr, EPS: tl.constexpr, R: tl.constexpr
+) -> None:
     row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
     group = tl.program_id(1)
     heads = group * 4 + tl.arange(0, 4)
     col = tl.arange(0, 128)
     off = heads[:, None] * 128 + col[None, :]
     x = tl.load(
-        X + row[:, None, None] * 6144 + off[None, :, :], mask=row[:, None, None] < M, other=0
+        X + row[:, None, None] * K + off[None, :, :], mask=row[:, None, None] < M, other=0
     ).to(tl.float32)
     z = tl.load(
         Z + row[:, None, None] * ZS + off[None, :, :],
@@ -125,7 +127,7 @@ def _gdn_norm_quant_kernel(X, Z, W, Q, SF, M, LD, ZS, EPS: tl.constexpr, R: tl.c
     y = y.to(tl.bfloat16).to(tl.float32)
     quant, packed = quantize_packed_fp8(y)
     tl.store(
-        Q + row[:, None, None] * 6144 + off[None, :, :],
+        Q + row[:, None, None] * K + off[None, :, :],
         quant,
         mask=row[:, None, None] < M,
     )
@@ -139,23 +141,25 @@ def gdn_norm_fp8_block_quant(
     weight: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Normalize BF16 ``x[M*48,128]``, gate by ``z[M,48,128]``, then quantize.
+    """Normalize BF16 ``x[M*H,128]``, gate by ``z[M,H,128]``, then quantize.
 
     ``weight[128]`` is BF16. Each token has a contiguous gate block.
-    The token stride can vary. Returns FP8 ``[M,6144]`` and column-major packed
-    UE8M0 ``[M,12]`` scales with the leading dimension rounded up to four.
+    The token stride can vary. Return FP8 ``[M,H*128]`` and column-major packed
+    UE8M0 ``[M,H/4]`` scales with the leading dimension rounded up to four.
     """
-    m = z.shape[0]
+    m, heads, head_dim = z.shape
+    assert head_dim == 128 and heads > 0 and heads % 4 == 0
+    width = heads * head_dim
     assert x.is_cuda and x.device == z.device == weight.device
     assert x.dtype == z.dtype == weight.dtype == torch.bfloat16
-    assert x.is_contiguous() and x.shape == (m * 48, 128)
-    assert z.shape == (m, 48, 128) and z.stride()[1:] == (128, 1)
+    assert x.is_contiguous() and x.shape == (m * heads, head_dim)
+    assert z.stride()[1:] == (head_dim, 1)
     assert weight.shape == (128,) and weight.is_contiguous()
-    quant, scales = allocate_packed_fp8(z, 6144)
+    quant, scales = allocate_packed_fp8(z, width)
     if m:
         rows = 4
         ld = triton.cdiv(m, 4) * 4
-        _gdn_norm_quant_kernel[(triton.cdiv(ld, rows), 12)](
+        _gdn_norm_quant_kernel[(triton.cdiv(ld, rows), heads // 4)](
             x,
             z,
             weight,
@@ -164,6 +168,7 @@ def gdn_norm_fp8_block_quant(
             m,
             ld,
             z.stride(0),
+            width,
             eps,
             rows,
         )
@@ -174,7 +179,7 @@ def gdn_norm_fp8_block_quant(
 def _fake_gdn(
     x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return allocate_packed_fp8(z, 6144)
+    return allocate_packed_fp8(z, z.shape[1] * z.shape[2])
 
 
 @torch.library.custom_op("trtllm::gemma_residual_norm_fp8_block_quant", mutates_args=("residual",))
@@ -184,16 +189,16 @@ def gemma_residual_norm_fp8_block_quant(
     weight: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Update the BF16 residual for ``x[M,5120]`` and return packed FP8.
+    """Update the BF16 residual for ``x[M,K]`` and return packed FP8.
 
-    Normalization uses the FP32 residual sum and FP32 ``weight[5120] + 1``.
+    Normalization uses the FP32 residual sum and FP32 ``weight[K] + 1``.
     Round the output to BF16 before block quantization. Leave the input unchanged.
     """
     assert x.is_cuda and x.device == residual.device == weight.device
     assert x.dtype == residual.dtype == weight.dtype == torch.bfloat16
-    assert x.ndim == 2 and x.shape[1] == 5120 and residual.shape == x.shape
-    assert x.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()
-    assert weight.shape == (5120,) and not torch._C._overlaps(x, residual)
+    assert x.ndim == 2 and x.shape[1] % 512 == 0
+    assert add_rmsnorm_fp8_quant_supported(x, residual) and not torch._C._overlaps(x, residual)
+    assert weight.shape == (x.shape[1],) and weight.is_contiguous()
     quant, scales = allocate_packed_fp8(x, x.shape[1])
     m, k = x.shape
     if m:

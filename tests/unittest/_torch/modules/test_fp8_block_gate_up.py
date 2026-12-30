@@ -23,8 +23,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from tensorrt_llm._torch.modules.fp8_block_fusion import HIDDEN_SIZE, INTERMEDIATE_SIZE
-from tensorrt_llm._torch.modules.fp8_block_gate_up import Fp8BlockGateUp
+from tensorrt_llm._torch.modules.fp8_block_gate_up import (
+    HIDDEN_SIZE,
+    INTERMEDIATE_SIZE,
+    Fp8BlockGateUp,
+)
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (
     Fp8BlockScaleLowMGemmRange,

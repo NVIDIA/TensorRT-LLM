@@ -56,7 +56,7 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
-from ..modules.fp8_block_fusion import (OUTPUT_GATE_SHAPE, can_fuse_output_gate,
+from ..modules.fp8_block_fusion import (can_fuse_output_gate,
                                         can_fuse_residual_norm,
                                         qwen_eager_fusion_disabled,
                                         single_rank_projection)
@@ -1493,8 +1493,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         if (torch.compiler.is_compiling() or bool(lora_params)
                 or kept_rows is not None
                 or not isinstance(hidden_states, torch.Tensor)
-                or type(self) not in (Qwen3NextLinearDecoderLayer,
-                                      Qwen3NextFullAttentionDecoderLayer)
+                or isinstance(self, Qwen3NextMTP)
                 or not single_rank_projection(self.mapping)
                 or not isinstance(self.mlp, _DenseMlpAdapter)
                 or (spec_metadata is not None
@@ -1729,9 +1728,9 @@ class Qwen3NextAttention(Qwen3Attention):
                 and self.sparse_attn_hooks is None
                 and not self.use_gqa_decode_fmha
                 and single_rank_projection(self.mapping)
-                and (self.num_heads, self.head_dim) == OUTPUT_GATE_SHAPE
-                and self.num_key_value_heads == 4
-                and can_fuse_output_gate(self.o_proj, attention_output, gate)):
+                and gate.shape[1:] == (self.num_heads, self.head_dim)
+                and can_fuse_output_gate(self.o_proj, attention_output, gate)
+                and self.o_proj.weight.shape[0] == self.hidden_size):
             from ..kernels.fused_ops.fp8_block_quant import \
                 sigmoid_mul_fp8_block_quant
             logger.info_once("Using attention output gate/block-FP8 fusion",

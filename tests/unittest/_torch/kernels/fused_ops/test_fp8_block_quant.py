@@ -117,6 +117,7 @@ def _attention(x: torch.Tensor) -> Qwen3NextAttention:
     module = object.__new__(Qwen3NextAttention)
     nn.Module.__init__(module)
     module.mapping = Mapping()
+    module.hidden_size = 5120
     module.num_heads, module.num_key_value_heads, module.head_dim = 24, 4, 256
     module._fuse_qk_norm_rope_gate = True
     module.use_gqa_decode_fmha = False
@@ -185,14 +186,17 @@ def test_projection_boundary_preserves_fusion_and_lora_backend_lowm_fallback(
     torch.testing.assert_close(_forward(module, x, gate), expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("heads,kv_heads,hidden", [(24, 4, 5120), (16, 2, 4096)])
 @torch.inference_mode()
 def test_attention_forward_passes_block_quant_to_output_projection(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, heads: int, kv_heads: int, hidden: int
 ) -> None:
     monkeypatch.delenv(_DISABLE, raising=False)
-    x = torch.randn((1025, 6144), device="cuda", dtype=torch.bfloat16)
-    gate = torch.randn((1025, 24, 256), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((1025, heads * 256), device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn((1025, heads, 256), device="cuda", dtype=torch.bfloat16)
     module = _attention(x)
+    module.num_heads, module.num_key_value_heads, module.hidden_size = heads, kv_heads, hidden
+    module.o_proj = _projection(hidden, x.shape[1])
     module.layer_idx = 0
     module.mapping_o = module.mapping
     module.rope_fusion = True
@@ -208,7 +212,9 @@ def test_attention_forward_passes_block_quant_to_output_projection(
     assert isinstance(value, tuple)
     quant, scales = value
     assert quant.dtype == torch.float8_e4m3fn and scales.dtype == torch.int32
-    expected, expected_sf = sigmoid_mul_fp8_block_quant(x, gate)
+    gated = x.clone()
+    fused_sigmoid_mul_inplace(gated, gate)
+    expected, expected_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(gated, False)
     assert torch.equal(quant.view(torch.uint8), expected.view(torch.uint8))
     assert torch.equal(scales, expected_sf)
 
@@ -263,6 +269,7 @@ def test_gdn_postprocess_boundary_and_native_fallback(monkeypatch: pytest.Monkey
     nn.Module.__init__(module)
     module.mapping = Mapping()
     module.head_v_dim, module.value_dim_per_tp = 128, 6144
+    module.num_v_heads_per_tp, module.hidden_size = 48, 5120
     module._out_proj_fp8_per_token = False
     module.norm = nn.Module()
     module.norm.weight = nn.Parameter(weight, requires_grad=False)
@@ -338,6 +345,40 @@ def test_gdn_postprocess_boundary_and_native_fallback(monkeypatch: pytest.Monkey
     torch.testing.assert_close(captured, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("heads", [32, 36, 30])
+@torch.inference_mode()
+def test_gdn_head_groups_and_incomplete_scale_word(
+    monkeypatch: pytest.MonkeyPatch, heads: int
+) -> None:
+    monkeypatch.delenv(_DISABLE, raising=False)
+    rows, width = 769, heads * 128
+    module = object.__new__(Qwen3NextGatedDeltaNet)
+    nn.Module.__init__(module)
+    module.mapping = Mapping()
+    module.head_v_dim, module.value_dim_per_tp = 128, width
+    module.num_v_heads_per_tp, module.hidden_size = heads, 4096
+    module._out_proj_fp8_per_token = False
+    module.norm = nn.Module()
+    weight = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+    module.norm.weight = nn.Parameter(weight, requires_grad=False)
+    module.norm.eps, module.norm.fp8_scale = 1e-5, None
+    module.out_proj = _projection(module.hidden_size, width)
+    module.out_proj.forward = lambda value, **kwargs: value
+    x = torch.randn(rows * heads, 128, device="cuda", dtype=torch.bfloat16)
+    z = torch.randn(rows, width + 7, device="cuda", dtype=torch.bfloat16)[:, :width]
+    z = z.view(rows, heads, 128)
+    actual = module._postprocess_gdn_output(x, z)
+    reference = rms_norm_gated_token_major(x, z, weight, module.norm.eps).view(rows, width)
+    if heads % 4:
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        return
+    quant, scales = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(reference, False)
+    assert isinstance(actual, tuple)
+    assert torch.equal(actual[0].view(torch.uint8), quant.view(torch.uint8))
+    assert actual[1].shape == (rows, heads // 4)
+    assert torch.equal(actual[1], scales)
+
+
 @pytest.mark.parametrize("rows", [0, 1, 1024, 1025])
 @torch.inference_mode()
 def test_residual_norm_rounding_and_packed_quant(rows: int) -> None:
@@ -376,6 +417,8 @@ class _RecordingMLP(nn.Module):
     def __init__(self, projection: Linear) -> None:
         super().__init__()
         self.gate_up_proj = projection
+        self.hidden_size = projection.weight.shape[1]
+        self.intermediate_size = projection.weight.shape[0] // 2
         self.split_gate_up = False
         self.swiglu_limit = self.swiglu_alpha = self.swiglu_beta = None
         self.activation = F.silu
@@ -394,9 +437,10 @@ class _RecordingMLP(nn.Module):
         return torch.zeros(tensor.shape, device=tensor.device, dtype=torch.bfloat16)
 
 
+@pytest.mark.parametrize("hidden,intermediate", [(5120, 17408), (4096, 12288)])
 @torch.inference_mode()
 def test_dense_decoder_forwards_tuple_once_and_preserves_fallback(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, hidden: int, intermediate: int
 ) -> None:
     monkeypatch.delenv(_DISABLE, raising=False)
     layer = object.__new__(Qwen3NextLinearDecoderLayer)
@@ -404,19 +448,19 @@ def test_dense_decoder_forwards_tuple_once_and_preserves_fallback(
     layer.mapping = Mapping()
     layer.enable_attention_dp = False
     layer.layer_idx = 0
-    layer.hidden_size = 5120
+    layer.hidden_size = hidden
     layer.disable_attn_allreduce = True
     layer.post_moe_norm_fold = False
     layer.next_layer_layernorm = None
     layer.fusion_config = SimpleNamespace(PRE_MOE_FUSION=False, POST_MOE_FUSION=False)
     layer.post_attention_layernorm = RMSNorm(
-        hidden_size=5120, eps=1e-6, device="cuda", dtype=torch.bfloat16, use_gemma=True
+        hidden_size=hidden, eps=1e-6, device="cuda", dtype=torch.bfloat16, use_gemma=True
     )
-    projection = _projection(34816, 5120)
+    projection = _projection(2 * intermediate, hidden)
     mlp = _RecordingMLP(projection)
     layer.mlp = _DenseMlpAdapter(mlp, layer.mapping)
     layer.mixer_forward = lambda _pos, hidden, *args, **kwargs: hidden
-    x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((1025, hidden), device="cuda", dtype=torch.bfloat16)
     residual = torch.randn_like(x)
 
     def forward(*, lora_params: dict | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -436,7 +480,7 @@ def test_dense_decoder_forwards_tuple_once_and_preserves_fallback(
     assert torch.equal(sf, expected_sf)
     native, native_residual = layer.post_attention_layernorm(x.clone(), residual.clone())
     torch.testing.assert_close(residual_out, native_residual, rtol=0, atol=0)
-    assert q.shape == (1025, 5120) and sf.stride() == (1, 1028)
+    assert q.shape == (1025, hidden) and sf.stride() == (1, 1028)
     monkeypatch.setenv(_DISABLE, "1")
     forward()
     torch.testing.assert_close(mlp.received, native, rtol=0, atol=0)

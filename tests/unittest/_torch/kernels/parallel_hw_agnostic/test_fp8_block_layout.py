@@ -38,15 +38,15 @@ def _check_layout(output: tuple[torch.Tensor, torch.Tensor], rows: int, width: i
     assert scales.untyped_storage().nbytes() == ld * (width // 512) * 4
 
 
-@pytest.mark.parametrize("rows", [0, 1024, 1025])
-def test_producer_fake_layouts(rows: int) -> None:
+@pytest.mark.parametrize("rows,width", [(0, 6144), (1024, 6144), (1025, 6144), (1025, 4096)])
+def test_producer_fake_layouts(rows: int, width: int) -> None:
     with FakeTensorMode():
-        x = torch.empty((rows, 6144), dtype=torch.bfloat16)
-        gate = torch.empty((rows, 24, 256), dtype=torch.bfloat16)
-        _check_layout(sigmoid_mul_fp8_block_quant(x, gate), rows, 6144)
-        z = torch.empty_strided((rows, 48, 128), (16384, 128, 1), dtype=torch.bfloat16)
+        x = torch.empty((rows, width), dtype=torch.bfloat16)
+        gate = torch.empty((rows, width // 256, 256), dtype=torch.bfloat16)
+        _check_layout(sigmoid_mul_fp8_block_quant(x, gate), rows, width)
+        z = torch.empty_strided((rows, width // 128, 128), (16384, 128, 1), dtype=torch.bfloat16)
         norm = torch.empty((128,), dtype=torch.bfloat16)
-        _check_layout(gdn_norm_fp8_block_quant(x.view(-1, 128), z, norm, 1e-6), rows, 6144)
+        _check_layout(gdn_norm_fp8_block_quant(x.view(-1, 128), z, norm, 1e-6), rows, width)
         h = torch.empty((rows, 5120), dtype=torch.bfloat16)
         weight = torch.empty((5120,), dtype=torch.bfloat16)
         _check_layout(gemma_residual_norm_fp8_block_quant(h, h.clone(), weight, 1e-6), rows, 5120)

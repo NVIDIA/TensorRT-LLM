@@ -25,16 +25,15 @@ from torch import nn
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .fp8_block_fusion import (
-    HIDDEN_SIZE,
-    INTERMEDIATE_SIZE,
-    qwen_eager_fusion_disabled,
-    single_rank_projection,
-)
+from .fp8_block_fusion import qwen_eager_fusion_disabled, single_rank_projection
 from .linear import Linear
 
 if TYPE_CHECKING:
     from ..model_config import ModelConfig
+
+# Only the SM103 Gate/Up GEMM has these dimensions baked into its CUDA template.
+HIDDEN_SIZE = 5120
+INTERMEDIATE_SIZE = 17408
 
 
 class Fp8BlockGateUp(nn.Module):

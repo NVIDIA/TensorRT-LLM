@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ...mapping import Mapping
+from ..kernels.fused_ops.add_rmsnorm_fp8_quant import add_rmsnorm_fp8_quant_supported
 from ..utils import is_torch_compiling
 from .linear import Linear
 
@@ -36,11 +37,6 @@ if TYPE_CHECKING:
     from .rms_norm import RMSNorm
 
 
-# These dimensions describe the dense Qwen layers that support the fused producers.
-HIDDEN_SIZE = 5120
-INTERMEDIATE_SIZE = 17408
-OUTPUT_GATE_SHAPE = (24, 256)
-GDN_SHAPE = (48, 128)
 GDN_MIN_TOKENS = 768
 
 
@@ -71,6 +67,7 @@ def can_fuse_fp8_block_input(
         or input.ndim != 2
         or not input.is_contiguous()
         or input.shape[0] < min_tokens
+        or input.shape[1] == 0
         or input.shape[1] % 512 != 0
         or torch.is_grad_enabled()
         or torch.cuda.is_current_stream_capturing()
@@ -91,7 +88,7 @@ def can_fuse_residual_norm(
         or norm.return_hp_output
         or (norm.is_nvfp4 and norm.nvfp4_scale is not None)
         or norm.weight.dtype != torch.bfloat16
-        or norm.weight.shape != (HIDDEN_SIZE,)
+        or norm.weight.shape != (mlp.hidden_size,)
         or not norm.weight.is_contiguous()
         or norm.weight.device != hidden_states.device
         or mlp.split_gate_up
@@ -103,13 +100,11 @@ def can_fuse_residual_norm(
     return (
         projection.lora is None
         and projection.bias is None
-        and projection.weight.shape == (2 * INTERMEDIATE_SIZE, HIDDEN_SIZE)
+        and projection.weight.shape == (2 * mlp.intermediate_size, mlp.hidden_size)
         and can_fuse_fp8_block_input(projection, hidden_states)
         and isinstance(residual, torch.Tensor)
-        and residual.shape == hidden_states.shape
-        and residual.dtype == hidden_states.dtype
+        and add_rmsnorm_fp8_quant_supported(hidden_states, residual)
         and residual.device == hidden_states.device
-        and residual.is_contiguous()
         and not torch._C._overlaps(hidden_states, residual)
         and not qwen_eager_fusion_disabled()
     )
@@ -119,18 +114,14 @@ def can_fuse_output_gate(
     projection: Linear, attention_output: torch.Tensor, gate: torch.Tensor
 ) -> bool:
     """Check that the output and gate occupy distinct BF16 buffers."""
-    heads, head_dim = OUTPUT_GATE_SHAPE
-    width = heads * head_dim
     return (
         isinstance(attention_output, torch.Tensor)
-        and attention_output.ndim == 2
-        and attention_output.shape[1] == width
-        and projection.weight.shape == (HIDDEN_SIZE, width)
+        and gate.ndim == 3
+        and attention_output.shape == (gate.shape[0], gate.shape[1] * gate.shape[2])
         and can_fuse_fp8_block_input(projection, attention_output)
         and gate.dtype == torch.bfloat16
         and gate.device == attention_output.device
-        and gate.shape == (attention_output.shape[0], *OUTPUT_GATE_SHAPE)
-        and gate.stride() == (width, head_dim, 1)
+        and gate.is_contiguous()
         and not torch._C._overlaps(attention_output, gate)
         and not qwen_eager_fusion_disabled()
     )
@@ -143,13 +134,13 @@ def can_fuse_gdn_norm(
     if z.ndim != 3:
         return False
     tokens, heads, head_dim = z.shape
-    if tokens < GDN_MIN_TOKENS or (heads, head_dim) != GDN_SHAPE:
+    # Each scale word covers four 128-channel heads.
+    if tokens < GDN_MIN_TOKENS or head_dim != 128 or heads == 0 or heads % 4:
         return False
     width = heads * head_dim
     return (
         norm.fp8_scale is None
         and projection.lora is None
-        and norm.eps == 1e-6
         and norm.weight.dtype == torch.bfloat16
         and norm.weight.shape == (head_dim,)
         and norm.weight.is_contiguous()
@@ -159,7 +150,6 @@ def can_fuse_gdn_norm(
         and z.stride()[1:] == (head_dim, 1)
         and attn_out.shape == (tokens * heads, head_dim)
         and attn_out.is_contiguous()
-        and projection.weight.shape == (HIDDEN_SIZE, width)
         and can_fuse_fp8_block_input(
             projection, attn_out.view(-1, width), min_tokens=GDN_MIN_TOKENS
         )
