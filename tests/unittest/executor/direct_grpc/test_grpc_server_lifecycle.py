@@ -140,10 +140,16 @@ def test_direct_server_config_validation_and_field_parity(svc_mod: ModuleType) -
     assert native_default.max_concurrent_control_rpcs == 64
     assert native_default.control_rpc_timeout_ms == 5000
 
+    py_only_fields = {
+        "runtime_config",
+        "blob_service_config",
+        "control_handler_config",
+        "disagg_config",
+    }
     py_field_names = {
         ("bind_address" if f.name == "endpoint" else f.name)
         for f in dataclasses.fields(DirectGrpcServerConfig)
-        if f.name != "runtime_config"
+        if f.name not in py_only_fields
     }
     native_field_names = {
         name
@@ -686,8 +692,26 @@ async def test_set_health_state_guarded_after_stop_and_ingress_full_phase_retry_
             r_agg = _make_req(10)
             r_ctx = _make_req(11)
             r_ctx.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+            r_ctx.disagg.request_id = 1001
+            r_ctx.disagg.schedule_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
             r_gen = _make_req(12)
             r_gen.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+            r_gen.disagg.request_id = 1002
+            r_gen.disagg.schedule_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+            gen_digest = sm.compute_request_digest_v1_bytes(r_gen.SerializeToString())
+            gen_kv = pb.disagg_pb2.KvHandoff(
+                disagg_request_id=1002,
+                ctx_instance_id="ctx-0",
+                ctx_endpoint="127.0.0.1:9000",
+                transfer_backend="NIXL",
+                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                first_gen_tokens=[42],
+                request_digest=gen_digest,
+                digest_version=1,
+                expires_after_ms=30000,
+                effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=4),
+            )
+            r_gen.disagg.handoff.handoff_bytes = gen_kv.SerializeToString()
             await stream.write(
                 pb.session_pb2.ClientMessage(
                     submit_batch=pb.session_pb2.SubmitBatch(requests=[r_agg, r_ctx, r_gen])

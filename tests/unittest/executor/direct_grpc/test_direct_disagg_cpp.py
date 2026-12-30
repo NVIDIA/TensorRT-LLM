@@ -1,0 +1,785 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for C++20 disaggWire, SignedHandoff/RendezvousTicket, ReleaseHandoffs, and 3-point decoupling."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import struct
+import threading
+from types import ModuleType
+from typing import Protocol, cast
+
+import grpc
+import pytest
+
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult, PyResult
+from tensorrt_llm.bindings import executor as tllm
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.grpc import (
+    DirectGrpcEngineServer,
+    DirectGrpcServerConfig,
+    DisaggHandoffConfig,
+    DisaggHandoffManager,
+    build_default_capabilities,
+    map_request_proto,
+)
+from tensorrt_llm.executor.request import GenerationRequest
+
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
+# Exact golden SignedHandoff MAC vector matching test_engine_grpc_handoff.py.
+_GOLDEN_HANDOFF_BYTES = bytes.fromhex("09010000000000000012066374782d3031")
+_GOLDEN_KEY = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+_GOLDEN_KEY_ID = "k2026-01"
+_GOLDEN_SIGNED_MAC_HEX = "8c5a66182ae6b6b7173cf9410263ffc1805f9e548b18b76862cdf7bd4f984b22"
+
+
+class _AsyncBidiStream(Protocol):
+    async def write(self, msg: pb.session_pb2.ClientMessage) -> None: ...
+    async def read(self) -> pb.session_pb2.ServerMessage: ...
+    def cancel(self) -> bool: ...
+
+
+class _FakeContextPhaseParams:
+    def __init__(
+        self,
+        *,
+        first_gen_tokens: list[int],
+        opaque_state: bytes,
+        disagg_info_endpoint: str,
+        req_id: int = 0,
+    ) -> None:
+        self.first_gen_tokens = first_gen_tokens
+        self.opaque_state = opaque_state
+        self.disagg_info_endpoint = disagg_info_endpoint
+        self.req_id = req_id
+        self.draft_tokens: list[int] = []
+        self.ctx_dp_rank = 0
+
+
+def _make_llm_response(
+    client_id: int,
+    tokens: list[int],
+    *,
+    is_final: bool = True,
+    finish_reason: tllm.FinishReason | None = None,
+    error_msg: str = "",
+    opaque_state: bytes = b"nixl-opaque-v1",
+    ctx_endpoint: str = "127.0.0.1:9911",
+) -> LlmResponse:
+    if error_msg:
+        return LlmResponse(client_id, error_msg=error_msg, client_id=client_id)
+    t_res = tllm.Result()
+    t_res.is_final = is_final
+    t_res.is_sequence_final = is_final
+    t_res.output_token_ids = [list(tokens)]
+    t_res.sequence_index = 0
+    t_res.decoding_iter = 1
+    t_res.finish_reasons = [
+        finish_reason
+        if finish_reason is not None
+        else (tllm.FinishReason.END_ID if is_final else tllm.FinishReason.NOT_FINISHED)
+    ]
+    py_res = PyResult(prompt_len=3, max_new_tokens=16, return_log_probs=False)
+    llm_res = LlmResult(t_res, py_res, is_final=is_final)
+    setattr(llm_res, "cached_tokens", 2)
+    setattr(
+        llm_res,
+        "context_phase_params",
+        _FakeContextPhaseParams(
+            first_gen_tokens=list(tokens),
+            opaque_state=opaque_state,
+            disagg_info_endpoint=ctx_endpoint,
+            req_id=client_id,
+        ),
+    )
+    return LlmResponse(client_id, result=llm_res, client_id=client_id)
+
+
+class _FakeDisaggWorker:
+    """Minimal rank-0 BaseWorker double supporting context_only & generation_only requests."""
+
+    def __init__(self, *, hold_context: bool = False, gen_error: str = "") -> None:
+        self.result_queue: object | None = None
+        self.postproc_queues: object | None = None
+        self.frontend_result_queues: object | None = None
+        self.engine = None
+        self.llm_args = None
+        self.max_seq_len = 256
+        self.vocab_size = 512
+        self._lock = threading.Lock()
+        self._next_cid = 100
+        self._hold_context = hold_context
+        self._gen_error = gen_error
+        self._held: dict[int, GenerationRequest] = {}
+        self.aborted_cids: list[int] = []
+        self.released_handoffs: list[int] = []
+
+    def set_result_queue(self, queue: object) -> None:
+        self.result_queue = queue
+
+    def _get_next_client_id(self) -> int:
+        with self._lock:
+            self._next_cid += 1
+            return self._next_cid
+
+    def _pop_result(self, client_id: int) -> None:
+        with self._lock:
+            self._held.pop(client_id, None)
+
+    def release_handoff(self, disagg_request_id: int) -> None:
+        with self._lock:
+            self.released_handoffs.append(int(disagg_request_id))
+
+    def abort_request(self, client_id: int) -> None:
+        with self._lock:
+            self.aborted_cids.append(int(client_id))
+            self._held.pop(client_id, None)
+        q = self.result_queue
+        if q is not None and hasattr(q, "put"):
+            q.put(
+                [
+                    _make_llm_response(
+                        client_id,
+                        [],
+                        is_final=True,
+                        finish_reason=tllm.FinishReason.CANCELLED,
+                    )
+                ]
+            )
+
+    def complete_held(self, client_id: int) -> None:
+        with self._lock:
+            self._held.pop(client_id, None)
+        q = self.result_queue
+        assert q is not None and hasattr(q, "put")
+        q.put([_make_llm_response(client_id, [77], is_final=True)])
+
+    def submit(self, request: GenerationRequest) -> None:
+        cid = int(request.id or 0)
+        dp = getattr(request, "disaggregated_params", None)
+        req_type = getattr(dp, "request_type", None)
+        if req_type == "context_only" and self._hold_context:
+            with self._lock:
+                self._held[cid] = request
+            return
+        q = self.result_queue
+        assert q is not None and hasattr(q, "put")
+        if req_type == "generation_only" and self._gen_error:
+            q.put([_make_llm_response(cid, [], error_msg=self._gen_error)])
+            return
+        q.put(
+            [
+                _make_llm_response(
+                    cid, [42, 43] if req_type != "context_only" else [42], is_final=True
+                )
+            ]
+        )
+
+
+def _disagg_caps(
+    *, require_hmac: bool = True, key_id: str = "k1"
+) -> pb.capabilities_pb2.Capabilities:
+    caps = build_default_capabilities(vocab_size=512, max_seq_len=256)
+    del caps.disagg.phases[:]
+    caps.disagg.phases.extend(
+        [
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_CONTEXT_ONLY,
+            pb.common_pb2.PHASE_GENERATION_ONLY,
+        ]
+    )
+    caps.disagg.instance_id = "ctx-inst-0"
+    caps.disagg.transfer_backend = "NIXL"
+    caps.disagg.max_handoff_bytes = 65536
+    caps.disagg.schedule_styles.extend(
+        [
+            pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+            pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+        ]
+    )
+    if require_hmac:
+        caps.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256
+        caps.disagg.integrity.key_ids.append(key_id)
+    return caps
+
+
+def test_cpp_sha256_hmac_and_golden_signed_handoff_parity(svc_mod: ModuleType) -> None:
+    """C++ disaggWire SHA-256 and HMAC-SHA256 match hashlib/hmac and golden SignedHandoff vector."""
+    for payload in (b"", b"abc", b"x" * 64, b"y" * 129, bytes(range(256))):
+        assert svc_mod.sha256_bytes(payload) == hashlib.sha256(payload).digest()
+        assert (
+            svc_mod.hmac_sha256_bytes(_GOLDEN_KEY, payload)
+            == hmac.new(_GOLDEN_KEY, payload, hashlib.sha256).digest()
+        )
+    # Long key (> 64 bytes) exercises RFC 2104 key hashing branch.
+    long_key = b"K" * 100
+    assert (
+        svc_mod.hmac_sha256_bytes(long_key, b"disagg-test")
+        == hmac.new(long_key, b"disagg-test", hashlib.sha256).digest()
+    )
+
+    domain = b"trtllm.engine.v1.SignedHandoff\x00"
+    mac_input = (
+        domain
+        + struct.pack("<I", len(_GOLDEN_KEY_ID))
+        + _GOLDEN_KEY_ID.encode("utf-8")
+        + _GOLDEN_HANDOFF_BYTES
+    )
+    computed = svc_mod.hmac_sha256_bytes(_GOLDEN_KEY, mac_input)
+    assert computed.hex() == _GOLDEN_SIGNED_MAC_HEX
+
+    # Verify SignedHandoff directly over raw golden bytes without re-encoding.
+    signed = pb.disagg_pb2.SignedHandoff(
+        handoff_bytes=_GOLDEN_HANDOFF_BYTES,
+        mac=bytes.fromhex(_GOLDEN_SIGNED_MAC_HEX),
+        key_id=_GOLDEN_KEY_ID,
+    )
+    ok, code, _field, _msg, unpacked = svc_mod.verify_and_unpack_handoff_bytes(
+        signed.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        True,
+        65536,
+    )
+    assert ok and code == 0
+    kv = pb.disagg_pb2.KvHandoff()
+    kv.ParseFromString(unpacked)
+    assert kv.disagg_request_id == 1 and kv.ctx_instance_id == "ctx-01"
+
+    # Tampering a single byte must fail with HANDOFF_INVALID (102).
+    tampered = pb.disagg_pb2.SignedHandoff(
+        handoff_bytes=bytes.fromhex("09020000000000000012066374782d3031"),
+        mac=bytes.fromhex(_GOLDEN_SIGNED_MAC_HEX),
+        key_id=_GOLDEN_KEY_ID,
+    )
+    ok_bad, code_bad, _, _, _ = svc_mod.verify_and_unpack_handoff_bytes(
+        tampered.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        True,
+        65536,
+    )
+    assert not ok_bad
+    assert code_bad == int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID)
+
+
+def test_cpp_rendezvous_ticket_and_request_digest_v1_parity(svc_mod: ModuleType) -> None:
+    """RendezvousTicket HMAC/expiry and canonical request_digest v1 match protocol contracts."""
+    now_ms = 1_700_000_000_000
+    ticket = pb.disagg_pb2.RendezvousTicket(
+        ctx_instance_id="ctx-inst-0",
+        transfer_backend="NIXL",
+        attention_dp_rank=2,
+        endpoint="127.0.0.1:19000",
+        issued_at_unix_ms=now_ms,
+        ttl_ms=5000,
+    )
+    signed_raw = svc_mod.sign_rendezvous_ticket_bytes(
+        ticket.SerializeToString(), _GOLDEN_KEY_ID, _GOLDEN_KEY
+    )
+    ok, code, _, _ = svc_mod.verify_rendezvous_ticket_bytes(
+        signed_raw, {_GOLDEN_KEY_ID: _GOLDEN_KEY}, True, now_ms + 1000, 30000
+    )
+    assert ok and code == 0
+
+    # Expired ticket must fail with HANDOFF_INVALID (102).
+    ok_exp, code_exp, _, _ = svc_mod.verify_rendezvous_ticket_bytes(
+        signed_raw, {_GOLDEN_KEY_ID: _GOLDEN_KEY}, True, now_ms + 50000, 1000
+    )
+    assert not ok_exp and code_exp == int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID)
+
+    # Request digest v1 must match wire_codec and ignore handle / streaming differences.
+    req_a = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[10, 20, 30],
+        streaming=True,
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        sampling=pb.request_pb2.SamplingParams(temperature=0.7, top_p=0.9),
+        stop=pb.request_pb2.StopParams(max_tokens=16),
+    )
+    req_b = pb.request_pb2.Request()
+    req_b.CopyFrom(req_a)
+    req_b.handle = 999
+    req_b.streaming = False
+    req_b.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+    digest_a = svc_mod.compute_request_digest_v1_bytes(req_a.SerializeToString())
+    digest_b = svc_mod.compute_request_digest_v1_bytes(req_b.SerializeToString())
+    assert len(digest_a) == 32
+    assert digest_a == digest_b
+
+    req_c = pb.request_pb2.Request()
+    req_c.CopyFrom(req_a)
+    req_c.prompt_tokens.append(31)
+    assert svc_mod.compute_request_digest_v1_bytes(req_c.SerializeToString()) != digest_a
+
+    req_d = pb.request_pb2.Request()
+    req_d.CopyFrom(req_a)
+    req_d.sampling.temperature = 0.2
+    assert svc_mod.compute_request_digest_v1_bytes(req_d.SerializeToString()) != digest_a
+
+
+def test_cpp_disagg_error_code_100_to_109_matrix(svc_mod: ModuleType) -> None:
+    """Validate complete ErrorCode 100..109 admission and runtime classification coverage."""
+    caps_no_disagg = build_default_capabilities(vocab_size=512, max_seq_len=256)
+    req_ctx = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[1, 2, 3],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+    )
+    req_ctx.disagg.request_id = 500
+    # 100: DISAGG_UNAVAILABLE when transfer_backend unset / disagg disabled.
+    ok, code, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_ctx.SerializeToString(), caps_no_disagg.SerializeToString(), {}, 1000, 30000
+    )
+    assert not ok and code == int(pb.common_pb2.ERROR_CODE_DISAGG_UNAVAILABLE)
+
+    # 101: PHASE_NOT_SUPPORTED when transfer_backend set but phase omitted.
+    caps_ctx_only = _disagg_caps(require_hmac=False)
+    del caps_ctx_only.disagg.phases[:]
+    caps_ctx_only.disagg.phases.extend(
+        [pb.common_pb2.PHASE_AGGREGATED, pb.common_pb2.PHASE_CONTEXT_ONLY]
+    )
+    req_gen = pb.request_pb2.Request(
+        handle=2,
+        prompt_tokens=[1, 2, 3],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+    )
+    ok, code, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_gen.SerializeToString(), caps_ctx_only.SerializeToString(), {}, 1000, 30000
+    )
+    assert not ok and code == int(pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED)
+
+    caps = _disagg_caps(require_hmac=True, key_id=_GOLDEN_KEY_ID)
+    # 102: HANDOFF_INVALID when generation request lacks handoff.
+    ok, code, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_gen.SerializeToString(),
+        caps.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        1000,
+        30000,
+    )
+    assert not ok and code == int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID)
+
+    # 103: UNSUPPORTED_IN_DISAGG for n > 1 in v1.
+    req_n2 = pb.request_pb2.Request()
+    req_n2.CopyFrom(req_ctx)
+    req_n2.sampling.num_sequences = 2
+    ok, code, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_n2.SerializeToString(),
+        caps.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        1000,
+        30000,
+    )
+    assert not ok and code == int(pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG)
+
+    # 105: PEER_INCOMPATIBLE on mismatched transfer_backend.
+    digest = svc_mod.compute_request_digest_v1_bytes(req_gen.SerializeToString())
+    bad_backend_kv = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=700,
+        ctx_instance_id="ctx-inst-0",
+        ctx_endpoint="127.0.0.1:9000",
+        transfer_backend="UCX",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        first_gen_tokens=[42],
+        request_digest=digest,
+        digest_version=1,
+        expires_after_ms=30000,
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=8),
+    )
+    req_gen_bad = pb.request_pb2.Request()
+    req_gen_bad.CopyFrom(req_gen)
+    req_gen_bad.disagg.request_id = 700
+    req_gen_bad.disagg.schedule_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+    req_gen_bad.disagg.handoff.ParseFromString(
+        svc_mod.sign_handoff_bytes(bad_backend_kv.SerializeToString(), _GOLDEN_KEY_ID, _GOLDEN_KEY)
+    )
+    ok, code, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_gen_bad.SerializeToString(),
+        caps.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        1000,
+        30000,
+    )
+    assert not ok and code == int(pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE)
+
+    # 104: ALREADY_EXISTS via DisaggHandoffManager duplicate context id.
+    mgr = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-inst-0"),
+        service_mod=svc_mod,
+    )
+    ok1, c1, _ = mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=1, handle=1, disagg_request_id=888
+    )
+    ok2, c2, _ = mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=1, handle=2, disagg_request_id=888
+    )
+    assert ok1 and c1 == 0
+    assert not ok2 and c2 == int(pb.common_pb2.ERROR_CODE_ALREADY_EXISTS)
+
+    # 106..109: runtime post-admission error classification.
+    assert svc_mod.classify_disagg_runtime_error("handoff not found or expired") == int(
+        pb.common_pb2.ERROR_CODE_HANDOFF_NOT_FOUND
+    )
+    assert svc_mod.classify_disagg_runtime_error("peer unreachable: connection refused") == int(
+        pb.common_pb2.ERROR_CODE_PEER_UNREACHABLE
+    )
+    assert svc_mod.classify_disagg_runtime_error("kv transfer failed on NIXL channel") == int(
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED
+    )
+    assert svc_mod.classify_disagg_runtime_error("kv transfer timed out after 5000ms") == int(
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT
+    )
+
+
+def test_release_handoffs_state_machine_and_tombstone(svc_mod: ModuleType) -> None:
+    """ReleaseHandoffs enforces ctx_instance_id and covers RELEASED, NOT_FOUND, IN_TRANSFER, PENDING_CANCELLED."""
+    mgr = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-A", handoff_ttl_ms=5000),
+        service_mod=svc_mod,
+    )
+    # Prepare 3 handoffs in different states: 10=pending_context, 20=created, 30=in_transfer.
+    assert mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=1, handle=1, disagg_request_id=10
+    )[0]
+    assert mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=1, handle=2, disagg_request_id=20
+    )[0]
+    assert mgr.mark_context_done(1, 2, 20)
+    assert mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=1, handle=3, disagg_request_id=30
+    )[0]
+    assert mgr.mark_context_done(1, 3, 30)
+    assert mgr.mark_in_transfer(30)
+
+    # Wrong ctx_instance_id fails whole batch with INVALID_ARGUMENT (3) without mutating state.
+    bad_req = pb.control_pb2.ReleaseHandoffsRequest(
+        items=[pb.disagg_pb2.HandoffKey(ctx_instance_id="wrong-inst", disagg_request_id=20)]
+    )
+    st_bad, _msg, _ = mgr.release_handoffs(bad_req)
+    assert st_bad == 3
+    assert mgr.active_handoffs_count() == 2
+
+    cancelled: list[tuple[int, int]] = []
+    released_kv: list[int] = []
+    rel_req = pb.control_pb2.ReleaseHandoffsRequest(
+        items=[
+            pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-A", disagg_request_id=10),
+            pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-A", disagg_request_id=20),
+            pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-A", disagg_request_id=30),
+            pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-A", disagg_request_id=999),
+        ]
+    )
+    st, _, resp = mgr.release_handoffs(
+        rel_req,
+        cancel_fn=lambda s, h: cancelled.append((s, h)),
+        release_kv_fn=lambda did, *, client_id=None: released_kv.append(did),
+    )
+    assert st == 0
+    statuses = [r.status for r in resp.results]
+    assert statuses == [
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER,
+        pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
+    ]
+    assert cancelled == [(1, 1)]
+    assert released_kv == [20]
+    # Tombstone suppresses CONTEXT_DONE for id=10.
+    assert not mgr.mark_context_done(1, 1, 10)
+    # Completing transfer for id=30 honors deferred release without interrupting earlier.
+    mgr.mark_transfer_done(
+        30,
+        success=True,
+        release_kv_fn=lambda did, *, client_id=None: released_kv.append(did),
+    )
+    assert released_kv == [20, 30]
+    assert mgr.active_handoffs_count() == 0
+
+    load = mgr.to_load_info_proto()
+    assert load.released_handoffs == 2
+    assert load.pending_cancelled_handoffs == 1
+
+
+def test_three_point_decoupling_reclaims_only_undelivered_handoffs_on_disconnect(
+    svc_mod: ModuleType,
+) -> None:
+    """Disconnect reclaims undelivered CONTEXT_DONE handoffs while keeping delivered ones alive."""
+    mgr = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-0", handoff_ttl_ms=30000),
+        service_mod=svc_mod,
+    )
+    # Handoff 100 (handle 1): CONTEXT_DONE delivered & acked before disconnect.
+    # Handoff 200 (handle 2): CONTEXT_DONE still unacked in outbox at disconnect.
+    mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=7, handle=1, disagg_request_id=100
+    )
+    mgr.mark_context_done(7, 1, 100)
+    mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY), session_id=7, handle=2, disagg_request_id=200
+    )
+    mgr.mark_context_done(7, 2, 200)
+    assert mgr.active_handoffs_count() == 2
+
+    reclaimed_ids: list[int] = []
+    n = mgr.reclaim_undelivered_on_disconnect(
+        7,
+        undelivered_done_handles=[2],
+        release_kv_fn=lambda did, *, client_id=None: reclaimed_ids.append(did),
+    )
+    assert n == 1
+    assert reclaimed_ids == [200]
+    assert mgr.active_handoffs_count() == 1
+    load = mgr.to_load_info_proto()
+    assert load.released_undelivered_handoffs == 1
+    assert load.active_handoffs == 1
+
+
+@pytest.mark.asyncio
+async def test_live_grpc_context_done_to_generation_only_roundtrip(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Live 1-hop gRPC roundtrip: CONTEXT_ONLY -> SignedHandoff -> GENERATION_ONLY + ReleaseHandoffs."""
+    rm, sm = native_mods
+    worker = _FakeDisaggWorker()
+    caps = _disagg_caps(require_hmac=True, key_id=_GOLDEN_KEY_ID)
+    disagg_cfg = DisaggHandoffConfig(
+        enabled=True,
+        instance_id="ctx-inst-0",
+        transfer_backend="NIXL",
+        ctx_endpoint="127.0.0.1:9911",
+        hmac_keys={_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        signing_key_id=_GOLDEN_KEY_ID,
+        handoff_ttl_ms=30000,
+    )
+    cfg = DirectGrpcServerConfig(endpoint="127.0.0.1:0", disagg_config=disagg_cfg)
+    srv = DirectGrpcEngineServer(
+        worker=cast(BaseWorker, worker),
+        config=cfg,
+        capabilities=caps,
+        ring_module=rm,
+        service_module=sm,
+    )
+    srv.start()
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            sess_stub = grpc_stubs.SessionServiceStub(ch)
+            ctrl_stub = grpc_stubs.ControlServiceStub(ch)
+            stream = cast(_AsyncBidiStream, sess_stub.Stream())
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    open=pb.session_pb2.SessionOpen(
+                        version=pb.common_pb2.ProtocolVersion(major=1, minor=3),
+                        frontend_label="disagg-e2e",
+                    )
+                )
+            )
+            acc = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert acc.WhichOneof("payload") == "accepted"
+
+            # 1. Submit CONTEXT_ONLY request and receive CONTEXT_DONE with SignedHandoff.
+            ctx_req = pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[10, 20, 30],
+                streaming=True,
+                phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+            )
+            ctx_req.disagg.request_id = 4242
+            ctx_req.disagg.schedule_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(requests=[ctx_req])
+                )
+            )
+            signed_handoff: pb.disagg_pb2.SignedHandoff | None = None
+            frame_seq = 0
+            for _ in range(8):
+                msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                if msg.WhichOneof("payload") == "frame":
+                    frame_seq = int(msg.frame.frame_seq)
+                    for row in wire_codec.decode_frame(msg.frame):
+                        if row.handle == 1 and row.finish == int(
+                            pb.common_pb2.FINISH_REASON_CONTEXT_DONE
+                        ):
+                            assert isinstance(row.extra, pb.output_pb2.RowExtra)
+                            signed_handoff = row.extra.handoff
+                            break
+                    if signed_handoff is not None:
+                        break
+            assert signed_handoff is not None
+            assert len(signed_handoff.mac) == 32
+            assert signed_handoff.key_id == _GOLDEN_KEY_ID
+
+            # 2. Forward the SignedHandoff verbatim in a GENERATION_ONLY request.
+            gen_req = pb.request_pb2.Request(
+                handle=2,
+                prompt_tokens=[10, 20, 30],
+                streaming=True,
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+            )
+            gen_req.disagg.request_id = 4242
+            gen_req.disagg.schedule_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+            gen_req.disagg.handoff.CopyFrom(signed_handoff)
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(
+                        requests=[gen_req], consumed_frame_seq=frame_seq
+                    )
+                )
+            )
+            gen_tokens: list[int] = []
+            for _ in range(8):
+                msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                kind = msg.WhichOneof("payload")
+                if kind == "submit_ack":
+                    assert not msg.submit_ack.rejected, msg.submit_ack.rejected
+                elif kind == "frame":
+                    for row in wire_codec.decode_frame(msg.frame):
+                        if row.handle == 2:
+                            gen_tokens.extend(int(t) for t in row.tokens)
+                    if gen_tokens:
+                        break
+            assert gen_tokens == [42, 43]
+
+            # 3. ReleaseHandoffs over live ControlService RPC releases handoff 4242.
+            rel_resp = await asyncio.wait_for(
+                ctrl_stub.ReleaseHandoffs(
+                    pb.control_pb2.ReleaseHandoffsRequest(
+                        items=[
+                            pb.disagg_pb2.HandoffKey(
+                                ctx_instance_id="ctx-inst-0", disagg_request_id=4242
+                            )
+                        ]
+                    )
+                ),
+                timeout=5.0,
+            )
+            assert len(rel_resp.results) == 1
+            assert rel_resp.results[0].status == pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED
+            assert 4242 in worker.released_handoffs
+
+            # 4. GetLoad reflects DisaggLoadInfo counters.
+            srv.runtime.publish_metrics_once()
+            load_resp = await asyncio.wait_for(
+                ctrl_stub.GetLoad(pb.control_pb2.GetLoadRequest()), timeout=5.0
+            )
+            assert load_resp.disagg.accepted_context_only == 1
+            assert load_resp.disagg.accepted_generation_only == 1
+            assert load_resp.disagg.context_done_emitted == 1
+            assert load_resp.disagg.released_handoffs == 1
+
+            stream.cancel()
+    finally:
+        srv.stop(grace_ms=500)
+
+
+def test_disagg_security_dp_rank_fail_closed_and_mapper_fields(svc_mod: ModuleType) -> None:
+    """Cover GENERATION_FIRST ctx_dp_rank check, HMAC fail-closed, key rotation, and benchmark_gen_only."""
+    # 1. GENERATION_FIRST ctx_dp_rank mismatch with signed RendezvousTicket is rejected.
+    ticket = pb.disagg_pb2.RendezvousTicket(
+        ctx_instance_id="ctx-0",
+        transfer_backend="NIXL",
+        endpoint="127.0.0.1:9000",
+        attention_dp_rank=2,
+        issued_at_unix_ms=1000,
+        ttl_ms=60000,
+    )
+    signed_ticket = pb.disagg_pb2.RendezvousTicket()
+    signed_ticket.ParseFromString(
+        svc_mod.sign_rendezvous_ticket_bytes(
+            ticket.SerializeToString(), _GOLDEN_KEY_ID, _GOLDEN_KEY
+        )
+    )
+    kv_gf = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=77,
+        ctx_instance_id="ctx-0",
+        ctx_endpoint="127.0.0.1:9000",
+        transfer_backend="NIXL",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+        ctx_dp_rank=1,
+        rendezvous_ticket=signed_ticket,
+    )
+    req_gf = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[1, 2, 3],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=4),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=77,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_gf.SerializeToString()),
+        ),
+    )
+    caps_gf = _disagg_caps(require_hmac=True, key_id=_GOLDEN_KEY_ID)
+    caps_gf.disagg.schedule_styles.append(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+    ok, code, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_gf.SerializeToString(),
+        caps_gf.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        2000,
+        30000,
+    )
+    assert not ok and code == int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID)
+
+    # 2. HMAC fail-closed when keys configured even if capabilities scheme is NONE.
+    caps_none = _disagg_caps(require_hmac=False)
+    req_unsigned = pb.request_pb2.Request()
+    req_unsigned.CopyFrom(req_gf)
+    req_unsigned.disagg.schedule_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+    ok_u, code_u, _, _, _ = svc_mod.validate_disagg_request_bytes(
+        req_unsigned.SerializeToString(),
+        caps_none.SerializeToString(),
+        {_GOLDEN_KEY_ID: _GOLDEN_KEY},
+        2000,
+        30000,
+    )
+    assert not ok_u and code_u == int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID)
+
+    # 3. benchmark_gen_only (no handoff) maps cleanly + queue_age_us / prefill_usage pass through.
+    req_bench = pb.request_pb2.Request(
+        handle=2,
+        prompt_tokens=[1, 2, 3],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        queue_age_us=250_000,
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=4),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=99,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        ),
+    )
+    mapped_bench = map_request_proto(req_bench, allow_disagg=True)
+    dp = mapped_bench.generation_request.disaggregated_params
+    assert dp is not None and dp.request_type == "generation_only"
+    assert dp.orig_elapsed_s == pytest.approx(0.25)
+
+    # 4. DisaggHandoffManager rejects non-empty ctx_instance_id when local instance_id is empty,
+    #    and supports key rotation via update_hmac_keys.
+    mgr_empty = DisaggHandoffManager(DisaggHandoffConfig(enabled=True, instance_id=""))
+    st_bad, _, _ = mgr_empty.release_handoffs(
+        pb.control_pb2.ReleaseHandoffsRequest(
+            items=[pb.disagg_pb2.HandoffKey(ctx_instance_id="other", disagg_request_id=1)]
+        )
+    )
+    assert st_bad == 3  # INVALID_ARGUMENT
+
+    mgr_rot = DisaggHandoffManager(
+        DisaggHandoffConfig(
+            enabled=True,
+            instance_id="ctx-rot",
+            hmac_keys={"k1": b"\x01" * 32},
+            signing_key_id="k1",
+            require_hmac=True,
+        ),
+        service_mod=svc_mod,
+    )
+    mgr_rot.update_hmac_keys({"k2": b"\x02" * 32})
+    signed_extra = mgr_rot.build_context_done_row_extra(
+        pb.disagg_pb2.KvHandoff(disagg_request_id=12, ctx_instance_id="ctx-rot")
+    )
+    assert signed_extra.handoff.key_id == "k2" and len(signed_extra.handoff.mac) == 32
