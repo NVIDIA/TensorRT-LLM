@@ -216,7 +216,9 @@ def run(args):
     # Compare the per-step timeout snapshots with the real results before merge_results
     # rewrites results.xml and deletes the isolated results: results-timeout.xml keeps only
     # the tests that never got a real result.
-    finalize_timeouts(output_dir, stage_name)
+    finalize_timeouts(
+        output_dir, stage_name, os.environ.get("TIMEOUT_EVIDENCE_FILE"), prune_results=False
+    )
     merge_results(output_dir, stage_name, outcomes)
 
     print_banner(f"TEST EXECUTION COMPLETE — stage [{stage_name}]")

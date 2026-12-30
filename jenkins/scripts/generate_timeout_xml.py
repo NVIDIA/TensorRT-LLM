@@ -69,9 +69,13 @@ def parse_xml_classname_name_file_from_testname(
     # Get class name
     if is_unittest_case:
         classname = stage_name + ".test_unittests"
-    elif len(parts) == 3:
+    elif len(parts) >= 3:
         classname = (
-            stage_name + "." + parts[0].replace(".py", "").replace("/", ".") + "." + parts[1]
+            stage_name
+            + "."
+            + parts[0].replace(".py", "").replace("/", ".")
+            + "."
+            + ".".join(parts[1:-1])
         )
     else:
         classname = stage_name + "." + parts[0].replace(".py", "").replace("/", ".")

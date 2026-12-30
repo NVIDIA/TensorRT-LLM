@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 try:
     from _pytest.config import Config
-    from _pytest.junitxml import LogXML
+    from _pytest.junitxml import LogXML, mangle_test_address
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
@@ -888,6 +888,7 @@ class PeriodicJUnitXML:
         self.logxml: Optional[LogXML] = None
         self.config = None
         self.finished_nodeids: set[str] = set()
+        self._active_nodeids: set[str] = set()
         self.session_complete = False
 
         # Seconds spent on per-test report files, summarized at session end.
@@ -961,7 +962,9 @@ class PeriodicJUnitXML:
         if not self.save_unfinished_test:
             return
         # A new attempt of the same nodeid must remain tracked until it finishes.
+        is_retry = nodeid in self._active_nodeids or nodeid in self.finished_nodeids
         self._completed_unfinished_tests.discard(nodeid)
+        self._active_nodeids.add(nodeid)
         unfinished_test_path = self.unfinished_test_path or os.path.join(
             os.path.dirname(self.xmlpath), "unfinished_test.txt")
         start = time.perf_counter()
@@ -981,6 +984,9 @@ class PeriodicJUnitXML:
             self._replace_unfinished_tests(unfinished_test_path,
                                            recorded + started,
                                            temp_suffix=".start.tmp")
+            if is_retry:
+                # Publish the active attempt before setup can terminate the process.
+                self._generate_report()
         except OSError as e:
             self._log_warning(
                 f"Error writing unfinished test {nodeid} to {unfinished_test_path}: {e}"
@@ -1002,6 +1008,7 @@ class PeriodicJUnitXML:
 
         # Only increment counter and check for save on teardown phase
         if report.when == "teardown":
+            self._active_nodeids.discard(report.nodeid)
             self.finished_nodeids.add(report.nodeid)
             self.completed_tests += 1
             current_time = time.time()
@@ -1148,8 +1155,19 @@ class PeriodicJUnitXML:
                                       "property",
                                       name=name,
                                       value=value)
+                active_keys = set()
+                for nodeid in self._active_nodeids:
+                    names = mangle_test_address(nodeid)
+                    active_keys.add((".".join(names[:-1]), names[-1]))
                 for node_reporter in self.logxml.node_reporters_ordered:
-                    suite_node.append(node_reporter.to_xml())
+                    testcase = node_reporter.to_xml()
+                    classname = testcase.get("classname", "")
+                    name = testcase.get("name", "")
+                    if (classname, name) in active_keys:
+                        testcase.set("unfinished_test", "1")
+                    else:
+                        testcase.attrib.pop("unfinished_test", None)
+                    suite_node.append(testcase)
 
                 testsuites = ET.Element("testsuites")
                 testsuites.append(suite_node)

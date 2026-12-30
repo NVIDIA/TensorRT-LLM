@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import test_rerun
+from timeout_snapshot import prune_unfinished_results
 
 
 def count_xml_results(xml_path):
@@ -170,4 +171,5 @@ def merge_results(output_dir, stage_name, outcomes):
             except OSError:
                 pass
 
+    prune_unfinished_results(output_dir, stage_name)
     print("Result merging completed")

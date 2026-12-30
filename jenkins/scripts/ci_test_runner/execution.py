@@ -911,7 +911,6 @@ def check_and_rerun(
     test_list_file,
     first_run_log=None,
     rerun_policy=None,
-    stage_name=None,
 ):
     """Classify the failures of a run and rerun the eligible ones.
 
@@ -927,7 +926,6 @@ def check_and_rerun(
         first_run_log: Output tail of the run being checked.
         rerun_policy: The stage's rerun policy from jenkins/config/rerun_policy.yml;
             None applies the policy's default.
-        stage_name: Name of the test stage, used in the timeout snapshots.
 
     Returns:
         RunOutcome for the run that wrote ``result_xml``.
@@ -959,13 +957,7 @@ def check_and_rerun(
     # The lists are written, so this run's unfinished tests can be snapshotted and cleared
     # before a rerun starts: a passing rerun would delete them, and leftovers (such as a
     # crashed test in rerun_0.txt) would otherwise show up as unfinished in the rerun.
-    end_step(
-        output_dir,
-        stage_name,
-        timeout_snapshot.step_phase(rerun_tag, rerun=False),
-        first_run_log,
-        [os.path.join(rerun_dir, f"rerun_{times}.txt") for times in [1, 2]],
-    )
+    end_step(output_dir, timeout_snapshot.step_phase(rerun_tag, rerun=False))
     if os.path.exists(os.path.join(rerun_dir, "rerun_0.txt")):
         outcome.not_rerun = True
         print(
@@ -991,7 +983,7 @@ def check_and_rerun(
         rerun_phase = timeout_snapshot.step_phase(rerun_tag, rerun=True)
         timeout_snapshot.begin_step(output_dir, rerun_phase)
         rc, _, _ = run_pytest(rerun_cmd, working_dir, log_path=rerun_log)
-        end_step(output_dir, stage_name, rerun_phase, rerun_log)
+        end_step(output_dir, rerun_phase)
 
         if os.path.exists(xml_file):
             outcome.rerun_xmls.append(xml_file)
@@ -1012,14 +1004,9 @@ def check_and_rerun(
     return outcome
 
 
-def end_step(output_dir, stage_name, phase, log_path=None, rerun_lists=()):
-    """Snapshot a finished step's unfinished tests into timeout_<phase>*.xml, then clear them.
-
-    The sub-test results of the cases in rerun_lists are copied first, because the rerun
-    overwrites them. The step's own pytest log is the timeout evidence.
-    """
-    evidence = log_path if log_path and os.path.exists(log_path) else None
-    timeout_snapshot.end_step(output_dir, stage_name or "", phase, evidence, rerun_lists)
+def end_step(output_dir, phase):
+    """Snapshot a finished step's unfinished nodeids into ``timeout_snapshots/``, then clear them."""
+    timeout_snapshot.end_step(output_dir, phase)
 
 
 def run_regular_tests(
@@ -1055,7 +1042,7 @@ def run_regular_tests(
     passed, failed = count_xml_results(result_xml)
     print_phase_summary("REGULAR TESTS", passed, failed, elapsed, phase_failed=rc != 0)
     if rc == 0:
-        end_step(output_dir, stage_name, regular_phase, first_run_log)
+        end_step(output_dir, regular_phase)
         return RunOutcome(result_xml)
 
     print_banner(f"RERUN — checking failed regular tests for stage [{stage_name}]", char="-")
@@ -1069,7 +1056,6 @@ def run_regular_tests(
         regular_list,
         first_run_log,
         rerun_policy=rerun_policy,
-        stage_name=stage_name,
     )
 
 
@@ -1128,7 +1114,7 @@ def run_isolated_tests(
         )
 
         if rc == 0:
-            end_step(output_dir, stage_name, iso_phase, first_run_log)
+            end_step(output_dir, iso_phase)
             outcome = RunOutcome(xml_path)
         else:
             if elapsed < _FAST_FAILURE_THRESHOLD_SECS:
@@ -1153,7 +1139,6 @@ def run_isolated_tests(
                 single_test_file,
                 first_run_log,
                 rerun_policy=rerun_policy,
-                stage_name=stage_name,
             )
             if outcome.failed_after_rerun:
                 print(f"Isolated test {i + 1} ({test_name}) failed after rerun attempt")

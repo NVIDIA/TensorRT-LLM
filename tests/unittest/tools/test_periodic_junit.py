@@ -497,8 +497,12 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     nodeid = "test_example.py::test_retry"
     reporter.pytest_runtest_logstart(nodeid, None)
     _complete_test(reporter, nodeid)
+    reporter._generate_report()
     reporter.pytest_runtest_logstart(nodeid, None)
 
+    # A retry must invalidate the published result before setup can crash.
+    cases = list(ET.parse(reporter.xmlpath).getroot().iter("testcase"))
+    assert cases and all(case.get("unfinished_test") == "1" for case in cases)
     reporter._generate_report()
 
     unfinished = tmp_path / "unfinished_test.txt"
@@ -506,6 +510,8 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     _complete_test(reporter, nodeid)
     reporter._generate_report()
     assert unfinished.read_text() == ""
+    cases = list(ET.parse(reporter.xmlpath).getroot().iter("testcase"))
+    assert all(case.get("unfinished_test") is None for case in cases)
 
 
 def _make_dummy_config(

@@ -107,6 +107,85 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
     os.remove(extra_file)
 
 
+def _unfinished_testcase_keys(
+        unfinished_test_path: str,
+        test_prefix: Optional[str]) -> set[tuple[str, str]]:
+    """Convert unfinished nodeids to JUnit ``(classname, name)`` keys."""
+    try:
+        with open(unfinished_test_path, encoding="utf-8") as f:
+            nodeids = [line.strip() for line in f if line.strip()]
+    except (OSError, UnicodeDecodeError):
+        return set()
+    keys = set()
+    prefix = test_prefix or ""
+    prefix_dot = prefix.replace("/", ".")
+    for nodeid in nodeids:
+        if prefix and nodeid.startswith(prefix + "/"):
+            nodeid = nodeid[len(prefix) + 1:]
+        node_path, bracket, parameters = nodeid.partition("[")
+        parts = node_path.split("::")
+        if len(parts) < 2:
+            continue
+        name = parts[-1] + bracket + parameters
+        module = parts[0].replace(".py", "").replace("/", ".")
+        cls_parts = [module, *parts[1:-1]]
+        if prefix_dot:
+            cls_parts.insert(0, prefix_dot)
+        keys.add((".".join(cls_parts), name))
+    return keys
+
+
+def _drop_unfinished_testcases(xml_path: str, unfinished_test_path: str,
+                               test_prefix: Optional[str]) -> None:
+    """Remove stale results for tests still in flight after a killed retry.
+
+    Prevents an earlier parallel failure from resolving the killed retry's
+    timeout record in ``results-timeout.xml``.
+    """
+    import xml.etree.ElementTree as ElementTree
+
+    keys = _unfinished_testcase_keys(unfinished_test_path, test_prefix)
+    if not keys:
+        return
+    try:
+        tree = ElementTree.parse(xml_path)
+    except (OSError, ElementTree.ParseError):
+        return
+    suite = tree.getroot().find("testsuite")
+    if suite is None:
+        return
+
+    kept = []
+    removed = False
+    for elem in list(suite):
+        if elem.tag == "testcase" and (elem.attrib.get(
+                "classname", ""), elem.attrib.get("name", "")) in keys:
+            removed = True
+            continue
+        kept.append(elem)
+    if not removed:
+        return
+
+    suite[:] = kept
+    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    for elem in kept:
+        if elem.tag != "testcase" or "name" not in elem.attrib:
+            continue
+        counts["tests"] += 1
+        if elem.find("failure") is not None:
+            counts["failures"] += 1
+        elif elem.find("error") is not None:
+            counts["errors"] += 1
+        elif elem.find("skipped") is not None:
+            counts["skipped"] += 1
+    for attr, value in counts.items():
+        suite.attrib[attr] = str(value)
+
+    temp_file = f"{xml_path}.tmp"
+    tree.write(temp_file, encoding="UTF-8", xml_declaration=True)
+    os.replace(temp_file, xml_path)
+
+
 def _junit_all_tests_skipped(
     xml_path: str,
     expected: Optional[tuple[str, str]] = None,
@@ -628,8 +707,12 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
             if os.path.exists(retry_output_xml):
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
                              True)
+                _drop_unfinished_testcases(output_xml, unfinished_test_path,
+                                           test_prefix)
             else:
                 os.rename(parallel_output_xml, output_xml)
+                _drop_unfinished_testcases(output_xml, unfinished_test_path,
+                                           test_prefix)
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (retry phase)",
                     output_xml, output_dir, case, unfinished_test_path)

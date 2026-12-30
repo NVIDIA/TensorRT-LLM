@@ -14,43 +14,34 @@
 # limitations under the License.
 """Per-step timeout snapshots and final reconciliation for a test stage.
 
-Snapshots ``unfinished_test.txt`` and ``unfinished-sub-unittests-<case_fn>.txt``
-into ``timeout_<phase>*.xml`` after each pytest step so reruns do not erase earlier
-timeout records. At stage end, ``finalize`` snapshots any remaining unfinished tests
-under ``current_phase.txt`` (or ``final``) and writes unresolved records to
-``results-timeout.xml``.
+Saves raw unfinished test nodeids after each pytest step under
+``timeout_snapshots/`` so reruns do not erase earlier timeout records.
+At stage end, ``finalize`` snapshots any remaining unfinished tests under
+``current_phase.txt`` (or ``final``), reconciles them against real JUnit
+results, and writes unresolved records to ``results-timeout.xml`` with full
+timeout evidence.
 """
 
 import argparse
 import glob
-import hashlib
 import os
-import re
-import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from contextlib import suppress
 
-from generate_timeout_xml import generate_timeout_xml
-from pytest_timeout_evidence import load_timeout_evidence
+from generate_timeout_xml import generate_timeout_xml, parse_xml_classname_name_file_from_testname
+from pytest_timeout_evidence import timeout_evidence_from_lines
+from test_rerun import update_junit_counts
 
+SNAPSHOTS_DIR = "timeout_snapshots"
 SUB_UNFINISHED_PREFIX = "unfinished-sub-unittests-"
 SUB_RESULTS_PREFIX = "results-sub-unittests-"
 CURRENT_PHASE_FILE = "current_phase.txt"
-SNAPSHOT_FAILED_FILE = "timeout_snapshot_failed.txt"
 _SUB_MARK = "-sub-unittests-"
-_LIST_DIRECTIVES_RE = re.compile(r"(?:\s+(?:TIMEOUT\s*\(\s*\d+\s*\)|ISOLATION))+\s*$")
 _RUN_RANK = 0
 _RERUN_RANK = 1
 _FINAL_RANK = 2
-
-
-def unittest_case_filename(case):
-    """Keep in sync with _unittest_case_filename in tests/integration/defs/test_unittests.py."""
-    prefix = re.sub(r"[/\s\"']+", "-", case)[:63]
-    digest = hashlib.sha256(case.encode("utf-8")).hexdigest()[:16]
-    return f"{prefix}-{digest}"
 
 
 def step_phase(rerun_tag, rerun):
@@ -62,109 +53,77 @@ def step_phase(rerun_tag, rerun):
     return f"{group}-rerun" if rerun else f"{group}-run"
 
 
+def _atomic_write_text(path, content):
+    parent = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.remove(tmp)
+        raise
+
+
 def begin_step(stage_dir, phase):
-    """Record the active step phase so ``finalize`` can attribute a killed step accurately."""
+    """Record the active step phase so ``finalize`` attributes a killed step accurately."""
     path = os.path.join(stage_dir, CURRENT_PHASE_FILE)
     try:
         os.makedirs(stage_dir, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(phase + "\n")
+        _atomic_write_text(path, phase + "\n")
     except OSError as e:
         print(f"[timeout_snapshot] {phase}: failed to write {CURRENT_PHASE_FILE}: {e}")
 
 
 def _read_lines(path):
+    """Return deduplicated non-empty lines, or ``[]`` only when ``path`` is missing."""
     try:
         with open(path, encoding="utf-8") as f:
             return list(dict.fromkeys(line.strip() for line in f if line.strip()))
-    except (OSError, UnicodeDecodeError):
+    except FileNotFoundError:
         return []
 
 
-def _testcases(path):
-    try:
-        root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError) as e:
-        print(f"[timeout_snapshot] cannot read {path}: {e}")
-        return None
-    return list(root.iter("testcase"))
+def _snapshot_paths(stage_dir):
+    return sorted(glob.glob(os.path.join(stage_dir, SNAPSHOTS_DIR, "*.txt")))
 
 
-def _merge_testcase(merged, tc):
-    """Insert tc into merged, preferring confirmed timeout="1" records on conflict."""
-    key = (tc.get("classname", ""), tc.get("name", ""))
-    if key not in merged or (tc.get("timeout") == "1" and merged[key].get("timeout") != "1"):
-        merged[key] = tc
+def _merge_nodeids(path, tests):
+    """Append deduplicated raw nodeids into ``path`` atomically."""
+    existing = _read_lines(path)
+    merged = list(dict.fromkeys(existing + tests))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _atomic_write_text(path, "".join(f"{test}\n" for test in merged))
 
 
-def _write_timeout_xml(stage_name, tests, out, evidence_file):
-    """Write the timeout records of tests to out, merged with existing records."""
-    existing = _testcases(out) if os.path.exists(out) else []
-    if not existing:
-        generate_timeout_xml(stage_name, tests, out, load_timeout_evidence(evidence_file, tests))
-        return
-    fd, tmp = tempfile.mkstemp(suffix=".xml", dir=os.path.dirname(out) or ".")
-    os.close(fd)
-    try:
-        generate_timeout_xml(stage_name, tests, tmp, load_timeout_evidence(evidence_file, tests))
-        merged = {}
-        for tc in existing:
-            _merge_testcase(merged, tc)
-        for tc in _testcases(tmp) or []:
-            _merge_testcase(merged, tc)
-    finally:
-        with suppress(FileNotFoundError):
-            os.remove(tmp)
-    write_timeout_results(stage_name, list(merged.values()), out)
+def snapshot(stage_dir, phase, best_effort=False):
+    """Save unfinished nodeids to ``timeout_snapshots/<phase>*.txt``.
 
-
-def snapshot(stage_dir, stage_name, phase, evidence_file=None):
-    """Write timeout_<phase>.xml and timeout_<phase>-sub-unittests-<case_fn>.xml.
-
-    Existing records in the same phase file are kept and merged with new ones.
+    Existing nodeids in the same phase file are kept and merged with new ones.
+    When ``best_effort`` is True, read or write errors log a warning and keep
+    the unreadable files in place instead of raising.
     """
-    stage_name = stage_name or ""
+    snap_dir = os.path.join(stage_dir, SNAPSHOTS_DIR)
     written = []
-    outer = _read_lines(os.path.join(stage_dir, "unfinished_test.txt"))
-    if outer:
-        out = os.path.join(stage_dir, f"timeout_{phase}.xml")
-        _write_timeout_xml(stage_name, outer, out, evidence_file)
-        written.append(out)
-
+    sources = [(os.path.join(stage_dir, "unfinished_test.txt"), f"{phase}.txt")]
     for path in sorted(glob.glob(os.path.join(stage_dir, SUB_UNFINISHED_PREFIX + "*.txt"))):
         case_fn = os.path.basename(path)[len(SUB_UNFINISHED_PREFIX) : -len(".txt")]
-        tests = _read_lines(path)
-        if tests:
-            out = os.path.join(stage_dir, f"timeout_{phase}{_SUB_MARK}{case_fn}.xml")
-            _write_timeout_xml(stage_name, tests, out, evidence_file)
-            written.append(out)
+        sources.append((path, f"{phase}{_SUB_MARK}{case_fn}.txt"))
+
+    for src, dst_name in sources:
+        try:
+            tests = _read_lines(src)
+            if tests:
+                out = os.path.join(snap_dir, dst_name)
+                _merge_nodeids(out, tests)
+                written.append(out)
+        except (OSError, UnicodeDecodeError) as e:
+            if not best_effort:
+                raise
+            print(f"[timeout_snapshot] {phase}: cannot snapshot {src}, keeping file: {e}")
     return written
-
-
-def copy_subtests(stage_dir, phase, rerun_lists):
-    """Copy results-sub-unittests-*.xml for non-MoE unittest cases scheduled to rerun."""
-    cases = []
-    for path in rerun_lists:
-        for line in _read_lines(path):
-            case = _LIST_DIRECTIVES_RE.sub("", line).strip()
-            case_path = case.rstrip("/")
-            if (
-                case.startswith("unittest/")
-                and case_path != "unittest/_torch/moe"
-                and not case_path.startswith("unittest/_torch/moe/")
-            ):
-                cases.append(case)
-
-    copied = []
-    for case in dict.fromkeys(cases):
-        case_fn = unittest_case_filename(case)
-        src = os.path.join(stage_dir, f"{SUB_RESULTS_PREFIX}{case_fn}.xml")
-        if not os.path.exists(src):
-            continue
-        dst = os.path.join(stage_dir, f"snapshot-{phase}-{SUB_RESULTS_PREFIX}{case_fn}.xml")
-        shutil.copyfile(src, dst)
-        copied.append(dst)
-    return copied
 
 
 def _remove_empty_sub_unfinished(stage_dir):
@@ -189,25 +148,17 @@ def clear(stage_dir):
             os.remove(path)
 
 
-def end_step(stage_dir, stage_name, phase, evidence_file=None, rerun_lists=()):
-    """Snapshot, copy sub-test results to be rerun, then clear unfinished files.
+def end_step(stage_dir, phase):
+    """Snapshot raw unfinished nodeids for ``phase``, then clear unfinished files.
 
-    A failed snapshot keeps the unfinished files for ``finalize`` and removes the
+    A failed snapshot keeps unfinished files for ``finalize`` and removes the
     phase marker so leftovers fall back to ``final``. Returns whether it cleared.
     """
     phase_marker = os.path.join(stage_dir, CURRENT_PHASE_FILE)
     try:
-        snapshot(stage_dir, stage_name, phase, evidence_file)
-        copy_subtests(stage_dir, phase, rerun_lists)
-    except (OSError, ET.ParseError, ValueError) as e:
+        snapshot(stage_dir, phase)
+    except (OSError, UnicodeDecodeError) as e:
         print(f"[timeout_snapshot] {phase}: snapshot failed, unfinished files kept: {e}")
-        try:
-            with open(os.path.join(stage_dir, SNAPSHOT_FAILED_FILE), "a", encoding="utf-8") as f:
-                f.write(f"{phase}: {e}\n")
-        except OSError as write_err:
-            print(
-                f"[timeout_snapshot] {phase}: failed to write {SNAPSHOT_FAILED_FILE}: {write_err}"
-            )
         with suppress(FileNotFoundError):
             os.remove(phase_marker)
         return False
@@ -215,6 +166,15 @@ def end_step(stage_dir, stage_name, phase, evidence_file=None, rerun_lists=()):
     with suppress(FileNotFoundError):
         os.remove(phase_marker)
     return True
+
+
+def _testcases(path):
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError) as e:
+        print(f"[timeout_snapshot] cannot read {path}: {e}")
+        return None
+    return list(root.iter("testcase"))
 
 
 def _real_results(path):
@@ -228,8 +188,9 @@ def _real_results(path):
     }
 
 
-def unresolved_timeouts(stage_dir):
-    """Return timeout testcases that have no real result in the same or a later step."""
+def unresolved_timeouts(stage_dir, stage_name):
+    """Return unresolved nodeids and whether every snapshot was read successfully."""
+    stage_name = stage_name or ""
     outer_results = []  # (rank, keys)
     for path in [os.path.join(stage_dir, "results.xml")] + sorted(
         glob.glob(os.path.join(stage_dir, "results_isolated_*.xml"))
@@ -239,15 +200,17 @@ def unresolved_timeouts(stage_dir):
     for path in sorted(glob.glob(os.path.join(stage_dir, "rerun", "*", "rerun_results_*.xml"))):
         outer_results.append((_RERUN_RANK, _real_results(path)))
 
-    # The current file holds the latest version of a case: the rerun overwrites it.
+    # The current file holds the latest version of a case: a rerun overwrites it.
     sub_results = {}
     for path in sorted(glob.glob(os.path.join(stage_dir, SUB_RESULTS_PREFIX + "*.xml"))):
         case_fn = os.path.basename(path)[len(SUB_RESULTS_PREFIX) : -len(".xml")]
         sub_results[case_fn] = _real_results(path)
 
+    snap_paths = _snapshot_paths(stage_dir)
+    readable_files = 0
     kept = {}
-    for path in sorted(glob.glob(os.path.join(stage_dir, "timeout_*.xml"))):
-        base = os.path.basename(path)[len("timeout_") : -len(".xml")]
+    for path in snap_paths:
+        base = os.path.basename(path)[: -len(".txt")]
         phase, case_fn = base.split(_SUB_MARK, 1) if _SUB_MARK in base else (base, None)
         if phase == "final":
             rank = _FINAL_RANK
@@ -255,46 +218,80 @@ def unresolved_timeouts(stage_dir):
             rank = _RERUN_RANK
         else:
             rank = _RUN_RANK
-        for tc in _testcases(path) or []:
-            key = (tc.get("classname", ""), tc.get("name", ""))
+        try:
+            nodeids = _read_lines(path)
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"[timeout_snapshot] cannot read {path}: {e}")
+            continue
+        readable_files += 1
+        for nodeid in nodeids:
+            classname, name, _ = parse_xml_classname_name_file_from_testname(nodeid, stage_name)
+            key = (classname, name)
             if case_fn is None:
                 resolved = any(r >= rank and key in keys for r, keys in outer_results)
             else:
                 resolved = rank < _FINAL_RANK and key in sub_results.get(case_fn, set())
             if not resolved:
-                _merge_testcase(kept, tc)
-    return list(kept.values())
+                kept.setdefault(key, nodeid)
+
+    return list(kept.values()), readable_files == len(snap_paths)
 
 
-def write_timeout_results(stage_name, testcases, output):
-    if not testcases:
-        with suppress(FileNotFoundError):
-            os.remove(output)
+def _iter_step_log_lines(stage_dir):
+    for log_path in sorted(glob.glob(os.path.join(stage_dir, "rerun", "*", "*.log"))):
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                yield from f
+        except OSError:
+            continue
+
+
+def _load_evidence(stage_dir, evidence_file, nodeids):
+    if evidence_file:
+        try:
+            with open(evidence_file, encoding="utf-8", errors="replace") as f:
+                if f.read(1):
+                    f.seek(0)
+                    # Missing timeout entries can indicate a later attempt that crashed.
+                    # Do not restore an earlier timeout from the step logs.
+                    return timeout_evidence_from_lines(f, nodeids)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(f"[timeout_snapshot] cannot read authoritative evidence {evidence_file}: {e}")
+            return {}
+    return timeout_evidence_from_lines(_iter_step_log_lines(stage_dir), nodeids)
+
+
+def write_timeout_results(stage_name, nodeids, output, test_timeouts=None, preserve_existing=False):
+    """Write ``output`` atomically from ``nodeids``, or remove it when empty."""
+    if not nodeids:
+        if not preserve_existing:
+            with suppress(FileNotFoundError):
+                os.remove(output)
         return
-    timeout = sum(int(tc.get("timeout", "0")) for tc in testcases)
-    total_time = sum(float(tc.get("time", "0")) for tc in testcases)
-    suite = ET.Element(
-        "testsuite",
-        {
-            "name": stage_name or "",
-            "errors": str(len(testcases)),
-            "failures": "0",
-            "skipped": "0",
-            "tests": str(len(testcases)),
-            "unfinished_test": str(len(testcases)),
-            "timeout": str(timeout),
-            "terminated_unexpectedly": str(len(testcases) - timeout),
-            "time": f"{total_time:.2f}",
-        },
-    )
-    suite.extend(testcases)
-    root = ET.Element("testsuites")
-    root.append(suite)
-    ET.indent(root)
-    fd, tmp = tempfile.mkstemp(suffix=".xml", dir=os.path.dirname(output) or ".")
+    parent = os.path.dirname(output) or "."
+    fd, tmp = tempfile.mkstemp(suffix=".xml", dir=parent)
     os.close(fd)
     try:
-        ET.ElementTree(root).write(tmp, encoding="utf-8", xml_declaration=True)
+        generate_timeout_xml(stage_name or "", nodeids, tmp, test_timeouts)
+        if preserve_existing and os.path.exists(output):
+            old_cases = _testcases(output)
+            if old_cases is None:
+                raise OSError(f"Cannot merge unreadable timeout report: {output}")
+            tree = ET.parse(tmp)
+            suite = tree.getroot().find("testsuite")
+            if suite is None:
+                raise ValueError("Generated timeout report has no testsuite")
+            cases = {(tc.get("classname", ""), tc.get("name", "")): tc for tc in old_cases}
+            for tc in suite.findall("testcase"):
+                cases[(tc.get("classname", ""), tc.get("name", ""))] = tc
+            suite[:] = list(cases.values())
+            update_junit_counts(suite)
+            for attr in ("unfinished_test", "timeout", "terminated_unexpectedly"):
+                suite.set(attr, str(sum(int(tc.get(attr, "0")) for tc in cases.values())))
+            suite.set("time", f"{sum(float(tc.get('time', '0')) for tc in cases.values()):.2f}")
+            tree.write(tmp, encoding="utf-8", xml_declaration=True)
         os.chmod(tmp, 0o644)
         os.replace(tmp, output)
     except BaseException:
@@ -303,22 +300,103 @@ def write_timeout_results(stage_name, testcases, output):
         raise
 
 
-def finalize(stage_dir, stage_name, evidence_file=None, snapshot_unfinished=True):
-    """Snapshot leftover unfinished tests (unless disabled), then write results-timeout.xml."""
-    if snapshot_unfinished:
-        lines = _read_lines(os.path.join(stage_dir, CURRENT_PHASE_FILE))
+def _finalize_timeouts(stage_dir, stage_name, evidence_file):
+    """Snapshot leftover unfinished tests, then write ``results-timeout.xml``."""
+    phase_path = os.path.join(stage_dir, CURRENT_PHASE_FILE)
+    try:
+        lines = _read_lines(phase_path)
         phase = lines[0] if lines else "final"
-        snapshot(stage_dir, stage_name, phase, evidence_file)
-        _remove_empty_sub_unfinished(stage_dir)
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"[timeout_snapshot] cannot read {phase_path}, using phase 'final': {e}")
+        phase = "final"
+    snapshot(stage_dir, phase, best_effort=True)
+    _remove_empty_sub_unfinished(stage_dir)
+
     output = os.path.join(stage_dir, "results-timeout.xml")
-    if not glob.glob(os.path.join(stage_dir, "timeout_*.xml")):
+    if not _snapshot_paths(stage_dir):
         if os.path.exists(output):
-            print(f"[timeout_snapshot] no timeout_*.xml snapshots found; keeping existing {output}")
-            return _testcases(output) or []
+            print(
+                f"[timeout_snapshot] no {SNAPSHOTS_DIR}/*.txt snapshots found; keeping existing {output}"
+            )
         return []
-    remaining = unresolved_timeouts(stage_dir)
+
+    remaining, complete = unresolved_timeouts(stage_dir, stage_name)
+    if not complete and os.path.exists(output):
+        print(f"[timeout_snapshot] unreadable snapshots; preserving old records in {output}")
+
     print(f"[timeout_snapshot] {len(remaining)} timeout record(s) without a real result")
-    write_timeout_results(stage_name, remaining, output)
+    test_timeouts = _load_evidence(stage_dir, evidence_file, remaining) if remaining else {}
+    write_timeout_results(
+        stage_name, remaining, output, test_timeouts, preserve_existing=not complete
+    )
+    return remaining
+
+
+def prune_unfinished_results(stage_dir, stage_name):
+    """Remove superseded attempt records from the stage's published ordinary reports.
+
+    A confirmed unresolved timeout replaces earlier ordinary results, even without an unfinished marker.
+    Keep other marked records unless a completed result or a synthetic timeout replaces them.
+    Raw rerun XMLs and rerun history reports remain available for diagnosis.
+    """
+    timeout_xml = os.path.join(stage_dir, "results-timeout.xml")
+    replacements = set()
+    current_timeouts = set()
+    if os.path.exists(timeout_xml):
+        replacements.update(
+            (tc.get("classname", ""), tc.get("name", "")) for tc in (_testcases(timeout_xml) or [])
+        )
+        remaining, _ = unresolved_timeouts(stage_dir, stage_name)
+        current_timeouts = {
+            parse_xml_classname_name_file_from_testname(nodeid, stage_name)[:2]
+            for nodeid in remaining
+        } & replacements
+    trees = {}
+    for path in sorted(glob.glob(os.path.join(stage_dir, "results*.xml"))):
+        if os.path.basename(path).startswith("results-timeout"):
+            continue
+        try:
+            tree = ET.parse(path)
+        except (OSError, ET.ParseError) as e:
+            print(f"[timeout_snapshot] cannot prune {path}: {e}")
+            continue
+        trees[path] = tree
+        replacements.update(
+            (tc.get("classname", ""), tc.get("name", ""))
+            for tc in tree.getroot().iter("testcase")
+            if tc.get("unfinished_test") is None
+        )
+
+    for path, tree in trees.items():
+        removed = False
+        for parent in tree.getroot().iter():
+            for tc in list(parent):
+                key = (tc.get("classname", ""), tc.get("name", ""))
+                if tc.tag == "testcase" and (
+                    key in current_timeouts
+                    or (tc.get("unfinished_test") is not None and key in replacements)
+                ):
+                    parent.remove(tc)
+                    removed = True
+        if not removed:
+            continue
+        update_junit_counts(tree.getroot())
+        fd, tmp = tempfile.mkstemp(suffix=".xml", dir=stage_dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                tree.write(f, encoding="utf-8", xml_declaration=True)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+        finally:
+            with suppress(FileNotFoundError):
+                os.remove(tmp)
+
+
+def finalize(stage_dir, stage_name, evidence_file=None, *, prune_results=True):
+    """Reconcile timeout records and prepare the stage's final published reports."""
+    remaining = _finalize_timeouts(stage_dir, stage_name, evidence_file)
+    if prune_results:
+        prune_unfinished_results(stage_dir, stage_name)
     return remaining
 
 
@@ -332,18 +410,8 @@ def main():
     p.add_argument("--stage-dir", required=True)
     p.add_argument("--stage-name", required=True)
     p.add_argument("--timeout-evidence-file", default=None)
-    p.add_argument(
-        "--no-snapshot",
-        action="store_true",
-        help="skip snapshotting live unfinished files; only reconcile existing timeout_*.xml",
-    )
     args = parser.parse_args()
-    finalize(
-        args.stage_dir,
-        args.stage_name,
-        args.timeout_evidence_file,
-        snapshot_unfinished=not args.no_snapshot,
-    )
+    finalize(args.stage_dir, args.stage_name, args.timeout_evidence_file)
     return 0
 
 
