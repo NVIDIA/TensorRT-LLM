@@ -2203,7 +2203,11 @@ def test_shared_projection_draft_fusion(target_scale, draft_scale, fuse) -> None
 
     from tensorrt_llm._torch.models import modeling_deepseekv4
     from tensorrt_llm._torch.models.checkpoints.model_hooks import walk_full_post_load
-    from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkDraftModel
+    from tensorrt_llm._torch.models.modeling_dspark import (
+        DSv4DSparkDraftModel,
+        DSv4DSparkForCausalLM,
+    )
+    from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
 
@@ -2234,10 +2238,12 @@ def test_shared_projection_draft_fusion(target_scale, draft_scale, fuse) -> None
             self_attn=torch.nn.Identity(),
         )
 
-    host = torch.nn.Module()
-    draft = DSv4DSparkDraftModel.__new__(DSv4DSparkDraftModel)
-    torch.nn.Module.__init__(draft)
-    host.draft_model = draft
+    def empty_module(cls):
+        module = cls.__new__(cls)
+        torch.nn.Module.__init__(module)
+        return module
+
+    draft = empty_module(DSv4DSparkDraftModel)
     draft._use_bf16_linear = False
     draft._bind_attn_projections = MagicMock()
     stage = layer("bf16", draft_scale)
@@ -2252,19 +2258,22 @@ def test_shared_projection_draft_fusion(target_scale, draft_scale, fuse) -> None
     stage.mlp.shared_experts.gate_up_proj.weight_scale.fill_(1)
     stage.mlp.shared_experts.down_proj.weight_scale.fill_(1)
     group = [stage]
-    if target_scale is not None:
-        # The built-in host shares the decision. V2 has independent workspaces.
-        group.append(layer("bf16", target_scale))
+    if target_scale is None:
+        # Modeling V2 leaves the draft with independent workspaces.
+        host = torch.nn.Module()
+    else:
+        host = empty_module(modeling_deepseekv4.DeepseekV4ForCausalLM)
+        target = layer("bf16", target_scale)
+        target.fusion_config = SimpleNamespace()
+        host._post_load_decoder_layers = MagicMock(return_value=[target])
+        group.append(target)
 
-        def decide_for_host():
-            decisions = modeling_deepseekv4.fuse_megamoe_shared_experts(
-                [*group, other], required=draft.shared_expert_constraints
-            )
-            assert decisions == {"bf16": fuse, "16e2m1xbf16": True}
-
-        host.post_load_weights = decide_for_host
-
-    with patch.object(modeling_deepseekv4.logger, "warning") as warn:
+    host.draft_model = empty_module(DSv4DSparkForCausalLM)
+    host.draft_model.dspark_model = draft
+    with (
+        patch.object(SpecDecOneEngineForCausalLM, "post_load_weights"),
+        patch.object(modeling_deepseekv4.logger, "warning") as warn,
+    ):
         walk_full_post_load(host)
         draft.post_load_weights()
         assert warn.call_count == int(not fuse)
