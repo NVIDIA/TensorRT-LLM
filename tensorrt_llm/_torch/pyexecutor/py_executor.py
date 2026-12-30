@@ -496,6 +496,13 @@ def _fill_stall_timeout_sec() -> float:
 # Track open PyExecutor instances so process-wide caches (e.g. MegaMoE) are
 # cleared on teardown only when no other open executor in the process remains.
 _LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
+_PROCESS_CACHE_RELEASE_HOOKS: list[Callable[[], None]] = []
+
+
+def register_process_cache_release_hook(hook: Callable[[], None]) -> None:
+    """Register a process-wide cache release hook invoked when the last PyExecutor closes."""
+    if hook not in _PROCESS_CACHE_RELEASE_HOOKS:
+        _PROCESS_CACHE_RELEASE_HOOKS.append(hook)
 
 
 def has_live_py_executors() -> bool:
@@ -4476,7 +4483,7 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
+        """Release rank-local caches and, when no executor stays live, process-wide caches."""
         device = self.execution_stream.device
         device_index = device.index if hasattr(device, "index") else int(device)
         stream_handle = int(self.execution_stream.cuda_stream)
@@ -4499,6 +4506,9 @@ class PyExecutor:
                 "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
             if shared_expert is not None:
                 shared_expert.release_shared_activation_buffers()
+
+            for hook in list(_PROCESS_CACHE_RELEASE_HOOKS):
+                hook()
 
     def can_enqueue_requests(self) -> bool:
         """
