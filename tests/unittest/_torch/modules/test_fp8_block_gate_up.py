@@ -15,6 +15,7 @@
 
 """SM103 Gate/Up epilogue values, packed scales, reload and dispatch."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -29,11 +30,7 @@ from tensorrt_llm._torch.modules.fp8_block_gate_up import (
     Fp8BlockGateUp,
 )
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
-from tensorrt_llm._torch.modules.linear import (
-    Fp8BlockScaleLowMGemmRange,
-    FP8BlockScalesLinearMethod,
-    Linear,
-)
+from tensorrt_llm._torch.modules.linear import Fp8BlockScaleLowMGemmRange, Linear
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -60,33 +57,19 @@ def sm103_gate_up(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def projection(sm103_gate_up: None) -> Linear:
-    module = object.__new__(Linear)
-    nn.Module.__init__(module)
-    module.quant_method = FP8BlockScalesLinearMethod()
-    module.tp_size, module.dtype = 1, torch.bfloat16
-    module.disable_deep_gemm = module.use_cute_dsl_blockscaling_mm = False
-    module._locality_domain_weight_shards = None
-    module.lora = module.bias = None
-    module._weights_transformed = True
-    module.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange()
+def projection(
+    sm103_gate_up: None, make_fp8_block_linear: Callable[[int, int, str], Linear]
+) -> Linear:
     weight_rows = 2 * INTERMEDIATE_SIZE
-    scale_cols = HIDDEN_SIZE // 512
-    module.weight = nn.Parameter(
-        (torch.randn((weight_rows, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16) * 0.02).to(
-            torch.float8_e4m3fn
-        ),
-        requires_grad=False,
-    )
+    module = make_fp8_block_linear(weight_rows, HIDDEN_SIZE, "cuda")
+    module._weights_transformed = True
+    module.weight.copy_(torch.randn_like(module.weight, dtype=torch.bfloat16).mul_(0.02))
+    scale_cols = module.weight_scale.shape[1]
     exponents = torch.randint(
         124, 129, (weight_rows // 128, scale_cols, 4), device="cuda", dtype=torch.int64
     )
     packed = (exponents << (torch.arange(4, device="cuda") * 8)).sum(-1).to(torch.int32)
-    scale = torch.empty_strided(
-        (weight_rows, scale_cols), (1, weight_rows), device="cuda", dtype=torch.int32
-    )
-    scale.copy_(packed.repeat_interleave(128, 0))
-    module.weight_scale = nn.Parameter(scale, requires_grad=False)
+    module.weight_scale.copy_(packed.repeat_interleave(128, 0))
     return module
 
 
@@ -202,19 +185,12 @@ def test_gate_up_rejects_mismatched_dimensions(projection: Linear) -> None:
 
 @pytest.mark.cpu_only
 def test_packed_fp8_consumer_respects_backend_and_row_limits(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, make_fp8_block_linear: Callable[[int, int, str], Linear]
 ) -> None:
     from tensorrt_llm._torch.modules import linear
 
     monkeypatch.setattr(linear, "is_sm_100f", lambda: True)
-    projection = object.__new__(Linear)
-    nn.Module.__init__(projection)
-    projection.quant_method = FP8BlockScalesLinearMethod()
-    projection.tp_size, projection.dtype = 1, torch.bfloat16
-    projection.disable_deep_gemm = projection.use_cute_dsl_blockscaling_mm = False
-    projection._locality_domain_weight_shards = None
-    projection.weight = torch.empty((128, 512), dtype=torch.float8_e4m3fn)
-    projection.weight_scale = torch.empty_strided((128, 1), (1, 128), dtype=torch.int32)
+    projection = make_fp8_block_linear(128, 512, "cpu")
     projection.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=8, kernel_max_m=16)
     x = torch.empty((17, 512), dtype=torch.bfloat16)
     assert projection.accepts_packed_block_fp8(x)
@@ -358,13 +334,12 @@ def test_gate_up_selection_is_limited_to_dense_qwen(
 @pytest.mark.cpu_only
 @torch.inference_mode()
 def test_gate_up_runtime_fallbacks_log_once_per_reason(
-    monkeypatch: pytest.MonkeyPatch, gate_up_log: list[tuple[str, str]]
+    monkeypatch: pytest.MonkeyPatch,
+    gate_up_log: list[tuple[str, str]],
+    make_fp8_block_linear: Callable[[int, int, str], Linear],
 ) -> None:
     component = Fp8BlockGateUp()
-    projection = object.__new__(Linear)
-    nn.Module.__init__(projection)
-    projection.lora = projection.bias = None
-    projection.weight = torch.empty((32768, 5120), device="meta")
+    projection = make_fp8_block_linear(32768, HIDDEN_SIZE, "meta")
     x = torch.empty((1024, 5120), device="meta", dtype=torch.bfloat16)
     monkeypatch.setattr(Fp8BlockGateUp, "_supports_device", staticmethod(lambda _: True))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
