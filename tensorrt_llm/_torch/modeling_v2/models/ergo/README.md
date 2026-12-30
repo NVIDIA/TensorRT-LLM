@@ -257,12 +257,14 @@ where context requests fork from a shared prefix. The pins need a host or disk
 cache level below the GPU. A pinned page can move down to that level, but
 eviction does not drop it. A request that waits for, or claims, the prefix of a
 prefilling request pins the windows of that request at the shared depth. A
-request whose first claim stops at least 64 blocks short of its match pins the
-windows that it computes at its fork. At most 16 pins hold at most 1/8 of the
-slots of each KV cache life cycle, over all live cache levels. Each prefix wait
-pass releases the pins unused for the last 60 seconds. These passes run only
-while context requests wait to be scheduled. When a remote cache level fails,
-the worker releases all pins.
+request whose first claim stops at least 64 blocks (`MIN_GAIN_BLOCKS`) short of
+its match pins the windows that it computes at its fork. At most 16 pins
+(`_MAX_FORK_PINS`) hold at most 1/8 (`_FORK_PIN_SHARE`) of the slots of each KV
+cache life cycle on the levels below the GPU, so a pinned page can always move
+down. Each prefix wait pass releases the pins unused for the last 60 seconds
+(`_FORK_PIN_GRACE_S`). These passes run only while context requests wait to be
+scheduled, so an idle worker keeps its pins. A failed allocation releases all
+pins before it retries, and so does a failed remote cache level.
 
 The DP8 KV-aware router tries explicit ranks and optional cold-start warmup
 first. For remaining requests without children, a rank needs a free slot.
