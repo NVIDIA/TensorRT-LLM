@@ -23,6 +23,7 @@
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/core.h"
 #include "kv_cache_manager_v2/storagePolicy.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 #include "kv_cache_manager_v2/utils/sharedPtr.h"
@@ -66,6 +67,15 @@ public:
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
     bool hostDropHandled{false}; //!< Set once eviction has handed this page off, so its destruction does not again.
+    //! Disk transfer that produces this page's current data until observed complete. Unfenced readers wait on the
+    //! ticket on the CPU and defer slot release until it finishes.
+    std::shared_ptr<DiskIoTicket> diskIoTicket;
+    //! Background write handle for diskIoTicket from a host-reserve batch, used for O(1) promotion on wait.
+    std::weak_ptr<BackgroundDiskWrites const> diskBackgroundWrite;
+    //! In-flight write-through copy still reading this host slot after its retained copy was removed.
+    std::shared_ptr<DiskIoTicket> pendingWriteOutTicket;
+    //! True after a disk transfer for this page fails and detaches it from the radix tree.
+    bool ioFailed = false;
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 

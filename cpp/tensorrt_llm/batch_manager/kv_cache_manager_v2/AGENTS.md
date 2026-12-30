@@ -491,17 +491,30 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   statistics report copies as `retainedCopies`, not as `evictable`.
   `disk_copy_counters` keeps `retained == created - reused - reclaimed - dropped`
   with one disk tier; tests assert it.
-- A write-through copy reads the host page while its write is in flight, and its
-  completion event lives only on the retained disk slot. Anything that releases
-  that host slot must merge `pendingDiskWrite()` into the slot's ready event.
-  Write-through takes free disk slots only, never evicts or reclaims, and a
-  failure skips the copy instead of failing the eviction that triggered it.
-- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) is a process-wide
-  pool that starts at the first nonzero value and lives for the process. A
-  transfer is split into 4 MiB pieces; the stream waits on a completion flag in
-  device-mapped host memory with `cuStreamWaitValue64`, or in a host function
-  when that is unavailable or fails. Pieces are served reads first, then
-  required writes, then background writes, with aging so no queue starves.
+- A write-through copy reads the host page while its write runs. Its completion
+  ticket lives on `RetainedCopy::ioTicket` and `Page::pendingWriteOutTicket`.
+  Callers that release that host slot pass the ticket to
+  `releaseSlot(..., ticket)`, which defers slot return in `mDeferredReleases`
+  until `reapDiskIo()` sees completion. With `lockStepDiskIo`, transfers stay
+  fenced and slots return immediately with their `readyEvent`. Write-through
+  uses free disk slots only, never evicts or reclaims, and skips failed copies
+  instead of failing eviction.
+- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) runs a process-wide
+  pool that starts at the first nonzero value and lives for the process. Each
+  transfer splits into 4 MiB pieces tracked by a `DiskIoTicket`. Fenced
+  transfers stall the stream on a completion flag (`cuStreamWaitValue64` or a
+  host-function fallback). Unfenced transfers (host prefetch reads and
+  `maintainHostReserve()` writes when `!lockStepDiskIo`) activate via
+  `cuLaunchHostFunc` without stalling the GPU stream. The pool serves reads
+  first, then required writes, then background writes (write-through and
+  `BackgroundDiskWriteScope` reserve writes), with aging to prevent starvation.
+  Call `flushDiskIo()` before shrink, `releaseMemory()`, `adjustCacheLevel()`,
+  and `destroy()`. Waits probe the CUDA context in slices and abandon on sticky
+  CUDA errors so teardown never deadlocks. Failed disk tickets increment
+  `diskFailureCount()`, set `Page::ioFailed`, and unlink committed pages from
+  the radix tree. Locking or resuming an affected page throws `DiskIoError`.
+  `KvCacheManager::adjust()` flushes disk I/O, throws `DiskIoError` if any held
+  page carries `ioFailed`, and stamps `mLastAdjustmentTime` for backoff.
 
 ### Remote cache levels
 
@@ -551,9 +564,10 @@ therefore breaks them silently. Build and run them too:
 ```bash
 cd cpp/build
 for t in kvCacheManagerV2ConfigTest kvCacheManagerV2ColdPageTest \
-         kvCacheManagerV2ColdPageCopyTest kvCacheManagerV2TypedIndexTest \
-         kvCacheManagerV2HostMemTest kvCacheManagerV2StatsTest \
-         kvCacheManagerV2ConcurrencyTest kvCacheManagerV2DigestPoolTest; do
+         kvCacheManagerV2ColdPageCopyTest kvCacheManagerV2DiskIoPoolTest \
+         kvCacheManagerV2TypedIndexTest kvCacheManagerV2HostMemTest \
+         kvCacheManagerV2StatsTest kvCacheManagerV2ConcurrencyTest \
+         kvCacheManagerV2DigestPoolTest; do
   cmake --build . --target "$t" -j"$(nproc)" || echo "$t: BUILD FAIL"
 done
 ```
@@ -834,8 +848,9 @@ Use extra review and tests for changes involving:
 
 - Focused C++ unit tests are in `cpp/tests/unit_tests/batch_manager/`, notably
   `radixBlockTreeTest.cpp`, `kvCacheManagerTest.cpp`,
-  `kvCacheManagerV2DigestPoolTest.cpp`, `kvCacheManagerV2HostMemTest.cpp`,
-  `kvCacheManagerV2StatsTest.cpp`, and `kvCacheManagerV2TypedIndexTest.cpp`.
+  `kvCacheManagerV2DigestPoolTest.cpp`, `kvCacheManagerV2DiskIoPoolTest.cpp`,
+  `kvCacheManagerV2HostMemTest.cpp`, `kvCacheManagerV2StatsTest.cpp`, and
+  `kvCacheManagerV2TypedIndexTest.cpp`.
 - Python behavior tests are in `tests/unittest/kv_cache_manager_v2_tests/`, and
   drive this C++ implementation through the nanobind bindings. During
   development, prefer the fast path below: set `PYTHONPATH` to

@@ -222,6 +222,11 @@ public:
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 
+    // Start an async prefetch on a transient isPrefetch=true cache and return {cache, diskBlocksMigrated}. Returns
+    // {nullptr, 0} on OutOfPagesError.
+    [[nodiscard]] std::pair<std::shared_ptr<KvCache>, int64_t> startPrefetchReuse(
+        ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest = false);
+
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
     BlockRadixTree::ReuseMatch matchReuse(
@@ -237,6 +242,11 @@ public:
     // Uses the same fresh, window-aware match as probeReuse without acquiring pages.
     std::optional<BlockKey> probeFirstNewBlockKey(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
+
+    // Read-only shared-lock check whether the matched prefix has any page on a disk tier or with a pending disk read
+    // ticket.
+    [[nodiscard]] bool hasDiskResidentPrefix(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
 
     // ---- Memory pool queries -----------------------------------------------
 
@@ -461,6 +471,13 @@ public:
     void recordDiskPrefetchBlocks(int64_t numBlocks);
     // Return the number of disk-prefetched blocks since the last drain and reset it.
     int64_t getAndResetIterationDiskPrefetchBlocks();
+    // Settle finished disk transfers and refill the host reserve. Returns the number of host pages moved to disk.
+    size_t maintainHostReserve();
+    // Return and reset disk I/O counters since the last drain. Pass includePoolStats=false to skip draining the
+    // process-wide DiskIoPool counters.
+    DiskIoStats getAndResetDiskIoStats(bool includePoolStats = true);
+    // Monotonic count of disk I/O failures observed by this manager (lock-free, not reset by stats drains).
+    [[nodiscard]] uint64_t diskFailureCount() const noexcept;
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.
