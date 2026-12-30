@@ -171,6 +171,8 @@ class CopySite(CopySiteEnum):
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
     # LogitEditState: which slots' edited target logits are shifted by their row maximum.
     SPEC_LOGIT_SHIFT_ROWS = ("spec.logit_shift_rows", Direction.H2D)
+    # SpecMetadata: received draft tokens for point-mass proposal rows; read at once, so no plan may merge it.
+    SPEC_POINT_MASS_TOKENS = ("spec.point_mass_tokens", Direction.H2D)
 
 
 class PrologueOp(Protocol):

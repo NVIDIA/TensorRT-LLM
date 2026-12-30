@@ -1892,10 +1892,10 @@ class SpecMetadata:
                 or not 0 < len(tokens) <= probs.shape[1]
                 or not 0 <= min(tokens) <= max(tokens) < probs.shape[2]):
             return False
-        index = torch.tensor(tokens,
-                             dtype=torch.long,
-                             pin_memory=prefer_pinned()).to(probs.device,
-                                                            non_blocking=True)
+        index = device_copy.upload(CopySite.SPEC_POINT_MASS_TOKENS,
+                                   tokens,
+                                   dtype=torch.long,
+                                   device=probs.device)
         # A forward allocated the buffer, so it is an inference tensor.
         with torch.inference_mode():
             rows = probs[slot, :len(tokens)]
