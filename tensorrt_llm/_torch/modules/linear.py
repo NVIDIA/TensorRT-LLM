@@ -4831,6 +4831,14 @@ def get_quant_method(quant_config: Optional[QuantConfig] = None):
 # value follows the tile; it is not tuned.
 _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS = 128
 
+# (rows, output width, TP size, global input width) where H100 eager
+# measurements favor unfused FP8 block-scaled GEMM + all-reduce.
+_FP8_BLOCK_SCALES_UNFUSED_GEMM_ALLREDUCE_SHAPES = frozenset({
+    (4096, 3072, 2, 3072),
+    (4096, 3072, 2, 12288),
+    (4096, 3072, 4, 12288),
+})
+
 
 class Linear(nn.Module):
 
@@ -5398,13 +5406,13 @@ class Linear(nn.Module):
         if workspace_size > 0 and (rows * self.weight.shape[0] *
                                    self.dtype.itemsize > workspace_size):
             return False
-        # H100 eager measurements favor native GEMM + all-reduce for these
-        # FP8 block-scaled shapes. Keep the binding for smaller calls.
+        # This shape-specific fallback applies only at 4096 rows; other
+        # eligible row counts stay fused, and the binding remains prepared.
         if (self.quant_config is not None
                 and self.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
-                and rows == 4096 and self.out_features == 3072
-                and (self.tp_size, self._gemm_allreduce_global_in_features)
-                in ((2, 3072), (2, 12288), (4, 12288))):
+                and (rows, self.out_features, self.tp_size,
+                     self._gemm_allreduce_global_in_features)
+                in _FP8_BLOCK_SCALES_UNFUSED_GEMM_ALLREDUCE_SHAPES):
             return False
         return not (isinstance(self.quant_method, FP8RowwiseLinearMethod)
                     and rows < _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS)

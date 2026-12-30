@@ -287,7 +287,9 @@ def _check_random_fp8_blockscale_generations(
             absolute_products += (
                 (block_input.abs() @ block_weight.abs().t()) * row_scale * column_scale
             )
-        # Each block has two scale products and one FP32 accumulation.
+        # This bound assumes FP32 accumulation within each tensor-core K=128
+        # block, then two scale products and one FP32 block accumulation.
+        # It checks this seeded case, not the worst-case SM90 rounding error.
         # BF16 conversion occurs only after all K blocks have accumulated.
         expected, error = _gemm_allreduce_reference(
             expected, absolute_products, torch.bfloat16, k + 3 * (k // 128)
@@ -720,6 +722,8 @@ def _run_visual_gen_fp8_blockscale_linear(
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
 
+    # This bound stays local because the reference accumulates in FP32 and
+    # includes bias and the different fused and fallback rounding orders.
     # Compare against a FP32 rank sum, not a sum of pre-rounded BF16 references.
     # The kernel still rounds local GEMM results to BF16. Account for that
     # conversion with unit roundoff, plus gamma_n = n*u/(1-n*u) for accumulation.
@@ -972,22 +976,22 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
                 runner.run_prepared(inputs[index % len(inputs)], weight, -1, token)
         torch.cuda.synchronize()
         outputs = []
-        first_complete = torch.cuda.Event()
+        held_complete = torch.cuda.Event()
         gate = None
         with ExitStack() as gate_cleanup:
             for index in range(len(streams)):
                 stream = streams[(index + rank) % len(streams)]
                 with torch.cuda.stream(stream):
-                    if rank == 0 and index == 0:
+                    if index == rank:
                         gate = _StreamGate(stream)
                         gate_cleanup.callback(gate.close)
                     value = inputs[index % len(inputs)]
                     outputs.append(runner.run_prepared(value, weight, -1, token))
-                    if rank == 0 and index == 0:
-                        first_complete.record(stream)
-                if rank == 0 and index == 1:
+                    if index == rank:
+                        held_complete.record(stream)
+                if index == rank + 1:
                     assert gate is not None
-                    assert not first_complete.query(), "the first generation must remain pending"
+                    assert not held_complete.query(), "the held generation must remain pending"
                     gate.release()
         torch.cuda.synchronize()
         for index, output in enumerate(outputs):
