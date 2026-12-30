@@ -74,6 +74,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
     ScheduledRequests,
     SchedulerOutput,
+    SimpleUnifiedScheduler,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import LlmRequestState
@@ -81,7 +82,7 @@ from tensorrt_llm.bindings.executor import FinishReason, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.base_worker import BaseWorker
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -246,7 +247,7 @@ def _enable_context_first(executor: PyExecutor, request: LlmRequest) -> None:
 
     Args:
         executor: Executor whose external runtime boundaries are controlled.
-        request: Generation request to give a context-first immutable identity.
+        request: Request to give a context-first immutable identity.
     """
     request.py_disaggregated_params = DisaggregatedParams(
         disagg_request_id=request.py_request_id,
@@ -721,12 +722,40 @@ def test_scheduler_excludes_cancelled_model_work_without_releasing_its_roots(
     executor.sampler.release_request.assert_not_called()
 
 
+def _prepare_overlap_resources(executor: PyExecutor) -> None:
+    """Keep the executor's post-sampler path with controlled resource managers."""
+    executor._is_kv_manager_v2 = True
+    executor.enable_joint_kv_cache_reuse = False
+    executor.kv_cache_manager = Mock(
+        spec=[
+            "update_resources",
+            "is_preemption_pending",
+            "has_pending_preemption",
+            "prepare_expect_snapshot_points",
+        ]
+    )
+    executor.kv_cache_manager.is_preemption_pending.return_value = False
+    executor.kv_cache_manager.has_pending_preemption.return_value = False
+    executor.resource_manager = Mock(spec=["free_resources", "update_resources"])
+    executor.model_engine.attn_metadata = object()
+    executor.model_engine.kv_cache_dtype_byte_size = 2
+    executor.enable_early_first_token_response = False
+    executor.enable_iter_perf_stats = False
+    executor.disable_overlap_scheduler = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor.perf_manager = Mock()
+    executor.iter_counter = 0
+    executor.stream_interval = 1
+    executor.first_content_emit_iters = 1
+
+
 @pytest.mark.parametrize("completed", [False, True], ids=["cancelled", "already-complete"])
 @pytest.mark.parametrize("context", [False, True])
 def test_cancelled_overlap_request_retires_at_the_existing_post_sampler_boundary(
     executor: PyExecutor, completed: bool, context: bool
 ) -> None:
     """Update physical model resources before finishing the retained request."""
+    _prepare_overlap_resources(executor)
     request = _request(1, context=context, lora_task_id=0)
     request.state = (
         LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
@@ -744,23 +773,6 @@ def test_cancelled_overlap_request_retires_at_the_existing_post_sampler_boundary
         sample_state=SampleStateTorch(requests=[]),
         guided_failures=[],
     )
-    executor._is_kv_manager_v2 = True
-    executor.enable_joint_kv_cache_reuse = False
-    executor.kv_cache_manager = Mock(
-        spec=["update_resources", "is_preemption_pending", "has_pending_preemption"]
-    )
-    executor.kv_cache_manager.is_preemption_pending.return_value = False
-    executor.kv_cache_manager.has_pending_preemption.return_value = False
-    executor.resource_manager = Mock(spec=["free_resources", "update_resources"])
-    executor.model_engine.attn_metadata = object()
-    executor.model_engine.kv_cache_dtype_byte_size = 2
-    executor.enable_early_first_token_response = False
-    executor.enable_iter_perf_stats = False
-    executor.disable_overlap_scheduler = False
-    executor.force_terminate_ctx_for_partial_reuse = False
-    executor.perf_manager = Mock()
-    executor.iter_counter = 0
-    executor.stream_interval = 1
     events = []
     executor.kv_cache_manager.update_resources.side_effect = lambda *args: events.append("update")
     executor.resource_manager.free_resources.side_effect = lambda req: events.append("free")
@@ -788,6 +800,57 @@ def test_cancelled_overlap_request_retires_at_the_existing_post_sampler_boundary
     executor._flush_pending_transfer_responses()
     assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_called_once_with(request)
+
+
+def test_context_first_cancel_between_chunks_skips_next_batch_not_harvest(
+    executor: PyExecutor,
+) -> None:
+    """Keep the previous chunk alive while another CTX uses the next batch."""
+    _prepare_overlap_resources(executor)
+    executor.enable_batch_waiting = False
+    executor.inflight_req_ids = set()
+    executor.scheduler = SimpleUnifiedScheduler(
+        max_batch_size=1,
+        max_num_tokens=4,
+        kv_cache_manager=None,
+        peft_cache_manager=None,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 4),
+    )
+    target, healthy = _request(1, context=True), _request(2, context=True)
+    for request in (target, healthy):
+        _enable_context_first(executor, request)
+        request.state = LlmRequestState.CONTEXT_INIT
+    target.py_disaggregated_params.context_cancellation_token = "target"
+    executor.active_requests = [target, healthy]
+    previous, _, _ = executor._schedule()
+    assert previous.context_requests_chunking == [target]
+    target.move_to_next_context_chunk()
+    assert target.context_remaining_length == 4
+    executor.previous_batch = BatchState(
+        scheduled_requests=previous, sample_state=SampleStateTorch(requests=[]), guided_failures=[]
+    )
+
+    for _ in range(2):
+        executor.cancel_context_request("target")
+    items = executor.executor_request_queue.get_from_request_queue(
+        timedelta(0), wait_for_batch=False
+    )
+    assert executor._handle_special_queue_items(items) == []
+    assert executor._progress_context_cancellations([]) == []
+    assert executor._cancel_waiting_disagg_requests([]) == []
+    current, _, _ = executor._schedule()
+    assert current.context_requests == [healthy]
+    assert target in executor.active_requests
+    assert not target.is_finished
+    executor.resource_manager.free_resources.assert_not_called()
+    executor.sampler.release_request.assert_not_called()
+
+    executor._process_previous_batch(current)
+    _assert_released_once(executor, target)
+    assert executor.canceled_req_ids == []
+    assert executor.active_requests == [healthy]
+    assert not healthy.is_finished
 
 
 def _prepare_generation_harvest(executor: PyExecutor, requests: list[LlmRequest]) -> None:
@@ -994,20 +1057,36 @@ def test_overlap_marker_changes_only_after_previous_sample_is_harvested(
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["bridge_disabled", "cpp", "connector", "pp", "encoder", "mm_items", "mm", "mm_empty"],
+    [
+        "bridge_disabled",
+        "ctx_unprotected",
+        "cpp",
+        "connector",
+        "pp",
+        "encoder",
+        "mm_items",
+        "mm",
+        "mm_empty",
+    ],
 )
 def test_model_cancellation_keeps_unqualified_scheduler_paths_unchanged(
     executor: PyExecutor, unsupported: str
 ) -> None:
     """No new profile or connector path inherits this admission change."""
-    request = _request(1)
-    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    context = unsupported == "ctx_unprotected"
+    request = _request(1, context=context)
+    request.state = (
+        LlmRequestState.CONTEXT_INIT if context else LlmRequestState.GENERATION_IN_PROGRESS
+    )
     executor.active_requests = [request]
     executor.kv_cache_manager = SimpleNamespace(prepare_expect_snapshot_points=Mock())
     executor.inflight_req_ids = set()
     executor.scheduler = Mock()
     executor.scheduler.schedule_request.side_effect = _ReachedScheduler
-    if unsupported == "bridge_disabled":
+    if context:
+        _enable_context_first(executor, request)
+        _require_v2_transceiver(executor)._context_first_ownership = False
+    elif unsupported == "bridge_disabled":
         _require_v2_transceiver(executor)._fp4_mla_bridge_enabled = False
     elif unsupported == "cpp":
         executor.kv_cache_transceiver = object.__new__(BindKvCacheTransceiver)

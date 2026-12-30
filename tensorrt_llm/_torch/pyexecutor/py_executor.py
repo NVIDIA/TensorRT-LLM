@@ -16565,8 +16565,12 @@ class PyExecutor:
                             LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
                         )):
                     continue
+            # A previous batch still owns a cancelled context chunk until
+            # harvest. Do not admit its next chunk in the meantime.
             if (self.kv_cache_transceiver.supports_idle_request_cancellation(
-                    request) is True or replicated_gen):
+                    request) is True or replicated_gen or
+                (request.is_context_only_request
+                 and self.supports_logical_context_cancellation(request))):
                 model_ids.add(request.py_request_id)
         return model_ids
 

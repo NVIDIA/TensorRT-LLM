@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Route authenticated CTX cancellation through real executor queue boundaries.
 
-Worker authentication/admission serialization is tested separately. These tests
-keep queue dispatch and request identity real; the cancellation harness controls
+These tests keep queue dispatch and request identity real; the harness controls
 transceiver acceptance and transport, not physical GPU/NIXL retirement.
 """
 
 import datetime
 import pickle
-from unittest.mock import call, patch
+import time
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -24,11 +26,19 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     CONTROL_REQUEST_ID,
     RequestAdmissionState,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import ExecutorRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    ExecutorRequest,
+    executor_request_to_llm_request,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.context_cancellation import ContextCancellationReservations
+from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -190,20 +200,120 @@ def test_batched_token_cancellations_scan_existing_work_once_in_queue_order() ->
         scan.assert_called_once_with()
 
 
+def _worker(engine: PyExecutor) -> BaseWorker:
+    """Keep worker admission and queue insertion real without starting model threads."""
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.start = Mock()
+    worker._error_queue = Queue()
+    worker.rank = 0
+    worker.engine = engine
+    worker._lora_manager = None
+    worker.max_seq_len = 32
+    worker.proxy_holds_results = False
+    worker._results = {}
+    worker._client_id_to_request_id = {}
+    worker._context_cancellation_reservations = ContextCancellationReservations()
+    return worker
+
+
+def _reserve(worker: BaseWorker, rid: int, client: int) -> tuple[GenerationRequest, str]:
+    """Reserve a fresh instance even when a later client reuses a pairing ID."""
+    expiry = time.time_ns() // 1_000_000 + 60_000
+    token = worker.reserve_context_cancellation(rid, f"{client:032x}", expiry)
+    request = GenerationRequest(
+        prompt_token_ids=[10, 11],
+        sampling_params=SamplingParams(max_tokens=1, end_id=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only",
+            disagg_request_id=rid,
+            schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+            context_cancellation_token=token,
+        ),
+    )
+    request.set_id(client)
+    return request, token
+
+
+def test_cancel_during_prepare_closes_admission_without_executor_intent() -> None:
+    """Cancellation after the worker claims admission still prevents the final insert."""
+    engine = _executor()
+    worker = _worker(engine)
+    request, token = _reserve(worker, 11, 101)
+
+    def cancel(_: GenerationRequest) -> None:
+        assert worker.cancel_context_cancellation(token) == "not_submitted"
+
+    with patch.object(worker, "_check_prompt_embeds", side_effect=cancel) as prepare:
+        with pytest.raises(RequestError, match="admission is closed"):
+            worker.submit(request)
+    prepare.assert_called_once_with(request)
+    with pytest.raises(RequestError, match="admission is closed"):
+        worker.submit(request)
+    assert not worker._results and not worker._client_id_to_request_id
+    assert engine.executor_request_queue.request_queue.empty()
+
+
+@pytest.mark.parametrize("after_activation", [False, True], ids=["queued", "active"])
+def test_worker_cancel_across_activation(after_activation: bool) -> None:
+    """Use the same worker token on either side of real executor admission."""
+    group, engines = _engines()
+    worker = _worker(engines[0])
+    target, token = _reserve(worker, 11, 101)
+    healthy, _ = _reserve(worker, 22, 202)
+    for engine in engines:
+        engine.dist.cp_config = {}
+        engine.dist.cp_rank = 0
+        engine.max_num_active_requests = 2
+        engine.is_benchmark_disagg = False
+        engine.track_unique_tokens = False
+        engine.num_fetch_requests = 0
+        engine._kv_load_tracker = SimpleNamespace(begin_step=lambda *_: None, enabled=False)
+        engine._kv_cache_capacity = 0
+        engine.adp_router = SimpleNamespace(exclude_retiring_requests=False)
+        engine._num_embeddings = 256
+        engine._mm_encoder_item_scheduling_enabled = False
+        engine._should_exclude_last_generation_logits = Mock(return_value=False)
+        engine._validate_request = Mock()  # No model or cache budget in this fixture.
+
+    def activate(rank: int) -> None:
+        engine = engines[rank]
+        new = engine._fetch_and_activate_new_requests()
+        engine._progress_context_cancellations(new)
+
+    worker.submit(target)
+    if after_activation:
+        group.run(activate)
+        for engine in engines:
+            (active,) = engine.active_requests
+            assert active.py_disaggregated_params.context_cancellation_token == token
+    worker.submit(healthy)
+    for _ in range(2):
+        assert worker.cancel_context_cancellation(token) == "queued"
+    group.run(activate)
+    for engine in engines:
+        assert [req.py_request_id for req in engine.active_requests] == [22]
+        assert not engine.canceled_req_ids and not engine.waiting_queue
+        assert engine._do_terminate_request.call_count == int(after_activation)
+        engine._enqueue_responses.assert_called_once()
+    ((rid, response),) = engines[0]._enqueue_responses.call_args.args[0]
+    assert rid == 11 and response.client_id == 101
+    assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
+
+
 def test_token_cancel_drain_preserves_future_submit_and_cancel_order() -> None:
     """Only old retained work crosses a drain barrier on either participating rank."""
     group, engines = _engines()
-    retained = []
-    for engine in engines:
-        request = _active_request()
-        request.py_disaggregated_params.context_cancellation_token = "old"
-        engine.async_transfer_manager.start_transfer(request)
-        retained.append(request)
+    worker = _worker(engines[0])
     queue = engines[0].executor_request_queue
+    old, old_token = _reserve(worker, 11, 101)
+    future, future_token = _reserve(worker, 22, 202)
+    worker.submit(old)
     queue.enqueue_control_request(control_id="drain")
-    future_id = queue.enqueue_request(_raw_with_token("future"))
-    engines[0].cancel_context_request("future")
-    engines[0].cancel_context_request("old")
+    worker.submit(future)
+    queue.begin_sleep_transition(["weights"])
+    assert not engines[0].can_enqueue_requests()
+    assert worker.cancel_context_cancellation(future_token) == "queued"
 
     def fetch(rank: int) -> None:
         """Run the actual control-aware request fetch on one rank.
@@ -215,6 +325,16 @@ def test_token_cancel_drain_preserves_future_submit_and_cancel_order() -> None:
         engine._fetch_and_enqueue_requests(engine.waiting_queue, 0)
 
     group.run(fetch)
+    retained = []
+    for engine in engines:
+        item = engine.waiting_queue.pop_request()
+        assert item.id == 11 and item.request is not None
+        request = executor_request_to_llm_request(item.id, item.request, [], False)
+        engine.async_transfer_manager.start_transfer(request)
+        request.finish_by_reason(FinishReason.LENGTH)
+        retained.append(request)
+    assert worker._pop_result(101) is not None
+    assert worker.cancel_context_cancellation(old_token) == "queued"
     group.run(fetch)
     for engine, request in zip(engines, retained):
         assert engine.control_requests[0].id == CONTROL_REQUEST_ID
@@ -223,12 +343,41 @@ def test_token_cancel_drain_preserves_future_submit_and_cancel_order() -> None:
         assert engine._progress_context_cancellations([]) == []
         assert engine.disagg.request_logical_context_cancellation.call_args_list == [call(request)]
         engine.async_transfer_manager.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+        assert request.is_finished_due_to_length and not request.is_finished_due_to_cancellation
+        engine._enqueue_responses.assert_not_called()
     deferred = engines[0].request_accumulated
     assert len(deferred) == 2
-    assert deferred[0].id == future_id
-    assert deferred[0].context_cancellation_token == "future"
-    assert deferred[1].cancel_context_token == "future"
+    assert deferred[0].id == 22 and deferred[0].context_cancellation_token == future_token
+    assert deferred[1].cancel_context_token == future_token
     assert engines[1].request_accumulated == []
+    group.run(lambda rank: engines[rank]._handle_control_request())
+    for engine, request in zip(engines, retained):
+        assert engine.control_requests[0].control_id == "drain"
+        assert engine.async_transfer_manager.end_transfer(request)
+        engine.disable_overlap_scheduler = True
+        engine.control_request_barrier = Mock()
+        engine.control_action_done = Mock()
+        engine.dwdp_manager = None
+    with patch("torch.cuda.synchronize"):
+        group.run(lambda rank: engines[rank]._handle_control_request())
+    queue.abort_sleep_transition()
+    successor, successor_token = _reserve(worker, 11, 303)
+    worker.submit(successor)
+    assert worker.cancel_context_cancellation(old_token) == "queued"
+    assert queue.get_request_queue_size() == 2  # Successor and stale cancellation.
+    group.run(fetch)
+    for engine in engines:
+        assert not engine.control_requests and not engine.request_accumulated
+        assert engine.canceled_req_ids == [22]
+        engine._cancel_queued_requests(engine.waiting_queue)
+        (remaining,) = engine.waiting_queue
+        assert remaining.id == 11 and remaining.context_cancellation_token == successor_token
+        assert not engine.canceled_req_ids
+        engine._enqueue_responses.assert_called_once()
+    ((rid, response),) = engines[0]._enqueue_responses.call_args.args[0]
+    assert rid == 22 and response.client_id == 202
+    assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
+    assert engines[1]._enqueue_responses.call_args.args[0] == []
     assert [name for name, _ in engines[0].dist.calls] == [
         name for name, _ in engines[1].dist.calls
     ]
