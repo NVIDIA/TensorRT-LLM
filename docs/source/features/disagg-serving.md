@@ -820,8 +820,10 @@ Copy retention and directly mapped transfers are unaffected. Retry a strict
 pool shrink after an active read finishes if the group can spill into the
 pinned remote pool.
 
-Both scheduler options below require FCFS order, chunked prefill, and
-`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` greater than zero.
+Both scheduler options below require FCFS order, chunked prefill, and a positive
+`scheduler_config.context_demote_uncached_tokens`. If unset, the scheduler reads
+`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` (default `0`). An explicit `0` disables
+demotion and both options even when the environment variable is positive.
 
 * `scheduler_config.context_prefetch_hold` selects waiting prompts likely to run
   on the next pass. It requires an active `context_prefetch_blocks` budget.
@@ -1049,6 +1051,13 @@ A. Currently, only decoder-only models are supported. Also the KV cache at each 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 
 A. Yes, but it's not recommended. TRT-LLM does not implement optimal scheduling for the case where the instance handles mixed context-only requests and generation-only requests. It's better to run context-only requests and generation-only requests on sets of servers.
+
+For CSA2 remote-tail replay on a mixed worker, admission checks the KV pages
+needed for the current step. It does not reserve space for every decoder's
+maximum output length. With a GPU-only cache, recomputation disabled and no
+completion reservation, concurrent requests can stall or fail if they outgrow
+the pool. Size the pool for concurrent growth, reduce concurrency, or run
+context and generation on separate workers.
 
 *Q. Does disaggregated serving in TRT-LLM support multi-gpu and multi-node?*
 

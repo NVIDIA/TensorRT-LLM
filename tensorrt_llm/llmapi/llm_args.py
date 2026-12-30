@@ -6792,7 +6792,8 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "next pass is expected to admit as GPU-tier prefetch candidates "
             "without reordering arrivals. Requires effective "
             "context_prefetch_blocks > 0, V2, FCFS, chunked prefill and "
-            "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0. "
+            "context_demote_uncached_tokens > 0 (falls back to "
+            "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS only when unset). "
             "torch.compile disables prefetch and candidate selection."),
         status="prototype")
 
@@ -6801,7 +6802,8 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
         description=
         ("Skip the demotion probe when a previous conversation prompt proves "
          "the remaining prefill short. V2 checks the remainder at preparation. "
-         "Requires FCFS, chunked prefill, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0 "
+         "Requires FCFS, chunked prefill, context_demote_uncached_tokens > 0 "
+         "(falls back to TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS only when unset) "
          "and independently scheduled disaggregated context ranks without "
          "attention DP. Only dense full attention with zero reuse backoff is "
          "eligible. Sliding windows, recurrent snapshots, sparse offload, shared "

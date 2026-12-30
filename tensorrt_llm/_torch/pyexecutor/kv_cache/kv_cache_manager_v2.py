@@ -3068,8 +3068,6 @@ class _ContextPreflightSpec:
 
 
 class KVCacheManagerV2(BaseResourceManager):
-    # Logical capacity agreed at sizing time. Local pool layouts can still differ.
-    synced_gpu_blocks: int = 0
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
     enable_kv_pool_rebalance: bool = False
@@ -6575,12 +6573,6 @@ class KVCacheManagerV2(BaseResourceManager):
             dist = Distributed.get(self.mapping)
             max_tokens = self._max_tokens_for_gpu_quota(quota, max_util_for_resume)
             max_tokens = dist.allreduce(max_tokens, op=ReduceOp.MIN)
-            # Active prefixes can grow past the resume watermark.
-            self.synced_gpu_blocks = (
-                math.ceil(max_tokens / max_util_for_resume) // self.tokens_per_block
-                if math.isfinite(max_tokens)
-                else 0
-            )
             # inf max_tokens means all layers are SWA and every rank quota can
             # fit all SWA fixed cache.
             if not math.isinf(max_tokens):
@@ -11323,14 +11315,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._context_only_completion_end(req, prompt_len),
                 prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens,
             )
-            if not req.is_context_only_request and (
-                mode is None or req.is_disagg_generation_init_state
-            ):
-                # A competing local prefill or second receive must leave
-                # room for the first receiver to cross a page boundary.
-                end = (
-                    max(end, self._generation_required_end(req, prompt_len)) + self.tokens_per_block
-                )
             if (
                 dense
                 and (not self.is_draft or not req.is_first_context_chunk)
