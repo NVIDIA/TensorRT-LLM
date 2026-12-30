@@ -282,7 +282,7 @@ def _assert_close(got: torch.Tensor, ref: torch.Tensor, label: str, max_rel: flo
 
 def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> None:
     """Check the last 1024 rows of a split 256K request against the ordinary packed selector."""
-    from _v41_util import request_index_pools
+    from _v41_util import check_packed_topk_scores, request_index_pools
 
     span, chunk = 262144, 1024
     cfg = NS(**{**vars(_CFG), "index_topk": 512})
@@ -341,16 +341,16 @@ def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> Non
     arena = layer._gvr_v2.pool
     layer._index_topk(ctx, x, q, ctx.pos)
     assert layer._gvr_v2._cache.pool is arena
-    ref = dataclasses.replace(ctx, cp_mapping=None, cache={}, topk=None)
-    layer._index_topk(ref, x, q, ref.pos)
-    assert layer._gvr_v2._cache.pool is arena
     picks = ctx.topk
+    visible = (ctx.pos.long() + 1) // 2
     assert picks.shape == (len(rows), 512)
-    assert (picks >= 0).all() and (picks < ((ctx.pos + 1) // 2)[:, None]).all()
+    assert (picks >= 0).all() and (picks < visible[:, None]).all()
     assert (picks[:, 1:] > picks[:, :-1]).all()
-    # The two exact selectors can break ties at the cutoff differently.
-    columns = torch.searchsorted(ref.topk, picks).clamp_max(511)
-    assert (ref.topk.gather(1, columns) == picks).float().mean() > 0.999
+
+    ref = dataclasses.replace(ctx, cp_mapping=None, cache={}, topk=None)
+    with check_packed_topk_scores(picks, visible):
+        layer._index_topk(ref, x, q, ref.pos)
+    assert layer._gvr_v2._cache.pool is arena
 
 
 def test_cep2_fused_prefix() -> None:

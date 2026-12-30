@@ -13,7 +13,14 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from _v41_util import DEV, IS_SM103, check_consumer_picks, overlap, request_index_pools
+from _v41_util import (
+    DEV,
+    IS_SM103,
+    check_consumer_picks,
+    check_packed_topk_scores,
+    overlap,
+    request_index_pools,
+)
 
 __extra_import_path__ = ["../../../.."]
 from _precision import true_fp32_matmul  # noqa: E402
@@ -155,6 +162,8 @@ def test_fused_prefix_tiles() -> None:
     assert ((got == key).any(dim=1) == (vis > key)).all()
     assert (got >= 0).all() and (got < vis[:, None]).all()
     assert (got[:, 1:] > got[:, :-1]).all()
+    with check_packed_topk_scores(got, vis):
+        csa2_indexer_topk_packed(*args)
 
 
 def test_fused_prefix_validation() -> None:
