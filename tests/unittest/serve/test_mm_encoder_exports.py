@@ -35,8 +35,12 @@ def _export(tensor: torch.Tensor) -> tuple[dict, Path]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("count, disconnect", [(1, False), (2, False), (2, True)])
-async def test_encoder_export_delivery(serve_env, count, disconnect):
+@pytest.mark.parametrize(
+    "count, failure", [(1, None), (2, None), (2, "send"), (2, "disconnected"), (2, "metrics")]
+)
+async def test_encoder_export_delivery(
+    serve_env: ServeTestEnv, count: int, failure: str | None
+) -> None:
     server = serve_env.build_openai_server(AggConfig(role=ServerRole.MM_ENCODER))
     server.model = "test-model"
     server.allow_request_chat_template = False
@@ -52,6 +56,8 @@ async def test_encoder_export_delivery(serve_env, count, disconnect):
     server.metrics_collector = None
     server.await_disconnected = AsyncMock()
     server._extract_metrics = AsyncMock()
+    if failure == "metrics":
+        server._extract_metrics.side_effect = RuntimeError("metrics failed")
 
     tensors = (torch.full((2, 1024), float(i)) for i in range(count))
     embeddings, files = zip(*map(_export, tensors), strict=True)
@@ -79,23 +85,41 @@ async def test_encoder_export_delivery(serve_env, count, disconnect):
     gc.collect()
     assert all(path.exists() for path in (*files, position_ids_file, position_deltas_file))
 
+    raw_request = Request(
+        {
+            "type": "http",
+            "headers": [],
+            "state": {
+                "no_client_connection": failure != "disconnected",
+                "perf_metrics_records": [],
+            },
+        }
+    )
+    if failure == "disconnected":
+        raw_request.is_disconnected = AsyncMock(return_value=True)
+
     with patch("tensorrt_llm.serve.chat_utils._load_request_media", return_value=object()):
-        response = await server.openai_mm_encoder(
-            request,
-            Request(
-                {
-                    "type": "http",
-                    "headers": [],
-                    "state": {"no_client_connection": True, "perf_metrics_records": []},
-                }
-            ),
-        )
+        response = await server.openai_mm_encoder(request, raw_request)
     gc.collect()
 
-    assert response.status_code == 200
     assert not position_ids_file.exists()
     assert not position_deltas_file.exists()
-    if disconnect:
+    if failure == "metrics":
+        promise.aresult.assert_awaited_once()
+        server._extract_metrics.assert_awaited_once_with(promise, raw_request)
+        assert response.status_code == 400
+        assert not any(path.exists() for path in files)
+        return
+
+    assert response.status_code == 200
+    if failure == "disconnected":
+        send = AsyncMock()
+        await response({"type": "http"}, AsyncMock(), send)
+        send.assert_not_called()
+        assert not any(path.exists() for path in files)
+        return
+
+    if failure == "send":
         send = AsyncMock(side_effect=[None, ConnectionError()])
         with pytest.raises(ConnectionError):
             await response({"type": "http"}, AsyncMock(), send)
