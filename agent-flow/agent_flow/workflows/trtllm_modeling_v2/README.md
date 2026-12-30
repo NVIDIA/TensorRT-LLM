@@ -80,7 +80,6 @@ When a family already routes the architecture, start from its closest ModelCore:
 
 For a new family, add `models/<family>/routing.py` with `@routes("<Architecture>")`. Copy patterns
 from ModelCores of other families that have similar parts.
-Import the routing module at the top level of `models/__init__.py` to register the route.
 
 ### 3. Generate the e2e test
 
@@ -92,8 +91,7 @@ If the task runs a dataset check, this writes `test_e2e.py` and `e2e_cases.yaml`
 `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`. Do not edit them by hand.
 Run the command again after each change to the task.
 
-Without dataset checks, the command writes neither file. If the task requires a CI test,
-use existing pytest nodes in `verification.<feature>.e2e.pytest` and check their CI registration.
+With only existing pytest nodes (`verification.<feature>.e2e.pytest`), it writes neither file.
 
 ### 4. Test on GPUs before you commit
 
@@ -101,8 +99,8 @@ use existing pytest nodes in `verification.<feature>.e2e.pytest` and check their
 to find problems early. It runs one check of the task on the checkout as it is, with the same
 environment and launch settings as `accept`.
 
-If `e2e` uses existing pytest nodes, `--datasets generate` still runs those nodes in full.
-Use this shortcut only for a generated case:
+If `e2e` specifies `pytest`, `--datasets generate` still runs the configured nodes in full.
+Use this shortcut only for a generated case that includes `generate`:
 
 ```bash
 trtllm-modeling-v2 gate e2e --task "$TASK" --unit core --member tp1 \
@@ -130,8 +128,8 @@ generated files with `git commit -s`. Then run `accept` on the clean checkout:
 trtllm-modeling-v2 accept --task "$TASK" --workspace "$RUN/accept-1"
 ```
 
-`accept` measures each required check once, on a snapshot of HEAD. For whole-model tests, it checks
-which ModelCore each rank loaded. Then it runs the delivery checks: routing, test registration, commit
+`accept` measures each required check once, on a snapshot of HEAD. It confirms that each rank
+loaded the new ModelCore. Then it runs the delivery checks: routing, test registration, commit
 sign-off and the delivered tests at HEAD. It starts no agent. If a check fails, fix the code,
 commit and run `accept` again in a new workspace.
 
