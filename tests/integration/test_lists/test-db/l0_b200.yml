@@ -149,6 +149,7 @@ l0_b200:
   # The family entry also covers its NVFP4 QSA operations; multi-rank DEP Lamport
   # tests (gpu2 / gpu4) run post-merge on l0_gb300_multi_gpus.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4"
+  - unittest/_torch/modeling_v2/models/mistral_5_flash
   - unittest/_torch/modeling_v2/graph/test_modeling_v2_eager_on_graph.py
   # Kimi K3 MLA tests that run on sm_100 only (the MLA kernels the generic path picks there).
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_cute_dsl_mla_decode.py

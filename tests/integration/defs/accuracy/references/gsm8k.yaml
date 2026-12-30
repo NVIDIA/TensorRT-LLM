@@ -778,6 +778,41 @@ mistralai/Mistral-Large-4-1T-A52B-gsm8k-24shot:
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
     accuracy: 91.96
+mistralai/NemoChonk-Flash-422B-A24B-Preview:
+  # Mistral 5 Flash MXFP4 routed-expert checkpoint (W4A16_MXFP4), 5-shot GSM8K (1319 samples,
+  # Tekken v15 chat template, reasoning_effort=low, mistral_large_4 parser). Measured on 4xGB300:
+  # BF16 KV tep4 strict 93.71 / flexible 93.78 (mean 93.75), tp4 93.78, dep4 93.56;
+  # 528-B FP8 KV tep4 strict 93.33 / flexible 93.40 (mean 93.37), dep4 93.56.
+  # Provisional baselines to be re-verified once CI LLM_MODELS_ROOT stages the public checkpoint.
+  - quant_algo: W4A16_MXFP4
+    accuracy: 93.75
+  - quant_algo: W4A16_MXFP4
+    spec_dec_algo: MTP
+    accuracy: 93.75
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    accuracy: 93.37
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    accuracy: 93.37
+mistralai/NemoChonk-Flash-422B-A24B-Preview-gsm8k-24shot:
+  # Long-context 24-shot GSM8K (max_input_length=8192; every prompt exceeds top-2048 DSA budget).
+  # Measured on 4xGB300 (256-sample split, reasoning_effort=low, mistral_large_4 parser):
+  # BF16 KV tep4 94.53, tp4 94.14, dep4 94.92; 528-B FP8 KV tep4 93.75, dep4 94.53 (mean 94.14).
+  # Provisional baselines to be re-verified once CI LLM_MODELS_ROOT stages the public checkpoint.
+  - quant_algo: W4A16_MXFP4
+    accuracy: 94.53
+  - quant_algo: W4A16_MXFP4
+    spec_dec_algo: MTP
+    accuracy: 94.53
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    accuracy: 94.14
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    accuracy: 94.14
 Qwen/Qwen4-35B-A3B:
   # Release checkpoints on GB300 at TP1 under the short-reasoning chat-template protocol
   # (apply_chat_template=True, fewshot_as_multiturn=True, enable_thinking=True,

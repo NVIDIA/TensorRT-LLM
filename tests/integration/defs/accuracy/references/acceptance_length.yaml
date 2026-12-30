@@ -39,6 +39,24 @@ ModelingV2MistralLarge4Nvfp4::tp8::dspark3:
 ModelingV2MistralLarge4Nvfp4::tp16::dspark3:
   ref_al: 3.20427002461655
   min_al: 3.044056523385722
+# Mistral 5 Flash MXFP4, one-model MTP depth=3 (max_draft_len=3). Measured on 4xGB300:
+# BF16 KV tep4 2.860294; 528-B FP8 KV tep4 2.902256; 4xGB200 dep4 FP8 KV 2.9287.
+# Provisional 95% min_al floors to be re-verified once CI LLM_MODELS_ROOT stages the checkpoint.
+ModelingV2Mistral5FlashMxfp4::tep4::mtp3:
+  ref_al: 2.860294
+  min_al: 2.717279
+ModelingV2Mistral5FlashMxfp4::dep4::mtp3:
+  ref_al: 2.860294
+  min_al: 2.717279
+ModelingV2Mistral5FlashMxfp4::tp4::mtp3:
+  ref_al: 2.860294
+  min_al: 2.717279
+ModelingV2Mistral5FlashMxfp4::tep8::mtp3:
+  ref_al: 2.860294
+  min_al: 2.717279
+ModelingV2Mistral5FlashMxfp4::dep8::mtp3:
+  ref_al: 2.860294
+  min_al: 2.717279
 TestDeepSeekV3Lite::test_bfloat16:
   ref_al: 2.587694949777343
   min_al: 2.4583102022884757

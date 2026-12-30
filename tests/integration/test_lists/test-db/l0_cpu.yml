@@ -134,6 +134,11 @@ l0_cpu:
   # multi-rank sm_107 collective suites are ignored because they are registered in
   # _NO_CI_STAGE pending multi-GPU GR100 stages.
   - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py
+  # mistral_5_flash cpu_only tests (config, routing, GDP math, weight manifest,
+  # 528-B FP8 KV helpers in ops/test_sparse_mqa_fp8.py, disagg page-table resharding
+  # in test_disagg_page_table.py, and multimodal/serving contracts in
+  # test_multimodal_and_serving.py).
+  - unittest/_torch/modeling_v2/models/mistral_5_flash
   - unittest/_torch/models/test_minimax_m3.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_cache_contract.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_routed_experts.py

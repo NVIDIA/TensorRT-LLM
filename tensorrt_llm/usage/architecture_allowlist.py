@@ -87,6 +87,8 @@ PUBLIC_MODEL_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "Mistral3ForConditionalGeneration",
+        "Mistral5FlashForCausalLM",
+        "Mistral5FlashForConditionalGeneration",
         "MistralForCausalLM",
         "MistralLarge3EagleForCausalLM",
         "MistralLarge3ForCausalLM",

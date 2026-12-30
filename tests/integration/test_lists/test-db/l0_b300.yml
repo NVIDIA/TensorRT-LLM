@@ -182,6 +182,8 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/norm TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/quantization TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/vision TIMEOUT (30)
+  # mistral_5_flash single-GPU ops unit tests on SM103 (cpu_only tests run in l0_cpu).
+  - unittest/_torch/modeling_v2/models/mistral_5_flash TIMEOUT (30)
   # Kimi K3 single-GPU KDA, attention-residual and MoE routing unit tests (SM103, single GPU).
   - unittest/_torch/modules/kimi_kda/test_kda_flashinfer_prefill.py
   - unittest/_torch/modules/kimi_kda/test_kda_fused_prefill_conv.py

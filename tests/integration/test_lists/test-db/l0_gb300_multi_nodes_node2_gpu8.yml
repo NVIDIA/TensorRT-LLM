@@ -17,6 +17,13 @@ l0_gb300_multi_nodes_node2_gpu8:
   tests:
   - visual_gen/test_peer_write_multi_host.py::test_h3_peer_write_multi_host
   - accuracy/test_mistral_large4_disaggregated.py::test_mistral_large4_disagg
+  # Mistral 5 Flash MXFP4 2-node (2x4 GB300) disaggregated serving gates via Python NIXL
+  # transceiver: symmetric TEP4->TEP4 (BF16, 528-B FP8 KV, and FP8 KV + MTP depth=3) and
+  # asymmetric TEP4->DEP4 (FP8 KV).
+  - accuracy/test_mistral_5_flash_disaggregated.py::test_mistral_5_flash_disagg_tep4_to_tep4_bf16 TIMEOUT (120)
+  - accuracy/test_mistral_5_flash_disaggregated.py::test_mistral_5_flash_disagg_tep4_to_tep4_fp8 TIMEOUT (120)
+  - accuracy/test_mistral_5_flash_disaggregated.py::test_mistral_5_flash_disagg_tep4_to_dep4_fp8 TIMEOUT (120)
+  - accuracy/test_mistral_5_flash_disaggregated.py::test_mistral_5_flash_disagg_tep4_to_tep4_fp8_mtp TIMEOUT (120)
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_2_4T_A95B::test_nvfp4_tp8_mtp3_trtllm TIMEOUT (60)
   # Kimi K3 GSM8K accuracy plus an acceptance-length gate on the TEP8 DSpark
   # recipe. Measured 25m45s on 2x4 GB300.
