@@ -5,6 +5,7 @@ import unittest
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -19,7 +20,10 @@ import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
+from tensorrt_llm._torch.models.modeling_llama import (
+    Llama4ForConditionalGeneration, LlamaForCausalLM)
+from tensorrt_llm._torch.models.modeling_speculative import \
+    SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2, _update_kv_cache_draft_token_location)
@@ -29,6 +33,8 @@ from tensorrt_llm._torch.speculative.interface import (SpecMetadata,
                                                        SpeculativeDecodingMode)
 from tensorrt_llm._torch.speculative.spec_tree_manager import SpecTreeManager
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            MultimodalRuntimeData)
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -38,9 +44,6 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 def test_llama4_accepts_attached_embeddings_without_encoder() -> None:
     from _torch.pyexecutor.multimodal_utils import (bare_mm_model,
                                                     validate_mm_request)
-
-    from tensorrt_llm._torch.models.modeling_llama import \
-        Llama4ForConditionalGeneration
 
     model = bare_mm_model(Llama4ForConditionalGeneration)
     validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
@@ -88,6 +91,49 @@ def test_llama4_min_latency_nope_scaling(fp8_qdq, num_tokens, fused):
         torch.testing.assert_close(query,
                                    layer._attention_scaling(hidden, positions))
         layer.qkv_proj.set_position_ids.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("attached", [False, True])
+@pytest.mark.parametrize(
+    "start,end,selected",
+    [
+        (2, 7, [1, 2, 3]),  # Cached prefix ends inside the image.
+        (0, 5, [0, 1, 2]),  # Chunk ends inside the image.
+        (6, 7, []),  # The entire image is cached.
+    ])
+def test_llama4_image_embeddings_in_prefill(attached, start, end, selected):
+    from _torch.pyexecutor.multimodal_utils import bare_mm_model
+
+    model = bare_mm_model(Llama4ForConditionalGeneration,
+                          disable_mm_encoder=attached)
+    model._mm_token_ids = torch.tensor([7], dtype=torch.int32)
+    model.model = torch.nn.Module()
+    model.model.embed_tokens = torch.nn.Embedding(8, 2)
+    embeddings = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    if attached:
+        data = {"multimodal_embedding": embeddings}
+    else:
+        model.mm_encoder = Mock()
+        model.mm_encoder.forward.return_value = [embeddings]
+        data = {"image": {}}
+
+    # A tile separator splits the image into two runs of patch tokens.
+    prompt = torch.tensor([1, 7, 7, 2, 7, 7, 3], dtype=torch.int32)
+    runtime = MultimodalRuntimeData(start, end, (prompt == 7).cumsum(0))
+    params = MultimodalParams(multimodal_data=data, multimodal_runtime=runtime)
+    ids = prompt[start:end]
+    with patch.object(SpecDecOneEngineForCausalLM, "forward") as decoder:
+        model.forward(None, input_ids=ids, multimodal_params=[params])
+
+    _, input_ids, _, inputs_embeds = decoder.call_args.args
+    if selected:
+        expected = model.model.embed_tokens(ids)
+        expected[ids == 7] = embeddings[selected]
+        torch.testing.assert_close(inputs_embeds, expected, rtol=0, atol=0)
+    else:
+        assert inputs_embeds is None
+        assert torch.equal(input_ids, ids)
 
 
 LLAMA_3_1_8B_CONFIG = {

@@ -63,7 +63,9 @@ from ..moe.fused_moe import (Llama4RenormalizeMoeRoutingMethod,
                              MoEWeightLoadingMode, create_moe)
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, Fp4QuantizedTensor
-from .modeling_multimodal_utils import fuse_input_embeds
+from .modeling_multimodal_utils import (find_input_mm_embeds, fuse_input_embeds,
+                                        get_attached_multimodal_embeddings,
+                                        get_multimodal_embeddings)
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              EagerFusionConfig, moe_experts_quant_config,
@@ -1628,12 +1630,12 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         mm_embeds = []
         if len(multimodal_params) > 0:
             if not self.model_config.disable_mm_encoder:
-                mm_embeds = self.mm_encoder.forward(multimodal_params)
+                mm_embeds = get_multimodal_embeddings(self.mm_encoder.forward,
+                                                      multimodal_params)
             else:
-                mm_embeds = [
-                    multimodal_param.multimodal_data["multimodal_embedding"]
-                    for multimodal_param in multimodal_params
-                ]
+                mm_embeds = get_attached_multimodal_embeddings(
+                    multimodal_params)
+            mm_embeds = find_input_mm_embeds(mm_embeds, multimodal_params)
 
         if inputs_embeds is None:
             input_ids, inputs_embeds = fuse_input_embeds(
