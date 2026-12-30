@@ -56,7 +56,9 @@ A failed score bound sends the affected rows to the exact FP32 recovery stage.
 Before the engine sizes the KV cache, CEP2 reserves one workspace per rank for all eligible layers.
 A 16,384-token chunk needs 8,320 rows after split alignment and padding, about 593 MiB of tensors.
 The engine can then budget for dense logits while the workspace remains live.
-The first eligible worker and CUDA stream own the workspace.
+Dummy warmup requests and KV cache sizing runs use the standard selector.
+The first eligible serving request binds the workspace to its worker and CUDA stream.
+To warm the fused kernels, submit a representative long prompt through the serving API.
 Other workers, other streams and groups above capacity keep the standard selector.
 The model skips this allocation when fusion is disabled or the configured sequence limit is below 262,144 tokens.
 

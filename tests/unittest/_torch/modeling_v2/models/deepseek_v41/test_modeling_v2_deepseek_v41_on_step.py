@@ -80,9 +80,11 @@ def test_cep2_prompt_length_follows_the_current_step():
     other = _Req(12, [3, 4], context=True)
     long.orig_prompt_len = 262144
 
+    kvm = NS(is_estimating_kv_cache=False)
+
     def check(context, generation, expected):
         requests = NS(context_requests=context, generation_requests=generation)
-        mod.ModelingV2Core.on_step(core, requests, None)
+        mod.ModelingV2Core.on_step(core, requests, kvm)
         assert core._cp_prompt_len == expected
         for cp_rows in (rows, None):
             step = mod._Step(
@@ -100,6 +102,13 @@ def test_cep2_prompt_length_follows_the_current_step():
             ctx = mod.ModelingV2Core._step_ctx(core, step, NS(kv_cache_manager=None), [], False)
             assert ctx.cp_prompt_len == (expected if cp_rows is not None else 0)
 
+    check([long], [], 262144)
+    long.is_dummy = True
+    check([long], [], 0)
+    long.is_dummy = False
+    kvm.is_estimating_kv_cache = True
+    check([long], [], 0)
+    kvm.is_estimating_kv_cache = False
     check([long], [], 262144)
     check([other], [], 0)
     check([long], [], 262144)

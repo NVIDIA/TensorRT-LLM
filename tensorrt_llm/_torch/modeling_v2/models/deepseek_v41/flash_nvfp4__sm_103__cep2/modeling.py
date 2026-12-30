@@ -842,12 +842,15 @@ class ModelingV2Core(DecoderModel):
         reqs = list(scheduled_requests.context_requests) + list(
             scheduled_requests.generation_requests
         )
-        # Context chunks on each rank expose only a prefix. Read the original length once on the host.
-        self._cp_prompt_len = (
-            int(getattr(reqs[0], "orig_prompt_len", 0) or 0)
-            if len(reqs) == 1 and scheduled_requests.context_requests
-            else 0
-        )
+        # Startup runs on a different thread. Leave the shared workspace unclaimed for serving.
+        self._cp_prompt_len = 0
+        if (
+            len(reqs) == 1
+            and scheduled_requests.context_requests
+            and not getattr(reqs[0], "is_dummy", False)
+            and not getattr(kvm, "is_estimating_kv_cache", False)
+        ):
+            self._cp_prompt_len = int(getattr(reqs[0], "orig_prompt_len", 0) or 0)
         # every request the rank can hold has a row (stock's history never drops an active request's tokens)
         self.engram_slots.reserve(int(getattr(kvm, "max_batch_size", 0) or 0))
         live = {r.py_request_id for r in reqs}
