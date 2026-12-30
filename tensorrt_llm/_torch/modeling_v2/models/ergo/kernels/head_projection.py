@@ -3,8 +3,8 @@
 """BF16 LM-head projections to FP32 logits on SM103: `out[rows, n] = x[rows, k] @ weight[n, k]^T`, rows <= 512.
 
 Persistent CTA pairs (one CTA per SM) take units of 256 vocabulary rows. In a unit each CTA holds 128 of them as
-one half of a 2-CTA MMA's M, and the unit's tokens are the MMA's N (one or two instructions of at most 256, each
-CTA loading half of each), accumulated over the whole K in ascending order, so every value equals cuBLAS's FP32
+one half of a 2-CTA MMA's M. The unit's tokens are the MMA's N: one or two instructions of at most 256, each CTA
+loading half of each. The MMAs accumulate over the whole K in ascending order, so every value equals cuBLAS's FP32
 product bit for bit. Units left over after the last full round are split into token halves.
 """
 

@@ -320,9 +320,10 @@ workers can send MXFP8 rows directly to expert owners. This requires
   can fuse routing communication, both expert projections, squared ReLU and
   per-expert normalization. The rank of an expert adds the partial squared
   norms of each route row and sends one sum to the token owner. The same
-  launch runs the BF16 shared expert of the rank's own rows: its up
-  projection before the routed experts and its down projection after them,
-  or before them when the rank has little routed work or one wave holds it.
+  launch runs the BF16 shared expert of the rank's own rows. Its up
+  projection runs before the routed experts. Its down projection runs after
+  them, or before them when the rank has little routed work or one wave
+  holds it.
   Each rank requests an additional 4.44 GiB of symmetric memory (4.5 GiB
   with 512 MiB multicast alignment).
   The kernel reads the existing MXFP4 expert weights. When all ranks accept
@@ -553,8 +554,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
   With peer memory on SM103, the tray projections run a kernel of persistent CTA
   pairs that gives cuBLAS's FP32 logits bit for bit.
   With peer memory and the Markov sampler, captured steps of 1–12 unseeded
-  temperature-only requests per rank verify and draft on the tray: each member
-  works on its quarter of the vocabulary for all four members' requests, and the
+  temperature-only requests per rank verify and draft on the tray. Each member
+  works on its quarter of the vocabulary for all four members' requests. The
   logits stay where they are projected. Requests can carry up to eight bad words,
   whose tokens each member bans in its quarter. Penalties, logit biases, more bad
   words, logprobs or logits post-processors keep the step on the request owners.
