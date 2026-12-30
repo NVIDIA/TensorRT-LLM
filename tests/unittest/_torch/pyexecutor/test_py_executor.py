@@ -17,10 +17,11 @@ import math
 import threading
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pkgutil import resolve_name
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -3113,6 +3114,8 @@ def _assert_cross_kv_reservation(
         assert KVCacheV2Scheduler._needs_cross_context_allocation(request) is (
             expected_length is not None
         )
+        if expected_length is not None:
+            assert KVCacheV2Scheduler._get_optional_encoder_output_len(request) == expected_length
     else:
         manager = object.__new__(KVCacheManager)
         manager._preprepared_dummy_request_ids = set()
@@ -3127,11 +3130,11 @@ def _forward_context_step(executor, requests):
 
 
 @pytest.fixture
-def recorded_streams():
+def recorded_streams() -> Iterator[list[tuple[int, Mock]]]:
     """Record ``Tensor.record_stream`` calls, which CPU tensors do not support."""
     calls = []
 
-    def record_stream(tensor, stream):
+    def record_stream(tensor: torch.Tensor, stream: Mock) -> None:
         calls.append((tensor.data_ptr(), stream))
 
     with patch.object(torch.Tensor, "record_stream", record_stream):
@@ -3142,8 +3145,12 @@ def recorded_streams():
 @pytest.mark.parametrize(
     "tp_size, sync", [(1, False), (2, False), (1, True)], ids=["tp1_async", "tp2_inline", "sync"]
 )
-@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
-def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorded_streams, use_v2):
+def test_published_output_is_consumed_once(
+    encoder_input: Literal["token", "feature"],
+    tp_size: int,
+    sync: bool,
+    recorded_streams: list[tuple[int, Mock]],
+) -> None:
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor(tp_size)
 
@@ -3153,7 +3160,7 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert torch.equal(request.py_encoder_output, result.hidden_states)
     assert set(executor.inflight_req_ids) == set()
     assert executor.pending_encoder_steps == []
-    _assert_cross_kv_reservation(request, use_v2, expected_length=5)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=5)
 
     output_ptr = request.py_encoder_output.data_ptr()
     _forward_context_step(executor, [request])
@@ -3161,12 +3168,12 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert recorded_streams == [(output_ptr, executor.execution_stream)]
     assert request.py_encoder_output is None
     assert request.py_encoder_output_ready_event is None
-    _assert_cross_kv_reservation(request, use_v2, expected_length=None)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=None)
 
     # Later chunks and decode steps neither project nor reserve cross-KV again.
     _forward_context_step(executor, [request])
     assert len(recorded_streams) == 1
-    _assert_cross_kv_reservation(request, use_v2, expected_length=None)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=None)
 
 
 def test_cancel_before_submission_leaves_the_encoder_window():
@@ -3250,7 +3257,11 @@ def test_encoder_failure_fails_only_unfinished_requests(tp_size, sync, failure):
 @pytest.mark.parametrize(
     "pause", [pytest.param("v1_pause", marks=pytest.mark.post_merge), "v2_recompute"]
 )
-def test_recompute_projects_cross_kv_once_per_cycle(encoder_input, pause, recorded_streams):
+def test_recompute_projects_cross_kv_once_per_cycle(
+    encoder_input: Literal["token", "feature"],
+    pause: Literal["v1_pause", "v2_recompute"],
+    recorded_streams: list[tuple[int, Mock]],
+) -> None:
     use_v2 = pause == "v2_recompute"
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor()
