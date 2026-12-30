@@ -1258,9 +1258,9 @@ def checkpoint_io_fallback_category(reason: str) -> str:
     """Map free-form fallback text to a bounded queryable category.
 
     The first marker of the list that the text contains sets the category.
-    So storage (``on nfs``) outranks host memory, and host memory outranks
-    the communicator. Each role reports the sorted set of the categories of
-    its statuses, or ``unknown`` when no status gives one.
+    For example, host memory outranks the communicator. Each role reports the
+    sorted set of the categories of its statuses, or ``unknown`` when no
+    status gives one.
     """
     normalized = reason.lower()
     if not normalized or normalized == "none":
@@ -1278,7 +1278,6 @@ def checkpoint_io_fallback_category(reason: str) -> str:
         ("safetensors checkpoint files", "checkpoint_files"),
         ("backing files", "checkpoint_discovery"),
         ("discovery", "checkpoint_discovery"),
-        ("on nfs", "storage"),
         ("host memory", "host_memory"),
         ("communicator", "communication"),
         ("reader", "reader_setup"),

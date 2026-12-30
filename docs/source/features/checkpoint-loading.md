@@ -448,10 +448,11 @@ options to speed up weight loading via efficient streaming from storage.
   `prefetch` uses the same available host memory and headroom.
 
   `rank_striped_read_ahead` is another name for `read_ahead`.
-- `auto` (default): use `prefetch` when the checkpoint files are on NFS and the
-  whole checkpoint fits in the available host memory, minus the headroom. On
-  NFS, `prefetch` reads such a checkpoint faster than `read_ahead`. Otherwise,
-  use `read_ahead` when the load supports it, and `prefetch` otherwise.
+- `auto` (default): use `read_ahead` when the load supports it, and `prefetch`
+  otherwise. This rule does not always select the fastest policy. The fastest
+  policy can change with the storage, the checkpoint and the parallelism. To
+  compare the policies for a load, run the load with `prefetch` and then with
+  `read_ahead`. Compare the time to load the weights.
 - `model_streamer` (prototype): It streams the SafeTensors files that each
   node needs to GPU using NVIDIA DSX AI Factory
   [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). See
