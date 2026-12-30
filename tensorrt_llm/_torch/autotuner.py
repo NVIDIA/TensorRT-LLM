@@ -3777,3 +3777,7 @@ class AutoTuner:
 
     def clean_pp_flag(self):
         self._has_received_cache = False
+
+
+# With a timing cache, compute its kernel identity tables while the model loads.
+timing_cache.prefetch_kernel_ids()

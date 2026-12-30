@@ -32,25 +32,27 @@ of all of their identities.
 
 The tables of a library are cached under ``<directory>/kernel_tables/``, by the library's sha256,
 so the processes of a node, and the jobs that share the directory, compute them once.
+:func:`start_prefetch` computes them in a background process while the model loads.
 """
 
 import collections
+import concurrent.futures
 import fcntl
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import struct
-import subprocess  # nosec B404 - runs cuobjdump and c++filt with a fixed argv, no shell
+import subprocess  # nosec B404 - runs cuobjdump, c++filt and nvidia-smi with a fixed argv, no shell
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
-
-from tensorrt_llm.logger import logger
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 #: Format of the tables; another way of hashing a kernel takes another value.
 TABLE_FORMAT = 1
@@ -267,10 +269,22 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _logger():
+    from tensorrt_llm.logger import logger
+    return logger
+
+
+def _package_root() -> Path:
+    """The directory of the installed ``tensorrt_llm`` package, found without an import of it."""
+    spec = importlib.util.find_spec("tensorrt_llm")
+    if spec is None or spec.origin is None:
+        raise ImportError("tensorrt_llm is not installed")
+    return Path(spec.origin).resolve().parent
+
+
 def cuda_libraries() -> List[Path]:
     """The shared libraries of the installed ``tensorrt_llm`` package that hold CUDA code."""
-    import tensorrt_llm
-    root = Path(tensorrt_llm.__file__).resolve().parent
+    root = _package_root()
     seen, libs = set(), []
     for path in sorted(root.rglob("*.so*")):
         if not path.is_file() or path.stat().st_size < (1 << 20):
@@ -311,8 +325,7 @@ class KernelIds:
         """The libraries of :func:`cuda_libraries`, by their path in the package."""
         with self._lock:
             if self._libraries is None:
-                import tensorrt_llm
-                root = Path(tensorrt_llm.__file__).resolve().parent
+                root = _package_root()
                 libs = {}
                 for lib in cuda_libraries():
                     try:
@@ -364,11 +377,11 @@ class KernelIds:
             try:
                 part = self._cached(lib, _file_sha256(lib), _tool("cuobjdump"))
             except Exception as e:  # noqa: BLE001 - no identities: nothing is reused
-                logger.warning(f"[AutoTuner] kernel timing cache: kernel identities of {name} "
-                               f"failed: {e}")
+                _logger().warning(f"[AutoTuner] kernel timing cache: kernel identities of "
+                                  f"{name} failed: {e}")
                 part = None
             if part is None:
-                logger.warning_once(
+                _logger().warning_once(
                     "[AutoTuner] kernel timing cache: no kernel identities (is cuobjdump on "
                     "PATH?); timings of tactics that launch TensorRT-LLM kernels are not reused",
                     key="autotuner_kernel_ids_failed")
@@ -426,3 +439,78 @@ class KernelIds:
         """The libraries that hold ``kernels``, by :meth:`table`."""
         self.table()
         return sorted({lib for kernel in kernels for lib in self._where.get(kernel, ())})
+
+
+def _gpu_majors() -> Set[int]:
+    """The compute capability majors of the GPUs of the node, from ``nvidia-smi``."""
+    smi = shutil.which("nvidia-smi")
+    if smi is None:
+        return set()
+    out = subprocess.run([smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+                         capture_output=True, text=True, check=False,
+                         timeout=60).stdout  # nosec B603 - fixed argv
+    return {int(line.split(".")[0]) for line in out.split() if line.split(".")[0].isdigit()}
+
+
+def _named_libraries(entries: Path) -> Set[str]:
+    """The libraries that the timing files under ``entries`` name."""
+    names: Set[str] = set()
+    for path in entries.glob("*/*/*.json"):
+        try:
+            with open(path) as f:
+                for entry in json.load(f).get("entries", ()):
+                    names.update(entry.get("libraries", ()))
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return names
+
+
+def _prefetch_one(directory: str, major: int, path: str) -> None:
+    lib = Path(path)
+    KernelIds(Path(directory), major)._cached(lib, _file_sha256(lib), _tool("cuobjdump"))
+
+
+def prefetch(directory: Path, entries: Optional[Path]) -> None:
+    """Compute the tables of the libraries that the timing files under ``entries`` name, or of all
+    libraries when ``entries`` is None, for each GPU family of the node, at a low priority."""
+    os.nice(10)
+    if _tool("cuobjdump") is None:
+        return
+    majors = _gpu_majors()
+    if not majors:
+        return
+    (directory / TABLES_DIR).mkdir(parents=True, exist_ok=True)
+    # One process of a node prefetches; the others exit.
+    with open(directory / TABLES_DIR / ".prefetch.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        libraries = KernelIds(directory, 0).libraries()
+        names = sorted(libraries) if entries is None else sorted(
+            _named_libraries(entries) & set(libraries))
+        jobs = [(major, str(libraries[n])) for major in sorted(majors) for n in names]
+        # The largest libraries first: they take the longest.
+        jobs.sort(key=lambda job: -os.path.getsize(job[1]))
+        workers = min(len(jobs), max(1, (os.cpu_count() or 1) // 4), 8)
+        if not jobs:
+            return
+        with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+            for future in [pool.submit(_prefetch_one, str(directory), m, p) for m, p in jobs]:
+                future.exception()
+
+
+def start_prefetch(directory: Path, entries: Optional[Path]) -> None:
+    """Start :func:`prefetch` in a background process."""
+    argv = [sys.executable, "-I", os.path.abspath(__file__), "prefetch", str(directory)]
+    if entries is not None:
+        argv.append(str(entries))
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)  # nosec B603
+    except OSError as e:
+        _logger().debug(f"[AutoTuner] kernel timing cache: no prefetch of kernel identities: {e}")
+
+
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "prefetch":
+    prefetch(Path(sys.argv[2]), Path(sys.argv[3]) if len(sys.argv) > 3 else None)
