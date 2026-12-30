@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -37,15 +38,9 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, Direction
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, CopySiteEnum, Direction
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
-from tensorrt_llm._utils import (
-    get_sm_version,
-    is_sm_100f,
-    is_sm_120f,
-    maybe_pin_memory,
-    prefer_pinned,
-)
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f, maybe_pin_memory
 from tensorrt_llm.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
@@ -826,12 +821,13 @@ def _tf32_matmul_enabled():
 
 
 class DSACopySite(CopySiteEnum):
-    """Named H2D copy sites for native DSA draft replay metadata uploads."""
+    """Named H2D copy sites for native DSA metadata uploads."""
 
     DRAFT_INDEXER_BLOCK_OFFSETS = ("dsa.draft_indexer_block_offsets", Direction.H2D)
     DRAFT_EXPANDED_BLOCK_TABLE = ("dsa.draft_expanded_block_table", Direction.H2D)
     DRAFT_SLOT_MAPPING_FP8 = ("dsa.draft_slot_mapping_fp8", Direction.H2D)
     DRAFT_SLOT_MAPPING_SCALE = ("dsa.draft_slot_mapping_scale", Direction.H2D)
+    CONTEXT_FULLKV_STARTS = ("dsa.context_fullkv_starts", Direction.H2D)
 
 
 @dataclass
@@ -1403,11 +1399,15 @@ class Indexer(nn.Module):
                     snapshot=device_copy.snapshot_host,
                 )
             else:
-                metadata.slot_mapping_fp8[rows].copy_(
-                    metadata.host_slot_mapping_fp8[rows], non_blocking=True
+                device_copy.copy(
+                    CopySite.DSA_SLOT_MAPPING_FP8,
+                    metadata.slot_mapping_fp8[rows],
+                    metadata.host_slot_mapping_fp8[rows],
                 )
-                metadata.slot_mapping_scale[rows].copy_(
-                    metadata.host_slot_mapping_scale[rows], non_blocking=True
+                device_copy.copy(
+                    CopySite.DSA_SLOT_MAPPING_SCALE,
+                    metadata.slot_mapping_scale[rows],
+                    metadata.host_slot_mapping_scale[rows],
                 )
 
     @staticmethod
@@ -1450,7 +1450,7 @@ class Indexer(nn.Module):
             return
 
         total_kv_per_request = indexer_params.kv_lens[:num_contexts]
-        total_kv_len = total_kv_per_request.sum().item()
+        total_kv_len = int(total_kv_per_request.sum().item())
         if total_kv_len == 0:
             # No chunk can gather indexer KV, so avoid zero-length allocation
             # and H2D work for short compressed contexts.
@@ -1458,37 +1458,29 @@ class Indexer(nn.Module):
             metadata.slot_mapping_scale_fullkv = metadata.slot_mapping_scale
             return
 
-        host_slot_mapping_fp8_fullkv = torch.empty(
-            total_kv_len, dtype=torch.int64, pin_memory=prefer_pinned()
+        # prepare_for_indexer_k_cache() refreshed the device table on this stream.
+        block_offsets = metadata.indexer_k_cache_block_offsets
+        device = block_offsets.device
+        cu_kv = device_copy.upload(
+            DSACopySite.CONTEXT_FULLKV_STARTS,
+            [0, *itertools.accumulate(total_kv_per_request.tolist())],
+            dtype=torch.int64,
+            device=device,
         )
-        host_slot_mapping_scale_fullkv = torch.empty(
-            total_kv_len, dtype=torch.int64, pin_memory=prefer_pinned()
-        )
-
-        req_indices = torch.repeat_interleave(
-            torch.arange(num_contexts, dtype=torch.int64, device="cpu"), total_kv_per_request
-        )
-
-        cu_kv = torch.zeros(num_contexts + 1, dtype=torch.int64, device="cpu")
-        cu_kv[1:] = total_kv_per_request.to(torch.int64).cumsum(0)
-        kv_positions = torch.arange(total_kv_len, dtype=torch.int64, device="cpu") - cu_kv[
-            :-1
-        ].repeat_interleave(total_kv_per_request)
-
+        positions = torch.arange(total_kv_len, dtype=torch.int64, device=device)
+        req_indices = torch.searchsorted(cu_kv[1:], positions, right=True)
+        kv_positions = positions - cu_kv[req_indices]
         fp8_flat_indices, scale_flat_indices = _compute_slot_mappings(
             kv_positions,
-            metadata.host_indexer_k_cache_block_offsets,
+            block_offsets,
             req_indices,
             indexer_params.head_dim,
             indexer_params.tokens_per_block,
             indexer_params.quant_block_size,
             data_bytes_per_token=indexer_params.data_bytes_per_token,
         )
-
-        host_slot_mapping_fp8_fullkv.copy_(fp8_flat_indices)
-        host_slot_mapping_scale_fullkv.copy_(scale_flat_indices)
-        metadata.slot_mapping_fp8_fullkv = host_slot_mapping_fp8_fullkv.cuda(non_blocking=True)
-        metadata.slot_mapping_scale_fullkv = host_slot_mapping_scale_fullkv.cuda(non_blocking=True)
+        metadata.slot_mapping_fp8_fullkv = fp8_flat_indices
+        metadata.slot_mapping_scale_fullkv = scale_flat_indices
 
     @staticmethod
     def prepare_for_update_k_cache(
@@ -1584,11 +1576,30 @@ class Indexer(nn.Module):
         """
         num_contexts = metadata.num_contexts
         num_generations = metadata.num_generations
+        gen_kv_lens = metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
+        kv_lens_staged = device_copy.is_open() and (
+            device_copy.merges_now(CopySite.ATTN_KV_LENS)
+            or (
+                metadata.use_expanded_buffers_for_mtp
+                and device_copy.merges_now(CopySite.DSA_KV_LENS_EXPANDED)
+            )
+        )
+        if kv_lens_staged and metadata._defers_scheduler_metadata_to_refresh():
+            # Record Python-side deferral; graph replay runs on_update_kv_lens()
+            # on device without executing Python assignments.
+            metadata.indexer_schedule_stale = True
+            metadata.gen_indexer_kv_lens_cuda_runtime = metadata.get_indexer_kv_lens(gen_kv_lens)
+            return
         # A full rebuild clears the stale marker.
         metadata.indexer_schedule_stale = False
-        gen_seq_lens = metadata.get_indexer_kv_lens(
-            metadata.kv_lens_cuda_runtime[num_contexts : num_contexts + num_generations]
-        )
+        if kv_lens_staged:
+            # Non-deferred branches read staged kv_lens_cuda or kv_lens_expanded_cuda
+            # before later flush_after barriers; barrier() lands them while keeping the
+            # pack open for subsequent copies.
+            device_copy.barrier()
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(CopySite.ATTN_KV_LENS, gen_kv_lens)
+        gen_seq_lens = metadata.get_indexer_kv_lens(gen_kv_lens)
         metadata.gen_indexer_kv_lens_cuda_runtime = gen_seq_lens
         if not metadata.use_expanded_buffers_for_mtp:
             scheduler_context_lens = metadata.update_indexer_kv_lens_2d(gen_seq_lens)
@@ -1609,6 +1620,10 @@ class Indexer(nn.Module):
             # Expand schedule metadata buffer (only generation). The DeepGEMM
             # API requires 2D; each expanded token becomes a (1,) row.
             num_tokens = sum(metadata.gen_token_repeat_list())
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(
+                    CopySite.DSA_KV_LENS_EXPANDED, metadata.kv_lens_expanded_cuda[:num_tokens]
+                )
             scheduler_metadata_buffer_expanded = get_paged_mqa_logits_metadata(
                 metadata.kv_lens_expanded_cuda[:num_tokens].view(-1, 1),
                 _DG_SCHEDULE_BLOCK_KV,

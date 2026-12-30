@@ -165,10 +165,6 @@ l0_dgx_h100:
   - cpp/test_multi_gpu.py::test_mpi_utils[90]
   - cpp/test_multi_gpu.py::test_kv_cache_manager_v2_numa[90]
   - cpp/test_multi_gpu.py::test_fused_gemm_allreduce[4proc-90]
-  - cpp/test_multi_gpu.py::test_cache_transceiver[2proc-ucx_kvcache-90] ISOLATION
-  - cpp/test_multi_gpu.py::test_cache_transceiver[8proc-nixl_kvcache-90] ISOLATION
-  - cpp/test_multi_gpu.py::test_cache_transceiver[8proc-ucx_kvcache-90] ISOLATION
-  - cpp/test_multi_gpu.py::test_cache_transceiver[8proc-mooncake_kvcache-90] ISOLATION
   - cpp/test_multi_gpu.py::test_user_buffer[2proc-90]
   - cpp/test_multi_gpu.py::test_nccl_utils[2proc-90]
 - condition:
@@ -232,6 +228,7 @@ l0_dgx_h100:
       auto_trigger: others
       orchestrator: mpi
   tests:
+  - unittest/_torch/multi_gpu/test_mpi_sleep_wakeup.py -m post_merge TIMEOUT (90)
   # MTP prompt_embeds at TP 2; post_merge, so the pre-merge -m "gpu2" entry leaves it out.
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_tp2
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
@@ -261,6 +258,9 @@ l0_dgx_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_4gpus[tp4-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-sampler_async_worker=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_4gpus[tp4-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True-sampler_async_worker=True]
   - unittest/_torch/visual_gen/test_executor_lifecycle_multi_gpu.py::test_sigkill_one_worker_contains_real_multi_gpu_group
+  # Nemotron Shortcut SM90: the 4-rank cells of the alltoallv_tokens op, in one mpirun launch.
+  # The 8-rank cells run in l0_dgx_h200. The other tests of the family run in l0_h100 and l0_cpu.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/comm/test_alltoallv_tokens.py -m "gpu4" TIMEOUT (10)
 
 - condition:
     ranges:
@@ -276,6 +276,7 @@ l0_dgx_h100:
       backend: pytorch
       orchestrator: ray
   tests:
+    - unittest/_torch/ray_orchestrator/single_gpu/test_llm_sleep.py -m post_merge
     - unittest/_torch/ray_orchestrator/multi_gpu/test_accuracy_with_allreduce_strategy.py::test_accuracy_with_allreduce_strategy
     - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp2_2instances]
     - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp1_4instances]

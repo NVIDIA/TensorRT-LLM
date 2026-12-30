@@ -679,6 +679,7 @@ class DecoderRunner(ScheduledModelRunner):
             prioritize_decode_graphs=self.runtime_hooks.prioritize_decode_graphs,
             stage_decode_inputs=self.runtime_hooks.stage_decode_inputs,
             skip_adp_count_gather=self.runtime_hooks.skip_adp_count_gather,
+            agree_adp_capture_keys=self._config.agree_adp_capture_keys,
             enable_in_graph_sampling=self._config.enable_in_graph_sampling,
             sampling_variants=None if sampling_variants is None else frozenset(sampling_variants),
             # Speculative steps rewrite every input token and position, so
@@ -1580,6 +1581,12 @@ class DecoderRunner(ScheduledModelRunner):
         qualifies unless a separate draft KV manager is swapped in around it.
         """
         defer = getattr(attn_metadata, "defer_cuda_graph_decode_outputs", None)
+        prologue = self.runtime_hooks.decode_prologue
+        cp_supported = self._mapping.cp_size == 1 or (
+            self._mapping.has_cp_helix()
+            and enable_spec_decode
+            and bool(getattr(attn_metadata, "supports_helix_deferred_decode_outputs", False))
+        )
         if (
             defer is not None
             and isinstance(key, KeyType)
@@ -1595,7 +1602,8 @@ class DecoderRunner(ScheduledModelRunner):
             and not promoted_context_request_ids
             and not self._use_beam_search
             and self._deferred_decode_outputs_supported
-            and self._mapping.cp_size == 1
+            and prologue is None
+            and cp_supported
         ):
             return defer()
         return contextlib.nullcontext()

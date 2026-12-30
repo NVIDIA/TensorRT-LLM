@@ -23,8 +23,8 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Protocol, Tuple, run
 import torch
 from torch import nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, DeviceCopyBuffer, Direction
 from tensorrt_llm._utils import env_switch, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
@@ -43,7 +43,7 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
-from .interface import SpecMetadata, SpecWorkerBase, draft_uses_target_offsets
+from .interface import SpecMetadata, SpecWorkerBase
 from .spec_tail_kernels import (
     DraftBlockPlacement,
     decode_draft_block_table,
@@ -96,6 +96,11 @@ _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
     from ..pyexecutor.resource_manager import KVCacheManager
+
+
+class DFlashCopySite(CopySiteEnum):
+    BATCH_INDICES = ("dflash.batch_indices", Direction.H2D)
+    BATCH_TO_SLOT = ("dflash.batch_to_slot", Direction.H2D)
 
 
 def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
@@ -701,6 +706,16 @@ _CaptureTap = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, bool], None]
 
 
 @dataclass
+class ContextDraft:
+    """Track the last context chunk and its proposal until the first generation step."""
+
+    request_id: int
+    slot: int
+    stored: bool = False
+    width: int = 0
+
+
+@dataclass
 class DFlashSpecMetadata(SpecMetadata):
     """Metadata for DFlash speculative decoding.
 
@@ -711,6 +726,7 @@ class DFlashSpecMetadata(SpecMetadata):
 
     batch_indices_cuda: Optional[torch.Tensor] = None
     spec_resource_manager: Optional[BaseResourceManager] = None
+    context_draft: ContextDraft | None = field(default=None, init=False, repr=False)
 
     # Hidden state capture fields
     layers_to_capture: Optional[List[int]] = None
@@ -732,6 +748,7 @@ class DFlashSpecMetadata(SpecMetadata):
         self.num_seq_slots = self.num_seq_slots or self.max_num_requests
         self._batch_indices_buffer = DeviceCopyBuffer(
             torch.empty([self.max_num_requests], dtype=torch.int, device="cuda"),
+            site=DFlashCopySite.BATCH_INDICES,
             pin_memory=prefer_pinned(),
         )
         self.batch_indices_cuda = self._batch_indices_buffer.tensor
@@ -1091,6 +1108,7 @@ class DFlashWorker(SpecWorkerBase):
     _fused_block_refresh = None
     _fused_drafter_inputs = None
     _fused_ctx_advance = None
+    _advance_updates_lengths = False
     _fused_kv_rewind = None
     # The arming model's log tag while its fused store / advance take the int32 accept counts (None: int64).
     _int32_accept_counts = None
@@ -1683,7 +1701,9 @@ class DFlashWorker(SpecWorkerBase):
         addressed through its block offsets (``kv_cache_block_offsets``): the draft KV cache manager
         is the target's. A subclass whose drafter keeps its own block tables there says no.
         """
-        return draft_uses_target_offsets(attn_metadata, draft_kv_cache_manager)
+        return draft_kv_cache_manager is not None and draft_kv_cache_manager is getattr(
+            attn_metadata, "kv_cache_manager", None
+        )
 
     def _uses_fused_paged_latent_prepare(self, draft_model, kv_factor: int) -> bool:
         """Whether the fused paged-latent preparation prepares this drafter's steps.
@@ -1855,6 +1875,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_base_host = [0] * num_slots
         self._batch_to_slot_buffer = DeviceCopyBuffer(
             torch.zeros(num_req_slots, dtype=torch.long, device="cuda"),
+            site=DFlashCopySite.BATCH_TO_SLOT,
             pin_memory=prefer_pinned(),
         )
 
@@ -2368,7 +2389,7 @@ class DFlashWorker(SpecWorkerBase):
         return True
 
     def _get_ctx_paged_append(self) -> Callable[..., None]:
-        """flashinfer paged append, shared by the TRTLLM and FA4 backends."""
+        """Flashinfer paged append, shared by the TRTLLM and FA4 backends."""
         if self._ctx_paged_append is None:
             self._ctx_paged_append = get_dflash_paged_append()
         return self._ctx_paged_append
@@ -2404,14 +2425,28 @@ class DFlashWorker(SpecWorkerBase):
         self._fused_prefill_store = store
         return store is not None
 
-    def enable_fused_ctx_advance(self, advance) -> bool:
-        """Install a target's one-launch context advance + read view on a bound draft pool (None, the default, keeps
-        the stock path).
+    def enable_fused_ctx_advance(
+        self,
+        advance: Callable[..., torch.Tensor | None] | None,
+        *,
+        guards_allocation_and_updates_lengths: bool = False,
+    ) -> bool:
+        """Install a context update and read view for a bound draft pool.
 
-        ``advance(slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot, block_counts, base_pages, tables,
-        tables_read, page_size, block_size)`` must leave ``ctx_len`` and ``tables_read[rows]`` exactly as
-        _advance_ctx_len and the read view below do and return the advertised context lengths, or None (writing
-        nothing) for a layout it does not reproduce."""
+        Pass ``None`` to keep the standard path.
+        The worker calls ``advance(slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot,
+        block_counts, base_pages, tables, tables_read, page_size, block_size)``.
+        The hook must match the standard updates to ``ctx_len`` and ``tables_read[rows]``
+        and return the context lengths for the read view.
+        For an unsupported layout, it must return ``None`` without writing.
+
+        With ``guards_allocation_and_updates_lengths=True``, the worker also passes
+        ``unified``, ``seq_lens`` and ``step_width`` by keyword.
+        The hook must check the allocation before exposing a unified-cache row
+        and set ``seq_lens[rows]`` to ``step_width``.
+        Only hooks with this flag can run on a unified cache.
+        """
+        self._advance_updates_lengths = guards_allocation_and_updates_lengths
         self._fused_ctx_advance = advance
         return advance is not None
 
@@ -2899,6 +2934,10 @@ class DFlashWorker(SpecWorkerBase):
                     self._ctx_kv_buf,
                 ):
                     self._after_context_chunk(req_id, slot, end)
+                    if self.supports_context_draft and spec_metadata.context_draft is not None:
+                        spec_metadata.context_draft.stored = (
+                            spec_metadata.context_draft.request_id == req_id
+                        )
                     offset += slen
                     continue
                 # Precompute post-norm/post-RoPE K,V for this prefill chunk
@@ -2931,6 +2970,10 @@ class DFlashWorker(SpecWorkerBase):
                     if chunk_v is not None:
                         self._ctx_v_buf[slot, :, start:end] = chunk_v.permute(1, 0, 2, 3)
             self._after_context_chunk(req_id, slot, end)
+            if self.supports_context_draft and spec_metadata.context_draft is not None:
+                spec_metadata.context_draft.stored = (
+                    spec_metadata.context_draft.request_id == req_id
+                )
             offset += slen
 
         self._write_ctx_len(ctx_len_updates, ctx_base_updates)
@@ -3254,13 +3297,27 @@ class DFlashWorker(SpecWorkerBase):
         else:
             gen_draft_tokens = torch.empty((0, K), dtype=torch.int32, device="cuda")
 
-        # Context requests are not drafted by the block worker (zero placeholder
-        # token); fill their draft-prob slot rows with a one-hot placeholder so
-        # they are a legal distribution when they become gen requests next iter.
-        gen_vocab = vocab_size if num_gens > 0 else None
-        self.write_context_onehot_draft_probs(spec_metadata, num_contexts, num_gens, K, gen_vocab)
+        first_block = None
+        if self.supports_context_draft:
+            first_block = self._finish_draft_proposals(
+                draft_model,
+                attn_metadata,
+                spec_metadata,
+                draft_kv_cache_manager,
+                accepted_tokens,
+                gen_draft_tokens,
+            )
 
-        if num_contexts > 0 and num_gens > 0:
+        if first_block is None:
+            # Only a placeholder needs a point mass. A sampled block already has its proposal.
+            gen_vocab = vocab_size if num_gens > 0 else None
+            self.write_context_onehot_draft_probs(
+                spec_metadata, num_contexts, num_gens, K, gen_vocab
+            )
+
+        if first_block is not None:
+            next_draft_tokens = first_block
+        elif num_contexts > 0 and num_gens > 0:
             ctx_draft_tokens = torch.zeros((num_contexts, K), dtype=torch.int32, device="cuda")
             next_draft_tokens = torch.cat([ctx_draft_tokens, gen_draft_tokens], dim=0)
         elif num_contexts > 0:
@@ -3374,6 +3431,18 @@ class DFlashWorker(SpecWorkerBase):
         variant, which reads slots 0..K-1 instead.
         """
         return dflash_draft_slot_ids(num_gens, block_size, num_draft_tokens, False, device="cuda")
+
+    def _finish_draft_proposals(
+        self,
+        draft_model: nn.Module,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: DFlashSpecMetadata,
+        draft_kv_cache_manager: object,
+        accepted_tokens: torch.Tensor,
+        gen_draft_tokens: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Publish proposals and optionally return a first draft block for the context."""
+        return None
 
     def _draft_slots_are_identity(
         self, draft_model, block_size: int, num_draft_tokens: int
@@ -3695,8 +3764,6 @@ class DFlashWorker(SpecWorkerBase):
             )
 
             K_plus_1 = K + 1
-            offsets_kp1 = torch.arange(K_plus_1, dtype=torch.long, device="cuda")
-
             # A model's one-launch step inputs (enable_fused_drafter_inputs): the
             # same bonus, positions and noise block as the stock lines below.
             fused_inputs = (
@@ -3717,8 +3784,9 @@ class DFlashWorker(SpecWorkerBase):
             )
             if fused_inputs is not None:
                 bonus, query_position_ids, ctx_position_ids, noise_embed_2d = fused_inputs
-                ctx_len_gen = None
+                ctx_len_gen = offsets_kp1 = None
             else:
+                offsets_kp1 = torch.arange(K_plus_1, dtype=torch.long, device="cuda")
                 bonus_idx = (gen_num_accepted - 1).clamp_min(0).long().unsqueeze(1)
                 bonus = gen_accepted_tokens.gather(1, bonus_idx).squeeze(1).long()
 
@@ -3778,8 +3846,9 @@ class DFlashWorker(SpecWorkerBase):
                 if not fused_stored:
                     if gen_num_accepted_long is None:
                         gen_num_accepted_long = gen_num_accepted.long()
-                    if ctx_len_gen is None:
+                    if ctx_len_gen is None or offsets_kp1 is None:
                         ctx_len_gen = self._ctx_len[slots]
+                        offsets_kp1 = torch.arange(K_plus_1, dtype=torch.long, device="cuda")
                     col_idx = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
                     write_mask = offsets_kp1.unsqueeze(0) < gen_num_accepted_long.unsqueeze(1)
                     if self._ctx_block_tables is not None:
@@ -3850,14 +3919,26 @@ class DFlashWorker(SpecWorkerBase):
                             if v_new is not None:
                                 self._ctx_v_buf[slot_long, :, col_long] = v_new
 
-                # A model's one-launch advance + read view (enable_fused_ctx_advance):
-                # the stock lines' context lengths and read rows, or None. Not for a
-                # unified cache, whose read also checks the allocation below.
+                # A unified cache requires the allocation check before reading the block.
+                # Only a hook that implements this check can replace the stock lines.
                 if (
                     self._fused_ctx_advance is not None
                     and self._ctx_block_tables is not None
-                    and not self._ctx_unified_cache
+                    and (not self._ctx_unified_cache or self._advance_updates_lengths)
                 ):
+                    advance_options = (
+                        dict(
+                            unified=self._ctx_unified_cache,
+                            seq_lens=(
+                                None
+                                if isinstance(attn_metadata, TrtllmCoreMetadata)
+                                else attn_metadata._seq_lens_cuda
+                            ),
+                            step_width=total_tokens_per_req,
+                        )
+                        if self._advance_updates_lengths
+                        else {}
+                    )
                     fused_num_ctx = self._fused_ctx_advance(
                         slots,
                         gen_rows_out,
@@ -3871,6 +3952,7 @@ class DFlashWorker(SpecWorkerBase):
                         self._ctx_block_tables_read,
                         self._ctx_page_size,
                         block_size,
+                        **advance_options,
                     )
                 if fused_num_ctx is None:
                     if gen_num_accepted_long is None:
@@ -3913,9 +3995,10 @@ class DFlashWorker(SpecWorkerBase):
             # Update seq_lens for gen requests to K+1 (the number of tokens
             # the target forward actually processed).
             if not isinstance(attn_metadata, TrtllmCoreMetadata):
-                attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
-                    total_tokens_per_req
-                )
+                if fused_num_ctx is None or not self._advance_updates_lengths:
+                    attn_metadata._seq_lens_cuda[num_contexts : num_contexts + num_gens] = (
+                        total_tokens_per_req
+                    )
                 attn_metadata._seq_lens[num_contexts : num_contexts + num_gens] = (
                     total_tokens_per_req
                 )

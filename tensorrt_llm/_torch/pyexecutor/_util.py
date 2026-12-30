@@ -1471,6 +1471,39 @@ class KvCacheCreator:
         # covers, computed in configure_kv_cache_capacity and carried to the KV manager so the scheduler
         # reads it directly instead of re-deriving it from pool layout. None until reserved (or w == 0).
         self._fp8_ctx_mla_kv_len_cap = None
+        if self._kv_cache_manager_v2_flag("requires_unified_layer_specs"):
+            if self._get_embedded_draft_layer_specs():
+                raise ValueError("This KV manager needs a standalone drafter")
+            if self._standalone_draft_placement() != "appended":
+                reason = (self._dflash_unify_blocker()
+                          or "shared draft KV is disabled")
+                raise ValueError(
+                    f"{self._kv_cache_manager_cls.__name__} requires unified "
+                    f"target and draft KV layers: {reason}")
+
+    def _can_reshard_mixed_draft_kv(
+            self, layers: tuple[KVCacheLayerSpec, ...]) -> bool:
+        """Check that target and draft views split the same global heads without replication."""
+        mapping = self._mapping
+        if mapping.pp_size != 1 or mapping.cp_size != 1:
+            return False
+        model = self._model_engine.model
+        if model is None:
+            return False
+        target = model.model_config.pretrained_config
+        draft = self._get_draft_kv_model_config().pretrained_config
+        if target is None or draft is None:
+            return False
+        heads = target.num_key_value_heads
+        tp = config_utils.kv_cache_tp_size(mapping)
+        if (not isinstance(heads, int) or heads <= 0 or heads % tp
+                or draft.num_key_value_heads != heads):
+            return False
+        # Local counts alone cannot distinguish a partition from replicated heads.
+        local_heads = heads // tp
+        return bool(layers) and all(
+            layer.num_kv_heads == local_heads and layer.kv_factor == 2
+            and layer.head_dim == layers[0].head_dim for layer in layers)
 
     def _reject_unused_v2_only_fields(self, mapping: Mapping,
                                       llm_args: TorchLlmArgs) -> None:
@@ -2973,7 +3006,20 @@ class KvCacheCreator:
                                  and self._target_guarantees_no_evict()),
             **managed_kwargs,
         )
-        _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
+        if self._kv_cache_manager_v2_flag("requires_unified_layer_specs"):
+            with ExitStack() as rollback:
+                rollback.callback(kv_cache_manager.shutdown)
+                if not isinstance(kv_cache_manager, KVCacheManagerV2):
+                    raise ValueError("Unified layer specs need a V2 manager")
+                if not unified_layer_specs:
+                    raise ValueError(
+                        "Missing unified target and draft KV layers")
+                kv_cache_manager.bind_unified_layer_specs()
+                if self._is_disagg:
+                    kv_cache_manager.draft_layers_reshard_across_tp = (
+                        self._can_reshard_mixed_draft_kv(unified_layer_specs))
+                rollback.pop_all()
+        _arm_kv_cache_fast_paths(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -3257,11 +3303,6 @@ class KvCacheCreator:
             defer_worker_local=hosts_draft_layers)
         if blocker is not None:
             return blocker, False
-        if getattr(self._kv_cache_config, "enable_swa_scratch_reuse", False):
-            return (
-                "enable_swa_scratch_reuse requires a separate draft KV cache "
-                "because managed draft context cannot read SWA scratch pages"
-            ), True
         if not hosts_draft_layers:
             # Hybrid managers size their own layer groups. The plain manager
             # builds explicit target and draft specs with the same reuse policy.
@@ -3592,7 +3633,11 @@ class KvCacheCreator:
                 sliding_window_size=window,
             ) for layer_id, window in zip(target_local_ids, target_windows)
         ]
-        return (*specs, *draft_specs)
+        layers = (*specs, *draft_specs)
+        if self._kv_cache_manager_v2_flag("requires_unified_layer_specs"):
+            layers = self._kv_cache_manager_cls.resolve_unified_layer_specs(
+                target_model_config, layers)
+        return layers
 
     def _build_unified_draft_layer_specs(
             self,
@@ -4219,8 +4264,8 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             **self._draft_kv_opt_ins,
         )
-        _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
-                                    self._model_engine.model)
+        _arm_kv_cache_fast_paths(draft_kv_cache_manager,
+                                 self._model_engine.model)
         return draft_kv_cache_manager
 
     def _get_target_and_draft_cache_costs(
@@ -4825,10 +4870,9 @@ class KvCacheCreator:
         decoder generation step. It uses ``CacheType.CROSS`` with decoder
         layer count but encoder-side KV geometry.
 
-        The manager class mirrors the self pool (``KVCacheManager`` for V1,
-        ``KVCacheManagerV2`` for V2) so that both pools share the same
-        runtime ABI and scheduler integration. V1 is the default and the
-        production target for encoder-decoder models.
+        The self-attention and cross-attention pools use the same manager
+        class to share the runtime ABI and scheduler integration. Both use
+        ``KVCacheManagerV2`` by default.
 
         CrossAttention writes model-dtype K/V, regardless of the self-attention
         KV quantization. Use the same unquantized config as the cost estimate.
@@ -5018,10 +5062,21 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                from .kv_cache.kv_cache_manager_v2 import _raise_on_every_rank
+
+                split_error: Optional[Exception] = None
+                try:
+                    self_kv_cache_config, draft_kv_cache_config = (
+                        self._split_kv_cache_budget_for_draft(
+                            "max_gpu_total_bytes", self_kv_cache_config,
+                            draft_kv_cache_config))
+                except Exception as error:
+                    split_error = error
+                _raise_on_every_rank(
+                    split_error,
+                    self._mapping,
+                    "Splitting KV cache GPU budget between target and draft",
+                )
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(
@@ -5387,13 +5442,17 @@ def _validate_recurrent_manager_cls(
         )
 
 
-def _arm_kv_cache_gil_fast_path(manager, model) -> None:
-    """Opt a KV cache manager V2 in to the GIL fast path when ``model``'s hooks ask for it
-    (RuntimeHooks.kv_cache_gil_fast_path); every other manager keeps releasing the GIL."""
+def _arm_kv_cache_fast_paths(manager, model) -> None:
+    """Apply model-specific V2 optimizations to both target and draft managers."""
     if not isinstance(manager, KVCacheManagerV2):
         return
-    if runtime_hooks_of(model).kv_cache_gil_fast_path:
+    hooks = runtime_hooks_of(model)
+    if hooks.kv_cache_gil_fast_path:
         manager.enable_gil_fast_path()
+    if hooks.limit_per_layer_block_offsets:
+        manager.limit_per_layer_block_offsets = True
+    if hooks.retain_prefix_windows:
+        manager.enable_prefix_window_retention()
 
 
 def _honours_guaranteed_no_evict(
@@ -6489,6 +6548,14 @@ def create_py_executor_resources(
         kv_connector_config = getattr(llm_args, "kv_connector_config", None)
         admission = (kv_connector_config.admission_query
                      if kv_connector_config is not None else None)
+        ctx_cost_policy = model_hooks.context_chunk_cost_policy
+        if ctx_cost_policy is not None and not (is_disagg and
+                                                mapping.enable_attention_dp):
+            logger.info(
+                "Ignoring RuntimeHooks.context_chunk_cost_policy: requires "
+                f"disaggregated attention-DP (is_disagg={is_disagg}, "
+                f"enable_attention_dp={mapping.enable_attention_dp}).")
+            ctx_cost_policy = None
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6524,7 +6591,11 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
+            context_chunk_cost_policy=ctx_cost_policy,
             store_lease_touch=model_hooks.store_lease_touch,
+            lend_prefix_wait_budget=model_hooks.lend_prefix_wait_budget,
+            block_aligned_context_chunks=(
+                model_hooks.block_aligned_context_chunks),
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
             # Least-progress victims where context-only preemption applies
             # (a disaggregated context worker).

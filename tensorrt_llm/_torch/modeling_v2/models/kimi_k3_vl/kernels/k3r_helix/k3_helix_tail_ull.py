@@ -1662,14 +1662,24 @@ class K3HelixTailKernel:
                 gmax = mx
                 for off in (1, 2, 4, 8):
                     gmax = _fmax(gmax, _shfl_bfly(gmax, off))
-                corrected = _corrected_exp(mx, gmax, _as_f32(stats[1]))
+                source_sum = _as_f32(stats[1])
+                corrected = Float32(0.0)
+                if source_sum != 0.0:
+                    corrected = _corrected_exp(mx, gmax, source_sum)
                 total = corrected
                 for off in (1, 2, 4, 8):
                     total = _fadd(total, _shfl_bfly(total, off))
-                weight = _fmul(corrected, _rcp(total))
+                weight = Float32(0.0)
+                if total != 0.0:
+                    weight = _fmul(corrected, _rcp(total))
                 acc = [Float32(0.0)] * 8
                 for s in cutlass.range_constexpr(P):
                     ws = _shfl_idx(weight, group + s)
+                    # Keep both shuffles unconditional. A live weight can underflow to zero.
+                    src_sum = _shfl_idx(source_sum, group + s)
+                    if src_sum == 0.0:
+                        for e in cutlass.range_constexpr(4):
+                            vals[s * 4 + e] = Int32(0)
                     for e in cutlass.range_constexpr(4):
                         acc[2 * e], acc[2 * e + 1] = _bf16x2_fma(
                             vals[s * 4 + e], ws, acc[2 * e], acc[2 * e + 1]

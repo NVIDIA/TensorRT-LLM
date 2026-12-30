@@ -19,7 +19,6 @@ in FP16 over an FP32 native state, and an FP16 native state
 from __future__ import annotations
 
 import functools
-import importlib
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -64,14 +63,6 @@ class GdpReplayGeometry:
 GDP_REPLAY_GEOMETRY = GdpReplayGeometry()
 
 _OPTIONAL_REPLAY_BACKENDS = ("cutlass", "cutlass.cute")
-_REQUIRED_REPLAY_SYMBOLS = (
-    "gdp_conv_replay",
-    "gdp_gated_rmsnorm",
-    "hist_slots",
-    "conv_state_rows",
-    "ring_start_modulus",
-    "workspace_bytes",
-)
 
 
 def is_missing_replay_backend(error: ModuleNotFoundError) -> bool:
@@ -98,24 +89,7 @@ _CHECKPOINT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
 
 @functools.cache
 def get_gdp_replay_kernels():
-    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)``, preferring public FlashInfer APIs."""
-    flashinfer_pkg = None
-    try:
-        flashinfer_pkg = importlib.import_module("flashinfer")
-    except ModuleNotFoundError as error:
-        if error.name != "flashinfer":
-            raise
-    if flashinfer_pkg is not None:
-        if all(hasattr(flashinfer_pkg, sym) for sym in _REQUIRED_REPLAY_SYMBOLS):
-            return flashinfer_pkg, GDP_REPLAY_GEOMETRY
-        try:
-            gdp_op = importlib.import_module("flashinfer.gdp_conv_replay_kernels")
-        except ModuleNotFoundError as error:
-            if error.name != "flashinfer.gdp_conv_replay_kernels":
-                raise
-        else:
-            if all(hasattr(gdp_op, sym) for sym in _REQUIRED_REPLAY_SYMBOLS):
-                return gdp_op, GDP_REPLAY_GEOMETRY
+    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)`` from the bundled replay kernels."""
     from ._gdp_conv_replay import gdp_conv_replay_kernels as gdp_op
 
     return gdp_op, GDP_REPLAY_GEOMETRY
@@ -137,6 +111,12 @@ class GdpReplaySpec:
     own_slots: bool = False
     checkpoint_dtype: torch.dtype = torch.float32
     flush_min: int = 9
+    warm_single_token: bool = False
+
+    @property
+    def allowed_tokens(self) -> tuple[int, ...]:
+        """Decode widths admitted per request by this replay state."""
+        return (1, self.tokens) if self.warm_single_token and self.tokens != 1 else (self.tokens,)
 
     def planes(self) -> dict[DataRole, tuple[torch.dtype, list[int]]]:
         """Per-layer replay planes beside the native state and conv window."""
@@ -161,7 +141,56 @@ class GdpReplaySpec:
         return sizes
 
 
-def gdp_replay_spec(
+GDP_REPLAY_CONV_KERNEL = 4
+GDP_REPLAY_HEAD_DIM = 64
+GDP_REPLAY_STATE_SIZE = 128
+GDP_REPLAY_HOUSEHOLDER = 3
+
+
+def gdp_replay_geometry_mismatch(
+    *,
+    num_heads: int,
+    num_groups: int,
+    tp_eff: int,
+    conv_kernel: int,
+    head_dim: int,
+    state_size: int,
+    householder: int,
+) -> str | None:
+    """Return a description of the first unmet GDP replay geometry requirement, or None."""
+    heads, rem = divmod(num_heads, tp_eff)
+    unmet: list[str] = []
+    if rem or heads % 2:
+        unmet.append(f"local heads={num_heads}/{tp_eff} must be an even integer")
+    if num_groups != num_heads:
+        unmet.append(f"gdp_num_groups={num_groups} must equal gdp_num_heads={num_heads}")
+    if conv_kernel != GDP_REPLAY_CONV_KERNEL:
+        unmet.append(f"gdp_conv_kernel={conv_kernel} (requires {GDP_REPLAY_CONV_KERNEL})")
+    if head_dim != GDP_REPLAY_HEAD_DIM:
+        unmet.append(f"gdp_head_dim={head_dim} (requires {GDP_REPLAY_HEAD_DIM})")
+    if state_size != GDP_REPLAY_STATE_SIZE:
+        unmet.append(f"gdp_key_head_dim={state_size} (requires {GDP_REPLAY_STATE_SIZE})")
+    if householder != GDP_REPLAY_HOUSEHOLDER:
+        unmet.append(f"gdp_num_householder={householder} (requires {GDP_REPLAY_HOUSEHOLDER})")
+    return ", ".join(unmet) if unmet else None
+
+
+def announce_gdp_replay_spec(spec: GdpReplaySpec | None, off_reason: str | None) -> None:
+    """Log the final GDP replay selection decision once."""
+    if spec is None:
+        if off_reason is not None:
+            logger.info(f"Nemotron Shortcut GDP replay decode is off: {off_reason}")
+        return
+    placement = "per-request replay slots" if spec.own_slots else "the state slots"
+    precision = "FP16 checkpoint" if spec.checkpoint_dtype == torch.float16 else "FP32 checkpoint"
+    logger.info(
+        f"Nemotron Shortcut GDP replay decode is on: {spec.tokens} tokens per step, "
+        f"{spec.ring_slots} banked ring slots, {spec.conv_rows} conv rows, planes in {placement}, "
+        f"{precision}"
+    )
+
+
+def resolve_gdp_replay_spec(
     config,
     *,
     mapping: Mapping,
@@ -175,26 +204,19 @@ def gdp_replay_spec(
     is_draft: bool,
     is_disagg: bool = False,
     device: torch.device | int | None = None,
-    announce: bool = True,
-) -> GdpReplaySpec | None:
-    """The replay geometry when this manager can serve GDP decode with the replay op, else None."""
-
-    def off(reason):
-        if announce:
-            logger.info(f"Nemotron Shortcut GDP replay decode is off: {reason}")
-        return None
-
+) -> tuple[GdpReplaySpec | None, str | None]:
+    """Return ``(spec, off_reason)`` for GDP replay without logging."""
     if spec_config is None or is_draft:
-        return None
+        return None, None
     if _is_disagg_context_server(is_disagg):
-        return off("a context-only server runs no decode step")
+        return None, "a context-only server runs no decode step"
     if os.environ.get(REPLAY_ENV, "1") == "0":
-        return off(f"{REPLAY_ENV}=0")
+        return None, f"{REPLAY_ENV}=0"
     if os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
-        return off("its kernel choice depends on the batch, which FORCE_DETERMINISTIC=1 forbids")
+        return None, "its kernel choice depends on the batch, which FORCE_DETERMINISTIC=1 forbids"
     mode = getattr(spec_config, "spec_dec_mode", None)
     if mode is None or not mode.is_mtp_eagle_one_model():
-        return off("it serves one-model MTP drafts only")
+        return None, "it serves one-model MTP drafts only"
     draft_len = getattr(spec_config, "max_draft_len", 0) or 0
     linear = getattr(
         spec_config,
@@ -202,51 +224,63 @@ def gdp_replay_spec(
         draft_len == (getattr(spec_config, "max_total_draft_tokens", 0) or 0),
     )
     if not linear or getattr(spec_config, "draft_len_schedule", None):
-        return off("drafts must be linear with a fixed length")
-    if (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0 and (
-        getattr(spec_config, "acceptance_rate_threshold", 0) or 0
-    ) > 0:
-        return off("steps without drafts commit no acceptance")
+        return None, "drafts must be linear with a fixed length"
+    warm_single_token = bool(
+        (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0
+        and getattr(spec_config, "acceptance_rate_threshold", None) is not None
+    )
     tokens = int(spec_config.tokens_per_gen_step)
     if not 2 <= tokens <= 8:
-        return off(f"draft width {tokens} is outside 2..8")
+        return None, f"draft width {tokens} is outside 2..8"
     if getattr(kv_cache_config, "enable_kv_pool_rebalance", False):
-        return off("its pool views are bound once, which pool rebalancing forbids")
+        return None, "its pool views are bound once, which pool rebalancing forbids"
     if mapping.pp_size != 1:
-        return off("pipeline parallelism is not supported")
+        return None, "pipeline parallelism is not supported"
     if conv_dtype != torch.bfloat16 or ssm_dtype not in (torch.float32, torch.float16):
-        return off("it needs a BF16 conv window and an FP32 or FP16 state")
+        return None, "it needs a BF16 conv window and an FP32 or FP16 state"
     requested = os.environ.get(CHECKPOINT_ENV, "fp32").lower()
     if requested not in _CHECKPOINT_DTYPES:
-        return off(f"{CHECKPOINT_ENV} must be one of {sorted(_CHECKPOINT_DTYPES)}")
+        return None, f"{CHECKPOINT_ENV} must be one of {sorted(_CHECKPOINT_DTYPES)}"
     checkpoint_dtype = (
         torch.float16 if ssm_dtype == torch.float16 else _CHECKPOINT_DTYPES[requested]
     )
     if not torch.cuda.is_available():
-        return off("the kernels need an sm_100 or sm_103 GPU")
+        return None, "the kernels need an sm_100, sm_103, or sm_107 GPU"
     dev = torch.cuda.current_device() if device is None else device
-    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3)):
-        return off("the kernels need an sm_100 or sm_103 GPU")
+    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3), (10, 7)):
+        return None, "the kernels need an sm_100, sm_103, or sm_107 GPU"
     try:
         gdp_nc, geom = get_gdp_replay_kernels()
     except ModuleNotFoundError as error:
         if is_missing_replay_backend(error):
-            return off(f"the replay kernels cannot be imported ({error})")
+            return None, f"the replay kernels cannot be imported ({error})"
         raise
     from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 
     tp = mamba_effective_tp_size(mapping)
     heads, rem = divmod(config.gdp_num_heads, tp)
+    mismatch = gdp_replay_geometry_mismatch(
+        num_heads=config.gdp_num_heads,
+        num_groups=config.gdp_num_groups,
+        tp_eff=tp,
+        conv_kernel=conv_kernel,
+        head_dim=head_dim,
+        state_size=state_size,
+        householder=config.gdp_num_householder,
+    )
     if (
-        rem
-        or heads % 2
-        or config.gdp_num_groups != config.gdp_num_heads
+        mismatch is not None
+        or rem
         or conv_kernel != geom.WIDTH
         or head_dim != geom.DV
         or state_size != geom.DK
         or config.gdp_num_householder != geom.NU
     ):
-        return off("the per-rank GDP geometry is not one the replay kernels support")
+        return None, (
+            f"the per-rank GDP geometry is not one the replay kernels support ({mismatch})"
+            if mismatch
+            else "the per-rank GDP geometry is not one the replay kernels support"
+        )
     ring = gdp_nc.hist_slots(tokens)
     conv_rows = gdp_nc.conv_state_rows(tokens)
     spec = GdpReplaySpec(
@@ -261,16 +295,9 @@ def gdp_replay_spec(
         base_modulus=gdp_nc.ring_start_modulus(ring, conv_rows),
         own_slots=bool(kv_cache_config.enable_block_reuse) or checkpoint_dtype != ssm_dtype,
         checkpoint_dtype=checkpoint_dtype,
+        warm_single_token=warm_single_token,
     )
-    if announce:
-        placement = "per-request replay slots" if spec.own_slots else "the state slots"
-        precision = "FP16 checkpoint" if checkpoint_dtype == torch.float16 else "FP32 checkpoint"
-        logger.info(
-            f"Nemotron Shortcut GDP replay decode is on: {tokens} tokens per step, "
-            f"{ring} banked ring slots, {conv_rows} conv rows, planes in {placement}, "
-            f"{precision}"
-        )
-    return spec
+    return spec, None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -284,6 +311,16 @@ class GdpReplayLayerCache(MambaLayerCache):
     g_ring: torch.Tensor
     seed: torch.Tensor = field(metadata={"slot_shared": True})
     replay: GdpReplayState = field(metadata={"slot_shared": True})
+
+
+_CUDA_ALLOC_QUANTUM = 512
+
+
+def _align_cuda_alloc_bytes(nbytes: int) -> int:
+    """Round an allocation size up to PyTorch's 512-byte CUDA caching allocator quantum."""
+    if nbytes <= 0:
+        return 0
+    return ((nbytes + _CUDA_ALLOC_QUANTUM - 1) // _CUDA_ALLOC_QUANTUM) * _CUDA_ALLOC_QUANTUM
 
 
 class GdpReplayState:
@@ -303,12 +340,26 @@ class GdpReplayState:
         self.state_dtype = spec.checkpoint_dtype
         self.layers: list[dict[DataRole, torch.Tensor]] = []
         self.trackers: torch.Tensor | None = None
-        self.slots = self.base = self.hist_len = self.ring_bank = self.valid_len = None
-        self.seeds = self.workspace = None
+        self.slots = self.base = self.hist_len = self.ring_bank = None
+        self.valid_len = None
+        self.seeds = None
         self.conv_table = None
         self.conv_taps = 0
         self.idle_slots = self.idle_words = None
         self.compiled_rows = not compile_rows
+
+    @staticmethod
+    def metadata_bytes(spec: GdpReplaySpec, layers: int, state_index_capacity: int) -> int:
+        """Return rounded device bytes for persistent replay metadata tensors."""
+        if layers <= 0:
+            return 0
+        # Seven int32 per-row vectors in GdpReplayState.bind() plus one in GdpReplayRegion.bind().
+        row_vectors = 7 + int(spec.own_slots)
+        row_bytes = _align_cuda_alloc_bytes(state_index_capacity * torch.int32.itemsize)
+        # Per-layer int64 tensors: seeds [layers, 2] and conv_table [layers, 8].
+        seeds_bytes = _align_cuda_alloc_bytes(layers * 2 * torch.int64.itemsize)
+        conv_table_bytes = _align_cuda_alloc_bytes(layers * 8 * torch.int64.itemsize)
+        return row_vectors * row_bytes + seeds_bytes + conv_table_bytes
 
     def bind_planes(self, layers: list[dict[DataRole, torch.Tensor]], trackers: torch.Tensor):
         """Bind the replay planes of every local GDP layer and the tracker plane."""
@@ -350,15 +401,8 @@ class GdpReplayState:
             torch.zeros(capacity, dtype=torch.int32, device=device) for _ in range(4)
         )
         self.idle_slots = torch.full_like(self.slots, -1)
-        self.idle_words = torch.zeros_like(self.slots)
+        self.idle_words = torch.ones_like(self.slots)
         self.seeds = torch.zeros(len(self.layers), 2, dtype=torch.int64, device=device)
-        gdp_nc, _ = get_gdp_replay_kernels()
-        spec = self.spec
-        self.workspace = torch.empty(
-            gdp_nc.workspace_bytes(spec.tokens, capacity, spec.heads),
-            dtype=torch.uint8,
-            device=device,
-        )
         self.conv_taps = conv_states[0].shape[-1]
         rows = []
         for window, state, planes in zip(conv_states, ssm_states, self.layers):
@@ -427,7 +471,8 @@ class GdpReplayState:
     def shutdown(self) -> None:
         self.layers = []
         self.trackers = None
-        self.slots = self.base = self.hist_len = self.ring_bank = self.valid_len = None
-        self.seeds = self.workspace = None
+        self.slots = self.base = self.hist_len = self.ring_bank = None
+        self.valid_len = None
+        self.seeds = None
         self.conv_table = None
         self.idle_slots = self.idle_words = None

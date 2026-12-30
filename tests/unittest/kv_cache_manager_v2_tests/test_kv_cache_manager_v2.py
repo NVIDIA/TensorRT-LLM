@@ -6242,6 +6242,74 @@ class TestRetention(TestKVCacheManagerV2):
             with self.subTest(level=level), self.assertRaises(IndexError):
                 self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(level))
 
+    def test_restore_reuses_host_slots_before_evicting_more_prefixes(self) -> None:
+        # Full-attention and SWA layers have distinct slot sizes, so each lifecycle owns an
+        # exclusive pool group. With a 2:1 split over 6 MiB, both the full-attention tier
+        # (2 KiB/page) and the SWA tier (1 KiB/page) hold 2,048 four-token pages per level.
+        base_cfg = KVCacheManagerConfig(
+            tokens_per_block=4,
+            cache_tiers=[
+                GpuCacheTierConfig(quota=6 << 20),
+                HostCacheTierConfig(quota=6 << 20),
+            ],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=[
+                        BufferConfig(role=Role.KEY, size=1024),
+                        BufferConfig(role=Role.VALUE, size=1024),
+                    ],
+                ),
+                AttentionLayerConfig(
+                    layer_id=LayerId(1),
+                    buffers=[
+                        BufferConfig(role=Role.KEY, size=512),
+                        BufferConfig(role=Role.VALUE, size=512),
+                    ],
+                    sliding_window_size=16,
+                    num_sink_tokens=0,
+                ),
+            ],
+            initial_pool_ratio=[2 / 3, 1 / 3],
+        )
+        self.assertFalse(base_cfg._batch_host_restores)
+        tokens = list(range(16384))
+        prefix = tokens[:4096]
+        survivor = tokens[6144:8192]
+        for batch_host_restores in (False, True):
+            with self.subTest(batch_host_restores=batch_host_restores):
+                self.cfg = replace(base_cfg, _batch_host_restores=batch_host_restores)
+                self.engine = FakeEngine(self.cfg)
+                self.manager = KVCacheManager(self.cfg)
+                try:
+                    for seq in (
+                        prefix,
+                        tokens[4096:6144],
+                        survivor,
+                        tokens[8192:12288],
+                        tokens[12288:],
+                    ):
+                        self._cache(seq)
+                        self._close_caches()
+
+                    # Restore the oldest prefix. Batched restore reuses its host slots to hold
+                    # the pages leaving the GPU, whereas unbatched restore evicts the survivor.
+                    cache = self._new_cache(prefix)
+                    self.assertEqual(list(cache.cached_tokens_by_level), [0, len(prefix)])
+                    self.assertTrue(cache.resume(self.stream.handle))
+                    self.assertEqual(cache.num_committed_tokens, len(prefix))
+                    self.engine.execute([Step(cache, [], prefix)], self.stream.handle)
+                    survivor_reuse = self.manager.probe_reuse(None, survivor)
+                    if batch_host_restores:
+                        self.assertEqual(survivor_reuse, len(survivor))
+                    else:
+                        self.assertLess(survivor_reuse, len(survivor))
+                    self.stream.synchronize()
+                finally:
+                    self._close_caches()
+                    self.manager.shutdown()
+                    del self.manager
+
     def test_offload_reload_preserves_priority_and_partial_reuse(self) -> None:
         fresh_cfg = create_config(4, 2 << 20, 0, 0, 1, None, 0, 65536)
         self.assertEqual(

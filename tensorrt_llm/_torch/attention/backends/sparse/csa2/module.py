@@ -714,20 +714,42 @@ class DeepseekV41Attention(nn.Module):
         )
 
     def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
-        """Compile the fused query RoPE GEMM, and native FP8 staging's FP8 fixup kernel, before
-        serving."""
+        """Compile the fused query RoPE, FP8 fixup, and grouped MXFP8 O-A kernels before serving."""
+        compiled = 0
         if (
-            max_num_tokens < 1024
-            or not self._supports_fused_query_rope()
-            or self.wq_b.weight is None
-            or not self.wq_b.weight.is_cuda
+            max_num_tokens >= 1024
+            and self._supports_fused_query_rope()
+            and self.wq_b.weight is not None
+            and self.wq_b.weight.is_cuda
         ):
-            return 0
-        from .query_projection import prewarm_query_gemm_rope
+            from .query_projection import prewarm_query_gemm_rope
 
-        return prewarm_query_gemm_rope(
-            self.wq_b.weight.device, quantize=True, fixup=self.backend.native_fp8
-        )
+            compiled += prewarm_query_gemm_rope(
+                self.wq_b.weight.device,
+                quantize=True,
+                fixup=self.backend.native_fp8 or self.backend.fused_context,
+            )
+        o_a_scale = getattr(self, "_o_a_mxfp8_scale", None)
+        if (
+            max_num_tokens > 0
+            and self._o_a_fp8_block128
+            and o_a_scale is not None
+            and self.o_a_proj is not None
+            and self.o_a_proj.is_cuda
+            and self.qk_nope_head_dim == 448
+            and self.qk_rope_head_dim == 64
+            and not self.inverse_rotary_emb.is_neox
+        ):
+            from .projection import prewarm_grouped_output_mxfp8
+
+            compiled += prewarm_grouped_output_mxfp8(
+                self.o_a_proj,
+                o_a_scale,
+                self._fp8_alpha,
+                quantize_output=self._o_b_quantizes_mxfp8(),
+                max_rows=max_num_tokens,
+            )
+        return compiled
 
     def _project_query_and_swa(
         self,
