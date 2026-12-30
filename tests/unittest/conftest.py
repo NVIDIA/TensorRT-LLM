@@ -23,6 +23,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Generator
 
+# Disable Ray OpenTelemetry before importing ray so ray_constants caches it.
+os.environ.setdefault("RAY_enable_open_telemetry", "0")
+
 try:
     import ray
 except ModuleNotFoundError:
@@ -281,8 +284,8 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help=
-        "Dump every thread's stack to hang_traceback.txt shortly before a test timeout. "
-        "Only used with --periodic-junit.",
+        "Dump every thread's stack to <xml-stem>.hang_traceback[.<workerid>].txt "
+        "shortly before a test timeout. Only used with --periodic-junit.",
     )
     # S3 upload options — must be registered here so they are recognized when
     # pytest is run with unittest paths (integration test_unittests.py spawns such a run).
@@ -462,8 +465,6 @@ def verify_skipped_device_copies(monkeypatch) -> None:
     The copy plan's check mode (device_copy.CHECK_MODE) is turned on when the test's modules imported
     device_copy at collection, so tests that never touch it do not import the PyTorch backend.
     """
-    monkeypatch.setattr(
-        "tensorrt_llm._device_copy._verify_skipped_device_copies", True)
     module = sys.modules.get("tensorrt_llm._torch.pyexecutor.device_copy")
     if module is not None:
         monkeypatch.setattr(module, "CHECK_MODE", True)
@@ -593,6 +594,7 @@ def setup_ray_cluster() -> Generator[int, None, None]:
     import time
 
     os.environ.setdefault("RAY_raylet_start_wait_time_s", "120")
+    os.environ.setdefault("RAY_enable_open_telemetry", "0")
     runtime_env = {
         "env_vars": {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"

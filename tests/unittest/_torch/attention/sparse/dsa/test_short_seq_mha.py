@@ -408,6 +408,7 @@ def _run_forward(
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+@pytest.mark.post_merge
 @pytest.mark.skipif(get_sm_version() < 90, reason="MLA requires SM90+")
 @pytest.mark.parametrize(
     "name,seq_lens,threshold_offset",
@@ -453,6 +454,7 @@ def test_threshold_zero_disables_mha():
     assert mla.mha is None
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(get_sm_version() < 90, reason="MLA requires SM90+")
 @torch.inference_mode()
 def test_standard_path_when_exceeds_threshold():
@@ -482,6 +484,7 @@ def test_standard_path_when_exceeds_threshold():
     kv_mgr.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(get_sm_version() < 90, reason="MLA requires SM90+")
 @torch.inference_mode()
 def test_agrees_with_absorption_path():
@@ -542,6 +545,7 @@ def test_agrees_with_absorption_path():
     torch.testing.assert_close(out_short, out_absorb, rtol=0.08, atol=0.08)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(get_sm_version() < 90, reason="MLA requires SM90+")
 @pytest.mark.parametrize(
     "name,chunk_specs,chunk_size",
@@ -621,6 +625,7 @@ def test_chunked_correctness(name: str, chunk_specs: List[Tuple[int, int]], chun
     kv_chunked.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(get_sm_version() < 90, reason="MLA requires SM90+")
 def test_chunked_context_rejects_when_kv_exceeds_threshold():
     """When max KV length (cached + new) exceeds threshold, short MHA is not used.

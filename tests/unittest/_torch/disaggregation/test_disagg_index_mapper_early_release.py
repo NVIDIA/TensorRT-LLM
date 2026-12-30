@@ -112,6 +112,7 @@ class TestSendKvAsyncReleasesIndexSlot:
 
         kv_cache_manager.release_index_slot.assert_called_once_with(42)
 
+    @pytest.mark.post_merge
     def test_send_kv_async_skips_release_for_v1_manager(self):
         """Verify _send_kv_async does not crash when kv_cache_manager lacks
         release_index_slot (legacy V1 managers)."""

@@ -174,7 +174,6 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     AttentionMetadata,
@@ -410,11 +409,13 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import resolve_advanced_sampling_filters
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative import should_use_separate_draft_kv_cache
 from tensorrt_llm._torch.speculative.dflash import (
+    DFlashCopySite,
     DFlashSpecMetadata,
     VocabParallelDraftTokens,
     dflash_allocated_ctx_limit,
@@ -907,17 +908,29 @@ class K31KdaLayer(nn.Module):
         if output is not None:
             kda_out = output.view(B, 1, H, hd)
         else:
-            if self._o_dense is None:
+            get_shared = getattr(mamba_metadata, "get_shared_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(B, H, hd, dtype=torch.bfloat16, device=x2d.device)
+                assert shared is not None, (
+                    "KDA decode captured before an eager decode allocated its output buffer"
+                )
+                self._o_dense = shared
+            elif self._o_dense is None:
                 assert not torch.cuda.is_current_stream_capturing(), (
                     "KDA decode captured before an eager decode allocated its output buffer"
                 )
-                self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], B), 1, H, hd, dtype=torch.bfloat16, device=x2d.device
+                meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                rows = (
+                    max(meta_rows, B)
+                    if isinstance(meta_rows, int) and meta_rows > 0
+                    else max(conv_pool.shape[0], B)
                 )
-            assert self._o_dense.shape[0] >= B, (
-                f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {B}; "
-                f"reallocating would corrupt previously captured CUDA graphs"
-            )
+                self._o_dense = torch.empty(rows, 1, H, hd, dtype=torch.bfloat16, device=x2d.device)
+            else:
+                assert self._o_dense.shape[0] >= B, (
+                    f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {B}; "
+                    f"reallocating would corrupt previously captured CUDA graphs"
+                )
             kda_out = self._o_dense[:B]
         if self._kda_zero_bias is None:
             # The layer has no q / k / v convolution bias; the kernel reads a zero one.
@@ -4498,6 +4511,7 @@ class K31DFlashWorker(
         self._ctx_len_host = [0] * num_slots
         self._batch_to_slot_buffer = DeviceCopyBuffer(
             torch.zeros(max_batch, dtype=torch.long, device="cuda"),
+            site=DFlashCopySite.BATCH_TO_SLOT,
             pin_memory=prefer_pinned(),
         )
 

@@ -794,6 +794,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         shared_expert_module,
         SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
     )
+    process_hooks = [lambda: events.append(("k3_rope", True))]
     live_executors = [False]
     csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
     monkeypatch.setitem(
@@ -814,6 +815,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             "__package__": "tensorrt_llm._torch.pyexecutor",
             "sys": sys,
             "has_live_py_executors": lambda: live_executors[0],
+            "_PROCESS_CACHE_RELEASE_HOOKS": process_hooks,
         },
     )
 
@@ -848,14 +850,22 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("cache", 3, 99),
         ("o_a", 3, None),
         ("shared_act",),
+        ("k3_rope", True),
     ]
     assert executor._terminal_model_engines == ()
 
-    # When another open executor exists in the process, shared activation buffers stay live.
+    # When another open executor exists in the process, shared activation buffers and K3 RoPE tables stay live.
     events.clear()
     live_executors[0] = True
     executor.release_rank_local_caches()
     assert events == [("cache", 3, 99), ("o_a", 3, None)]
+
+    # Empty process-cache release hooks are ignored cleanly when no executors remain live.
+    events.clear()
+    live_executors[0] = False
+    process_hooks.clear()
+    executor.release_rank_local_caches()
+    assert events == [("cache", 3, 99), ("o_a", 3, None), ("shared_act",)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):

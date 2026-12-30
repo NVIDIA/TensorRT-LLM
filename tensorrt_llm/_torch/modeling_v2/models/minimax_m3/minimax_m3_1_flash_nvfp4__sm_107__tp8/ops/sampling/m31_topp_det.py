@@ -336,7 +336,9 @@ class M31ToppDet(OpWrapper):
 
         return flashinfer.sampling.top_p_renorm_probs(probs, top_p, is_deterministic=True)
 
-    def is_valid(self, probs, top_p, workspace=None, ctas_per_row=None, **kwargs) -> None:
+    def is_valid(
+        self, probs, top_p, workspace=None, ctas_per_row=None, row_store=None, **kwargs
+    ) -> None:
         assert probs.dtype == torch.float32 and probs.dim() == 2, "probs: fp32 [rows, d]"
 
 

@@ -19,6 +19,7 @@ compiled kernels there, so later processes skip tracing them as well.
 """
 
 import atexit
+import contextlib
 import enum
 import functools
 import hashlib
@@ -30,6 +31,8 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
+from typing import Protocol
 
 from .._jit_share import _cute_identity, _export_kernel, _load_kernel, _trusted_dir
 from ..logger import logger
@@ -59,6 +62,7 @@ _OUTPUT_OPTIONS = (
     "flatten-locs-output-json-path",
 )
 _OPTION_NAME = re.compile(r"--([\w-]+)")
+_LOCK_WAIT_SECONDS = 5.0
 
 _local = threading.local()
 _file_digests: dict[tuple[str, int, int], str] = {}
@@ -227,6 +231,127 @@ def _store(path: str, module) -> tuple[float, float]:
     return written - start, time.perf_counter() - written
 
 
+def _close_lock(fd: int) -> None:
+    # The OS can reuse the descriptor even if close reports an error.
+    try:
+        os.close(fd)
+    except OSError as exc:
+        logger.warning_once(
+            f"[cute_dsl_file_cache] cannot close entry lock: {exc}",
+            key="cute_dsl_file_cache.lock.close",
+        )
+
+
+class _Lock(enum.Enum):
+    HELD = enum.auto()
+    TIMEOUT = enum.auto()
+    UNAVAILABLE = enum.auto()
+
+
+def _open_entry_lock(path: str, shared: bool) -> int:
+    # The artifact directory must protect the lock name against replacement too.
+    directory, name = os.path.split(path)
+    lock = os.path.join(directory, f".{name}.lock")
+    flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= os.O_RDONLY if shared else os.O_RDWR
+    try:
+        return os.open(lock, flags)
+    except FileNotFoundError:
+        # Never widen permissions inherited from the cache directory.
+        return os.open(lock, flags | os.O_CREAT, 0o600)
+
+
+def _acquire_entry_lock(fd: int, shared: bool) -> bool:
+    """Always try once. After contention, accept a lock only before the deadline."""
+    import fcntl
+
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+    first = True
+    while first or time.monotonic() < deadline:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            first = False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.02))
+        else:
+            return first or time.monotonic() < deadline
+    return False
+
+
+@contextlib.contextmanager
+def _entry_lock(path: str, *, shared: bool = False) -> Iterator[_Lock]:
+    """Keep the lock inode for all processes. Release even a late lock before fallback."""
+    fd = None
+    try:
+        try:
+            fd = _open_entry_lock(path, shared)
+            result = _Lock.HELD if _acquire_entry_lock(fd, shared) else _Lock.TIMEOUT
+        except OSError as exc:
+            logger.warning_once(
+                f"[cute_dsl_file_cache] cannot lock {path}: {exc}",
+                key=f"cute_dsl_file_cache.lock.{os.path.dirname(path)}",
+            )
+            result = _Lock.UNAVAILABLE
+        if result is _Lock.HELD:
+            yield result
+            return
+    finally:
+        if fd is not None:
+            _close_lock(fd)
+    yield result
+
+
+class _Compiled(Protocol):
+    ir_module: object | None
+
+
+def _compile_with_cache(
+    path: str | None,
+    load_hit: Callable[[str], _Compiled | None],
+    compile_fn: Callable[[], _Compiled],
+    steps: list[str],
+) -> tuple[str, _Compiled]:
+    """Deduplicate cold compiles when possible. Publish MLIR with one atomic rename."""
+    if path is not None:
+        start = time.perf_counter()
+        fn = load_hit(path)
+        steps.append(f"load {time.perf_counter() - start:.3f}s")
+        if fn is not None:
+            return "hit", fn
+
+    lock = _entry_lock(path) if path is not None else contextlib.nullcontext(_Lock.UNAVAILABLE)
+    start = time.perf_counter()
+    with lock as status:
+        if path is not None:
+            steps.append(f"lock {time.perf_counter() - start:.3f}s")
+        if status is _Lock.HELD and path is not None:
+            start = time.perf_counter()
+            fn = load_hit(path)
+            steps.append(f"reload {time.perf_counter() - start:.3f}s")
+            if fn is not None:
+                return "hit", fn
+        start = time.perf_counter()
+        fn = compile_fn()
+        steps.append(f"compile {time.perf_counter() - start:.3f}s")
+        # On timeout, leave publication to the holder. If locking is unavailable
+        # (e.g. another account owns the lock), an atomic MLIR replacement is still safe.
+        if status is not _Lock.TIMEOUT and path is not None and fn.ir_module is not None:
+            try:
+                write, rename = _store(path, fn.ir_module)
+                steps.append(f"write {write:.3f}s, rename {rename:.3f}s")
+            except Exception as e:  # noqa: BLE001 - a failed store must never fail the compile
+                logger.warning_once(
+                    f"[cute_dsl_file_cache] entries are not stored in {os.path.dirname(path)} "
+                    f"({type(e).__name__}: {e})",
+                    key="cute_dsl_file_cache.store",
+                )
+    return ("uncached" if path is None else "miss"), fn
+
+
 def _record(outcome: str, function_name: str, key, seconds: float, steps: str) -> None:
     """Log one ``cute.compile`` at DEBUG and count it for the summary at exit."""
     with _stats_lock:
@@ -357,31 +482,12 @@ def install_cute_dsl_file_cache() -> None:
                 f"({type(e).__name__}: {e})",
                 key=f"cute_dsl_file_cache.key.{ctx.function_name}",
             )
-        keyed = time.perf_counter()
-        steps = f"key {keyed - start:.3f}s"
+        steps = [f"key {time.perf_counter() - start:.3f}s"]
         path = os.path.join(directory, f"{dsl.name.lower()}_{key}.mlir") if key else None
-        if path is not None:
-            fn = load_hit(self, ctx, path)
-            loaded = time.perf_counter()
-            steps += f", load {loaded - keyed:.3f}s"
-            if fn is not None:
-                _record("hit", ctx.function_name, key, loaded - start, steps)
-                return fn
-        compile_start = time.perf_counter()
-        fn = backend_compile(self, ctx)
-        steps += f", compile {time.perf_counter() - compile_start:.3f}s"
-        if path is not None and fn.ir_module is not None:
-            try:
-                write, rename = _store(path, fn.ir_module)
-                steps += f", write {write:.3f}s, rename {rename:.3f}s"
-            except Exception as e:  # noqa: BLE001 - a failed store must never fail the compile
-                logger.warning_once(
-                    f"[cute_dsl_file_cache] entries are not stored in {directory} "
-                    f"({type(e).__name__}: {e})",
-                    key="cute_dsl_file_cache.store",
-                )
-        outcome = "uncached" if path is None else "miss"
-        _record(outcome, ctx.function_name, key, time.perf_counter() - start, steps)
+        outcome, fn = _compile_with_cache(
+            path, functools.partial(load_hit, self, ctx), lambda: backend_compile(self, ctx), steps
+        )
+        _record(outcome, ctx.function_name, key, time.perf_counter() - start, ", ".join(steps))
         return fn
 
     compiler.CompileCallable._compile = compile_marked
@@ -467,18 +573,25 @@ class KernelCache(dict):
         if paths is None or paths[1] in self._unusable or not os.path.exists(paths[1]):
             raise KeyError(key)
         name, obj, meta = paths
-        try:
-            if not _trusted_dir(os.path.dirname(obj)):
-                raise PermissionError("other users can write to its directory")
-            kernel = _load_kernel(obj, name, meta)
-        except Exception as e:  # noqa: BLE001 - an unusable entry must never stop a compile
-            self._unusable.add(obj)
+        if not _trusted_dir(os.path.dirname(obj)):
             logger.warning_once(
-                f"[cute_dsl_file_cache] {self.owner}: entry {name} unusable "
-                f"({type(e).__name__}: {e}), compiling",
-                key=f"cute_dsl_file_cache.entry.{obj}",
+                f"[cute_dsl_file_cache] untrusted kernel directory {os.path.dirname(obj)}",
+                key=f"cute_dsl_file_cache.untrusted.{os.path.dirname(obj)}",
             )
-            raise KeyError(key) from None
+            raise KeyError(key)
+        with _entry_lock(obj, shared=True) as status:
+            if status is not _Lock.HELD:
+                raise KeyError(key)
+            try:
+                kernel = _load_kernel(obj, name, meta)
+            except Exception as e:  # noqa: BLE001 - an unusable entry must never stop a compile
+                self._unusable.add(obj)
+                logger.warning_once(
+                    f"[cute_dsl_file_cache] {self.owner}: entry {name} unusable "
+                    f"({type(e).__name__}: {e}), compiling",
+                    key=f"cute_dsl_file_cache.entry.{obj}",
+                )
+                raise KeyError(key) from None
         dict.__setitem__(self, key, kernel)
         logger.debug(f"[cute_dsl_file_cache] loaded {self.owner} {name}")
         return kernel
@@ -502,7 +615,12 @@ class KernelCache(dict):
             return
         try:
             os.makedirs(os.path.dirname(obj), exist_ok=True)
-            _export_kernel(kernel, obj, name, meta)
+            if not _trusted_dir(os.path.dirname(obj)):
+                raise PermissionError("other users can write to its directory")
+            with _entry_lock(obj) as status:
+                if status is not _Lock.HELD or (os.path.exists(obj) and obj not in self._unusable):
+                    return
+                _export_kernel(kernel, obj, name, meta)
         except Exception as e:  # noqa: BLE001 - the kernel works here; later processes compile it
             logger.warning_once(
                 f"[cute_dsl_file_cache] {self.owner}: kernels are not stored "

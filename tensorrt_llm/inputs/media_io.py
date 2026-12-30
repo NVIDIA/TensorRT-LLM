@@ -4,6 +4,7 @@
 
 import asyncio
 import base64
+import copy
 import errno
 import functools
 import ipaddress
@@ -54,9 +55,17 @@ from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
 from requests.adapters import HTTPAdapter
+from typing_extensions import Self
 
-from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
+from tensorrt_llm.inputs.multimodal_data import (
+    AudioData,
+    ImageData,
+    MediaModality,
+    MultimodalHasher,
+    VideoData,
+)
 from tensorrt_llm.inputs.video import (
+    _EncodedVideoFramePlan,
     uniform_video_frame_indices,
     validate_video_frame_indices,
     video_frame_budget,
@@ -203,8 +212,9 @@ _MAX_REDIRECTS = 5
 # Compressed formats such as FLAC can expand a few hundred kilobytes into
 # gigabytes of samples, so decoded audio needs its own limit. The value is the
 # sample count of _MAX_RESPONSE_BYTES of 16-bit PCM, about 100 Mi samples, or
-# 800 MiB as float64.
+# 400 MiB as float32.
 _MAX_AUDIO_SAMPLES = _MAX_RESPONSE_BYTES // 2
+_AUDIO_DTYPE = np.dtype(np.float32)
 
 # Frame count that libsndfile reports when a file does not state its length,
 # such as a FLAC stream whose STREAMINFO total is 0.
@@ -1343,20 +1353,54 @@ def _cv2_seek_and_grab(
         return False
 
 
+# Protect the index list of a memory-bounded call when dimensions are tiny or missing.
+_MAX_VIDEO_FRAME_INDICES = 32 * 1024
+
+
+def _check_video_frame_bytes(peak_bytes: int, limit: int | None) -> None:
+    if limit is not None and peak_bytes > limit:
+        raise ValueError(
+            f"Decoded video frame buffers require {peak_bytes} bytes, "
+            f"exceeding the limit of {limit} bytes."
+        )
+
+
 def _select_video_frame_indices(
     frame_count: int,
     source_fps: float,
     num_frames: int,
     fps: float,
     select_video_frames: Optional[VideoFrameSelector],
+    *,
+    peak_bytes_per_frame: int = 0,
+    max_decoded_frame_bytes: int | None = None,
+    decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
 ) -> list[int]:
-    frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
-    if select_video_frames is None:
-        return uniform_video_frame_indices(frame_count, frame_budget)
+    bounded = max_decoded_frame_bytes is not None or decoded_memory_reserver is not None
+    count = video_frame_budget(frame_count, source_fps, num_frames, fps)
+    cap = count
+    if bounded and select_video_frames is not None:
+        limit = _MAX_VIDEO_FRAME_INDICES
+        if max_decoded_frame_bytes is not None and peak_bytes_per_frame:
+            _check_video_frame_bytes(peak_bytes_per_frame, max_decoded_frame_bytes)
+            limit = int(min(limit, max_decoded_frame_bytes // peak_bytes_per_frame))
+        # Let the rule signal overflow instead of silently truncating its selection.
+        cap = min(count, limit + 1)
+        if count > cap and isinstance(select_video_frames, _EncodedVideoFramePlan):
+            cap = min(count, select_video_frames._first_excess_count(limit))
 
-    indices = select_video_frames(frame_count, source_fps, frame_budget)
-    validate_video_frame_indices(indices, frame_count, frame_budget)
-    return indices
+    indices = None
+    if select_video_frames is not None:
+        indices = select_video_frames(frame_count, source_fps, cap)
+        validate_video_frame_indices(indices, frame_count, cap)
+        count = len(indices)
+
+    if bounded and count > _MAX_VIDEO_FRAME_INDICES:
+        raise ValueError(
+            f"Video frame count {count} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES}"
+        )
+    _check_video_frame_bytes(count * peak_bytes_per_frame, max_decoded_frame_bytes)
+    return indices if indices is not None else uniform_video_frame_indices(frame_count, count)
 
 
 def _load_video_by_cv2(
@@ -1402,9 +1446,9 @@ def _load_video_by_cv2(
                 without an extra frame-by-frame copy.
       `"pil"` - list[PIL.Image], one per sampled frame.
 
-    When `max_decoded_frame_bytes` or `decoded_memory_reserver` is set, the
-    counted peak frame buffers are sized from the first decoded frame and
-    checked before the frame stack is allocated. This covers buffers allocated
+    With a byte limit or a memory reserver, the loader bounds index allocation.
+    It checks the byte limit against the declared dimensions and again against
+    the decoded dimensions before allocating the frame stack. This covers buffers allocated
     here, not codec state, compressed input, Python overhead, or the process's
     complete memory peak. The reserver receives peak and retained byte estimates
     and may wait for sibling conversions to release their temporary buffers.
@@ -1441,6 +1485,14 @@ def _load_video_by_cv2(
             )
         return capture
 
+    def peak_item_size() -> int:
+        if format == "pt":
+            # The uint8 stack and one float32 tensor. A device transfer adds another tensor.
+            copies = 1 if torch.device(device).type == "cpu" else 2
+            return np.dtype(np.uint8).itemsize + copies * np.dtype(np.float32).itemsize
+        # The RGB stack plus PIL copies or a compact truncated ndarray.
+        return 2 * np.dtype(np.uint8).itemsize
+
     vidcap = open_capture()
     decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
     try:
@@ -1455,8 +1507,24 @@ def _load_video_by_cv2(
         duration = frame_count / original_fps
         if not 0 < duration <= np.iinfo(np.int32).max:
             raise ValueError(f"Video duration exceeds the signed 32-bit seconds range: {duration}")
+        item_size = 0
+        if max_decoded_frame_bytes is not None or decoded_memory_reserver is not None:
+            item_size = peak_item_size()
+        peak_bytes_per_frame = 0
+        if max_decoded_frame_bytes is not None:
+            # Some codecs report zero until the first decode. Check the actual size again below.
+            width = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+            height = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            peak_bytes_per_frame = width * height * 3 * item_size
         indices = _select_video_frame_indices(
-            frame_count, original_fps, num_frames, fps, select_video_frames
+            frame_count,
+            original_fps,
+            num_frames,
+            fps,
+            select_video_frames,
+            peak_bytes_per_frame=peak_bytes_per_frame,
+            max_decoded_frame_bytes=max_decoded_frame_bytes,
+            decoded_memory_reserver=decoded_memory_reserver,
         )
         num_frames_to_sample = len(indices)
 
@@ -1553,30 +1621,8 @@ def _load_video_by_cv2(
                         H, W = fh, fw
                         frame_values = num_frames_to_sample * H * W * 3
                         retained_frame_bytes = frame_values * (4 if format == "pt" else 1)
-                        if format == "pt":
-                            # uint8 RGB stack + one float32 CHW tensor. A
-                            # non-CPU destination briefly adds another tensor.
-                            peak_item_size = (
-                                np.dtype(np.uint8).itemsize + np.dtype(np.float32).itemsize
-                            )
-                            peak_item_size += (
-                                np.dtype(np.float32).itemsize
-                                if torch.device(device).type != "cpu"
-                                else 0
-                            )
-                        else:
-                            # RGB stack plus PIL copies or a compact truncated ndarray.
-                            peak_item_size = 2 * np.dtype(np.uint8).itemsize
-                        peak_decoded_frame_bytes = frame_values * peak_item_size
-                        if (
-                            max_decoded_frame_bytes is not None
-                            and peak_decoded_frame_bytes > max_decoded_frame_bytes
-                        ):
-                            raise ValueError(
-                                "Decoded video frame buffers require "
-                                f"{peak_decoded_frame_bytes} bytes, "
-                                f"exceeding the limit of {max_decoded_frame_bytes} bytes."
-                            )
+                        peak_decoded_frame_bytes = frame_values * (item_size or peak_item_size())
+                        _check_video_frame_bytes(peak_decoded_frame_bytes, max_decoded_frame_bytes)
                         if decoded_memory_reserver is not None:
                             decoded_memory_reservation = decoded_memory_reserver(
                                 peak_decoded_frame_bytes, retained_frame_bytes
@@ -1724,13 +1770,6 @@ def is_local_media_url(url: str) -> bool:
     return urlparse(url).scheme in ("", "file")
 
 
-# A directory whose entries name this process's open descriptors. A decoder
-# handed ``<dir>/<fd>`` reads the file that is already open and checked, so the
-# request's own path is never looked up again and nothing is copied. ``None``
-# where the platform has no such directory; the open file is then read into
-# memory and decoded from bytes.
-_DESCRIPTOR_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
-
 # A directory where ``readlink`` on a descriptor's entry gives the location of
 # the open file. ``None`` where the platform has none; `open_allowed_local_media`
 # then skips its post-open location check.
@@ -1818,10 +1857,13 @@ def _read_open_media(fd: int, url: str, *, max_bytes: Optional[int] = None) -> b
     """Read the regular file behind ``fd`` from the start, bounded by the media size limit."""
     limit = _MAX_RESPONSE_BYTES if max_bytes is None else min(max_bytes, _MAX_RESPONSE_BYTES)
     try:
+        # A file that grew past the limit since the open is refused unread.
+        size = os.fstat(fd).st_size
+        _check_media_size(size, limit)
         # Read the reported size plus one byte, so a file that grew since the
         # fstat is noticed; only then spend the remaining budget on it.
         budget = limit + 1
-        chunk_size = os.fstat(fd).st_size + 1
+        chunk_size = size + 1
         chunks: list[bytes] = []
         while budget > 0:
             chunk = os.read(fd, min(chunk_size, budget))
@@ -1914,7 +1956,7 @@ class _BoundedAudioSoundFile(soundfile.SoundFile):
 
 
 def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
-    """Decode audio like ``soundfile.read`` with a cap on decoded samples.
+    """Decode audio to float32 with a cap on the number of samples.
 
     A file whose header reports more than ``_MAX_AUDIO_SAMPLES`` samples is
     rejected before any samples are read. For a file of unknown length, the
@@ -1930,11 +1972,26 @@ def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
         max_frames = _MAX_AUDIO_SAMPLES // audio_file.channels
         if audio_file.frames != _SF_UNKNOWN_FRAMES and audio_file.frames > max_frames:
             raise ValueError(too_many_samples)
-        data = audio_file.read(frames=max_frames + 1)
+        data = audio_file.read(frames=max_frames + 1, dtype=_AUDIO_DTYPE.name)
         samplerate = audio_file.samplerate
     if len(data) > max_frames:
         raise ValueError(too_many_samples)
     return data, samplerate
+
+
+def _stat_regular_file(target: Path | str | int, location: str) -> os.stat_result:
+    """Stat a path or an open descriptor and refuse anything but a regular file."""
+    try:
+        stat = os.stat(target)  # follows symlinks, so a link to a device is caught
+    except OSError as exc:
+        raise ValueError(f"file could not be read: {exc}") from exc
+
+    if not S_ISREG(stat.st_mode):
+        raise ValueError(
+            f"path is not a regular file: {location!r}. Character devices, "
+            "FIFOs and directories cannot be read as media."
+        )
+    return stat
 
 
 def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> bytes:
@@ -1953,16 +2010,7 @@ def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> byt
     callers retain the uncapped default.
     """
     path = Path(_normalize_file_uri(location))
-    try:
-        stat = path.stat()  # follows symlinks, so a link to a device is caught
-    except OSError as exc:
-        raise ValueError(f"file could not be read: {exc}") from exc
-
-    if not S_ISREG(stat.st_mode):
-        raise ValueError(
-            f"path is not a regular file: {location!r}. Character devices, "
-            "FIFOs and directories cannot be read as media."
-        )
+    stat = _stat_regular_file(path, location)
     if max_bytes is not None:
         _check_media_size(stat.st_size, max_bytes)
     try:
@@ -1978,16 +2026,101 @@ def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> byt
     return data
 
 
+def local_file_identity(target: str | int, location: str) -> tuple[int, ...]:
+    """Return the values that change when a regular file is replaced or rewritten."""
+    stat = _stat_regular_file(target, location)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def hash_local_file(
+    location: str | Path, hashed: bool = True
+) -> tuple[str, bytes | None, tuple[int, ...] | None]:
+    """Hash a path or ``file://`` URI in chunks, without loading the file.
+
+    Returns the resolved path, the BLAKE3 digest and the identity of the opened file.
+    With ``hashed`` false the file is not opened and the last two are None.
+    """
+    path = os.path.realpath(
+        location if isinstance(location, Path) else _normalize_file_uri(location)
+    )
+    _stat_regular_file(path, path)  # Never open a FIFO.
+    if not hashed:
+        return path, None, None
+    digest = blake3()
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC)
+        try:
+            identity = local_file_identity(fd, path)
+            while chunk := os.read(fd, _RESPONSE_CHUNK_BYTES):
+                digest.update(chunk)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ValueError(f"file could not be read: {exc}") from exc
+    return path, digest.digest(), identity
+
+
+def _parse_data_uri(path: str, mime_prefix: str | None) -> tuple[str, str]:
+    spec, payload = path.split(",", 1)
+    # The media type can carry `name=value` parameters before the base64 marker.
+    media_type, *parameters = spec.split(";")
+    if parameters[-1:] != ["base64"] or not all("=" in p for p in parameters[:-1]):
+        raise NotImplementedError("Only base64 data URLs are supported for now.")
+    if mime_prefix and media_type and not media_type.lower().startswith(mime_prefix):
+        raise ValueError(
+            f"data URI declares media type {media_type!r}, which does not "
+            f"match the expected {mime_prefix}* type for this content part"
+        )
+    return media_type, payload
+
+
+def decode_base64_image(item: Any) -> bytes | None:
+    """Return the bytes of a base64 string that names no path and holds an image."""
+    if not isinstance(item, str) or os.path.lexists(item):
+        return None
+    try:
+        # Like the HF loaders, ignore the line breaks of wrapped base64.
+        data = base64.b64decode("".join(item.split()), validate=True)
+        Image.open(BytesIO(data)).close()  # Reads the header only.
+    except (ValueError, OSError):
+        return None
+    return data
+
+
+def read_media_bytes(item: str | Path | bytes, *, limited: bool = False) -> bytes:
+    """Read one encoded offline media item.
+
+    Downloads are limited in size. The caller's own bytes, files and data URIs
+    are read whole unless `limited` is set, as for video: an item over the
+    encoded size limit is then rejected before it is read or decoded. The
+    decoder determines the format of data URI payloads from their bytes.
+    """
+    max_bytes = _MAX_RESPONSE_BYTES if limited else None
+    if isinstance(item, bytes):
+        if max_bytes is not None:
+            _check_media_size(len(item), max_bytes)
+        return item
+    if isinstance(item, Path):
+        # A path is a local file even when its name looks like a URL.
+        return _safe_read_local_file(str(item), max_bytes=max_bytes)
+    parsed = urlparse(item)
+    if parsed.scheme in ("http", "https"):
+        return _safe_request_get(item).content
+    if parsed.scheme == "data":
+        _, payload = _parse_data_uri(parsed.path, None)
+        return _decode_base64_with_limit(payload) if limited else base64.b64decode(payload)
+    if parsed.scheme in ("", "file"):
+        return _safe_read_local_file(item, max_bytes=max_bytes)
+    raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+
+
 _MediaT = TypeVar("_MediaT")
 
 
 class BaseMediaIO(ABC, Generic[_MediaT]):
     """Per-modality I/O interface.
 
-    Subclass per modality and override `load_bytes`, `load_base64`, and
-    `load_file` to implement modality-specific decoding. URL scheme dispatch
-    and async coordination live here on the base class and are shared by all
-    modalities.
+    Subclasses decode the bytes supplied by the common locator loader.
     """
 
     # Executor used by `async_load` to run blocking decode work off the
@@ -2050,7 +2183,7 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         cls,
         default_kwargs: Optional[Dict[str, Any]],
         runtime_kwargs: Optional[Dict[str, Any]],
-    ) -> "BaseMediaIO[_MediaT]":
+    ) -> Self:
         """Merge per-modality kwargs and return a configured instance."""
         merged = cls.merge_kwargs(default_kwargs, runtime_kwargs)
         logger.debug("effective %s kwargs keys: %s", cls.__name__, sorted(merged))
@@ -2073,21 +2206,17 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         """Decode media from raw bytes."""
         ...
 
-    @abstractmethod
+    def with_base64_limit(self) -> Self:
+        """Return a loader whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
+        return self
+
     def load_base64(self, media_type: str, data: str) -> _MediaT:
-        """Decode media from a base64-encoded string."""
-        ...
+        """Decode base64 media of at most the encoded size limit."""
+        return self.load_bytes(_decode_base64_with_limit(data))
 
-    @abstractmethod
     def load_file(self, url: str) -> _MediaT:
-        """Load media from a local file URL or bare path.
-
-        Receives the original URL string (not a parsed path) so that
-        subclasses can apply their own normalization — e.g. unquoting
-        `file://` URIs, or passing the string through verbatim to a
-        decoder that handles bare paths.
-        """
-        ...
+        """Read and decode a local file URL or bare path."""
+        return self.load_bytes(_safe_read_local_file(url))
 
     async def async_load(self, url: str) -> _MediaT:
         """Fetch and decode media from a URL.
@@ -2104,18 +2233,7 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
                 data = await _safe_aiohttp_get(url, session=session)
             return await self._run_in_executor(self.load_bytes, data)
         elif parsed.scheme == "data":
-            data_spec, b64_data = parsed.path.split(",", 1)
-            parts = data_spec.split(";", 1)
-            media_type = parts[0]
-            encoding = parts[1] if len(parts) > 1 else ""
-            if encoding != "base64":
-                raise NotImplementedError("Only base64 data URLs are supported for now.")
-            prefix = self._data_uri_mime_prefix
-            if prefix and media_type and not media_type.lower().startswith(prefix):
-                raise ValueError(
-                    f"data URI declares media type {media_type!r}, which does not "
-                    f"match the expected {prefix}* type for this content part"
-                )
+            media_type, b64_data = _parse_data_uri(parsed.path, self._data_uri_mime_prefix)
             return await self._run_in_executor(self.load_base64, media_type, b64_data)
         elif parsed.scheme in ("", "file"):
             # No path policy here: this branch serves the offline API, which
@@ -2134,21 +2252,18 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
     async def async_load_allowed_local_file(self, url: str) -> _MediaT:
         """Decode a request-supplied local file under the allowed-directory policy.
 
-        Opens the file with `open_allowed_local_media` and decodes it in the
-        same executor step. The decoder reads it through the descriptor's own
-        path (``/proc/self/fd/<n>``), the way `load_file` reads any local file,
-        so the request's path is never looked up again and nothing is copied.
-        Where the platform has no such path the open file is read into memory
-        and decoded from bytes.
+        Opens the file with `open_allowed_local_media`, reads its bytes into
+        memory under the media size limit, and decodes them in the same
+        executor step. The read uses the checked descriptor and does not
+        resolve the request's path again.
         """
         return await self._run_in_executor(self._load_allowed_local_file, url)
 
     def _load_allowed_local_file(self, url: str) -> _MediaT:
         fd = open_allowed_local_media(url)
         try:
-            if _DESCRIPTOR_DIR is None:
-                return self.load_bytes(_read_open_media(fd, url))
-            return self.load_file(f"{_DESCRIPTOR_DIR}/{fd}")
+            # The file can grow after the size check at open; the read is bounded.
+            return self.load_bytes(_read_open_media(fd, url))
         finally:
             os.close(fd)
 
@@ -2219,24 +2334,49 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
             .to(device=self._device)
         )
 
-    def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+    # Whether a loaded image carries the digest of its encoded bytes.
+    _sourced = False
+    # Whether `load_base64` enforces `_MAX_RESPONSE_BYTES`.
+    _limit_base64 = False
+
+    def sourced(self) -> Self:
+        """Return a copy whose images carry the digest of their encoded bytes.
+
+        The copy returns an internal `ImageData` for the hashing wrapper. A
+        loader that hands images to a caller stays plain.
+        """
+        loader = copy.copy(self)
+        loader._sourced = True
+        return loader
+
+    def with_base64_limit(self) -> Self:
+        """Return a copy whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
+        loader = copy.copy(self)
+        loader._limit_base64 = True
+        return loader
+
+    def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray, ImageData]:
+        image = None
         if self._format in ("np", "pt"):
             decoded = _decode_jpeg_image(data)
             if decoded is not None:
-                return self._postprocess_decoded(decoded)
-        try:
-            image = _load_and_convert_image(BytesIO(data))
-        except OSError:
-            raise ValueError("Invalid image data") from None
-        return self._postprocess(image)
+                image = self._postprocess_decoded(decoded)
+        if image is None:
+            try:
+                pil_image = _load_and_convert_image(BytesIO(data))
+            except OSError:
+                raise ValueError("Invalid image data") from None
+            image = self._postprocess(pil_image)
+        if self._sourced:
+            return ImageData(image, MultimodalHasher.source_digest(data).hex())
+        return image
 
     def load_base64(
         self, media_type: str, data: str
     ) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+        if self._limit_base64:
+            return super().load_base64(media_type, data)
         return self.load_bytes(base64.b64decode(data))
-
-    def load_file(self, url: str) -> Union[Image.Image, torch.Tensor, np.ndarray]:
-        return self._postprocess(_load_and_convert_image(Path(_normalize_file_uri(url))))
 
 
 class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
@@ -2261,23 +2401,13 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
         except soundfile.LibsndfileError:
             raise ValueError("Invalid audio data") from None
 
-    def load_base64(self, media_type: str, data: str) -> Tuple[np.ndarray, int]:
-        return self.load_bytes(_decode_base64_with_limit(data))
-
-    def load_file(self, url: str) -> Tuple[np.ndarray, int]:
-        # Strip `file://` and unquote the path for `file:` URIs; pass
-        # empty-scheme URLs through verbatim.
-        parsed = urlparse(url)
-        path = _normalize_file_uri(url) if parsed.scheme == "file" else url
-        return self._read(path)
-
     def _read(self, source: Union[BytesIO, str]) -> Tuple[np.ndarray, int]:
         if self._decoded_memory_reserver is None:
             return _read_audio_with_limit(source)
 
         reservation = None
         try:
-            # Read metadata and samples from the same handle. Reserve the float64
+            # Read metadata and samples from the same handle. Reserve the decoded
             # output before allocation; libsndfile's internal buffers are excluded.
             with _BoundedAudioSoundFile(source) as audio:
                 frames, channels = audio.frames, audio.channels
@@ -2290,10 +2420,10 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                         f"Audio input decodes to more than {_MAX_AUDIO_SAMPLES} samples "
                         f"(frames x channels), the maximum allowed."
                     )
-                decoded_bytes = frames * channels * np.dtype(np.float64).itemsize
+                decoded_bytes = frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = self._decoded_memory_reserver(decoded_bytes, decoded_bytes)
                 shape = (frames,) if channels == 1 else (frames, channels)
-                samples = np.empty(shape, dtype=np.float64)
+                samples = np.empty(shape, dtype=_AUDIO_DTYPE)
                 decoded = audio.read(frames=frames, out=samples)
                 if decoded.shape != samples.shape:
                     # Compressed headers may overestimate frames. Drop the decoder's
@@ -2327,11 +2457,11 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
         try:
             while True:
                 chunk_frames = min(16384, max_frames + 1 - total_frames)
-                chunk_bytes = chunk_frames * channels * np.dtype(np.float64).itemsize
+                chunk_bytes = chunk_frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = reserver(chunk_bytes, chunk_bytes)
                 reservations.append((reservation, 0))
                 shape = (chunk_frames,) if channels == 1 else (chunk_frames, channels)
-                samples = np.empty(shape, dtype=np.float64)
+                samples = np.empty(shape, dtype=_AUDIO_DTYPE)
                 decoded = audio.read(frames=chunk_frames, out=samples)
                 read_frames = len(decoded)
                 if total_frames + read_frames > max_frames:
@@ -2356,7 +2486,7 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                 concatenation_reservation = None
             else:
                 shape = (0,) if channels == 1 else (0, channels)
-                result = np.empty(shape, dtype=np.float64)
+                result = np.empty(shape, dtype=_AUDIO_DTYPE)
             for reservation, size in reservations:
                 reservation.commit(size)
             return result, audio.samplerate
@@ -2410,6 +2540,12 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         runtime_kwargs: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         merged = super().merge_kwargs(default_kwargs, runtime_kwargs)
+        limit = (default_kwargs or {}).get("max_decoded_frame_bytes")
+        if limit is not None:
+            requested = merged.get("max_decoded_frame_bytes")
+            merged["max_decoded_frame_bytes"] = (
+                limit if requested is None else min(limit, requested)
+            )
         # `fps` and `num_frames` together determine the time window of the
         # sampled clip. If a request overrides one without the other, keeping
         # the server's value for the unmentioned key produces a clip that
@@ -2429,7 +2565,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         # is unlinked on context exit; the inode survives until cv2 closes
         # its own fd (Linux semantics), so the decode inside the `with`
         # block reads safely.
-        raw_bytes_hash = blake3(data).hexdigest()
+        raw_bytes_hash = MultimodalHasher.source_digest(data).hex()
         cv2_backend = _select_cv2_stream_buffered_backend()
         if cv2_backend is not None:
             return _load_video_by_cv2(
@@ -2462,9 +2598,6 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 enable_fast_seek=self._enable_fast_seek,
                 select_video_frames=self._select_video_frames,
             )
-
-    def load_base64(self, media_type: str, data: str) -> VideoData:
-        return self.load_bytes(_decode_base64_with_limit(data))
 
     def load_file(self, url: str) -> VideoData:
         return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))

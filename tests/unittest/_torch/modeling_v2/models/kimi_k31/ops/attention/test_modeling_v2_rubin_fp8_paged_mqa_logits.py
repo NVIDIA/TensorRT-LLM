@@ -82,3 +82,36 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         assert torch.equal(first[causal], ref[causal])
         return
     inputs.check_paged_logits(first, ref, args, args["q"].shape[1], args["context_lens"])
+
+
+def test_early_tmem_copy_across_scale_wrap(monkeypatch):
+    """Give one CTA 19 tiles per math group so both groups reuse their first scale slot."""
+    from functools import partial
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        rubin_fp8_paged_mqa_logits as kernel,
+    )
+
+    # Keep the nondefault specialization out of the runner's cache for ordinary launches.
+    monkeypatch.setattr(kernel.RubinPagedMQALogitsRunner, "kernel_cache", {})
+    monkeypatch.setattr(
+        kernel,
+        "FP8MQALogitsKernel",
+        partial(kernel.FP8MQALogitsKernel, early_tmem_copy=True, remove_kv_wait_in_epilogue=True),
+    )
+    length = 19 * 256
+    spec = dict(
+        _CELLS[0].spec,
+        batch=1,
+        next_n=2,
+        context_lens=(length, length),
+        max_context_len=length,
+        data="int",
+    )
+    args = _build(spec, seed=716)
+    schedule = args["schedule_meta"]
+    schedule[1:-1].copy_(schedule[-1])
+    actual = op(**args)
+    ref = op.reference(**args)
+    causal = torch.isfinite(ref)
+    assert torch.equal(actual[causal], ref[causal])
