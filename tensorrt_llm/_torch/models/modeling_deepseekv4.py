@@ -99,7 +99,7 @@ from ..moe.fused_moe import (
 from ..moe.fused_moe.mega_moe import MegaMoECuteDsl
 from ..moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
 from ..peft.lora.layer import LoraLayer
-from ..pyexecutor.runtime_hooks import RuntimeHooks
+from ..pyexecutor.runtime_hooks import OverlapPrefetch, RuntimeHooks
 from ..speculative import SpecMetadata, get_num_extra_kv_tokens
 from ..utils import (
     AuxStreamType,
@@ -4197,11 +4197,17 @@ class DeepseekV4Model(DecoderModel):
 
 # The step-loop hooks validated on DeepSeek-V4 and V4.1.
 _DEEPSEEK_V4_RUNTIME_HOOKS = RuntimeHooks(
-    stage_decode_inputs=True, prioritize_decode_graphs=True, prompts_to_owners=True
+    stage_decode_inputs=True,
+    prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_overlap_prefetch=OverlapPrefetch(attention_tp=8, moe_ep=2, batch_size=4),
+    prompts_to_owners=True,
 )
 _DEEPSEEK_V4_SPEC_RUNTIME_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
     prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_overlap_prefetch=OverlapPrefetch(attention_tp=8, moe_ep=2, batch_size=4),
     loop_on_execution_stream=True,
     prompts_to_owners=True,
     skip_adp_count_gather=True,

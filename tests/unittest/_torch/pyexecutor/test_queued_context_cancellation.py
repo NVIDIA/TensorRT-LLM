@@ -139,6 +139,7 @@ def _make_executor() -> PyExecutor:
     engine._staged_request_id_releases = []
     engine.enable_attention_dp = False
     engine.gather_all_responses = False
+    engine.max_num_active_requests = 8
     engine.kv_connector_manager = None
     engine.kv_cache_transceiver = SimpleNamespace(_fp4_mla_bridge_enabled=False)
     engine.executor_request_queue = ExecutorRequestQueue(
@@ -162,7 +163,20 @@ def _make_executor() -> PyExecutor:
     engine.num_fetch_requests = 0
     engine.should_exclude_last_generation_logits = False
     engine.track_unique_tokens = True
-    engine._pop_from_waiting_queue = Mock(return_value=([], {}))
+
+    def no_admissions(_waiting_queue, _active_count, rank_states):
+        routing = (
+            SimpleNamespace(
+                rank_states=rank_states,
+                rank_cap=engine.max_num_active_requests,
+                placement={},
+            )
+            if engine.enable_attention_dp
+            else None
+        )
+        return [], routing
+
+    engine._pop_from_waiting_queue = Mock(side_effect=no_admissions)
     engine._maybe_record_hang_diagnostic_phase = Mock()
     engine._terminate_request = Mock(side_effect=AssertionError("unactivated request teardown"))
     engine.resource_manager = Mock(spec=["free_resources"])
@@ -944,9 +958,12 @@ def test_parallel_fetch_does_not_vote_without_retirement(
     assert not executor.request_broadcaster.broadcast.call_args.args[0]
 
 
-@pytest.mark.parametrize("connector_pending", [False, True])
+@pytest.mark.parametrize(
+    ("connector_pending", "optimized_context"),
+    [(False, False), (True, False), (False, True)],
+)
 def test_tracked_transfer_polls_before_dispatched_owner_vote(
-    executor: PyExecutor, connector_pending: bool
+    executor: PyExecutor, connector_pending: bool, optimized_context: bool
 ) -> None:
     request_id = 1 << 40
     queue = executor.executor_request_queue
@@ -977,6 +994,15 @@ def test_tracked_transfer_polls_before_dispatched_owner_vote(
     executor.executor_request_queue.get_from_request_queue = Mock(return_value=[])
     executor.request_broadcaster = Mock()
     executor.request_broadcaster.broadcast.return_value = []
+    if optimized_context:
+        executor._early_host_work = True
+        executor.disable_overlap_scheduler = True
+        executor._fatal_error = None
+        executor._context_sends_pending = False
+        executor.request_broadcaster.sync_clock = False
+        executor.dist.tp_allgather_int64 = Mock(
+            side_effect=lambda flags, **_kwargs: np.asarray([flags, flags])
+        )
 
     assert executor._fetch_new_requests(executor.waiting_queue, []) == []
     assert executor.executor_request_queue.get_from_request_queue.call_args.args[0] == (
@@ -2053,9 +2079,9 @@ def test_adp_pipeline_waits_for_downstream_resource_update(
     assert queue.enqueue_request(_request(disagg_request_id=request_id)) == request_id
 
 
-@pytest.mark.parametrize("optimized_context", [False, True])
+@pytest.mark.parametrize("finish_first", [False, True])
 def test_plain_tp_parked_owner_keeps_fetch_nonidle(
-    executor: PyExecutor, optimized_context: bool
+    executor: PyExecutor, finish_first: bool
 ) -> None:
     request_id = 1 << 40
     executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
@@ -2070,14 +2096,16 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(
     )
     peer = _make_executor()
     group, fetch = _checked_tp_fetch_pair(executor, peer)
-    if optimized_context:
+    if finish_first:
         for rank, engine in enumerate((executor, peer)):
-            engine._early_host_work = True
+            engine._overlap_ctx_finish_first = True
+            engine.disable_overlap_scheduler = False
             engine._fatal_error = None
             engine._context_sends_pending = False
             engine.async_transfer_manager = _transfer_manager()
             engine.request_broadcaster.sync_clock = False
             engine.dist.tp_allgather_int64 = group.rank(rank).tp_allgather_int64
+        executor._next_request_id_vote_time = float("inf")
     for engine in (executor, peer):
         engine._free_request_resources = Mock()
         engine._release_multimodal_resources = Mock()
@@ -2085,6 +2113,22 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(
     batch = ScheduledRequests()
     batch.append_context_request(peer_request)
     peer._hold_overlap_request_ids(batch)
+    if finish_first:
+
+        def busy_fetch(rank: int) -> list[LlmRequest]:
+            engine = (executor, peer)[rank]
+            request = (root_request, peer_request)[rank]
+            return engine._fetch_new_requests(engine.waiting_queue, [request])
+
+        assert group.run(busy_fetch) == [[], []]
+        for rank, engine in enumerate((executor, peer)):
+            engine.request_broadcaster.broadcast.assert_not_called()
+            assert not [
+                payload
+                for collective, payload in group.rank(rank).calls
+                if collective == "allgather"
+            ]
+        executor.executor_request_queue.get_from_request_queue.assert_not_called()
     peer._do_terminate_request(peer_request)
     executor._do_terminate_request(root_request)
     assert peer._overlap_deferred_request_id_releases == {id(peer_request): peer_request}
@@ -2101,14 +2145,35 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(
     ] == [[]]
     assert executor._cp_retired_request_ids == {(request_id, None): {0}}
     assert executor.executor_request_queue.has_dispatched_request_ids()
-    assert executor.executor_request_queue.get_from_request_queue.call_args.args[
-        0
-    ] == datetime.timedelta(0)
+    assert executor.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+        datetime.timedelta(0)
+    )
+
+    if finish_first:
+        executor._next_request_id_vote_time = float("inf")
+        assert group.run(fetch) == [[], []]
+        assert executor.executor_request_queue.get_from_request_queue.call_args.args[0] == (
+            datetime.timedelta(milliseconds=50)
+        )
+        assert (
+            executor.executor_request_queue.get_from_request_queue.call_args.kwargs[
+                "wait_for_batch"
+            ]
+            is False
+        )
+        for rank, engine in enumerate((executor, peer)):
+            assert engine.request_broadcaster.broadcast.call_count == 2
+            assert engine.request_broadcaster.broadcast.call_args.args[0] == []
+            assert sum(collective == "allgather" for collective, _ in group.rank(rank).calls) == 1
+        assert executor.executor_request_queue.has_dispatched_request_ids()
 
     peer._release_overlap_request_id_holds(batch)
     assert peer._pending_request_id_releases == [(request_id, None)]
     executor._next_request_id_vote_time = 0.0
     assert group.run(fetch) == [[], []]
+    if finish_first:
+        for engine in (executor, peer):
+            assert engine.request_broadcaster.broadcast.call_count == 3
     assert not executor.executor_request_queue.has_dispatched_request_ids()
     assert (
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))

@@ -303,6 +303,11 @@ def count_retiring_requests(active_requests) -> int:
     return sum(1 for req in active_requests if is_retiring_request(req))
 
 
+def free_rank_slots(states: list[RankState], rank_cap: int) -> int:
+    """Count usable seats without letting a surplus on one rank consume another rank's seats."""
+    return sum(max(0, rank_cap - state.num_active_requests) for state in states)
+
+
 class ADPRouter(ABC):
     """Abstract interface for distributing new requests across ADP ranks.
 
@@ -1040,9 +1045,7 @@ class DefaultADPRouter(ADPRouter):
             return super().pop_requests(
                 waiting_queue, all_rank_states, max_new_requests, max_num_active_requests
             )
-        free_slots = sum(
-            max(0, max_num_active_requests - s.num_active_requests) for s in all_rank_states
-        )
+        free_slots = free_rank_slots(all_rank_states, max_num_active_requests)
         planner = self._kv_balanced_admission_planner
         window = waiting_queue.peek_requests(
             planner.window(max_new_requests, free_slots)

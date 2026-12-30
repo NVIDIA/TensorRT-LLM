@@ -240,7 +240,8 @@ def _first_pass(calls: list) -> list:
 )
 def test_finish_order(monkeypatch, case):
     calls = []
-    prev = _pending(_request(1))
+    previous_request = _request(1)
+    prev = _pending(previous_request)
     cur = _request(2)
     if case == "same":
         cur = _request(1)
@@ -262,6 +263,14 @@ def test_finish_order(monkeypatch, case):
     ex.should_exclude_last_generation_logits = True
     if case == "cancel":
         ex.canceled_req_ids = [2]
+    if case == "on":
+        previous_request.is_dummy = False
+        previous_request.py_request_id_release_notified = False
+        ex.async_transfer_manager = None
+        ex._notify_request_id_retirement = Mock()
+        ex._hold_overlap_request_ids(prev.scheduled_requests)
+        ex._retire_request_id_if_unowned(previous_request)
+        assert id(previous_request) in ex._overlap_deferred_request_id_releases
     ex._executor_loop_overlap()
     step = _first_pass(calls)
     assert step.count("forward") == 1
@@ -270,6 +279,11 @@ def test_finish_order(monkeypatch, case):
         assert step.count("update_requests") == 1 and step.count("handle_responses") == 1
         assert (step.index("handle_responses") < step.index("forward")) == (case == "on")
         assert ("include_latest_logits" in step) == (case == "on")
+    if case == "on":
+        assert id(previous_request) not in ex._overlap_request_id_holds
+        assert id(previous_request) not in ex._overlap_deferred_request_id_releases
+        ex._notify_request_id_retirement.assert_called_once_with(previous_request)
+        assert previous_request.py_request_id_release_notified
     assert ex.previous_batch.scheduled_requests is batch
 
 

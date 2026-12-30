@@ -36,7 +36,10 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _AdpRouting
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
+    from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import WaitingQueue
 
 pytestmark = pytest.mark.cpu_only
 CONNECTOR_MODULE = "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector"
@@ -84,6 +87,18 @@ def _failed_load_manager(
     assert stack is not None, "a tensor-parallel manager needs MPI patches for the whole test"
     stack.enter_context(connector_mpi(world_size=world_size))
     return KvCacheConnectorManager(worker, scheduler)
+
+
+def _admit_nothing(
+    executor: "PyExecutor",
+    _waiting_queue: "WaitingQueue",
+    _total_num_active: int,
+    all_rank_states: list["RankState"],
+) -> tuple[list["RequestQueueItem"], "_AdpRouting"]:
+    """``_pop_from_waiting_queue`` that admits nothing and routes under the executor's cap."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import _AdpRouting
+
+    return [], _AdpRouting(all_rank_states, executor.max_num_active_requests, {})
 
 
 def _configure_recovery_controls(executor: "PyExecutor") -> None:
@@ -1361,7 +1376,7 @@ def test_idle_fleet_polls_saves_without_new_traffic(outcome: str) -> None:
         executor.waiting_queue.__len__.return_value = 0
         executor.request_broadcaster = MagicMock()
         executor.request_broadcaster.broadcast.return_value = []
-        executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
+        executor._pop_from_waiting_queue = MagicMock(side_effect=partial(_admit_nothing, executor))
         executor.executor_request_queue.get_from_request_queue = MagicMock(return_value=[])
         executor._enable_non_overlap_adp_forward_intent = True
         executor.disable_overlap_scheduler = False
@@ -1513,7 +1528,7 @@ def test_control_drain_keeps_owner_collectives_aligned(loading_rank: int) -> Non
         executor.waiting_queue = MagicMock()
         executor.waiting_queue.__len__.return_value = 0
         executor.enable_iter_perf_stats = False
-        executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
+        executor._pop_from_waiting_queue = MagicMock(side_effect=partial(_admit_nothing, executor))
         executor._enable_non_overlap_adp_forward_intent = True
         executor.disable_overlap_scheduler = False
         executor.previous_batch = None
