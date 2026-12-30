@@ -622,6 +622,11 @@ class _FakeCeState:
     def note_consumer(self, k):
         self.ks.add(k)
 
+    def probe(self) -> bool:
+        self.calls.append(("probe",))
+        self.reason = "" if self.probe_ok else "fake: no symmetric memory on this group"
+        return self.probe_ok
+
     def prepare(self, plan):  # starts the forward's slot sequence itself (no begin_forward)
         self.calls.append(("prepare", plan.batch_size, plan.seq_len))
         self._available = self.effective = self.probe_ok
@@ -894,14 +899,27 @@ def test_pipeline_ce_startup_requires_eligible_projection(
 
 
 @pytest.mark.parametrize("probe_ok", [True, False])
-def test_mixed_ce_schedule_probes_explicit_reduce_scatter_before_first_forward(
-    monkeypatch: pytest.MonkeyPatch, probe_ok: bool
+@pytest.mark.parametrize(
+    "gather_mode,reduce_scatter_mode,failed_protocol",
+    [
+        ("copy_engine", "nccl", "gather"),
+        ("copy_engine", "copy_engine", "gather"),
+        ("nccl", "copy_engine", "reduce_scatter"),
+        ("auto", "copy_engine", "reduce_scatter"),
+    ],
+)
+def test_mixed_ce_schedule_probes_explicit_modes_before_first_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    probe_ok: bool,
+    gather_mode: str,
+    reduce_scatter_mode: str,
+    failed_protocol: str,
 ) -> None:
     monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     rs, _, _ = _fake_rs_module(monkeypatch, probe_ok=probe_ok)
     gather, _, _ = _fake_ce_module(monkeypatch, probe_ok=probe_ok)
-    modes = dict(gather_mode="copy_engine", reduce_scatter_mode="copy_engine")
+    modes = dict(gather_mode=gather_mode, reduce_scatter_mode=reduce_scatter_mode)
     bf16 = _fake_group_tp(monkeypatch, **modes)
     helper = _fake_group_tp(monkeypatch, **modes)
     monkeypatch.setattr(helper, "_check_rank_agreement", lambda batch, seq: None)
@@ -911,22 +929,38 @@ def test_mixed_ce_schedule_probes_explicit_reduce_scatter_before_first_forward(
     helper.note_row_consumer(consumer)
     pipeline = _ce_startup_pipeline(bf16, helper)
 
-    if not probe_ok:
-        with pytest.raises(RuntimeError, match="tp_reduce_scatter_mode.*no symmetric memory"):
+    try:
+        if not probe_ok:
+            with pytest.raises(
+                RuntimeError, match=f"tp_{failed_protocol}_mode.*no symmetric memory"
+            ):
+                pipeline.prepare_token_sharded_copy_engines()
+        else:
             pipeline.prepare_token_sharded_copy_engines()
-    else:
-        pipeline.prepare_token_sharded_copy_engines()
-    state = rs.registry[helper.group_name]
-    assert state.calls == [("probe",)]
-    assert not gather.registry and bf16._rs_state is None
-    if probe_ok:
-        plan = helper.begin(1, 16)
-        activation = torch.zeros(16, 256, dtype=torch.bfloat16)
-        assert plan.local_rows < 8192
-        assert state.calls[-1] == ("prepare", 1, 16)
-        assert helper.uses_ce_reduce_scatter(consumer, activation)
-        assert helper.uses_ce_gather(column, activation[: plan.local_rows])
-    helper.close()
+        for protocol, mode, module in (
+            ("gather", gather_mode, gather),
+            ("reduce_scatter", reduce_scatter_mode, rs),
+        ):
+            probed = mode == "copy_engine" and (
+                protocol == "gather" or probe_ok or gather_mode != "copy_engine"
+            )
+            if probed:
+                assert module.registry[helper.group_name].calls == [("probe",)]
+            else:
+                assert not module.registry
+        assert bf16._ce_state is None and bf16._rs_state is None
+        if probe_ok:
+            plan = helper.begin(1, 16)
+            activation = torch.zeros(16, 256, dtype=torch.bfloat16)
+            assert plan.local_rows < 8192
+            if reduce_scatter_mode == "copy_engine":
+                assert rs.registry[helper.group_name].calls[-1] == ("prepare", 1, 16)
+                assert helper.uses_ce_reduce_scatter(consumer, activation)
+            if gather_mode != "nccl":
+                assert gather.registry[helper.group_name].calls[-1] == ("prepare", 1, 16)
+                assert helper.uses_ce_gather(column, activation[: plan.local_rows])
+    finally:
+        helper.close()
 
 
 def test_copy_engine_lifecycle_effective(monkeypatch):

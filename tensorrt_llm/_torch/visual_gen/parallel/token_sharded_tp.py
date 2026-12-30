@@ -1240,6 +1240,13 @@ class TokenShardedTP:
             self._ce_state = state
         return self._ce_state
 
+    def _require_ce_backend(self, state: "CeGatherState") -> None:
+        if not state.probe():
+            raise RuntimeError(
+                f"tp_gather_mode='copy_engine' cannot run: {state.reason}. "
+                "Use tp_gather_mode='auto' to allow NCCL fallback."
+            )
+
     def _ce_begin(self, plan: TokenShardPlan) -> None:
         # Eager, every rank, same order: the state probes the backend once, starts the
         # forward's slot sequence and sizes the pool for the plan (grow-only; raises if it
@@ -1249,10 +1256,7 @@ class TokenShardedTP:
         if state.effective:
             self._validate_ce_consumers()
         elif self.gather_mode == "copy_engine" and not state._available:
-            raise RuntimeError(
-                f"tp_gather_mode='copy_engine' cannot run: {state.reason}. "
-                "Use tp_gather_mode='auto' to allow NCCL fallback."
-            )
+            self._require_ce_backend(state)
 
     def _validate_ce_consumers(self) -> None:
         # Once, after the weights are loaded: every consumer the fused op will run must carry
@@ -1525,6 +1529,13 @@ class TokenShardedSequenceSharder(SequenceSharder):
                 setattr(tp, mode_attr, "nccl")
         if fallbacks and dist.get_rank() == 0:
             logger.info(f"Token-sharded TP will use NCCL: {', '.join(fallbacks)}.")
+        if first.gather_mode == "copy_engine":
+            tp = next(
+                tp
+                for tp in helpers
+                if any(_fp8_block_scale_projection_ok(c) for c in tp._ce_consumers)
+            )
+            tp._require_ce_backend(tp._ensure_ce_state())
         if first.reduce_scatter_mode == "copy_engine":
             tp = next(
                 tp

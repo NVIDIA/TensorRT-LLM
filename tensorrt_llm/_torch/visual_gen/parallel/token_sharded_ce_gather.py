@@ -491,11 +491,11 @@ class CeAllGather(CeWorkspace):
 class CeGatherState(CeState[CeAllGather]):
     """The copy-engine gather state of one TP group: pool, transport, slot counter, probe verdict.
 
-    Created and registered by ``TokenShardedTP`` (two instances over one group, e.g. the two
-    Wan2.2 experts, share it), released by ``TokenShardedTP.close()``; a closed state refuses
-    :meth:`prepare`. :meth:`prepare` runs eagerly from ``begin()``; the first call probes the
-    group's eligibility, rank-agreed, and the verdict decides :attr:`effective` for the state's
-    lifetime (:class:`CeState`: probe once, warn once, one registry per protocol).
+    ``TokenShardedTP`` creates and registers the state. Helpers in the same TP group share it.
+    ``TokenShardedTP.close()`` releases it. A closed state refuses :meth:`prepare`.
+    :meth:`probe` checks backend availability without reserving a payload.
+    Explicit CE mode calls it during loading. :meth:`prepare` reuses the probe verdict and
+    reserves payloads for a shape. All TP ranks must enter the probe in the same order.
 
     Args:
         group: The TP process group.
@@ -533,6 +533,11 @@ class CeGatherState(CeState[CeAllGather]):
 
     # --- begin() ----------------------------------------------------------------------------
 
+    def probe(self) -> bool:
+        """Check backend availability without reserving a payload for a shape."""
+        what = f"Token-sharded TP ({self.group_name}): copy-engine all-gather"
+        return self.probe_once(min_channels=SLOTS + 1, what=what, device_error=fp8_ce_device_error)
+
     def prepare(self, plan: "TokenShardPlan") -> None:
         """Probe once, start the forward's slot sequence and size the pool for ``plan``.
 
@@ -543,10 +548,7 @@ class CeGatherState(CeState[CeAllGather]):
         is reset; a probe or an allocation under capture raises, as does a closed state.
         A shape exceeding a captured allocation selects NCCL without growing that allocation.
         """
-        what = f"Token-sharded TP ({self.group_name}): copy-engine all-gather"
-        self.effective = self.probe_once(
-            min_channels=SLOTS + 1, what=what, device_error=fp8_ce_device_error
-        )
+        self.effective = self.probe()
         if not self.effective:
             return
         self.reason = ""

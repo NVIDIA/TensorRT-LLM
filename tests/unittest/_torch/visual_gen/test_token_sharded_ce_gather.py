@@ -357,7 +357,9 @@ def _state_logic(rank, world_size, device):
         state.note_consumer(100)
     assert state.consumer_ks == {640, 5120}
     plan = TokenShardPlan.build(1, 8, world_size, rank)
-    state.prepare(plan)  # probes: a gloo group is not a CUDA NCCL group
+    assert not state.probe()  # A Gloo group cannot provide the CUDA NCCL transport.
+    assert state.transport is None and state.pool is None
+    state.prepare(plan)  # Reuse the startup probe verdict.
     assert not state.effective and "transport unavailable" in state.reason
     assert state.transport is None and state.pool is None
     assert len(recorder.warnings) == 1 and state.reason in recorder.warnings[0]
