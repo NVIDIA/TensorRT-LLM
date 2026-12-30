@@ -43,7 +43,7 @@ from tensorrt_llm.executor._direct_codec import (
 )
 from tensorrt_llm.executor._offload_session import write_signed_manifest
 from tensorrt_llm.executor.direct_postproc import DirectPostprocSender
-from tensorrt_llm.executor.ipc import ZeroMqQueue
+from tensorrt_llm.executor.ipc import HmacVerificationError, ZeroMqQueue
 from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
 from tensorrt_llm.executor.utils import ErrorResponse, OffloadWorkerConfig, namespace_client_id
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
@@ -85,6 +85,20 @@ def _synth_rsp(req_id: int, client_id: int, tokens: list[int], is_final: bool) -
         result=LlmResult(res, _DirectPyResult(), is_final=is_final),
         client_id=client_id,
     )  # type: ignore[arg-type]
+
+
+@pytest.mark.cpu_only
+def test_direct_metadata_reply_requires_authentication_and_rejects_imports() -> None:
+    writer = object.__new__(_DirectMetaGrantCoordinator)
+    writer._meta_hmac = b"test"
+    reply = ("REJECT", 42, "busy")
+    assert writer._parse_meta(writer._sign_meta(reply)) == reply
+
+    frame = writer._sign_meta(("REJECT", 42, SimpleNamespace()))
+    with pytest.raises(HmacVerificationError):
+        writer._parse_meta(frame[:-1] + bytes([frame[-1] ^ 1]))
+    with pytest.raises(ValueError, match="SimpleNamespace is not allowed"):
+        writer._parse_meta(frame)
 
 
 @pytest.mark.cpu_only

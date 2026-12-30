@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import pickle
 import socket
 import threading
 import time
@@ -22,6 +21,7 @@ from ...executor._offload_session import poll_zmq_monitor_events, report_fronten
 from ...executor.ipc import HmacVerificationError, IpcQueue
 from ...executor.request import CancellingRequest
 from ...logger import logger
+from .. import serialization
 
 if TYPE_CHECKING:
     from .proxy import GenerationExecutorFrontendProxy
@@ -145,7 +145,7 @@ class _DirectMetaGrantCoordinator:
             pass  # Already readable.
 
     def _sign_meta(self, obj: object) -> bytes:
-        payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        payload = serialization.dumps(obj)
         return payload + hmac.digest(self._meta_hmac, payload, hashlib.sha256)
 
     def sign_registration(self, reg_msg: tuple) -> bytes:
@@ -155,7 +155,8 @@ class _DirectMetaGrantCoordinator:
         body, sig = raw[:-32], raw[-32:]
         if not hmac.compare_digest(hmac.digest(self._meta_hmac, body, hashlib.sha256), sig):
             raise HmacVerificationError("Meta reply HMAC verification failed")
-        return pickle.loads(body)  # nosec B301
+        # PPW replies contain only primitive values. Do not allow class imports.
+        return serialization.loads(body)
 
     def _has_capacity(self, lane: int) -> bool:
         used = len(self._reserved[lane]) + len(self._pending[lane])

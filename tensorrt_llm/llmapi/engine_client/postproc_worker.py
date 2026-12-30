@@ -993,10 +993,11 @@ class PostprocWorker(PostprocProcessor):
         try:
             res = _snapshot_formatter_output(previous.res)
         except Exception:
-            # A formatter may return protocol-5 values such as PickleBuffer
-            # that cannot be deep-copied. Only round-trip our own local value.
-            import pickle
-            res = pickle.loads(pickle.dumps(previous.res, protocol=5))
+            # Protocol 5 can copy buffers that deepcopy cannot handle.
+            # Keep the fallback restricted to data that needs no class imports.
+            from .. import serialization
+            res = serialization.loads(
+                serialization.dumps(previous.res, protocol=5))
         return previous._replace(
             res=res,
             metrics=(previous.metrics.copy()
