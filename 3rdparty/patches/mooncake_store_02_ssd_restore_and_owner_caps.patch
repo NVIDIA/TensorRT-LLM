@@ -341,7 +341,7 @@ index d04ac8bf..ecede127 100644
  };
  
 diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
-index 3c3cd224..282888c0 100644
+index 3c3cd224..4311dcca 100644
 --- a/mooncake-store/include/storage_backend.h
 +++ b/mooncake-store/include/storage_backend.h
 @@ -24,6 +24,10 @@
@@ -402,12 +402,13 @@ index 3c3cd224..282888c0 100644
      };
  
      /**
-@@ -1144,6 +1159,13 @@ class BucketStorageBackend : public StorageBackendInterface {
+@@ -1144,6 +1159,14 @@ class BucketStorageBackend : public StorageBackendInterface {
      std::unordered_set<std::string> GUARDED_BY(mutex_) pending_write_keys_;
      int64_t pending_eviction_size_ GUARDED_BY(mutex_) = 0;
      int64_t pending_write_size_ GUARDED_BY(mutex_) = 0;
 +    // On-disk bytes of admitted writes not yet committed (WriteFootprint).
 +    int64_t pending_write_physical_ GUARDED_BY(mutex_) = 0;
++    std::atomic<int> active_offloads_{0};  // BatchOffloads writing files
 +    // On-disk bytes of a bucket of @p bytes (data + metadata): each of its
 +    // two files may end in a partial 4 KiB block (O_DIRECT pads the data).
 +    static int64_t WriteFootprint(int64_t bytes) {
@@ -416,7 +417,7 @@ index 3c3cd224..282888c0 100644
      std::map<int64_t, std::shared_ptr<BucketMetadata>> GUARDED_BY(
          mutex_) buckets_;
      // LRU eviction index: ordered set of {last_access_ns_, bucket_id}.
-@@ -1152,6 +1174,9 @@ class BucketStorageBackend : public StorageBackendInterface {
+@@ -1152,6 +1175,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      std::set<std::pair<int64_t, int64_t>> GUARDED_BY(mutex_) lru_index_;
      int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
      BucketBackendConfig bucket_backend_config_;
@@ -426,7 +427,7 @@ index 3c3cd224..282888c0 100644
  
      mutable Mutex offloading_mutex_;
      std::unordered_map<std::string, int64_t> GUARDED_BY(offloading_mutex_)
-@@ -1553,17 +1578,27 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1553,17 +1579,27 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      // Evict keys from the FIFO index until both byte and key-count watermarks
      // are satisfied (or until the eviction cap is reached). Allocations remain
      // pinned in out_pending until notification succeeds.
@@ -457,7 +458,7 @@ index 3c3cd224..282888c0 100644
  
      // Record restart-persistence tombstones for prepared victims whose
      // eviction has become final.  No-op when persistence is disabled.
-@@ -1618,6 +1653,20 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1618,6 +1654,20 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      std::atomic<int64_t> metadata_load_fallbacks_{0};
      std::atomic<int64_t> metadata_consecutive_failures_{0};
  
@@ -478,7 +479,7 @@ index 3c3cd224..282888c0 100644
      // ---- Test-only hooks ----
      std::atomic<int> test_metadata_write_failure_step_{0};
      // Skip the destructor's final checkpoint (simulates an abrupt crash).
-@@ -1631,6 +1680,12 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1631,6 +1681,12 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      void SetSkipFinalCheckpointForTest() {
          test_skip_final_checkpoint_.store(true, std::memory_order_relaxed);
      }
@@ -1535,7 +1536,7 @@ index a87ea646..b59f75d7 100644
          &WrappedMasterService::CreateCopyTask,
          &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 8234cc00..5993eb6c 100644
+index 8234cc00..4624e49d 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -1,5 +1,9 @@
@@ -1690,7 +1691,7 @@ index 8234cc00..5993eb6c 100644
      // Allocate aligned buffer for O_DIRECT I/O operations
      void* buf = nullptr;
      int ret = posix_memalign(&buf, kDirectIOAlignment, kAlignedBufferSize);
-@@ -1624,6 +1708,14 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+@@ -1624,7 +1708,20 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
              << "FinalizeEviction failed after master committed eviction; "
                 "continuing BatchOffload: "
              << finalize_result.error();
@@ -1703,9 +1704,15 @@ index 8234cc00..5993eb6c 100644
 +            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
 +        }
      }
++    ++active_offloads_;  // until return: its files may be on disk
++    std::shared_ptr<void> done(nullptr, [this](void*) {
++        SharedMutexLocker lock(&mutex_);  // not between scan and check
++        --active_offloads_;
++    });
  
      auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs);
-@@ -1699,6 +1791,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+     if (!write_bucket_result) {
+@@ -1699,6 +1796,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
              committed_metadatas.push_back(metadatas[i]);
          }
          total_size_ += committed_data_size;
@@ -1716,7 +1723,7 @@ index 8234cc00..5993eb6c 100644
          auto ts = 0LL;
          // Update LRU timestamp for in case of eviction.
          if (bucket_backend_config_.eviction_policy ==
-@@ -1728,6 +1824,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
+@@ -1728,6 +1829,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
              // (removes index entries + waits for inflight reads + deletes
              // on-disk files).
              RollbackCommittedBucket(bucket_id, committed_keys);
@@ -1725,7 +1732,7 @@ index 8234cc00..5993eb6c 100644
              return tl::make_unexpected(error_code);
          }
      }
-@@ -2271,8 +2369,10 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
+@@ -2271,8 +2374,10 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
      auto enable_offloading =
          store_metadata.total_keys + bucket_backend_config_.bucket_keys_limit <=
              file_storage_config_.total_keys_limit &&
@@ -1738,7 +1745,7 @@ index 8234cc00..5993eb6c 100644
      return enable_offloading;
  }
  
-@@ -2512,6 +2612,9 @@ BucketStorageBackend::BuildBucket(
+@@ -2512,6 +2617,9 @@ BucketStorageBackend::BuildBucket(
          bucket->keys.push_back(object.first);
          storage_offset += object_total_size + object.first.size();
      }
@@ -1748,7 +1755,7 @@ index 8234cc00..5993eb6c 100644
      return bucket;
  }
  
-@@ -2525,7 +2628,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
+@@ -2525,7 +2633,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
          return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
      }
      auto bucket_data_path = bucket_data_path_res.value();
@@ -1758,7 +1765,7 @@ index 8234cc00..5993eb6c 100644
      if (!open_file_result) {
          LOG(ERROR) << "Failed to open file for bucket writing: "
                     << bucket_data_path;
-@@ -2534,64 +2638,42 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
+@@ -2534,64 +2643,42 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
      auto file = std::move(open_file_result.value());
  
  #ifdef USE_URING
@@ -1853,7 +1860,15 @@ index 8234cc00..5993eb6c 100644
              return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
          }
      } else
-@@ -2920,7 +3002,26 @@ BucketStorageBackend::PrepareEviction(
+@@ -2883,6 +2970,7 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
+             total += static_cast<int64_t>(st.st_blocks) * 512;
+         }
+     }
++    if (ec) return bucket_backend_config_.max_physical_bytes;
+     cached_disk_bytes_ = total;
+     cached_disk_bytes_at_ = now;
+     return total;
+@@ -2920,7 +3008,30 @@ BucketStorageBackend::PrepareEviction(
          }
      }
  
@@ -1871,16 +1886,20 @@ index 8234cc00..5993eb6c 100644
 +            cached_disk_bytes_ = -1;  // confirm with a fresh scan
 +            if (over_cap()) {
 +                ReleasePreparedWriteLocked(result);
-+                // Full stops offload; a failed scan (cache still -1) retries.
-+                return tl::make_unexpected(cached_disk_bytes_ < 0
-+                                               ? ErrorCode::FILE_WRITE_FAIL
-+                                               : ErrorCode::KEYS_ULTRA_LIMIT);
++                // Full (no offload writing, the disk leaves no room for a
++                // write that fits the cap) stops offload; else retry.
++                const int64_t w = result.write_physical;
++                const bool full = cached_disk_bytes_ >= 0 && w <= cap &&
++                                  active_offloads_.load() == 0 &&
++                                  cached_disk_bytes_ > cap - w;
++                return tl::make_unexpected(full ? ErrorCode::KEYS_ULTRA_LIMIT
++                                                : ErrorCode::FILE_WRITE_FAIL);
 +            }
 +        }
          return result;
      }
  
-@@ -2970,9 +3071,9 @@ BucketStorageBackend::PrepareEviction(
+@@ -2970,9 +3081,9 @@ BucketStorageBackend::PrepareEviction(
      // On-disk footprint of the incoming write (~required_size); 0 for
      // watermark-driven eviction, which has no incoming write. Added to the
      // physical check below so we free enough room for THIS write, not merely
@@ -1893,7 +1912,7 @@ index 8234cc00..5993eb6c 100644
  
      // Ground-truth physical usage of the offload directory (cached),
      // snapshotted once. As buckets are selected for eviction their files get
-@@ -3048,9 +3149,9 @@ BucketStorageBackend::PrepareEviction(
+@@ -3048,9 +3159,9 @@ BucketStorageBackend::PrepareEviction(
          total_size_ -= evict_meta->meta_size;
          result.evicted_size += evicted_size;
  
@@ -1906,7 +1925,7 @@ index 8234cc00..5993eb6c 100644
          result.buckets.emplace_back(evict_id, std::move(evict_meta));
          evict_count++;
      }
-@@ -3151,6 +3252,7 @@ void BucketStorageBackend::ReleasePreparedWriteLocked(
+@@ -3151,6 +3262,7 @@ void BucketStorageBackend::ReleasePreparedWriteLocked(
      const PendingEviction& pending) {
      CHECK_GE(pending_write_size_, pending.write_size);
      pending_write_size_ -= pending.write_size;
@@ -1914,7 +1933,7 @@ index 8234cc00..5993eb6c 100644
      for (const auto& key : pending.write_keys) {
          pending_write_keys_.erase(key);
      }
-@@ -3521,7 +3623,8 @@ BucketStorageBackend::GetBucketMetadataPath(int64_t bucket_id) {
+@@ -3521,7 +3633,8 @@ BucketStorageBackend::GetBucketMetadataPath(int64_t bucket_id) {
  }
  
  tl::expected<std::unique_ptr<StorageFile>, ErrorCode>
@@ -1924,7 +1943,7 @@ index 8234cc00..5993eb6c 100644
      int flags = O_CLOEXEC;
      int access_mode = 0;
      switch (mode) {
-@@ -3540,23 +3643,33 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode) const {
+@@ -3540,23 +3653,33 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode) const {
              break;
      }
  
@@ -1963,7 +1982,7 @@ index 8234cc00..5993eb6c 100644
          return std::make_unique<UringFile>(path, fd, 32, true);
      }
  #endif
-@@ -3667,6 +3780,18 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
+@@ -3667,6 +3790,18 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
        storage_path_(file_storage_config_.storage_filepath),
        cfg_(offset_backend_config) {
      capacity_ = file_storage_config_.total_size_limit;
@@ -1982,7 +2001,7 @@ index 8234cc00..5993eb6c 100644
  }
  
  OffsetAllocatorStorageBackend::~OffsetAllocatorStorageBackend() {
-@@ -4220,10 +4345,17 @@ OffsetAllocatorStorageBackend::LoadMetadata() {
+@@ -4220,10 +4355,17 @@ OffsetAllocatorStorageBackend::LoadMetadata() {
      }
  
      if (meta.version != kOffsetAllocatorPersistVersion) {
@@ -2002,7 +2021,7 @@ index 8234cc00..5993eb6c 100644
      }
      if (meta.allocator_state.empty()) {
          LOG(ERROR) << "Empty allocator_state in " << meta_path;
-@@ -4618,7 +4750,8 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
+@@ -4618,7 +4760,8 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
          // start.  Parse/validation failures mean the meta is unusable.
          auto meta_result = LoadMetadata();
          if (!meta_result) {
@@ -2012,7 +2031,7 @@ index 8234cc00..5993eb6c 100644
                  LOG(ERROR) << "LoadMetadata could not open " << meta_path
                             << " -- transient error, keeping persisted data";
                  fallback_guard.disarm();
-@@ -4759,7 +4892,7 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
+@@ -4759,7 +4902,7 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
  void OffsetAllocatorStorageBackend::EvictToMakeRoom(
      int64_t required_bytes, size_t min_victims,
      const std::unordered_set<std::string>& batch_keys,
@@ -2021,7 +2040,7 @@ index 8234cc00..5993eb6c 100644
      if (cfg_.eviction_policy == OffsetEvictionPolicy::NONE) return;
  
      MutexLocker ev(&eviction_mutex_);
-@@ -4767,7 +4900,8 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
+@@ -4767,7 +4910,8 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
  
      while (n < cfg_.max_evict_per_offload) {
          int64_t cur_size = total_size_.load(std::memory_order_relaxed);
@@ -2031,7 +2050,7 @@ index 8234cc00..5993eb6c 100644
          bool below_bytes = (cur_size + required_bytes <= low_watermark_bytes_);
          bool below_keys = (cur_keys <= low_watermark_keys_);
          // Stop when both byte and key-count watermarks are satisfied
-@@ -4877,9 +5011,53 @@ void OffsetAllocatorStorageBackend::RecordEvictionTombstones(
+@@ -4877,9 +5021,53 @@ void OffsetAllocatorStorageBackend::RecordEvictionTombstones(
      metadata_dirty_.store(true, std::memory_order_relaxed);
  }
  
@@ -2086,7 +2105,7 @@ index 8234cc00..5993eb6c 100644
      if (pending.objects.empty()) return {};
      if (!eviction_handler) {
          // No master to notify: dropping the handles commits the eviction
-@@ -4896,12 +5074,22 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
+@@ -4896,12 +5084,22 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
          evicted_keys.push_back(key);
      }
  
@@ -2110,7 +2129,7 @@ index 8234cc00..5993eb6c 100644
  
      // The master accepted the removal: the eviction is now final, so
      // record the tombstones before dropping the handles.
-@@ -4983,6 +5171,176 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -4983,6 +5181,176 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
      // Their allocation handles prevent reuse before notification succeeds.
      PendingEviction pending_eviction;
  
@@ -2287,7 +2306,7 @@ index 8234cc00..5993eb6c 100644
      for (const auto& [key, slices] : batch_object) {
          if (slices.empty()) continue;
  
-@@ -5043,7 +5401,8 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5043,7 +5411,8 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
          // torn/stale records.
          char hdr_buf[RecordHeader::SIZE];
          header.WritePrefixTo(hdr_buf);
@@ -2297,7 +2316,7 @@ index 8234cc00..5993eb6c 100644
              Crc32c crc;
              crc.Extend(hdr_buf, RecordHeader::PREFIX_SIZE);
              crc.Extend(key.data(), key.size());
-@@ -5058,13 +5417,16 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5058,13 +5427,16 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
          if (eviction_on) {
              int64_t cur_size = total_size_.load(std::memory_order_relaxed);
              int64_t cur_keys = total_keys_.load(std::memory_order_relaxed);
@@ -2319,7 +2338,7 @@ index 8234cc00..5993eb6c 100644
              }
          }
  
-@@ -5076,15 +5438,47 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5076,15 +5448,47 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
          // Persistence tombstones for the victims are recorded inside
          // NotifyAndCommitPreparedEviction once the notification succeeds.
          if (eviction_on && !pending_eviction.objects.empty()) {
@@ -2368,7 +2387,7 @@ index 8234cc00..5993eb6c 100644
  
          // ---- (D) Fallback eviction (nullopt retry loop) ----
          if (!allocation.has_value() && eviction_on) {
-@@ -5092,19 +5486,22 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5092,19 +5496,22 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
                  allocator_->get_metrics().largest_free_region_;
              size_t fallback_total_evicted = 0;
              const size_t kMaxFallbackEvicted = cfg_.max_evict_per_offload;
@@ -2394,7 +2413,7 @@ index 8234cc00..5993eb6c 100644
                      if (!notify_result) {
                          return tl::make_unexpected(notify_result.error());
                      }
-@@ -5113,6 +5510,15 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5113,6 +5520,15 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
                  uint64_t now_largest =
                      allocator_->get_metrics().largest_free_region_;
                  if (evicted_this_turn == 0) break;  // no victims at all
@@ -2410,7 +2429,7 @@ index 8234cc00..5993eb6c 100644
                  // Stop if the largest free region did not grow at all.
                  // Using `prev_largest` (rather than `prev_largest +
                  // record_size / 2`) allows gradual coalescence when
-@@ -5140,6 +5546,15 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5140,6 +5556,15 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
  
          uint64_t offset = allocation->address();
  
@@ -2426,7 +2445,7 @@ index 8234cc00..5993eb6c 100644
          // ---- (E) Disk write ----
          // Shared zero page backing the padding iov: the value region must
          // start at a kValueAlignment boundary within the record, and the
-@@ -5179,47 +5594,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5179,47 +5604,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
          }
  
          // ---- (F) Metadata update with FIFO index maintenance ----
@@ -2477,7 +2496,7 @@ index 8234cc00..5993eb6c 100644
  
      // ---- Post-loop flush: notify master of any evicted keys that
      // were accumulated by the last (possibly allocate-failing) key.
-@@ -5397,6 +5775,131 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
+@@ -5397,6 +5785,131 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
  
      // Step 2: Perform disk I/O without holding any locks
      // Allocations and data file are kept alive by shared_ptr refs in read_plans
@@ -2609,7 +2628,7 @@ index 8234cc00..5993eb6c 100644
      for (const auto& plan : read_plans) {
          // Read header first.  The CRC is NOT verified here: records are
          // CRC-validated once during recovery, and during normal operation
-@@ -5663,6 +6166,39 @@ CreateStorageBackend(const FileStorageConfig& config) {
+@@ -5663,6 +6176,34 @@ CreateStorageBackend(const FileStorageConfig& config) {
                  throw std::invalid_argument(
                      "Invalid StorageBackend configuration");
              }
@@ -2617,34 +2636,29 @@ index 8234cc00..5993eb6c 100644
 +            const int64_t env_target = bucket_backend_config.bucket_size_limit;
 +            const int64_t owner = config.owner_reservation_bytes;
 +            ClampBucketCapsToOwner(bucket_backend_config, owner);
++            // A target above 3/4 of the smallest cap (owner, physical,
++            // logical with eviction) becomes half of it, so buckets fit.
++            auto& c = bucket_backend_config;
++            int64_t cap = owner > 0 ? owner : INT64_MAX;
++            if (c.max_physical_bytes > 0)
++                cap = std::min(cap, c.max_physical_bytes);
++            if (c.eviction_policy != BucketEvictionPolicy::NONE &&
++                c.max_total_size > 0)
++                cap = std::min(cap, c.max_total_size);
++            if (env_target > cap / 4 * 3) c.bucket_size_limit = cap / 2;
++            // Smaller buckets may not fit their keys and metadata.
++            constexpr int64_t kMinBucketBytes = 1 << 20;
++            if (c.bucket_size_limit < std::min(env_target, kMinBucketBytes)) {
++                LOG(ERROR) << "[Bucket] owner " << owner << " or physical cap "
++                           << c.max_physical_bytes << " too small for a bucket";
++                throw std::invalid_argument(
++                    "Invalid StorageBackend configuration");
++            }
 +            if (owner > 0) {
-+                // A target above 3/4 of the owner's smaller cap becomes half
-+                // of it, so the next bucket fits once the oldest is evicted.
-+                int64_t cap = owner;
-+                if (bucket_backend_config.eviction_policy !=
-+                    BucketEvictionPolicy::NONE) {
-+                    cap = std::min(bucket_backend_config.max_total_size,
-+                                   bucket_backend_config.max_physical_bytes);
-+                }
-+                if (env_target > cap / 4 * 3) {
-+                    bucket_backend_config.bucket_size_limit = cap / 2;
-+                }
-+                // Below this the keys and metadata of a bucket (up to
-+                // bucket_keys_limit) may not fit beside its data.
-+                constexpr int64_t kMinOwnerBucketBytes = 1 << 20;
-+                if (bucket_backend_config.bucket_size_limit <
-+                    std::min(env_target, kMinOwnerBucketBytes)) {
-+                    LOG(ERROR) << "[Bucket] owner reservation " << owner
-+                               << " is too small for a bucket";
-+                    throw std::invalid_argument(
-+                        "Invalid StorageBackend configuration");
-+                }
 +                LOG(INFO) << "[Bucket] owner " << owner << " caps: logical "
-+                          << bucket_backend_config.max_total_size
-+                          << " physical "
-+                          << bucket_backend_config.max_physical_bytes
-+                          << " bucket target "
-+                          << bucket_backend_config.bucket_size_limit;
++                          << c.max_total_size << " physical "
++                          << c.max_physical_bytes << " bucket target "
++                          << c.bucket_size_limit;
 +            }
              return std::make_shared<BucketStorageBackend>(
                  config, bucket_backend_config);
@@ -2807,39 +2821,33 @@ index ebc5f7cb..543aff18 100644
      EXPECT_TRUE(cache.Take("new", t0 + std::chrono::seconds(11)).has_value());
  }
 diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
-index 177ce676..8d974c4c 100644
+index 177ce676..80e00f2c 100644
 --- a/mooncake-store/tests/storage_backend_test.cpp
 +++ b/mooncake-store/tests/storage_backend_test.cpp
-@@ -1334,6 +1334,117 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Overwrite) {
+@@ -1334,6 +1334,106 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Overwrite) {
  
  //-----------------------------------------------------------------------------
  
 +TEST_F(StorageBackendTest, OwnerReservationBoundsTheBucketTarget) {
-+    // A 2 MiB owner (default 256 MiB bucket target, FIFO) gets 64 distinct
-+    // 64 KiB pages, twice the reservation.
++    // NONE, 1 GiB owner, 128 MiB physical cap: the 256 MiB default target
++    // shrinks, so a first bucket (48 MiB pages) fits; offload stays on.
++    unsetenv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT"), unsetenv("MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES");
++    setenv("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY", "none", 1);
++    setenv("MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES", "134217728", 1);
 +    FileStorageConfig config;
 +    config.storage_filepath = data_path;
-+    config.owner_reservation_bytes = 2 << 20;
-+    auto backend = std::dynamic_pointer_cast<BucketStorageBackend>(
-+        CreateStorageBackend(config).value());
++    config.owner_reservation_bytes = 1LL << 30;
++    auto backend = std::dynamic_pointer_cast<BucketStorageBackend>(CreateStorageBackend(config).value());
++    unsetenv("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY"), unsetenv("MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES");
 +    ASSERT_TRUE(backend && backend->Init());
-+    std::string page(64 << 10, 'p');
++    std::string page(48 << 20, 'p');
 +    std::unordered_map<std::string, int64_t> sizes;
-+    for (int i = 0; i < 64; ++i) sizes.emplace("k" + std::to_string(i), 64 << 10);
++    for (int i = 0; i < 3; ++i) sizes.emplace("k" + std::to_string(i), page.size());
 +    std::vector<std::vector<std::string>> buckets;
-+    ASSERT_TRUE(backend->AllocateOffloadingBuckets(sizes, buckets, nullptr));
-+    ASSERT_FALSE(buckets.empty());
-+    for (const auto& keys : buckets) {
-+        std::unordered_map<std::string, std::vector<Slice>> batch;
-+        for (const auto& key : keys)
-+            batch.emplace(key, std::vector<Slice>{{page.data(), page.size()}});
-+        ASSERT_TRUE(backend->BatchOffload(batch, nullptr));
-+    }
-+    std::string loaded(page.size(), '\0');
-+    std::unordered_map<std::string, Slice> load_slices;
-+    load_slices.emplace(buckets.back().back(), Slice{loaded.data(), loaded.size()});
-+    ASSERT_TRUE(backend->BatchLoad(load_slices));
-+    EXPECT_EQ(loaded, page);
++    ASSERT_TRUE(backend->AllocateOffloadingBuckets(sizes, buckets, nullptr) && !buckets.empty());
++    std::unordered_map<std::string, std::vector<Slice>> batch;
++    for (const auto& key : buckets[0]) batch.emplace(key, std::vector<Slice>{{page.data(), page.size()}});
++    EXPECT_TRUE(backend->BatchOffload(batch, nullptr));
 +}
 +
 +TEST_F(StorageBackendTest, BucketCapsCountEveryWrite) {
@@ -2855,10 +2863,10 @@ index 177ce676..8d974c4c 100644
 +        bucket_config.disk_scan_cache_ms = 3600 * 1000;
 +        BucketStorageBackend backend(config, bucket_config);
 +        ASSERT_TRUE(backend.Init());
-+        std::string value(60 << 10, 'v');
-+        auto offload = [&](const std::string& key) {
++        std::string value(300 << 10, 'v');
++        auto offload = [&](const std::string& key, size_t n = 60 << 10) {
 +            std::unordered_map<std::string, std::vector<Slice>> batch;
-+            batch.emplace(key, std::vector<Slice>{{value.data(), value.size()}});
++            batch.emplace(key, std::vector<Slice>{{value.data(), n}});
 +            return backend.BatchOffload(batch, nullptr);
 +        };
 +        if (policy == BucketEvictionPolicy::NONE) {
@@ -2867,6 +2875,7 @@ index 177ce676..8d974c4c 100644
 +            auto refused = offload("k0");
 +            fs::rename(data_path + "_away", data_path);
 +            EXPECT_EQ(refused.error(), ErrorCode::FILE_WRITE_FAIL);
++            EXPECT_EQ(offload("big", 300 << 10).error(), ErrorCode::FILE_WRITE_FAIL);  // over the cap
 +        }
 +        int stored = 0;
 +        for (int i = 0; i < 8; ++i) {
@@ -2893,21 +2902,16 @@ index 177ce676..8d974c4c 100644
 +        StorageBackendAdaptor backend(config, file_per_key_config);
 +        ASSERT_TRUE(backend.Init());
 +        std::vector<std::string> reported;
-+        auto report = [&](const std::vector<std::string>& keys,
-+                          std::vector<StorageObjectMetadata>&) {
-+            reported = keys;
-+            return ErrorCode::OK;
-+        };
++        auto report = [&](const std::vector<std::string>& keys, std::vector<StorageObjectMetadata>&) {
++            return reported = keys, ErrorCode::OK; };
 +        if (!evict) ASSERT_TRUE(backend.ScanMeta(report));
 +        std::string value(24 << 10, 'v');
 +        auto offload = [&](std::vector<std::string> keys) {
 +            std::unordered_map<std::string, std::vector<Slice>> batch;
-+            for (const auto& key : keys)
-+                batch.emplace(key, std::vector<Slice>{{value.data(), value.size()}});
++            for (const auto& key : keys) batch.emplace(key, std::vector<Slice>{{value.data(), value.size()}});
 +            reported.clear();
 +            EXPECT_TRUE(backend.BatchOffload(batch, report));
-+            for (const auto& key : reported)
-+                EXPECT_TRUE(backend.IsExist(key).value_or(false)) << key;
++            for (const auto& key : reported) EXPECT_TRUE(backend.IsExist(key).value_or(false)) << key;
 +            return reported.size();
 +        };
 +        // Two keys fit; a rewrite of k0 reserves only its delta. Each later
@@ -2916,8 +2920,7 @@ index 177ce676..8d974c4c 100644
 +        EXPECT_EQ(offload({"k0"}), 1U);
 +        EXPECT_EQ(offload({"k2", "k3", "k4"}), evict ? 2U : 0U);
 +        uint64_t retained = 0;
-+        for (const auto& entry : fs::recursive_directory_iterator(
-+                 fs::path(data_path) / file_per_key_config.fsdir))
++        for (const auto& entry : fs::recursive_directory_iterator(fs::path(data_path) / file_per_key_config.fsdir))
 +            if (entry.is_regular_file()) retained += entry.file_size();
 +        EXPECT_LE(retained, uint64_t{64} << 10) << evict;
 +    }
@@ -2928,7 +2931,7 @@ index 177ce676..8d974c4c 100644
  TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_SizeMismatch) {
      FileStorageConfig config;
      config.storage_filepath = data_path;
-@@ -4878,6 +4989,33 @@ TEST_F(StorageBackendTest,
+@@ -4878,6 +4978,31 @@ TEST_F(StorageBackendTest,
                std::make_optional(value_b));
  }
  
@@ -2944,10 +2947,8 @@ index 177ce676..8d974c4c 100644
 +        auto batch = MakeSingleKeyBatch("key_a", std::string(1000, 'a'), buffers);
 +        ASSERT_TRUE(backend.BatchOffload(batch, nullptr));
 +    }
-+    auto read = [&](const char* name) {
-+        std::ifstream in(data_path + name, std::ios::binary);
-+        return std::string(std::istreambuf_iterator<char>(in), {});
-+    };
++    auto read = [&](const char* name) { std::ifstream in(data_path + name, std::ios::binary);
++        return std::string(std::istreambuf_iterator<char>(in), {}); };
 +    const std::string data = read("/kv_cache.data");
 +    std::string meta = read("/kv_cache.meta");
 +    ASSERT_EQ(meta.substr(0, 2), std::string("\x08\x04"));  // version 4
