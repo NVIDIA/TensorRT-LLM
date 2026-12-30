@@ -267,9 +267,10 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   member and node, default 3600 seconds; `env` adds variables. The test must be in the tree
   before launch (preflight reads its file, class and function); it passes when every test it
   selects passed, and a skip fails it.
-- **Drafting floors.** A unit's `accuracy.acceptance` entry holds its own drafter; a later
-  unit that runs the same drafter (`features: [mtp, multimodal]`) is held to the entry of the
-  speculator it builds on unless it has its own, then to `default`.
+- **Drafting floors.** Use the unit's floor, then its drafter's floor, then `default`.
+  A workload override alone does not replace the floor. For example, with `features: [mtp, multimodal]`,
+  changing only `multimodal.min_draft_iterations` under `accuracy.acceptance` keeps the MTP floor.
+  If the workload changes, check the inherited reference. Set a unit-specific floor if it no longer applies.
 - **Anchors.** Each unit's anchor is a row of its benchmark's references file
   (`tests/integration/defs/accuracy/references/<dataset>.yaml`, `reference_yaml`) under
   `accuracy.model_key`, which the spec states (`org/model`; the checkpoint path's last two
