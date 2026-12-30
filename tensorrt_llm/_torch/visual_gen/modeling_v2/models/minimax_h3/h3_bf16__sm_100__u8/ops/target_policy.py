@@ -27,9 +27,9 @@ class H3TargetPolicy:
     """Deployment-specific config paths, defaults, and tuning knobs for one H3 target."""
 
     name: str = "default"
-    seg1_lut_v9_path: Path | None = None
+    seg1_lut_path: Path | None = None
     cublaslt_pin_config_path: Path | None = None
-    default_seg1_lut_v9: bool = False
+    default_seg1_lut: bool = False
     default_cublaslt_pin_down: bool = False
     default_cublaslt_pin_out: bool = False
     default_vae_d64_fa4_clc: bool = False
@@ -45,7 +45,7 @@ class H3TargetPolicy:
     default_fmha_delegation: bool = False
     default_fmha_delegation_ce_heads: int = 0
     default_r5_ragged_p2p_deleg: bool = False
-    default_r5_pre_opt: bool = False
+    default_pre_denoise_opt: bool = False
     vae_d64_fa4_clc_ex2_emu_freq: int = 16
     vae_d64_fa4_clc_ex2_emu_start_frg: int = 1
     vae_d64_fa4_clc_s0_s1_barrier: bool = False

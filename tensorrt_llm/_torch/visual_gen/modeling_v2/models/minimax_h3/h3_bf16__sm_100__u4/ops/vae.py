@@ -60,14 +60,14 @@ from ..kernels.vae_rmsnorm_cute import (
     vae_unpatchify_fp16_cute,
     warmup_vae_rmsnorm_cute,
 )
-from ..kernels.vae_sdpa_kf_d64_cute import (
+from ..kernels.vae_sdpa_d64_cute import (
     KF_VAE_SDPA_HEAD_DIM,
     KF_VAE_SDPA_HEADS,
     KF_VAE_SDPA_MAX_SEQ_LEN,
-    cleanup_vae_sdpa_kf_caches,
-    vae_sdpa_kf_available,
-    vae_sdpa_kf_d64_cute,
-    warmup_vae_sdpa_kf_d64,
+    cleanup_vae_sdpa_d64_caches,
+    vae_sdpa_d64_available,
+    vae_sdpa_d64_cute,
+    warmup_vae_sdpa_d64,
 )
 from ..kernels.vae_swiglu_cute import (
     VAE_SWIGLU_I_DIM,
@@ -734,9 +734,9 @@ def vae_rmsnorm_mode_name() -> str:
 
 
 def vae_attention_backend_name() -> str:
-    """Return the active Video VAE D=64 attention backend (``kf_d64_cute`` default, ``fa4`` fallback)."""
-    if vae_sdpa_kf_available():
-        return "kf_d64_cute"
+    """Return the active Video VAE D=64 attention backend (``d64_cute`` default, ``fa4`` fallback)."""
+    if vae_sdpa_d64_available():
+        return "d64_cute"
     if vae_attention_available(backend="fa4"):
         return "fa4"
     return _fa4_vae_attention_backend_name()
@@ -744,11 +744,11 @@ def vae_attention_backend_name() -> str:
 
 def cleanup_vae_attention_caches() -> None:
     """Release cached Video VAE attention state across CuTe-DSL and FlashAttention-4 backends."""
-    cleanup_vae_sdpa_kf_caches()
+    cleanup_vae_sdpa_d64_caches()
     _cleanup_fa4_vae_attention_caches()
 
 
-class H3VaeAttentionKfD64(OpWrapper):
+class H3VaeAttentionD64Cute(OpWrapper):
     """Lossless FP16 SM100 CuTe-DSL Video VAE D=64 NHD self-attention (CUDA-graph safe)."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -774,7 +774,7 @@ class H3VaeAttentionKfD64(OpWrapper):
     )
 
     def available(self) -> bool:
-        return vae_sdpa_kf_available()
+        return vae_sdpa_d64_available()
 
     def can_use(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
         """Check SM100+ CuTe-DSL Video VAE D=64 attention preconditions."""
@@ -807,10 +807,10 @@ class H3VaeAttentionKfD64(OpWrapper):
         seq: int = VAE_QKV_SEQ_LEN,
     ) -> None:
         """Pre-compile the CuTe executable for ``(batch, seq)`` outside CUDA graph capture."""
-        warmup_vae_sdpa_kf_d64(device, batch, seq)
+        warmup_vae_sdpa_d64(device, batch, seq)
 
     def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        return vae_sdpa_kf_d64_cute(q, k, v)
+        return vae_sdpa_d64_cute(q, k, v)
 
     def reference(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         out = F.scaled_dot_product_attention(
@@ -870,8 +870,8 @@ class H3VaeAttention(OpWrapper):
     ) -> None:
         """Pre-compile the active Video VAE attention kernel outside CUDA graph capture."""
         selected = self._resolve_backend(backend)
-        if selected == "kf_d64_cute" or (selected is None and vae_sdpa_kf_available()):
-            h3_vae_attention_kf_d64.warmup(device, batch, seq)
+        if selected == "d64_cute" or (selected is None and vae_sdpa_d64_available()):
+            h3_vae_attention_d64_cute.warmup(device, batch, seq)
 
     def can_use(
         self,
@@ -882,9 +882,9 @@ class H3VaeAttention(OpWrapper):
         backend: str | None = None,
     ) -> bool:
         selected = self._resolve_backend(backend)
-        if selected == "kf_d64_cute":
-            return h3_vae_attention_kf_d64.can_use(q, k, v)
-        if selected is None and h3_vae_attention_kf_d64.can_use(q, k, v):
+        if selected == "d64_cute":
+            return h3_vae_attention_d64_cute.can_use(q, k, v)
+        if selected is None and h3_vae_attention_d64_cute.can_use(q, k, v):
             return True
         if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
             return False
@@ -912,14 +912,14 @@ class H3VaeAttention(OpWrapper):
         backend: str | None = None,
     ) -> torch.Tensor:
         selected = _resolve_vae_attention_backend(backend)
-        if selected == "kf_d64_cute":
-            if h3_vae_attention_kf_d64.can_use(q, k, v):
-                return h3_vae_attention_kf_d64(q, k, v)
+        if selected == "d64_cute":
+            if h3_vae_attention_d64_cute.can_use(q, k, v):
+                return h3_vae_attention_d64_cute(q, k, v)
             raise ValueError(
                 "MiniMax-H3 CuTe-DSL Video VAE D=64 attention is unavailable for these inputs."
             )
-        if selected is None and h3_vae_attention_kf_d64.can_use(q, k, v):
-            return h3_vae_attention_kf_d64(q, k, v)
+        if selected is None and h3_vae_attention_d64_cute.can_use(q, k, v):
+            return h3_vae_attention_d64_cute(q, k, v)
         fa4_target = "fa4" if selected is None else selected
         return apply_vae_attention_fp16(q, k, v, backend=fa4_target)
 
@@ -1469,7 +1469,7 @@ h3_vae_gate_up_swiglu = H3VaeGateUpSwiGLU()
 h3_vae_stitch_boxes = H3VaeStitchBoxes()
 h3_vae_stitch_boxes_to_uint8 = H3VaeStitchBoxesToUint8()
 h3_vae_video_to_uint8 = H3VaeVideoToUint8()
-h3_vae_attention_kf_d64 = H3VaeAttentionKfD64()
+h3_vae_attention_d64_cute = H3VaeAttentionD64Cute()
 h3_vae_attention = H3VaeAttention()
 h3_audio_activation1d_snake_beta = H3AudioActivation1dSnakeBeta()
 
@@ -1507,7 +1507,7 @@ def get_vae_after_first_block_callback() -> Callable[[], None] | None:
 __all__ = [
     "H3AudioActivation1dSnakeBeta",
     "H3VaeAttention",
-    "H3VaeAttentionKfD64",
+    "H3VaeAttentionD64Cute",
     "H3VaeGateUpSwiGLU",
     "H3VaePrologueCatRmsNorm",
     "H3VaeQkNormRope",
@@ -1524,7 +1524,7 @@ __all__ = [
     "H3VaeVideoToUint8",
     "h3_audio_activation1d_snake_beta",
     "h3_vae_attention",
-    "h3_vae_attention_kf_d64",
+    "h3_vae_attention_d64_cute",
     "h3_vae_gate_up_swiglu",
     "h3_vae_prologue_cat_rmsnorm",
     "h3_vae_qk_norm_rope",

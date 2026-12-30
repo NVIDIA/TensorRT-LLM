@@ -433,7 +433,7 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
         vae_qkv_qk_rope_cute as u4_vae_qkv_k,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
-        vae_sdpa_kf_d64_cute as u4_vae_kf_k,
+        vae_sdpa_d64_cute as u4_vae_d64_k,
     )
 
     st_u4 = U4RuntimeState()
@@ -466,16 +466,16 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
         torch.testing.assert_close(x1_o, x1_r, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(m_o, m_r, atol=2e-2, rtol=2e-2)
 
-        assert vae.h3_vae_attention_kf_d64.can_use(aq, ak, av)
-        u4_vae_kf_k._KF_VAE_SDPA_COMPILED.clear()
-        vae.h3_vae_attention_kf_d64.is_valid(aq, ak, av)
+        assert vae.h3_vae_attention_d64_cute.can_use(aq, ak, av)
+        u4_vae_d64_k._VAE_SDPA_D64_COMPILED.clear()
+        vae.h3_vae_attention_d64_cute.is_valid(aq, ak, av)
         torch.testing.assert_close(
-            vae.h3_vae_attention_kf_d64(aq, ak, av),
-            vae.h3_vae_attention_kf_d64.reference(aq, ak, av),
+            vae.h3_vae_attention_d64_cute(aq, ak, av),
+            vae.h3_vae_attention_d64_cute.reference(aq, ak, av),
             atol=2e-2,
             rtol=2e-2,
         )
-        assert len(u4_vae_kf_k._KF_VAE_SDPA_COMPILED) > 0
+        assert len(u4_vae_d64_k._VAE_SDPA_D64_COMPILED) > 0
 
         vqx = (
             torch.randn(

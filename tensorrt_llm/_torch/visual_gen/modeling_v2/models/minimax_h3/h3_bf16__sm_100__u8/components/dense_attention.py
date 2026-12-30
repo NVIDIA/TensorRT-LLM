@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover
 
 from ...components.attention_adapters import PADDED_ATTENTION, key_padding
 from ...ops.sdpa import h3_flashinfer_cute_dsl_sdpa
-from ..kernels.r5_bookend_ops import r5_pre_refiner_fast_sdpa_enabled, r5_pre_refiner_sdpa_max_seq
+from ..kernels.bookend_ops import pre_refiner_fast_sdpa_enabled, pre_refiner_sdpa_max_seq
 from ..ops.dit_attn_cute import can_dispatch as can_dispatch_dit_attn_cute
 from ..ops.dit_attn_cute import minimax_h3_v2_dit_attn_cute, pr24441_2cta_attn_enabled
 
@@ -48,11 +48,9 @@ def _no_cudnn_sdpa_max_seq() -> int:
     return _DEFAULT_NO_CUDNN_SDPA_MAX_SEQ
 
 
-def _should_use_r5_short_sdpa(seq_len: int, use_no_cudnn: bool) -> bool:
+def _should_use_short_sdpa(seq_len: int, use_no_cudnn: bool) -> bool:
     return (
-        use_no_cudnn
-        and r5_pre_refiner_fast_sdpa_enabled()
-        and seq_len <= r5_pre_refiner_sdpa_max_seq()
+        use_no_cudnn and pre_refiner_fast_sdpa_enabled() and seq_len <= pre_refiner_sdpa_max_seq()
     )
 
 
@@ -312,7 +310,7 @@ class H3DenseAttention:
                     qt = q[:, :valid_seq_len, :, :]
                     kt = k[:, :valid_seq_len, :, :]
                     vt = v[:, :valid_seq_len, :, :]
-                    if _should_use_r5_short_sdpa(valid_seq_len, use_no_cudnn):
+                    if _should_use_short_sdpa(valid_seq_len, use_no_cudnn):
                         return no_jit_dense_sdpa(qt, kt, vt, self.scale)
                     pr_out = self._maybe_pr24441_dense(qt, kt, vt)
                     if pr_out is not None:
@@ -336,7 +334,7 @@ class H3DenseAttention:
                     qt = q[:, :valid_seq_len, :, :]
                     kt = k[:, :valid_seq_len, :, :]
                     vt = v[:, :valid_seq_len, :, :]
-                    if _should_use_r5_short_sdpa(valid_seq_len, use_no_cudnn):
+                    if _should_use_short_sdpa(valid_seq_len, use_no_cudnn):
                         out = no_jit_dense_sdpa(qt, kt, vt, self.scale)
                     else:
                         pr_out = self._maybe_pr24441_dense(qt, kt, vt)
@@ -357,7 +355,7 @@ class H3DenseAttention:
                                 scale=self.scale,
                             ).transpose(1, 2)
                     return F.pad(out, (0, 0, 0, 0, 0, seq_len - valid_seq_len))
-            if _should_use_r5_short_sdpa(int(q.shape[1]), use_no_cudnn):
+            if _should_use_short_sdpa(int(q.shape[1]), use_no_cudnn):
                 return no_jit_dense_sdpa(q, k, v, self.scale)
             pr_out = self._maybe_pr24441_dense(q, k, v)
             if pr_out is not None:

@@ -115,11 +115,6 @@ def resolve_vae_post_profile_defaults() -> tuple[str, str]:
     return ("adaptive", "0")
 
 
-def resolve_effective_tile_split_env() -> str:
-    """Return deployed tile split policy (``"adaptive"``)."""
-    return "adaptive"
-
-
 def is_adaptive_tile_split_spec(raw: str | None = None) -> bool:
     """Return True when the active tile split policy uses binning-aware adaptive rebalancing."""
     spec = ("adaptive" if raw is None else raw).strip().lower()

@@ -1,23 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tunable cuBLASLt tactic registration & R3 CuTe-DSL projection mode selector for MiniMax-H3.
+"""Tunable cuBLASLt tactic registration for the SM100 u4 MiniMax-H3 projections.
 
-R3 upgrades over ``comb_v12`` (Wave-4 GB200 ``perfkit.power`` steady-state verified):
-1. **Wave-4 ``to_out`` default (unpinned for ``M <= 9216`` ONLY, stock for ``M > 9216``):**
-   - Wave-4 ABBA on GB200 proved ``r3_unpinned`` wins ``-1.41%`` latency (``-7.35 us``) and
-     ``-1.65%`` energy at ``M=9216`` while staying neutral (within ``+-0.14%``) at
-     ``M=9472/9728/9984``.
-   - Therefore R3 defaults ``to_out`` to unpinned (``None``) for ``M <= 9216`` ONLY and
-     retains exact ``comb_v12`` stock tactics (``tile_210`` for ``9216 < M <= 12288``,
-     ``tile_511`` for ``M > 12288``). Explicit ``unpinned``, ``m_aware``, ``stock``, and all
-     verified SM100 ``id_66`` tile aliases are registered for ``to_out``.
-   - ``ffn_down`` (``N=5376, K=14336``) retains the ``comb_v12`` M-aware wave-efficiency
-     m-aware selector by default.
-2. **CuTe-DSL fused Projection + Gated-Residual + AdaLN selector (OFF by default):**
-   - Wave-4 ABBA measured ``+1.4%..+13.7%`` regression vs cuBLASLt + CuTe AdaLN across all
-     shapes.
-   - All hot-path mode checks are cached at import time (zero ``os.environ`` reads inside
-     ``torch.compile(fullgraph=True)`` traced regions).
+Defaults ``to_out`` to unpinned cuBLASLt for ``M <= 9216`` and M-aware stock tactics above,
+and registers the M-aware wave-efficiency tactic selector for ``ffn_down``.
 """
 
 from __future__ import annotations
@@ -75,7 +61,6 @@ H3_GEMM_TACTIC_TILE_511 = (
     "Gemm_Cublaslt_id_66_tile_511_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3"
 )
 
-# Preserve all comb_v12 exported aliases verbatim.
 H3_TO_OUT_TACTIC_TILE_210 = H3_GEMM_TACTIC_TILE_210
 H3_TO_OUT_TACTIC_TILE_511 = H3_GEMM_TACTIC_TILE_511
 H3_TO_OUT_TACTIC_TILE_32 = H3_GEMM_TACTIC_TILE_32

@@ -329,7 +329,7 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     u8_r = vae.h3_vae_pixel_to_uint8.reference(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1
 
-    # 4. DiT FFN SwiGLU, GEMM+Gated-Residual W5, and Video VAE FFN W6
+    # 4. DiT FFN SwiGLU, GEMM+Gated-Residual persistent, and Video VAE FFN CuTe
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
         ffn_swiglu_cute as ffn_mod,
     )
@@ -337,10 +337,10 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
         gemm_gated_res_cute as ggr_cute_mod,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
-        gemm_gated_res_w5 as w5_mod,
+        gemm_gated_res_persistent as persistent_mod,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
-        vae_ffn_w6 as vffn_mod,
+        vae_ffn_cute as vffn_mod,
     )
 
     assert ffn_mod.ffn_swiglu_cute_available()
@@ -356,20 +356,20 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     fr = (torch.nn.functional.silu(f_g) * f_u).to(torch.bfloat16)
     torch.testing.assert_close(ffn_out, fr, atol=4e-2, rtol=4e-2)
 
-    assert w5_mod.gemm_gated_res_w5_available(dev)
-    w5_mod._COMPILED_W5.clear()
-    for k_dim in (w5_mod.TO_OUT_K_DIM, w5_mod.DOWN_PROJ_K_DIM):
+    assert persistent_mod.gemm_gated_res_persistent_available(dev)
+    persistent_mod._COMPILED_PERSISTENT.clear()
+    for k_dim in (persistent_mod.TO_OUT_K_DIM, persistent_mod.DOWN_PROJ_K_DIM):
         gx = torch.randn(256, k_dim, device=dev, dtype=torch.bfloat16) * 0.1
-        gw = torch.randn(w5_mod.N_DIM, k_dim, device=dev, dtype=torch.bfloat16) * 0.02
-        gres = torch.randn(256, w5_mod.N_DIM, device=dev, dtype=torch.bfloat16) * 0.1
-        ggate = torch.randn(2, w5_mod.N_DIM, device=dev, dtype=torch.bfloat16) * 0.1
+        gw = torch.randn(persistent_mod.N_DIM, k_dim, device=dev, dtype=torch.bfloat16) * 0.02
+        gres = torch.randn(256, persistent_mod.N_DIM, device=dev, dtype=torch.bfloat16) * 0.1
+        ggate = torch.randn(2, persistent_mod.N_DIM, device=dev, dtype=torch.bfloat16) * 0.1
         gidx = torch.zeros(256, device=dev, dtype=torch.int32)
-        go = w5_mod.h3_gemm_gated_res_w5(gx, gw, gres, ggate, gidx)
+        go = persistent_mod.h3_gemm_gated_res_persistent(gx, gw, gres, ggate, gidx)
         gr = (
             gres.float() + ggate[gidx].float() * torch.nn.functional.linear(gx.float(), gw.float())
         ).to(torch.bfloat16)
         torch.testing.assert_close(go, gr, atol=4e-2, rtol=4e-2)
-    assert len(w5_mod._COMPILED_W5) > 0
+    assert len(persistent_mod._COMPILED_PERSISTENT) > 0
 
     # 4b. DiT down_proj GEMM+Gated-Residual CuTe (K=14336)
     assert ggr_cute_mod.gemm_gated_res_cute_available()
@@ -388,7 +388,7 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     ).to(torch.bfloat16)
     torch.testing.assert_close(do_c, dr_c, atol=4e-2, rtol=4e-2)
 
-    assert vffn_mod.vae_ffn_w6_available()
+    assert vffn_mod.vae_ffn_cute_available()
     vffn_mod._compiled.clear()
     vfx = torch.randn(1, 256, vffn_mod.VAE_FFN_K_DIM, device=dev, dtype=torch.float16) * 0.1
     vfw = (
@@ -396,7 +396,7 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
         * 0.02
     )
     vfb = torch.randn(vffn_mod.VAE_FFN_N_DIM, device=dev, dtype=torch.float16) * 0.01
-    vfo = vffn_mod.apply_vae_ffn_w6(vfx, vfw, vfb, gate_first=False)
+    vfo = vffn_mod.apply_vae_ffn_cute(vfx, vfw, vfb, gate_first=False)
     assert len(vffn_mod._compiled) > 0
     vf_lin = torch.nn.functional.linear(vfx.float(), vfw.float(), vfb.float())
     vf_u, vf_g = vf_lin.chunk(2, dim=-1)

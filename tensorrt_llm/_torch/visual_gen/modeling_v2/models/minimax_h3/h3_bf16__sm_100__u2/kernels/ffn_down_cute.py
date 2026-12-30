@@ -6,10 +6,10 @@
 """SM100 Blackwell ``cluster=(2, 1)`` CuTe-DSL GEMM kernels for MiniMax-H3 V2.
 
 Provides symbolic-``M`` persistent 2-CTA ``tcgen05`` BF16 GEMM kernels for:
-  - ``ffn_down`` Mode 0 (``c21_192x2_g1_gn7_ac``, ``K=14336, N=5376``),
+  - ``ffn_down`` Mode 0 (``sm100_192x2_g1_gn7_ac``, ``K=14336, N=5376``),
     enabled on SM100 for ``h3_bf16__sm_100__u2``.
-  - Two-source full-K ``to_out`` (``LinearGemmTwoSourceMode0C21Sm100`` and
-    local-first 3-slab ``LinearGemmTwoSourceLocalFirstC21Sm100``, ``K=7168, N=5376``).
+  - Two-source full-K ``to_out`` (``LinearGemmTwoSourceMode0Sm100`` and
+    local-first 3-slab ``LinearGemmTwoSourceLocalFirstSm100``, ``K=7168, N=5376``).
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ except ImportError:
 
 
 @dataclass(frozen=True)
-class GemmConfigC21:
+class CuteGemmConfig:
     """Compile-time configuration for SM100 ``cluster=(2, 1)`` 2-CTA ``tcgen05`` GEMM."""
 
     name: str
@@ -97,9 +97,9 @@ class GemmConfigC21:
 
 
 # Verified SM100 GB200 configs (N = 5376 exact factorizations).
-C21_CONFIGS: dict[str, GemmConfigC21] = {
-    "c21_192x2_g1_gn7_ac": GemmConfigC21(
-        name="c21_192x2_g1_gn7_ac",
+CUTE_GEMM_CONFIGS: dict[str, CuteGemmConfig] = {
+    "sm100_192x2_g1_gn7_ac": CuteGemmConfig(
+        name="sm100_192x2_g1_gn7_ac",
         mma_n=192,
         cluster_shape_mn=(2, 1),
         nsub=2,
@@ -113,8 +113,8 @@ C21_CONFIGS: dict[str, GemmConfigC21] = {
     ),
 }
 
-DEFAULT_FFN_DOWN_C21_CONFIG = C21_CONFIGS["c21_192x2_g1_gn7_ac"]
-DEFAULT_TO_OUT_C21_CONFIG = C21_CONFIGS["c21_192x2_g1_gn7_ac"]
+DEFAULT_FFN_DOWN_CUTE_CONFIG = CUTE_GEMM_CONFIGS["sm100_192x2_g1_gn7_ac"]
+DEFAULT_TO_OUT_CUTE_CONFIG = CUTE_GEMM_CONFIGS["sm100_192x2_g1_gn7_ac"]
 
 
 def cute_dsl_available() -> bool:
@@ -126,24 +126,24 @@ def cute_dsl_available() -> bool:
     return tuple(torch.cuda.get_device_capability()) in ((10, 0), (10, 3))
 
 
-def ffn_down_c21_enabled() -> bool:
+def ffn_down_cute_enabled() -> bool:
     """Return True (deployed SM100 u2 ``ffn_down`` cluster=(2,1) kernel)."""
     return True
 
 
-def to_out_c21_enabled() -> bool:
+def to_out_cute_enabled() -> bool:
     """Return True (deployed SM100 u2 ``to_out`` cluster=(2,1) kernel)."""
     return True
 
 
-def ffn_down_c21_cute_available() -> bool:
+def ffn_down_cute_available() -> bool:
     """Return True when ``ffn_down`` ``cluster=(2, 1)`` CuTe-DSL path is usable."""
-    return ffn_down_c21_enabled() and cute_dsl_available()
+    return ffn_down_cute_enabled() and cute_dsl_available()
 
 
-def to_out_c21_cute_available() -> bool:
+def to_out_cute_available() -> bool:
     """Return True when ``to_out`` ``cluster=(2, 1)`` CuTe-DSL path is usable."""
-    return to_out_c21_enabled() and cute_dsl_available()
+    return to_out_cute_enabled() and cute_dsl_available()
 
 
 def to_out_fullk_lf3_enabled() -> bool:
@@ -153,10 +153,10 @@ def to_out_fullk_lf3_enabled() -> bool:
 
 def to_out_fullk_lf3_cute_available() -> bool:
     """Return True when unified local-first 3-slab FullK CuTe-DSL path is usable."""
-    return to_out_c21_cute_available() and to_out_fullk_lf3_enabled()
+    return to_out_cute_available() and to_out_fullk_lf3_enabled()
 
 
-def ffn_down_c21_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
+def ffn_down_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
     """Return True for unquantized MiniMax-H3 ``ffn_down`` BF16 shape ``(5376, 14336)``."""
     return (
         len(weight_shape) == 2
@@ -166,7 +166,7 @@ def ffn_down_c21_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bo
     )
 
 
-def to_out_c21_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
+def to_out_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> bool:
     """Return True for MiniMax-H3 ``to_out`` c1/c2/full shapes (``K in {3456, 3584, 3712, 7168}``)."""
     return (
         len(weight_shape) == 2
@@ -196,10 +196,10 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
     # ------------------------------------------------------------------
     # SM100 native cluster=(2, 1) 2-CTA persistent tcgen05 GEMM
     # ------------------------------------------------------------------
-    class LinearGemmC21Sm100:
+    class LinearGemmSm100:
         """SM100 native ``cluster=(2, 1)`` 2-CTA ``tcgen05`` BF16 GEMM (Mode 0 pure)."""
 
-        def __init__(self, k_dim: int, n_dim: int, cfg: GemmConfigC21):
+        def __init__(self, k_dim: int, n_dim: int, cfg: CuteGemmConfig):
             self.K = int(k_dim)
             self.N = int(n_dim)
             self.cfg = cfg
@@ -1192,16 +1192,16 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
                 S_rows,
             )
 
-    LinearGemmC21Sm100.gemm_mode0_kernel.set_name_prefix(
-        LinearGemmC21Sm100.__name__,
+    LinearGemmSm100.gemm_mode0_kernel.set_name_prefix(
+        LinearGemmSm100.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
 
-    class LinearGemmTwoSourceMode0C21Sm100(LinearGemmC21Sm100):
+    class LinearGemmTwoSourceMode0Sm100(LinearGemmSm100):
         """Two-source full-K Mode 0: ``D = [x0, x1] @ W^T`` via SM100 ``cluster=(2, 1)``."""
 
-        def __init__(self, k0_dim: int, k1_dim: int, n_dim: int, cfg: GemmConfigC21):
+        def __init__(self, k0_dim: int, k1_dim: int, n_dim: int, cfg: CuteGemmConfig):
             self.K0 = int(k0_dim)
             self.K1 = int(k1_dim)
             assert self.K0 > 0 and self.K1 > 0
@@ -1303,13 +1303,13 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
                 mA1_mkl=mA1_mkl,
             )
 
-    LinearGemmTwoSourceMode0C21Sm100.gemm_ts_mode0_kernel.set_name_prefix(
-        LinearGemmTwoSourceMode0C21Sm100.__name__,
+    LinearGemmTwoSourceMode0Sm100.gemm_ts_mode0_kernel.set_name_prefix(
+        LinearGemmTwoSourceMode0Sm100.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
 
-    class LinearGemmTwoSourceLocalFirstC21Sm100(LinearGemmC21Sm100):
+    class LinearGemmTwoSourceLocalFirstSm100(LinearGemmSm100):
         """Unified single-launch two-source FullK Mode-0 GEMM with local-first K-loop.
 
         Always binds ``mXLocal`` as source 0 (``K0 = local_h * 128``) and ``mXPeer`` as
@@ -1325,7 +1325,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
             k0_dim: int,
             k1_dim: int,
             n_dim: int,
-            cfg: GemmConfigC21,
+            cfg: CuteGemmConfig,
             *,
             local_is_first: bool = True,
         ):
@@ -1777,7 +1777,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
                     )
                 ab_producer.tail()
 
-            # MMA warp (identical to deployed LinearGemmC21Sm100)
+            # MMA warp (identical to deployed LinearGemmSm100)
             if warp_idx == self.mma_warp_id:
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -2112,8 +2112,8 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
-    LinearGemmTwoSourceLocalFirstC21Sm100.gemm_ts_local_first_kernel.set_name_prefix(
-        LinearGemmTwoSourceLocalFirstC21Sm100.__name__,
+    LinearGemmTwoSourceLocalFirstSm100.gemm_ts_local_first_kernel.set_name_prefix(
+        LinearGemmTwoSourceLocalFirstSm100.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
@@ -2144,13 +2144,13 @@ def _ensure_aligned_2d(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
-def _get_compiled_mode0(device_idx: int, k_dim: int, n_dim: int, cfg: GemmConfigC21):
+def _get_compiled_mode0(device_idx: int, k_dim: int, n_dim: int, cfg: CuteGemmConfig):
     key = (int(device_idx), int(k_dim), int(n_dim), cfg.cache_key())
     fn = _compiled_mode0.get(key)
     if fn is None:
         assert _CUTE_DSL_AVAILABLE, "CUTLASS CuTe-DSL is unavailable."
         with torch.cuda.device(device_idx):
-            gemm = LinearGemmC21Sm100(k_dim, n_dim, cfg)
+            gemm = LinearGemmSm100(k_dim, n_dim, cfg)
             hw = utils.HardwareInfo()
             max_active_clusters = hw.get_max_active_clusters(
                 gemm.cluster_shape_mn[0] * gemm.cluster_shape_mn[1]
@@ -2182,12 +2182,12 @@ def _get_compiled_mode0(device_idx: int, k_dim: int, n_dim: int, cfg: GemmConfig
 # Direct execution helpers + startup precompilation
 # ----------------------------------------------------------------------
 @torch.no_grad()
-def gemm_c21_mode0(
+def gemm_cute_mode0(
     x: torch.Tensor,
     weight: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
-    cfg_name: str = "c21_192x2_g1_gn7_ac",
+    cfg_name: str = "sm100_192x2_g1_gn7_ac",
 ) -> torch.Tensor:
     """Mode 0: Pure BF16 GEMM ``D = x @ weight^T`` via SM100 ``cluster=(2, 1)`` CuTe-DSL."""
     x_c = _ensure_aligned_2d(x)
@@ -2198,14 +2198,14 @@ def gemm_c21_mode0(
         out = torch.empty((M, N), dtype=torch.bfloat16, device=x_c.device)
     if M == 0:
         return out
-    cfg = C21_CONFIGS[cfg_name]
+    cfg = CUTE_GEMM_CONFIGS[cfg_name]
     fn = _get_compiled_mode0(x_c.device.index, K, N, cfg)
     with torch.cuda.device(x_c.device):
         fn(x_c, w_c, out)
     return out
 
 
-def precompile_w5_c21_kernels(
+def precompile_ffn_down_kernels(
     device: int | torch.device | None = None,
     *,
     include_ffn_down: bool = True,
@@ -2215,7 +2215,7 @@ def precompile_w5_c21_kernels(
     """Precompile symbolic-``M`` SM100 ``cluster=(2, 1)`` kernels at startup (zero cold recompile).
 
     Compiles:
-      - ``ffn_down`` Mode 0 (``K=14336, N=5376, c21_192x2_g1_gn7_ac``)
+      - ``ffn_down`` Mode 0 (``K=14336, N=5376, sm100_192x2_g1_gn7_ac``)
       - Two-source local-first ``to_out`` (``K0=3584, K1=3584, N=5376``) and slab-signal sync kernels
     """
     del eps
@@ -2228,9 +2228,9 @@ def precompile_w5_c21_kernels(
     else:
         dev_idx = int(device)
 
-    if include_ffn_down and ffn_down_c21_enabled():
-        _get_compiled_mode0(dev_idx, H3_FFN_INTER_DIM, H3_HIDDEN_DIM, DEFAULT_FFN_DOWN_C21_CONFIG)
-    if include_to_out and to_out_c21_enabled():
+    if include_ffn_down and ffn_down_cute_enabled():
+        _get_compiled_mode0(dev_idx, H3_FFN_INTER_DIM, H3_HIDDEN_DIM, DEFAULT_FFN_DOWN_CUTE_CONFIG)
+    if include_to_out and to_out_cute_enabled():
         if to_out_fullk_lf3_enabled():
             for local_is_first in (True, False):
                 _get_compiled_ts_local_first(
@@ -2239,7 +2239,7 @@ def precompile_w5_c21_kernels(
                     3584,
                     H3_HIDDEN_DIM,
                     local_is_first,
-                    DEFAULT_TO_OUT_C21_CONFIG,
+                    DEFAULT_TO_OUT_CUTE_CONFIG,
                 )
         try:
             from .u2_comm_sync_cute import precompile_u2_comm_sync_kernels
@@ -2254,12 +2254,12 @@ def precompile_w5_c21_kernels(
 # Opaque torch.compile(fullgraph=True) + CUDA-graph-safe custom ops
 # ----------------------------------------------------------------------
 @torch.library.custom_op(
-    "trtllm::minimax_h3_v2_ffn_down_c21_cute_u2",
+    "trtllm::minimax_h3_v2_ffn_down_cute_u2",
     mutates_args=(),
     device_types="cuda",
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
-def ffn_down_c21_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def ffn_down_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Opaque custom op for H3 BF16 ``ffn_down`` via SM100 ``cluster=(2, 1)`` CuTe-DSL."""
     if x.ndim != 2 or weight.ndim != 2 or weight.shape[1] != x.shape[1]:
         raise ValueError(
@@ -2268,32 +2268,32 @@ def ffn_down_c21_cute(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if x.shape[0] == 0:
         return torch.empty((0, weight.shape[0]), dtype=x.dtype, device=x.device)
     if (
-        ffn_down_c21_cute_available()
+        ffn_down_cute_available()
         and x.is_cuda
         and weight.is_cuda
         and weight.device == x.device
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
-        and ffn_down_c21_shape_ok(weight.shape, x.shape[1])
+        and ffn_down_cute_shape_ok(weight.shape, x.shape[1])
     ):
-        return gemm_c21_mode0(x, weight, cfg_name=DEFAULT_FFN_DOWN_C21_CONFIG.name)
+        return gemm_cute_mode0(x, weight, cfg_name=DEFAULT_FFN_DOWN_CUTE_CONFIG.name)
     return F.linear(x, weight)
 
 
-@ffn_down_c21_cute.register_fake
+@ffn_down_cute.register_fake
 def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.empty((x.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
 
 
 def _get_compiled_ts_mode0(
-    device_idx: int, k0_dim: int, k1_dim: int, n_dim: int, cfg: GemmConfigC21
+    device_idx: int, k0_dim: int, k1_dim: int, n_dim: int, cfg: CuteGemmConfig
 ):
     key = (int(device_idx), int(k0_dim), int(k1_dim), int(n_dim), cfg.cache_key())
     fn = _compiled_ts_mode0.get(key)
     if fn is None:
         assert _CUTE_DSL_AVAILABLE, "CUTLASS CuTe-DSL is unavailable."
         with torch.cuda.device(device_idx):
-            gemm = LinearGemmTwoSourceMode0C21Sm100(k0_dim, k1_dim, n_dim, cfg)
+            gemm = LinearGemmTwoSourceMode0Sm100(k0_dim, k1_dim, n_dim, cfg)
             hw = utils.HardwareInfo()
             max_active_clusters = hw.get_max_active_clusters(
                 gemm.cluster_shape_mn[0] * gemm.cluster_shape_mn[1]
@@ -2329,13 +2329,13 @@ def _get_compiled_ts_mode0(
 
 
 @torch.no_grad()
-def gemm_c21_two_source_mode0(
+def gemm_cute_two_source_mode0(
     x0: torch.Tensor,
     x1: torch.Tensor,
     weight: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
-    cfg_name: str = "c21_192x2_g1_gn7_ac",
+    cfg_name: str = "sm100_192x2_g1_gn7_ac",
 ) -> torch.Tensor:
     """Two-source full-K BF16 GEMM ``[x0, x1] @ weight.T`` on SM100 ``cluster=(2, 1)``."""
     x0_c = _ensure_aligned_2d(x0)
@@ -2349,7 +2349,7 @@ def gemm_c21_two_source_mode0(
     if m_rows == 0:
         return out
     out_c = out if (out.is_contiguous() and (out.data_ptr() & 15) == 0) else torch.empty_like(out)
-    cfg = C21_CONFIGS[cfg_name]
+    cfg = CUTE_GEMM_CONFIGS[cfg_name]
     fn = _get_compiled_ts_mode0(x0_c.device.index, k0_dim, k1_dim, n_dim, cfg)
     with torch.cuda.device(x0_c.device):
         fn(x0_c, x1_c, w_c, out_c)
@@ -2364,7 +2364,7 @@ def _get_compiled_ts_local_first(
     k1_dim: int,
     n_dim: int,
     local_is_first: bool,
-    cfg: GemmConfigC21,
+    cfg: CuteGemmConfig,
 ):
     key = (
         int(device_idx),
@@ -2378,7 +2378,7 @@ def _get_compiled_ts_local_first(
     if fn is None:
         assert _CUTE_DSL_AVAILABLE, "CUTLASS CuTe-DSL is unavailable."
         with torch.cuda.device(device_idx):
-            gemm = LinearGemmTwoSourceLocalFirstC21Sm100(
+            gemm = LinearGemmTwoSourceLocalFirstSm100(
                 k0_dim, k1_dim, n_dim, cfg, local_is_first=local_is_first
             )
             hw = utils.HardwareInfo()
@@ -2423,7 +2423,7 @@ def _get_compiled_ts_local_first(
 
 
 @torch.no_grad()
-def gemm_c21_two_source_local_first(
+def gemm_cute_two_source_local_first(
     x_local: torch.Tensor,
     x_peer: torch.Tensor,
     weight: torch.Tensor,
@@ -2434,7 +2434,7 @@ def gemm_c21_two_source_local_first(
     slab0_end: int = DEFAULT_FULLK_LF3_SLAB_EDGES[0],
     slab1_end: int = DEFAULT_FULLK_LF3_SLAB_EDGES[1],
     out: torch.Tensor | None = None,
-    cfg_name: str = "c21_192x2_g1_gn7_ac",
+    cfg_name: str = "sm100_192x2_g1_gn7_ac",
 ) -> torch.Tensor:
     """Unified single-launch local-first two-source FullK BF16 GEMM on SM100 ``cluster=(2, 1)``."""
     x0_c = _ensure_aligned_2d(x_local)
@@ -2454,7 +2454,7 @@ def gemm_c21_two_source_local_first(
         )
     if (slab_sig.data_ptr() & 15) != 0:
         raise ValueError(f"slab_sig must be 16-byte aligned, got ptr={slab_sig.data_ptr():#x}")
-    cfg = C21_CONFIGS[cfg_name]
+    cfg = CUTE_GEMM_CONFIGS[cfg_name]
     fn = _get_compiled_ts_local_first(x0_c.device.index, k0_dim, k1_dim, n_dim, local_is_first, cfg)
     with torch.cuda.device(x0_c.device), torch.inference_mode(False), torch.no_grad():
         fn(x0_c, x1_c, w_c, out_c, slab_sig, int(target_seq), int(slab0_end), int(slab1_end))

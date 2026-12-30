@@ -10,11 +10,7 @@ from .....catalog.activation.swiglu import swiglu
 from .....catalog.activation.swiglu_block_fp8 import swiglu_block_fp8
 from ...components.linear import Linear, projection_shard_bounds
 from ...ops.ffn_swiglu import h3_gate_up_swiglu
-from ..kernels.ffn_down_c21_cute import (
-    ffn_down_c21_cute,
-    ffn_down_c21_cute_available,
-    ffn_down_c21_shape_ok,
-)
+from ..kernels.ffn_down_cute import ffn_down_cute, ffn_down_cute_available, ffn_down_cute_shape_ok
 
 
 class GatedMLP(nn.Module):
@@ -29,7 +25,7 @@ class GatedMLP(nn.Module):
         reduce_output=True,
         layer_idx=None,
         fuse_bf16_gate_up_swiglu=False,
-        use_sm100_ffn_down_c21=False,
+        use_sm100_ffn_down_cute=False,
     ):
         super().__init__()
         mapping = config.mapping
@@ -75,14 +71,14 @@ class GatedMLP(nn.Module):
             self.fuse_bf16_gate_up_swiglu
             and h3_gate_up_swiglu.supports_projection(self.gate_up_proj)
         )
-        self.use_sm100_ffn_down_c21 = bool(use_sm100_ffn_down_c21)
-        self._use_ffn_down_c21_static = bool(
-            self.use_sm100_ffn_down_c21
-            and ffn_down_c21_cute_available()
+        self.use_sm100_ffn_down_cute = bool(use_sm100_ffn_down_cute)
+        self._use_ffn_down_cute_static = bool(
+            self.use_sm100_ffn_down_cute
+            and ffn_down_cute_available()
             and self.down_proj.tp_size == 1
             and self.down_proj.all_reduce is None
             and not self.down_proj.has_bias
-            and ffn_down_c21_shape_ok(
+            and ffn_down_cute_shape_ok(
                 (self.down_proj.out_features, self.down_proj.in_features),
                 self.down_proj.in_features,
             )
@@ -95,9 +91,9 @@ class GatedMLP(nn.Module):
             x=x,
         )
 
-    def _can_use_ffn_down_c21_bf16(self, h):
+    def _can_use_ffn_down_cute_bf16(self, h):
         return (
-            self._use_ffn_down_c21_static
+            self._use_ffn_down_cute_static
             and not self.down_proj.has_any_quant
             and h.is_cuda
             and h.dtype == torch.bfloat16
@@ -107,13 +103,13 @@ class GatedMLP(nn.Module):
             and self.down_proj.bias is None
             and self.down_proj.weight.dtype == torch.bfloat16
             and self.down_proj.weight.device == h.device
-            and ffn_down_c21_shape_ok(self.down_proj.weight.shape, h.shape[-1])
+            and ffn_down_cute_shape_ok(self.down_proj.weight.shape, h.shape[-1])
         )
 
     def _run_down_proj(self, h, out_prefix_shape):
-        if self._can_use_ffn_down_c21_bf16(h):
+        if self._can_use_ffn_down_cute_bf16(h):
             h_2d = h if h.ndim == 2 else h.reshape(-1, h.shape[-1])
-            y = ffn_down_c21_cute(h_2d, self.down_proj.weight)
+            y = ffn_down_cute(h_2d, self.down_proj.weight)
             return y if len(out_prefix_shape) == 1 else y.reshape(*out_prefix_shape, y.shape[-1])
         if h.shape[:-1] != out_prefix_shape:
             h = h.reshape(*out_prefix_shape, h.shape[-1])

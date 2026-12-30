@@ -140,7 +140,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         new_stride = ((stride[0][0], stride[1]), (stride[0][1], stride[2]), *stride[3:])
         return cute.make_tensor(tensor.iterator, cute.make_layout(new_shape, stride=new_stride))
 
-    class VaeGateUpSwiGLUW6:
+    class VaeGateUpSwiGLUCute:
         """Persistent warp-specialized 2-CTA FP16 tcgen05 GEMM + fused SwiGLU."""
 
         def __init__(
@@ -388,7 +388,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             num_slot_tiles = num_m_clusters * num_n_tiles
             grid = (self.slot_m, 1, num_slot_tiles)
 
-            kernel_obj = self.vae_ffn_w6_kernel(
+            kernel_obj = self.vae_ffn_cute_kernel(
                 tiled_mma,
                 tma_atom_a_p,
                 tma_tensor_a_p,
@@ -459,7 +459,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             return m_cl, n_t
 
         @cute.kernel
-        def vae_ffn_w6_kernel(
+        def vae_ffn_cute_kernel(
             self,
             tiled_mma: cute.TiledMma,
             tma_atom_a_p: cute.CopyAtom,
@@ -1246,8 +1246,8 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
-    VaeGateUpSwiGLUW6.vae_ffn_w6_kernel.set_name_prefix(
-        VaeGateUpSwiGLUW6.__name__,
+    VaeGateUpSwiGLUCute.vae_ffn_cute_kernel.set_name_prefix(
+        VaeGateUpSwiGLUCute.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
@@ -1256,11 +1256,11 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 _compiled: dict[tuple[Any, ...], object] = {}
 
 
-def vae_ffn_w6_available() -> bool:
+def vae_ffn_cute_available() -> bool:
     return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
-def vae_ffn_w6_shape_ok(
+def vae_ffn_cute_shape_ok(
     weight_shape: tuple[int, ...],
     in_features: int,
     m_rows: int | None = None,
@@ -1298,7 +1298,7 @@ def _get_compiled(
     if fn is None:
         vcfg = _ACTIVE_CONFIG
         with torch.cuda.device(device):
-            kernel = VaeGateUpSwiGLUW6(
+            kernel = VaeGateUpSwiGLUCute(
                 k_dim=VAE_FFN_K_DIM,
                 i_dim=VAE_FFN_I_DIM,
                 has_bias=has_bias,
@@ -1340,7 +1340,7 @@ def _get_compiled(
     return fn
 
 
-def run_vae_ffn_w6(
+def run_vae_ffn_cute(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -1381,7 +1381,7 @@ def _fallback_swiglu(
 
 def _custom_op_registered() -> bool:
     try:
-        return hasattr(torch.ops.trtllm, "minimax_h3_v2_vae_ffn_swiglu_w6_u1")
+        return hasattr(torch.ops.trtllm, "minimax_h3_v2_vae_ffn_swiglu_cute_u1")
     except (AttributeError, RuntimeError):
         return False
 
@@ -1389,12 +1389,12 @@ def _custom_op_registered() -> bool:
 if not _custom_op_registered():
 
     @torch.library.custom_op(
-        "trtllm::minimax_h3_v2_vae_ffn_swiglu_w6_u1",
+        "trtllm::minimax_h3_v2_vae_ffn_swiglu_cute_u1",
         mutates_args=(),
         device_types=("cuda", "cpu"),
         tags=(torch.Tag.needs_fixed_stride_order,),
     )
-    def _vae_ffn_swiglu_w6_op(
+    def _vae_ffn_swiglu_cute_op(
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
@@ -1405,17 +1405,17 @@ if not _custom_op_registered():
             and weight.is_cuda
             and weight.device == x.device
             and (bias is None or bias.device == x.device)
-            and vae_ffn_w6_available()
+            and vae_ffn_cute_available()
             and x.dtype == torch.float16
             and weight.dtype == torch.float16
             and x.shape[-1] == VAE_FFN_K_DIM
             and weight.shape == (VAE_FFN_N_DIM, VAE_FFN_K_DIM)
         ):
-            return run_vae_ffn_w6(x, weight, bias, gate_first=bool(gate_first))
+            return run_vae_ffn_cute(x, weight, bias, gate_first=bool(gate_first))
         return _fallback_swiglu(x, weight, bias, gate_first=bool(gate_first))
 
-    @_vae_ffn_swiglu_w6_op.register_fake
-    def _vae_ffn_swiglu_w6_fake(
+    @_vae_ffn_swiglu_cute_op.register_fake
+    def _vae_ffn_swiglu_cute_fake(
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
@@ -1425,7 +1425,7 @@ if not _custom_op_registered():
         return x.new_empty((*x.shape[:-1], weight.shape[0] // 2), dtype=torch.float16)
 
 
-def apply_vae_ffn_w6(
+def apply_vae_ffn_cute(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -1433,14 +1433,14 @@ def apply_vae_ffn_w6(
     gate_first: bool = False,
 ) -> torch.Tensor:
     """Fullgraph-safe SM100 CuTe-DSL FP16 Video VAE FFN SwiGLU."""
-    return torch.ops.trtllm.minimax_h3_v2_vae_ffn_swiglu_w6_u1(x, weight, bias, bool(gate_first))
+    return torch.ops.trtllm.minimax_h3_v2_vae_ffn_swiglu_cute_u1(x, weight, bias, bool(gate_first))
 
 
 __all__ = [
     "VAE_FFN_I_DIM",
     "VAE_FFN_K_DIM",
     "VAE_FFN_N_DIM",
-    "apply_vae_ffn_w6",
-    "vae_ffn_w6_available",
-    "vae_ffn_w6_shape_ok",
+    "apply_vae_ffn_cute",
+    "vae_ffn_cute_available",
+    "vae_ffn_cute_shape_ok",
 ]

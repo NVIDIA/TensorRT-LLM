@@ -262,7 +262,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
         new_stride = ((stride[0][0], stride[1]), (stride[0][1], stride[2]), *stride[3:])
         return cute.make_tensor(tensor.iterator, cute.make_layout(new_shape, stride=new_stride))
 
-    class VaeGemmResW6Kernel:
+    class VaeGemmResCuteKernel:
         """SM100 2-CTA persistent FP16 GEMM + bias + scaled residual + deterministic row_sum_sq."""
 
         def __init__(
@@ -482,7 +482,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
             num_slot_tiles = num_m_slots * self.num_n_slots
             grid = (self.slot_m, self.slot_n, num_slot_tiles)
 
-            self.vae_gemm_res_w6_kernel(
+            self.vae_gemm_res_cute_kernel(
                 tiled_mma,
                 tma_atom_a,
                 tma_tensor_a,
@@ -506,7 +506,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
             )
 
         @cute.kernel
-        def vae_gemm_res_w6_kernel(
+        def vae_gemm_res_cute_kernel(
             self,
             tiled_mma: cute.TiledMma,
             tma_atom_a: cute.CopyAtom,
@@ -1181,8 +1181,8 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
-    VaeGemmResW6Kernel.vae_gemm_res_w6_kernel.set_name_prefix(
-        VaeGemmResW6Kernel.__name__,
+    VaeGemmResCuteKernel.vae_gemm_res_cute_kernel.set_name_prefix(
+        VaeGemmResCuteKernel.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
@@ -1285,15 +1285,15 @@ _compiled_gemm: dict[tuple[Any, ...], object] = {}
 _compiled_rstd: dict[tuple[Any, ...], object] = {}
 
 
-def vae_gemm_res_w6_available() -> bool:
+def vae_gemm_res_cute_available() -> bool:
     return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
-def vae_gemm_res_w6_shape_ok(in_features: int, out_features: int) -> bool:
+def vae_gemm_res_cute_shape_ok(in_features: int, out_features: int) -> bool:
     return int(out_features) == VAE_PROJ_N_DIM and int(in_features) in VAE_PROJ_SUPPORTED_K_DIMS
 
 
-def vae_gemm_res_w6_down_proj_shape_ok(
+def vae_gemm_res_cute_down_proj_shape_ok(
     in_features: int,
     out_features: int,
     m_rows: int | None = None,
@@ -1306,7 +1306,7 @@ def vae_gemm_res_w6_down_proj_shape_ok(
     return True
 
 
-def vae_gemm_res_w6_to_out_shape_ok(
+def vae_gemm_res_cute_to_out_shape_ok(
     in_features: int,
     out_features: int,
     m_rows: int | None = None,
@@ -1340,7 +1340,7 @@ def _get_compiled_gemm(
     fn = _compiled_gemm.get(key)
     if fn is None:
         with torch.cuda.device(device):
-            kernel = VaeGemmResW6Kernel(
+            kernel = VaeGemmResCuteKernel(
                 k_dim=k_dim,
                 n_dim=VAE_OUT_DIM,
                 has_bias=has_bias,
@@ -1438,7 +1438,7 @@ def _get_compiled_rstd(device: torch.device, n_parts: int):
     return fn
 
 
-def run_vae_gemm_res_ss_w6(
+def run_vae_gemm_res_ss_cute(
     inp: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -1489,7 +1489,7 @@ def run_vae_gemm_res_ss_w6(
     return x1_2d.reshape(out_shape), (partial_ss if emit_sum_sq else None)
 
 
-def run_vae_rmsnorm_rstd_fp16_w6(
+def run_vae_rmsnorm_rstd_fp16_cute(
     x: torch.Tensor,
     partial_ss: torch.Tensor,
     weight: torch.Tensor,
@@ -1529,19 +1529,19 @@ def _fallback_rmsnorm_fp16(x: torch.Tensor, weight: torch.Tensor, eps: float) ->
 
 def _custom_ops_registered() -> bool:
     try:
-        return hasattr(torch.ops.trtllm, "minimax_h3_v2_vae_gemm_res_ss_w6_u1")
+        return hasattr(torch.ops.trtllm, "minimax_h3_v2_vae_gemm_res_ss_cute_u1")
     except (AttributeError, RuntimeError):
         return False
 
 
-def _static_supports_vae_gemm_res_ss_w6(
+def _static_supports_vae_gemm_res_ss_cute(
     inp: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
     scale: torch.Tensor,
     residual: torch.Tensor,
 ) -> bool:
-    """Static dispatch predicate shared by real and fake ``minimax_h3_v2_vae_gemm_res_ss_w6``."""
+    """Static dispatch predicate shared by real and fake ``minimax_h3_v2_vae_gemm_res_ss_cute``."""
     return (
         inp.is_cuda
         and weight.is_cuda
@@ -1566,21 +1566,21 @@ def _static_supports_vae_gemm_res_ss_w6(
 if not _custom_ops_registered():
 
     @torch.library.custom_op(
-        "trtllm::minimax_h3_v2_vae_gemm_res_ss_w6_u1",
+        "trtllm::minimax_h3_v2_vae_gemm_res_ss_cute_u1",
         mutates_args=(),
         device_types=("cuda", "cpu"),
         tags=(torch.Tag.needs_fixed_stride_order,),
     )
-    def _vae_gemm_res_ss_w6_op(
+    def _vae_gemm_res_ss_cute_op(
         inp: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         scale: torch.Tensor,
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        static_ok = _static_supports_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual)
+        static_ok = _static_supports_vae_gemm_res_ss_cute(inp, weight, bias, scale, residual)
         if static_ok:
-            x1, ss = run_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual, emit_sum_sq=True)
+            x1, ss = run_vae_gemm_res_ss_cute(inp, weight, bias, scale, residual, emit_sum_sq=True)
             assert ss is not None
             return x1, ss
         x1 = _fallback_gemm_res(inp, weight, bias, scale, residual)
@@ -1592,8 +1592,8 @@ if not _custom_ops_registered():
             return x1, ss
         return x1, ss_1
 
-    @_vae_gemm_res_ss_w6_op.register_fake
-    def _vae_gemm_res_ss_w6_fake(
+    @_vae_gemm_res_ss_cute_op.register_fake
+    def _vae_gemm_res_ss_cute_fake(
         inp: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
@@ -1603,7 +1603,7 @@ if not _custom_ops_registered():
         d_out = residual.shape[-1]
         n_parts = (
             _ACTIVE_N_PARTS
-            if _static_supports_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual)
+            if _static_supports_vae_gemm_res_ss_cute(inp, weight, bias, scale, residual)
             else 1
         )
         m_rows = residual.numel() // d_out
@@ -1613,12 +1613,12 @@ if not _custom_ops_registered():
         )
 
     @torch.library.custom_op(
-        "trtllm::minimax_h3_v2_vae_rmsnorm_rstd_fp16_w6_u1",
+        "trtllm::minimax_h3_v2_vae_rmsnorm_rstd_fp16_cute_u1",
         mutates_args=(),
         device_types=("cuda", "cpu"),
         tags=(torch.Tag.needs_fixed_stride_order,),
     )
-    def _vae_rmsnorm_rstd_fp16_w6_op(
+    def _vae_rmsnorm_rstd_fp16_cute_op(
         x: torch.Tensor,
         partial_ss: torch.Tensor,
         weight: torch.Tensor,
@@ -1630,15 +1630,15 @@ if not _custom_ops_registered():
             and weight.is_cuda
             and partial_ss.device == x.device
             and weight.device == x.device
-            and vae_gemm_res_w6_available()
+            and vae_gemm_res_cute_available()
             and x.dtype == torch.float32
             and x.shape[-1] == VAE_OUT_DIM
         ):
-            return run_vae_rmsnorm_rstd_fp16_w6(x, partial_ss, weight, eps=float(eps))
+            return run_vae_rmsnorm_rstd_fp16_cute(x, partial_ss, weight, eps=float(eps))
         return _fallback_rmsnorm_fp16(x, weight, float(eps))
 
-    @_vae_rmsnorm_rstd_fp16_w6_op.register_fake
-    def _vae_rmsnorm_rstd_fp16_w6_fake(
+    @_vae_rmsnorm_rstd_fp16_cute_op.register_fake
+    def _vae_rmsnorm_rstd_fp16_cute_fake(
         x: torch.Tensor,
         partial_ss: torch.Tensor,
         weight: torch.Tensor,
@@ -1648,7 +1648,7 @@ if not _custom_ops_registered():
         return x.new_empty(x.shape, dtype=torch.float16)
 
 
-def apply_vae_gemm_res_ss_w6(
+def apply_vae_gemm_res_ss_cute(
     inp: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -1656,17 +1656,19 @@ def apply_vae_gemm_res_ss_w6(
     residual: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fullgraph-safe SM100 GEMM + scaled residual + deterministic `partial_ss [P, M]`."""
-    return torch.ops.trtllm.minimax_h3_v2_vae_gemm_res_ss_w6_u1(inp, weight, bias, scale, residual)
+    return torch.ops.trtllm.minimax_h3_v2_vae_gemm_res_ss_cute_u1(
+        inp, weight, bias, scale, residual
+    )
 
 
-def apply_vae_rmsnorm_rstd_fp16_w6(
+def apply_vae_rmsnorm_rstd_fp16_cute(
     x: torch.Tensor,
     partial_ss: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Fullgraph-safe zero-reduction 1-pass RMSNorm consuming `partial_ss` -> FP16."""
-    return torch.ops.trtllm.minimax_h3_v2_vae_rmsnorm_rstd_fp16_w6_u1(
+    return torch.ops.trtllm.minimax_h3_v2_vae_rmsnorm_rstd_fp16_cute_u1(
         x, partial_ss, weight, float(eps)
     )
 
@@ -1680,12 +1682,12 @@ __all__ = [
     "VAE_SUPPORTED_K_DIMS",
     "VAE_TO_OUT_CUTE_MIN_M",
     "VAE_TO_OUT_K_DIM",
-    "apply_vae_gemm_res_ss_w6",
-    "apply_vae_rmsnorm_rstd_fp16_w6",
-    "run_vae_gemm_res_ss_w6",
-    "run_vae_rmsnorm_rstd_fp16_w6",
-    "vae_gemm_res_w6_available",
-    "vae_gemm_res_w6_down_proj_shape_ok",
-    "vae_gemm_res_w6_shape_ok",
-    "vae_gemm_res_w6_to_out_shape_ok",
+    "apply_vae_gemm_res_ss_cute",
+    "apply_vae_rmsnorm_rstd_fp16_cute",
+    "run_vae_gemm_res_ss_cute",
+    "run_vae_rmsnorm_rstd_fp16_cute",
+    "vae_gemm_res_cute_available",
+    "vae_gemm_res_cute_down_proj_shape_ok",
+    "vae_gemm_res_cute_shape_ok",
+    "vae_gemm_res_cute_to_out_shape_ok",
 ]

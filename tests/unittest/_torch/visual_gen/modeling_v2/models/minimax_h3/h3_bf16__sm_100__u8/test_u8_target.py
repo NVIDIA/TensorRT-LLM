@@ -100,7 +100,7 @@ def test_u8_pipeline_subclasses_family_base_and_matches_real_pydantic_config() -
 
 
 @pytest.mark.cpu_only
-def test_u8_target_policy_isolation_wake_up_and_v9_lut() -> None:
+def test_u8_target_policy_isolation_wake_up_and_ext_lut() -> None:
     assert get_target_policy() == DEFAULT_TARGET_POLICY
     with target_policy_context(TARGET_POLICY):
         assert get_target_policy() == TARGET_POLICY
@@ -113,8 +113,8 @@ def test_u8_target_policy_isolation_wake_up_and_v9_lut() -> None:
     assert seen == [TARGET_POLICY]
     assert get_target_policy() == DEFAULT_TARGET_POLICY
 
-    assert TARGET_POLICY.seg1_lut_v9_path is not None and TARGET_POLICY.seg1_lut_v9_path.is_file()
-    lut = json.loads(TARGET_POLICY.seg1_lut_v9_path.read_text())
+    assert TARGET_POLICY.seg1_lut_path is not None and TARGET_POLICY.seg1_lut_path.is_file()
+    lut = json.loads(TARGET_POLICY.seg1_lut_path.read_text())
     assert lut
 
 
@@ -366,10 +366,10 @@ def test_u8_pipeline_cleanup_barriers_before_workspace_clear_and_clears_r5_buffe
     pipe.audio_vae = None
     pipe.text_encoder = None
     pipe.transformer = None
-    pipe._r5_meta_dev = torch.zeros(12, dtype=torch.int64)
-    pipe._r5_meta_host = torch.zeros(12, dtype=torch.int64)
-    pipe._r5_token_ids_host = torch.zeros(16, dtype=torch.int64)
-    pipe._r5_token_ids_ring = [torch.zeros(16, dtype=torch.int64)]
+    pipe._pre_meta_dev = torch.zeros(12, dtype=torch.int64)
+    pipe._pre_meta_host = torch.zeros(12, dtype=torch.int64)
+    pipe._pre_token_ids_host = torch.zeros(16, dtype=torch.int64)
+    pipe._pre_token_ids_ring = [torch.zeros(16, dtype=torch.int64)]
     pipe._iter_attention_runtimes = lambda: iter(())  # type: ignore[method-assign]
     pipe._release_randn_buffers = MagicMock()  # type: ignore[method-assign]
 
@@ -389,17 +389,17 @@ def test_u8_pipeline_cleanup_barriers_before_workspace_clear_and_clears_r5_buffe
     assert vae_cleanup_calls == [False]
     assert not fake_vae.decoder._cached_rope_tables
     assert not fake_vae.decoder._cached_rope_tables_2d
-    assert pipe._r5_meta_dev is None
-    assert pipe._r5_meta_host is None
-    assert pipe._r5_token_ids_host is None
-    assert pipe._r5_token_ids_ring is None
+    assert pipe._pre_meta_dev is None
+    assert pipe._pre_meta_host is None
+    assert pipe._pre_token_ids_host is None
+    assert pipe._pre_token_ids_ring is None
     assert "ulysses" in st.groups
     assert not st.workspaces
 
     # Full cleanup must barrier while workspaces and ce_states are still populated
     st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
     st.ce_states[0] = SimpleNamespace(synchronize=MagicMock())
-    pipe._r5_meta_dev = torch.zeros(12, dtype=torch.int64)
+    pipe._pre_meta_dev = torch.zeros(12, dtype=torch.int64)
     fake_vae.decoder._cached_rope_tables["a"] = 1
     barrier_events.clear()
     with (
@@ -415,7 +415,7 @@ def test_u8_pipeline_cleanup_barriers_before_workspace_clear_and_clears_r5_buffe
     assert not st.workspaces
     assert not st.groups
     assert not st.ce_states
-    assert pipe._r5_meta_dev is None
+    assert pipe._pre_meta_dev is None
     assert not fake_vae.decoder._cached_rope_tables
 
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (

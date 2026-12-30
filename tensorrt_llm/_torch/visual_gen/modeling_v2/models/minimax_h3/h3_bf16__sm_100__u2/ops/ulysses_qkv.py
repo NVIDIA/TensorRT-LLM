@@ -2259,11 +2259,11 @@ def u2_out_fullk_two_source(
     SymmMem buffers. Falls back cleanly to standard NCCL exchange + ``F.linear`` when capturing
     a CUDA Graph, when ``total_heads != 56``, or when SM100 CuTe-DSL FullK kernels are unavailable.
     """
-    from ..kernels.ffn_down_c21_cute import (
+    from ..kernels.ffn_down_cute import (
         DEFAULT_FULLK_LF3_SLAB_EDGES,
-        gemm_c21_two_source_local_first,
-        gemm_c21_two_source_mode0,
-        to_out_c21_cute_available,
+        gemm_cute_two_source_local_first,
+        gemm_cute_two_source_mode0,
+        to_out_cute_available,
         to_out_fullk_lf3_cute_available,
     )
 
@@ -2304,7 +2304,7 @@ def u2_out_fullk_two_source(
             1, local_m, weight.shape[0]
         )
 
-    use_c21 = to_out_c21_cute_available() and (weight.shape[0] % 384 == 0)
+    use_cute_to_out = to_out_cute_available() and (weight.shape[0] % 384 == 0)
     if (
         torch.cuda.is_current_stream_capturing()
         or r_total_h != NUM_HEADS
@@ -2312,7 +2312,7 @@ def u2_out_fullk_two_source(
         or out.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or not out.is_contiguous()
-        or not use_c21
+        or not use_cute_to_out
         or not to_out_fullk_lf3_cute_available()
     ):
         return _nccl_linear_fallback()
@@ -2349,7 +2349,7 @@ def u2_out_fullk_two_source(
         ev_ready = pool.ev_out_ready[slot]
 
         use_lf3 = (
-            use_c21
+            use_cute_to_out
             and use_decoupled
             and _U2_FULLK_LOCAL_FIRST
             and to_out_fullk_lf3_cute_available()
@@ -2376,7 +2376,7 @@ def u2_out_fullk_two_source(
             else:
                 compute.wait_event(pool.ev_out_slab_done[slot][0])
             a0, a1 = (local, peer) if rank == 0 else (peer, local)
-            gemm_c21_two_source_mode0(a0, a1, weight, out=result)
+            gemm_cute_two_source_mode0(a0, a1, weight, out=result)
             out.record_stream(ce)
         elif use_lf3:
             seq = pool.next_slab_sig_seq()
@@ -2393,7 +2393,7 @@ def u2_out_fullk_two_source(
                         dst[lo_b:hi_b].copy_(send[lo_b:hi_b])
                     pool.put_slab_signal(slot, slab_idx, seq)
                 pool.maybe_async_zero_last_local_norm_on_ce()
-            gemm_c21_two_source_local_first(
+            gemm_cute_two_source_local_first(
                 local,
                 peer,
                 weight,
@@ -2431,7 +2431,7 @@ def u2_out_fullk_two_source(
                     compute.wait_event(ev_done[slab_idx])
                 lo, hi = recv_edges[slab_idx], recv_edges[slab_idx + 1]
                 a0, a1 = (local[lo:hi], peer[lo:hi]) if rank == 0 else (peer[lo:hi], local[lo:hi])
-                gemm_c21_two_source_mode0(a0, a1, weight, out=result[lo:hi])
+                gemm_cute_two_source_mode0(a0, a1, weight, out=result[lo:hi])
             out.record_stream(ce)
         return result.view(1, local_m, weight.shape[0])
 

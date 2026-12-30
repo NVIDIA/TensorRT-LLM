@@ -10,7 +10,7 @@ Provides two SM100 NVLink P2P primitives:
     512 B ``qk_max`` norm buffer with fused ``st.relaxed.gpu.global`` zeroing of the local send
     slot.
   - **``put_slab_signal_i32``:** 1-thread ``st.release.sys.global.u32`` monotonic slab-arrival
-    signal used by ``LinearGemmTwoSourceLocalFirstC21Sm100``.
+    signal used by ``LinearGemmTwoSourceLocalFirstSm100``.
 
 Design invariant: intentionally omits ``from __future__ import annotations`` so every
 ``@dsl_user_op`` / ``@cute.kernel`` / ``@cute.jit`` annotation evaluates eagerly under CuTe-DSL.

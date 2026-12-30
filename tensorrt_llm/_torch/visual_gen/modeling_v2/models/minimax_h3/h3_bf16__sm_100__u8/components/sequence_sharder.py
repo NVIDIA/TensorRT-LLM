@@ -386,14 +386,14 @@ def _active_unmeasured_lut_gaps(
         if lut is not None:
             return gaps
     policy = get_target_policy()
-    v9_path = policy.seg1_lut_v9_path
+    lut_path = policy.seg1_lut_path
     if (
         json_path is None
-        and v9_path is not None
-        and policy.default_seg1_lut_v9
-        and v9_path.is_file()
+        and lut_path is not None
+        and policy.default_seg1_lut
+        and lut_path.is_file()
     ):
-        lut, gaps = _load_external_seg1_lut_and_gaps(str(v9_path))
+        lut, gaps = _load_external_seg1_lut_and_gaps(str(lut_path))
         if lut is not None:
             return gaps
     return frozenset()
@@ -434,16 +434,16 @@ def _active_measured_seg1_lut(
         if ext is not None:
             return ext
     policy = get_target_policy()
-    v9_path = policy.seg1_lut_v9_path
+    lut_path = policy.seg1_lut_path
     if (
         json_path is None
-        and v9_path is not None
-        and policy.default_seg1_lut_v9
-        and v9_path.is_file()
+        and lut_path is not None
+        and policy.default_seg1_lut
+        and lut_path.is_file()
     ):
-        v9_lut = _load_external_seg1_lut(str(v9_path))
-        if v9_lut is not None:
-            return v9_lut
+        ext_lut = _load_external_seg1_lut(str(lut_path))
+        if ext_lut is not None:
+            return ext_lut
     return _SEG1_MEASURED_LUT_US
 
 
@@ -1200,7 +1200,7 @@ def compute_asymmetric_shard_rows(
             # Default cap of 5056 (strictly < _ASYM_SWIGLU_BANDED_THRESHOLD = 5120) when
             # mean_rows < 5120: unlocks M=4880..5056 for fast ranks while eliminating any
             # banded=True CuTe-DSL JIT transition.
-            # explore larger M with a calibrated v9 LUT.
+            # explore larger M with a calibrated Segment-1 LUT.
             if mean_rows < _ASYM_SWIGLU_BANDED_THRESHOLD:
                 non_banded_max = (_ASYM_DEFAULT_NON_BANDED_MAX_M // eff_align) * eff_align
                 if (

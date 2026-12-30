@@ -6,7 +6,7 @@
 """MiniMax-H3 Blackwell SM100 CuTe-DSL BF16 GEMM + Fused Gated-Residual kernel (G04).
 
 Targets the two N=5376 DiT output projections:
-  - ``to_out`` (K=7168): delegates to ``gemm_gated_res_w5.h3_gemm_gated_res_w5``.
+  - ``to_out`` (K=7168): delegates to ``gemm_gated_res_persistent.h3_gemm_gated_res_persistent``.
   - ``down_proj`` (K=14336): executes the certified G04 SM100 3-subtile A-collector
     schedules (14 x 384 = 5376 zero-padding-waste tiling, preferred 4x1 / fallback 2x1
     cluster, ``group_n=5``, ``hold=4``, early TMEM drain, and TMA S2G store):
@@ -1838,10 +1838,13 @@ def run_gated_res(
     """Execute fused SM100 CuTe-DSL BF16 GEMM + gated-residual into preallocated ``out``."""
     k_dim = int(x.shape[1])
     if k_dim == TO_OUT_K_DIM and (out.data_ptr() & 31) == 0:
-        from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5
+        from .gemm_gated_res_persistent import (
+            gemm_gated_res_persistent_available,
+            h3_gemm_gated_res_persistent,
+        )
 
-        if gemm_gated_res_w5_available(x.device):
-            h3_gemm_gated_res_w5(x, weight, residual, gate, idx, out=out)
+        if gemm_gated_res_persistent_available(x.device):
+            h3_gemm_gated_res_persistent(x, weight, residual, gate, idx, out=out)
             return
     with torch.cuda.device(x.device):
         if k_dim == DOWN_PROJ_K_DIM:
@@ -1929,10 +1932,13 @@ def _exec_gated_res_2d(
         and tuple(torch.cuda.get_device_capability(x.device)) in ((10, 0), (10, 3))
     ):
         if x.shape[1] == TO_OUT_K_DIM:
-            from .gemm_gated_res_w5 import gemm_gated_res_w5_available, h3_gemm_gated_res_w5
+            from .gemm_gated_res_persistent import (
+                gemm_gated_res_persistent_available,
+                h3_gemm_gated_res_persistent,
+            )
 
-            if gemm_gated_res_w5_available(x.device):
-                return h3_gemm_gated_res_w5(x, weight, residual, gate, idx)
+            if gemm_gated_res_persistent_available(x.device):
+                return h3_gemm_gated_res_persistent(x, weight, residual, gate, idx)
         x_c = _ensure_aligned_16(x)
         w_c = _ensure_aligned_16(weight)
         res_c = _ensure_aligned_32(residual)

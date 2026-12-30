@@ -47,7 +47,7 @@ L2_HINTS = {
 }
 
 # Certified SM100 schedule (w5_256_c4_gn11_direct).
-_ACTIVE_W5_CONFIG = MappingProxyType(
+_ACTIVE_PERSISTENT_CONFIG = MappingProxyType(
     {
         "cluster_shape_mn": (2, 1),
         "preferred_cluster_mn": (4, 1),
@@ -65,7 +65,7 @@ _ACTIVE_W5_CONFIG = MappingProxyType(
 )
 
 
-def gemm_gated_res_w5_available(device: torch.device | None = None) -> bool:
+def gemm_gated_res_persistent_available(device: torch.device | None = None) -> bool:
     """Return True when Blackwell SM100+ and CuTe-DSL are available."""
     if not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
         return False
@@ -252,7 +252,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             return base_ptr
         return (base_ptr + stage_idx * 4).align(16)
 
-    class GemmGatedResW5:
+    class GemmGatedResPersistent:
         """7-warp 2-CTA SM100 256x256x64 ``nsub=1`` BF16 GEMM + fused gated-residual."""
 
         def __init__(
@@ -1235,24 +1235,26 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
-    GemmGatedResW5.kernel.set_name_prefix(
-        GemmGatedResW5.__name__,
+    GemmGatedResPersistent.kernel.set_name_prefix(
+        GemmGatedResPersistent.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
 
 
-_COMPILED_W5: dict[tuple[int, int], Any] = {}
+_COMPILED_PERSISTENT: dict[tuple[int, int], Any] = {}
 
 
-def _get_compiled_w5(device_idx: int, k_dim: int):
+def _get_compiled_persistent(device_idx: int, k_dim: int):
     key = (device_idx, k_dim)
-    compiled = _COMPILED_W5.get(key)
+    compiled = _COMPILED_PERSISTENT.get(key)
     if compiled is not None:
         return compiled
     if not _CUTE_DSL_AVAILABLE:
-        raise RuntimeError("CuTe-DSL (nvidia-cutlass-dsl) is required for gemm_gated_res_w5.")
-    op = GemmGatedResW5(k_dim=k_dim, **_ACTIVE_W5_CONFIG)
+        raise RuntimeError(
+            "CuTe-DSL (nvidia-cutlass-dsl) is required for gemm_gated_res_persistent."
+        )
+    op = GemmGatedResPersistent(k_dim=k_dim, **_ACTIVE_PERSISTENT_CONFIG)
     sym_s = cute.sym_int()
     sym_g_rows = cute.sym_int()
     sym_g_stride0 = cute.sym_int(divisibility=16)
@@ -1287,11 +1289,11 @@ def _get_compiled_w5(device_idx: int, k_dim: int):
         fake_stream,
         options="--enable-tvm-ffi",
     )
-    _COMPILED_W5[key] = compiled
+    _COMPILED_PERSISTENT[key] = compiled
     return compiled
 
 
-def h3_gemm_gated_res_w5(
+def h3_gemm_gated_res_persistent(
     x: torch.Tensor,
     weight: torch.Tensor,
     residual: torch.Tensor,
@@ -1348,7 +1350,7 @@ def h3_gemm_gated_res_w5(
 
     dev_idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
     with torch.cuda.device(x2.device):
-        _get_compiled_w5(dev_idx, K)(x2, weight, res2, gate, idx_i32, out2)
+        _get_compiled_persistent(dev_idx, K)(x2, weight, res2, gate, idx_i32, out2)
     return out2.view(residual.shape) if out is None else out
 
 
@@ -1357,6 +1359,6 @@ __all__ = [
     "N_DIM",
     "SUPPORTED_K_DIMS",
     "TO_OUT_K_DIM",
-    "gemm_gated_res_w5_available",
-    "h3_gemm_gated_res_w5",
+    "gemm_gated_res_persistent_available",
+    "h3_gemm_gated_res_persistent",
 ]

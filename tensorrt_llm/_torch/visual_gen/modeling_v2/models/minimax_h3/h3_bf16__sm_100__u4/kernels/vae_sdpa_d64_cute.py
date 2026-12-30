@@ -7,15 +7,15 @@
 Implements paired 2-CTA Blackwell SM100 NHD ``[B, S, 32, 64]`` FP16 attention using a
 four-stage TMA/UMMA pipeline, fixed-tail transposed path for ``1 <= S % 256 <= 8``,
 inline value-range and denominator guard flags, and precise FP32-residual repair dispatch,
-exposed as ``trtllm::minimax_h3_v2_kf_vae_sdpa_d64_cute_u4``.
+exposed as ``trtllm::minimax_h3_v2_vae_sdpa_d64_cute_u4``.
 
 CUDA-graph capture invariants:
   - Zero host synchronizations, zero ``.item()``, and zero host branches on GPU tensors.
   - Compiles with ``make_fake_stream(use_tvm_ffi_env_stream=True)`` + ``--enable-tvm-ffi`` so
     launches bind to PyTorch's active CUDA stream (including CUDA-graph capture streams).
   - ``flags`` (``[B, 32, 2 * query_tiles]`` int32) is unconditionally overwritten on every replay
-    before ``_kf_vae_sdpa_d64_precise_dispatch_compact`` reads it on the same stream.
-  - Call ``warmup_vae_sdpa_kf_d64(device, batch, seq)`` before ``torch.cuda.graph(...)`` so
+    before ``_vae_sdpa_d64_precise_dispatch_compact`` reads it on the same stream.
+  - Call ``warmup_vae_sdpa_d64(device, batch, seq)`` before ``torch.cuda.graph(...)`` so
     CuTe JIT compilation happens outside capture.
   - Intentionally omits ``from __future__ import annotations`` so CuTe-DSL ``Constexpr``
     annotations evaluate natively at runtime.
@@ -1811,7 +1811,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         )
 
     @cute.kernel
-    def _kf_vae_sdpa_d64_attention(
+    def _vae_sdpa_d64_attention(
         qk,
         pv,
         v_tma_mma,
@@ -1860,7 +1860,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         )
 
     @cute.kernel
-    def _kf_vae_sdpa_d64_mixed_attention(
+    def _vae_sdpa_d64_mixed_attention(
         qk,
         pv,
         v_tma_mma,
@@ -1948,7 +1948,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             )
 
     @cute.kernel
-    def _kf_vae_sdpa_d64_compact_flags_q8(
+    def _vae_sdpa_d64_compact_flags_q8(
         flags: cute.Tensor,
         task_count: cute.Tensor,
         task_queue: cute.Tensor,
@@ -1998,7 +1998,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                         pos = pos + Int32(1)
 
     @cute.kernel
-    def _kf_vae_sdpa_d64_compact_flags_generic(
+    def _vae_sdpa_d64_compact_flags_generic(
         flags: cute.Tensor,
         task_count: cute.Tensor,
         task_queue: cute.Tensor,
@@ -2027,7 +2027,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                         pos = pos + Int32(1)
 
     @cute.kernel
-    def _kf_vae_sdpa_d64_precise_dispatch_compact(
+    def _vae_sdpa_d64_precise_dispatch_compact(
         qk,
         pv,
         tq,
@@ -2080,7 +2080,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 batch,
             )
 
-    class _KfVaeSdpaLauncher:
+    class _VaeSdpaD64Launcher:
         def __init__(self, max_clusters: int = 152):
             self.max_clusters = max(1, int(max_clusters))
 
@@ -2102,7 +2102,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             main_arguments = _make_main_arguments(q, k, v, out)
             if cutlass.const_expr(seq >= QUERY_TILE and 0 < tail <= 8):
                 tail_arguments = make_tail_arguments(q, k, v, tail, 1)
-                _kf_vae_sdpa_d64_mixed_attention(
+                _vae_sdpa_d64_mixed_attention(
                     *main_arguments,
                     *tail_arguments,
                     out,
@@ -2120,7 +2120,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     stream=stream,
                 )
             else:
-                _kf_vae_sdpa_d64_attention(
+                _vae_sdpa_d64_attention(
                     *main_arguments,
                     flags,
                     task_count,
@@ -2156,7 +2156,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             ) = main_arguments
             head_count = batch * HEADS
             if cutlass.const_expr(query_tiles == 8):
-                _kf_vae_sdpa_d64_compact_flags_q8(
+                _vae_sdpa_d64_compact_flags_q8(
                     flags,
                     task_count,
                     task_queue,
@@ -2166,7 +2166,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     stream=stream,
                 )
             else:
-                _kf_vae_sdpa_d64_compact_flags_generic(
+                _vae_sdpa_d64_compact_flags_generic(
                     flags,
                     task_count,
                     task_queue,
@@ -2177,7 +2177,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     stream=stream,
                 )
             worker_count = min(head_count * query_tiles, self.max_clusters)
-            _kf_vae_sdpa_d64_precise_dispatch_compact(
+            _vae_sdpa_d64_precise_dispatch_compact(
                 qk,
                 pv_value,
                 tq,
@@ -2205,7 +2205,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             )
 
 
-_KF_VAE_SDPA_COMPILED: dict[tuple[int, int, int, int], Any] = {}
+_VAE_SDPA_D64_COMPILED: dict[tuple[int, int, int, int], Any] = {}
 
 
 def _resolve_precise_max_clusters(device: torch.device) -> int:
@@ -2219,17 +2219,17 @@ def _resolve_precise_max_clusters(device: torch.device) -> int:
     return 152
 
 
-def vae_sdpa_kf_available() -> bool:
+def vae_sdpa_d64_available() -> bool:
     """Return whether the SM100+ CuTe-DSL Video VAE D=64 attention kernel is available."""
     return _CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)
 
 
-def cleanup_vae_sdpa_kf_caches() -> None:
+def cleanup_vae_sdpa_d64_caches() -> None:
     if torch.cuda.is_available() and torch.cuda.is_initialized():
-        devs = {k[0] for k in _KF_VAE_SDPA_COMPILED}
+        devs = {k[0] for k in _VAE_SDPA_D64_COMPILED}
         for dev_idx in devs:
             torch.cuda.current_stream(dev_idx).synchronize()
-    _KF_VAE_SDPA_COMPILED.clear()
+    _VAE_SDPA_D64_COMPILED.clear()
 
 
 def _ensure_aligned_16(t: torch.Tensor) -> torch.Tensor:
@@ -2246,7 +2246,7 @@ def _get_compiled(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     clusters = _resolve_precise_max_clusters(device)
     key = (dev_idx, int(batch), int(seq), int(clusters))
-    fn = _KF_VAE_SDPA_COMPILED.get(key)
+    fn = _VAE_SDPA_D64_COMPILED.get(key)
     if fn is None:
         with torch.cuda.device(device):
             query_tiles = (seq + QUERY_TILE - 1) // QUERY_TILE
@@ -2274,7 +2274,7 @@ def _get_compiled(
                 stride_order=(0,),
                 assumed_align=16,
             )
-            launcher = _KfVaeSdpaLauncher(max_clusters=clusters)
+            launcher = _VaeSdpaD64Launcher(max_clusters=clusters)
             fn = cute.compile(
                 launcher,
                 example,
@@ -2287,7 +2287,7 @@ def _get_compiled(
                 make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-            _KF_VAE_SDPA_COMPILED[key] = fn
+            _VAE_SDPA_D64_COMPILED[key] = fn
             logger.info(
                 f"H3KfVaeSdpaD64[dev={dev_idx}]: compiled compact_pipelined "
                 f"(batch={batch}, seq={seq}, heads={HEADS}, dim={HEAD_DIM}, "
@@ -2296,23 +2296,23 @@ def _get_compiled(
     return fn
 
 
-def warmup_vae_sdpa_kf_d64(
+def warmup_vae_sdpa_d64(
     device: torch.device,
     batch: int,
     seq: int,
 ) -> None:
     """Pre-compile the CuTe executable outside CUDA graph capture."""
-    if vae_sdpa_kf_available():
+    if vae_sdpa_d64_available():
         _get_compiled(device, batch, seq)
 
 
 @torch.library.custom_op(
-    "trtllm::minimax_h3_v2_kf_vae_sdpa_d64_cute_u4",
+    "trtllm::minimax_h3_v2_vae_sdpa_d64_cute_u4",
     mutates_args=(),
     device_types="cuda",
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
-def vae_sdpa_kf_d64_cute(
+def vae_sdpa_d64_cute(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -2363,6 +2363,6 @@ def vae_sdpa_kf_d64_cute(
     return out_bhsd.transpose(1, 2).contiguous()
 
 
-@vae_sdpa_kf_d64_cute.register_fake
+@vae_sdpa_d64_cute.register_fake
 def _(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(q)

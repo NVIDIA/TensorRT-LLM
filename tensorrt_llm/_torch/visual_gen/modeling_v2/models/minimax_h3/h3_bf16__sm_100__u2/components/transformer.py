@@ -441,7 +441,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         fuse_bf16_gate_up_swiglu: bool = False,
-        use_sm100_ffn_down_c21: bool = False,
+        use_sm100_ffn_down_cute: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm(
@@ -468,7 +468,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             layer_idx=layer_idx,
             reduce_output=model_config.mapping.tp_size > 1,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
-            use_sm100_ffn_down_c21=use_sm100_ffn_down_c21,
+            use_sm100_ffn_down_cute=use_sm100_ffn_down_cute,
         )
 
     def forward(
@@ -505,7 +505,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         model_config: DiffusionModelConfig,
         fuse_bf16_gate_up_swiglu: bool = False,
         replicate_refiner: bool = False,
-        use_sm100_ffn_down_c21: bool = False,
+        use_sm100_ffn_down_cute: bool = False,
     ) -> None:
         super().__init__()
         refiner_config = model_config
@@ -533,7 +533,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     model_config=refiner_config,
                     layer_idx=layer_idx,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
-                    use_sm100_ffn_down_c21=use_sm100_ffn_down_c21,
+                    use_sm100_ffn_down_cute=use_sm100_ffn_down_cute,
                 )
                 for layer_idx in range(num_layers)
             ]
@@ -582,7 +582,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         fuse_bf16_gate_up_swiglu: bool = False,
         use_sm100_dit_attn: bool = False,
         enable_u2_ce_fastpaths: bool = False,
-        use_sm100_ffn_down_c21: bool = False,
+        use_sm100_ffn_down_cute: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm(
@@ -616,7 +616,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             layer_idx=layer_idx,
             reduce_output=model_config.mapping.tp_size > 1,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
-            use_sm100_ffn_down_c21=use_sm100_ffn_down_c21,
+            use_sm100_ffn_down_cute=use_sm100_ffn_down_cute,
         )
         self.adaln_proj = MiniMaxH3AdaLayerNormModulation(
             time_embed_dim=time_embed_dim,
@@ -826,7 +826,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         use_sm100_dit_attn: bool = False,
         enable_u2_ce_fastpaths: bool = False,
         enable_u2_online_rebal: bool = False,
-        use_sm100_ffn_down_c21: bool = False,
+        use_sm100_ffn_down_cute: bool = False,
         replicate_refiner: bool = False,
         adaln_plan_mode: str = "stock",
     ) -> None:
@@ -834,7 +834,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         self.use_sm100_dit_attn = bool(use_sm100_dit_attn)
         self.enable_u2_ce_fastpaths = bool(enable_u2_ce_fastpaths)
         self.enable_u2_online_rebal = bool(enable_u2_online_rebal)
-        self.use_sm100_ffn_down_c21 = bool(use_sm100_ffn_down_c21)
+        self.use_sm100_ffn_down_cute = bool(use_sm100_ffn_down_cute)
         self.replicate_refiner = bool(replicate_refiner)
         self._adaln_plan_mode = self._resolve_adaln_plan_mode(adaln_plan_mode)
         self._attn_backend = getattr(model_config.attention, "backend", "VANILLA")
@@ -978,7 +978,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
             model_config=model_config,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
             replicate_refiner=self.replicate_refiner,
-            use_sm100_ffn_down_c21=self.use_sm100_ffn_down_c21,
+            use_sm100_ffn_down_cute=self.use_sm100_ffn_down_cute,
         )
         self.transformer_blocks = nn.ModuleList(
             [
@@ -996,7 +996,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
                     use_sm100_dit_attn=self.use_sm100_dit_attn,
                     enable_u2_ce_fastpaths=self.enable_u2_ce_fastpaths,
-                    use_sm100_ffn_down_c21=self.use_sm100_ffn_down_c21,
+                    use_sm100_ffn_down_cute=self.use_sm100_ffn_down_cute,
                 )
                 for layer_idx in range(num_layers)
             ]

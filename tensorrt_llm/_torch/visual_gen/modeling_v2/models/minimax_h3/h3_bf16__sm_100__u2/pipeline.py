@@ -201,7 +201,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             use_sm100_dit_attn=self._is_sm100_target,
             enable_u2_ce_fastpaths=self._is_sm100_target,
             enable_u2_online_rebal=self._is_sm100_target,
-            use_sm100_ffn_down_c21=self._is_sm100_target,
+            use_sm100_ffn_down_cute=self._is_sm100_target,
             replicate_refiner=self._replicate_refiner,
             adaln_plan_mode=(
                 "bit_exact_time_proj_batch_norm" if self._is_sm100_target else "stock"

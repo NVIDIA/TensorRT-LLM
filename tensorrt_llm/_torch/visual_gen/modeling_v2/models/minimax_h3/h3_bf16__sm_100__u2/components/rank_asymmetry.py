@@ -177,15 +177,15 @@ def precompile_u2_asym_kernels(
                 norm_stride=NORM_HEAD_STRIDE,
             )
     try:
-        from ..kernels.ffn_down_c21_cute import precompile_w5_c21_kernels
+        from ..kernels.ffn_down_cute import precompile_ffn_down_kernels
 
-        precompile_w5_c21_kernels(
+        precompile_ffn_down_kernels(
             device=device,
             include_ffn_down=True,
             include_to_out=True,
         )
     except (ImportError, RuntimeError, OSError, ValueError) as exc:
-        logger.debug("MiniMaxH3 c21 GEMM precompile skipped: %s", exc)
+        logger.debug("MiniMaxH3 CuTe GEMM precompile skipped: %s", exc)
 
 
 @dataclass(frozen=True)

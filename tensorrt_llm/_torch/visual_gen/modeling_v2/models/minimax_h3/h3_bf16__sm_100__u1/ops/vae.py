@@ -19,26 +19,26 @@ from ...kernels.fused_vae import (
     apply_vae_swiglu_fp16,
 )
 from ..kernels.vae_attn_cute import vae_attn_cute, vae_attn_cute_available
-from ..kernels.vae_ffn_w6 import (
+from ..kernels.vae_ffn_cute import (
     VAE_FFN_I_DIM,
     VAE_FFN_K_DIM,
     VAE_FFN_N_DIM,
-    apply_vae_ffn_w6,
-    vae_ffn_w6_available,
-    vae_ffn_w6_shape_ok,
+    apply_vae_ffn_cute,
+    vae_ffn_cute_available,
+    vae_ffn_cute_shape_ok,
 )
-from ..kernels.vae_gemm_res_w6 import (
+from ..kernels.vae_gemm_res_cute import (
     VAE_DOWN_PROJ_K_DIM,
     VAE_PROJ_N_DIM,
     VAE_TO_OUT_K_DIM,
-    apply_vae_gemm_res_ss_w6,
-    apply_vae_rmsnorm_rstd_fp16_w6,
-    vae_gemm_res_w6_available,
-    vae_gemm_res_w6_down_proj_shape_ok,
-    vae_gemm_res_w6_shape_ok,
-    vae_gemm_res_w6_to_out_shape_ok,
+    apply_vae_gemm_res_ss_cute,
+    apply_vae_rmsnorm_rstd_fp16_cute,
+    vae_gemm_res_cute_available,
+    vae_gemm_res_cute_down_proj_shape_ok,
+    vae_gemm_res_cute_shape_ok,
+    vae_gemm_res_cute_to_out_shape_ok,
 )
-from ..kernels.vae_post_stitch_w6 import apply_vae_pixel_to_uint8
+from ..kernels.vae_post_stitch_cute import apply_vae_pixel_to_uint8
 from ..kernels.vae_qkv_qk_rope_cute import (
     VAE_QKV_EPS,
     VAE_QKV_HEAD_DIM,
@@ -279,12 +279,12 @@ class H3VaeFfnSwiGLU(OpWrapper):
     )
 
     def available(self) -> bool:
-        return vae_ffn_w6_available()
+        return vae_ffn_cute_available()
 
     def shape_ok(
         self, weight_shape: tuple[int, ...], in_features: int, m_rows: int | None = None
     ) -> bool:
-        return vae_ffn_w6_shape_ok(weight_shape, in_features, m_rows)
+        return vae_ffn_cute_shape_ok(weight_shape, in_features, m_rows)
 
     def __call__(
         self,
@@ -294,7 +294,7 @@ class H3VaeFfnSwiGLU(OpWrapper):
         *,
         gate_first: bool = False,
     ) -> torch.Tensor:
-        return apply_vae_ffn_w6(x, weight, bias, gate_first=gate_first)
+        return apply_vae_ffn_cute(x, weight, bias, gate_first=gate_first)
 
     def reference(
         self,
@@ -353,20 +353,20 @@ class H3VaeGemmResNorm(OpWrapper):
     )
 
     def available(self) -> bool:
-        return vae_gemm_res_w6_available()
+        return vae_gemm_res_cute_available()
 
     def shape_ok(self, in_features: int, out_features: int) -> bool:
-        return vae_gemm_res_w6_shape_ok(in_features, out_features)
+        return vae_gemm_res_cute_shape_ok(in_features, out_features)
 
     def to_out_shape_ok(
         self, in_features: int, out_features: int, m_rows: int | None = None
     ) -> bool:
-        return vae_gemm_res_w6_to_out_shape_ok(in_features, out_features, m_rows)
+        return vae_gemm_res_cute_to_out_shape_ok(in_features, out_features, m_rows)
 
     def down_proj_shape_ok(
         self, in_features: int, out_features: int, m_rows: int | None = None
     ) -> bool:
-        return vae_gemm_res_w6_down_proj_shape_ok(in_features, out_features, m_rows)
+        return vae_gemm_res_cute_down_proj_shape_ok(in_features, out_features, m_rows)
 
     def __call__(
         self,
@@ -378,8 +378,8 @@ class H3VaeGemmResNorm(OpWrapper):
         norm_weight: torch.Tensor,
         eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        out, partial_ss = apply_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual)
-        normed = apply_vae_rmsnorm_rstd_fp16_w6(out, partial_ss, norm_weight, eps)
+        out, partial_ss = apply_vae_gemm_res_ss_cute(inp, weight, bias, scale, residual)
+        normed = apply_vae_rmsnorm_rstd_fp16_cute(out, partial_ss, norm_weight, eps)
         return out, normed
 
     def reference(
@@ -442,10 +442,10 @@ class H3VaeGemmResAdd(OpWrapper):
     )
 
     def available(self) -> bool:
-        return vae_gemm_res_w6_available()
+        return vae_gemm_res_cute_available()
 
     def shape_ok(self, in_features: int, out_features: int) -> bool:
-        return vae_gemm_res_w6_shape_ok(in_features, out_features)
+        return vae_gemm_res_cute_shape_ok(in_features, out_features)
 
     def __call__(
         self,
@@ -455,7 +455,7 @@ class H3VaeGemmResAdd(OpWrapper):
         residual: torch.Tensor,
         scale: torch.Tensor,
     ) -> torch.Tensor:
-        out, _ = apply_vae_gemm_res_ss_w6(inp, weight, bias, scale, residual)
+        out, _ = apply_vae_gemm_res_ss_cute(inp, weight, bias, scale, residual)
         return out
 
     def reference(

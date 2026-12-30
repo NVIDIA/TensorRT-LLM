@@ -65,6 +65,13 @@ from .components.vae import (
     decode_video,
     ensure_audio_vae_graph_captured,
 )
+from .kernels.bookend_ops import (
+    pre_denoise_opt_enabled,
+    pre_pool_prewarm_enabled,
+    pre_post_warmup_pool_refresh_enabled,
+    pre_scratch_reserve_sizes,
+    prewarm_pre_denoise_pools,
+)
 from .kernels.dit_attn_ce_scatter import cleanup_ce_scatter_states
 from .kernels.fmha_delegation import fmha_delegation_request_scope
 from .kernels.interstep_scheduler_triton import (
@@ -72,13 +79,6 @@ from .kernels.interstep_scheduler_triton import (
     build_interstep_schedule,
     fused_interstep_scheduler_step,
     schedule_matches_scheduler,
-)
-from .kernels.r5_bookend_ops import (
-    prewarm_r5_pre_pools,
-    r5_pre_opt_enabled,
-    r5_pre_pool_prewarm_enabled,
-    r5_pre_post_warmup_pool_refresh_enabled,
-    r5_pre_scratch_reserve_sizes,
 )
 from .ops.dit_attn_cute import cleanup_dit_attn_cute_caches
 from .ops.graph_off_policy import compile_graph_off, graph_off_execution_context
@@ -151,8 +151,8 @@ def _pre_scratch_reserve_sizes() -> tuple[int, ...]:
     retains warm free segments in both its small pool (2 MiB segments) and large pool (20 MiB
     segments) with zero persistent VRAM footprint during inference.
     """
-    if r5_pre_pool_prewarm_enabled():
-        return r5_pre_scratch_reserve_sizes()
+    if pre_pool_prewarm_enabled():
+        return pre_scratch_reserve_sizes()
     kib = 1024
     mib = 1024 * 1024
     return (
@@ -187,8 +187,8 @@ def _reserve_pre_denoise_scratch_pool(device: torch.device) -> int:
     """
     if device.type != "cuda" or not torch.cuda.is_available() or not _pre_scratch_reserve_enabled():
         return 0
-    if r5_pre_pool_prewarm_enabled():
-        stats = prewarm_r5_pre_pools(device)
+    if pre_pool_prewarm_enabled():
+        stats = prewarm_pre_denoise_pools(device)
         return int(stats.get("cuda_bytes", 0))
     sizes = _pre_scratch_reserve_sizes()
     holders: list[torch.Tensor] = []
@@ -308,9 +308,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         )
         self._text_encoder_is_fused = False
         self._text_encoder_checkpoint_dir: str | None = None
-        self._r5_meta_dev: torch.Tensor | None = None
-        self._r5_meta_host: torch.Tensor | None = None
-        self._r5_token_ids_host: torch.Tensor | None = None
+        self._pre_meta_dev: torch.Tensor | None = None
+        self._pre_meta_host: torch.Tensor | None = None
+        self._pre_token_ids_host: torch.Tensor | None = None
         self._rng_executor: Optional[ThreadPoolExecutor] = None
         self._randn_video_buf: Optional[torch.Tensor] = None
         self._randn_audio_buf: Optional[torch.Tensor] = None
@@ -413,12 +413,12 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             if isinstance(cache, dict):
                 cache.clear()
 
-    def _clear_r5_prompt_buffers(self) -> None:
-        self._r5_meta_dev = None
-        self._r5_meta_host = None
-        self._r5_token_ids_host = None
-        self._r5_token_ids_ring = None
-        self._r5_token_ids_ring_idx = 0
+    def _clear_pre_prompt_buffers(self) -> None:
+        self._pre_meta_dev = None
+        self._pre_meta_host = None
+        self._pre_token_ids_host = None
+        self._pre_token_ids_ring = None
+        self._pre_token_ids_ring_idx = 0
 
     def _release_attention_runtimes(self) -> None:
         with self._execution_context():
@@ -441,7 +441,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             ):
                 self.transformer.clear_adaln_cache()
             self._release_randn_buffers()
-            self._clear_r5_prompt_buffers()
+            self._clear_pre_prompt_buffers()
             self._audio_decode_stream = None
 
     def sleep(self) -> None:
@@ -480,7 +480,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             ):
                 self.transformer.clear_adaln_cache()
             self._release_randn_buffers()
-            self._clear_r5_prompt_buffers()
+            self._clear_pre_prompt_buffers()
             cleanup_ulysses_p2p_workspaces()
             cleanup_flashinfer_cute_sdpa_caches()
             cleanup_dit_attn_cute_caches()
@@ -545,37 +545,37 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
     ) -> torch.Tensor:
         return broadcast_tensor_from_rank0(tensor, rank=self.rank, device=self.device, dtype=dtype)
 
-    def _get_r5_meta_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _get_pre_meta_buffers(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return reusable (device, pinned-host) 12-int64 pre-denoise metadata tensors."""
-        if self._r5_meta_dev is None or self._r5_meta_dev.device != self.device:
-            self._r5_meta_dev = torch.zeros(12, dtype=torch.int64, device=self.device)
+        if self._pre_meta_dev is None or self._pre_meta_dev.device != self.device:
+            self._pre_meta_dev = torch.zeros(12, dtype=torch.int64, device=self.device)
         else:
-            self._r5_meta_dev.zero_()
-        if self._r5_meta_host is None:
+            self._pre_meta_dev.zero_()
+        if self._pre_meta_host is None:
             if self.device.type == "cuda" and torch.cuda.is_available():
                 try:
-                    self._r5_meta_host = torch.zeros(
+                    self._pre_meta_host = torch.zeros(
                         12, dtype=torch.int64, pin_memory=prefer_pinned()
                     )
                 except (RuntimeError, OSError):
-                    self._r5_meta_host = torch.zeros(12, dtype=torch.int64)
+                    self._pre_meta_host = torch.zeros(12, dtype=torch.int64)
             else:
-                self._r5_meta_host = torch.zeros(12, dtype=torch.int64)
+                self._pre_meta_host = torch.zeros(12, dtype=torch.int64)
         else:
-            self._r5_meta_host.zero_()
-        return self._r5_meta_dev, self._r5_meta_host
+            self._pre_meta_host.zero_()
+        return self._pre_meta_dev, self._pre_meta_host
 
     def _stage_token_ids(self, token_ids: list[int]) -> torch.Tensor:
         if self.device.type != "cuda" or not torch.cuda.is_available():
             return torch.tensor([token_ids], dtype=torch.long, device=self.device)
         seq_len = len(token_ids)
-        ring = getattr(self, "_r5_token_ids_ring", None)
+        ring = getattr(self, "_pre_token_ids_ring", None)
         if ring is None:
             ring = [None, None]
-            self._r5_token_ids_ring = ring
-            self._r5_token_ids_ring_idx = 0
-        slot = int(getattr(self, "_r5_token_ids_ring_idx", 0)) % len(ring)
-        self._r5_token_ids_ring_idx = (slot + 1) % len(ring)
+            self._pre_token_ids_ring = ring
+            self._pre_token_ids_ring_idx = 0
+        slot = int(getattr(self, "_pre_token_ids_ring_idx", 0)) % len(ring)
+        self._pre_token_ids_ring_idx = (slot + 1) % len(ring)
         buf = ring[slot]
         if buf is None or int(buf.shape[1]) < seq_len:
             capacity = max(512, seq_len)
@@ -584,7 +584,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             except (RuntimeError, OSError):
                 return torch.tensor([token_ids], dtype=torch.long, device=self.device)
             ring[slot] = buf
-            self._r5_token_ids_host = buf
+            self._pre_token_ids_host = buf
         host_view = buf[:, :seq_len]
         host_view[0].copy_(torch.tensor(token_ids, dtype=torch.long))
         device_ids = torch.empty((1, seq_len), dtype=torch.long, device=self.device)
@@ -597,7 +597,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         keyframes: list[Image.Image],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Coordinate TE errors, shapes, and text-only tags in 1 AllReduce + 1 Broadcast."""
-        use_r5_pre = r5_pre_opt_enabled()
+        use_pre_denoise_opt = pre_denoise_opt_enabled()
         # Reserve the 12-int64 device error-control buffer BEFORE encoding so error
         # coordination never requires allocation inside the exception handler.
         meta = torch.zeros(12, dtype=torch.int64, device=self.device)
@@ -606,9 +606,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         text_token_tags: torch.Tensor | None = None
         tags_cpu: torch.Tensor | None = None
         local_error: Exception | None = None
-        if use_r5_pre:
+        if use_pre_denoise_opt:
             try:
-                meta, meta_host = self._get_r5_meta_buffers()
+                meta, meta_host = self._get_pre_meta_buffers()
             except (RuntimeError, OSError) as buf_err:
                 logger.warning(
                     "MiniMax-H3 rank %d pinned metadata allocation failed (%s); "
@@ -646,7 +646,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                     for idx, dim_size in enumerate(text_token_tags.shape):
                         meta_cpu[7 + idx] = int(dim_size)
                     meta_cpu[11] = 1 if all_text_tags else 0
-                    if use_r5_pre and meta_host is not None:
+                    if use_pre_denoise_opt and meta_host is not None:
                         for idx, val in enumerate(meta_cpu):
                             meta_host[idx] = val
                         meta.copy_(meta_host, non_blocking=(self.device.type == "cuda"))
@@ -1157,8 +1157,8 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                         self.vae.finalize_pending_tile_calibration(
                             audio_events=audio_calib_events,
                         )
-                        if r5_pre_post_warmup_pool_refresh_enabled():
-                            prewarm_r5_pre_pools(self.device)
+                        if pre_post_warmup_pool_refresh_enabled():
+                            prewarm_pre_denoise_pools(self.device)
                 except Exception:
                     if pending_tile_calib and hasattr(self.vae, "clear_pending_tile_calibration"):
                         self.vae.clear_pending_tile_calibration()
@@ -1934,9 +1934,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 if reserved > 0 and self.rank == 0:
                     logger.info(
                         "MiniMax-H3 pre-warmed CUDACachingAllocator pre_denoise "
-                        "scratch pools (%.1f MiB, r5_pre_opt=%s).",
+                        "scratch pools (%.1f MiB, pre_denoise_opt=%s).",
                         reserved / (1024.0 * 1024.0),
-                        r5_pre_opt_enabled(),
+                        pre_denoise_opt_enabled(),
                     )
 
     def torch_compile(self) -> None:

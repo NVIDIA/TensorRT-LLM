@@ -1,7 +1,6 @@
 {
   "schema": "h3.seg1_lut/2",
-  "version": "v9_sustained",
-  "timestamp_utc": "2026-12-23T02:18:27.874892+00:00",
+  "version": "sustained",
   "gpu_name": "NVIDIA GB200",
   "sm": "SM100",
   "ref_freq_mhz": 1214.5,
