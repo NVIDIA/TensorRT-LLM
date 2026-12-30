@@ -351,14 +351,20 @@ c.execute("SELECT process, test, stage, kind, reason FROM taint_rows").fetchall(
 CBTS_DIR="$(pwd)/jenkins/scripts/cbts"
 COV_DIR="${CBTS_DIR}/cbts/coverage/collection"
 export TRTLLM_WHEEL_PATH=/usr/local/lib/python3.12/dist-packages
-export JOB_WORKSPACE=/tmp/cbts_smoke STAGE_NAME=smoke
+export JOB_WORKSPACE=/tmp/cbts_smoke STAGE_NAME=smoke-x86_64-1
 "${COV_DIR}/make_coveragerc.sh"
 export PYTHONPATH="${CBTS_DIR}/cbts_injectors:${CBTS_DIR}:${PYTHONPATH:-}"
 export CBTS_COVERAGE_CONFIG="${JOB_WORKSPACE}/.coveragerc"
 export CBTS_STAGE="${STAGE_NAME}" CBTS_PROCESS_ROLE=outer_pytest
+while IFS= read -r entry; do
+    case "${entry}" in
+        LD_PRELOAD=*) if [ -n "${entry#LD_PRELOAD=}" ]; then export "${entry}"; else unset LD_PRELOAD; fi ;;
+        CBTS_TORCH_DISPATCH_SO=*) export "${entry}" ;;
+    esac
+done < <(PYTHONPATH="${CBTS_DIR}" python3 -m cbts.coverage.collection.native_runtime "$(pwd)")
 cd tests/integration/defs
 pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16"
-cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.*.sqlite'
+cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.*.sqlite' --native-build-graph /path/to/cbts_native_build_graph_x86_64.json.gz --out-sqlite cbts_touchmap.sqlite
 ```
 
 
