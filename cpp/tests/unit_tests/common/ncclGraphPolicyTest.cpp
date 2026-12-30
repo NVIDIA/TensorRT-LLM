@@ -60,15 +60,15 @@ tensorrt_llm::common::NcclGraphPolicy defaultPolicy()
 {
     using namespace tensorrt_llm::common;
     auto const value = std::string(kDefaultNcclGraphPolicy);
-    return value == "auto" ? NcclGraphPolicy::kAuto
-        : value == "sync"  ? NcclGraphPolicy::kSync
-                           : NcclGraphPolicy::kSplit;
+    return value == "nccl_graph_mixing" ? NcclGraphPolicy::kNcclGraphMixing
+        : value == "sync"               ? NcclGraphPolicy::kSync
+                                        : NcclGraphPolicy::kSplit;
 }
 
 bool policySupported(char const* policy)
 {
     using namespace tensorrt_llm::common;
-    return std::string(policy) == "none" || std::string(policy) == "auto"
+    return std::string(policy) == "none" || std::string(policy) == "nccl_graph_mixing"
         || (std::string(policy) == "sync" && kNcclGraphSyncSupported)
         || (std::string(policy) == "split" && kNcclGraphSplitSupported);
 }
@@ -124,7 +124,7 @@ int checkPolicy(char const* contents, char const* policy, char const* overrideVa
     {
         auto const selected = tensorrt_llm::common::getEnvNcclGraphPolicy();
         auto const expected = std::string(policy) == "none" ? tensorrt_llm::common::NcclGraphPolicy::kNone
-            : std::string(policy) == "auto"                 ? tensorrt_llm::common::NcclGraphPolicy::kAuto
+            : std::string(policy) == "nccl_graph_mixing"    ? tensorrt_llm::common::NcclGraphPolicy::kNcclGraphMixing
             : std::string(policy) == "split"                ? tensorrt_llm::common::NcclGraphPolicy::kSplit
                                                             : tensorrt_llm::common::NcclGraphPolicy::kSync;
         resolved = selected == expected;
@@ -209,17 +209,17 @@ bool rejectsStartupPolicy(char const* policy)
 TEST(NcclGraphPolicyDeathTest, RejectsDisabledMixingFromConfigInColdProcess)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", nullptr, false)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", nullptr, false)),
         ::testing::ExitedWithCode(0), "");
 }
 
 TEST(NcclGraphPolicyDeathTest, AcceptsCompatibleConfigInColdProcess)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "auto", nullptr, true)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "nccl_graph_mixing", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(
-        std::exit(checkPolicy("# No graph override\n", "auto", nullptr, true)), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("# No graph override\n", "nccl_graph_mixing", nullptr, true)),
+        ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(
         std::exit(checkPolicy("# No graph override\n", "sync", nullptr, true)), ::testing::ExitedWithCode(0), "");
 }
@@ -227,20 +227,20 @@ TEST(NcclGraphPolicyDeathTest, AcceptsCompatibleConfigInColdProcess)
 TEST(NcclGraphPolicyDeathTest, EnvironmentTakesPrecedenceOverConfig)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", "1", true)), ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(
-        std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "auto", "0", false)), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", "1", true)),
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "nccl_graph_mixing", "0", false)),
+        ::testing::ExitedWithCode(0), "");
 }
 
 TEST(NcclGraphPolicyDeathTest, FirstConfigDefinitionWins)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy(
-                    "# comment\nNCCL_GRAPH_MIXING_SUPPORT=0\nNCCL_GRAPH_MIXING_SUPPORT=1\n", "auto", nullptr, false)),
+    EXPECT_EXIT(std::exit(checkPolicy("# comment\nNCCL_GRAPH_MIXING_SUPPORT=0\nNCCL_GRAPH_MIXING_SUPPORT=1\n",
+                    "nccl_graph_mixing", nullptr, false)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(
-        std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\nNCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", nullptr, true)),
+    EXPECT_EXIT(std::exit(checkPolicy(
+                    "NCCL_GRAPH_MIXING_SUPPORT=1\nNCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
 }
 
@@ -256,20 +256,21 @@ TEST(NcclGraphPolicyDeathTest, SyncRejectsMixingOverrideFromConfig)
 TEST(NcclGraphPolicyDeathTest, AcceptsCrLfConfigInColdProcess)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("# comment\r\nNCCL_GRAPH_MIXING_SUPPORT=1\r\n", "auto", nullptr, true)),
+    EXPECT_EXIT(
+        std::exit(checkPolicy("# comment\r\nNCCL_GRAPH_MIXING_SUPPORT=1\r\n", "nccl_graph_mixing", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\r\n", "auto", nullptr, false)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\r\n", "nccl_graph_mixing", nullptr, false)),
         ::testing::ExitedWithCode(0), "");
 }
 
 TEST(NcclGraphPolicyDeathTest, PreservesSignificantConfigWhitespace)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1 \r\n", "auto", nullptr, false)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1 \r\n", "nccl_graph_mixing", nullptr, false)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\r\r\n", "auto", nullptr, false)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\r\r\n", "nccl_graph_mixing", nullptr, false)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT =0\r\n", "auto", nullptr, true)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT =0\r\n", "nccl_graph_mixing", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
 }
 
@@ -280,9 +281,11 @@ TEST(NcclGraphPolicyDeathTest, ReadsHomeConfigInColdProcess)
         GTEST_SKIP() << "This NCCL runtime uses the passwd home directory";
     }
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", nullptr, false, ConfigLocation::kHome)),
+    EXPECT_EXIT(std::exit(checkPolicy(
+                    "NCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", nullptr, false, ConfigLocation::kHome)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\r\n", "auto", nullptr, true, ConfigLocation::kHome)),
+    EXPECT_EXIT(std::exit(checkPolicy(
+                    "NCCL_GRAPH_MIXING_SUPPORT=1\r\n", "nccl_graph_mixing", nullptr, true, ConfigLocation::kHome)),
         ::testing::ExitedWithCode(0), "");
 }
 
@@ -293,25 +296,27 @@ TEST(NcclGraphPolicyDeathTest, EmptyConfigPathUsesHome)
         GTEST_SKIP() << "This NCCL runtime uses the passwd home directory";
     }
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", nullptr, false, ConfigLocation::kEmptyExplicit)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", nullptr, false,
+                    ConfigLocation::kEmptyExplicit)),
         ::testing::ExitedWithCode(0), "");
 }
 
 TEST(NcclGraphPolicyDeathTest, ExplicitConfigTakesPrecedenceOverHome)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "auto", nullptr, true, ConfigLocation::kExplicit,
-                    "NCCL_GRAPH_MIXING_SUPPORT=0\n")),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "nccl_graph_mixing", nullptr, true,
+                    ConfigLocation::kExplicit, "NCCL_GRAPH_MIXING_SUPPORT=0\n")),
         ::testing::ExitedWithCode(0), "");
 }
 
 TEST(NcclGraphPolicyDeathTest, EnvironmentTakesPrecedenceOverHome)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", "1", true, ConfigLocation::kHome)),
+    EXPECT_EXIT(
+        std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", "1", true, ConfigLocation::kHome)),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "auto", "0", false, ConfigLocation::kHome)),
+    EXPECT_EXIT(
+        std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "nccl_graph_mixing", "0", false, ConfigLocation::kHome)),
         ::testing::ExitedWithCode(0), "");
 }
 
@@ -322,7 +327,8 @@ TEST(NcclGraphPolicyDeathTest, UnsetHomeHasNoUserConfig)
         GTEST_SKIP() << "This NCCL runtime uses the passwd home directory";
     }
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "auto", nullptr, true, ConfigLocation::kNoHome)),
+    EXPECT_EXIT(std::exit(checkPolicy(
+                    "NCCL_GRAPH_MIXING_SUPPORT=0\n", "nccl_graph_mixing", nullptr, true, ConfigLocation::kNoHome)),
         ::testing::ExitedWithCode(0), "");
 }
 
@@ -337,7 +343,9 @@ TEST(NcclGraphPolicyDeathTest, ResolvesExplicitPolicies)
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(std::exit(checkStartupPolicy("sync", tensorrt_llm::common::NcclGraphPolicy::kSync) ? 0 : 1),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkStartupPolicy("auto", tensorrt_llm::common::NcclGraphPolicy::kAuto) ? 0 : 1),
+    EXPECT_EXIT(
+        std::exit(
+            checkStartupPolicy("nccl_graph_mixing", tensorrt_llm::common::NcclGraphPolicy::kNcclGraphMixing) ? 0 : 1),
         ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(checkStartupPolicy("split", tensorrt_llm::common::NcclGraphPolicy::kSplit) ? 0 : 1),
         ::testing::ExitedWithCode(0), "");
@@ -348,6 +356,8 @@ TEST(NcclGraphPolicyDeathTest, RejectsInvalidPoliciesWithDiagnostic)
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(std::exit(rejectsStartupPolicy("") ? 0 : 1), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(rejectsStartupPolicy("AUTO") ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(rejectsStartupPolicy("auto") ? 0 : 1), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(rejectsStartupPolicy("NCCL_GRAPH_MIXING") ? 0 : 1), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(rejectsStartupPolicy("unknown") ? 0 : 1), ::testing::ExitedWithCode(0), "");
 }
 
@@ -358,7 +368,10 @@ TEST(NcclGraphPolicyDeathTest, CachesPolicyAfterStartup)
         std::exit(checkStartupPolicy(nullptr, defaultPolicy(), true) ? 0 : 1), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(checkStartupPolicy("sync", tensorrt_llm::common::NcclGraphPolicy::kSync, true) ? 0 : 1),
         ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(std::exit(checkStartupPolicy("auto", tensorrt_llm::common::NcclGraphPolicy::kAuto, true) ? 0 : 1),
+    EXPECT_EXIT(
+        std::exit(checkStartupPolicy("nccl_graph_mixing", tensorrt_llm::common::NcclGraphPolicy::kNcclGraphMixing, true)
+                ? 0
+                : 1),
         ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(checkStartupPolicy("split", tensorrt_llm::common::NcclGraphPolicy::kSplit, true) ? 0 : 1),
         ::testing::ExitedWithCode(0), "");
@@ -392,7 +405,7 @@ TEST(NcclGraphPolicyDeathTest, SplitResourceSharingUsesEnvironmentPrecedence)
 TEST(NcclGraphPolicyDeathTest, SharedPoliciesAllowParentResourceSharing)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "auto", nullptr, true)),
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "nccl_graph_mixing", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=1\n", "sync", nullptr, true)),
         ::testing::ExitedWithCode(0), "");
@@ -441,9 +454,9 @@ TEST(NcclGraphPolicyDeathTest, ExplicitPolicyOverridesTopology)
     EXPECT_EXIT(
         {
             using namespace tensorrt_llm::common;
-            setStartupPolicyEnvironment("auto");
+            setStartupPolicyEnvironment("nccl_graph_mixing");
             configureNcclGraphDefault(true);
-            std::exit(getEnvNcclGraphPolicy() == NcclGraphPolicy::kAuto ? 0 : 1);
+            std::exit(getEnvNcclGraphPolicy() == NcclGraphPolicy::kNcclGraphMixing ? 0 : 1);
         },
         ::testing::ExitedWithCode(0), "");
 }

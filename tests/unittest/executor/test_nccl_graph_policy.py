@@ -101,7 +101,7 @@ def test_rank_agreed_domain(
     assert module._one_nvlink_domain(rows) is expected
 
 
-@pytest.mark.parametrize("selection", ["auto", "sync", "split", "none", "invalid"])
+@pytest.mark.parametrize("selection", ["nccl_graph_mixing", "sync", "split", "none", "invalid"])
 def test_explicit_policy_skips_topology(
     policy: tuple[ModuleType, SimpleNamespace], monkeypatch: pytest.MonkeyPatch, selection: str
 ) -> None:

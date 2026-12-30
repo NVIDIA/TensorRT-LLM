@@ -235,21 +235,21 @@ NcclGraphPolicy getEnvNcclGraphPolicy()
         std::lock_guard<std::mutex> lock(state.mutex);
         auto const value
             = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or(state.nvlinkOnly ? "none" : kDefaultNcclGraphPolicy);
-        TLLM_CHECK_WITH_INFO(value == "none" || value == "sync" || value == "auto" || value == "split",
-            "TRTLLM_NCCL_GRAPH_POLICY must be 'none', 'sync', 'auto' or 'split', got '%s'", value.c_str());
+        TLLM_CHECK_WITH_INFO(value == "none" || value == "sync" || value == "nccl_graph_mixing" || value == "split",
+            "TRTLLM_NCCL_GRAPH_POLICY must be 'none', 'sync', 'nccl_graph_mixing' or 'split', got '%s'", value.c_str());
         auto const result = value == "none" ? NcclGraphPolicy::kNone
-            : value == "auto"               ? NcclGraphPolicy::kAuto
+            : value == "nccl_graph_mixing"  ? NcclGraphPolicy::kNcclGraphMixing
             : value == "split"              ? NcclGraphPolicy::kSplit
                                             : NcclGraphPolicy::kSync;
-        TLLM_CHECK_WITH_INFO(result == NcclGraphPolicy::kNone || result == NcclGraphPolicy::kAuto
+        TLLM_CHECK_WITH_INFO(result == NcclGraphPolicy::kNone || result == NcclGraphPolicy::kNcclGraphMixing
                 || (result == NcclGraphPolicy::kSync && kNcclGraphSyncSupported)
                 || (result == NcclGraphPolicy::kSplit && kNcclGraphSplitSupported),
             "TRTLLM_NCCL_GRAPH_POLICY=%s is not supported by this build", value.c_str());
         auto const mixing = getNcclConfigValue("NCCL_GRAPH_MIXING_SUPPORT");
-        TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kAuto && *mixing == "1")
+        TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kNcclGraphMixing && *mixing == "1")
                 || (result == NcclGraphPolicy::kNone && *mixing == "0"),
             "Remove NCCL_GRAPH_MIXING_SUPPORT from the environment and NCCL configuration files; "
-            "only 'auto' with NCCL_GRAPH_MIXING_SUPPORT=1 or 'none' with 0 is compatible");
+            "only 'nccl_graph_mixing' with NCCL_GRAPH_MIXING_SUPPORT=1 or 'none' with 0 is compatible");
         if (result == NcclGraphPolicy::kSplit)
         {
             auto const splitShare = getNcclConfigValue("NCCL_COMM_SPLIT_SHARE_RESOURCES");
