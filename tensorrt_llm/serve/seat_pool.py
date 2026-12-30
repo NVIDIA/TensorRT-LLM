@@ -125,6 +125,8 @@ class Waiter:
     # conversation's last successful request when it joined, or None if unknown.
     conversation_id: Optional[str] = None
     size_s: Optional[float] = None
+    # A local fleet can start waiting before it reaches this queue.
+    handoff_at: Optional[float] = None
 
 
 # A ranked heap key: -priority, or (size_s, arrival) with shortest_previous_turn.
@@ -292,6 +294,12 @@ class SeatPool:
         """The waiting requests, in the order they joined."""
         return list(self._waiters.values())
 
+    def check_handoff(self, handoff_at: float) -> None:
+        """Reject a placement replay after the original transfer deadline."""
+        limit = self.kv_transfer_timeout_s
+        if limit is not None and self._clock() - handoff_at >= limit * (1.0 - KV_DEADLINE_MARGIN):
+            raise NoGenerationSeatError("The local KV handoff exceeded the transfer timeout")
+
     def add(
         self,
         rid: int,
@@ -300,6 +308,8 @@ class SeatPool:
         future: Optional["asyncio.Future[str]"],
         orig_elapsed_s: Any = None,
         conversation_id: Optional[str] = None,
+        *,
+        handoff_at: Optional[float] = None,
     ) -> Waiter:
         """A new waiter: it arrived ``orig_elapsed_s`` ago (a context phase has run), else now."""
         if rid in self._waiters:
@@ -311,7 +321,9 @@ class SeatPool:
                 arrival = now - max(0.0, float(orig_elapsed_s))
         deadline = None
         if self.kv_transfer_timeout_s is not None:
-            deadline = now + self.kv_transfer_timeout_s * (1.0 - KV_DEADLINE_MARGIN)
+            # A local fleet can spend part of the transfer budget connecting to the coordinator.
+            start = now if handoff_at is None else min(now, handoff_at)
+            deadline = start + self.kv_transfer_timeout_s * (1.0 - KV_DEADLINE_MARGIN)
         waiter = Waiter(
             rid=rid,
             seq=next(self._seq),
@@ -321,6 +333,7 @@ class SeatPool:
             future=future,
             deadline=deadline,
             entered=now,
+            handoff_at=handoff_at,
         )
         if (
             self._by_size
@@ -380,10 +393,13 @@ class SeatPool:
         return max(0.0, waiter.deadline - self._clock())
 
     def expiry_message(self, waiter: Waiter) -> str:
+        start = (
+            waiter.entered if waiter.handoff_at is None else min(waiter.entered, waiter.handoff_at)
+        )
         return (
             f"generation request {waiter.rid} found no free seat within the context servers' KV "
-            f"transfer timeout ({(waiter.deadline - waiter.entered) / (1.0 - KV_DEADLINE_MARGIN):g} s "
-            f"less a {KV_DEADLINE_MARGIN:.0%} margin, after it joined the queue; "
+            f"transfer timeout ({(waiter.deadline - start) / (1.0 - KV_DEADLINE_MARGIN):g} s "
+            f"less a {KV_DEADLINE_MARGIN:.0%} margin, including local connection time; "
             f"{self._clock() - waiter.arrival:.1f} s since it arrived); a context server with the "
             f"C++ transceiver has dropped the KV cache transfer by then"
         )

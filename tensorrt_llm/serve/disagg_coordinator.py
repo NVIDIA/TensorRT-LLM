@@ -36,9 +36,11 @@ Two implementations for the coordinator/worker deployment:
 """
 
 import asyncio
+import errno
 import heapq
 import math
 import os
+import sys
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -47,6 +49,11 @@ from typing import Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
 import aiohttp
 import msgpack
+from aiohttp.client_exceptions import UnixClientConnectorError
+from aiohttp.client_proto import ResponseHandler
+from aiohttp.client_reqrep import ConnectionKey
+from aiohttp.helpers import async_timeout
+from aiohttp.tracing import Trace
 
 from tensorrt_llm.disaggregated_params import get_global_disagg_request_id
 from tensorrt_llm.llmapi.disagg_utils import (
@@ -66,6 +73,7 @@ from tensorrt_llm.serve.cluster_storage import (
 )
 from tensorrt_llm.serve.coordinator_auth import (
     MAX_REQUEST_AGE_S,
+    TIME_HEADER,
     VERIFIED_HEADER,
     CoordinatorAuthError,
     CoordinatorSession,
@@ -94,6 +102,7 @@ from tensorrt_llm.serve.router import (
     ReservationNotFoundError,
     Router,
     ServerPreparationPending,
+    _PooledFinish,
     build_disagg_routers,
 )
 
@@ -1243,6 +1252,285 @@ def coordinator_base_url(remote_url: str) -> str:
     return remote_url.rstrip("/")
 
 
+class _CoordinatorUnixConnector(aiohttp.UnixConnector):
+    """Wait for space in the Linux coordinator accept queue before sending HTTP."""
+
+    # A pooled /select can wait an hour for a seat after dispatch. Its caller
+    # shields that operation on cancellation. Bound the pre-send backlog wait
+    # separately using the regular coordinator connection budget.
+    _BACKLOG_TIMEOUT_S = 5.0
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        limit: int = 0,
+        keepalive_timeout: float = COORDINATOR_KEEPALIVE_TIMEOUT_S,
+    ) -> None:
+        super().__init__(path, limit=limit, keepalive_timeout=keepalive_timeout)
+        self._pending: OrderedDict[aiohttp.ClientRequest, asyncio.Event] = OrderedDict()
+        self._waiting_finishes: dict[_PooledFinish, None] = {}
+        self._overtaken: aiohttp.ClientRequest | None = None
+        self._next_dial = 0.0
+
+    def _wake_next(self) -> None:
+        if self._pending:
+            next(iter(self._pending.values())).set()
+
+    def _release(
+        self, key: ConnectionKey, protocol: ResponseHandler, *, should_close: bool = False
+    ) -> None:
+        super()._release(key, protocol, should_close=should_close)
+        if self._conns.get(key):
+            for finish in self._waiting_finishes:
+                if finish.reuse_only:
+                    finish.wake.set()
+                    break
+            self._wake_next()
+
+    async def _get(
+        self, key: ConnectionKey, traces: list[Trace]
+    ) -> aiohttp.connector.Connection | None:
+        dial = CoordinatorDelegatingRouter.select_dial.get()
+        if dial is not None:
+            dial.reserved = False
+        if (
+            not self._waiting_finishes
+            or CoordinatorDelegatingRouter.pooled_finish.get() is not None
+        ):
+            return await super()._get(key, traces)
+
+        # A seat waiter must leave a socket for each release. A short control
+        # only defers to a release that can use the socket immediately.
+        reserved = len(self._waiting_finishes)
+        if dial is None or not dial.pooled:
+            reserved = sum(f.connecting or f.reuse_only for f in self._waiting_finishes)
+            if not reserved or self._overtaken is not None:
+                return await super()._get(key, traces)
+
+        # aiohttp 3.10 uses a LIFO list. Later versions use a FIFO deque.
+        idle = self._conns.get(key)
+        if not idle:
+            return None
+        now = time.monotonic()
+        live = []
+        visited = 0
+        for proto, released in idle:
+            visited += 1
+            if proto.is_connected() and now - released <= self._keepalive_timeout:
+                live.append((proto, released))
+                if len(live) > reserved:
+                    break
+            else:
+                proto.close()
+        spare = live.pop(0) if len(live) > reserved else None
+        if isinstance(idle, list):
+            idle[:visited] = live
+        else:
+            for _ in range(visited):
+                idle.popleft()
+            idle.extendleft(reversed(live))
+        if dial is not None:
+            dial.reserved = bool(live)
+        if spare is None:
+            return None
+
+        # Expose only the selected spare. If it expires during checkout,
+        # aiohttp cannot fall through to a reserved socket. Without traces
+        # this checkout does not yield. Restore the pool before callbacks.
+        self._conns[key] = type(idle)([spare])
+        try:
+            conn = await super()._get(key, [])
+        finally:
+            self._conns[key] = idle
+        if conn is not None:
+            try:
+                for trace in traces:
+                    await trace.send_connection_reuseconn()
+            except BaseException:
+                conn.close()
+                raise
+        return conn
+
+    async def _create_connection(
+        self, req: aiohttp.ClientRequest, traces: list[Trace], timeout: aiohttp.ClientTimeout
+    ) -> ResponseHandler:
+        finish = CoordinatorDelegatingRouter.pooled_finish.get()
+        if finish is not None and finish.reuse_only:
+            if time.monotonic() < finish.retry_at:
+                raise aiohttp.ClientConnectionError("Returned coordinator connection is busy")
+            finish.reuse_only = False
+        # The event loop owns the socket, including cancellation during handoff.
+        protocol = await super()._create_connection(req, traces, timeout)
+        # On a full AF_UNIX queue uvloop reports EAGAIN, but asyncio may
+        # see SO_ERROR == 0 even though the socket has no peer.
+        transport = protocol.transport
+        if transport is None:
+            raise aiohttp.ClientConnectionError("Missing coordinator transport")
+        try:
+            transport.get_extra_info("socket").getpeername()
+        except OSError as exc:
+            protocol.close()
+            if exc.errno == errno.ENOTCONN:
+                exc = BlockingIOError(errno.EAGAIN, "Coordinator accept queue is full")
+            raise UnixClientConnectorError(self.path, req.connection_key, exc) from exc
+        return protocol
+
+    async def connect(
+        self, req: aiohttp.ClientRequest, traces: list[Trace], timeout: aiohttp.ClientTimeout
+    ) -> aiohttp.connector.Connection:
+        dial = CoordinatorDelegatingRouter.select_dial.get()
+        finish = CoordinatorDelegatingRouter.pooled_finish.get()
+        if finish is not None:
+            if time.monotonic() >= finish.retry_at:
+                finish.reuse_only = False
+            if finish.waiters is not self._waiting_finishes:
+                finish.release()
+                finish.waiters = self._waiting_finishes
+                key = req.connection_key
+                finish.idle = lambda: bool(self._conns.get(key))
+            finish.reserve()
+            finish.connecting = True
+        start = time.monotonic()
+        if dial is not None:
+            dial.connecting = True
+            dial.observed += 1
+        try:
+            expires = None
+            if TIME_HEADER in req.headers:
+                expires = int(req.headers[TIME_HEADER]) + MAX_REQUEST_AGE_S - 1
+                if time.time() >= expires:
+                    raise asyncio.TimeoutError
+            if dial is not None and dial.cancelled:
+                raise asyncio.CancelledError
+            # A trace-free pool hit cannot suspend. Skip the connection timer.
+            conn = None
+            if (
+                self._conns
+                and not self._waiting_finishes
+                and not traces
+                and not req.proxy
+                and not self.closed
+            ):
+                conn = await self._get(req.connection_key, traces)
+            if conn is None:
+                if dial is not None:
+                    for bound in (dial.sock_connect, timeout.sock_connect, timeout.connect):
+                        if bound and bound > 0:
+                            dial.remaining = min(dial.remaining, bound)
+                conn = await self._connect_with_retry(req, traces, timeout, expires)
+            if dial is not None:
+                dial.acquired = True
+            return conn
+        finally:
+            if dial is not None:
+                dial.remaining -= time.monotonic() - start
+                dial.connecting = False
+            if finish is not None:
+                finish.release()
+            if self._pending.pop(req, None) is not None:
+                if self._overtaken is req:
+                    self._overtaken = None
+                self._wake_next()
+
+    async def _connect_with_retry(
+        self,
+        req: aiohttp.ClientRequest,
+        traces: list[Trace],
+        timeout: aiohttp.ClientTimeout,
+        expires: int | None,
+    ) -> aiohttp.connector.Connection:
+        dial = CoordinatorDelegatingRouter.select_dial.get()
+        finish = CoordinatorDelegatingRouter.pooled_finish.get()
+        limits = [t for t in (timeout.connect, timeout.sock_connect) if t and t > 0]
+        if dial is not None:
+            limits.append(dial.remaining)
+        if expires is not None:
+            limits.append(expires - time.time())
+        deadline = self._loop.time() + min(limits, default=math.inf)
+        delay = 0.001
+        event = None
+        async with async_timeout.timeout_at(deadline if limits else None) as timer:
+            while True:
+                if self.closed:
+                    raise aiohttp.ClientConnectionError("Coordinator connector is closed")
+                if dial is not None and dial.cancelled:
+                    raise asyncio.CancelledError
+                if self._loop.time() >= deadline or (
+                    expires is not None and time.time() >= expires
+                ):
+                    raise asyncio.TimeoutError
+                first = next(iter(self._pending), None)
+                can_dial = first is None or (first is req and self._loop.time() >= self._next_dial)
+                try:
+                    if can_dial:
+                        conn = await super().connect(req, traces, timeout)
+                    else:
+                        # A notification only permits another pool lookup.
+                        conn = await self._get(req.connection_key, traces)
+                except UnixClientConnectorError as exc:
+                    conn = None
+                    if exc.errno != errno.EAGAIN:
+                        # A reserved socket can outlive an unlinked listener.
+                        if not (dial and dial.reserved and exc.errno == errno.ENOENT):
+                            raise
+                    if event is None:
+                        logger.warning_once(
+                            "Coordinator Unix socket accept queue is full. Waiting for space.",
+                            key="coordinator_uds_backlog_full",
+                        )
+                    if not self._pending or next(iter(self._pending)) is req:
+                        self._next_dial = self._loop.time() + delay
+                        delay = min(delay * 2, 0.05)
+                if conn is not None:
+                    if dial is not None and dial.cancelled:
+                        conn.release()
+                        raise asyncio.CancelledError
+                    if self._loop.time() >= deadline or (
+                        expires is not None and time.time() >= expires
+                    ):
+                        conn.release()
+                        raise asyncio.TimeoutError
+                    if can_dial:
+                        self._next_dial = 0.0
+                    return conn
+
+                if event is None:
+                    deadline = min(deadline, self._loop.time() + self._BACKLOG_TIMEOUT_S)
+                    timer.reschedule(deadline)
+                    event = self._enqueue(req, finish)
+                await self._wait_for_turn(req, event)
+
+    def _enqueue(self, req: aiohttp.ClientRequest, finish: _PooledFinish | None) -> asyncio.Event:
+        # Let one release pass the oldest caller. The same caller cannot
+        # lose its turn again. A release already dialing keeps its place.
+        first = next(iter(self._pending), None)
+        event = asyncio.Event()
+        self._pending[req] = event
+        if (
+            finish is not None
+            and first is not None
+            and self._overtaken is None
+            and not any(f.connecting and f is not finish for f in self._waiting_finishes)
+        ):
+            self._overtaken = first
+            self._pending.move_to_end(req, last=False)
+        return event
+
+    async def _wait_for_turn(self, req: aiohttp.ClientRequest, event: asyncio.Event) -> None:
+        handle = None
+        if next(iter(self._pending)) is req:
+            if self._next_dial <= self._loop.time():
+                return
+            handle = self._loop.call_at(self._next_dial, event.set)
+        try:
+            await event.wait()
+        finally:
+            if handle is not None:
+                handle.cancel()
+            event.clear()
+
+
 def make_coordinator_session(
     remote_url: str, internal_request_auth_key: Optional[str] = None
 ) -> CoordinatorSession:
@@ -1271,9 +1559,9 @@ def make_coordinator_session(
     if remote_url.startswith(COORDINATOR_UDS_SCHEME):
         sock_path = remote_url[len(COORDINATOR_UDS_SCHEME) :]
         session = aiohttp.ClientSession(
-            connector=aiohttp.UnixConnector(
-                path=sock_path, limit=0, keepalive_timeout=COORDINATOR_KEEPALIVE_TIMEOUT_S
-            )
+            connector=(
+                _CoordinatorUnixConnector if sys.platform == "linux" else aiohttp.UnixConnector
+            )(path=sock_path, limit=0, keepalive_timeout=COORDINATOR_KEEPALIVE_TIMEOUT_S)
         )
     else:
         session = aiohttp.ClientSession(
@@ -1454,13 +1742,23 @@ class CoordinatorClient(DisaggCoordinator):
         """
         loop = asyncio.get_event_loop()
         deadline = loop.time() + self._startup_timeout_s
+        bounded = (
+            sys.platform == "linux"
+            and self._remote_url_raw.startswith(COORDINATOR_UDS_SCHEME)
+            and self._startup_timeout_s > 0
+        )
         attempt = 0
         refused = False
         while True:
             try:
-                async with self.session.get(
-                    self._cluster_info_url, timeout=self._request_timeout_s
-                ) as resp:
+                if bounded and loop.time() >= deadline:
+                    raise asyncio.TimeoutError("coordinator startup deadline reached")
+                async with (
+                    async_timeout.timeout_at(deadline if bounded else None),
+                    self.session.get(
+                        self._cluster_info_url, timeout=self._request_timeout_s
+                    ) as resp,
+                ):
                     if resp.status == 401 and not refused:
                         # aiohttp sends an idempotent request again, with the same
                         # signature, when its connection drops; the coordinator refuses
@@ -1470,10 +1768,13 @@ class CoordinatorClient(DisaggCoordinator):
                         continue
                     self._check_request_auth(resp)
                     if resp.status == 200:
+                        info = msgpack.unpackb(await resp.read(), raw=False)
+                        if bounded and loop.time() >= deadline:
+                            raise asyncio.TimeoutError
                         logger.info(
                             f"CoordinatorClient: coordinator reachable at {self._remote_url}"
                         )
-                        return msgpack.unpackb(await resp.read(), raw=False)
+                        return info
                     last_err = f"HTTP {resp.status}"
             except CoordinatorAuthError:
                 raise
@@ -1492,7 +1793,7 @@ class CoordinatorClient(DisaggCoordinator):
                 f"CoordinatorClient: waiting for coordinator at "
                 f"{self._remote_url} (attempt {attempt}, {last_err})"
             )
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(min(2.0, deadline - loop.time()) if bounded else 2.0)
 
     def _check_request_auth(self, resp: aiohttp.ClientResponse) -> None:
         """Raise CoordinatorAuthError if the coordinator does not take this client's key."""
