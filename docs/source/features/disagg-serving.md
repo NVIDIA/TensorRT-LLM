@@ -843,6 +843,21 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
   If you already use top-level `env_overrides`, move the shared settings into both server sections.
   Leave this switch off for workers that serve both request types.
 
+Two optional settings let context workers overlap host work with GPU execution.
+Both default to off. Set them consistently across ranks. Use `1` to enable a setting or `0` to disable it.
+The worker must have the context role, a cache transceiver, KV cache manager V2, and pipeline parallel size 1.
+Attention DP, external KV connectors, and pipelined KV transfer use the default schedule.
+Chunked prefill is supported. Workers check switch agreement at startup.
+Inconsistent choices disable the optimization. Invalid boolean values cause a startup error.
+
+* `TLLM_EARLY_HOST_WORK` applies when `disable_overlap_scheduler: true`.
+  The worker commits context KV before waiting for sampling. It also queues incoming requests without waiting for a full batch.
+  A positive batch wait timeout disables early intake. Cancellation and control messages stay in order for the next scheduling pass.
+* `TLLM_OVERLAP_CTX_FINISH_FIRST` applies when `disable_overlap_scheduler: false`.
+  The worker finishes the previous context batch before it launches the next one.
+  Both batches must contain only context requests and must have disjoint logical request IDs.
+  Pending cancellations and multistep decode use the default order.
+
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
   KV transfers are complete. The first decode batch can still be partial. A schedule `C1,C2,...`
