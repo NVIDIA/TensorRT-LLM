@@ -1227,6 +1227,7 @@ def test_real_base_worker_submit_error_no_double_release(
 
     class _FakeDP:
         request_type = "context_only"
+        context_cancellation_token = None
         multimodal_embedding_handles = [dp_handle]
         mrope_position_ids_handle = None
         mrope_position_deltas_handle = None

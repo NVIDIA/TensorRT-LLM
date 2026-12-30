@@ -209,9 +209,10 @@ class Csa2QueryGemmFp8(OpWrapper):
         alpha,
         pos,
         cos_sin,
-        weight_scale=None,
         x_mxfp8=None,
         amax=None,
+        *,
+        weight_scale=None,
     ) -> None:
         csa2_query_gemm_rope.is_valid(x, norm, weight, weight_sw, alpha, pos, cos_sin, weight_scale)
         if x_mxfp8 is not None:
