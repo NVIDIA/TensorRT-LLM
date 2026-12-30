@@ -86,8 +86,7 @@ The Python NIXL transceiver moves every V2 pool, including sliding-window K/V,
 full-attention K/V and sparse indexer state. Both roles must use matching page
 widths. The manager rejects other transceiver routes before allocation.
 Pool-transfer unit tests cover ADP2, ADP4, TEP4-to-ADP4 and ADP2-to-ADP4
-layouts. Whole-model disaggregated generation and image smoke tests require
-separate validation.
+layouts. Whole-model disaggregated generation requires separate validation.
 
 ## Validation and limits
 
@@ -102,7 +101,8 @@ checkpoint as `$LLM_MODELS_ROOT/Step-5-Preview-NVFP4`. Large cache-address and l
 context stress tests use `pytest -m large` and are excluded from the regular
 single-GPU list.
 
-The accuracy tests cover text on one tray. Image accuracy, full disaggregated
-generation and MTP acceptance length still need separate validation.
+The TEP4 accuracy case reuses the loaded engine for MMMU after GSM8K. It evaluates
+image prompts with greedy decoding and a 512-token output budget. MTP acceptance
+length and full disaggregated generation require separate validation.
 Pipeline and context parallelism, guided decoding and GPUs other than SM103
 remain unsupported.

@@ -12,21 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Whole-model GSM8K gates for Step-5-Preview with NVFP4 weights and BF16 KV.
-
-Each deployment requires the Modeling V2 route. The checkpoint directory includes
-the weight format. The independent GSM8K reference uses the model identifier.
-"""
+"""Whole-model text and image checks for Step-5-Preview-NVFP4 with native BF16 KV."""
 
 import pytest
 
-from tensorrt_llm import LLM
+from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
 from .....conftest import llm_models_root
-from ....accuracy_core import GSM8K, LlmapiAccuracyTestHarness
+from ....accuracy_core import GSM8K, MMMU, LlmapiAccuracyTestHarness
 from ..._env import scoped_env_overrides
 
 # The target is certified on sm_103 only.
@@ -64,6 +60,12 @@ _DEP2 = _layout("dep2", 2, 1, 2, True)
 _TRAY_LAYOUTS = [_TP4, _TEP4, _DEP4]
 
 
+class _Step5MMMU(MMMU):
+    # The evaluator otherwise sets truncate_prompt_tokens even for short prompts.
+    # A token-level cut could split the image spans that Step-5 expands into tiles.
+    MAX_INPUT_LEN = None
+
+
 class TestModelingV2Step5PreviewNvfp4Sm103Unified(LlmapiAccuracyTestHarness):
     """Check GSM8K with chunked prefill, prefix reuse and padded CUDA graphs.
 
@@ -82,7 +84,9 @@ class TestModelingV2Step5PreviewNvfp4Sm103Unified(LlmapiAccuracyTestHarness):
         cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=128),
     )
 
-    def _gsm8k(self, parallel: dict[str, int | bool], **engine: int) -> None:
+    def _evaluate(
+        self, parallel: dict[str, int | bool], *, images: bool = False, **engine: int
+    ) -> None:
         with (
             scoped_env_overrides(_VALIDATE) as rank_env,
             LLM(
@@ -96,17 +100,27 @@ class TestModelingV2Step5PreviewNvfp4Sm103Unified(LlmapiAccuracyTestHarness):
                 **parallel,
             ) as llm,
         ):
-            task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            GSM8K(self.MODEL_NAME).evaluate(llm)
+            if images:
+                _Step5MMMU(self.MODEL_NAME).evaluate(
+                    llm,
+                    sampling_params=SamplingParams(
+                        max_tokens=MMMU.MAX_OUTPUT_LEN,
+                        temperature=0,
+                        stop="<|endoftext|>",
+                    ),
+                )
 
     @skip_not_sm103
     @pytest.mark.parametrize("parallel", [*_TRAY_LAYOUTS, _DEP2])
     def test_gsm8k(self, parallel: dict[str, int | bool]) -> None:
         """Run each layout as one aggregated deployment with a native BF16 KV cache."""
-        self._gsm8k(parallel)
+        # Reuse the TEP4 engine for the image tower and multi-image prompts.
+        tep4 = not parallel["enable_attention_dp"] and parallel["moe_expert_parallel_size"] == 4
+        self._evaluate(parallel, images=tep4)
 
     @skip_not_sm103
     @pytest.mark.parametrize("parallel", _TRAY_LAYOUTS)
     def test_gsm8k_chunked_prefill(self, parallel: dict[str, int | bool]) -> None:
         """Check that later chunks can read SWA, sparse keys and summaries across boundaries."""
-        self._gsm8k(parallel, max_num_tokens=512)
+        self._evaluate(parallel, max_num_tokens=512)
