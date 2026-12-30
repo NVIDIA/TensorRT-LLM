@@ -35,6 +35,7 @@ def test_decoders_bind_the_per_step_convolution_unless_a_target_opts_in() -> Non
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         ShortcutNvfp4Sm90ForCausalLM,
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.causal_conv_verify import (
         causal_conv_verify,
@@ -54,7 +55,10 @@ def test_decoders_bind_the_per_step_convolution_unless_a_target_opts_in() -> Non
         (ShortcutNvfp4ForCausalLM, _verify_conv),
         (ShortcutBf16Sm90ForCausalLM, _verify_conv),
         (ShortcutMxfp8Sm90ForCausalLM, _verify_conv),
+        # The NVFP4 SM90 constructors bind the SM90 op where the verify steps are in its domain
+        # (test_nvfp4_sm90_family_options.py).
         (ShortcutNvfp4Sm90ForCausalLM, _verify_conv),
+        (ShortcutNvfp4Sm90Tp4Adp4ForCausalLM, _verify_conv),
     ):
         assert object.__new__(target.decoder_cls).gdp_verify_conv is op, target.__name__
     assert object.__new__(OptedIn).gdp_verify_conv is causal_conv_verify

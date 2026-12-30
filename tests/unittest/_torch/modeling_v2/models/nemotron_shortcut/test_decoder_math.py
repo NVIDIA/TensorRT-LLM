@@ -769,7 +769,9 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         Nvfp4Sm90Decoder,
+        Nvfp4Sm90Tp4Adp4Decoder,
         ShortcutNvfp4Sm90ForCausalLM,
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
         qsa_paged_kv_store_nvfp4,
@@ -780,7 +782,12 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         qsa_paged_sparse_gqa_nvfp4_sm90,
     )
 
-    hopper_decoders = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper_decoders = (
+        ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        Mxfp8Sm90Decoder,
+        Nvfp4Sm90Decoder,
+        Nvfp4Sm90Tp4Adp4Decoder,
+    )
     blackwell_decoders = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
     for cls in hopper_decoders:
         assert issubclass(cls, Sm90ShortcutDecoder)
@@ -838,6 +845,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         ShortcutBf16Sm90ForCausalLM,
         ShortcutMxfp8Sm90ForCausalLM,
         ShortcutNvfp4Sm90ForCausalLM,
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
     ):
         assert causal_cls.get_model_defaults(None) == {
             "kv_cache_config": {"free_gpu_memory_fraction": 0.6}
@@ -937,6 +945,7 @@ def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         ShortcutNvfp4Sm90ForCausalLM,
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_scores import (
         index_scores,
@@ -958,6 +967,7 @@ def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -
         (ShortcutBf16Sm90ForCausalLM, index_scores),
         (ShortcutMxfp8Sm90ForCausalLM, index_scores),
         (ShortcutNvfp4Sm90ForCausalLM, index_scores),
+        (ShortcutNvfp4Sm90Tp4Adp4ForCausalLM, index_scores),
     ):
         assert target.decoder_cls.index_scores_op is op, target.__name__
 
@@ -1044,6 +1054,7 @@ def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> 
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         ShortcutNvfp4Sm90ForCausalLM,
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows import (
         index_topk_rows,
@@ -1065,7 +1076,10 @@ def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> 
         (ShortcutNvfp4ForCausalLM, index_topk_rows),
         (ShortcutBf16Sm90ForCausalLM, index_topk_rows),
         (ShortcutMxfp8Sm90ForCausalLM, index_topk_rows),
+        # The NVFP4 SM90 constructors bind the SM90 op where the checkpoint's top-k is in its
+        # domain (test_nvfp4_sm90_family_options.py).
         (ShortcutNvfp4Sm90ForCausalLM, index_topk_rows),
+        (ShortcutNvfp4Sm90Tp4Adp4ForCausalLM, index_topk_rows),
     ):
         assert target.decoder_cls.index_topk_op is op, target.__name__
 
@@ -1615,6 +1629,8 @@ def test_sm90_nvfp4_lm_head_hook_routes_through_fp8_projection_sm90(
                 tp_size=1,
                 mtp_enabled=False,
                 is_last_pp=True,
+                # The NVFP4 SM90 decoder's load-time choice of the small-M FP8 head kernel.
+                fp8_small_m=False,
             )
         ),
     )

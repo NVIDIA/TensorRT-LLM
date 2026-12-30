@@ -20,11 +20,11 @@ import pytest
 import torch
 
 #: The SM90 targets of this tree that bind `gdp_chunk_prefill` as their prefill recurrence. A
-#: target that binds it adds its precision here, so that the test fails if the binding is lost.
-#: A target outside the table also keeps the family prefill layout, `pack_substeps`.
-_CHUNK_SM90_TARGETS: frozenset[str] = frozenset()
+#: target that binds it adds its name here, so that the test fails if the binding is lost. A
+#: target outside the table keeps the family prefill order, whatever prefill layout it binds.
+_CHUNK_SM90_TARGETS: frozenset[str] = frozenset({"nvfp4_tp4_adp4"})
 
-_PRECISIONS = ("bf16", "mxfp8", "nvfp4")
+_TARGETS = ("bf16", "mxfp8", "nvfp4", "nvfp4_tp4_adp4")
 _HEADS, _M, _DK, _DV = 2, 3, 16, 8
 _CONV = _HEADS * (_M * (_DV + _DK) + _DK)
 _WIDTH = _HEADS * _DV + _CONV + (_M + 1) * _HEADS
@@ -43,12 +43,14 @@ def _sm90_targets() -> dict[str, type]:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         ShortcutNvfp4Sm90ForCausalLM,
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
     )
 
     return {
         "bf16": ShortcutBf16Sm90ForCausalLM.decoder_cls,
         "mxfp8": ShortcutMxfp8Sm90ForCausalLM.decoder_cls,
         "nvfp4": ShortcutNvfp4Sm90ForCausalLM.decoder_cls,
+        "nvfp4_tp4_adp4": ShortcutNvfp4Sm90Tp4Adp4ForCausalLM.decoder_cls,
     }
 
 
@@ -200,35 +202,30 @@ class _Paths:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("precision", _PRECISIONS)
-def test_sm90_target_declares_its_prefill_recurrence(precision: str) -> None:
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import pack_substeps
+@pytest.mark.parametrize("target", _TARGETS)
+def test_sm90_target_declares_its_prefill_recurrence(target: str) -> None:
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp import gdp_recurrent
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunk_prefill import (
         gdp_chunk_prefill,
     )
 
-    bound = object.__new__(_sm90_targets()[precision]).gdp_prefill_recurrence
-    expected = gdp_chunk_prefill if precision in _CHUNK_SM90_TARGETS else gdp_recurrent
-    assert bound is expected, (precision, bound)
-    if precision not in _CHUNK_SM90_TARGETS:
-        # A layout bound without the chunk recurrence runs `_prefill` instead of the ordered kernel.
-        layout = object.__new__(_sm90_targets()[precision]).gdp_prefill_pack
-        assert layout is pack_substeps, (precision, layout)
+    bound = object.__new__(_sm90_targets()[target]).gdp_prefill_recurrence
+    expected = gdp_chunk_prefill if target in _CHUNK_SM90_TARGETS else gdp_recurrent
+    assert bound is expected, (target, bound)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("decodes", (0, 1), ids=("prefill", "mixed"))
-@pytest.mark.parametrize("precision", _PRECISIONS)
+@pytest.mark.parametrize("target", _TARGETS)
 def test_sm90_step_runs_the_bound_chunk_recurrence(
-    monkeypatch: pytest.MonkeyPatch, precision: str, decodes: int
+    monkeypatch: pytest.MonkeyPatch, target: str, decodes: int
 ) -> None:
     """Neither the cuDNN kernel, the ordered kernel nor `gdp_recurrent` runs the prefill rows."""
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunk_prefill import (
         gdp_chunk_prefill,
     )
 
-    cls = _bind_chunk(_sm90_targets()[precision])
+    cls = _bind_chunk(_sm90_targets()[target])
     paths = _Paths(monkeypatch, _SM90, allowed={"_prefill"})
     paths.run(cls, decodes)
     [(name, kwargs)] = paths.calls
@@ -238,9 +235,9 @@ def test_sm90_step_runs_the_bound_chunk_recurrence(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("decodes", (0, 1), ids=("prefill", "mixed"))
-@pytest.mark.parametrize("precision", _PRECISIONS)
+@pytest.mark.parametrize("target", _TARGETS)
 def test_sm90_step_feeds_the_bound_recurrence(
-    monkeypatch: pytest.MonkeyPatch, precision: str, decodes: int
+    monkeypatch: pytest.MonkeyPatch, target: str, decodes: int
 ) -> None:
     """The real `_prefill` calls the bound recurrence once, on the packed context rows."""
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import pack_substeps
@@ -256,7 +253,7 @@ def test_sm90_step_feeds_the_bound_recurrence(
         gdp_prefill_pack=staticmethod(pack_substeps),
         gdp_prefill_recurrence=staticmethod(recurrence),
     )
-    cls = type("Bound", (_sm90_targets()[precision],), bindings)
+    cls = type("Bound", (_sm90_targets()[target],), bindings)
     _Paths(monkeypatch, _SM90, allowed=set(), real_prefill=True).run(cls, decodes)
     [kwargs] = read
     assert kwargs["v"].shape == (1, 5 * _M, _HEADS, _DV)
@@ -282,7 +279,9 @@ def test_unbound_decoders_keep_the_family_prefill_order(
         Sm90ShortcutDecoder,
     )
 
-    unbound = [cls for cls in _sm90_targets().values() if _unbound(cls)]
+    # The mixer reads a bound layout only with a bound recurrence, so each SM90 target outside
+    # `_CHUNK_SM90_TARGETS` keeps the family order, with or without a bound layout.
+    unbound = [cls for name, cls in _sm90_targets().items() if name not in _CHUNK_SM90_TARGETS]
     for cls in (ShortcutDecoder, Sm90ShortcutDecoder, *unbound, *_sm10x_targets().values()):
         paths = _Paths(monkeypatch, gpu, allowed={path})
         paths.run(cls, decodes)
@@ -333,11 +332,11 @@ def test_family_gdp_mixer_hook_forwards_to_gdp_mixer(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("precision", _PRECISIONS)
-def test_breakable_graph_gdp_break_calls_the_target_mixer(precision: str) -> None:
+@pytest.mark.parametrize("target", _TARGETS)
+def test_breakable_graph_gdp_break_calls_the_target_mixer(target: str) -> None:
     seen: list[tuple[Any, ...]] = []
 
-    class Override(_sm90_targets()[precision]):
+    class Override(_sm90_targets()[target]):
         def _gdp_mixer(self, p, x, md, layer_idx, step, *, projection=None, out_buf=None, x_q=None):
             seen.append((p, x, md, layer_idx, step, projection, out_buf, x_q))
             return out_buf.fill_(1.0)

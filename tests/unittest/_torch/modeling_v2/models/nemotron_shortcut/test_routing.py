@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -87,6 +88,7 @@ def _route(
     load_format=None,
     checkpoint_format=None,
     max_batch_size: int | None = None,
+    max_num_tokens: int | None = None,
     **recipe,
 ):
     text_settings = dict(
@@ -165,7 +167,12 @@ def _route(
             max_attention_window=max_attention_window,
         ),
     )
-    if load_format is not None or checkpoint_format is not None or max_batch_size is not None:
+    if (
+        load_format is not None
+        or checkpoint_format is not None
+        or max_batch_size is not None
+        or max_num_tokens is not None
+    ):
         update = {}
         if load_format is not None:
             update["load_format"] = load_format
@@ -173,6 +180,8 @@ def _route(
             update["checkpoint_format"] = checkpoint_format
         if max_batch_size is not None:
             update["max_batch_size"] = max_batch_size
+        if max_num_tokens is not None:
+            update["max_num_tokens"] = max_num_tokens
         args = args.model_copy(update=update)
     return route(model, args, capability)
 
@@ -693,6 +702,205 @@ def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
                 lambda *s, dtype=torch.bfloat16: torch.nn.Parameter(torch.empty(s, dtype=dtype)),
             )
         assert weights == {}
+
+
+#: The largest step sizes in the domain of the SM90 chunked prefill recurrence.
+_CHUNKED_PREFILL_SIZES = {"max_batch_size": 1024, "max_num_tokens": 32768}
+_NVFP4_SM90 = ("ShortcutNvfp4Sm90ForCausalLM", "Nvfp4Sm90Decoder")
+_NVFP4_SM90_CHUNKED = ("ShortcutNvfp4Sm90Tp4Adp4ForCausalLM", "Nvfp4Sm90Tp4Adp4Decoder")
+#: The GDP geometry of the NVFP4 checkpoint: 40 heads of three Householder updates, with
+#: 128-wide keys and 64-wide values. A rank holds 10 heads under attention TP4 and all 40
+#: under attention DP4.
+_CHECKPOINT_GDP = {
+    "gdp_num_heads": 40,
+    "gdp_num_groups": 40,
+    "gdp_num_householder": 3,
+    "gdp_key_head_dim": 128,
+    "gdp_head_dim": 64,
+}
+
+
+@pytest.mark.parametrize(
+    "world,moe_tp,options,target,decoder",
+    [
+        (4, 4, {}, *_NVFP4_SM90_CHUNKED),
+        (4, 1, {"attn_dp": True}, *_NVFP4_SM90_CHUNKED),
+        # The checkpoint with the step sizes of its attention TP4 and DP4 deployments.
+        (
+            4,
+            4,
+            {"settings": _CHECKPOINT_GDP, "max_batch_size": 64, "max_num_tokens": 8192},
+            *_NVFP4_SM90_CHUNKED,
+        ),
+        (
+            4,
+            1,
+            {
+                "attn_dp": True,
+                "settings": _CHECKPOINT_GDP,
+                "max_batch_size": 32,
+                "max_num_tokens": 4096,
+            },
+            *_NVFP4_SM90_CHUNKED,
+        ),
+        (4, 4, {"settings": {"gdp_num_heads": 160, "gdp_num_groups": 160}}, *_NVFP4_SM90_CHUNKED),
+        (4, 4, {"settings": {"gdp_num_heads": 164, "gdp_num_groups": 164}}, *_NVFP4_SM90),
+        (
+            4,
+            1,
+            {"attn_dp": True, "settings": {"gdp_num_heads": 41, "gdp_num_groups": 41}},
+            *_NVFP4_SM90,
+        ),
+        (4, 4, {"settings": {"gdp_num_householder": 2}}, *_NVFP4_SM90),
+        (4, 4, {"settings": {"gdp_head_dim": 128}}, *_NVFP4_SM90),
+        (
+            4,
+            4,
+            {
+                "settings": {"media_config": {"vision_config": {}, "image_token_id": 1}},
+                "disable_mm_encoder": True,
+            },
+            "ShortcutNvfp4Sm90Tp4Adp4ForConditionalGenerationV2",
+            "Nvfp4Sm90Tp4Adp4Decoder",
+        ),
+        (
+            4,
+            4,
+            {"settings": _valid_media_settings()},
+            "ShortcutNvfp4Sm90ForConditionalGenerationV2",
+            "Nvfp4Sm90Decoder",
+        ),
+        (4, 4, {"lora_config": LoraConfig(lora_target_modules=["attn_q"])}, *_NVFP4_SM90),
+        (8, 8, {}, *_NVFP4_SM90),
+        (8, 1, {"attn_dp": True}, *_NVFP4_SM90),
+        (4, 1, {}, *_NVFP4_SM90),
+        (4, 4, {"attn_dp": True}, *_NVFP4_SM90),
+        (4, 4, {"max_batch_size": 1025}, *_NVFP4_SM90),
+        (4, 4, {"max_num_tokens": 32769}, *_NVFP4_SM90),
+        (4, 4, {"settings": {"gdp_g_clamp_value": 20.5}}, *_NVFP4_SM90),
+    ],
+    ids=[
+        "tp4",
+        "adp4",
+        "tp4-checkpoint_recipe",
+        "adp4-checkpoint_recipe",
+        "tp4-gdp_heads_40_per_rank",
+        "tp4-gdp_heads_41_per_rank",
+        "adp4-gdp_heads_41",
+        "tp4-gdp_num_householder_2",
+        "tp4-gdp_head_dim_128",
+        "tp4-media_without_encoder",
+        "tp4-media_with_encoder",
+        "tp4-lora",
+        "tp8",
+        "dp8",
+        "tp4_moe_tp1_ep4",
+        "adp4_moe_tp4_ep1",
+        "tp4-max_batch_size_1025",
+        "tp4-max_num_tokens_32769",
+        "tp4-gdp_g_clamp_value_20.5",
+    ],
+)
+def test_sm90_nvfp4_binds_the_chunked_prefill_only_where_declared(
+    world: int, moe_tp: int, options: dict[str, object], target: str, decoder: str
+) -> None:
+    """The NVFP4 SM90 ModelCore binds the chunked prefill recurrence only where its class declares.
+
+    These are attention TP4 with MoE TP4 and attention DP4 with MoE EP4, on one pipeline stage,
+    without LoRA adapters and without an encoder tower. Each prefill step also stays in the
+    domains of the recurrence and of the GDP prefill layout kernel: the step sizes, the GDP heads
+    of a rank and their geometry. The checkpoint stays in them with the step sizes of its
+    deployments. Every other deployment that routes to the ModelCore keeps the family recurrence.
+    """
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        world,
+        moe_tp,
+        capability=(9, 0),
+        **{**_CHUNKED_PREFILL_SIZES, **options},
+    )
+    assert cls.__module__.split(".")[-2] == "nvfp4__sm_90__default"
+    assert cls.__name__ == target
+    assert getattr(cls, "llm_class", cls).decoder_cls.__name__ == decoder
+
+
+def _chunked_prefill_serves(
+    mapping: Mapping | SimpleNamespace | None = None,
+    sizes: dict[str, int] | None = None,
+    **settings: object,
+) -> bool:
+    """`ShortcutNvfp4Sm90Tp4Adp4ForCausalLM.serves` for the text config with `settings`, on
+    attention TP4 with MoE TP4 unless `mapping` is given, with the largest step sizes of the
+    recurrence unless `sizes` changes them."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
+        ShortcutNvfp4Sm90Tp4Adp4ForCausalLM,
+    )
+
+    model = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(gdp_g_clamp_value=20.0, **settings)
+    )
+    model.mapping = mapping or Mapping(
+        world_size=4, tp_size=4, moe_tp_size=4, moe_ep_size=1, gpus_per_node=8
+    )
+    args = TorchLlmArgs(model="/tmp/dummy_model", **{**_CHUNKED_PREFILL_SIZES, **(sizes or {})})
+    return ShortcutNvfp4Sm90Tp4Adp4ForCausalLM.serves(model, args)
+
+
+def test_sm90_nvfp4_chunked_prefill_class_declines_pipeline_parallelism() -> None:
+    """Routing declines SM90 NVFP4 pipeline parallelism, and the class that binds the chunked
+    prefill recurrence does not serve it either.
+
+    A `Mapping` with a TP4 layout of `layouts` has world size 4 only on one pipeline stage, as
+    `world_size` is `tp_size * pp_size * cp_size`. The stand-in of a mapping below differs from
+    TP4 only in its pipeline stages, so `serves` can decline it only for them.
+    """
+
+    def pp2_tp4(model: ModelConfig) -> None:
+        model.mapping = Mapping(
+            world_size=8, tp_size=4, pp_size=2, moe_tp_size=4, moe_ep_size=1, gpus_per_node=8
+        )
+
+    with pytest.raises(NoTarget, match="single-node attention TP/DP"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            4,
+            capability=(9, 0),
+            mutate=pp2_tp4,
+            **_CHUNKED_PREFILL_SIZES,
+        )
+    for pp_size in (1, 2):
+        mapping = SimpleNamespace(
+            world_size=4,
+            tp_size=4,
+            pp_size=pp_size,
+            enable_attention_dp=False,
+            moe_tp_size=4,
+            moe_ep_size=1,
+        )
+        assert _chunked_prefill_serves(mapping) is (pp_size == 1)
+
+
+def test_sm90_nvfp4_chunked_prefill_class_keeps_the_gdp_pack_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The class serves only steps in the domain of `gdp_pack`, the GDP prefill layout kernel that
+    its decoder binds: 128-wide keys and at most `MAX_TOKENS` tokens.
+
+    Routing declines other key widths for the whole family. With three updates a token, the row
+    bound of the recurrence gives the token bound of `gdp_pack`. So the test calls `serves`, and
+    raises the row bound to show the token bound.
+    """
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default import (
+        modeling as nvfp4_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_pack import MAX_TOKENS
+
+    assert _chunked_prefill_serves()
+    assert not _chunked_prefill_serves(gdp_key_head_dim=64)
+    monkeypatch.setattr(nvfp4_modeling, "MAX_ROWS", 4 * nvfp4_modeling.MAX_ROWS)
+    assert _chunked_prefill_serves(sizes={"max_num_tokens": MAX_TOKENS})
+    assert not _chunked_prefill_serves(sizes={"max_num_tokens": MAX_TOKENS + 1})
 
 
 def test_sm90_bf16_accepts_16gpu_pp2_tp8(monkeypatch: pytest.MonkeyPatch) -> None:

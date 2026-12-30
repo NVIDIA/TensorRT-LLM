@@ -33,11 +33,17 @@ def _decoders() -> tuple[tuple[type, ...], tuple[type, ...]]:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
         Nvfp4Sm90Decoder,
+        Nvfp4Sm90Tp4Adp4Decoder,
     )
 
     family = (ShortcutDecoder, Sm90ShortcutDecoder)
     blackwell = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
-    hopper = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper = (
+        ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        Mxfp8Sm90Decoder,
+        Nvfp4Sm90Decoder,
+        Nvfp4Sm90Tp4Adp4Decoder,
+    )
     return (*family, *blackwell), hopper
 
 
@@ -57,10 +63,15 @@ def test_decoders_bind_the_pytorch_layout_unless_a_target_opts_in() -> None:
         gdp_prefill_pack = gdp_pack
 
     others, hopper = _decoders()
+    bf16, mxfp8, *nvfp4 = hopper
     # gdp_mixer reads the binding off the decoder instance. Each routed target binds exactly this
     # layout; an SM90 target that opts in to the SM90 copy kernel changes its own entry.
-    for cls in (*others, *hopper):
+    for cls in (*others, bf16, mxfp8):
         assert object.__new__(cls).gdp_prefill_pack is pack_substeps, cls.__name__
+    # Both NVFP4 SM90 decoders bind the SM90 copy kernel, which gives the bits of
+    # `pack_substeps`. The mixer reads it only for a bound recurrence.
+    for cls in nvfp4:
+        assert object.__new__(cls).gdp_prefill_pack is gdp_pack, cls.__name__
     assert object.__new__(OptedIn).gdp_prefill_pack is gdp_pack
 
 
