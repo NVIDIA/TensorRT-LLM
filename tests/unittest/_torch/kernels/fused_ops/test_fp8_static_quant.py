@@ -107,3 +107,41 @@ def test_fp8_linear_output_unchanged_by_triton_quant(triton_calls, monkeypatch):
         cpp_out = linear(x)
 
     torch.testing.assert_close(triton_out, cpp_out, atol=0, rtol=0)
+
+
+def test_fp8_linear_torch_compile_uses_cpp_op(triton_calls):
+    torch.manual_seed(3)
+    in_features = 4096
+    fp8 = QuantConfig(quant_algo=QuantAlgo.FP8)
+    linear = Linear(in_features, 512, bias=False, dtype=torch.bfloat16, quant_config=fp8).cuda()
+    linear.weight.copy_(torch.randn(linear.weight.shape, device="cuda").to(torch.float8_e4m3fn))
+    linear.input_scale.fill_(0.0213)
+    x = torch.randn((_MIN_NUMEL // in_features, in_features), dtype=torch.bfloat16, device="cuda")
+
+    try:
+        torch._dynamo.reset()
+        compiled_linear = torch.compile(linear)
+        with torch.inference_mode():
+            compiled_out = compiled_linear(x)
+            assert not triton_calls
+            eager_out = linear(x)
+            assert triton_calls
+    finally:
+        torch._dynamo.reset()
+
+    torch.testing.assert_close(compiled_out, eager_out, atol=0, rtol=0)
+
+
+def test_fp8_static_quant_torch_compile():
+    torch.manual_seed(4)
+    x = torch.randn((3, 16385), dtype=torch.bfloat16, device="cuda") * 3
+    scale = torch.tensor([0.0213], dtype=torch.float32, device="cuda")
+
+    try:
+        torch._dynamo.reset()
+        compiled_quant = torch.compile(fp8_static_quant)
+        compiled_out = compiled_quant(x, scale)
+    finally:
+        torch._dynamo.reset()
+
+    _assert_bitwise_equal(compiled_out, _cpp_quant(x, scale))
