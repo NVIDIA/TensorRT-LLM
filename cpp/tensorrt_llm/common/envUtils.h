@@ -39,6 +39,7 @@ bool getBoolEnv(char const* name);
 //! Process-wide NCCL graph policy, selected before communicator creation.
 enum class NcclGraphPolicy
 {
+    kNone,
     kSync,
     kAuto,
     kSplit,
@@ -47,6 +48,11 @@ enum class NcclGraphPolicy
 inline constexpr bool kNcclGraphSyncSupported = true;
 inline constexpr bool kNcclGraphSplitSupported = false;
 inline constexpr char kDefaultNcclGraphPolicy[] = "sync";
+
+//! Configure the implicit default before its first use; explicit environment selections take precedence.
+void configureNcclGraphDefault(bool nvlinkOnly);
+//! Whether effective NCCL transport overrides permit bypassing graph-mixing protection.
+bool ncclGraphLocalTransportAllowed(bool multiNode);
 
 //! Read TRTLLM_NCCL_GRAPH_POLICY once; reject unsupported or conflicting values.
 NcclGraphPolicy getEnvNcclGraphPolicy();

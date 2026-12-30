@@ -115,6 +115,9 @@ static auto trtllmNcclCommunicator
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
+    m.def("configure_nccl_graph_default(bool nvlink_only) -> ()", &tensorrt_llm::common::configureNcclGraphDefault);
+    m.def("nccl_graph_local_transport_allowed(bool multi_node) -> bool",
+        &tensorrt_llm::common::ncclGraphLocalTransportAllowed);
     m.def("nccl_graph_transition_sync_enabled() -> bool",
         []() { return tensorrt_llm::common::getEnvNcclGraphPolicy() == tensorrt_llm::common::NcclGraphPolicy::kSync; });
     m.def("nccl_graph_comm_isolation_enabled() -> bool",

@@ -29,6 +29,7 @@ from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import BaseCh
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
+from tensorrt_llm._torch.nccl_graph_policy import configure_nccl_graph_policy
 from tensorrt_llm._torch.nccl_window_tensor_scope import install_eager_nccl_window_tensor_scopes
 from tensorrt_llm._torch.pyexecutor.engine.cuda_graph import plan_cuda_graphs
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
@@ -432,6 +433,7 @@ def _configure_deep_gemm_pdl() -> None:
 
 def init_process_setup(mapping: Mapping, dist: Distributed | None) -> None:
     """Configure the process-wide state a model executor needs before loading."""
+    configure_nccl_graph_policy(dist)
     _configure_deep_gemm_pdl()
     if mapping.has_pp():
         init_pp_comm(mapping)
