@@ -161,6 +161,7 @@ from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
 from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
+                             KVCacheV2IterationStatsReport,
                              append_kv_cache_iteration_stats)
 # yapf: disable
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
@@ -5383,6 +5384,27 @@ class PyExecutor:
                     and self._last_kv_iter_stats_fetch_iter != stats.iter):
                 self._latest_kv_iter_stats = kv_cache_manager.get_iteration_stats(
                 )
+                if (isinstance(self._latest_kv_iter_stats,
+                               KVCacheV2IterationStatsReport) and
+                        self._latest_kv_iter_stats.disk_io_stats is not None):
+                    target_disk = self._latest_kv_iter_stats.disk_io_stats
+                    cross_kv_cache_manager = (
+                        self.resource_manager.get_resource_manager(
+                            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+                        if self.resource_manager is not None else None)
+                    for secondary in (self.draft_kv_cache_manager,
+                                      cross_kv_cache_manager):
+                        if not isinstance(secondary, KVCacheManagerV2):
+                            continue
+                        sec_stats = secondary.drain_secondary_disk_page_stats()
+                        if sec_stats is None:
+                            continue
+                        target_disk.reserve_evicted_pages += (
+                            sec_stats.reserve_evicted_pages)
+                        target_disk.reserve_deferred_pages += (
+                            sec_stats.reserve_deferred_pages)
+                        target_disk.failed_pages += sec_stats.failed_pages
+                        target_disk.retained_copies += sec_stats.retained_copies
                 self._last_kv_iter_stats_fetch_iter = stats.iter
             else:
                 self._latest_kv_iter_stats = None

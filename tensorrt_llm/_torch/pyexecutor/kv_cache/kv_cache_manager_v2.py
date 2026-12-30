@@ -18,10 +18,11 @@ import hashlib
 import math
 import os
 import sys
+import time
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
 from functools import cached_property
 from typing import (
@@ -156,6 +157,8 @@ from ..conversation_activity import request_conversation_key
 from ..disagg_gen_prefetch import disagg_gen_prefetch_leases
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
+    DISK_IO_GAUGE_FIELDS,
+    DiskIoIterationStats,
     KVCacheV2IterationStatsReport,
     KVCacheV2LifeCycleIterationStats,
     KVCacheV2PoolGroupIterationStats,
@@ -276,6 +279,19 @@ _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
 
 # Storage dtypes accepted as the history half of a mixed-precision KV cache.
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
+
+# Seconds between a rank's disk tier activity log lines.
+_DISK_IO_LOG_INTERVAL_S = 60.0
+
+
+def _merge_disk_io_stats(target: DiskIoIterationStats, sample: DiskIoIterationStats) -> None:
+    """Accumulate ``sample`` into ``target``: deltas sum, gauges take the latest value."""
+    for f in fields(DiskIoIterationStats):
+        val = getattr(sample, f.name)
+        if f.name in DISK_IO_GAUGE_FIELDS:
+            setattr(target, f.name, val)
+        else:
+            setattr(target, f.name, getattr(target, f.name) + val)
 
 
 def _max_admissible_sequences(
@@ -3036,6 +3052,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Filled lazily by _cold_pool_group_membership(); the grouping is fixed after construction.
     # Declared on the class so it is present even when an instance is built without running __init__.
     _cold_pool_group_membership_cache: Optional[tuple[tuple[int, frozenset[int]], ...]] = None
+    # True only for the primary target self-KV manager; secondary draft/cross managers leave
+    # process-wide DiskIoPool counters untouched and report only their manager-local page counters.
+    _owns_disk_pool_stats: bool = True
     # Per-request (served, recomputed) alignment forfeits awaiting the request's first
     # forward. Created on first use; declared on the class like the cache above.
     _pending_alignment_forfeits: Optional[dict[int, tuple[int, int]]] = None
@@ -3249,6 +3268,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
     _only_remote_below_gpu: bool = False
+    # Whether a disk tier is configured. Declared on the class for instances built without __init__.
+    _disk_tier_enabled: bool = False
     # Host history pages the smallest rank's pool has for requests once dummy
     # requests are set aside, the most one request can be given; None when no
     # rank offloads sparse history.
@@ -3495,6 +3516,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError(f"layer-spec global layer ids must be unique: {self.pp_layers}")
             self.num_layers = max(num_layers, max(self.pp_layers, default=-1) + 1)
         self.is_draft = is_draft
+        self._owns_disk_pool_stats = not is_draft and kv_cache_type != CacheTypeCpp.CROSS
         # Draft layers follow the model's own layers; under a layer_mask only the model config tells
         # where they start.
         first_draft_layer = (
@@ -4273,7 +4295,8 @@ class KVCacheManagerV2(BaseResourceManager):
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
-        if disk_cache_size is not None and disk_cache_size > 0:
+        self._disk_tier_enabled = disk_cache_size is not None and disk_cache_size > 0
+        if self._disk_tier_enabled:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
@@ -4549,6 +4572,12 @@ class KVCacheManagerV2(BaseResourceManager):
         # Each adopted request's ready events, by the kind of wait made on them.
         self._allocation_ready: dict[int, dict[str, torch.cuda.Event]] = {}
         self._request_stats_enabled_ids: set[int] = set()
+        # Disk tier counters drained from the native manager but not yet reported, one window for
+        # the iteration stats and one for the periodic log line.
+        self._disk_io_stats_window: DiskIoIterationStats | None = None
+        self._disk_io_log_window: DiskIoIterationStats | None = None
+        self._disk_io_log_peak_pending_write_bytes = 0
+        self._disk_io_log_start = time.monotonic()
 
         # Lazily built map of layer-group id -> sliding window size, restricted
         # to groups that are actually windowed. Only used by the debug-level
@@ -11475,6 +11504,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # would cost a page index gather per context request for nothing.
         if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
             self._run_kv_connector_hooks(scheduled_batch)
+        if self._disk_tier_enabled:
+            self._maybe_log_disk_io()
 
     def _run_kv_connector_hooks(self, scheduled_batch: ScheduledRequests) -> None:
         """Serve final-batch queries for connectors without source reservations."""
@@ -13125,6 +13156,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
 
         disk_prefetch_blocks = self.impl.get_and_reset_iteration_disk_prefetch_blocks()
+        disk_io_stats = self._drain_disk_io_stats() if self._disk_tier_enabled else None
         cached_tokens_by_level = self.impl.get_and_reset_iteration_cached_tokens_by_level()
         connector_cached_tokens = self.impl.get_and_reset_iteration_connector_cached_tokens()
         reused_blocks_by_level = self.impl.get_and_reset_iteration_reused_blocks_by_level()
@@ -13228,6 +13260,7 @@ class KVCacheManagerV2(BaseResourceManager):
             suspended_requests=suspended_requests,
             resumed_requests=resumed_requests,
             disk_prefetch_blocks=disk_prefetch_blocks,
+            disk_io_stats=disk_io_stats,
             cached_tokens_by_level=list(cached_tokens_by_level),
             cache_level_tiers=self._stats_cache_level_tier_names(),
             num_conversations=(
@@ -13261,6 +13294,119 @@ class KVCacheManagerV2(BaseResourceManager):
                 connector_cached_tokens if self._connector_reports_cached_tokens() else None
             ),
             alignment_forfeited_tokens=self._take_alignment_forfeit(),
+        )
+
+    def _current_disk_retained_copies(self) -> int:
+        """Total retained disk copies across all configured disk levels."""
+        cache_tiers = getattr(self.impl, "cache_tier_list", ())
+        total = 0
+        for level, tier in enumerate(cache_tiers):
+            if tier == CacheTier.DISK:
+                total += sum(
+                    int(getattr(stat, "retained_copies", 0))
+                    for stat in self._get_storage_statistics(CacheLevel(level))
+                )
+        return total
+
+    def _drain_disk_io_stats(self) -> DiskIoIterationStats:
+        """Disk tier counters for this iteration window."""
+        self._collect_disk_io_stats(include_pool_stats=self._owns_disk_pool_stats)
+        stats = self._disk_io_stats_window
+        self._disk_io_stats_window = None
+        assert stats is not None
+        return stats
+
+    def drain_secondary_disk_page_stats(self) -> Optional[DiskIoIterationStats]:
+        """Drain manager-local disk page stats without touching process-wide DiskIoPool counters."""
+        if not self._disk_tier_enabled:
+            return None
+        self._collect_disk_io_stats(include_pool_stats=False)
+        stats = self._disk_io_stats_window
+        self._disk_io_stats_window = None
+        return stats
+
+    def _collect_disk_io_stats(self, *, include_pool_stats: bool = True) -> None:
+        """Move the native disk tier counters into both reporting windows."""
+        io = self.impl.get_and_reset_disk_io_stats(include_pool_stats=include_pool_stats)
+        sample = DiskIoIterationStats(
+            read_bytes=int(io.read_bytes),
+            write_bytes=int(io.write_bytes),
+            required_write_bytes=int(io.required_write_bytes),
+            background_write_bytes=int(io.background_write_bytes),
+            read_ops=int(io.read_ops),
+            write_ops=int(io.write_ops),
+            read_errors=int(io.read_errors),
+            write_errors=int(io.write_errors),
+            busy_time_ns=int(io.busy_time_ns),
+            queue_depth=int(io.queue_depth),
+            pending_write_bytes=int(io.pending_write_bytes),
+            reserve_evicted_pages=int(io.reserve_evicted_pages),
+            reserve_deferred_pages=int(io.reserve_deferred_pages),
+            failed_pages=int(io.failed_pages),
+            onboarded_requests=int(getattr(self, "_iter_onboarded_requests", 0)),
+            onboard_failures=int(getattr(self, "_iter_onboard_failures", 0)),
+            retained_copies=self._current_disk_retained_copies(),
+            onboard_wait_ms=float(getattr(self, "_iter_onboard_wait_s", 0.0)) * 1e3,
+            onboards_in_flight=len(getattr(self, "_context_onboards", ())),
+        )
+        if hasattr(self, "_iter_onboarded_requests"):
+            self._iter_onboarded_requests = 0
+        if hasattr(self, "_iter_onboard_failures"):
+            self._iter_onboard_failures = 0
+        if hasattr(self, "_iter_onboard_wait_s"):
+            self._iter_onboard_wait_s = 0.0
+        if self._disk_io_stats_window is None:
+            self._disk_io_stats_window = replace(sample)
+        else:
+            _merge_disk_io_stats(self._disk_io_stats_window, sample)
+        if self._disk_io_log_window is None:
+            self._disk_io_log_window = replace(sample)
+        else:
+            _merge_disk_io_stats(self._disk_io_log_window, sample)
+        self._disk_io_log_peak_pending_write_bytes = max(
+            self._disk_io_log_peak_pending_write_bytes, sample.pending_write_bytes
+        )
+
+    def _maybe_log_disk_io(self) -> None:
+        """Log this rank's disk tier activity once per ``_DISK_IO_LOG_INTERVAL_S``."""
+        now = time.monotonic()
+        elapsed = now - self._disk_io_log_start
+        if elapsed < _DISK_IO_LOG_INTERVAL_S:
+            return
+        self._collect_disk_io_stats(include_pool_stats=self._owns_disk_pool_stats)
+        window = self._disk_io_log_window
+        peak_pending = self._disk_io_log_peak_pending_write_bytes
+        self._disk_io_log_window = None
+        self._disk_io_log_peak_pending_write_bytes = 0
+        self._disk_io_log_start = now
+        assert window is not None
+        if not self._owns_disk_pool_stats:
+            role = "draft" if self.is_draft else "cross"
+            logger.info(
+                f"KV cache manager v2 ({role}) disk tier, last {elapsed:.0f} s: "
+                f"host reserve moved {window.reserve_evicted_pages} pages "
+                f"(current deferred shortfall {window.reserve_deferred_pages}); "
+                f"failed {window.failed_pages} pages; "
+                f"retained copies {window.retained_copies}"
+            )
+            return
+        gib = float(1 << 30)
+        logger.info(
+            f"KV cache manager v2 disk tier, last {elapsed:.0f} s: "
+            f"wrote {window.write_bytes / gib:.2f} GiB "
+            f"(required {window.required_write_bytes / gib:.2f} GiB, "
+            f"background {window.background_write_bytes / gib:.2f} GiB), "
+            f"read {window.read_bytes / gib:.2f} GiB; "
+            f"ops read={window.read_ops} write={window.write_ops}, "
+            f"errors read={window.read_errors} write={window.write_errors}; "
+            f"host reserve moved {window.reserve_evicted_pages} pages "
+            f"(current deferred shortfall {window.reserve_deferred_pages}); "
+            f"pending writes {window.pending_write_bytes / gib:.2f} GiB, "
+            f"peak {peak_pending / gib:.2f} GiB, queue depth {window.queue_depth}; "
+            f"failed {window.failed_pages} pages; "
+            f"retained copies {window.retained_copies}; "
+            f"onboarded {window.onboarded_requests} requests, "
+            f"{window.onboard_failures} failed"
         )
 
     def _connector_reports_cached_tokens(self) -> bool:
