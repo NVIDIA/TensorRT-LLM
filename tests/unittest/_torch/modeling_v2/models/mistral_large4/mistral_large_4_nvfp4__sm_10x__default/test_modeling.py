@@ -15,6 +15,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
     MistralLarge4CacheManager,
 )
+from tensorrt_llm._torch.modules.context_logits import ContextLogitsWorkspace, context_logits_scope
+from tensorrt_llm._torch.modules.embedding import LMHead
+from tensorrt_llm._torch.pyexecutor.context_logits_plan import ContextLogitsPlan
+from tensorrt_llm._torch.pyexecutor.llm_request import PyResult
 
 from ._tiny import LAYERS, LAYOUTS, tiny_model
 
@@ -105,6 +109,48 @@ def test_step_selection_and_logit_softcap(monkeypatch):
         md = SimpleNamespace(num_contexts=contexts, num_seqs=2)
         logits = shell.forward(md, input_ids=torch.arange(2, dtype=torch.int32))
         torch.testing.assert_close(logits, M.tanh_softcap.reference(torch.tensor([[value]]), 30.0))
+
+
+@torch.inference_mode()
+def test_context_logits_and_prompt_logprobs_with_active_plan(monkeypatch):
+    """Context storage and sampling must see the same soft-cap as the full-row path."""
+    shell = tiny_model("tp4_moetp2_ep2")
+    hidden = torch.tensor([[60.0, 15.0, -30.0], [-60.0, 45.0, 0.0], [0.0, -15.0, 60.0]])
+    monkeypatch.setattr(shell.model, "forward", lambda **kwargs: hidden)
+    # Use an unsharded CPU head to exercise both projections without a TP collective.
+    head = shell.lm_head = LMHead(3, 3, dtype=torch.float32)
+    head.weight.copy_(torch.eye(3))
+    head.context_logits_workspace = ContextLogitsWorkspace(head)
+    full = shell.forward(None, return_context_logits=True)
+    torch.testing.assert_close(full, M.tanh_softcap.reference(hidden, 30.0))
+
+    tokens = [0, 1, 2]
+    result = PyResult(prompt_len=len(tokens), max_new_tokens=1, return_context_logits=True)
+    result.prepare_context_logits(head.num_embeddings, hidden.device)
+    request = SimpleNamespace(
+        py_result=result,
+        py_return_context_logits=True,
+        py_context_logits_explicit=True,
+        py_prompt_logprobs=0,
+        py_prompt_len=len(tokens),
+        get_tokens=lambda beam: tokens,
+        prepopulated_prompt_len=0,
+        context_current_position=0,
+        context_chunk_size=len(tokens),
+        is_last_context_chunk=True,
+    )
+    plan = ContextLogitsPlan(SimpleNamespace(context_requests=[request]))
+    with context_logits_scope(plan):
+        logits = shell.forward(None, return_context_logits=True)
+    sampling = logits if plan.handled else plan.store_full_logits(logits)
+
+    torch.testing.assert_close(result.context_logits, full)
+    torch.testing.assert_close(sampling, full[-1:])
+    logprobs = full.log_softmax(dim=-1)
+    assert result.context_prompt_logprob_rows is not None
+    scores = torch.cat(result.context_prompt_logprob_rows)[:, 0].float()
+    torch.testing.assert_close(scores, logprobs[torch.arange(len(tokens) - 1), tokens[1:]])
+    torch.testing.assert_close(result.context_prompt_last_logprobs, logprobs[-1:])
 
 
 @pytest.mark.parametrize(

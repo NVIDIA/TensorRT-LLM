@@ -1327,6 +1327,8 @@ class ModelingV2MistralLarge4Nvfp4Sm10xDefault(
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        # Eager projection would store context logits and score prompt tokens before the soft-cap.
+        self.logits_processor.allow_context_logits_plan = False
         self.softcap = float(cfg.softmax_tanh_gating)
         self.spec_config = None
         self.draft_model = None
