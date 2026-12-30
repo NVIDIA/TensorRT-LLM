@@ -17,6 +17,7 @@ import glob
 import json
 import multiprocessing
 import os
+import pickle
 import re
 import threading
 import time
@@ -1385,11 +1386,6 @@ class HfWeightLoader(BaseWeightLoader):
 
     @staticmethod
     def _load_bin_or_path_file(file):
-        if not zipfile.is_zipfile(file):
-            raise ModelLoadError(
-                f"Unsupported checkpoint format in {file}. Use a ZIP-format "
-                "PyTorch checkpoint or safetensors.")
-
         try:
             return torch.load(file,
                               weights_only=True,
@@ -1398,10 +1394,19 @@ class HfWeightLoader(BaseWeightLoader):
         except (OSError, RuntimeError):
             logger.warning(
                 f"Failed to load {file} with mmap=True, fallback to mmap=False")
+
+        try:
             return torch.load(file,
                               weights_only=True,
                               map_location='cpu',
                               mmap=False)
+        except (pickle.UnpicklingError, RuntimeError) as error:
+            if zipfile.is_zipfile(file):
+                raise
+            raise ModelLoadError(
+                f"Cannot load non-ZIP checkpoint {file} with weights_only=True. "
+                "Use a ZIP-format PyTorch checkpoint or safetensors."
+            ) from error
 
     def _prefetch_one_file(
             self,

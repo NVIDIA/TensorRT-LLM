@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import sys
 import tempfile
 
 import pytest
@@ -77,12 +78,21 @@ def example_root():
     return os.path.join(llm_root, "examples", "serve")
 
 
-@pytest.mark.parametrize("exe, script",
-                         [("python3", "openai_chat_client_for_multimodal.py"),
-                          ("bash", "aiperf_client_for_multimodal.sh")])
+@pytest.mark.parametrize(
+    "exe, script",
+    [("python3", "openai_chat_client_for_multimodal.py"),
+     pytest.param(
+         "bash",
+         "aiperf_client_for_multimodal.sh",
+         marks=pytest.mark.skipif(
+             sys.version_info >= (3, 14),
+             reason="AIPerf does not support Python 3.14 or later",
+         ),
+     )])
 def test_trtllm_serve_examples(exe: str, script: str, model_name: str,
                                server: RemoteOpenAIServer, example_root: str):
     client_script = os.path.join(example_root, script)
     custom_env = os.environ.copy()
-    custom_env["AIPERF_TOKENIZER_PATH"] = get_model_path(model_name)
+    if script.startswith("aiperf"):
+        custom_env["AIPERF_TOKENIZER_PATH"] = get_model_path(model_name)
     run_command_with_output([exe, client_script], env=custom_env, timeout=600)

@@ -16,6 +16,7 @@
 import json
 import mmap
 import os
+import pickle
 import threading
 from pathlib import Path
 from unittest import mock
@@ -53,15 +54,29 @@ def test_load_zip_checkpoint_from_bin_file(tmp_path):
     torch.testing.assert_close(weights["weight"], weight)
 
 
-def test_reject_legacy_bin_checkpoint(tmp_path):
-    torch.save(
-        {"weight": torch.tensor([1.0])},
-        tmp_path / "pytorch_model.bin",
-        _use_new_zipfile_serialization=False,
-    )
+@pytest.mark.parametrize("supports_legacy", [True, False])
+def test_load_legacy_bin_checkpoint(tmp_path, supports_legacy):
+    checkpoint = tmp_path / "pytorch_model.bin"
+    weights = {"weight": torch.tensor([1.0])}
+    torch.save(weights, checkpoint, _use_new_zipfile_serialization=False)
+    unsupported = pickle.UnpicklingError("Non-ZIP checkpoint is unsupported")
+    mmap_error = RuntimeError("Memory mapping requires a ZIP checkpoint")
+    fallback = weights if supports_legacy else unsupported
+    with mock.patch.object(torch, "load", side_effect=[mmap_error, fallback]) as load:
+        if supports_legacy:
+            actual = HfWeightLoader().load_weights(str(tmp_path), Mapping())
+            torch.testing.assert_close(actual["weight"], weights["weight"])
+        else:
+            with pytest.raises(
+                ModelLoadError, match="Use a ZIP-format PyTorch checkpoint or safetensors"
+            ) as exc:
+                HfWeightLoader().load_weights(str(tmp_path), Mapping())
+            assert exc.value.__cause__ is unsupported
 
-    with pytest.raises(ModelLoadError, match="Use a ZIP-format PyTorch checkpoint or safetensors"):
-        HfWeightLoader().load_weights(str(tmp_path), Mapping())
+    assert load.call_args_list == [
+        mock.call(str(checkpoint), weights_only=True, map_location="cpu", mmap=True),
+        mock.call(str(checkpoint), weights_only=True, map_location="cpu", mmap=False),
+    ]
 
 
 @pytest.mark.parametrize(

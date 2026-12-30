@@ -15,6 +15,7 @@
 
 import json
 import os
+import sys
 import tempfile
 
 import pytest
@@ -60,20 +61,26 @@ def example_root():
 
 
 @pytest.mark.parametrize(
-    "exe, script", [("python3", "openai_chat_client.py"),
-                    ("python3", "openai_completion_client.py"),
-                    ("python3", "openai_completion_client_json_schema.py"),
-                    ("python3", "openai_responses_client.py"),
-                    ("bash", "curl_chat_client.sh"),
-                    ("bash", "curl_completion_client.sh"),
-                    ("bash", "aiperf_client.sh"),
-                    ("bash", "curl_responses_client.sh")])
+    "exe, script",
+    [("python3", "openai_chat_client.py"),
+     ("python3", "openai_completion_client.py"),
+     ("python3", "openai_completion_client_json_schema.py"),
+     ("python3", "openai_responses_client.py"), ("bash", "curl_chat_client.sh"),
+     ("bash", "curl_completion_client.sh"),
+     pytest.param(
+         "bash",
+         "aiperf_client.sh",
+         marks=pytest.mark.skipif(
+             sys.version_info >= (3, 14),
+             reason="AIPerf does not support Python 3.14 or later",
+         ),
+     ), ("bash", "curl_responses_client.sh")])
 def test_trtllm_serve_examples(exe: str, script: str, model_name: str,
                                server: RemoteOpenAIServer, example_root: str):
     client_script = os.path.join(example_root, script)
     custom_env = os.environ.copy()
     if script.startswith("aiperf"):
-        custom_env[""] = get_model_path(model_name)
+        custom_env["AIPERF_TOKENIZER_PATH"] = get_model_path(model_name)
     result = run_command_with_output([exe, client_script],
                                      env=custom_env,
                                      timeout=600)
