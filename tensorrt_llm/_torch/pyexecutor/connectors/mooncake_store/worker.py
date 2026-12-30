@@ -103,6 +103,7 @@ from ...store_host_donor import (
     EGM_PROTOCOL,
     adopt_store_segment,
     egm_lending_stopped,
+    egm_segment_bytes,
     egm_wheel_check,
 )
 from ..kv_cache_connector import (
@@ -898,10 +899,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self.wants_private_loop_stream = egm
         setup_error: Optional[BaseException] = None
         try:
-            # The donor adopts nothing once lending stopped, so the node budget
-            # counts no segment for this rank; adoption below still runs, so
-            # the donor warns that the segment is not lent.
-            budget_bytes = 0 if egm and egm_lending_stopped() else store_bytes
+            # The node budget counts what the donor will mount: whole EGM
+            # segments, or nothing once lending stopped. Adoption below still
+            # runs, so the donor warns about a segment it does not lend, and
+            # refuses one smaller than a segment. RDMA counts the size as set.
+            if egm:
+                budget_bytes = 0 if egm_lending_stopped() else egm_segment_bytes(store_bytes)
+            else:
+                budget_bytes = store_bytes
             self._node_available_bytes = validate_node_budget(
                 dataclasses.replace(self._config, global_segment_size=budget_bytes),
                 may_encode_pages=may_encode_pages,
