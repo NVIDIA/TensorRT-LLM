@@ -2506,7 +2506,8 @@ class KvCacheCreator:
                            and quant_config.quant_mode.has_fp4_kv_cache())
             from tensorrt_llm.runtime.kv_cache_manager_v2 import (
                 AttentionLayerConfig, BufferConfig, DataRole,
-                GpuCacheTierConfig, KVCacheManagerConfig, LayerId)
+                GpuCacheTierConfig, KVCacheManagerConfig, LayerId,
+                sparse_max_in_flight_units, sparse_resolve_max_cache_entries)
 
             from .kv_cache.kv_cache_manager_v2 import \
                 _get_generation_kv_capacity
@@ -2517,19 +2518,32 @@ class KvCacheCreator:
             algorithm = getattr(sparse_cfg, "algorithm", None)
             layers: list[AttentionLayerConfig] = []
             scratch_bytes = 0
+            spec_config = getattr(self, "_speculative_config", None)
             _, gen_headroom = _get_generation_kv_capacity(
-                getattr(self, "_speculative_config", None),
+                spec_config,
                 is_draft=False,
             )
             max_blocks_per_seq = (
                 (ceil_div(max_seq_len + gen_headroom, tokens_per_block) + 3) //
                 4 * 4)
+            disable_overlap = bool(
+                getattr(self._llm_args, "disable_overlap_scheduler", False))
+            sparse_max_in_flight_tokens = 1
+            if spec_config is not None:
+                sparse_max_in_flight_tokens = gen_headroom
+                if not disable_overlap:
+                    sparse_max_in_flight_tokens += int(
+                        spec_config.tokens_per_gen_step)
+            sparse_queries_per_request = (1 if spec_config is None else int(
+                spec_config.tokens_per_gen_step))
+            state_copies = (2
+                            if getattr(self, "_enable_cuda_graph", True) else 1)
 
             if algorithm == "minimax_m3":
                 from ..attention.backends.sparse.minimax_m3.cache_manager import \
                     default_sparse_layer_ids
-                from ..attention.backends.sparse.offload import (
-                    SPARSE_OFFLOAD_STATE_COPIES, SparseOffloadState)
+                from ..attention.backends.sparse.offload import \
+                    SparseOffloadState
 
                 sparse_ids = set(
                     default_sparse_layer_ids(pretrained_config,
@@ -2547,7 +2561,9 @@ class KvCacheCreator:
                     num_selected_units=offload_topk,
                     unit_tokens=tokens_per_block,
                     tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
                     gpu_cache_factor=offload_cfg.gpu_cache_factor,
+                    max_in_flight_tokens=sparse_max_in_flight_tokens,
                     include_partial_units=True,
                 )
                 index_dim = int(
@@ -2626,15 +2642,17 @@ class KvCacheCreator:
                                 num_sink_tokens=None,
                             ))
                 sparse_buf_counts = {4 if has_fp4 else 2}
-                scratch_bytes = (SPARSE_OFFLOAD_STATE_COPIES *
-                                 SparseOffloadState.device_bytes(
-                                     max_batch_size=max_batch_size,
-                                     topk=offload_topk,
-                                     buffer_counts=sparse_buf_counts,
-                                     nvfp4_head_dim=None,
-                                     unit_masks=True,
-                                 ) +
-                                 SPARSE_OFFLOAD_STATE_COPIES * max_batch_size *
+                max_in_flight_units = sparse_max_in_flight_units(
+                    sparse_max_in_flight_tokens, tokens_per_block)
+                scratch_bytes = (state_copies * SparseOffloadState.device_bytes(
+                    max_batch_size=max_batch_size,
+                    topk=offload_topk,
+                    max_in_flight_units=max_in_flight_units,
+                    buffer_counts=sparse_buf_counts,
+                    nvfp4_head_dim=None,
+                    queries_per_request=sparse_queries_per_request,
+                    unit_masks=True,
+                ) + state_copies * max_batch_size *
                                  (offload_topk + 3 + max_blocks_per_seq) *
                                  torch.int32.itemsize)
             elif algorithm == "dsa":
@@ -2642,8 +2660,8 @@ class KvCacheCreator:
                     DSA_SPARSE_UNIT_TOKENS, NVFP4_MLA_RESIDUAL_LAYOUT,
                     derive_indexer_k_cache_layer_mask,
                     get_nvfp4_mla_kv_cache_storage_extra_dim)
-                from ..attention.backends.sparse.offload import (
-                    SPARSE_OFFLOAD_STATE_COPIES, SparseOffloadState)
+                from ..attention.backends.sparse.offload import \
+                    SparseOffloadState
 
                 rope_head_dim = int(getattr(text_config, "qk_rope_head_dim", 0))
                 head_dim = int(text_config.kv_lora_rank) + rope_head_dim
@@ -2675,8 +2693,12 @@ class KvCacheCreator:
                         num_selected_units=index_topk,
                         unit_tokens=DSA_SPARSE_UNIT_TOKENS,
                         tokens_per_block=tokens_per_block,
+                        max_seq_len=max_seq_len,
                         gpu_cache_factor=offload_cfg.gpu_cache_factor,
+                        max_in_flight_tokens=sparse_max_in_flight_tokens,
                         selection_id=sel_id,
+                        queries_per_request=sparse_queries_per_request,
+                        max_resolvable_entries=sparse_resolve_max_cache_entries,
                     )
                     if has_fp4:
                         bufs = [
@@ -2710,22 +2732,25 @@ class KvCacheCreator:
                             sparse_cache=sc,
                         ))
                 sparse_buf_counts = {2 if has_fp4 else 1}
-                scratch_bytes = (
-                    SPARSE_OFFLOAD_STATE_COPIES *
-                    SparseOffloadState.device_bytes(
-                        max_batch_size=max_batch_size,
-                        topk=index_topk,
-                        buffer_counts=sparse_buf_counts,
-                        nvfp4_head_dim=(head_dim if has_fp4 else None),
-                        unit_masks=False,
-                    ) + SPARSE_OFFLOAD_STATE_COPIES * max_batch_size *
-                    (3 + index_topk) * torch.int32.itemsize)
+                max_in_flight_units = sparse_max_in_flight_units(
+                    sparse_max_in_flight_tokens, DSA_SPARSE_UNIT_TOKENS)
+                query_rows = max_batch_size * sparse_queries_per_request
+                scratch_bytes = (state_copies * SparseOffloadState.device_bytes(
+                    max_batch_size=max_batch_size,
+                    topk=index_topk,
+                    max_in_flight_units=max_in_flight_units,
+                    buffer_counts=sparse_buf_counts,
+                    nvfp4_head_dim=(head_dim if has_fp4 else None),
+                    queries_per_request=sparse_queries_per_request,
+                    unit_masks=False,
+                ) + state_copies * query_rows *
+                                 (3 + index_topk) * torch.int32.itemsize)
             elif algorithm == "deepseek_v4":
                 from ..attention.backends.sparse.deepseek_v4.cache_manager import (
                     DEEPSEEK_V4_SPARSE_RATIO, KV_CACHE_COPY_ALIGNMENT,
                     get_nvfp4_compress_residual_dim)
-                from ..attention.backends.sparse.offload import (
-                    SPARSE_OFFLOAD_STATE_COPIES, SparseOffloadState)
+                from ..attention.backends.sparse.offload import \
+                    SparseOffloadState
 
                 head_dim = int(text_config.kv_lora_rank) + int(
                     text_config.qk_rope_head_dim)
@@ -2739,7 +2764,11 @@ class KvCacheCreator:
                     num_selected_units=index_topk,
                     unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
                     tokens_per_block=tokens_per_block,
+                    max_seq_len=max_seq_len,
                     gpu_cache_factor=offload_cfg.gpu_cache_factor,
+                    max_in_flight_tokens=sparse_max_in_flight_tokens,
+                    queries_per_request=sparse_queries_per_request,
+                    max_resolvable_entries=sparse_resolve_max_cache_entries,
                 )
                 compressed_tokens = tokens_per_block // DEEPSEEK_V4_SPARSE_RATIO
                 elem = 1 if has_fp8 else 2
@@ -2811,13 +2840,16 @@ class KvCacheCreator:
                         sum(b.is_sparse for b in layer.buffers)
                         for layer in layers
                     }
+                    max_in_flight_units = sparse_max_in_flight_units(
+                        sparse_max_in_flight_tokens, DEEPSEEK_V4_SPARSE_RATIO)
                     scratch_bytes = (
-                        SPARSE_OFFLOAD_STATE_COPIES *
-                        SparseOffloadState.device_bytes(
+                        state_copies * SparseOffloadState.device_bytes(
                             max_batch_size=max_batch_size,
                             topk=index_topk,
+                            max_in_flight_units=max_in_flight_units,
                             buffer_counts=sparse_buf_counts,
                             nvfp4_head_dim=(head_dim if has_fp4 else None),
+                            queries_per_request=sparse_queries_per_request,
                             unit_masks=False,
                         ))
             if not layers:
@@ -2833,6 +2865,8 @@ class KvCacheCreator:
                 tokens_per_block=tokens_per_block,
                 max_batch_size=max_batch_size,
                 max_blocks_per_seq=max_blocks_per_seq,
+                max_in_flight_tokens=sparse_max_in_flight_tokens,
+                queries_per_request=sparse_queries_per_request,
             )
             return arena + batch.device_bytes + scratch_bytes
         except Exception:

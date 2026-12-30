@@ -1042,8 +1042,9 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
 
     # Batch page-table width must include generation capacity headroom (+1 token with spec off),
     # which crosses the 4-page rounding boundary at max_seq_len=4096, tokens_per_block=64 (64 -> 68):
-    # 7 NVFP4 DSA layers (4 full indexers), top-k 64, factor 2, 1024 batch rows need 581,341,224 B
-    # for mandatory offload buffers, so a 512 MiB bounce leaving 581,330,534 B must be skipped.
+    # 7 NVFP4 DSA layers (4 full indexers), top-k 64, factor 2, 1024 batch rows need 581,357,636 B
+    # for mandatory offload buffers (including flush ranges), so a 512 MiB bounce leaving
+    # 581,330,534 B must be skipped.
     dsa_hdr_engine = Mock()
     dsa_hdr_engine.model.model_config.attn_backend = "TRTLLM"
     dsa_hdr_engine.model.model_config.is_encoder_decoder = False
@@ -1111,7 +1112,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
         patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
     ):
-        assert dsa_hdr_creator._estimate_sparse_offload_reserved_device_bytes() == 581341224
+        assert dsa_hdr_creator._estimate_sparse_offload_reserved_device_bytes() == 581357636
         dsa_hdr_creator.configure_kv_cache_capacity(None)
     assert dsa_hdr_cfg.max_gpu_total_bytes == int(1128 * mib * 0.9)
 
