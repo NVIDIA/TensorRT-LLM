@@ -15,7 +15,6 @@ import numpy as np
 import torch
 from torch.utils._pytree import tree_flatten
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._profiler import record_workflow_scope
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
@@ -38,7 +37,7 @@ from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, DSparkCUDAGraphRunner
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -83,7 +82,13 @@ from tensorrt_llm._torch.utils import (
     helix_local_len,
     set_per_request_prefill_cuda_graph_flag,
 )
-from tensorrt_llm._utils import current_cuda_stream, maybe_pin_memory, nvtx_range, prefer_pinned
+from tensorrt_llm._utils import (
+    current_cuda_stream,
+    maybe_pin_memory,
+    nvtx_range,
+    prefer_pinned,
+    wait_event,
+)
 from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
@@ -562,7 +567,9 @@ class DecoderInputPreparer:
         self._prepare_inputs_event: torch.cuda.Event | None = None
         is_spec_decode = config is not None and config.is_spec_decode
         self._gather_ids_buffer = (
-            DeviceCopyBuffer(buffers.gather_ids_cuda, pin_memory=prefer_pinned())
+            DeviceCopyBuffer(
+                buffers.gather_ids_cuda, site=CopySite.INPUT_GATHER_IDS, pin_memory=prefer_pinned()
+            )
             if is_spec_decode
             else None
         )
@@ -4069,7 +4076,7 @@ class DecoderInputPreparer:
 
     def wait_for_input_copy(self) -> None:
         if self._prepare_inputs_event is not None:
-            self._prepare_inputs_event.synchronize()
+            wait_event(self._prepare_inputs_event)
 
     def _record_steady_gen_cache(
         self,

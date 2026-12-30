@@ -718,6 +718,11 @@ class ExecutorRequestQueue:
             self.request_queue.put(
                 RequestQueueItem(id=BENCHMARK_STAGE_VOTE_REQUEST_ID))
 
+    def close_admission(self) -> None:
+        """Reject new work while the executor drains queued requests."""
+        with self.enqueue_lock:
+            self.active = False
+
     def enqueue_shutdown_request(self):
         with self.enqueue_lock:
             self.active = False

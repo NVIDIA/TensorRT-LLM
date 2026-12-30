@@ -124,6 +124,13 @@ def get_wire_request_id(params: DisaggregatedParams | None, request_id: int) -> 
     return request_id
 
 
+def logical_request_id(request: LlmRequest) -> int:
+    """Return the logical request ID used for cancellation and parent-child grouping."""
+    if request.is_child:
+        return request.parent_request_id
+    return request.py_request_id
+
+
 class SenderBase(ABC):
     """Base class for sending KV cache data.
 

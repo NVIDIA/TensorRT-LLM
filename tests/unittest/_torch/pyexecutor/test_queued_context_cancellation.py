@@ -2053,7 +2053,10 @@ def test_adp_pipeline_waits_for_downstream_resource_update(
     assert queue.enqueue_request(_request(disagg_request_id=request_id)) == request_id
 
 
-def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None:
+@pytest.mark.parametrize("optimized_context", [False, True])
+def test_plain_tp_parked_owner_keeps_fetch_nonidle(
+    executor: PyExecutor, optimized_context: bool
+) -> None:
     request_id = 1 << 40
     executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
     (item,) = executor.executor_request_queue.get_from_request_queue(
@@ -2067,6 +2070,14 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None
     )
     peer = _make_executor()
     group, fetch = _checked_tp_fetch_pair(executor, peer)
+    if optimized_context:
+        for rank, engine in enumerate((executor, peer)):
+            engine._early_host_work = True
+            engine._fatal_error = None
+            engine._context_sends_pending = False
+            engine.async_transfer_manager = _transfer_manager()
+            engine.request_broadcaster.sync_clock = False
+            engine.dist.tp_allgather_int64 = group.rank(rank).tp_allgather_int64
     for engine in (executor, peer):
         engine._free_request_resources = Mock()
         engine._release_multimodal_resources = Mock()
@@ -2080,6 +2091,7 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None
 
     assert group.run(fetch) == [[], []]
     for engine in (executor, peer):
+        engine.request_broadcaster.broadcast.assert_called_once()
         assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
     assert [
         payload for collective, payload in group.rank(0).calls if collective == "allgather"

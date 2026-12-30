@@ -59,9 +59,8 @@ until every model has moved.
 merged destination before its flush, and an ``unchanged`` copy or fill (including every copy a ``DeviceCopyBuffer``
 skips) whose destination does not hold the values. A read of a merged destination before its barrier is caught only
 where the reader asserts it with ``expect_landed`` under ``if device_copy.CHECK_MODE:``; elsewhere an early reader sees
-the poison bytes instead and fails downstream. It is read once at import from ``TLLM_DEVICE_COPY_CHECK=1``, or from
-``TLLM_DEBUG_MODE=1``, which turned on the verification of ``DeviceCopyBuffer``'s skipped copies before the two were
-one switch.
+the poison bytes instead and fails downstream. Either ``TLLM_DEVICE_COPY_CHECK=1`` or ``TLLM_DEBUG_MODE=1`` enables
+the checks at import time, including skipped uploads when no copier is active.
 
 Each engine with a plan owns one ``DeviceCopier`` and makes it the active one for its forward (``active``); the module
 functions act on the calling context's copier, so engines on other threads or devices never share one. The attention
@@ -116,10 +115,11 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
-    # Decoder inputs: host input ids, draft tokens, and position ids.
+    # Decoder inputs: host input ids, draft tokens, position ids, and gather ids.
     INPUT_IDS = ("inputs.input_ids", Direction.H2D)
     INPUT_DRAFT_TOKENS = ("inputs.draft_tokens", Direction.H2D)
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
+    INPUT_GATHER_IDS = ("inputs.gather_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
     # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
     PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
@@ -165,6 +165,8 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
     SPEC_BATCH_SLOT_IDS = ("spec.batch_slot_ids", Direction.H2D)
+    # The sampler reads the slot table when it scatters the outputs into the stores.
+    SPEC_SLOT_TABLE = ("spec.slot_table", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
     # LogitEditState: which slots' edited target logits are shifted by their row maximum.
@@ -1406,8 +1408,10 @@ class DeviceCopyBuffer:
         if view is None:
             src = host if host.ndim == 1 else host.reshape(-1)
             dst = self._tensor
-            if dst.ndim != 1 or dst.numel() != src.numel():
-                dst = dst.view(-1)[: src.numel()]
+            if dst.ndim != 1:
+                dst = dst.view(-1)
+            if dst.numel() != src.numel():
+                dst = dst[: src.numel()]
             key, exact = None, False
             if self._tail is not None and src.numel() > self._tail[1]:
                 self._tail = None
