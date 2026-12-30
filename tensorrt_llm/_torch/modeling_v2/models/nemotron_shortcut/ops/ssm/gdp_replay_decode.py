@@ -91,7 +91,6 @@ class GdpReplayDecode(OpWrapper):
         out: torch.Tensor,
         launch_dependents: bool = True,
     ) -> torch.Tensor:
-        assert _GDP_OP is not None, "gdp_conv_replay_kernels is not available"
         if not isinstance(flush_min, int) or isinstance(flush_min, bool):
             raise TypeError(f"flush_min must be an int (not bool), got {type(flush_min).__name__}")
         if not isinstance(launch_dependents, bool):

@@ -1022,3 +1022,90 @@ def test_replay_op_routes_sm90_devices_to_the_triton_backend(monkeypatch):
     assert gdp_replay_decode._backend_for(torch.device("cuda", 0)) is sm90
     assert gdp_replay_decode._backend_for(torch.device("cuda", 1)) is gdp_replay_decode._GDP_OP
     assert sm90.__name__ not in getattr(gdp_replay_decode._GDP_OP, "__name__", "")
+
+
+@pytest.mark.cpu_only
+def test_replay_op_dispatches_sm90_when_default_backend_is_absent(monkeypatch):
+    """On sm_90, the op dispatches to the Triton backend even when _GDP_OP is None."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm import gdp_replay_decode
+
+    capabilities = {0: (9, 0), 1: (10, 0)}
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda device=None: capabilities[getattr(device, "index", None) or 0],
+    )
+    monkeypatch.setattr(gdp_replay_decode, "_GDP_OP", None)
+    monkeypatch.setattr(gdp_replay_decode, "_SM90_DEVICES", {})
+    calls = []
+    monkeypatch.setattr(
+        sm90, "gdp_conv_replay", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+
+    def invoke(device_index):
+        conv_in = SimpleNamespace(device=torch.device("cuda", device_index))
+        out = object()
+        return (
+            gdp_replay_decode.gdp_replay_decode_op(
+                conv_in,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                SCALE,
+                9,
+                None,
+                None,
+                None,
+                EPS,
+                -5.0,
+                out,
+            ),
+            out,
+        )
+
+    got, expected_out = invoke(0)
+    assert got is expected_out and len(calls) == 1
+    with pytest.raises(AssertionError, match="no GDP replay backend"):
+        invoke(1)
+
+
+@pytest.mark.cpu_only
+def test_gdp_conv_replay_rejects_invalid_solve_before_mutating_state(monkeypatch):
+    """An invalid solve raises ValueError before run_conv mutates conv_state or k_hist."""
+    op = _Op(
+        dict(batch=2, tokens=2, heads=2, conv_rows=4, flush_min=3), torch.device("cpu"), seed=5
+    )
+    z, x, ab = op.inputs()
+    workspace = _workspace(op.tokens, op.batch, op.heads, torch.device("cpu"))
+    before = op.snapshot()
+
+    called = []
+
+    def mutate_on_call(*args, **kwargs):
+        called.append(True)
+        op.conv_state.zero_()
+        op.k_ring.zero_()
+
+    monkeypatch.setattr(sm90_op, "_check_device", lambda _x: None)
+    monkeypatch.setattr(sm90_op, "run_conv", mutate_on_call)
+    op.solve = "invalid"
+    with pytest.raises(ValueError, match="solve must be one of"):
+        op.step(z, x, ab, workspace)
+    assert not called
+    for current, saved in zip(
+        (op.state, op.k_ring, op.u_ring, op.g_ring, op.conv_state), before, strict=True
+    ):
+        assert torch.equal(current, saved)

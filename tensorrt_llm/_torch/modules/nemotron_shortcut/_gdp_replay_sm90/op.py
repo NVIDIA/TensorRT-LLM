@@ -31,7 +31,7 @@ import math
 import torch
 
 from .conv import C_HEAD, DK, DV, NU, run_conv
-from .gdp import gdp_replay
+from .gdp import SOLVES, gdp_replay
 from .norm import gdp_gated_rmsnorm, launch_gated_rmsnorm
 
 __all__ = [
@@ -222,6 +222,8 @@ def gdp_conv_replay(
         raise ValueError("launch_dependents: a bool")
     if silu not in _SILU_MODES:
         raise ValueError(f"silu: one of {_SILU_MODES}")
+    if solve not in SOLVES:
+        raise ValueError(f"solve must be one of {SOLVES}")
     if fused not in (None, False, True):
         raise ValueError("fused: None, False or True")
     if isinstance(null_block_id, bool) or not isinstance(null_block_id, int) or null_block_id < -1:
