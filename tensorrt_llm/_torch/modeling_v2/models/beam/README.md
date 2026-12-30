@@ -21,6 +21,7 @@ implementation.
 | Attention | TRTLLM backend; 512-token sliding attention and full attention according to the checkpoint's layer schedule |
 | KV cache | BF16 by default. The target also supports FP8 E4M3 with unit or custom scales. The drafter uses BF16. Native `KVCacheManagerV2` supports full-block prefix reuse. |
 | Generation | Native `TorchSampler` for ordinary decoding; native DFlash worker and speculative sampler for optional DFlash2 greedy decoding |
+| [Output constraints](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#guided-decoding-and-logits-post-processing) | XGrammar with or without DFlash2. Custom logits processors require aggregated serving without speculative decoding. |
 | Execution | Eager or decode CUDA graphs with overlap. Chunked prefill is enabled. |
 | Serving | Aggregated `trtllm-serve` or [disaggregated serving](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#disaggregated-serving) with one TP4 context worker and one TP4 generation worker |
 

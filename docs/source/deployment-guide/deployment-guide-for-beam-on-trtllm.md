@@ -121,6 +121,29 @@ The JSON equivalent of the default is `{"target": {"layers": 52, "scale": 1.0}}`
 For per-layer calibration, replace `scale` with a `scales` map keyed by strings
 `"0"` through `"51"`. A missing or invalid file stops startup.
 
+### Guided decoding and logits post-processing
+
+To enable [guided decoding](../features/guided-decoding.md), add this top-level
+setting to the aggregated recipe. For disaggregated serving, add it to both
+worker recipes before you generate the private configurations.
+
+```yaml
+guided_decoding_backend: xgrammar
+```
+
+Set `response_format` on the chat request to specify a JSON schema, regular
+expression or grammar. With `beam_harmony_text`, the constraint starts at the
+final answer. Allow enough output tokens for both reasoning and the answer.
+XGrammar works with or without DFlash2. Leave it disabled when you do not
+need structured output. Enabling it can reduce throughput even for requests
+without constraints.
+
+For a custom [logits post-processor](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/llm_logits_processor.py),
+use the aggregated Python `LLM` API without speculative decoding.
+Omit `speculative_config` when you construct `LLM`. Pass the callback to
+`SamplingParams(logits_processor=...)` for each request that needs it.
+DFlash2 rejects custom callbacks. Disaggregated serving does not support them.
+
 ### Environment settings
 
 Export these in the shell that starts each `trtllm-serve` worker. The MPI session forwards

@@ -22,6 +22,15 @@ The single-GPU suites require SM103 and generated weights, not a checkpoint:
 | Six-layer prefill | 200 GiB | `python -m pytest tests/integration/defs/beam/_components/six_layer_model/test_small_model_prefill.py -v` |
 | Cached generation | 130 GiB | `python -m pytest tests/integration/defs/beam/_components/six_layer_model/test_cached_generation.py -v` |
 
+The decoding check loads the NVFP4 target once on four GB300 GPUs.
+Set `LLM_MODELS_ROOT` to the directory that contains `beam/nvfp4-dflash2-fp8kv/target`.
+Run this check without `mpirun`. It checks XGrammar and verifies that each custom
+logits processor affects only its own request.
+
+```bash
+python -m pytest -q tests/integration/defs/beam/test_decoding.py
+```
+
 Run the distributed suite separately with four ranks and four visible GPUs on
 one node. It uses generated tensors rather than a model checkpoint; a two-minute
 outer timeout bounds collective failures and process startup:
