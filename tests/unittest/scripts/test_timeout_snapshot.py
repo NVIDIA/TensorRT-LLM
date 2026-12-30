@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+__extra_import_path__ = ["~/jenkins/scripts"]
+
 pytestmark = pytest.mark.cpu_only
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -426,8 +428,15 @@ def test_partial_snapshot_corruption_preserves_previous_report(tmp_path: Path) -
         stage_dir / "results.xml",
         [(f"{STAGE}.examples.test_b", "test_readable", "pass")],
     )
-    timeout_snapshot.finalize(str(stage_dir), STAGE)
+    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == []
     assert {tc.get("name"): dict(tc.attrib) for tc in _parsed_timeout_cases(stage_dir)} == previous
+    # A preserved timeout must not remove the completed ordinary result.
+    completed = list(ET.parse(stage_dir / "results.xml").iter("testcase"))
+    assert [(tc.get("classname"), tc.get("name")) for tc in completed] == [
+        (f"{STAGE}.examples.test_b", "test_readable")
+    ]
+    assert completed[0].find("failure") is None
+    assert completed[0].find("error") is None
 
     # Once every snapshot is readable, real results can remove the old report.
     corrupt.write_text(lost + "\n")
@@ -693,23 +702,6 @@ def test_rerun_without_xml_publishes_only_the_final_timeout(tmp_path: Path, reru
     assert ordinary_suite.get("failures") == "0"
 
 
-def test_preserved_timeout_does_not_replace_a_completed_result(tmp_path: Path) -> None:
-    stage_dir = tmp_path / STAGE
-    snap_dir = stage_dir / "timeout_snapshots"
-    snap_dir.mkdir(parents=True)
-    nodeid = f"{STAGE}/examples/test_a.py::test_recovered"
-    snapshot = snap_dir / "regular-rerun.txt"
-    snapshot.write_text(nodeid + "\n")
-    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [nodeid]
-
-    # An unreadable snapshot preserves the old timeout without confirming it again.
-    snapshot.write_bytes(b"\xff")
-    result = stage_dir / "results.xml"
-    _write_junit_xml(result, [(f"{STAGE}.examples.test_a", "test_recovered", "pass")])
-    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == []
-    assert ET.parse(result).find(".//testcase[@name='test_recovered']") is not None
-
-
 def test_unfinished_result_is_kept_when_no_replacement_is_available(tmp_path: Path) -> None:
     xml = tmp_path / "results.xml"
     _write_junit_xml(xml, [(f"{STAGE}.examples.test_a", "test_a", "fail")])
@@ -820,3 +812,133 @@ def test_temporary_reports_are_not_rewritten_by_progress_snapshot(
     assert _parsed_timeout_cases(tmp_path)[0].get("name") == "test_hang"
     assert not list(ET.parse(ordinary).iter("testcase"))
     assert not list(tmp_path.glob("tmp*"))
+
+
+@pytest.mark.parametrize("failure", ["read", "write"])
+def test_failed_live_snapshot_preserves_old_report_with_resolved_saved_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    stage_dir = tmp_path / STAGE
+    snapshots = stage_dir / "timeout_snapshots"
+    snapshots.mkdir(parents=True)
+    old = f"{STAGE}/examples/test_a.py::test_old"
+    resolved = f"{STAGE}/examples/test_a.py::test_resolved"
+    fresh = f"{STAGE}/examples/test_a.py::test_fresh"
+    saved = snapshots / "regular-run.txt"
+    saved.write_text(old + "\n")
+    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [old]
+    old_record = dict(_parsed_timeout_cases(stage_dir)[0].attrib)
+
+    saved.write_text(resolved + "\n")
+    _write_junit_xml(
+        stage_dir / "results.xml",
+        [(f"{STAGE}.examples.test_a", "test_resolved", "pass")],
+    )
+    timeout_snapshot.begin_step(str(stage_dir), "regular-rerun")
+    live = stage_dir / "unfinished_test.txt"
+    live.write_bytes(b"\xff" if failure == "read" else (old + "\n").encode())
+    merge = timeout_snapshot._merge_nodeids
+
+    def fail_live_write(path, nodeids):
+        if Path(path).name == "regular-rerun.txt":
+            raise OSError("snapshot write failed")
+        return merge(path, nodeids)
+
+    with monkeypatch.context() as patch:
+        if failure == "write":
+            patch.setattr(timeout_snapshot, "_merge_nodeids", fail_live_write)
+        # No unresolved saved nodeids must not delete an unconfirmed old report.
+        assert timeout_snapshot.finalize(str(stage_dir), STAGE) == []
+        assert [dict(case.attrib) for case in _parsed_timeout_cases(stage_dir)] == [old_record]
+        (snapshots / "isolated-run.txt").write_text(fresh + "\n")
+        assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [fresh]
+        cases = _parsed_timeout_cases(stage_dir)
+        assert len(cases) == 2
+        assert {case.get("name") for case in cases} == {"test_old", "test_fresh"}
+        assert (
+            dict(next(case for case in cases if case.get("name") == "test_old").attrib)
+            == old_record
+        )
+
+    live.write_text("")
+    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [fresh]
+    assert [case.get("name") for case in _parsed_timeout_cases(stage_dir)] == ["test_fresh"]
+
+
+@pytest.mark.parametrize("phase_changes", [1, 3])
+def test_slurm_phase_transition_does_not_hide_rerun_timeout(
+    tmp_path: Path, phase_changes: int
+) -> None:
+    stage_dir = tmp_path / STAGE
+    stage_dir.mkdir()
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    nodeid = f"{STAGE}/examples/test_a.py::test_retry"
+    (remote / "current_phase.txt").write_text("regular-run\n")
+    (remote / "unfinished_test.txt").write_text(nodeid + "\n")
+    _write_junit_xml(
+        stage_dir / "results.xml",
+        [(f"{STAGE}.examples.test_a", "test_retry", "fail")],
+    )
+    # Execute the pipeline's shell block with local copies instead of SSH.
+    pipeline = (_REPO_ROOT / "jenkins" / "L0_Test.groovy").read_text()
+    helper = pipeline.split("                            _scp_retry_if_present() {", 1)[1]
+    helper = "_scp_retry_if_present() {" + helper.split("${scpCollectionCmd}", 1)[0]
+    state = pipeline.split(
+        "                            # Fetch timeout state before results XMLs", 1
+    )[1]
+    state = (
+        "# Fetch timeout state before results XMLs" + state.split("rm -f '${finalXmlMarker}'", 1)[0]
+    )
+    script = helper + state
+    substitutions = {
+        "WORKSPACE": str(tmp_path),
+        "stageName": STAGE,
+        "scpCurrentPhaseCmd": "copy_phase",
+        "scpUnfinishedCmd": "copy_unfinished",
+        "scpSubUnfinishedCmd": ":",
+        "scpTimeoutSnapshotsCmd": ":",
+    }
+    for key, value in substitutions.items():
+        script = script.replace("${" + key + "}", value)
+    script = script.replace(r"\$", "$")
+    assert "${scp" not in script
+    # Change phase after each unfinished copy for the requested number of attempts.
+    preamble = f"""
+        copies=0
+        copy_phase() {{
+            echo phase >> phase_copies.txt
+            cp remote/current_phase.txt '{STAGE}/current_phase.txt'
+        }}
+        copy_unfinished() {{
+            cp remote/unfinished_test.txt '{STAGE}/unfinished_test.txt'
+            copies=$((copies + 1))
+            if [ "$copies" -le {phase_changes} ]; then
+                case "$copies" in
+                    1) echo regular-rerun ;;
+                    2) echo isolated-run ;;
+                    3) echo isolated-rerun ;;
+                esac > remote/current_phase.txt
+            fi
+        }}
+    """
+    result = subprocess.run(
+        ["bash", "-c", preamble + script], cwd=tmp_path, text=True, capture_output=True, timeout=10
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len((tmp_path / "phase_copies.txt").read_text().splitlines()) == (
+        4 if phase_changes == 1 else 6
+    )
+    marker = stage_dir / "current_phase.txt"
+    if phase_changes == 1:
+        # Use the real rerun phase so the earlier failure cannot resolve this nodeid.
+        assert marker.read_text().strip() == "regular-rerun"
+    else:
+        assert not marker.exists()
+        assert "using final phase" in result.stdout
+    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [nodeid]
+    cases = _result_cases(stage_dir)
+    assert len(cases) == 1
+    assert cases[0].get("name") == "test_retry"
+    assert cases[0].get("terminated_unexpectedly") == "1"
+    assert cases[0].find("failure") is None

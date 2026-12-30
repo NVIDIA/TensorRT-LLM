@@ -511,6 +511,10 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     reporter._generate_report()
     assert unfinished.read_text() == ""
     cases = list(ET.parse(reporter.xmlpath).getroot().iter("testcase"))
+    assert [(case.get("classname"), case.get("name")) for case in cases] == [
+        ("test_example", "test_retry"),
+        ("test_example", "test_retry"),
+    ]
     assert all(case.get("unfinished_test") is None for case in cases)
 
 

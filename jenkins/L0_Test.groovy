@@ -3698,15 +3698,35 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             # Fetch timeout state before results XMLs (and in reverse order of end_step:
                             # snapshot -> clear -> remove phase) so a still-running job cannot pair stale
                             # results with a newer step's timeout snapshot or hide a record during clear.
-                            _scp_retry_if_present "current phase marker" "" ${scpCurrentPhaseCmd}
-                            _unfinished_ok=0
-                            for _attempt in 1 2 3; do
-                                ${scpUnfinishedCmd} && { _unfinished_ok=1; break; }
-                                echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished failed (attempt \$_attempt/3)"
-                                [ \$_attempt -lt 3 ] && sleep 10
+                            _timeout_state_ok=0
+                            for _state_attempt in 1 2 3; do
+                                rm -f '${WORKSPACE}/${stageName}/current_phase.txt'
+                                _scp_retry_if_present "current phase marker" "" ${scpCurrentPhaseCmd}
+                                _phase_before=\$(cat '${WORKSPACE}/${stageName}/current_phase.txt' 2>/dev/null || true)
+                                rm -f '${WORKSPACE}/${stageName}/unfinished_test.txt' \
+                                    '${WORKSPACE}/${stageName}'/unfinished-sub-unittests-*.txt
+                                _unfinished_ok=0
+                                for _attempt in 1 2 3; do
+                                    ${scpUnfinishedCmd} && { _unfinished_ok=1; break; }
+                                    echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished failed (attempt \$_attempt/3)"
+                                    [ \$_attempt -lt 3 ] && sleep 10
+                                done
+                                [ "\$_unfinished_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished not available, skipping"
+                                _scp_retry_if_present "sub-test unfinished lists" "" ${scpSubUnfinishedCmd}
+                                rm -f '${WORKSPACE}/${stageName}/current_phase.txt'
+                                _scp_retry_if_present "current phase marker" "" ${scpCurrentPhaseCmd}
+                                _phase_after=\$(cat '${WORKSPACE}/${stageName}/current_phase.txt' 2>/dev/null || true)
+                                if [ "\$_phase_before" = "\$_phase_after" ]; then
+                                    _timeout_state_ok=1
+                                    break
+                                fi
+                                echo "[PROGRESS-UPLOAD] ${stageName}: phase changed while copying timeout state, retry \$_state_attempt/3"
                             done
-                            [ "\$_unfinished_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished not available, skipping"
-                            _scp_retry_if_present "sub-test unfinished lists" "" ${scpSubUnfinishedCmd}
+                            if [ "\$_timeout_state_ok" -eq 0 ]; then
+                                # An unknown phase keeps unfinished tests unresolved during finalization.
+                                rm -f '${WORKSPACE}/${stageName}/current_phase.txt'
+                                echo "[PROGRESS-UPLOAD] ${stageName}: timeout state changed during all copy attempts; using final phase"
+                            fi
                             _scp_retry_if_present "timeout snapshots" '${WORKSPACE}/${stageName}/timeout_snapshots' ${scpTimeoutSnapshotsCmd}
                             rm -f '${finalXmlMarker}'
                             for _attempt in 1 2 3; do

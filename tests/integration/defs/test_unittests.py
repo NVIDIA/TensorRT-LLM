@@ -705,10 +705,11 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
             passed = exit_code == 0
 
             if os.path.exists(retry_output_xml):
+                # Remove old results before the retry adds its completed results.
+                _drop_unfinished_testcases(parallel_output_xml,
+                                           unfinished_test_path, test_prefix)
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
                              True)
-                _drop_unfinished_testcases(output_xml, unfinished_test_path,
-                                           test_prefix)
             else:
                 os.rename(parallel_output_xml, output_xml)
                 _drop_unfinished_testcases(output_xml, unfinished_test_path,

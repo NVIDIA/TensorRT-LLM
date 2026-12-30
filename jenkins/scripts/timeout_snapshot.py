@@ -104,9 +104,11 @@ def snapshot(stage_dir, phase, best_effort=False):
     Existing nodeids in the same phase file are kept and merged with new ones.
     When ``best_effort`` is True, read or write errors log a warning and keep
     the unreadable files in place instead of raising.
+    Return the written paths and whether all inputs were saved.
     """
     snap_dir = os.path.join(stage_dir, SNAPSHOTS_DIR)
     written = []
+    complete = True
     sources = [(os.path.join(stage_dir, "unfinished_test.txt"), f"{phase}.txt")]
     for path in sorted(glob.glob(os.path.join(stage_dir, SUB_UNFINISHED_PREFIX + "*.txt"))):
         case_fn = os.path.basename(path)[len(SUB_UNFINISHED_PREFIX) : -len(".txt")]
@@ -122,8 +124,9 @@ def snapshot(stage_dir, phase, best_effort=False):
         except (OSError, UnicodeDecodeError) as e:
             if not best_effort:
                 raise
+            complete = False
             print(f"[timeout_snapshot] {phase}: cannot snapshot {src}, keeping file: {e}")
-    return written
+    return written, complete
 
 
 def _remove_empty_sub_unfinished(stage_dir):
@@ -309,7 +312,7 @@ def _finalize_timeouts(stage_dir, stage_name, evidence_file):
     except (OSError, UnicodeDecodeError) as e:
         print(f"[timeout_snapshot] cannot read {phase_path}, using phase 'final': {e}")
         phase = "final"
-    snapshot(stage_dir, phase, best_effort=True)
+    _, live_complete = snapshot(stage_dir, phase, best_effort=True)
     _remove_empty_sub_unfinished(stage_dir)
 
     output = os.path.join(stage_dir, "results-timeout.xml")
@@ -321,8 +324,9 @@ def _finalize_timeouts(stage_dir, stage_name, evidence_file):
         return []
 
     remaining, complete = unresolved_timeouts(stage_dir, stage_name)
+    complete = complete and live_complete
     if not complete and os.path.exists(output):
-        print(f"[timeout_snapshot] unreadable snapshots; preserving old records in {output}")
+        print(f"[timeout_snapshot] incomplete snapshots; preserving old records in {output}")
 
     print(f"[timeout_snapshot] {len(remaining)} timeout record(s) without a real result")
     test_timeouts = _load_evidence(stage_dir, evidence_file, remaining) if remaining else {}

@@ -829,3 +829,42 @@ def test_visual_gen_serial_reports(
     assert [case for case, _ in attempts] == [first, second, second]
     assert len({key for _, key in attempts}) == 3
     assert completed.read_bytes() == saved
+
+
+def test_completed_retry_survives_a_stale_unfinished_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = "STAGE/unittest"
+    nodeid = f"{prefix}/test_fake.py::t2"
+
+    class CleanupFailedVenv(_ScriptedVenv):
+        def run_cmd(self, cmd, cwd=None, env=None):
+            try:
+                super().run_cmd(cmd, cwd, env)
+            finally:
+                options = dict(
+                    arg.split("=", 1) for arg in cmd if arg.startswith("--") and "=" in arg
+                )
+                report = Path(options["--periodic-junit-xmlpath"])
+                tree = ElementTree.parse(report)
+                for case in tree.getroot().iter("testcase"):
+                    case.set("classname", "STAGE.unittest.test_fake")
+                tree.write(report)
+                if "--lf" in cmd:
+                    # XML publication succeeded, but unfinished-list cleanup failed.
+                    Path(options["--periodic-unfinished-test-path"]).write_text(nodeid + "\n")
+
+    venv = CleanupFailedVenv(
+        [
+            {"serial_list": [], "tests": {"t1": "passed", "t2": "failed"}, "returncode": 1},
+            {"tests": {"t2": "passed"}},
+        ]
+    )
+    report = _run_wrapper(tmp_path, monkeypatch, venv, test_prefix="STAGE")
+    assert venv.phases() == ["parallel", "parallel --lf"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+    suite = ElementTree.parse(report).find("testsuite")
+    assert suite is not None
+    assert suite.get("tests") == "2"
+    assert suite.get("failures") == "0"
+    assert len(suite.findall("testcase")) == 2
