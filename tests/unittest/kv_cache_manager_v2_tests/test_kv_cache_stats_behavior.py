@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Protocol, TypeVar
 
 import numpy as np
 import pytest
@@ -216,12 +218,19 @@ def _generation_batch(request: _StatsRequest) -> ScheduledRequests:
     return batch
 
 
+_Manager = TypeVar("_Manager", KVCacheManagerV1, KVCacheManagerV2)
+
+
+class _ResourceGuard(Protocol):
+    def __call__(self, manager: _Manager, *requests: LlmRequest | _StatsRequest) -> _Manager: ...
+
+
 @pytest.fixture
-def resource_guard():
+def resource_guard() -> Iterator[_ResourceGuard]:
     managers = []
     resources = []
 
-    def register(manager, *requests):
+    def register(manager: _Manager, *requests: LlmRequest | _StatsRequest) -> _Manager:
         if manager not in managers:
             managers.append(manager)
         resources.extend((manager, request) for request in requests)
@@ -671,7 +680,9 @@ def test_v2_propagates_partial_reuse_config(
 
 
 @pytest.mark.post_merge
-def test_v1_generation_alloc_leaves_request_metrics_unchanged(resource_guard) -> None:
+def test_v1_generation_alloc_leaves_request_metrics_unchanged(
+    resource_guard: _ResourceGuard,
+) -> None:
     request = _create_llm_request(101, list(range(8)))
     manager = resource_guard(_create_v1_manager(gpu_bytes=8 << 20), request)
 
@@ -684,7 +695,7 @@ def test_v1_generation_alloc_leaves_request_metrics_unchanged(resource_guard) ->
     _assert_request_stats(request, alloc_total=2, alloc_new=2, missed=2)
 
 
-def test_v2_generation_alloc_updates_request_metrics(resource_guard) -> None:
+def test_v2_generation_alloc_updates_request_metrics(resource_guard: _ResourceGuard) -> None:
     request = _create_llm_request(201, list(range(8)))
     manager = resource_guard(_create_manager(gpu_bytes=8 << 20), request)
 
@@ -698,7 +709,7 @@ def test_v2_generation_alloc_updates_request_metrics(resource_guard) -> None:
 
 
 @pytest.mark.post_merge
-def test_v1_partial_prompt_reuse_without_copy(resource_guard) -> None:
+def test_v1_partial_prompt_reuse_without_copy(resource_guard: _ResourceGuard) -> None:
     warmup_request = _create_llm_request(101, list(range(12)))
     reuse_request = _create_llm_request(102, list(range(10)))
     manager = resource_guard(_create_v1_manager(gpu_bytes=8 << 20), warmup_request, reuse_request)
@@ -711,7 +722,7 @@ def test_v1_partial_prompt_reuse_without_copy(resource_guard) -> None:
     _assert_request_stats(reuse_request, reused=3)
 
 
-def test_v2_partial_prompt_reuse_classification(resource_guard) -> None:
+def test_v2_partial_prompt_reuse_classification(resource_guard: _ResourceGuard) -> None:
     warmup_request = _create_llm_request(201, list(range(12)))
     reuse_request = _create_llm_request(202, list(range(10)))
     manager = resource_guard(_create_manager(gpu_bytes=8 << 20), warmup_request, reuse_request)

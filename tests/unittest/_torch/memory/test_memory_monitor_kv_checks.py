@@ -200,7 +200,9 @@ def test_managers_without_storage_statistics():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("legacy_cross", [False, pytest.param(True, marks=pytest.mark.post_merge)])
-def test_main_draft_and_cross_pools_are_registered_once_each(monkeypatch, legacy_cross):
+def test_main_draft_and_cross_pools_are_registered_once_each(
+    monkeypatch: pytest.MonkeyPatch, legacy_cross: bool
+) -> None:
     from tensorrt_llm._torch.memory.monitor import providers as reg
     from tensorrt_llm._torch.pyexecutor import _util
 

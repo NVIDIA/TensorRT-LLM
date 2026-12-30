@@ -1066,7 +1066,9 @@ def test_skip_softmax_hybrid_follows_the_dense_manager_routing(
 
 
 @pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
-def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch, use_v2: bool) -> None:
+def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(
+    monkeypatch: pytest.MonkeyPatch, use_v2: bool
+) -> None:
     """GDN replay uses C++ V1 directly and V2 through state descriptors."""
     captured_cpp = {}
     captured_mixed = {}
@@ -2900,7 +2902,9 @@ def test_cpp_mamba_estimator_handles_disabled_snapshots_without_attention():
         pytest.param(CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
     ],
 )
-def test_hybrid_mtp_layout_honors_explicit_base_partition(manager_cls):
+def test_hybrid_mtp_layout_honors_explicit_base_partition(
+    manager_cls: type[MambaHybridCacheManagerV2 | CppMambaHybridCacheManager],
+) -> None:
     model_config = _hybrid_cache_sizing_model_config(
         [
             "linear_attention",

@@ -1927,7 +1927,7 @@ class TestRequestBudget(unittest.TestCase):
             with self.subTest(manager=name):
                 self._assert_unchecked_matches_budget(mgr, is_checked)
 
-    def test_v2_pool_is_reported_as_unchecked(self):
+    def test_v2_pool_is_reported_as_unchecked(self) -> None:
         self._assert_unchecked_matches_budget(
             KVCacheManagerV2.__new__(KVCacheManagerV2), False)
 
