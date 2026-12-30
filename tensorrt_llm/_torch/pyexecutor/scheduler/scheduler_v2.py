@@ -4392,7 +4392,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         success = False
         if self.kv_cache_manager.flush_deferred_closes():
             # Finished requests whose close is deferred
-            # (kv_cache_config.defer_generation_only_release) still hold pages.
+            # (kv_cache_config.defer_generation_only_release, or context-only
+            # requests on the late context schedule) still hold pages.
             # Closing them now is never earlier than the immediate close they
             # replace, and costs no running request a suspend or a recompute.
             success = self._try_allocate_generation(req)
