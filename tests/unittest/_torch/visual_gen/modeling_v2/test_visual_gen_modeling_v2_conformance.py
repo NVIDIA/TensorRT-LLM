@@ -6,15 +6,18 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import importlib
 import importlib.util
 import inspect
+import re
 from collections import defaultdict
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 import torch
+import yaml
 
 pytestmark = pytest.mark.cpu_only
 
@@ -22,7 +25,26 @@ _REPO = Path(__file__).resolve().parents[5]
 _VG_REL = Path("tensorrt_llm/_torch/visual_gen")
 _V2_REL = _VG_REL / "modeling_v2"
 _MODELS_REL = _V2_REL / "models"
-_UNIT_MODELS_REL = Path("tests/unittest/_torch/visual_gen/modeling_v2/models")
+_UNIT_ROOT_REL = Path("tests/unittest/_torch/visual_gen/modeling_v2")
+_UNIT_MODELS_REL = _UNIT_ROOT_REL / "models"
+_TEST_DB_REL = Path("tests/integration/test_lists/test-db")
+_GPU_TEST_SUBDIRS = frozenset({"ops", "kernels", "multi_gpu"})
+_GPU_SKIP_TOKENS = (
+    "cuda",
+    "gpu",
+    "get_sm_version",
+    "device_capability",
+    "device_count",
+    "sm100",
+    "sm103",
+    "sm107",
+    "sm120",
+    "blackwell",
+    "hopper",
+)
+_CERTIFIED_CELLS_RE = re.compile(
+    r"certified_cells\(\s*[\w.]+,\s*\w*(?:TARGET_CELLS|target_cells)\s*\)"
+)
 
 _VG_PACKAGE = "tensorrt_llm._torch.visual_gen"
 _V2_PACKAGE = f"{_VG_PACKAGE}.modeling_v2"
@@ -598,6 +620,153 @@ def test_routed_targets_have_mirrored_unit_test_directories() -> None:
     assert not missing, "\n".join(missing)
 
 
+def _at_or_under(path: str, where: str) -> bool:
+    where = where.rstrip("/")
+    return path == where or path.startswith(where + "/")
+
+
+def _test_db_runs(entry: str, path: str) -> bool:
+    where, *options = entry.split()
+    if not _at_or_under(path, where.split("::")[0]):
+        return False
+    for token in options:
+        if token.startswith("--ignore=") and _at_or_under(path, token[len("--ignore=") :]):
+            return False
+        if token.startswith("--ignore-glob=") and fnmatch.fnmatch(
+            path, token[len("--ignore-glob=") :]
+        ):
+            return False
+    return True
+
+
+def _load_test_db_entries(test_db_dir: Path) -> tuple[list[str], list[str]]:
+    cpu_entries: list[str] = []
+    gpu_entries: list[str] = []
+    for yml in sorted(test_db_dir.glob("*.yml")):
+        target = cpu_entries if "cpu" in yml.stem else gpu_entries
+        for blocks in (yaml.safe_load(yml.read_text()) or {}).values():
+            if isinstance(blocks, list):
+                target.extend(test for block in blocks for test in (block.get("tests") or []))
+    return cpu_entries, gpu_entries
+
+
+def _is_gpu_unit_test(path: Path, unit_root: Path) -> bool:
+    rel = path.relative_to(unit_root)
+    if any(part in _GPU_TEST_SUBDIRS for part in rel.parts):
+        return True
+    tree = ast.parse(path.read_text(), filename=str(path))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        attr = (
+            fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
+        )
+        if attr in ("skipif", "skip"):
+            call_text = ast.unparse(node).lower()
+            if any(tok in call_text for tok in _GPU_SKIP_TOKENS):
+                return True
+    return False
+
+
+def _find_test_db_registration_gaps(repo: Path = _REPO) -> list[str]:
+    unit_root = repo / _UNIT_ROOT_REL
+    tests_root = repo / "tests"
+    cpu_entries, gpu_entries = _load_test_db_entries(repo / _TEST_DB_REL)
+    violations: list[str] = []
+    for test_file in sorted(unit_root.rglob("test_*.py")):
+        rel = str(test_file.relative_to(tests_root))
+        in_cpu = any(_test_db_runs(entry, rel) for entry in cpu_entries)
+        in_gpu = any(_test_db_runs(entry, rel) for entry in gpu_entries)
+        if not (in_cpu or in_gpu):
+            violations.append(f"{rel}: missing from tests/integration/test_lists/test-db/*.yml")
+        elif _is_gpu_unit_test(test_file, unit_root) and not in_gpu:
+            violations.append(
+                f"{rel}: GPU unit test is registered only in CPU test lists; add it to a GPU test-db"
+            )
+    return violations
+
+
+def _source_drives_cells(src: str) -> bool:
+    if _CERTIFIED_CELLS_RE.search(src):
+        return True
+    if ".CELLS" not in src:
+        return False
+    tree = ast.parse(src)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "CELLS":
+            cur: ast.AST = node
+            while cur in parents and not isinstance(cur, ast.stmt):
+                cur = parents[cur]
+            if not isinstance(cur, ast.Assert):
+                return True
+    return False
+
+
+def _owning_unit_test_files(entry: Path, v2_root: Path, unit_root: Path) -> list[Path]:
+    owner = entry.parent.relative_to(v2_root)
+    if owner.parts and owner.parts[0] == "catalog":
+        mirror = unit_root / owner / f"test_{entry.name}"
+        return [mirror] if mirror.is_file() else []
+    if "ops" in owner.parts:
+        owner = Path(*owner.parts[: owner.parts.index("ops")])
+    test_dir = unit_root / owner
+    return sorted(test_dir.rglob("test_*.py")) if test_dir.is_dir() else []
+
+
+def _find_undriven_cells_entries(repo: Path = _REPO) -> list[str]:
+    v2_root = repo / _V2_REL
+    unit_root = repo / _UNIT_ROOT_REL
+    test_src_cache: dict[Path, tuple[str, bool]] = {}
+    undriven: list[str] = []
+    for entry in sorted(v2_root.rglob("*.py")):
+        if entry.name == "__init__.py" or "__pycache__" in entry.parts:
+            continue
+        src = entry.read_text()
+        if "OpWrapper" not in src or "Cell(" not in src:
+            continue
+        tree = ast.parse(src, filename=str(entry))
+        has_op_wrapper = any(
+            isinstance(node, ast.ClassDef)
+            and any(
+                (isinstance(base, ast.Name) and base.id == "OpWrapper")
+                or (isinstance(base, ast.Attribute) and base.attr == "OpWrapper")
+                for base in node.bases
+            )
+            for node in tree.body
+        )
+        if not has_op_wrapper:
+            continue
+        driven = False
+        for tf in _owning_unit_test_files(entry, v2_root, unit_root):
+            cached = test_src_cache.get(tf)
+            if cached is None:
+                tf_src = tf.read_text()
+                cached = (tf_src, _source_drives_cells(tf_src))
+                test_src_cache[tf] = cached
+            tf_src, drives = cached
+            if entry.stem in tf_src and drives:
+                driven = True
+                break
+        if not driven:
+            undriven.append(str(entry.relative_to(repo)))
+    return undriven
+
+
+def test_visual_gen_unit_tests_are_registered_in_test_db() -> None:
+    violations = _find_test_db_registration_gaps()
+    assert not violations, "\n".join(violations)
+
+
+def test_visual_gen_cells_entries_are_driven_by_tests() -> None:
+    undriven = _find_undriven_cells_entries()
+    assert not undriven, (
+        "OpWrapper modules with CELLS must have a test that drives .CELLS outside assert: "
+        + ", ".join(undriven)
+    )
+
+
 def _callable_signature(raw: object) -> inspect.Signature | None:
     if isinstance(raw, staticmethod):
         return inspect.signature(raw.__func__)
@@ -993,3 +1162,56 @@ def test_override_incompatibility_cases(
         )
     else:
         assert reason is None, f"unexpected incompatibility: {reason}"
+
+
+def test_test_db_registration_check_catches_unlisted_and_cpu_only_gpu_tests(tmp_path: Path) -> None:
+    unit_dir = tmp_path / _UNIT_ROOT_REL / "models" / "fam" / "target"
+    (unit_dir / "ops").mkdir(parents=True)
+    (unit_dir / "test_cpu.py").write_text("def test_ok():\n    assert True\n")
+    (unit_dir / "test_unlisted.py").write_text("def test_missing():\n    assert True\n")
+    (unit_dir / "ops" / "test_gpu_op.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.skipif(True, reason='Requires SM100 CUDA')\n"
+        "def test_op():\n"
+        "    pass\n"
+    )
+    test_db = tmp_path / _TEST_DB_REL
+    test_db.mkdir(parents=True)
+    (test_db / "l0_cpu.yml").write_text(
+        "suite:\n"
+        "  - tests:\n"
+        "      - unittest/_torch/visual_gen/modeling_v2/models/fam/target/test_cpu.py\n"
+        "      - unittest/_torch/visual_gen/modeling_v2/models/fam/target/ops/test_gpu_op.py\n"
+    )
+    violations = _find_test_db_registration_gaps(tmp_path)
+    assert any("test_unlisted.py" in v and "missing from" in v for v in violations)
+    assert any("test_gpu_op.py" in v and "GPU test-db" in v for v in violations)
+    assert not any("test_cpu.py" in v for v in violations)
+
+    (test_db / "l0_b200.yml").write_text(
+        "suite:\n  - tests:\n      - unittest/_torch/visual_gen/modeling_v2/models/fam/target/ops\n"
+    )
+    violations_after = _find_test_db_registration_gaps(tmp_path)
+    assert not any("test_gpu_op.py" in v for v in violations_after)
+
+
+def test_cells_drive_check_rejects_bare_assert_and_accepts_parametrize(tmp_path: Path) -> None:
+    op_dir = tmp_path / _V2_REL / "models" / "fam" / "target" / "ops"
+    op_dir.mkdir(parents=True)
+    (op_dir / "my_op.py").write_text(
+        "class MyOp(OpWrapper):\n    CELLS = (Cell(why='a', spec={}),)\n"
+    )
+    test_dir = tmp_path / _UNIT_ROOT_REL / "models" / "fam" / "target"
+    test_dir.mkdir(parents=True)
+    test_file = test_dir / "test_my_op.py"
+    test_file.write_text("import my_op\ndef test_shell():\n    assert my_op.op.CELLS\n")
+    assert _find_undriven_cells_entries(tmp_path) == [
+        str((op_dir / "my_op.py").relative_to(tmp_path))
+    ]
+    test_file.write_text(
+        "import pytest, my_op\n"
+        "@pytest.mark.parametrize('cell', my_op.op.CELLS)\n"
+        "def test_driven(cell):\n"
+        "    assert cell\n"
+    )
+    assert _find_undriven_cells_entries(tmp_path) == []
