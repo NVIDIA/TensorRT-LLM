@@ -251,6 +251,121 @@ def check_combine_in_workspace(M) -> None:
         torch.cuda.synchronize()
 
 
+def check_pull_combine(M) -> None:
+    """`moe_a2a_pull_combine` over every cell of `MoeA2APullCombine.CELLS`, with and without fused shared-expert
+    `addend` and `addend_ready`, bitwise against `reference` (and followed by a native fence round to prove flag parity),
+    plus CUDA-graph replay mixing sentinel, native fence, and pull-combine graphs on the same workspace."""
+    ws, disp, comb, pull = M["ws"], M["dispatch"], M["combine"], M["pull_combine"]
+    assert ws.pull_sync is not None
+    limit = ws.sentinel_max_rows
+    side = torch.cuda.Stream()
+    for cell in pull.CELLS:
+        s = cell.spec
+        _say(f"pull_combine: {cell.why} {s['rows']}")
+        mine = _inputs(s, cell.why, RANK)
+        rows, n = max(s["rows"]), mine[0].shape[0]
+        assert rows > limit
+        recv, off = disp(
+            mine[2], mine, 2, ws.workspace, ws.metainfo, rows, RANK, WORLD, s["experts"], limit
+        )
+        region, contributions = _fill_region(M, s, cell.why, rows, mine, recv)
+        addend = None
+        addend_ready = None
+        if s.get("addend"):
+            gen = _gen(cell.why + " addend", RANK)
+            src = torch.randn(n, HIDDEN, generator=gen, device="cuda").bfloat16()
+            addend = torch.empty_like(src)
+            start = torch.cuda.Event()
+            start.record()
+            with torch.cuda.stream(side):
+                side.wait_event(start)
+                addend.copy_(src)
+                addend_ready = torch.cuda.Event()
+                addend_ready.record()
+        pull.is_valid(
+            region,
+            n,
+            ws.workspace,
+            ws.metainfo,
+            rows,
+            RANK,
+            WORLD,
+            TOP_K,
+            off,
+            ws.pull_sync,
+            addend=addend,
+            addend_ready=addend_ready,
+        )
+        got = pull(
+            region,
+            n,
+            ws.workspace,
+            ws.metainfo,
+            rows,
+            RANK,
+            WORLD,
+            TOP_K,
+            off,
+            ws.pull_sync,
+            addend=addend,
+            addend_ready=addend_ready,
+        )
+        ref = pull.reference(contributions, addend=addend)
+        assert got.shape == ref.shape and torch.equal(got, ref), f"pull_combine differs: {cell.why}"
+        torch.cuda.synchronize()
+
+    # Follow pull combine with a native fence round to verify the workspace's native combine flag stayed in parity.
+    s = dict(top_k=TOP_K, experts=EXPERTS, hidden=HIDDEN, rows=(4096, 4096))
+    mine = _inputs(s, "pull parity follow-up", RANK)
+    rows, n = max(s["rows"]), mine[0].shape[0]
+    recv, off = disp(
+        mine[2], mine, 2, ws.workspace, ws.metainfo, rows, RANK, WORLD, s["experts"], limit
+    )
+    region, contributions = _fill_region(M, s, "pull parity follow-up", rows, mine, recv)
+    native = comb(region, n, ws.workspace, ws.metainfo, rows, RANK, WORLD, TOP_K, off, limit, True)
+    assert torch.equal(native, comb.reference(contributions)), "native fence after pull_combine differs"
+
+    # CUDA-graph replay of pull combine with a fused addend alongside a native fence graph.
+    gen = _gen("pull graph addend", RANK)
+    addend = torch.randn(n, HIDDEN, generator=gen, device="cuda").bfloat16()
+
+    def pull_body():
+        r, o = disp(
+            mine[2], mine, 2, ws.workspace, ws.metainfo, rows, RANK, WORLD, s["experts"], limit
+        )
+        from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.moe_a2a import (
+            moe_a2a_combine_payload,
+        )
+
+        reg = moe_a2a_combine_payload(ws.workspace, ws.metainfo, RANK, WORLD, rows, HIDDEN)
+        reg.zero_()
+        reg[:, : HIDDEN // 2] = (r[0].float() % 16).to(torch.bfloat16)
+        reg[:, HIDDEN // 2 :] = (r[0].float() % 16).to(torch.bfloat16)
+        return pull(
+            reg,
+            n,
+            ws.workspace,
+            ws.metainfo,
+            rows,
+            RANK,
+            WORLD,
+            TOP_K,
+            o,
+            ws.pull_sync,
+            addend=addend,
+        )
+
+    eager = pull_body().clone()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = pull_body()
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured, eager), "pull_combine graph replay differs from eager"
+
+
 def check_target_composition(M) -> None:
     """The dep2 target's experts over the all-to-all equal the all-gather / reduce-scatter path, row for row: a large
     step (fence transport, combine in the workspace, then the shared expert added) and a decoder-pass bucket (sentinel
@@ -555,17 +670,26 @@ def _run_one_rank() -> int:
                       enable_attention_dp=True)  # fmt: skip
     h, k = HIDDEN, TOP_K
     ws = moe_a2a.moe_a2a_workspace(
-        mapping, MAX_ROWS, k, [h // 2, h // 16, 4 * k, 2 * k], 2 * h, h, EXPERTS
+        mapping,
+        MAX_ROWS,
+        k,
+        [h // 2, h // 16, 4 * k, 2 * k],
+        2 * h,
+        h,
+        EXPERTS,
+        enable_pull_combine=True,
     )
     _say(f"sentinel transport up to {ws.sentinel_max_rows} rows per rank")
     M = dict(
         ws=ws,
         dispatch=moe_a2a.moe_a2a_dispatch,
         combine=moe_a2a.moe_a2a_combine,
+        pull_combine=moe_a2a.moe_a2a_pull_combine,
     )
     for check in (
         check_cells,
         check_combine_in_workspace,
+        check_pull_combine,
         check_target_composition,
         check_trtllm_composition,
         check_graph_replay,

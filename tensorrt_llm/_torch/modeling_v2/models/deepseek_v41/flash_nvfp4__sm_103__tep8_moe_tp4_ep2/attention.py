@@ -33,6 +33,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_comp
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_consumer_schedule import (
     csa2_consumer_schedule,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_index_query_packed import (
+    csa2_index_query_packed,
+    csa2_index_query_packed_fits,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_candidates import (
     consumer_select_fused,
     prefetch_candidates,
@@ -49,16 +53,20 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
     csa2_indexer_topk_packed,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
+    csa2_lowm_query_tiles,
     csa2_mxfp8_epilogue_rope,
     csa2_mxfp8_linear,
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+    csa2_o_a_lowm_fits,
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
+    csa2_direct_decode_carveout,
+    csa2_direct_decode_rows_bytes,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context import (  # noqa: E501
     csa2_main_mapping,
@@ -72,7 +80,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
     csa2_swa_slots,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import is_blackwell_datacenter, maybe_pin_memory
 
 from ..ops.attention.csa2_logits_schedule import csa2_logits_schedule
 from ..ops.attention.csa2_q_norm import csa2_q_norm
@@ -90,6 +98,15 @@ SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
 _WINDOW_ROWS = 128
 _DIRECT_MAX_ROWS = 16  # rows the engine's direct decode serves in one launch
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
+_ROW_STREAMS: Dict[int, torch.cuda.Stream] = {}  # target-owned side stream per device for cache-row writes
+
+
+def _row_stream(device) -> torch.cuda.Stream:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    s = _ROW_STREAMS.get(idx)
+    if s is None:
+        s = _ROW_STREAMS[idx] = torch.cuda.Stream(device=idx)
+    return s
 
 
 def _note(m, ctx, attn: str, store: str):
@@ -463,6 +480,8 @@ class _Attention(nn.Module):
             torch.cuda.Event(),
             torch.cuda.Event(),
         )  # (q_a | kv done, late query done)
+        self._qkv_done = torch.cuda.Event()
+        self._rows_done = torch.cuda.Event()
         self._cand_event = (
             torch.cuda.Event()
         )  # candidate source: candidates and the consumers' schedule published
@@ -878,6 +897,16 @@ class _Attention(nn.Module):
                 for t in (*desc, masked):
                     if isinstance(t, torch.Tensor):
                         t.record_stream(torch.cuda.current_stream())
+        side_q = side is not None and not full
+        # Index-source / owner layers project the attention query on the side stream after their compression (the
+        # engine's late query of FULL layers: off this stream's chain to the indexer; the attention waits for it).
+        late_q = side is not None and full
+        extra_width = self.index_topk if self.ratio else 0
+        carveout = (
+            csa2_direct_decode_carveout(self.hl, -(-extra_width // 128) * 128, dev)
+            if (ctx.paged and side_q)
+            else 0
+        )
         # q_a | kv in one projection; the q_norm is folded into q_b's input (and the index q_b's); the query RoPE is
         # applied by q_b's epilogue (small steps) or right after it, so every attention kernel reads a rotated query
         # outside decode graphs q_a | kv (and O-B below) run stock's native autotuned projection GEMM, as its CSA2
@@ -892,6 +921,8 @@ class _Attention(nn.Module):
             self.q_rank,
             x_mxfp8=x_mxfp8,
             native_eager=True,
+            n_tiles=csa2_lowm_query_tiles(self.w_qkv.shape[0], n) if ctx.paged else 1,
+            smem_carveout=carveout,
         )
         # generation steps run the engine's direct decode (single launch up to 16 rows, as its CSA2 module does; more
         # rows in chunks); it rotates the query as it loads it, unless q_b's
@@ -901,16 +932,75 @@ class _Attention(nn.Module):
             and n <= _DIRECT_MAX_ROWS
             and not csa2_mxfp8_epilogue_rope(n, self.wq_b, rms_norm=True)
         )
+        rotated_back = (
+            rope_in_decode
+            and pos.dtype == torch.int32
+            and pos.is_contiguous()
+            and csa2_o_a_lowm_fits(n, self.o_a_w, self.wo_b)
+        )
         # a FULL layer whose Q-B takes the small-M kernel normalizes the latent once, as stock's `_project_query_latent`
         # (both Q-Bs read the normalized bf16 rows); other layers fold the norm into their Q-B kernel
         if full and csa2_mxfp8_epilogue_rope(n, self.wq_b):
             q_in, q_norm = csa2_q_norm(qr_raw, self.q_norm, self.eps), None
         else:
             q_in, q_norm = qr_raw, (self.q_norm, self.eps)
-        side_q = side is not None and not full
-        # Index-source / owner layers project the attention query on the side stream after their compression (the
-        # engine's late query of FULL layers: off this stream's chain to the indexer; the attention waits for it).
-        late_q = side is not None and full
+        pack_index_q = (
+            ctx.paged
+            and self.ratio
+            and self.is_index_source
+            and q_norm is None
+            and csa2_index_query_packed_fits(n, self.i_wq_b, pos)
+        )
+        publish_rows = (
+            late_q
+            and pack_index_q
+            and x.dtype == torch.bfloat16
+            and csa2_mxfp8_epilogue_rope(n, self.w_qkv)
+        )
+        swa_pool = _pool(ctx, L, SWA).view(-1, 528)
+        # a context chunk of a < 64-head rank attends as stock's backend does (E4M3 staging + trtllm-gen context FMHA):
+        # its rows are published in the pool first and read back through the window slots, as there
+        if ctx.paged:  # generation: attention reads the window straight from the pool
+            reads, writes, visible = _swa_plan(ctx, self.ratios)
+            swa_slots = writes[L]
+        else:
+            ctx_reads, swa_slots = _swa_context_slots(ctx, L, self.ratios)
+        if publish_rows:
+            self._qkv_done.record()
+            rstream = _row_stream(dev)
+            with torch.cuda.stream(rstream):
+                self._qkv_done.wait()
+                if owns:
+                    self._side_events[1].wait()
+                for t in (kv_raw, pos, swa_slots, *(comp or ())):
+                    if t is not None:
+                        t.record_stream(rstream)
+                swa_r = (
+                    swa_pool,
+                    swa_slots,
+                    kv_raw,
+                    (self.kv_norm, self.eps),
+                    (pos, rope_q, self.rd),
+                )
+                main_r = index_r = None
+                if owns:
+                    lat, k_raw, addr, first = comp
+                    main_r = (
+                        _pool(ctx, L, GLOBAL).view(-1, 288),
+                        addr,
+                        lat,
+                        None,
+                        (first, rope_c, self.rd),
+                    )
+                    index_r = (
+                        _pool(ctx, L, INDEX),
+                        addr,
+                        k_raw,
+                        (self.i_knorm, self.eps),
+                        (first, rope_c, self.rd),
+                    )
+                csa2_store_rows(swa_r, main_r, index_r, None)
+                self._rows_done.record()
         if side_q:
             fork, done = self._side_events
             fork.record()
@@ -931,54 +1021,72 @@ class _Attention(nn.Module):
                 0,
                 None if rope_in_decode else (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
                 q_norm,
+                n_tiles=csa2_lowm_query_tiles(self.wq_b.shape[0], n) if ctx.paged else 1,
+                smem_carveout=carveout,
             ).view(n, self.hl, self.hd)
             if side_q:
                 done.record()
             elif late_q:
+                if publish_rows:
+                    self._rows_done.wait()
                 self._q_events[1].record()
         if side_q or late_q:
             q.record_stream(torch.cuda.current_stream())
-        swa_pool = _pool(ctx, L, SWA).view(-1, 528)
-        # a context chunk of a < 64-head rank attends as stock's backend does (E4M3 staging + trtllm-gen context FMHA):
-        # its rows are published in the pool first and read back through the window slots, as there
-        if ctx.paged:  # generation: attention reads the window straight from the pool
-            reads, writes, visible = _swa_plan(ctx, self.ratios)
-            swa_slots = writes[L]
-        else:
-            ctx_reads, swa_slots = _swa_context_slots(ctx, L, self.ratios)
         swa = (swa_pool, swa_slots, kv_raw, (self.kv_norm, self.eps), (pos, rope_q, self.rd))
-        main = index = index_q = None
+        main = index = index_q = packed_q = None
         if (
             self.ratio and self.is_index_source
         ):  # this stream's half, next to the side stream's (joined below)
-            index_q = csa2_mxfp8_linear(
-                q_in,
-                self.i_wq_b,
-                self.i_wq_b_s,
-                self.sw["i_q_b"],
-                self.alpha,
-                0,
-                (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
-                q_norm,
-            ).view(n, self.index_heads, self.index_hd)
+            if pack_index_q:
+                packed_q = csa2_index_query_packed(
+                    q_in, self.i_wq_b, self.i_wq_b_s, self.sw["i_q_b"], pos, rope_c
+                )
+            else:
+                index_q = csa2_mxfp8_linear(
+                    q_in,
+                    self.i_wq_b,
+                    self.i_wq_b_s,
+                    self.sw["i_q_b"],
+                    self.alpha,
+                    0,
+                    (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
+                    q_norm,
+                ).view(n, self.index_heads, self.index_hd)
         if side is not None and full:
             torch.cuda.current_stream().wait_event(self._side_events[1])
             if wstream is not None:
                 torch.cuda.current_stream().wait_event(self._weights_done)
+            if publish_rows and owns:
+                torch.cuda.current_stream().wait_event(self._rows_done)
             for t in (side_w, *(comp or ())):
                 if t is not None:
                     t.record_stream(torch.cuda.current_stream())
-        if owns:
-            lat, k_raw, addr, first = comp if comp is not None else self._compress(ctx, x, pos)
-            main = (_pool(ctx, L, GLOBAL).view(-1, 288), addr, lat, None, (first, rope_c, self.rd))
-            index = (
-                _pool(ctx, L, INDEX),
-                addr,
-                k_raw,
-                (self.i_knorm, self.eps),
-                (first, rope_c, self.rd),
+        if not publish_rows:
+            if owns:
+                lat, k_raw, addr, first = comp if comp is not None else self._compress(ctx, x, pos)
+                main = (
+                    _pool(ctx, L, GLOBAL).view(-1, 288),
+                    addr,
+                    lat,
+                    None,
+                    (first, rope_c, self.rd),
+                )
+                index = (
+                    _pool(ctx, L, INDEX),
+                    addr,
+                    k_raw,
+                    (self.i_knorm, self.eps),
+                    (first, rope_c, self.rd),
+                )
+            stored_q = csa2_store_rows(
+                swa,
+                main,
+                index,
+                index_q,
+                release_after_wait=ctx.paged and not full and is_blackwell_datacenter(),
             )
-        packed_q = csa2_store_rows(swa, main, index, index_q)
+            if packed_q is None:
+                packed_q = stored_q
         if side_q:
             torch.cuda.current_stream().wait_event(self._side_events[1])
 
@@ -1019,18 +1127,25 @@ class _Attention(nn.Module):
             )
         else:
             # As the engine's index-source / Reuse layers: the layer that picked the step's selections also stores the
-            # pool row each resolves to; the later layers over the same
-            # selections, owner and ratio read those rows unmapped.
-            slots_out = main_slots = None
+            # pool row each resolves to and its decoded main rows; later layers over the same selections, owner and
+            # ratio read those rows unmapped.
+            slots_out = main_slots = rows_out = rows_in = None
+            main_ready = False
             if self.ratio:
+                k64 = -(-topk.shape[1] // 64) * 64
+                rbytes = csa2_direct_decode_rows_bytes(self.hl, self.window, k64, dev)
                 if self.is_index_source:
-                    slots_out = torch.empty(
-                        n, -(-topk.shape[1] // 64) * 64, dtype=torch.int64, device=dev
+                    slots_out = torch.empty(n, k64, dtype=torch.int64, device=dev)
+                    rows_out = (
+                        torch.empty(n, rbytes, dtype=torch.uint8, device=dev) if rbytes else None
                     )
-                    ctx.cache["slots"] = (self.owner, self.ratio, slots_out)
+                    ctx.cache["slots"] = (self.owner, self.ratio, slots_out, rows_out)
                 else:
-                    owner, ratio, rows = ctx.cache.get("slots", (None, None, None))
-                    main_slots = rows if (owner, ratio) == (self.owner, self.ratio) else None
+                    owner, ratio, s_rows, r_img = ctx.cache.get("slots", (None, None, None, None))
+                    if (owner, ratio) == (self.owner, self.ratio):
+                        main_slots = s_rows
+                        main_ready = (not side_q and not late_q) or is_blackwell_datacenter()
+                        rows_in = r_img if main_ready else None
             att = csa2_direct_decode(
                 q,
                 self.attn_sink,
@@ -1049,6 +1164,12 @@ class _Attention(nn.Module):
                 q_rope=(pos, rope_q) if rope_in_decode else None,
                 slots_out=slots_out,
                 main_slots=main_slots,
+                inputs_ready=not side_q and not late_q,
+                main_ready=main_ready,
+                plain_edge=bool(self.ratio and self.is_owner and is_blackwell_datacenter()),
+                output_rope=rotated_back,
+                rows_out=rows_out,
+                rows_in=rows_in,
             )
         # inverse RoPE + grouped o_a + o_b: the low-M pair over a bf16 latent at decode sizes, else over an MXFP8 latent
         out = (
@@ -1064,6 +1185,7 @@ class _Attention(nn.Module):
                 self.alpha,
                 wo_b_scale=self.wo_b_s,
                 native_eager=True,
+                rotated_back=rotated_back,
             )
             if n
             else att.new_empty(0, self.dim)

@@ -131,10 +131,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.moe_a2a import (
     INVALID_EXPERT,
+    PULL_COMBINE_MIN_TOKENS,
     MoeA2AWorkspace,
     moe_a2a_combine,
     moe_a2a_combine_payload,
     moe_a2a_dispatch,
+    moe_a2a_pull_combine,
     moe_a2a_workspace,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.nvfp4_fp8_quantize import (
@@ -516,6 +518,32 @@ class _Moe(nn.Module):
         )
         region = moe_a2a_combine_payload(a.workspace, a.metainfo, a.ep_rank, a.ep_size, rows, h)
         partial = self._run_experts(rids, rw, rq, rsf, region)
+        if (
+            a.pull_sync is not None
+            and rows >= PULL_COMBINE_MIN_TOKENS
+            and rows > a.sentinel_max_rows
+        ):
+            fused_addend = addend if n else None
+            addend_ready = None
+            if fused_addend is not None and fused_addend is self._forked:
+                addend_ready = self._shared_event
+                self._forked = None
+            out = moe_a2a_pull_combine(
+                partial,
+                max(n, 1),
+                a.workspace,
+                a.metainfo,
+                rows,
+                a.ep_rank,
+                a.ep_size,
+                self.topk,
+                offset,
+                a.pull_sync,
+                addend=fused_addend,
+                addend_ready=addend_ready,
+            )
+            out = out if n else out[:0]
+            return out if fused_addend is not None or addend is None else out + self._join_shared(addend)
         out = moe_a2a_combine(
             partial,
             max(n, 1),
@@ -710,6 +738,32 @@ class _Layer(nn.Module):
         eager_on_graph(attend)(h, out)
         return out
 
+    def _attn_row_split(self, h: torch.Tensor, pos: torch.Tensor, rope, live) -> torch.Tensor:
+        """Attention inside the decoder pass graph (`row_split`): row-wise projections and output projection stay in
+        the CUDA graph; only the metadata-driven cache writes, indexer and sparse attention run in the eager break."""
+        q, kv_raw, index_q, index_w = self.attn.project_rows(h, pos, rope)
+        att = torch.empty_like(q)
+
+        def attend(states, q_buf, kv_buf, dest, *extra) -> None:
+            rows = live.rows
+            if rows:
+                iq, iw = extra if extra else (None, None)
+                self.attn.attend_rows(
+                    states[:rows],
+                    live.ctx,
+                    q_buf[:rows],
+                    kv_buf[:rows],
+                    None if iq is None else iq[:rows],
+                    None if iw is None else iw[:rows],
+                    dest[:rows],
+                )
+            if rows < dest.shape[0]:
+                dest[rows:].zero_()
+
+        extra = (index_q, index_w) if index_q is not None else ()
+        eager_on_graph(attend)(h, q, kv_raw, att, *extra)
+        return self.attn.project_output(att, pos, rope)
+
     def forward(
         self,
         x,
@@ -724,6 +778,7 @@ class _Layer(nn.Module):
         live=None,
         unrouted: Optional[torch.Tensor] = None,
         image: Optional[torch.Tensor] = None,
+        row_split=None,
     ):
         """x [n, hc, d] bf16; pre_mix [n, hc] fp32 -> (x, next pre_mix). `counts`: rows of every attention-DP
         rank at this layer (the decoder half of a bounded replay has fewer than the encoder half).
@@ -758,7 +813,12 @@ class _Layer(nn.Module):
                 x, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self.attn_norm,
                 self.hc, self.sinkhorn, self.norm_eps, self.norm_eps, self.hc_eps, _HC_POST_MULT,
             )  # fmt: skip
-        h = self.attn(h, ctx) if live is None else self._attn_live(h, live)
+        if live is None:
+            h = self.attn(h, ctx)
+        elif row_split is not None:
+            h = self._attn_row_split(h, row_split[0], row_split[1], live)
+        else:
+            h = self._attn_live(h, live)
         x, f_pre, f_post, f_comb, h = self._boundary("ffn", h, x, a_post, a_comb, a_pre)
         h = self._ffn(h, counts, unrouted, image)
         if defer:
@@ -879,6 +939,7 @@ class ModelingV2Core(DecoderModel):
             2 * h,
             h,  # fp32 routing weights
             self.cfg.n_routed_experts,
+            enable_pull_combine=True,
         )
         for layer in self.layers:
             if hasattr(layer, "moe"):
@@ -1332,7 +1393,8 @@ class ModelingV2Core(DecoderModel):
         x, pre_mix, dctx, rows = self._enter_decoder(
             self.layers[self.decoder_replay_split], x, pre_mix, ctx, plan
         )
-        (h,) = self._dec_graph.replay(dec, (x, pre_mix), x.shape[0], dctx, None, dcounts)
+        dpos = dctx.pos if x.shape[0] else step.positions.new_empty(0)
+        (h,) = self._dec_graph.replay(dec, (x, pre_mix, dpos), x.shape[0], dctx, None, dcounts)
         return h.clone() if rows is None else h.new_zeros(n, h.shape[-1]).index_copy_(0, rows, h)
 
     def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
@@ -1368,9 +1430,12 @@ class ModelingV2Core(DecoderModel):
             )
         return resolve_hc(x, pending), pre_mix
 
-    def _decoder_body(self, x: torch.Tensor, pre_mix: torch.Tensor, live, counts, padding):
-        """The decoder pass graph's body: the replayed layers, the final collapse and norm."""
+    def _decoder_body(
+        self, x: torch.Tensor, pre_mix: torch.Tensor, pos: torch.Tensor, live, counts, padding
+    ):
+        """The decoder pass graph's body: the replayed layers (`row_split`), the final collapse and norm."""
         pending = None
+        row_split = (pos, self.rope)
         for layer in self.layers[self.decoder_replay_split :]:
             x, pre_mix, pending = layer(
                 x,
@@ -1384,6 +1449,7 @@ class ModelingV2Core(DecoderModel):
                 defer=True,
                 live=live,
                 unrouted=padding,
+                row_split=row_split,
             )
         x = resolve_hc(x, pending)
         return (flashinfer_rmsnorm(hc_pre(x, pre_mix), self.norm, self.norm_eps),)

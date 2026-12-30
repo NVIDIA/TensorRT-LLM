@@ -118,3 +118,41 @@ def test_capture_all_then_replay_with_live_breaks():
     seen.clear()
     (out,) = g.replay(4, (x[:3],), 3, None, None, [3, 2])
     assert torch.equal(out, x[:3] * 2 + 1001) and seen == [(3, 4, [4, 4])]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs")
+def test_decoder_pass_row_split_replay():
+    """Decoder pass graph with `(x, pre_mix, pos)` static inputs and a `row_split` eager break: row-wise projections
+    and output projection stay in the CUDA graph segments while the break operates on `live.rows` and zeroes padding."""
+    seen = []
+
+    def body(x, pre_mix, pos, live, counts, padding):
+        q = x * 2 + pos[:, None].float()
+        att = torch.empty_like(q)
+
+        def attend(states, q_buf, dest):
+            rows = live.rows
+            seen.append((rows, dest.shape[0], list(counts)))
+            if rows:
+                dest[:rows].copy_(q_buf[:rows] + states[:rows])
+            if rows < dest.shape[0]:
+                dest[rows:].zero_()
+
+        eager_on_graph(attend)(x, q, att)
+        return (att * pre_mix[:, :1],)
+
+    g = pg.DecoderPassGraph(body, pg.PassGraphPool(), 2, 4)
+    g.buckets = (4, 8)
+    x = torch.arange(1, 7, dtype=torch.float32, device="cuda")[:, None].repeat(1, 3)
+    pre_mix = torch.full((6, 2), 3.0, dtype=torch.float32, device="cuda")
+    pos = torch.arange(10, 16, dtype=torch.int32, device="cuda")
+    (out,) = g.replay(8, (x, pre_mix, pos), 6, None, None, [6, 5])
+    assert g.captured and set(g._graphs) == {4, 8}
+    assert [s[0] for s in seen[:-1]] == [0] * 4 and seen[-1][:2] == (6, 8)
+    want = (x * 3 + pos[:, None].float()) * 3.0
+    assert torch.equal(out, want)
+    full = g._graphs[8].outputs[0]
+    assert torch.equal(full[6:], torch.zeros_like(full[6:]))
+    seen.clear()
+    (out,) = g.replay(4, (x[:0], pre_mix[:0], pos[:0]), 0, None, None, [0, 3])
+    assert out.shape == (0, 3) and seen == [(0, 4, [4, 4])]

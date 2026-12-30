@@ -937,6 +937,16 @@ class _Layer(nn.Module):
         pre, post, comb, h = hc_pre_mapping(residual, pre_mix, fn, scale, base, norm, *args)
         return (residual, pre, post, comb, h) + ((None,) if mxfp8 is not None else ()) + (None,)
 
+    def _ob_weights(self) -> tuple[torch.Tensor, ...]:
+        """The MXFP8 O-B weight and swizzled scales prefetched into L2 during the attention entry all-reduce."""
+        if self.attn.wo_b.dtype != torch.float8_e4m3fn:
+            return ()
+        return tuple(
+            t
+            for t in (self.attn.wo_b, self.attn.sw["o_b"])
+            if t.is_contiguous() and t.data_ptr() % 16 == 0 and t.nbytes % 16 == 0
+        )
+
     def _split_boundary(
         self, which, x_prev, partial, residual, post_prev, comb_prev, pre_mix, nvfp4_scale=None
     ):
@@ -958,6 +968,7 @@ class _Layer(nn.Module):
                 self.norm_eps,
                 self.lamport,
                 nvfp4_scale=nvfp4_scale,
+                l2_prefetch=self._ob_weights() if which == "attn" else (),
             )
         out = hc_post_collapse_norm(
             x_prev, residual, post_prev, comb_prev, pre_mix, norm, self.norm_eps

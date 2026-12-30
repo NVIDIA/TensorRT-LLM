@@ -94,6 +94,13 @@ def _rank_body(world, n, moe):
         hc_allreduce_post_collapse_norm.is_valid(*args, lamport)
         for g, w in zip(fused(*args), ref(*args)):
             torch.testing.assert_close(g, w, rtol=0, atol=0)
+        prefetch = (
+            torch.empty(D, 256, dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.empty(D, 8, dtype=torch.uint8, device="cuda"),
+        )
+        hc_allreduce_post_collapse_norm.is_valid(*args, lamport, l2_prefetch=prefetch)
+        for g, w in zip(fused(*args, l2_prefetch=prefetch), ref(*args)):
+            torch.testing.assert_close(g, w, rtol=0, atol=0)
         # the op's own reference (float64 post/collapse/norm) within a band
         got, want = fused(*args), hc_allreduce_post_collapse_norm.reference(*args, lamport)
         torch.testing.assert_close(got[0].float(), want[0].float(), rtol=2e-2, atol=2e-2)
