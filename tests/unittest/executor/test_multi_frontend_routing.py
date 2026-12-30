@@ -21,6 +21,7 @@ attached-frontend proxy lifecycle over real ipc:// sockets.
 
 import gc
 import os
+import pickle
 import sys
 import tempfile
 import time
@@ -275,30 +276,92 @@ class TestClassicFrontendProxyEndToEnd:
             )
             self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
 
+    @staticmethod
+    def _drain_ingress_requests(
+        worker_ingress, expected: int, *, timeout: float = 5.0
+    ) -> list[object]:
+        items: list[object] = []
+        deadline = time.monotonic() + timeout
+        while len(items) < expected:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0 and worker_ingress.poll(remaining), (
+                f"timed out waiting for {expected} ingress messages; got {len(items)}"
+            )
+            msg = worker_ingress.get()
+            if isinstance(msg, list):
+                items.extend(pickle.loads(payload) for payload in msg)  # nosec B301
+            else:
+                items.append(msg)
+        return items
+
+    @pytest.mark.parametrize("batch_requests", ["0", "1"])
     def test_check_health_and_submit_reflect_fatal_error(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, batch_requests: str
     ) -> None:
         # The fake worker speaks pickle; keep the proxy on the pickle path too.
         monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "off")
+        monkeypatch.setenv("TRTLLM_PROXY_BATCH_REQUESTS", batch_requests)
 
-        from tensorrt_llm.executor.request import GenerationRequest
+        from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
         from tensorrt_llm.executor.utils import EngineDeadError
         from tensorrt_llm.sampling_params import SamplingParams
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            proxy, _, _, _ = self._make_proxy_and_fake_worker(tmpdir)
+            proxy, worker_ingress, hmac_key, result_addrs = self._make_proxy_and_fake_worker(tmpdir)
+            try:
+                # Regression: this state lives in GenerationExecutorProxy.__init__,
+                # which an attached frontend deliberately skips, so it must be
+                # initialized explicitly (a missing _engine_dead broke the first
+                # submit(); a missing _worker_process_monitor broke /health).
+                assert proxy.check_health()
+                assert proxy.model_world_size == 1
 
-            # Regression: this state lives in GenerationExecutorProxy.__init__,
-            # which an attached frontend deliberately skips, so it must be
-            # initialized explicitly (a missing _engine_dead broke the first
-            # submit(); a missing _worker_process_monitor broke /health).
-            assert proxy.check_health()
-            assert proxy.model_world_size == 1
+                res1 = proxy.submit(GenerationRequest([1, 2], SamplingParams()))
+                res2 = proxy.submit(GenerationRequest([3, 4], SamplingParams()))
+                submitted = self._drain_ingress_requests(worker_ingress, 2)
+                submitted_ids: list[int] = []
+                for req in submitted:
+                    assert isinstance(req, GenerationRequest)
+                    assert req.id is not None
+                    submitted_ids.append(req.id)
+                assert submitted_ids == [res1.request_id, res2.request_id]
 
-            proxy._set_fatal_error(RuntimeError("rank0 worker died"))
-            assert not proxy.check_health()
-            with pytest.raises(EngineDeadError):
-                proxy.submit(GenerationRequest([1], SamplingParams()))
+                proxy._set_fatal_error(RuntimeError("frontend dispatcher failed"))
+                assert not proxy.check_health()
+                with pytest.raises(EngineDeadError):
+                    proxy.submit(GenerationRequest([1], SamplingParams()))
+
+                # A local fatal error does not confirm shared engine death.
+                # Shutdown still sends one cancel for each in-flight request.
+                proxy.shutdown()
+                cancels = self._drain_ingress_requests(worker_ingress, 2)
+                cancel_ids: list[int] = []
+                for msg in cancels:
+                    assert isinstance(msg, CancellingRequest)
+                    cancel_ids.append(msg.id)
+                assert sorted(cancel_ids) == sorted([res1.request_id, res2.request_id])
+                assert not worker_ingress.poll(0.5), (
+                    "an attached frontend must never send the engine-shutdown sentinel"
+                )
+            finally:
+                try:
+                    proxy.shutdown()
+                finally:
+                    try:
+                        if (
+                            proxy.dispatch_result_thread is not None
+                            and proxy.dispatch_result_thread.is_alive()
+                        ):
+                            self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
+                    finally:
+                        try:
+                            if proxy.result_queue is not None and (
+                                proxy.dispatch_result_thread is None
+                                or not proxy.dispatch_result_thread.is_alive()
+                            ):
+                                proxy.result_queue.close()
+                        finally:
+                            worker_ingress.close()
 
     def test_dispatch_routes_own_lane_responses(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The fake worker speaks pickle; keep the proxy on the pickle path too.
