@@ -63,7 +63,9 @@ class Cosmos3InputProcessor(Qwen3VLInputProcessorBase):
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
     # Not checked with the multimodal preprocessor cache, so its items are
     # not cached: restore the default of the base.
-    split_mm_item_fields = BaseMultimodalInputProcessor.split_mm_item_fields
+    split_mm_preprocessor_cache_items = (
+        BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
+    )
 
     def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
         # Cosmos3 benchmark requests contain already-sampled videos. Preserve their

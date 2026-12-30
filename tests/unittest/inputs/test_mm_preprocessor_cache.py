@@ -16,6 +16,7 @@ import pytest
 import torch
 from PIL import Image
 
+from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase
 from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, ImageMediaIO
 from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache, split_batched_mm_fields
 from tensorrt_llm.inputs.multimodal import (
@@ -239,7 +240,7 @@ class _CachedImagesProcessor(SimpleNamespace, BaseMultimodalInputProcessor):
         )
         self.calls = self.processor.image_processor.calls
 
-    def split_mm_item_fields(self, modality, fields, num_items):
+    def split_mm_preprocessor_cache_items(self, modality, fields, num_items):
         # An image owns one size and that many pixels.
         pixels = fields["pixels"].split(fields["sizes"].prod(dim=1).tolist())
         return [
@@ -406,7 +407,9 @@ def _default_dtype(dtype: torch.dtype):
 
 
 class _Restoring(_CachedImagesProcessor):
-    split_mm_item_fields = BaseMultimodalInputProcessor.split_mm_item_fields
+    split_mm_preprocessor_cache_items = (
+        BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
+    )
 
 
 def test_cache_stays_off_for_requests_it_cannot_key() -> None:
@@ -421,7 +424,7 @@ def test_cache_stays_off_for_requests_it_cannot_key() -> None:
             return super().call_with_text_prompt(inputs, sampling_params)
 
     class Unsplit(_CachedImagesProcessor):
-        def split_mm_item_fields(self, modality, fields, num_items):
+        def split_mm_preprocessor_cache_items(self, modality, fields, num_items):
             return None
 
     class OffHost(_CachedImagesProcessor):
@@ -524,6 +527,8 @@ def test_cache_stays_off_for_requests_it_cannot_key() -> None:
         (None, _CachedImagesProcessor, None),
         ("0", _CachedImagesProcessor, None),
         ("1GiB", _CachedImagesProcessor, 1 << 30),
+        ("1GiB", Qwen3VLInputProcessorBase, 1 << 30),
+        ("1GiB", SimpleNamespace, None),
         ("1GiB", _Restoring, None),
     ],
 )
@@ -552,15 +557,43 @@ def test_llm_builds_the_cache_for_a_processor_that_splits_its_items(
     ):
         monkeypatch.setattr(_TorchLLM, method, lambda self: None)
     monkeypatch.setattr(_TorchLLM, "_try_load_generation_config_explicit_values", lambda self: {})
-    monkeypatch.setattr(
-        llm_module, "create_input_processor", lambda *args, **kwargs: processor_cls()
-    )
+    if processor_cls is Qwen3VLInputProcessorBase:
+        processor = object.__new__(processor_cls)
+        processor._tokenizer = None
+    elif processor_cls is SimpleNamespace:
+        processor = SimpleNamespace(tokenizer=None)
+    else:
+        processor = processor_cls()
+    monkeypatch.setattr(llm_module, "create_input_processor", Mock(return_value=processor))
+    logger = Mock()
+    monkeypatch.setattr(llm_module, "logger", logger)
     monkeypatch.setattr(llm_module, "external_mpi_comm_available", lambda world_size: False)
 
     llm._build_model()
 
     cache = llm._mm_preprocessor_cache
     assert (cache and cache.max_bytes) == expected
+    lines = [
+        (level, args[0])
+        for level, args, _ in logger.method_calls
+        if args and "multimodal preprocessor cache" in args[0].lower()
+    ]
+    if expected:
+        assert lines == [
+            (
+                "info",
+                f"Multimodal preprocessor cache enabled for {processor_cls.__name__} "
+                f"with a capacity of {expected} bytes.",
+            )
+        ]
+    elif llm.args.multimodal_config.preprocessor_cache_max_bytes:
+        assert len(lines) == 1
+        level, message = lines[0]
+        assert level == "warning"
+        assert "multimodal_config.preprocessor_cache_max_bytes" in message
+        assert processor_cls.__name__ in message
+    else:
+        assert not lines
     # Shutdown releases the items, also while the object stays alive.
     llm.shutdown()
     assert llm._mm_preprocessor_cache is None

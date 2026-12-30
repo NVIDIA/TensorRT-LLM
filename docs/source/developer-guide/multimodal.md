@@ -129,7 +129,7 @@ The multimodal preprocessor cache keeps what the image step of the checkpoint
 processor returns for each image, once the user sets a capacity
 (`multimodal_config.preprocessor_cache_max_bytes`, 0 by default). Its mechanics
 are common code. A processor supports it by overriding
-`split_mm_item_fields(modality, fields, num_items)`,
+`split_mm_preprocessor_cache_items(modality, fields, num_items)`,
 which splits what one call of the step returned into its items
 (`split_batched_mm_fields` when every field holds one entry per item), and by
 calling the checkpoint processor that `self._with_mm_item_step(processor)`
@@ -140,6 +140,10 @@ step reads an option by position inside one call, such as a list with one entry
 per image: the step runs only on the items that are not cached, so an item
 would get the entry of another one. A subclass that changes the step of a
 caching processor restores the default.
+
+With a nonzero capacity, check the frontend startup log for cache status
+and the `trtllm_multimodal_preprocessor_cache_*` metrics for activity when
+metrics are enabled.
 
 `get_mm_item_hash_inputs(modality, items, inputs)` returns one mapping per
 image or video item with the request-decided values that change what the

@@ -458,7 +458,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processed["vision_normalization"] = normalization
         return processed
 
-    def split_mm_item_fields(
+    def split_mm_preprocessor_cache_items(
         self,
         modality: str,
         fields: TypingMapping[str, torch.Tensor],

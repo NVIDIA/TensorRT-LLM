@@ -989,7 +989,9 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
     # Not checked with the multimodal preprocessor cache, so its items are
     # not cached: restore the default of the base.
-    split_mm_item_fields = BaseMultimodalInputProcessor.split_mm_item_fields
+    split_mm_preprocessor_cache_items = (
+        BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
+    )
 
     def __init__(self, *args, **kwargs):
         register_cosmos3_edge_processor()

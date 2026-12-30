@@ -2979,14 +2979,14 @@ def test_mm_preprocessor_cache_processors_are_checked() -> None:
     def subclasses(cls: type) -> set:
         return {cls}.union(*map(subclasses, cls.__subclasses__()))
 
-    default = BaseMultimodalInputProcessor.split_mm_item_fields
+    default = BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
     # The processors of the library, without the stubs of other tests.
     processors = {
         cls
         for cls in subclasses(BaseMultimodalInputProcessor)
         if cls.__module__.startswith("tensorrt_llm.")
     }
-    caching = {cls for cls in processors if cls.split_mm_item_fields is not default}
+    caching = {cls for cls in processors if cls.split_mm_preprocessor_cache_items is not default}
     # A subclass inherits the hook like any method, so one that was not
     # checked restores the default.
     assert caching == set(_MM_PREPROCESSOR_CACHE_PROCESSORS)

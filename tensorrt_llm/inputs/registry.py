@@ -372,20 +372,21 @@ class BaseMultimodalInputProcessor(ABC):
     _mm_item_memos: ClassVar[ContextVar] = ContextVar("mm_item_memos",
                                                       default=None)
 
-    def split_mm_item_fields(
+    def split_mm_preprocessor_cache_items(
         self,
         modality: str,
         fields: Mapping[str, torch.Tensor],
         num_items: int,
     ) -> Optional[Sequence[Mapping[str, torch.Tensor]]]:
-        """Split what one call of the `modality` step returned into its items.
+        """A processor uses the multimodal preprocessor cache for this modality
+        only if it overrides this hook.
 
-        Overriding this hook lets the multimodal preprocessor cache keep the
-        items of the processor. With a capacity set
-        (`multimodal_config.preprocessor_cache_max_bytes`, 0 by default),
-        the cache keeps what the hook returns for an item and gives it to a
-        later request that holds the same item, instead of running the step
-        on it. Override it only when preprocessing one item alone gives
+        The default returns `None` and leaves caching off. With a nonzero
+        capacity (`multimodal_config.preprocessor_cache_max_bytes`), the
+        cache stores the per-item fields that the override returns.
+        Later requests can reuse those fields for the same item.
+
+        Override it only when preprocessing one item alone gives
         exactly that item's part of preprocessing the whole request. A
         processor whose result for an item depends on the other items of the
         request, or on the item's position in the call, as with an option
@@ -425,8 +426,8 @@ class BaseMultimodalInputProcessor(ABC):
         The common item step takes the items that the multimodal
         preprocessor cache holds from it, runs the step of `processor` once
         for the others that have equal options, splits that result with
-        `split_mm_item_fields`, stores the parts and returns the fields of
-        all items in the order of the request. `item_options[i]` are
+        `split_mm_preprocessor_cache_items`, stores the parts and returns
+        the fields of all items in the order of the request. `item_options[i]` are
         options of item `i` alone, for a step that takes one value per call:
         without the cache each such item runs in a call of its own.
 
@@ -2269,15 +2270,17 @@ def _mm_item_memos(
 ) -> Iterator[None]:
     """Give the common item step of the processor this request's cache scope.
 
-    A modality gets one when the processor overrides `split_mm_item_fields`,
+    A modality gets one when the processor overrides
+    `split_mm_preprocessor_cache_items`,
     the request's items have digests that a later request can have again,
     and TRT-LLM decoded every item of the modality from its encoded bytes
     into one format, as PIL images or arrays. Otherwise the processor runs
     its step as without the cache, and a processor that keeps the default
     hook is not touched.
     """
-    if cache is None or (type(input_processor).split_mm_item_fields
-                         is BaseMultimodalInputProcessor.split_mm_item_fields):
+    if cache is None or (
+            type(input_processor).split_mm_preprocessor_cache_items
+            is BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items):
         yield
         return
     # A hit is what the step gave an earlier request, so a request takes part
@@ -2335,7 +2338,8 @@ def _mm_item_memo(cache: MMPreprocessorCache, cache_salt: Optional[str],
                 isinstance(value, Tensor) and value.device.type == "cpu"
                 for value in fields.values()):
             return None
-        parts = input_processor.split_mm_item_fields(modality, fields, count)
+        parts = input_processor.split_mm_preprocessor_cache_items(
+            modality, fields, count)
         return parts if parts is not None and len(parts) == count else None
 
     def memo(
@@ -2376,8 +2380,8 @@ def create_input_processor_with_hash(
         input_processor: The input processor to wrap.
         hash_lib: hasher to use (default: blake3)
         mm_preprocessor_cache: Multimodal preprocessor cache, for processors
-            that override `split_mm_item_fields`. None runs every step as
-            without it.
+            that override `split_mm_preprocessor_cache_items`. None runs every
+            step without caching.
         cache_salt: Salt of the request. Requests share cached items only
             with requests of the same salt.
 

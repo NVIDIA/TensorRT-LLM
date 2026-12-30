@@ -114,7 +114,9 @@ multimodal_config:
 
 The flag and the LLM API arguments also accept size strings such as `4GiB` (binary units). The example gives bytes because the YAML schema of `--config` types the field as an integer, as it does for `encoder_cache_max_bytes`.
 
-The cache covers images for Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 and Qwen4-Exp (including Qwen3.8-Flash-Next). Other models, other modalities and the standalone multimodal encoder are not affected at any capacity.
+The cache covers images for Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 and Qwen4-Exp (including Qwen3.8-Flash-Next). Only processors that override `split_mm_preprocessor_cache_items` support the cache. Other modalities and the standalone multimodal encoder bypass it.
+
+With a nonzero capacity, check each frontend’s startup log for cache status and the `trtllm_multimodal_preprocessor_cache_*` metrics for activity when metrics are enabled.
 
 - The request that reaches the model is the same with the cache on and off. Only the host preprocessing time changes.
 - An image is reused when its item digest, the options of the image step and the `cache_salt` of the request are the same. The digest is the one that keys the KV cache and the encoder cache: it covers the encoded bytes, a UUID if the request gives one, the processor configuration of the checkpoint and the `mm_processor_kwargs` of the request.
@@ -123,7 +125,7 @@ The cache covers images for Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 and Qwen4-Exp (inclu
 - The capacity is per `LLM` instance, and each `trtllm-serve` frontend process is one, so `trtllm-serve --num_serve_frontends N` (8 by default) can hold up to N times the value. The caches are not shared between processes, so an image is preprocessed once in each frontend that receives it.
 - Memory is taken only as images are stored. In a 16-bit model dtype a preprocessed 1080p image takes 23.9 MiB and a 448x448 image 2.3 MiB, so 4 GiB holds 171 images of 1080p. Size the cache as `sessions x images kept per session x entry size`.
 - The capacity bounds what the cache keeps. A request in flight holds its own copy of its images, and memory that the allocator keeps after a copy is released is not counted, so the process can grow by more than the capacity.
-- With the metrics options on, `/prometheus/metrics` exposes the hits, misses, evictions, bytes, items and capacity of the cache as `trtllm_multimodal_preprocessor_cache_*`; see [Input processing and encoder metrics](#input-processing-and-encoder-metrics). The time it saves shows in `trtllm_input_processing_seconds{stage="processor"}` on the routes that record that stage. With or without the metrics options, a frontend also logs its hit rate, items and bytes at INFO level, at most once every 30 seconds: a lookup writes the line, so a frontend without lookups logs nothing.
+- With the metrics options on, `/prometheus/metrics` exposes the hits, misses, evictions, bytes, items and capacity of the cache as `trtllm_multimodal_preprocessor_cache_*`; see [Input processing and encoder metrics](#input-processing-and-encoder-metrics). The time it saves shows in `trtllm_input_processing_seconds{stage="processor"}` on the routes that record that stage. With or without the metrics options, a frontend also logs its hit rate, items and bytes at INFO level, at most once every 30 seconds: a lookup writes the line, so a frontend without lookups logs no hit rate.
 
 Measured on CPU with Qwen3-VL-8B-Instruct, 1080p screenshots and a capacity of 4 GiB (host preprocessing time; no GPU A/B of time to first token was run):
 

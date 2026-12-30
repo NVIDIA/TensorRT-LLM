@@ -50,7 +50,7 @@ def split_batched_mm_fields(fields: ItemFields, num_items: int) -> Sequence[Item
     """Split fields that hold one entry per item along their first dimension.
 
     This is the split of a step whose every field is a batch of its items. A
-    processor returns it from `split_mm_item_fields`. None, for fields of
+    processor returns it from `split_mm_preprocessor_cache_items`. None, for fields of
     another layout, leaves the items uncached.
     """
     if any(len(tensor) != num_items for tensor in fields.values()):
@@ -65,7 +65,7 @@ class MMPreprocessorCache:
     """Remember what an input processor's item step returns for a media item.
 
     An entry holds the fields of one item, as the processor's
-    `split_mm_item_fields` returned them, in storage of its own. Its key
+    `split_mm_preprocessor_cache_items` returned them, in storage of its own. Its key
     holds the item's digest, which the hashing wrapper computes before the
     processor runs, the cache salt of the request and the options that the
     step received, so a request is the same with a cold, a warm or an

@@ -2991,13 +2991,23 @@ class _TorchLLM(BaseLLM):
         if self.args.enable_tokenization_cache_split_encode:
             enable_cache_split_encode(self.input_processor)
         capacity = self.args.multimodal_config.preprocessor_cache_max_bytes
-        splits_items = getattr(type(self.input_processor),
-                               "split_mm_item_fields", None)
-        if capacity and splits_items not in (
-                None, BaseMultimodalInputProcessor.split_mm_item_fields):
-            # Only a processor that splits its items has a cache, which
-            # takes memory as items are stored.
-            self._mm_preprocessor_cache = MMPreprocessorCache(capacity)
+        if capacity:
+            processor_cls = type(self.input_processor)
+            split = getattr(processor_cls, "split_mm_preprocessor_cache_items",
+                            None)
+            default = BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
+            if split in (None, default):
+                logger.warning(
+                    "multimodal_config.preprocessor_cache_max_bytes is set, "
+                    f"but input processor {processor_cls.__name__} does not "
+                    "support the multimodal preprocessor cache. "
+                    "No preprocessed items will be cached.")
+            else:
+                self._mm_preprocessor_cache = MMPreprocessorCache(capacity)
+                logger.info(
+                    "Multimodal preprocessor cache enabled for "
+                    f"{processor_cls.__name__} with a capacity of {capacity} bytes."
+                )
 
         # Resolve encode_only mode (opt-in only)
         self._encode_only = (self.args.encode_only is True)
