@@ -296,6 +296,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     _block_aligned_context_chunks = False
     _ctx_decoder_held = False
+    # A positive forward limit enables overlap prefetch.
+    _prefetch_batch_size = 0
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -986,6 +988,65 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
         return exclusive_remote_mode is None or remote_mode == exclusive_remote_mode
 
+    @property
+    def prioritizes_first_token_gen(self) -> bool:
+        return self._prioritize_first_token_gen
+
+    def set_prefetch_batch_size(self, batch_size: int) -> None:
+        """Limit forward passes to the executor cap during prefetch."""
+        self._prefetch_batch_size = min(batch_size, self.max_num_requests)
+        # Map each rejected request to its free block count and next retry iteration.
+        self._prefetch_floors: dict[int, tuple[int, int]] = {}
+
+    def _free_prefetch_seats(self, active_requests: RequestList) -> int:
+        """Count regular receive seats and discard retry limits for requests that left GEN_INIT."""
+        seated = (
+            self._generation_in_progress_state_value,
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value,
+            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value,
+            self._context_init_state_value,
+            self._encoder_init_state_value,
+        )
+        if self._prefetch_floors:
+            waiting = {
+                req.py_request_id
+                for req in active_requests
+                if req.state_value == self._disagg_gen_init_state_value
+            }
+            for rid in self._prefetch_floors.keys() - waiting:
+                del self._prefetch_floors[rid]
+        # Padding consumes KV and forward budget but has its own reserved slot.
+        occupied = sum(
+            req.state_value in seated and not req.is_attention_dp_dummy for req in active_requests
+        )
+        return max(0, self._prefetch_batch_size - occupied)
+
+    def _try_prefetch(
+        self, req: LlmRequest, budget: BudgetTracker, active_requests: RequestList
+    ) -> ScheduleAction:
+        """Keep one free GPU block for each seat before prefetch."""
+        rid = req.py_request_id
+        free = self.kv_cache_manager.num_free_gpu_blocks()
+        floor = self._prefetch_floors.get(rid)
+        if floor is not None:
+            # Decode growth can fall even when the number of free blocks stays constant.
+            blocks, retry_at = floor
+            if free <= blocks and self._sched_iter < retry_at:
+                return ScheduleAction.SKIP
+            del self._prefetch_floors[rid]
+        action, _ = self._try_schedule_disagg_gen_init(req, budget)
+        if action is not ScheduleAction.SCHEDULED:
+            return action
+        remaining = self.kv_cache_manager.num_free_gpu_blocks()
+        if remaining >= self._prefetch_batch_size and self.kv_cache_manager.prefetch_growth_fits(
+            active_requests, remaining
+        ):
+            return action
+        # A shrink can leave a remote-tail prefix pinned on a GPU-only worker.
+        self.release_context_admission(req)
+        self._prefetch_floors[rid] = (free, self._sched_iter + _OOP_GATE_MAX_SKIP)
+        return ScheduleAction.SKIP
+
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's KV-transfer window (DisaggTransferAdmissionController).
 
@@ -1467,7 +1528,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         budget = BudgetTracker(
             self.max_num_tokens,
-            self.max_num_requests,
+            self._prefetch_batch_size or self.max_num_requests,
             self.peft_cache_manager,
             ctx_cost_pass=ctx_cost_pass,
         )
@@ -1507,6 +1568,17 @@ class KVCacheV2Scheduler(RequestScheduler):
                     0 if (req.is_generation_only_request and req.py_decoding_iter == 0) else 1
                 )
             )
+
+        regular_attempts = None
+        prefetch_closed = False
+        if self._prefetch_batch_size:
+            # Keep running decodes first. Landed requests must grow before new receives allocate KV.
+            priority = {
+                LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value: 1,
+                self._disagg_gen_init_state_value: 2,
+            }
+            requests_list.sort(key=lambda req: priority.get(req.state_value, 0))
+            regular_attempts = self._free_prefetch_seats(active_requests)
 
         # Resume deadlines take precedence over the first-token preference.
         if self._gen_resumed_ids:
@@ -1679,10 +1751,21 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req_it += 1
                     continue
 
-                action, tokens = self._try_schedule_disagg_gen_init(req, budget)
+                if regular_attempts == 0:
+                    if prefetch_closed:
+                        req_it += 1
+                        continue
+                    action = self._try_prefetch(req, budget, active_requests)
+                else:
+                    # A failed regular attempt must not give a surplus request an unchecked seat.
+                    if regular_attempts is not None:
+                        regular_attempts -= 1
+                    action, _ = self._try_schedule_disagg_gen_init(req, budget)
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
+                    # Finish the regular attempts but defer all extra receives until the next pass.
+                    prefetch_closed = True
                     req_it += 1
                     continue
                 disagg_candidates.append(req)
@@ -1701,6 +1784,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Budget check for non-disagg requests (disagg bypasses this
             # because it doesn't participate in the forward pass).
             if budget.requests_full:
+                if self._prefetch_batch_size:
+                    # Later generation-init requests can still start a transfer.
+                    req_it += 1
+                    continue
                 break
 
             if not (
@@ -2845,6 +2932,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req, self.kv_cache_manager, admitted=False
                 )
             logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
+            # A failed resize can still own a matched prefix that running decodes need.
+            if self._prefetch_batch_size and self._holds_context_cache(req):
+                self.release_context_admission(req)
             return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
 
