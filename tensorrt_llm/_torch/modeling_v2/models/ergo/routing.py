@@ -153,8 +153,6 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
 
     cfg, moe = config.pretrained_config, args.moe_config
     protocol = _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL")
-    # Set but empty forces a method, as prepare_expert_exchange and the MoE communication factory read it.
-    forced = _worker_env(args, "TRTLLM_FORCE_COMM_METHOD")
     alloc_confs = [
         (_worker_env(args, name) or "").replace(" ", "").lower()
         for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
@@ -176,10 +174,8 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
             _worker_env(args, "FORCE_DETERMINISTIC") != "1"
             and not torch.are_deterministic_algorithms_enabled(),
         ),
-        (
-            "TRTLLM_FORCE_COMM_METHOD unset or NVLINK_ONE_SIDED",
-            forced is None or forced.upper() == "NVLINK_ONE_SIDED",
-        ),
+        # Unset only: the paired shared expert declines any value and the exchange an empty one.
+        ("TRTLLM_FORCE_COMM_METHOD unset", _worker_env(args, "TRTLLM_FORCE_COMM_METHOD") is None),
         ("no fault-tolerance mode", _worker_env(args, "TLLM_FAULT_TOLERANCE_MODE") != "1"),
         (
             "the sentinel protocol of the NVLink one-sided exchange "
