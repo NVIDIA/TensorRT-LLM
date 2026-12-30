@@ -168,7 +168,7 @@ class TopKKernel:
         lamport: the Lamport exchange mode (module doc): BF16 logits key a word ``0x80000000`` as
             two ``+0.0``, index-ordered pairs carry a ``-0.0`` value as ``(-(id + 1), +0.0)`` and
             gathered pairs decode it.
-        top_k: how many to select, ``MIN_self.top_k`` to ``MAX_self.top_k``.
+        top_k: how many to select, ``MIN_TOP_K`` to ``MAX_TOP_K``.
     """
 
     def __init__(
