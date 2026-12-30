@@ -154,7 +154,9 @@ def _engine_slots(starts, lengths, ratio, pages, page_size):
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("hist_end", [(40, 0, 77), (41, 3, 64)])
-def test_replay_owner_plan_is_stocks(target, ratio, hist_end):
+def test_replay_owner_plan_is_stocks(
+    target: str, ratio: int, hist_end: tuple[int, int, int]
+) -> None:
     """An Encoder replay's owner compresses from `prefix - prefix % ratio` on, as stock's owner tables do.
 
     The narrowed plan then has stock's GLOBAL slots, first positions and compression batch.

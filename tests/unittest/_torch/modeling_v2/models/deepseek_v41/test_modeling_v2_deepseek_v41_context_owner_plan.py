@@ -9,7 +9,9 @@ compression ratios.
 """
 
 import importlib
+from types import ModuleType
 from types import SimpleNamespace as NS
+from typing import Protocol
 
 import pytest
 import torch
@@ -192,7 +194,23 @@ _REPLAY_TARGETS = {
 }
 
 
-def _replay_ctx(monkeypatch, target, att, core, segs, recovery, n):
+class _ReplayStepCtx(Protocol):
+    """The StepCtx fields that the Encoder replay test reads. Each target defines its own StepCtx class."""
+
+    pos: torch.Tensor
+    cache: dict
+    hist_end: list[int] | None
+
+
+def _replay_ctx(
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    att: ModuleType,
+    core: ModuleType,
+    segs: list[tuple[int, int, int, int]],
+    recovery: tuple[list[int], list[int]],
+    n: int,
+) -> _ReplayStepCtx:
     """Build a context step's StepCtx through the target's own Encoder recovery path."""
     _, _, in_step_ctx = _REPLAY_TARGETS[target]
     pos = torch.empty(n, dtype=torch.int32, device=DEV)
