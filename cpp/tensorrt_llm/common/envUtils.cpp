@@ -179,24 +179,77 @@ std::optional<std::string> getNcclConfigValue(char const* name)
 }
 } // namespace
 
+namespace
+{
+struct NcclGraphPolicyState
+{
+    std::mutex mutex;
+    bool nvlinkOnly = false;
+    std::optional<NcclGraphPolicy> selected;
+};
+
+NcclGraphPolicyState& ncclGraphPolicyState()
+{
+    static NcclGraphPolicyState state;
+    return state;
+}
+} // namespace
+
+void configureNcclGraphDefault(bool nvlinkOnly)
+{
+    auto& state = ncclGraphPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    TLLM_CHECK_WITH_INFO(!state.selected || getStrEnv("TRTLLM_NCCL_GRAPH_POLICY") || state.nvlinkOnly == nvlinkOnly,
+        "NCCL graph policy is already frozen; configure the communication topology before creating graph runners "
+        "or NCCL communicators, and use compatible topologies for executors sharing a process");
+    state.nvlinkOnly = nvlinkOnly;
+}
+
+bool ncclGraphLocalTransportAllowed(bool multiNode)
+{
+    for (auto const* name : {"NCCL_P2P_DISABLE", "NCCL_P2P_DIRECT_DISABLE", "NCCL_COLLNET_ENABLE"})
+    {
+        auto const value = getNcclConfigValue(name);
+        if (value && *value != "0")
+        {
+            return false;
+        }
+    }
+    auto const p2pLevel = getNcclConfigValue("NCCL_P2P_LEVEL");
+    auto const mixing = getNcclConfigValue("NCCL_GRAPH_MIXING_SUPPORT");
+    auto const algorithm = getNcclConfigValue("NCCL_ALGO");
+    if (p2pLevel || (mixing && *mixing != "0") || (algorithm && algorithm->find("Collnet") != std::string::npos))
+    {
+        return false;
+    }
+    // Cross-node bypass requires explicitly enabled MNNVL, rather than assuming a fabric-capable GPU uses it.
+    auto const mnnvl = getNcclConfigValue("NCCL_MNNVL_ENABLE");
+    return !multiNode || (mnnvl && *mnnvl == "1");
+}
+
 NcclGraphPolicy getEnvNcclGraphPolicy()
 {
     static auto const policy = []()
     {
-        auto const value = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or(kDefaultNcclGraphPolicy);
-        TLLM_CHECK_WITH_INFO(value == "sync" || value == "auto" || value == "split",
-            "TRTLLM_NCCL_GRAPH_POLICY must be 'sync', 'auto' or 'split', got '%s'", value.c_str());
-        auto const result = value == "auto" ? NcclGraphPolicy::kAuto
+        auto& state = ncclGraphPolicyState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        auto const value
+            = getStrEnv("TRTLLM_NCCL_GRAPH_POLICY").value_or(state.nvlinkOnly ? "none" : kDefaultNcclGraphPolicy);
+        TLLM_CHECK_WITH_INFO(value == "none" || value == "sync" || value == "auto" || value == "split",
+            "TRTLLM_NCCL_GRAPH_POLICY must be 'none', 'sync', 'auto' or 'split', got '%s'", value.c_str());
+        auto const result = value == "none" ? NcclGraphPolicy::kNone
+            : value == "auto"               ? NcclGraphPolicy::kAuto
             : value == "split"              ? NcclGraphPolicy::kSplit
                                             : NcclGraphPolicy::kSync;
-        TLLM_CHECK_WITH_INFO(result == NcclGraphPolicy::kAuto
+        TLLM_CHECK_WITH_INFO(result == NcclGraphPolicy::kNone || result == NcclGraphPolicy::kAuto
                 || (result == NcclGraphPolicy::kSync && kNcclGraphSyncSupported)
                 || (result == NcclGraphPolicy::kSplit && kNcclGraphSplitSupported),
             "TRTLLM_NCCL_GRAPH_POLICY=%s is not supported by this build", value.c_str());
         auto const mixing = getNcclConfigValue("NCCL_GRAPH_MIXING_SUPPORT");
-        TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kAuto && *mixing == "1"),
+        TLLM_CHECK_WITH_INFO(!mixing || (result == NcclGraphPolicy::kAuto && *mixing == "1")
+                || (result == NcclGraphPolicy::kNone && *mixing == "0"),
             "Remove NCCL_GRAPH_MIXING_SUPPORT from the environment and NCCL configuration files; "
-            "only 'auto' with NCCL_GRAPH_MIXING_SUPPORT=1 is compatible");
+            "only 'auto' with NCCL_GRAPH_MIXING_SUPPORT=1 or 'none' with 0 is compatible");
         if (result == NcclGraphPolicy::kSplit)
         {
             auto const splitShare = getNcclConfigValue("NCCL_COMM_SPLIT_SHARE_RESOURCES");
@@ -205,6 +258,7 @@ NcclGraphPolicy getEnvNcclGraphPolicy()
                 "in the environment and NCCL configuration files");
         }
         TLLM_LOG_INFO("TRTLLM_NCCL_GRAPH_POLICY=%s (startup-only)", value.c_str());
+        state.selected = result;
         return result;
     }();
     return policy;

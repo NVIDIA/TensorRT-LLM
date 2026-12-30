@@ -55,6 +55,8 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::allgather", c10::Dispa
     {"trtllm::pop_nccl_graph_comm_owner", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::release_nccl_graph_comm_owner", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::lease_nccl_graph_communicators", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::configure_nccl_graph_default", c10::DispatchKey::CompositeImplicitAutograd, true},
+    {"trtllm::nccl_graph_local_transport_allowed", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::nccl_graph_transition_sync_enabled", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::nccl_graph_comm_isolation_enabled", c10::DispatchKey::CompositeImplicitAutograd, true},
     {"trtllm::push_nccl_graph_profiling", c10::DispatchKey::CompositeImplicitAutograd, true},

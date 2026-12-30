@@ -68,7 +68,8 @@ tensorrt_llm::common::NcclGraphPolicy defaultPolicy()
 bool policySupported(char const* policy)
 {
     using namespace tensorrt_llm::common;
-    return std::string(policy) == "auto" || (std::string(policy) == "sync" && kNcclGraphSyncSupported)
+    return std::string(policy) == "none" || std::string(policy) == "auto"
+        || (std::string(policy) == "sync" && kNcclGraphSyncSupported)
         || (std::string(policy) == "split" && kNcclGraphSplitSupported);
 }
 
@@ -122,7 +123,8 @@ int checkPolicy(char const* contents, char const* policy, char const* overrideVa
     try
     {
         auto const selected = tensorrt_llm::common::getEnvNcclGraphPolicy();
-        auto const expected = std::string(policy) == "auto" ? tensorrt_llm::common::NcclGraphPolicy::kAuto
+        auto const expected = std::string(policy) == "none" ? tensorrt_llm::common::NcclGraphPolicy::kNone
+            : std::string(policy) == "auto"                 ? tensorrt_llm::common::NcclGraphPolicy::kAuto
             : std::string(policy) == "split"                ? tensorrt_llm::common::NcclGraphPolicy::kSplit
                                                             : tensorrt_llm::common::NcclGraphPolicy::kSync;
         resolved = selected == expected;
@@ -419,4 +421,122 @@ TEST(NcclGraphPolicyDeathTest, SplitReadsHomeConfigInColdProcess)
         std::exit(checkPolicy("NCCL_COMM_SPLIT_SHARE_RESOURCES=0\r\n", "split", nullptr, true, ConfigLocation::kHome)),
         ::testing::ExitedWithCode(0), "");
 }
+
+TEST(NcclGraphPolicyDeathTest, NvlinkDefaultBypassesProtection)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            using namespace tensorrt_llm::common;
+            setStartupPolicyEnvironment(nullptr);
+            configureNcclGraphDefault(true);
+            std::exit(getEnvNcclGraphPolicy() == NcclGraphPolicy::kNone ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, ExplicitPolicyOverridesTopology)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            using namespace tensorrt_llm::common;
+            setStartupPolicyEnvironment("auto");
+            configureNcclGraphDefault(true);
+            std::exit(getEnvNcclGraphPolicy() == NcclGraphPolicy::kAuto ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, RejectsTopologyChangeAfterPolicyFreeze)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            using namespace tensorrt_llm::common;
+            setStartupPolicyEnvironment(nullptr);
+            configureNcclGraphDefault(true);
+            getEnvNcclGraphPolicy();
+            bool rejected = false;
+            try
+            {
+                configureNcclGraphDefault(false);
+            }
+            catch (tensorrt_llm::common::TllmException const&)
+            {
+                rejected = true;
+            }
+            std::exit(rejected && getEnvNcclGraphPolicy() == NcclGraphPolicy::kNone ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, NoneAcceptsExplicitDisabledMixing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=0\n", "none", nullptr, true)),
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(std::exit(checkPolicy("NCCL_GRAPH_MIXING_SUPPORT=1\n", "none", nullptr, false)),
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, TransportOverridesKeepProtection)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            using namespace tensorrt_llm::common;
+            setStartupPolicyEnvironment(nullptr);
+            unsetenv("NCCL_P2P_LEVEL");
+            unsetenv("NCCL_ALGO");
+            setenv("NCCL_P2P_DISABLE", "1", 1);
+            std::exit(!ncclGraphLocalTransportAllowed(false) ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            using namespace tensorrt_llm::common;
+            setStartupPolicyEnvironment(nullptr);
+            unsetenv("NCCL_P2P_LEVEL");
+            unsetenv("NCCL_ALGO");
+            setenv("NCCL_P2P_DISABLE", "0", 1);
+            setenv("NCCL_P2P_DIRECT_DISABLE", "0", 1);
+            setenv("NCCL_COLLNET_ENABLE", "0", 1);
+            setenv("NCCL_MNNVL_ENABLE", "0", 1);
+            std::exit(ncclGraphLocalTransportAllowed(false) && !ncclGraphLocalTransportAllowed(true) ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+TEST(NcclGraphPolicyDeathTest, TransportOverrideReadsConfigFile)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            using namespace tensorrt_llm::common;
+            setStartupPolicyEnvironment(nullptr);
+            unsetenv("NCCL_P2P_DISABLE");
+            unsetenv("NCCL_P2P_LEVEL");
+            unsetenv("NCCL_ALGO");
+            setenv("NCCL_P2P_DIRECT_DISABLE", "0", 1);
+            setenv("NCCL_COLLNET_ENABLE", "0", 1);
+            char path[] = "/tmp/trtllm-nccl-transport-XXXXXX";
+            int const descriptor = mkstemp(path);
+            if (descriptor < 0)
+            {
+                std::exit(2);
+            }
+            close(descriptor);
+            {
+                std::ofstream config(path);
+                config << "NCCL_P2P_DISABLE=1\n";
+            }
+            setenv("NCCL_CONF_FILE", path, 1);
+            bool const accepted = ncclGraphLocalTransportAllowed(false);
+            unlink(path);
+            std::exit(!accepted ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 #endif

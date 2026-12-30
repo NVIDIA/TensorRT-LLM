@@ -210,7 +210,7 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas)
     {
         config.minCTAs = minCtas;
     }
-    if (graphPolicy == common::NcclGraphPolicy::kSplit)
+    if (graphPolicy != common::NcclGraphPolicy::kAuto)
     {
         config.graphUsageMode = 1;
     }

@@ -95,10 +95,23 @@ sudo nvidia-smi boost-slider --vboost <max_boost_slider>
 For multi-rank PyTorch inference, select the policy before starting workers:
 
 ```shell
-export TRTLLM_NCCL_GRAPH_POLICY=split # Default: independent eager/graph communicators
+export TRTLLM_NCCL_GRAPH_POLICY=split # Explicit protective strategy
 # For an independent control run:
 export TRTLLM_NCCL_GRAPH_POLICY=auto  # Preserve NCCL's default graph configuration
 ```
+
+With the policy unset, executor startup selects shared mode 1 (`none`) for
+single-stream communication within a verified NVLink domain. Networking or
+unknown connectivity uses `split`. Startup agrees on the participating ranks'
+CUDA-device UUIDs and NVLink paths; same-node placement alone is insufficient.
+Cross-node bypass additionally requires a matching healthy fabric cluster/clique
+and effective `NCCL_MNNVL_ENABLE=1`. Effective NCCL configuration-file overrides
+that may disable the local path retain protection. This setup adds no policy
+waits or topology probes to the serving hot path. Explicit `auto` or `split`
+selections take precedence. Explicit `none` assumes the caller ensures the
+NVLink-only, single-stream contract. Direct native callers without executor
+startup retain `split` by default. A process cannot change its implicit
+topology after its policy has been cached.
 
 `split` uses mode 1 with independent communicators for eager and captured work.
 Preparation warms up the child communicators, and graph wrappers retain native
@@ -107,7 +120,7 @@ can synchronize; serving eager/graph transitions and steady replay add no host
 completion waits. Tuned reduce-scatter communicators keep separate graph children.
 
 Use `auto` to disable isolation and delegate graph mixing protection to NCCL.
-This build supports `split` and `auto`; `sync` requires the separate transition
+This build supports `none`, `split` and `auto`; `sync` requires the separate transition
 synchronization implementation and is rejected by this build. This policy is
 independent of the all-reduce strategy named `AUTO`.
 
@@ -118,7 +131,7 @@ lookup as graph mixing overrides before caching the selected policy.
 Use the same value on every rank and restart all workers to change it. The
 policy is cached process-wide and does not change with serving concurrency.
 Remove `NCCL_GRAPH_MIXING_SUPPORT` from the environment and NCCL configuration
-files; `auto` with an explicit value of `1` is also accepted. Configuration
+files; `auto` with an explicit value of `1`, and `none` with `0`, are also accepted. Configuration
 validation reads `NCCL_CONF_FILE` (or the default user configuration) and
 `/etc/nccl.conf`, with process environment values taking precedence.
 
