@@ -546,6 +546,7 @@ class TestSplitGpuBudgetForDraft:
         # rank's layers happens inside the manager's static estimator.
         assert costed_windows == [[512, 512, 16384, 512]]
 
+    @pytest.mark.post_merge
     def test_v1_mixed_draft_build_uses_original_max_seq_len(self, mocker):
         c = _make_creator(max_gpu_total_bytes=10 * GB)
         original_max_seq_len = 16384
@@ -635,6 +636,7 @@ class TestSplitGpuBudgetForDraft:
         assert target_config is c._kv_cache_config
         assert draft_config is None
 
+    @pytest.mark.post_merge
     def test_returns_none_when_draft_kv_zero(self):
         c = _make_creator(
             max_gpu_total_bytes=10 * GB,
@@ -712,7 +714,10 @@ class TestSplitGpuBudgetForDraft:
 
 
 @pytest.mark.parametrize("heads,local_heads", [(8, 4), (1, 1)])
-def test_ulysses_kv_budget_matches_allocated_heads(heads: int, local_heads: int) -> None:
+@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
+def test_ulysses_kv_budget_matches_allocated_heads(
+    heads: int, local_heads: int, use_v2: bool
+) -> None:
     mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES})
     model_config = ModelConfig(
         mapping=mapping,
@@ -724,13 +729,18 @@ def test_ulysses_kv_budget_matches_allocated_heads(heads: int, local_heads: int)
             head_dim=128,
         ),
     )
+    expected = 2 * local_heads * 128 * 2  # K and V in FP16
+    if not use_v2:
+        assert (
+            KVCacheManager.get_cache_size_per_token(model_config, mapping, num_layers=1) == expected
+        )
+        return
+
     manager = make_host_cache_manager(
         mapping=mapping, num_kv_heads=heads, cache_type=CacheType.SELF
     )
-    expected = 2 * local_heads * 128 * 2  # K and V in FP16
     assert manager.num_kv_heads_per_layer == [local_heads]
     assert manager.get_cache_bytes_per_token() == expected
-    assert KVCacheManager.get_cache_size_per_token(model_config, mapping, num_layers=1) == expected
     cost, _ = KVCacheManagerV2.get_cache_size_per_token(
         model_config, mapping, num_layers=1, tokens_per_block=32
     )
@@ -738,8 +748,9 @@ def test_ulysses_kv_budget_matches_allocated_heads(heads: int, local_heads: int)
 
 
 @pytest.mark.parametrize("pp_size,rank,local_heads", [(1, 0, [1, 4]), (2, 0, [1]), (2, 2, [4])])
+@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
 def test_ulysses_kv_budget_matches_pipeline_stage(
-    pp_size: int, rank: int, local_heads: list[int]
+    pp_size: int, rank: int, local_heads: list[int], use_v2: bool
 ) -> None:
     mapping = Mapping(
         world_size=2 * pp_size,
@@ -759,13 +770,16 @@ def test_ulysses_kv_budget_matches_pipeline_stage(
             head_dim=128,
         ),
     )
+    expected = sum(local_heads) * 128 * 2 * 2  # K and V in FP16
+    if not use_v2:
+        assert KVCacheManager.get_cache_size_per_token(model_config, mapping) == expected
+        return
+
     manager = make_host_cache_manager(
         mapping=mapping, num_kv_heads=heads, cache_type=CacheType.SELF
     )
     assert manager.num_kv_heads_per_layer == local_heads
-    expected = manager.get_cache_bytes_per_token()
-    assert expected == sum(local_heads) * 128 * 2 * 2  # K and V in FP16
-    assert KVCacheManager.get_cache_size_per_token(model_config, mapping) == expected
+    assert manager.get_cache_bytes_per_token() == expected
     cost, _ = KVCacheManagerV2.get_cache_size_per_token(model_config, mapping, tokens_per_block=32)
     assert cost == expected
 
@@ -887,6 +901,7 @@ class TestSplitHostCacheBudgetForDraft:
         assert draft_config is not None
         assert (target_config.host_cache_size + draft_config.host_cache_size) == total_host
 
+    @pytest.mark.post_merge
     def test_host_split_without_gpu_budget_uses_slope_ratio(self):
         """V1 non-VSWA: host split must not depend on max_gpu_total_bytes."""
         total_host = 20 * GB
@@ -2262,6 +2277,7 @@ class TestInt8RecurrentStatePool:
             validate_and_set_mamba_ssm_cache_dtype(config, "int8")
         assert config.quant_config.mamba_ssm_cache_dtype == torch.float32
 
+    @pytest.mark.post_merge
     def test_the_legacy_python_manager_refuses_int8(self) -> None:
         """Only the V2 hybrid manager lays out the int8 pool; the guard runs before any
         allocation."""

@@ -678,6 +678,7 @@ def _write_ple_ground_truth_to_ctx(managers, request_ids):
 # ---------------------------------------------------------------------------
 # Main test logic
 # ---------------------------------------------------------------------------
+@pytest.mark.post_merge
 def test_mamba_disagg_attention_dp_dummy_with_batch_size_one():
     mgr = _create_managers(1, max_batch_size=1, enable_attention_dp=True, use_v2=False)[0]
     try:
