@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""SM103 unit tests for the native five-stage GVR V2 fused prefill Top-512 kernel."""
+"""SM100 and SM103 tests for the native five-stage GVR V2 fused prefill Top-512 kernel."""
 
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.skipif(
-    not (IS_CUTLASS_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() == 103),
-    reason="Native GVR V2 fused prefill kernel requires SM103 with CuTe DSL",
+    not (IS_CUTLASS_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() in (100, 103)),
+    reason="Native GVR V2 fused prefill requires SM100 or SM103 with CuTe DSL",
 )
 
 
@@ -138,6 +138,21 @@ def test_gvr_v2_fused_exact_shapes(rows: int, keys: int) -> None:
 
     args = _exact_inputs(rows, keys, seed=73)
     _check_exact_output(prefill_topk(*args), args)
+
+
+def test_gvr_v2_fused_device_support() -> None:
+    """Keep model dispatch on SM103 and reject unsupported GPUs before kernel launch."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+
+    args = _exact_inputs(1, 8192, seed=17)
+    device = args[0].device
+    assert prefill.supports_device(device) == (get_sm_version() == 103)
+    for capability in ((9, 0), (12, 0)):
+        with patch.object(prefill, "_device_capability", return_value=capability):
+            assert not prefill.supports_device(device)
+            for entry in (prefill.prefill_topk, prefill.make):
+                with pytest.raises(ValueError, match="SM100 or SM103"):
+                    entry(*args)
 
 
 def test_gvr_v2_fused_four_chain_random_mxfp4_parity() -> None:

@@ -624,9 +624,13 @@ def graph_stats() -> dict[str, int | str]:
 
 
 @functools.cache
+def _device_capability(device: torch.device) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device)
+
+
 def supports_device(device: torch.device) -> bool:
-    """Return whether this CUDA device supports the SM103 prefill kernel."""
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 3)
+    """Return whether the SM103 CEP2 model can select this kernel on the device."""
+    return device.type == "cuda" and _device_capability(device) == (10, 3)
 
 
 def _validate(
@@ -648,9 +652,9 @@ def _validate(
     if (
         not q.is_cuda
         or torch.cuda.current_device() != q.device.index
-        or not supports_device(q.device)
+        or _device_capability(q.device) not in ((10, 0), (10, 3))
     ):
-        raise ValueError("GVR_V2_Fused requires inputs on the current SM103 GPU")
+        raise ValueError("GVR_V2_Fused requires inputs on the current SM100 or SM103 GPU")
     specs = (
         (q, (rows, _HEADS, 64), torch.int8),
         (q_scale, (rows, _HEADS), torch.int32),
@@ -735,7 +739,7 @@ def prefill_topk(
 ) -> torch.Tensor:
     """Return a borrowed int32 view [M, 512] of logical key indices. Missing keys use -1.
 
-    Supply dense shared keys and zero-based causal prefixes on the current SM103 GPU.
+    Supply dense shared keys and zero-based causal prefixes on the current SM100 or SM103 GPU.
     Consume the result before the next call on this stream. Use serial calls on each stream.
 
     Args:

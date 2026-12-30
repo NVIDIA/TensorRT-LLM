@@ -1,9 +1,19 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Native GVR V2 Fused Prefill Top-512 (SM103)
+# Native GVR V2 Fused Prefill Top-512 (SM100 and SM103)
 
-This package provides an opt-in five-stage CuTe DSL prefill Top-512 kernel for CSA2 ratio-2 FULL layers on SM103 GPUs. It fuses MXFP4 MQA scoring and exact tie-aware Top-512 selection without materializing a dense FP32 logits matrix.
+This five-stage CuTe DSL kernel fuses MXFP4 MQA scoring and exact, tie-aware Top-512 selection for CSA2 ratio-2 FULL layers.
+It avoids writing a dense FP32 logits matrix.
+
+## Direct calls
+
+Call `prefill_topk()` or `make()` on SM100 or SM103 without loading a model.
+Both accept 1 to 65,536 query rows and 8,192 to 524,288 shared keys.
+Supply packed MXFP4 tensors and one exclusive prefix bound per query as described in `prefill_topk()`.
+Consume the returned indices before the next call on the same stream.
+For external CUDA graph capture, bind contiguous, 16-byte-aligned inputs with `make()` and warm up the handle before capture.
+The model switch and prompt length threshold apply only to model dispatch.
 
 ## Pipeline Stages
 
@@ -13,7 +23,7 @@ This package provides an opt-in five-stage CuTe DSL prefill Top-512 kernel for C
 4. **Stage 3 (`GvrV2VerifyAndRefine`, `verify_refine.py`)**: Prunes candidates with a 4,096-bin histogram, rescores surviving keys in exact 4-chain FP32 via `tcgen05` UMMA, and runs the 256-bin histogram plus crossing-bin tie-aware Top-512 harvest in shared memory.
 5. **Stage 4 (`GvrV2ExactStreamFallback`, `exact_fallback.py`)**: Runs a zero-host-sync single-pass exact FP32 streaming Top-512 recovery for any row queued in `miss_q`.
 
-## Scope and usage
+## Model dispatch (SM103 only)
 
 The DeepSeek-V4.1 Flash NVFP4 SM103 CEP2 ModelCore uses this kernel for single-request prefill.
 Each CP rank gathers its mapped key prefix into a contiguous buffer.

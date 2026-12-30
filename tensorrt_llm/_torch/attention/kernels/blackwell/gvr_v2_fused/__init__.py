@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Native five-stage GVR V2 fused MXFP4 prefill Top-512 kernel for SM103."""
+"""Native five-stage GVR V2 fused MXFP4 prefill Top-512 kernel for SM100 and SM103."""
 
 from . import prefill
 from .prefill import clear_cache, graph_stats, make, prefill_topk
