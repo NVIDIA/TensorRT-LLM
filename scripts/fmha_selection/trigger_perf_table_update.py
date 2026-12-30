@@ -16,8 +16,10 @@
 
 """Dispatch a coding agent to synchronize FMHA Schema v2 perf tables after backend changes.
 
-Supported runners: ``dry-run``, ``devin-api``, ``devin-cli``, ``claude-cli``,
-``codex-cli``, ``github-issue``, and ``command``.
+Supports one-shot git-range triggers (``--base .. --head``) and local branch watch mode
+(``--watch``) that polls ``git fetch <remote> <branch>`` with zero GitHub repo Secrets.
+Runners: ``dry-run``, ``devin-cli``, ``claude-cli``, ``codex-cli``, ``devin-api``,
+``github-issue``, and ``command``.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -44,10 +47,10 @@ else:
 DEVIN_API_DEFAULT_URL = "https://api.devin.ai/v1/sessions"
 VALID_RUNNERS: tuple[str, ...] = (
     "dry-run",
-    "devin-api",
     "devin-cli",
     "claude-cli",
     "codex-cli",
+    "devin-api",
     "github-issue",
     "command",
 )
@@ -219,26 +222,39 @@ def dispatch_github_issue(
         if mention
         else f"{marker}\n"
     )
+    base_cmd = ["gh", "issue", "create", "--title", title, "--body", prefix + prompt]
     proc = subprocess.run(
-        [
-            "gh",
-            "issue",
-            "create",
-            "--title",
-            title,
-            "--body",
-            prefix + prompt,
-            "--label",
-            "fmha-selection-sync",
-        ],
+        [*base_cmd, "--label", "fmha-selection-sync"],
         cwd=repo_root,
         capture_output=True,
         text=True,
         check=False,
     )
+    if proc.returncode != 0 and "label" in proc.stderr.lower():
+        proc = subprocess.run(base_cmd, cwd=repo_root, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"gh issue create failed: {proc.stderr.strip()}")
     return {"status": "created_issue", "url": proc.stdout.strip()}
+
+
+def build_runner_command(
+    runner: str,
+    *,
+    prompt: str,
+    prompt_path: Path,
+    agent_cmd: str | None = None,
+) -> list[str]:
+    if runner == "command":
+        if not agent_cmd:
+            raise RuntimeError("--agent-cmd is required when --runner=command.")
+        return shlex.split(agent_cmd)
+    if runner == "devin-cli":
+        return ["devin", "--permission-mode", "autonomous", "--prompt-file", str(prompt_path), "-p"]
+    if runner == "claude-cli":
+        return ["claude", "-p", prompt]
+    if runner == "codex-cli":
+        return ["codex", "exec", prompt]
+    raise ValueError(f"Runner {runner!r} does not execute a local CLI command.")
 
 
 def dispatch_agent(
@@ -296,50 +312,210 @@ def dispatch_agent(
         "FMHA_DEDUP_KEY": dedup_key,
         "FMHA_AFFECTED_BACKENDS": changed,
     }
-    cmd_map = {
-        "devin-cli": ["devin", "--permission-mode", "dangerous", "-p", prompt],
-        "claude-cli": ["claude", "-p", prompt],
-        "codex-cli": ["codex", "exec", prompt],
-    }
-    if runner == "command":
-        if not agent_cmd:
-            raise RuntimeError("--agent-cmd is required when --runner=command.")
-        cmd = shlex.split(agent_cmd)
-    else:
-        cmd = cmd_map[runner]
-
+    cmd = build_runner_command(runner, prompt=prompt, prompt_path=prompt_path, agent_cmd=agent_cmd)
     proc = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Agent runner '{runner}' exited with status {proc.returncode}.")
     return {"runner": runner, "status": "completed", "dedup_key": dedup_key}
 
 
-def _load_state(path: Path | None) -> list[str]:
+def _load_state(path: Path | None) -> dict[str, Any]:
     if path is None or not path.is_file():
-        return []
+        return {"last_seen_sha": None, "dispatched_keys": []}
     try:
-        return list(json.loads(path.read_text(encoding="utf-8")).get("dispatched_keys", []))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {
+            "last_seen_sha": data.get("last_seen_sha"),
+            "dispatched_keys": list(data.get("dispatched_keys", [])),
+        }
     except Exception:
-        return []
+        return {"last_seen_sha": None, "dispatched_keys": []}
 
 
-def _record_state(path: Path | None, dedup_key: str) -> None:
+def _save_state(path: Path | None, state: dict[str, Any]) -> None:
     if path is None:
         return
-    keys = _load_state(path)
-    if dedup_key not in keys:
-        keys.append(dedup_key)
+    payload = {
+        "last_seen_sha": state.get("last_seen_sha"),
+        "dispatched_keys": list(state.get("dispatched_keys", []))[-200:],
+    }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"dispatched_keys": keys[-200:]}, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_git(repo_root: Path, args: list[str]) -> str:
+    proc = subprocess.run(
+        ["git", *args], cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def run_once(
+    repo_root: Path,
+    *,
+    base_ref: str,
+    head_ref: str,
+    runner: str,
+    work_dir: Path,
+    state_file: Path | None = None,
+    perf_tables_dir: Path | None = None,
+    sm_versions: list[int] | None = None,
+    agent_cmd: str | None = None,
+    devin_api_url: str = DEVIN_API_DEFAULT_URL,
+    github_mention: str | None = None,
+    repo_url: str | None = None,
+    source_ref: str | None = None,
+    force: bool = False,
+) -> tuple[int, dict[str, Any] | None]:
+    manifest = detect_changes(
+        repo_root,
+        base_ref=base_ref,
+        head_ref=head_ref,
+        perf_tables_dir=perf_tables_dir,
+        sm_versions=sm_versions,
+    )
+    if not manifest["needs_update"]:
+        sys.stdout.write("[OK] No FMHA backend updates requiring perf-table sync detected.\n")
+        return 0, None
+
+    dedup_key = compute_dedup_key(manifest)
+    state = _load_state(state_file)
+    if not force and dedup_key in state["dispatched_keys"]:
+        sys.stdout.write(f"[SKIP] FMHA update {dedup_key} already dispatched.\n")
+        return 0, None
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = work_dir / "change_manifest.json"
+    plan_path = work_dir / "benchmark_plan.json"
+    prompt_path = work_dir / "agent_prompt.md"
+
+    tables_dir = perf_tables_dir or (repo_root / PERF_TABLES_REL_DIR)
+    plan = build_benchmark_plan(
+        manifest, tables_dir, extract_fmha_catalog(repo_root), sm_versions=sm_versions
+    )
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+    prompt = build_agent_prompt(
+        manifest,
+        manifest_path=manifest_path,
+        benchmark_plan_path=plan_path,
+        repo_url=repo_url,
+        source_ref=source_ref,
+    )
+    prompt_path.write_text(prompt, encoding="utf-8")
+
+    result = dispatch_agent(
+        runner,
+        repo_root=repo_root,
+        prompt=prompt,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        benchmark_plan_path=plan_path,
+        prompt_path=prompt_path,
+        dedup_key=dedup_key,
+        agent_cmd=agent_cmd,
+        devin_api_url=devin_api_url,
+        github_mention=github_mention,
+    )
+    if runner != "dry-run":
+        if dedup_key not in state["dispatched_keys"]:
+            state["dispatched_keys"].append(dedup_key)
+        _save_state(state_file, state)
+
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    return (2 if runner == "dry-run" else 0), result
+
+
+def watch_poll_once(
+    repo_root: Path,
+    *,
+    remote: str,
+    branch: str,
+    runner: str,
+    work_dir: Path,
+    state_file: Path,
+    perf_tables_dir: Path | None = None,
+    sm_versions: list[int] | None = None,
+    agent_cmd: str | None = None,
+    devin_api_url: str = DEVIN_API_DEFAULT_URL,
+    github_mention: str | None = None,
+    repo_url: str | None = None,
+    sync_checkout: bool = False,
+    initial_base: str | None = None,
+    force: bool = False,
+) -> str:
+    """Fetch ``<remote>/<branch>``, detect new FMHA updates, and dispatch locally."""
+    _run_git(repo_root, ["fetch", "--quiet", remote, branch])
+    tip_sha = _run_git(repo_root, ["rev-parse", f"{remote}/{branch}"])
+    state = _load_state(state_file)
+    last_sha = state.get("last_seen_sha") or initial_base
+
+    if last_sha is None:
+        state["last_seen_sha"] = tip_sha
+        _save_state(state_file, state)
+        sys.stdout.write(f"[WATCH] Initialized baseline at {remote}/{branch} ({tip_sha[:12]}).\n")
+        return "initialized"
+
+    if last_sha == tip_sha:
+        return "up_to_date"
+
+    if sync_checkout:
+        _run_git(repo_root, ["checkout", "--detach", tip_sha])
+
+    rc, result = run_once(
+        repo_root,
+        base_ref=last_sha,
+        head_ref=tip_sha,
+        runner=runner,
+        work_dir=work_dir,
+        state_file=state_file,
+        perf_tables_dir=perf_tables_dir,
+        sm_versions=sm_versions,
+        agent_cmd=agent_cmd,
+        devin_api_url=devin_api_url,
+        github_mention=github_mention,
+        repo_url=repo_url,
+        source_ref=f"{remote}/{branch}@{tip_sha[:12]}",
+        force=force,
+    )
+    state = _load_state(state_file)
+    state["last_seen_sha"] = tip_sha
+    _save_state(state_file, state)
+    return "dispatched" if result is not None and rc in (0, 2) else "advanced_no_change"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Detect FMHA backend changes and trigger an updater agent."
+        description="Detect FMHA backend changes and trigger an updater agent (one-shot or --watch)."
     )
     parser.add_argument("--repo-root", type=Path, default=None)
-    parser.add_argument("--base", type=str, required=True, help="Git base ref/SHA.")
+    parser.add_argument(
+        "--base", type=str, default=None, help="Git base ref/SHA (required unless --watch)."
+    )
     parser.add_argument("--head", type=str, default="HEAD", help="Git head ref/SHA.")
+    parser.add_argument(
+        "--watch", action="store_true", help="Continuously poll git remote for new commits."
+    )
+    parser.add_argument(
+        "--once", action="store_true", help="With --watch, execute a single poll pass and exit."
+    )
+    parser.add_argument(
+        "--remote", type=str, default="origin", help="Git remote to fetch in --watch mode."
+    )
+    parser.add_argument(
+        "--branch", type=str, default="main", help="Git branch to watch in --watch mode."
+    )
+    parser.add_argument(
+        "--interval", type=int, default=300, help="Polling interval in seconds for --watch."
+    )
+    parser.add_argument(
+        "--sync-checkout",
+        action="store_true",
+        help="In --watch mode, detach-checkout the fetched tip in --repo-root before launching the agent.",
+    )
     parser.add_argument("--perf-tables-dir", type=Path, default=None)
     parser.add_argument("--sm-versions", type=str, default=None)
     parser.add_argument("--work-dir", type=Path, default=None)
@@ -354,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = find_repo_root(args.repo_root)
+    work_dir = args.work_dir or (repo_root / ".fmha_sync_artifacts")
     sm_list = (
         [
             int(t.strip().lower().removeprefix("sm"))
@@ -363,62 +540,59 @@ def main(argv: list[str] | None = None) -> int:
         if args.sm_versions
         else None
     )
-    manifest = detect_changes(
+
+    if args.watch:
+        state_file = args.state_file or (work_dir / "watch_state.json")
+        try:
+            while True:
+                try:
+                    watch_poll_once(
+                        repo_root,
+                        remote=args.remote,
+                        branch=args.branch,
+                        runner=args.runner,
+                        work_dir=work_dir,
+                        state_file=state_file,
+                        perf_tables_dir=args.perf_tables_dir,
+                        sm_versions=sm_list,
+                        agent_cmd=args.agent_cmd,
+                        devin_api_url=args.devin_api_url,
+                        github_mention=args.github_mention,
+                        repo_url=args.repo_url,
+                        sync_checkout=args.sync_checkout,
+                        initial_base=args.base,
+                        force=args.force,
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[WATCH][ERROR] {exc}\n")
+                    if args.once:
+                        return 1
+                if args.once:
+                    return 0
+                time.sleep(max(1, args.interval))
+        except KeyboardInterrupt:
+            return 0
+
+    if not args.base:
+        parser.error("--base is required unless --watch is specified.")
+
+    rc, _ = run_once(
         repo_root,
         base_ref=args.base,
         head_ref=args.head,
+        runner=args.runner,
+        work_dir=work_dir,
+        state_file=args.state_file,
         perf_tables_dir=args.perf_tables_dir,
         sm_versions=sm_list,
-    )
-    if not manifest["needs_update"]:
-        sys.stdout.write("[OK] No FMHA backend updates requiring perf-table sync detected.\n")
-        return 0
-
-    dedup_key = compute_dedup_key(manifest)
-    if not args.force and dedup_key in _load_state(args.state_file):
-        sys.stdout.write(f"[SKIP] FMHA update {dedup_key} already dispatched.\n")
-        return 0
-
-    work_dir = args.work_dir or (repo_root / ".fmha_sync_artifacts")
-    work_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = work_dir / "change_manifest.json"
-    plan_path = work_dir / "benchmark_plan.json"
-    prompt_path = work_dir / "agent_prompt.md"
-
-    tables_dir = args.perf_tables_dir or (repo_root / PERF_TABLES_REL_DIR)
-    plan = build_benchmark_plan(
-        manifest, tables_dir, extract_fmha_catalog(repo_root), sm_versions=sm_list
-    )
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-
-    prompt = build_agent_prompt(
-        manifest,
-        manifest_path=manifest_path,
-        benchmark_plan_path=plan_path,
-        repo_url=args.repo_url,
-        source_ref=args.source_ref,
-    )
-    prompt_path.write_text(prompt, encoding="utf-8")
-
-    result = dispatch_agent(
-        args.runner,
-        repo_root=repo_root,
-        prompt=prompt,
-        manifest=manifest,
-        manifest_path=manifest_path,
-        benchmark_plan_path=plan_path,
-        prompt_path=prompt_path,
-        dedup_key=dedup_key,
         agent_cmd=args.agent_cmd,
         devin_api_url=args.devin_api_url,
         github_mention=args.github_mention,
+        repo_url=args.repo_url,
+        source_ref=args.source_ref,
+        force=args.force,
     )
-    if args.runner != "dry-run":
-        _record_state(args.state_file, dedup_key)
-
-    sys.stdout.write(json.dumps(result, indent=2) + "\n")
-    return 2 if args.runner == "dry-run" else 0
+    return rc
 
 
 if __name__ == "__main__":

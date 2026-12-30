@@ -20,6 +20,18 @@ after FMHA backend or dependency updates (or when onboarding a new `@fmha_lib` b
 3. **Hysteresis gating**: Keep `--min-rel-delta 0.03 --min-sigma 2.0` for incremental updates
    (use `0.0` only when generating brand-new tables for a new backend or new SM).
 
+## Automatic Local Watch Mode (No Repo Secrets Required)
+
+Run on a workstation with local GPU/Slurm access using a dedicated git worktree:
+```bash
+python3 scripts/fmha_selection/trigger_perf_table_update.py \
+  --repo-root /path/to/dedicated-fmha-sync-worktree \
+  --watch --remote origin --branch main --interval 300 \
+  --sync-checkout --runner devin-cli
+```
+Each poll fetches `origin/main`, skips non-functional edits, and invokes local `devin`
+(`--permission-mode autonomous --prompt-file ... -p`) only when FMHA backends change.
+
 ## Workflow
 
 ### 1. Detect Changes & Build Benchmark Plan

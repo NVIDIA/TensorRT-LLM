@@ -20,7 +20,6 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 import pytest
 
@@ -538,12 +537,127 @@ def test_trigger_perf_table_update_dispatch_dedup_and_devin_api(tmp_path: Path) 
     assert trigger_perf_table_update.main(cmd_args) == 0
     assert not marker.exists()
 
-    fake_resp = mock.MagicMock()
-    fake_resp.__enter__.return_value.read.return_value = b'{"session_id": "sess_123"}'
-    with mock.patch("urllib.request.urlopen", return_value=fake_resp) as m_open:
-        out = trigger_perf_table_update.dispatch_devin_api("sync", api_key="tok", title="Sync")
-    assert out["session_id"] == "sess_123"
-    assert m_open.call_args[0][0].get_header("Authorization") == "Bearer tok"
+    cmd = trigger_perf_table_update.build_runner_command(
+        "devin-cli", prompt="sync", prompt_path=work_dir / "agent_prompt.md"
+    )
+    assert cmd == [
+        "devin",
+        "--permission-mode",
+        "autonomous",
+        "--prompt-file",
+        str(work_dir / "agent_prompt.md"),
+        "-p",
+    ]
+
+
+def test_trigger_watch_mode_polls_remote_and_retries_on_failure(tmp_path: Path) -> None:
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+    seed = _init_mini_repo(tmp_path)
+    subprocess.run(["git", "branch", "-M", "main"], cwd=seed, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=seed, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=seed, check=True)
+
+    watch_repo = tmp_path / "watch_checkout"
+    subprocess.run(["git", "clone", "-b", "main", "-q", str(bare), str(watch_repo)], check=True)
+
+    work_dir = tmp_path / "watch_artifacts"
+    state_file = work_dir / "watch_state.json"
+    invoked = tmp_path / "watch_invoked.txt"
+    agent_ok = tmp_path / "agent_ok.py"
+    agent_ok.write_text(
+        f"import os, pathlib\npathlib.Path({str(invoked)!r}).write_text(os.environ['FMHA_AFFECTED_BACKENDS'])\n",
+        encoding="utf-8",
+    )
+
+    # 1. Initial poll sets baseline without dispatching.
+    assert (
+        trigger_perf_table_update.main(
+            [
+                "--repo-root",
+                str(watch_repo),
+                "--watch",
+                "--once",
+                "--remote",
+                "origin",
+                "--branch",
+                "main",
+                "--work-dir",
+                str(work_dir),
+                "--state-file",
+                str(state_file),
+                "--runner",
+                "command",
+                "--agent-cmd",
+                f"{sys.executable} {agent_ok}",
+            ]
+        )
+        == 0
+    )
+    assert not invoked.exists()
+
+    # 2. Non-FMHA push advances state without dispatching.
+    (seed / "README.md").write_text("docs\n", encoding="utf-8")
+    _commit(seed, "docs")
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=seed, check=True)
+    assert (
+        trigger_perf_table_update.watch_poll_once(
+            watch_repo,
+            remote="origin",
+            branch="main",
+            runner="command",
+            work_dir=work_dir,
+            state_file=state_file,
+            agent_cmd=f"{sys.executable} {agent_ok}",
+        )
+        == "advanced_no_change"
+    )
+    assert not invoked.exists()
+
+    # 3. FMHA perf push: failed runner must NOT advance last_seen_sha so next poll retries.
+    cute = seed / "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py"
+    cute.write_text(
+        cute.read_text(encoding="utf-8").replace("return 1", "return 77"), encoding="utf-8"
+    )
+    _commit(seed, "optimize cute_dsl_mla")
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=seed, check=True)
+
+    with pytest.raises(RuntimeError, match="exited with status 1"):
+        trigger_perf_table_update.watch_poll_once(
+            watch_repo,
+            remote="origin",
+            branch="main",
+            runner="command",
+            work_dir=work_dir,
+            state_file=state_file,
+            agent_cmd=f"{sys.executable} -c 'import sys; sys.exit(1)'",
+        )
+
+    # 4. Retry succeeds, syncs checkout, dispatches runner, and advances state.
+    status = trigger_perf_table_update.watch_poll_once(
+        watch_repo,
+        remote="origin",
+        branch="main",
+        runner="command",
+        work_dir=work_dir,
+        state_file=state_file,
+        agent_cmd=f"{sys.executable} {agent_ok}",
+        sync_checkout=True,
+    )
+    assert status == "dispatched"
+    assert invoked.read_text(encoding="utf-8") == "cute_dsl_mla"
+    assert (
+        trigger_perf_table_update.watch_poll_once(
+            watch_repo,
+            remote="origin",
+            branch="main",
+            runner="command",
+            work_dir=work_dir,
+            state_file=state_file,
+            agent_cmd=f"{sys.executable} {agent_ok}",
+        )
+        == "up_to_date"
+    )
 
 
 def test_workflow_and_skill_reference_valid_scripts() -> None:

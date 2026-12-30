@@ -251,14 +251,16 @@ def _is_non_functional_py_diff(git_diff: str) -> bool:
 
 
 def _classify_python_file_diff(
-    source_path: Path, git_diff: str
+    source_path: Path, git_diff: str, *, source_text: str | None = None
 ) -> tuple[str, list[str], list[str]]:
     if _is_non_functional_py_diff(git_diff):
         return "non_functional", [], []
-    if not source_path.is_file():
-        return "removed_backend", [], ["context", "generation"]
+    if source_text is None:
+        if not source_path.is_file():
+            return "removed_backend", [], ["context", "generation"]
+        source_text = source_path.read_text(encoding="utf-8")
     try:
-        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        tree = ast.parse(source_text, filename=str(source_path))
     except SyntaxError:
         return "potential_perf_change", [], ["context", "generation"]
 
@@ -649,7 +651,13 @@ def detect_changes(
                         needs_benchmark=True,
                     )
             else:
-                cls, syms, phases = _classify_python_file_diff(repo_root / rel_path, diff_text)
+                try:
+                    head_source = _run_git(repo_root, ["show", f"{head_ref}:{rel_path}"])
+                except RuntimeError:
+                    head_source = None
+                cls, syms, phases = _classify_python_file_diff(
+                    repo_root / rel_path, diff_text, source_text=head_source
+                )
                 if cls != "non_functional":
                     for lib in libs_in_file:
                         _record(

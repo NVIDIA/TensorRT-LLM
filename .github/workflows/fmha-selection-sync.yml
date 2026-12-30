@@ -59,10 +59,6 @@ on:
         description: "Git head ref/SHA"
         required: false
         default: "HEAD"
-      runner:
-        description: "Agent runner override (auto, dry-run, devin-api, github-issue)"
-        required: false
-        default: "auto"
       sm_versions:
         description: "Optional comma-separated SM versions (e.g. 100,103,107)"
         required: false
@@ -169,13 +165,18 @@ jobs:
             const fs = require("fs");
             const marker = "<!-- fmha-selection-sync-advisory -->";
             const summary = fs.readFileSync(".fmha_sync_artifacts/triage_summary.md", "utf8");
+            const baseRef = "${{ needs.detect-and-validate.outputs.base_ref }}";
+            const headRef = "${{ needs.detect-and-validate.outputs.head_ref }}";
             const body = [
               marker,
               summary.trim(),
               "",
-              "> After merge to `main`, `FMHA Kernel Selection Sync` will automatically dispatch",
-              "> the updater agent (`.devin/skills/fmha-perf-table-updater/SKILL.md`) to re-benchmark",
-              "> ONLY affected backend(s) and open a perf-table sync PR.",
+              "> After merge to `main`, any local watcher (`trigger_perf_table_update.py --watch --runner devin-cli`)",
+              "> will automatically re-benchmark ONLY affected backend(s) and open a perf-table sync PR.",
+              "> To trigger manually right now:",
+              "> ```bash",
+              `> python3 scripts/fmha_selection/trigger_perf_table_update.py --base ${baseRef} --head ${headRef} --runner devin-cli`,
+              "> ```",
             ].join("\n");
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
@@ -186,42 +187,3 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
-
-  dispatch-agent:
-    needs: detect-and-validate
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.detect-and-validate.outputs.needs_update == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Dispatch FMHA perf-table updater agent
-        env:
-          DEVIN_API_KEY: ${{ secrets.DEVIN_API_KEY }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          RUNNER="${{ inputs.runner || vars.FMHA_SYNC_RUNNER || 'auto' }}"
-          if [ "$RUNNER" = "auto" ]; then
-            RUNNER=$([ -n "${DEVIN_API_KEY:-}" ] && echo "devin-api" || echo "github-issue")
-          fi
-          ARGS=(
-            --repo-root .
-            --base "${{ needs.detect-and-validate.outputs.base_ref }}"
-            --head "${{ needs.detect-and-validate.outputs.head_ref }}"
-            --work-dir .fmha_sync_artifacts
-            --runner "$RUNNER"
-            --repo-url "${{ github.server_url }}/${{ github.repository }}"
-            --source-ref "${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
-          )
-          SM_LIST="${{ inputs.sm_versions || vars.FMHA_SYNC_SM_VERSIONS }}"
-          [ -n "$SM_LIST" ] && ARGS+=(--sm-versions "$SM_LIST")
-          python3 scripts/fmha_selection/trigger_perf_table_update.py "${ARGS[@]}" || [ $? -eq 2 ]
