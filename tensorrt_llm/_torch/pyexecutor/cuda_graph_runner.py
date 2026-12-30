@@ -1510,7 +1510,8 @@ class CUDAGraphRunner:
         with self._nccl_graph_comms.prepare():
             return self._capture(key, forward_fn, initial_inputs,
                                  enable_spec_decode, postprocess_fn,
-                                 capture_scope, record_tensor_ptrs, allow_steady)
+                                 capture_scope, record_tensor_ptrs,
+                                 allow_steady)
 
     def _capture(
         self,
@@ -2700,9 +2701,9 @@ class CUDAGraphRunner:
         }
         for device in devices:
             torch.cuda.synchronize(device)
+        self._nccl_graph_comms.synchronize()
         if (steady := getattr(self, "steady_graphs", None)) is not None:
             steady.clear()
-        self._nccl_graph_comms.synchronize()
         self._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             self._nccl_graph_comms.reset(graph)

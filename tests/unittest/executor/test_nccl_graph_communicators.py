@@ -269,17 +269,25 @@ def _runner_methods(
     return namespace[class_name]
 
 
-@pytest.mark.parametrize("class_name", ["CUDAGraphRunner", "EncoderCUDAGraphRunner"])
-def test_capture_prepares_before_delegating(runtime: SimpleNamespace, class_name: str) -> None:
+@pytest.mark.parametrize(
+    "class_name,allow_steady",
+    [("CUDAGraphRunner", False), ("CUDAGraphRunner", True), ("EncoderCUDAGraphRunner", None)],
+)
+def test_capture_prepares_before_delegating(
+    runtime: SimpleNamespace, class_name: str, allow_steady: bool | None
+) -> None:
     runner = _runner_methods(runtime, class_name)()
     runner._nccl_graph_comms = runtime.owner
 
     def capture(*args: Any) -> int:
         assert runtime.stack == [("warmup", 7)]
+        if allow_steady is not None:
+            assert args[-1] is allow_steady
         return 42
 
     runner._capture = capture
-    assert runner.capture("key", None, {}) == 42
+    kwargs = {} if allow_steady is None else {"allow_steady": allow_steady}
+    assert runner.capture("key", None, {}, **kwargs) == 42
     assert runtime.stack == []
 
 
@@ -420,11 +428,12 @@ def test_actual_capture_body_attaches_graph_lease(
     assert lease() is None
 
 
+@pytest.mark.parametrize("class_name", ["CUDAGraphRunner", "EncoderCUDAGraphRunner"])
 @pytest.mark.parametrize("failure", [None, "sync", "reset"])
 def test_clear_drains_then_resets_then_retires(
-    runtime: SimpleNamespace, failure: str | None
+    runtime: SimpleNamespace, failure: str | None, class_name: str
 ) -> None:
-    runner = _runner_methods(runtime, "EncoderCUDAGraphRunner")()
+    runner = _runner_methods(runtime, class_name)()
     runner._nccl_graph_comms = runtime.owner
 
     def reset() -> None:
@@ -440,6 +449,17 @@ def test_clear_drains_then_resets_then_retires(
     runner.graphs = {"key": graph}
     runner.graph_outputs = {}
     runner.graph_metadata = {}
+    if class_name == "CUDAGraphRunner":
+        runner._close_multistep_chain = lambda: None
+        runner._drop_retired_block_offset_copies = lambda _: None
+        runner.steady_graphs = SimpleNamespace(
+            clear=lambda: runtime.events.append(("steady_clear",))
+        )
+        runner.forward_scratch_buffers = SimpleNamespace(clear_all=lambda: None)
+        runner._hostfunc_graph_keys = set()
+        runner._step_input_prologue_keys = {}
+        runner._prologue_copiers = {}
+        runner.reset_padding_dummies = lambda: None
     if failure == "sync":
 
         def fail_sync(device: int) -> None:
@@ -454,13 +474,16 @@ def test_clear_drains_then_resets_then_retires(
         assert not any(event[0] == "retire" for event in runtime.events)
     else:
         runner.clear()
-        assert runtime.events == [
-            ("sync", 0),
+        expected = [("sync", 0)]
+        if class_name == "CUDAGraphRunner":
+            expected += [("steady_clear",)]
+        expected += [
             ("reset",),
             ("pool",),
             ("retire", 7),
             ("empty_cache",),
         ]
+        assert runtime.events == expected
         assert not hasattr(graph, "_nccl_communicator_lease")
 
 
