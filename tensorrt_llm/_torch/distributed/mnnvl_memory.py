@@ -823,6 +823,15 @@ class MnnvlMemory:
             return
         cls.allocated_map.pop(ptr)
         if record.state is _MnnvlAllocationState.MAPPED:
+            # VMM unmap does not wait for streams. The finalizer can run on a
+            # thread whose current device differs from the allocation device.
+            try:
+                torch.cuda.synchronize(MnnvlMemory.dev_id)
+            except RuntimeError:
+                cls.allocated_map[ptr] = record
+                if sys.is_finalizing():
+                    return
+                raise
             cls._unmap_and_release_handles(record)
         cls.address_refcnt[record.start_address] -= 1
 
