@@ -98,6 +98,62 @@ def test_adapter_declines_without_attached_weights_or_out_of_domain() -> None:
     assert three_kernel_routed.hop_route_head(moe, None, residual, norm, router_w) is None
 
 
+def test_weights_load_attaches_only_owners_with_fc31_scale_c(monkeypatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tp8 import (
+        weights as target_weights,
+    )
+
+    monkeypatch.setenv(family_tkr.ENV, "1")
+
+    class _Owner:
+        def __init__(self, has_scale_c: bool) -> None:
+            self.fc31_alpha = object()
+            if has_scale_c:
+                self.fc31_scale_c = object()
+            self.loaded = 0
+
+        def load_weights(self, shard_weights):
+            self.loaded += 1
+            return shard_weights
+
+    cutlass_owner = _Owner(has_scale_c=False)
+    trtllm_gen_owner = _Owner(has_scale_c=True)
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(mapping=SimpleNamespace(moe_tp_rank=3, moe_tp_size=8)),
+        model=SimpleNamespace(
+            layers=[
+                SimpleNamespace(
+                    mlp=SimpleNamespace(experts=SimpleNamespace(backend=cutlass_owner))
+                ),
+                SimpleNamespace(
+                    mlp=SimpleNamespace(experts=SimpleNamespace(backend=trtllm_gen_owner))
+                ),
+            ]
+        ),
+    )
+
+    attached = []
+    monkeypatch.setattr(
+        family_tkr,
+        "attach_routed_weights",
+        lambda owner, shard, rank, size: attached.append((owner, shard, rank, size)),
+    )
+
+    def _fake_load(mdl, _ckpt):
+        for idx, layer in enumerate(mdl.model.layers):
+            layer.mlp.experts.backend.load_weights([{"layer": idx}])
+
+    monkeypatch.setattr(target_weights.GlmMoeDsaForCausalLM, "load_weights", _fake_load)
+
+    target_weights.load(model, {"dummy": True})
+
+    assert cutlass_owner.loaded == 1
+    assert trtllm_gen_owner.loaded == 1
+    assert attached == [(trtllm_gen_owner, {"layer": 1}, 3, 8)]
+    assert "load_weights" not in cutlass_owner.__dict__
+    assert "load_weights" not in trtllm_gen_owner.__dict__
+
+
 def test_hop_route_cluster_wait_avoids_acquire_qualified_spin() -> None:
     # MV2-EXCEPTION(unit-test): PTX synchronization contract for peer-completed cluster barriers;
     # current hardware does not reorder payload against complete-tx so runtime tests cannot detect
