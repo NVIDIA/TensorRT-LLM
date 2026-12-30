@@ -769,14 +769,11 @@ class GenerationResultBase:
 
             if not isinstance(response.res, PostprocWorker.SequenceOutputs):
                 target_output.request_perf_metrics = response.request_perf_metrics
-            if not target_output.disaggregated_params:
-                disaggregated_params = response.disaggregated_params
-
-                # Generation only response has no disaggregated_params attached
-                if not disaggregated_params:
-                    disaggregated_params = self.disaggregated_params
-
-                target_output.disaggregated_params = disaggregated_params
+            returned_params = (response.disaggregated_params
+                               or target_output.disaggregated_params)
+            if returned_params is not None:
+                self._disaggregated_params = returned_params
+            target_output.disaggregated_params = self.disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -887,6 +884,16 @@ class GenerationResultBase:
                     or getattr(existing_disagg_params, "prompt_embeds", None),
                 )
 
+            if (mm_embedding_handles :=
+                    getattr(response_result, "mm_embedding_handles",
+                            None)) is not None:
+                params = self._disaggregated_params or DisaggregatedParams()
+                self._disaggregated_params = dataclasses.replace(
+                    params,
+                    multimodal_hashes=getattr(self, "_multimodal_hashes", None)
+                    or params.multimodal_hashes,
+                    multimodal_embedding_handles=mm_embedding_handles)
+
             finish_reasons = response_result.finish_reasons
             # output_token_ids = (beams, tokens). Read the attribute once: on
             # the C++-backed result every access converts the whole
@@ -951,17 +958,6 @@ class GenerationResultBase:
                     context_logits :=
                     response_result.context_logits) is not None:
                 self._context_logits = context_logits
-
-            if (mm_embedding_handles :=
-                    getattr(response_result, "mm_embedding_handles",
-                            None)) is not None:
-                if self._disaggregated_params is not None:
-                    self._disaggregated_params.multimodal_embedding_handles = mm_embedding_handles
-                    self._disaggregated_params.multimodal_hashes = self._multimodal_hashes
-                else:
-                    self._disaggregated_params = DisaggregatedParams(
-                        multimodal_embedding_handles=mm_embedding_handles,
-                        multimodal_hashes=self._multimodal_hashes)
 
             # Handle mrope handles for both:
             # 1. Regular mm_embedding case (disaggregated_params was just created/updated above)
@@ -1524,20 +1520,19 @@ class GenerationResult(GenerationResultBase):
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
         self._postproc_terminal_published: Optional[threading.Event] = None
 
-        mm_input = getattr(
-            getattr(generation_request, "multimodal_params", None),
-            "multimodal_input", None)
-        self._multimodal_hashes = getattr(mm_input, "multimodal_hashes", None)
-        mm_positions = getattr(mm_input, "multimodal_positions", None)
-        mm_lengths = getattr(mm_input, "multimodal_lengths", None)
-        if (self._disaggregated_params is not None
-                and self._disaggregated_params.request_type == "context_only"
-                and mm_positions is not None):
+        params = getattr(generation_request, "multimodal_params", None)
+        mm_input = getattr(params, "multimodal_input", None)
+        self._multimodal_hashes = [
+            list(digest) for digest in mm_input.multimodal_hashes
+        ] if mm_input else None
+        if (disaggregated_params is not None
+                and disaggregated_params.request_type == "context_only"
+                and mm_input is not None):
             # Seed before postprocessing workers receive the request metadata.
             self._disaggregated_params = dataclasses.replace(
-                self._disaggregated_params,
-                multimodal_positions=list(mm_positions),
-                multimodal_lengths=list(mm_lengths),
+                disaggregated_params,
+                multimodal_positions=list(mm_input.multimodal_positions),
+                multimodal_lengths=list(mm_input.multimodal_lengths),
             )
 
     @property

@@ -337,21 +337,25 @@ l0_a100:
   # Post-merge real-scheduler smoke for the gen-only benchmark insufficient-KV fail-fast;
   # the CPU tests under unittest/_torch/disaggregation guard the error chain pre-merge.
   - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
+  - unittest/_torch/modeling/test_modeling_bert.py
   - unittest/_torch/modeling/test_modeling_nemotron_h.py
   # MTP prompt_embeds paths with their own engines; marked post_merge, so the
   # pre-merge test_llm_prompt_embeds.py entry leaves them out.
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_disaggregated_handoff
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_lookahead_row_chunk_replays_prefill_graph
+  - unittest/_torch/modeling/test_modeling_gpt_oss.py
   - unittest/_torch/modeling/test_modeling_qwen.py
   - unittest/_torch/modeling/test_modeling_qwen2_process_reward.py
   - unittest/_torch/modeling/test_modeling_qwen2_reward.py
   - unittest/_torch/modeling/test_modeling_qwen3_moe.py
   - unittest/_torch/modeling/test_modeling_qwen3_next.py
   - unittest/_torch/modeling/test_modeling_qwen3_text_embedding.py
+  - unittest/_torch/modeling/test_modeling_qwen3_text_reranking.py
   - unittest/_torch/modeling/test_modeling_step3p7_forward.py
   - unittest/_torch/modeling/test_modeling_t5.py
   - unittest/_torch/visual_gen/test_qwen_image_pipeline.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
+  - unittest/_torch/modeling/test_modeling_mixtral.py
 - condition:
     ranges:
       system_gpu_count:

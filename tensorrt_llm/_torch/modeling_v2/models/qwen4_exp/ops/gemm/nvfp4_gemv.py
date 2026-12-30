@@ -871,7 +871,17 @@ class Nvfp4SplitGemvConv1d(OpWrapper):
     def reference(self, *args, **kwargs):
         raise NotImplementedError("the test builds the fp32 reference from the dequantized weight")
 
-    def is_valid(self, x, w, **kwargs) -> None:
+    def is_valid(
+        self,
+        x,
+        w,
+        conv_state,
+        conv_weight,
+        conv_state_indices,
+        conv_dim,
+        pad_slot_id,
+        **kwargs,
+    ) -> None:
         assert x.float().abs().amax().item() <= 65504.0, (
             "an activation beyond f16's range saturates at 65504 in the kernel"
         )
