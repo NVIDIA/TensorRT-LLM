@@ -113,7 +113,7 @@ def _case_counts(
         from cbts.blocks import YAMLIndex, block_matches_stage, parse_stages
 
         stages = parse_stages(
-            root / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+            root / "jenkins/config/test_stage_configs.json", include_post_merge=True
         )
         index = YAMLIndex.load(root / "tests/integration/test_lists/test-db")
         by_stem: dict[str, list] = {}

@@ -19,7 +19,7 @@ Replays CBTS over historical commits and writes per-PR artifacts (summary
 be inspected without firing real CI.
 
 Each commit is replayed with its own snapshot of
-`tests/integration/test_lists/test-db/` and `jenkins/scripts/test_stage_configs.json`
+`tests/integration/test_lists/test-db/` and `jenkins/config/test_stage_configs.json`
 (extracted via `git show`), so the result reflects what CBTS would have
 decided at the time the PR landed.
 
@@ -86,7 +86,7 @@ CBTS_OUTER_DIR = THIS_FILE.parents[2]
 DEFAULT_REPO_ROOT = THIS_FILE.parents[5]  # repo root
 
 TEST_DB_REL = "tests/integration/test_lists/test-db"
-STAGE_CONFIG_REL = "jenkins/scripts/test_stage_configs.json"
+STAGE_CONFIG_REL = "jenkins/config/test_stage_configs.json"
 # Snapshots older than the JSON stage-config migration define stages in this Groovy file.
 LEGACY_GROOVY_REL = "jenkins/L0_Test.groovy"
 

@@ -1,6 +1,6 @@
 """Lookup Jenkins stage names for integration tests and vice versa.
 
-This helper reads ``jenkins/scripts/test_stage_configs.json`` -- the single
+This helper reads ``jenkins/config/test_stage_configs.json`` -- the single
 source of truth for sharded L0 test stage families, also consumed by
 ``jenkins/L0_Test.groovy`` (via ``loadStageConfigSpecs`` /
 ``buildStageConfigsFromSpecs``) -- and the YAML files under
@@ -19,7 +19,7 @@ Example usage::
        DGX_A100-PyTorch-Post-Merge-1
 
 Stage names passed to ``--stages`` must exactly match a stage name generated
-from ``jenkins/scripts/test_stage_configs.json``. Unrecognized names, and
+from ``jenkins/config/test_stage_configs.json``. Unrecognized names, and
 known names that map to no tests, are reported on stderr.
 
 For every stage family, the number of generated shards ("<name>-<k>") is
@@ -199,7 +199,7 @@ class StageQuery:
                              yaml_index,
                              durations,
                              stage_durations=None):
-        """Expands jenkins/scripts/test_stage_configs.json.
+        """Expands jenkins/config/test_stage_configs.json.
 
         the single source of truth for sharded L0 test stage families, also
         consumed by jenkins/L0_Test.groovy (via loadStageConfigSpecs /
@@ -385,7 +385,7 @@ def main():
         '--emit-splits',
         action='store_true',
         help=('Print dynamically-sized shard counts for every family in '
-              'jenkins/scripts/test_stage_configs.json as JSON '
+              'jenkins/config/test_stage_configs.json as JSON '
               '({name: k}, only families with an override) on stdout. '
               'Used by jenkins/L0_Test.groovy::computeDynamicSplitCounts so '
               'the split-sizing logic (and its blocks.py dependency) lives '
@@ -398,7 +398,7 @@ def main():
                         help='Path to repository root')
     args = parser.parse_args()
 
-    stage_config = os.path.join(args.repo_root, 'jenkins', 'scripts',
+    stage_config = os.path.join(args.repo_root, 'jenkins', 'config',
                                 'test_stage_configs.json')
     db_dir = os.path.join(args.repo_root, 'tests', 'integration', 'test_lists',
                           'test-db')

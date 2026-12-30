@@ -46,7 +46,7 @@ from cbts.coverage.selection.touch_db import (
 # jenkins/scripts/cbts/cbts/command/coverage/selection/audit.py -> repo root
 _REPO_ROOT = Path(__file__).resolve().parents[7]
 _DEFAULT_TEST_DB = _REPO_ROOT / "tests/integration/test_lists/test-db"
-_DEFAULT_STAGE_CONFIG = _REPO_ROOT / "jenkins/scripts/test_stage_configs.json"
+_DEFAULT_STAGE_CONFIG = _REPO_ROOT / "jenkins/config/test_stage_configs.json"
 
 
 _MAX_RECORDED_SPLITS = 256

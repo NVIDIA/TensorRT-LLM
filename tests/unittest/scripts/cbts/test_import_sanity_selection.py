@@ -375,7 +375,7 @@ def test_cpu_and_gpu_list_edits_cannot_mask_unbounded_import(
         '"CPU-Generic-x86-2": ["cpu", "l0_cpu", 2, 2],\n'
         '"A10-PyTorch-1": ["a10", "l0_a10", 1, 1],\n'
     )
-    stage_config = tmp_path / "jenkins/scripts/test_stage_configs.json"
+    stage_config = tmp_path / "jenkins/config/test_stage_configs.json"
     stage_config.parent.mkdir()
     stage_config.write_text(
         json.dumps(
@@ -504,7 +504,7 @@ def test_bounded_import_command_keeps_package_sanity(
     test_db.mkdir(parents=True)
     (tmp_path / "jenkins").mkdir()
     (tmp_path / "jenkins/L0_Test.groovy").write_text("")
-    stage_config = tmp_path / "jenkins/scripts/test_stage_configs.json"
+    stage_config = tmp_path / "jenkins/config/test_stage_configs.json"
     stage_config.parent.mkdir()
     stage_config.write_text("{}")
     payload = tmp_path / "input.json"

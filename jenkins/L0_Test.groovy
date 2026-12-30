@@ -7853,7 +7853,7 @@ def applyDynamicSplitCounts(specs, testFilter) {
     return specs
 }
 
-// Loads ${LLM_ROOT}/jenkins/scripts/test_stage_configs.json -- the single
+// Loads ${LLM_ROOT}/jenkins/config/test_stage_configs.json -- the single
 // source of truth for every sharded L0 test stage family (x86/SBSA, K8s/Slurm),
 // one entry per family (not per shard). scripts/test_to_stage_mapping.py reads
 // the same file and replicates this expansion in Python, so the two stay in
@@ -7864,8 +7864,8 @@ def loadStageConfigSpecs(pipeline, testFilter) {
     // The top-level pipeline pod runs with skipDefaultCheckout() and never
     // clones the full repo, so fetch just this one file instead of requiring
     // a full checkoutSource() on that pod.
-    trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/test_stage_configs.json", "${LLM_ROOT}/jenkins/scripts")
-    def specText = pipeline.readFile(file: "${LLM_ROOT}/jenkins/scripts/test_stage_configs.json")
+    trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/config/test_stage_configs.json", "${LLM_ROOT}/jenkins/config")
+    def specText = pipeline.readFile(file: "${LLM_ROOT}/jenkins/config/test_stage_configs.json")
     // Only "configs" is loaded here; "disabled_configs" holds stage families
     // that are intentionally turned off (e.g. offline nodes, an open nvbug)
     // and is documentation only -- neither this loader nor
@@ -7934,7 +7934,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // IMPORTANT: Stage Configuration Syntax Requirement
     //
     // The x86/SBSA K8s/Slurm stage families below are driven by
-    // jenkins/scripts/test_stage_configs.json (see loadStageConfigSpecs /
+    // jenkins/config/test_stage_configs.json (see loadStageConfigSpecs /
     // buildStageConfigsFromSpecs). scripts/test_to_stage_mapping.py reads that
     // same JSON file directly -- any change to its schema (name, arch, slurm,
     // platform, testDB, splits, gpuCount, nodeCount, runWithSbatch,
@@ -7944,13 +7944,13 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // agentFlowTestConfigs, the sanity-check configs) are still literal
     // "Stage-Name": ["platform", "yaml_file", splitId, split_count,
     // gpu_count, ...] entries. scripts/test_to_stage_mapping.py only reads
-    // jenkins/scripts/test_stage_configs.json -- it does not parse this
+    // jenkins/config/test_stage_configs.json -- it does not parse this
     // file's source text, so none of these remaining literal maps are
     // covered by that tool. Stages defined only here will not show up in
     // its lookups.
 
     // Loads the single source of truth for every sharded L0 test stage family
-    // (x86/SBSA, K8s/Slurm) from jenkins/scripts/test_stage_configs.json.
+    // (x86/SBSA, K8s/Slurm) from jenkins/config/test_stage_configs.json.
     // scripts/test_to_stage_mapping.py reads the same file directly instead
     // of parsing this Groovy source, so the two never drift out of sync.
     def allTestConfigs = loadStageConfigSpecs(pipeline, testFilter)
