@@ -192,7 +192,6 @@ class ErgoPairBandProjectionKernel:
         n: int,
         ctas: int,
         enable_pdl: bool,
-        ring_budget: int = RING_BUDGET,
     ) -> None:
         assert 0 < rows <= MAX_ROWS and n % 8 == 0 and k % TILE_K == 0 and n >= 8 * ctas
         assert ctas % 2 == 0
@@ -205,7 +204,7 @@ class ErgoPairBandProjectionKernel:
         self.narrow, self.wide, self.narrow_count = bands(n, ctas)
         self.weight_bytes = self.wide * TILE_K * 2
         self.input_bytes = self.half * TILE_K * 2
-        self.stages = min(self.ksteps, ring_budget // (self.weight_bytes + self.input_bytes))
+        self.stages = min(self.ksteps, RING_BUDGET // (self.weight_bytes + self.input_bytes))
         # The MMA reads 128 rows from each weight slot: the last one reads into the row ring after it.
         assert TILE_M * TILE_K * 2 - self.weight_bytes <= self.stages * self.input_bytes
         self.barriers = 2 * self.stages + 1

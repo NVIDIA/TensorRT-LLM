@@ -107,7 +107,6 @@ class ErgoPairHeadKernel:
         n: int,
         ctas: int,
         enable_pdl: bool,
-        ring_budget: int = RING_BUDGET,
     ) -> None:
         assert 0 < rows <= MAX_ROWS and k % TILE_K == 0 and n % PAIR_TILE_M == 0
         assert ctas % 2 == 0
@@ -126,7 +125,7 @@ class ErgoPairHeadKernel:
         self.weight_bytes = TILE_M * TILE_K * 2
         self.tile_bytes = self.box * TILE_K * 2
         self.input_bytes = len(self.tiles) * self.tile_bytes
-        self.stages = min(self.ksteps, ring_budget // (self.weight_bytes + self.input_bytes))
+        self.stages = min(self.ksteps, RING_BUDGET // (self.weight_bytes + self.input_bytes))
         self.barriers = 2 * self.stages + 2
         self.smem_bytes = (
             self.stages * (self.weight_bytes + self.input_bytes)

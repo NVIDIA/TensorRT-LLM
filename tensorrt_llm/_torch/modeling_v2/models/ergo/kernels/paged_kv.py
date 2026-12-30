@@ -6,8 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-from ..ops.residual.ergo_gated_residual import _start_row
-
 
 @triton.jit(do_not_specialize=["nctx", "ctx_tokens"])
 def _append_kernel(
@@ -30,9 +28,7 @@ def _append_kernel(
     D: tl.constexpr,
     PAGE: tl.constexpr,
     TILE: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
 ):
-    _start_row(USE_PDL)
     r, tile = tl.program_id(0), tl.program_id(1)
     if cu is None and descriptors is None:
         start = r * GEN_Q
@@ -158,7 +154,6 @@ def append_kv(
     ctx_q: torch.Tensor | None = None,
     ctx_kv: torch.Tensor | None = None,
     descriptors: torch.Tensor | None = None,
-    enable_pdl: bool = False,
 ) -> None:
     """Append BF16 projections to independent E4M3 K and V pages.
 
@@ -189,8 +184,6 @@ def append_kv(
         dim,
         page_size,
         tile,
-        USE_PDL=enable_pdl,
-        launch_pdl=enable_pdl,
         num_warps=4,
     )
 
