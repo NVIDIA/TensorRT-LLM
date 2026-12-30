@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the GLM-5.2 target's mla_rope_append_paged_kv_assign_q entry.
 
-The op reads paged-KV-cache addressing tensors and cumulative-length
-tensors that the runtime normally derives from a KVCacheManager and a
-TrtllmAttentionMetadata prepared with enable_context_mla_with_cached_kv=True.
+The test uses KVCacheManagerV2 and TrtllmAttentionMetadata to supply page
+addresses and cumulative lengths. It sets enable_context_mla_with_cached_kv=True.
 The test builds that state for real, pre-writes known cached-prefix rows
 into the paged pool, then checks the three kernel effects against a torch
 fp32 reference: GPT-J RoPE of each new context token's q_pe written back
@@ -38,7 +37,7 @@ from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.ops.attention.mla_rope_append_paged_kv_assign_q import (  # noqa: E501
     mla_rope_append_paged_kv_assign_q as op,
 )
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -148,7 +147,7 @@ class _MlaCtxEnv:
         self.latent_size = lora_size + rope_size
         self.pool_dtype = torch.float8_e4m3fn
         self.quant_mode = QUANT_MODE_FP8_KV_CACHE
-        self.kv_cache_manager = KVCacheManager(
+        self.kv_cache_manager = KVCacheManagerV2(
             KvCacheConfig(max_tokens=131072, enable_block_reuse=False),
             CacheType.SELFKONLY,  # MLA latent cache: kv_factor=1, one kv head
             num_layers=1,

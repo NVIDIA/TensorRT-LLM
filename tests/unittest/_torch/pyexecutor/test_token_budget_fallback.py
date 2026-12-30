@@ -18,6 +18,8 @@ test for reading it too early.
 import unittest
 from collections import OrderedDict
 
+import pytest
+
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
@@ -97,6 +99,7 @@ def _make_manager(max_num_tokens, tokens_per_block, enable_chunked_prefill=True)
     return mgr
 
 
+@pytest.mark.post_merge
 def test_replay_prefix_is_included_in_post_allocation_budget():
     req = _FakeRequest(context_current_position=4096, context_chunk_size=904, prompt_len=5000)
     req.py_ced_replay = EncoderReplay(req.py_request_id, 123, 4096, 3968)
@@ -130,6 +133,7 @@ def _forward_tokens(mgr, batch):
     )
 
 
+@pytest.mark.post_merge
 class TestReuseDiscountedChunk(unittest.TestCase):
     """Regression for the defect this trim shipped with.
 
@@ -177,6 +181,7 @@ class TestReuseDiscountedChunk(unittest.TestCase):
         self.assertEqual(mgr._request_forward_tokens(req, is_context=True), 12)
 
 
+@pytest.mark.post_merge
 class TestFitTokenBudget(unittest.TestCase):
     def test_request_forward_tokens(self):
         mgr = _make_manager(max_num_tokens=128, tokens_per_block=16)
@@ -448,6 +453,7 @@ class TestFitTokenBudget(unittest.TestCase):
         self.assertEqual(ctx.context_chunk_size, 16)
 
 
+@pytest.mark.post_merge
 class TestInflightIdsSurviveTrim(unittest.TestCase):
     """The trim must not strand ids in PyExecutor's inflight set.
 
@@ -585,11 +591,13 @@ class TestConnectorSeesTheTrimmedBatch(unittest.TestCase):
         rm = ResourceManager(OrderedDict([(ResourceManagerType.KV_CACHE_MANAGER, object())]))
         rm.prepare_resources(_make_batch())  # must not raise
 
+    @pytest.mark.post_merge
     def test_publishing_is_a_no_op_without_a_connector(self):
         mgr = _make_manager(max_num_tokens=128, tokens_per_block=16)
         mgr.kv_connector_manager = None
         mgr.report_batch_to_connector(_make_batch())  # must not raise
 
+    @pytest.mark.post_merge
     def test_publishing_forwards_the_batch_to_the_connector(self):
         class _FakeConnector:
             def __init__(self):
