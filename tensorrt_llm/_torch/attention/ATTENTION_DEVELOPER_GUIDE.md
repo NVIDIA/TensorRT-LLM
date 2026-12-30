@@ -836,11 +836,10 @@ If one library completes several selections, the manager prefers the earliest
 partner. A whole-batch library that cannot serve the remaining phase alone
 can still run both phases.
 
+Use `_is_perf_favorable()` to express a performance preference for a phase.
 For example, FlashAttention-4 can serve uniform generation rows in a mixed
-batch. Below the configured mean KV length, FA4 is a backup for the entire
-generation phase. Legacy libraries that set `pairs_with_whole_batch_context`
-can still use `serves_mixed_generation_rows(metadata)` to express this preference.
-New phased libraries need no pairing flag. They use `_is_perf_favorable()`.
+batch. Its hook returns `False` below the configured mean KV length.
+The manager then keeps FlashAttention-4 as a backup for the entire generation phase.
 
 Libraries that require equal query lengths for all generation rows set
 `requires_uniform_generation_rows`. The manager then includes

@@ -21,7 +21,6 @@ import bisect
 import functools
 import inspect
 import os
-from collections.abc import Callable, Hashable
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple, Sequence
@@ -413,7 +412,7 @@ class FmhaManager:
                 self.fmha_libs.append(fmha_cls(attn))
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._key_libs_src: list[Fmha] | None = None
-        self._key_readers: list[Callable[[TrtllmAttentionMetadata], Hashable]] = []
+        self._key_libs: tuple[type[Fmha], ...] = ()
         self._request_key_libs: tuple[Fmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
@@ -520,16 +519,15 @@ class FmhaManager:
                 has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
-        # Models can replace the library list during setup. Keep only the key readers
-        # that contribute to selection, including instance-specific legacy preferences.
+        # Models can replace the library list during setup. Cache only the classes
+        # that contribute a key, including libraries that do no step planning.
         if self._key_libs_src is not self.fmha_libs:
             self._key_libs_src = self.fmha_libs
-            self._key_readers = []
-            for fmha in self.fmha_libs:
-                if type(fmha).selection_cache_key.__func__ is not Fmha.selection_cache_key.__func__:
-                    self._key_readers.append(fmha.selection_cache_key)
-                if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context:
-                    self._key_readers.append(fmha._legacy_generation_preference)
+            self._key_libs = tuple(
+                type(fmha)
+                for fmha in self.fmha_libs
+                if type(fmha).selection_cache_key.__func__ is not Fmha.selection_cache_key.__func__
+            )
             self._request_key_libs = tuple(
                 lib
                 for lib in self.fmha_libs
@@ -560,7 +558,9 @@ class FmhaManager:
                 forward_args.kv_append is not None and forward_args.kv_append.fold is not None
             ),
             library_keys=(
-                tuple(read(metadata) for read in self._key_readers) if self._key_readers else ()
+                tuple(cls.selection_cache_key(metadata) for cls in self._key_libs)
+                if self._key_libs
+                else ()
             ),
         )
 

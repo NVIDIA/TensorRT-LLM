@@ -507,31 +507,6 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
     assert selected[2] is selected[0]
 
 
-def test_legacy_generation_preference_changes_cached_pair() -> None:
-    """A legacy library can change its preference without changing the batch shape."""
-
-    class LegacyGeneration(FakePhasedFmha):
-        pairs_with_whole_batch_context = True
-
-        def serves_mixed_generation_rows(self, metadata: TrtllmAttentionMetadata) -> bool:
-            return bool(metadata.fmha_plan_caches.get("legacy"))
-
-    attn, manager = _make_manager()
-    legacy = LegacyGeneration(attn, {FmhaPhase.GENERATION}, "legacy", [])
-    whole = _whole_batch_fake(attn, [])
-    manager.fmha_libs = [legacy, whole]
-    metadata = _make_metadata(num_contexts=1, num_generations=1, num_ctx_tokens=1)
-    args = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
-    q = torch.empty((2, 4))
-
-    assert manager.select(attn, q, None, None, metadata, args) is whole
-    metadata.fmha_plan_caches["legacy"] = True
-    selected = manager.select(attn, q, None, None, metadata, args)
-    assert isinstance(selected, CombinedFmha)
-    assert selected._get_context_impl() is whole
-    assert selected._get_generation_impl() is legacy
-
-
 def test_select_non_mla_fmha_pairing_leaves_pure_batches_alone() -> None:
     events: list[tuple] = []
     attn, manager = _make_manager()

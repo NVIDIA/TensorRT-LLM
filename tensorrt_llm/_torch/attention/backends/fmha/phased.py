@@ -33,7 +33,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
 
-from .interface import Fmha, FmhaPhase
+from .interface import Fmha
 from .utils import (
     MAX_KV_POOL_INDEX,
     get_current_kv_pool_growth_bound_bytes,
@@ -259,37 +259,6 @@ class PhasedFmha(Fmha):
     # Set this flag when generation requires the same query length for each row.
     # The manager then includes row uniformity in the selection cache key.
     requires_uniform_generation_rows: ClassVar[bool] = False
-
-    # Legacy libraries use this flag and hook to express a mixed generation preference.
-    # New libraries can pair with any supported partner without setting the flag.
-    pairs_with_whole_batch_context: ClassVar[bool] = False
-
-    def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        """Legacy hook for mixed batches. New libraries should override _is_perf_favorable."""
-        return True
-
-    def _legacy_generation_preference(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        if not metadata.num_contexts or not metadata.num_generations:
-            return True
-        return self.serves_mixed_generation_rows(metadata)
-
-    def _is_perf_favorable(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: AttentionForwardArgs,
-        *,
-        phase: Optional[FmhaPhase] = None,
-    ) -> bool:
-        if (
-            self.pairs_with_whole_batch_context
-            and phase == FmhaPhase.GENERATION
-            and forward_args.attention_input_type == AttentionInputType.mixed
-        ):
-            return self._legacy_generation_preference(metadata)
-        return super()._is_perf_favorable(q, k, v, metadata, forward_args, phase=phase)
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
