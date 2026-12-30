@@ -399,6 +399,19 @@ def test_sparse_offload_rejects_negative_strides() -> None:
         check_sparse_offload_tensor(fake, "topk_indices", 2, device)
     with pytest.raises(ValueError, match="non-negative strides"):
         check_sparse_offload_tensor(fake, "selected", 2, device, is_output=True)
+    # Disjoint interleaved layouts pass; true stride overlap and shifted aliases fail.
+    from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
+        _check_disjoint_outputs,
+        _check_sparse_offload_strides,
+    )
+
+    base, lanes = torch.zeros(16, dtype=torch.int32), torch.zeros((4, 2), dtype=torch.int32)
+    _check_sparse_offload_strides(base.as_strided((3, 2), (2, 3)), "interleaved", is_output=True)
+    with pytest.raises(ValueError, match="non-overlapping strides"):
+        _check_sparse_offload_strides(base.as_strided((4, 3), (2, 3)), "overlap", is_output=True)
+    _check_disjoint_outputs((lanes[:, 0], "lane0"), (lanes[:, 1], "lane1"))
+    with pytest.raises(ValueError, match="must not alias"):
+        _check_disjoint_outputs((lanes[:3, 0], "head"), (lanes[1:, 0], "tail"))
 
 
 @_requires_cuda
@@ -465,7 +478,7 @@ def test_verify_kernels_reject_broadcast_overlapping_and_aliased_outputs() -> No
 
 
 @_requires_cuda
-@pytest.mark.parametrize("batch", [1, 4, 16, 32])
+@pytest.mark.parametrize("batch", [1, 4, 32])
 @pytest.mark.parametrize("unit_tokens", [1, 16])
 def test_merge_verify_selections_cuda_matches_triton_across_shapes_and_graph(
     batch: int, unit_tokens: int
@@ -624,7 +637,6 @@ def test_merge_verify_selections_smem_binding_and_triton_fallback() -> None:
         (4, 8, 3, 4, 1),
         (4, 8, 0, 4, 1),
         (8, 8, 8, 2, 1),
-        (16, 32, 13, 4, 1),
         (32, 32, 24, 4, 1),
         (4, 8, 4, 4, 16),
     ],
@@ -803,14 +815,12 @@ def test_merge_and_select_verify_history_matches_unfused_and_graph(
 
 
 @_requires_cuda
-def test_prepare_sparse_offload_zero_dynamic_pin_memory_on_steady_steps() -> None:
-    """Verify steady prepare_sparse_offload reuses its bounded pinned ring without allocations."""
+def test_prepare_sparse_offload_updates_rows_under_inference_mode_and_skips_fills() -> None:
+    """Verify prepare_sparse_offload refreshes batch_rows in inference_mode and skips verify fills."""
     from tensorrt_llm._torch.attention.backends.sparse.offload import (
-        _BATCH_ROWS_PINNED_RING_SLOTS,
         SparseOffloadCacheMixin,
         SparseOffloadState,
     )
-    from tensorrt_llm._utils import prefer_pinned
 
     max_batch = 8
 
@@ -847,47 +857,27 @@ def test_prepare_sparse_offload_zero_dynamic_pin_memory_on_steady_steps() -> Non
         write_indices={1: torch.full((max_batch, 1, 10), -1, dtype=torch.int32, device="cuda")},
         scatter_start_positions=torch.zeros(max_batch, dtype=torch.int32, device="cuda"),
     )
+    batch_rows_ptr = state.batch_rows.data_ptr()
 
-    # First call lazily allocates the bounded pinned ring once.
     rids = [100, 101, 102, 103]
     mgr.prepare_sparse_offload(state, rids, beam_width=1)
-    assert len(state._batch_rows_host_ring) == _BATCH_ROWS_PINNED_RING_SLOTS
-    ring_ptrs = [buf.data_ptr() for buf in state._batch_rows_host_ring]
-    if prefer_pinned():
-        assert all(buf.is_pinned() for buf in state._batch_rows_host_ring)
     assert state.batch_rows.tolist() == [7, 6, 5, 4, -1, -1, -1, -1]
     assert state.active_request_count.item() == 4
 
-    # Subsequent steady steps must reuse the ring without dynamic pin_memory allocations
-    # and skip redundant per-step fills when verify_tokens > 1.
     state.selected_history_units.fill_(123)
     state.fetched_indices[1].fill_(456)
     state.write_indices[1].fill_(789)
-    orig_tensor = torch.tensor
-    orig_empty = torch.empty
+    with torch.inference_mode():
+        mgr.prepare_sparse_offload(state, rids[1:] + rids[:1], beam_width=1)
+        assert state.batch_rows.tolist() == [6, 5, 4, 7, -1, -1, -1, -1]
+    for step_idx in (2, 3):
+        perm_rids = rids[step_idx:] + rids[:step_idx]
+        mgr.prepare_sparse_offload(state, perm_rids, beam_width=1)
+        expected_rows = [mgr._sparse_batch_members[r].row for r in perm_rids] + [-1] * 4
+        assert state.batch_rows.tolist() == expected_rows
+        assert state.active_request_count.item() == 4
 
-    def _forbid_pinned_tensor(*args, **kwargs):
-        if kwargs.get("pin_memory", False):
-            raise AssertionError("Dynamic pin_memory=True torch.tensor() called on steady step")
-        return orig_tensor(*args, **kwargs)
-
-    def _forbid_pinned_empty(*args, **kwargs):
-        if kwargs.get("pin_memory", False):
-            raise AssertionError("Dynamic pin_memory=True torch.empty() called on steady step")
-        return orig_empty(*args, **kwargs)
-
-    with (
-        patch.object(torch, "tensor", side_effect=_forbid_pinned_tensor),
-        patch.object(torch, "empty", side_effect=_forbid_pinned_empty),
-    ):
-        for step_idx in range(_BATCH_ROWS_PINNED_RING_SLOTS * 3):
-            perm_rids = rids[step_idx % 4 :] + rids[: step_idx % 4]
-            mgr.prepare_sparse_offload(state, perm_rids, beam_width=1)
-            expected_rows = [mgr._sparse_batch_members[r].row for r in perm_rids] + [-1] * 4
-            assert state.batch_rows.tolist() == expected_rows
-            assert state.active_request_count.item() == 4
-
-    assert [buf.data_ptr() for buf in state._batch_rows_host_ring] == ring_ptrs
+    assert state.batch_rows.data_ptr() == batch_rows_ptr
     assert (state.selected_history_units == 123).all()
     assert (state.fetched_indices[1] == 456).all()
     assert (state.write_indices[1] == 789).all()

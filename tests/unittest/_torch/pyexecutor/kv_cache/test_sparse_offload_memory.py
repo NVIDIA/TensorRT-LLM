@@ -524,6 +524,17 @@ def test_verify_workspace_and_overlap_capacity() -> None:
     assert shared.selection_widths == (8192,) and shared.in_flight_units == (10,)
     assert shared.flush_capacities == (30,)
     assert batch(needed, 30).flush_capacities == (33,)
+    p_cfg = SparseCacheConfig(2, 16, 128, 0, True, 4)
+    p = _layer(0, ("key", 8192, True), ("index", 1024, False), sparse_cache=p_cfg)
+    assert sparse_batch_shape(
+        [p],
+        tokens_per_block=128,
+        max_batch_size=4,
+        max_blocks_per_seq=64,
+        max_total_input_tokens=128,
+    ).flush_capacities == (9,)
+    with pytest.raises(ValueError, match="int32 limit"):
+        batch(needed, 1 << 31)
     assert shared.index_table_entries == shared.index_table_count == 1
     assert shared.block_bytes == 3 * 32_772 * 4 + 64
     assert shared.mirror_bytes == 60

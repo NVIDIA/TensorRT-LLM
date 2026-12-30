@@ -634,19 +634,16 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             kv_cache_config, tokens_per_block, head_dim, dtype
         )
         sparse_kv_offload_config = sparse_attention_config.get_kv_cache_offload_config()
+        verify_tokens, max_input_tokens = self._sparse_verify_widths(
+            sparse_kv_offload_config is not None, spec_config
+        )
         self._init_sparse_offload(
             enabled=sparse_kv_offload_config is not None,
             topk=sparse_params.index_topk,
-            verify_tokens=self._sparse_verify_tokens,
-            max_input_tokens=self._sparse_max_input_tokens,
+            verify_tokens=verify_tokens,
+            max_input_tokens=max_input_tokens,
         )
         if sparse_kv_offload_config is not None:
-            if self._sparse_verify_tokens > 1 and (
-                spec_config is None or self._sparse_offload_topk != 2048 or get_sm_version() != 103
-            ):
-                raise NotImplementedError(
-                    "Sparse verification requires SM103 DSpark and top-k 2048"
-                )
             self._check_dsa_offload_support(dtype)
 
         from tensorrt_llm._torch.speculative import get_num_spec_layers
@@ -930,6 +927,33 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         ):
             cache_bytes += self.get_layer_bytes_per_token(local_layer_idx, Role.INDEX_KEY)
         return cache_bytes
+
+    def _sparse_verify_widths(self, enabled: bool, spec_config) -> tuple[int, int]:
+        if (
+            enabled
+            and self._supports_dspark_sparse_offload
+            and spec_config is not None
+            and spec_config.spec_dec_mode.is_dspark()
+            and self._sparse_verify_tokens > 1
+        ):
+            return self._sparse_verify_tokens, self._sparse_max_input_tokens
+        return 1, 1
+
+    def _sparse_verify_device_error(self, spec_config) -> Optional[Exception]:
+        if self._sparse_verify_tokens <= 1:
+            return None
+        p = (
+            torch.cuda.get_device_properties(torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else None
+        )
+        if (
+            spec_config is None
+            or self._sparse_offload_topk != 2048
+            or (p is None or p.major * 10 + p.minor != 103)
+        ):
+            return NotImplementedError("Sparse verification requires SM103 DSpark and top-k 2048")
+        return None
 
     def _check_dsa_offload_support(self, dtype: DataType) -> None:
         """Refuse offload on the paths that have no arena read or write yet.

@@ -15,6 +15,7 @@ row, through a per-step map from each request's position to its Batch row.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -60,40 +61,62 @@ def _check_sparse_offload_strides(
     tensor: torch.Tensor, name: str, *, is_output: bool = False
 ) -> None:
     """Reject negative strides on all tensors and zero or overlapping strides on outputs."""
+    if isinstance(tensor, torch.Tensor) and tensor.is_contiguous():
+        return
     strides = tensor.stride()
     if any(stride < 0 for stride in strides):
         raise ValueError(f"{name} must have non-negative strides")
     if not is_output or tensor.numel() <= 1:
         return
-    # Any non-unit dimension must move forward in storage, and sorting dimensions
-    # by stride must keep every inner span strictly inside the next outer stride
-    # so distinct logical indices never alias the same element.
+    # Any non-unit dimension must move forward in storage, and distinct logical
+    # indices must map to distinct storage offsets.
     active = sorted((stride, size) for size, stride in zip(tensor.shape, strides) if size > 1)
     if any(stride == 0 for stride, _ in active):
         raise ValueError(f"{name} output tensor must not have zero/broadcast strides")
     max_offset = 0
-    for stride, size in active:
+    for idx, (stride, size) in enumerate(active):
         if stride <= max_offset:
+            if idx == 1:
+                prev_stride, prev_size = active[0]
+                step = math.gcd(prev_stride, stride)
+                if not ((stride // step) < prev_size and (prev_stride // step) < size):
+                    max_offset += (size - 1) * stride
+                    continue
             raise ValueError(f"{name} output tensor must have non-overlapping strides")
         max_offset += (size - 1) * stride
 
 
 def _check_disjoint_outputs(*outputs: tuple[torch.Tensor, str]) -> None:
-    """Reject distinct output tensors whose written storage ranges overlap."""
-    spans: list[tuple[int, int, str]] = []
+    """Reject distinct output tensors whose written storage elements overlap."""
+    spans: list[tuple[int, int, int, torch.Tensor, str]] = []
     for tensor, name in outputs:
         if tensor.numel() == 0:
             continue
         start = tensor.data_ptr()
         elem_bytes = tensor.element_size()
-        max_elem = sum(
-            (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()) if size > 1
+        max_elem = (
+            tensor.numel() - 1
+            if tensor.is_contiguous()
+            else sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride()) if s > 1)
         )
         end = start + (max_elem + 1) * elem_bytes
-        for prev_start, prev_end, prev_name in spans:
+        for prev_start, prev_end, prev_elem_bytes, prev_tensor, prev_name in spans:
             if start < prev_end and prev_start < end:
+                step = math.gcd(
+                    *(
+                        st * eb
+                        for t, eb in ((tensor, elem_bytes), (prev_tensor, prev_elem_bytes))
+                        for s, st in zip(t.shape, t.stride())
+                        if s > 1
+                    ),
+                    0,
+                )
+                if step > 0:
+                    rem = (start - prev_start) % step
+                    if rem >= prev_elem_bytes and step - rem >= elem_bytes:
+                        continue
                 raise ValueError(f"Output tensors {prev_name} and {name} must not alias")
-        spans.append((start, end, name))
+        spans.append((start, end, elem_bytes, tensor, name))
 
 
 def check_sparse_offload_tensor(

@@ -455,7 +455,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
         )
         self.kv_cache_manager = kv_cache_manager
-        self._sparse_verify = getattr(kv_cache_manager, "_sparse_verify_tokens", 1) == 4
+        verify_tokens = getattr(kv_cache_manager, "_sparse_verify_tokens", 1)
+        self._sparse_verify = isinstance(verify_tokens, int) and verify_tokens > 1
         if kv_cache_manager.dkv is not None:
             if (
                 draft_kv_cache_manager is not None
@@ -4485,7 +4486,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._sparse_pending_stall_passes = 0
             return
 
-        if self._sparse_verify:
+        if getattr(self, "_sparse_verify", False):
             pending_sparse = self.kv_cache_manager.seated_pending_sparse_flush_ids()
             if pending_sparse:
                 if pending_sparse == self._sparse_pending_stall_ids:

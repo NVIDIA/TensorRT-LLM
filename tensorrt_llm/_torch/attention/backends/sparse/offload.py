@@ -73,10 +73,6 @@ SPARSE_OFFLOAD_DEBUG_ASSERT = os.environ.get("TLLM_SPARSE_OFFLOAD_DEBUG_ASSERT",
 # so the scratch carries a zeroed tail of that many rows.
 NVFP4_SCRATCH_TAIL_ROWS = 128
 
-# Bounded event-guarded pinned host staging ring for SparseOffloadState.batch_rows
-# H2D copies in prepare_sparse_offload (avoids per-step cudaHostAlloc/cudaFreeHost).
-_BATCH_ROWS_PINNED_RING_SLOTS = 4
-
 
 def validate_sparse_offload_batch(
     num_contexts: int,
@@ -212,53 +208,8 @@ class SparseOffloadState:
     next_follower: dict[int, int] = field(default_factory=dict)
     expected_follower: int | None = None
     resolve_stream: int | None = None
-    # Bounded event-guarded pinned host ring for per-step batch_rows H2D copies.
-    _batch_rows_host_ring: list[torch.Tensor] = field(default_factory=list, repr=False)
-    _batch_rows_ring_events: list[torch.cuda.Event] = field(default_factory=list, repr=False)
-    _batch_rows_ring_used: list[bool] = field(default_factory=list, repr=False)
-    _batch_rows_ring_cursor: int = field(default=0, repr=False)
-    _batch_rows_ring_capacity: int = field(default=0, repr=False)
-    _batch_rows_ring_pinned: bool = field(default=False, repr=False)
     _batch_supports_write_out_indices: bool | None = field(default=None, repr=False)
     _batch_write_out_checked_obj: object = field(default=None, repr=False)
-
-    def stage_batch_rows_h2d(self, rows: list[int], *, stream: torch.cuda.Stream) -> None:
-        """Copy host ``rows`` into ``self.batch_rows`` via a preallocated event-guarded ring."""
-        capacity = len(rows)
-        use_pinned = prefer_pinned() and self.batch_rows.is_cuda
-        if (
-            not self._batch_rows_host_ring
-            or self._batch_rows_ring_capacity != capacity
-            or self._batch_rows_ring_pinned != use_pinned
-        ):
-            for used, ev in zip(self._batch_rows_ring_used, self._batch_rows_ring_events):
-                if used:
-                    ev.synchronize()
-            self._batch_rows_host_ring = [
-                torch.empty(capacity, dtype=torch.int32, pin_memory=use_pinned)
-                for _ in range(_BATCH_ROWS_PINNED_RING_SLOTS)
-            ]
-            self._batch_rows_ring_events = [
-                torch.cuda.Event() for _ in range(_BATCH_ROWS_PINNED_RING_SLOTS)
-            ]
-            self._batch_rows_ring_used = [False] * _BATCH_ROWS_PINNED_RING_SLOTS
-            self._batch_rows_ring_cursor = 0
-            self._batch_rows_ring_capacity = capacity
-            self._batch_rows_ring_pinned = use_pinned
-
-        slot = self._batch_rows_ring_cursor % _BATCH_ROWS_PINNED_RING_SLOTS
-        self._batch_rows_ring_cursor += 1
-        ev = self._batch_rows_ring_events[slot]
-        if self._batch_rows_ring_used[slot]:
-            if not ev.query():
-                ev.synchronize()
-            self._batch_rows_ring_used[slot] = False
-        host_buf = self._batch_rows_host_ring[slot]
-        host_buf.copy_(torch.tensor(rows, dtype=torch.int32))
-        with torch.cuda.stream(stream):
-            self.batch_rows.copy_(host_buf, non_blocking=True)
-            ev.record(stream)
-        self._batch_rows_ring_used[slot] = True
 
     @staticmethod
     def device_bytes(
@@ -505,6 +456,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
         # have executed and must be reconciled in FIFO order after sampling.
         self._sparse_pre_capacity: dict[int, int] = {}
         self._sparse_pending: dict[int, llm_request.LlmRequest] = {}
+        self._sparse_dirty_group_leases: set[int] = set()
 
     def _sparse_offload_nvfp4_head_dim(self) -> int | None:
         """Head dim of the dequantized rows an NVFP4 gather keeps per selection.
@@ -682,8 +634,11 @@ class SparseOffloadCacheMixin(_OffloadBase):
             caches[request_id] = cache
 
         pending = self.seated_pending_sparse_flush_ids()
-        if len(pending.union(caches)) > self.max_batch_size:
+        if pending and len(pending.union(caches)) > self.max_batch_size:
             raise ValueError("Scheduled and pending sparse requests exceed Batch capacity")
+        dirty = self._sparse_dirty_group_leases.intersection(self._sparse_batch_members)
+        if dirty & pending:
+            raise RuntimeError("Interrupted sparse group left dirty leases with pending flushes")
         batch = self._ensure_sparse_batch()
         try:
             batch.wait_published()
@@ -695,7 +650,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             self._release_sparse_batch(
                 rid
                 for rid in self._sparse_batch_members
-                if rid not in caches and rid not in pending
+                if rid in dirty or (rid not in caches and rid not in pending)
             )
             for request_id, cache in caches.items():
                 member = self._sparse_batch_members.get(request_id)
@@ -793,6 +748,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             self._sparse_batch_prepared = False
             self._sparse_batch.remove_kv_cache(member.cache)
             del self._sparse_batch_members[request_id]
+            self._sparse_dirty_group_leases.discard(request_id)
             # Removal restores the cache's internal indices. Rebind the runtime's
             # host table so subsequent resizes also reach the dense consumers.
             self._set_page_index_bufs(request_id, member.cache)
@@ -826,6 +782,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             self._sparse_pending.clear()
             self._sparse_pre_capacity.clear()
         self._release_sparse_batch()
+        self._sparse_dirty_group_leases.clear()
         self._sparse_batch = None
         super().shutdown()
 
@@ -965,8 +922,9 @@ class SparseOffloadCacheMixin(_OffloadBase):
             self._fill_fresh_kv_pages(rid)
             self._log_window_crossing(req, cache, before, required, "generation")
         self._sparse_pre_capacity[rid] = before
-        self._allocated_draft_lens[rid] = draft
-        self._inflight_draft_lens.setdefault(rid, []).append(draft)
+        if not req.is_dummy:
+            self._allocated_draft_lens[rid] = draft
+            self._inflight_draft_lens.setdefault(rid, []).append(draft)
         return True
 
     def revert_allocate_generation(self, req: llm_request.LlmRequest) -> None:
@@ -1352,8 +1310,6 @@ class SparseOffloadCacheMixin(_OffloadBase):
         """
         state.prepared = False
         state.write_layer = None
-        state.expected_follower = None
-        state.resolve_stream = None
         if not self._enable_kv_cache_offload or beam_width != 1:
             raise ValueError("Sparse offload preparation requires offload enabled and beam width 1")
         with torch.cuda.device(state.selected_history_units.device):
@@ -1375,11 +1331,20 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 if self._sparse_verify_tokens > 1
                 else len(self._sparse_batch_members)
             )
+            if self._sparse_dirty_group_leases.intersection(request_ids[:live]):
+                raise RuntimeError(
+                    "Interrupted sparse selection group requires releasing affected Batch leases"
+                )
+            state.expected_follower = state.resolve_stream = None
             rows = [self._sparse_batch_members[request_id].row for request_id in request_ids[:live]]
             rows += [-1] * (batch.max_batch_size - live)
-            # Stage batch_rows through the bounded event-guarded pinned host ring so steady
-            # decode never invokes per-step cudaHostAlloc/cudaFreeHost.
-            state.stage_batch_rows_h2d(rows, stream=torch.cuda.current_stream())
+            host_rows = torch.tensor(
+                rows,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=prefer_pinned() and state.batch_rows.is_cuda,
+            )
+            state.batch_rows.copy_(host_rows, non_blocking=True)
             state.active_request_count.fill_(live)
             if self._sparse_verify_tokens <= 1:
                 state.selected_history_units.fill_(BAD_PAGE_INDEX)
@@ -1555,6 +1520,13 @@ class SparseOffloadCacheMixin(_OffloadBase):
                         stream=stream,
                         **mask_kwargs,
                     )
+                    if (
+                        self._sparse_verify_tokens > 1
+                        and state.next_follower.get(layer_idx) is not None
+                    ):
+                        self._sparse_dirty_group_leases.update(
+                            self._sparse_forward_ids or self._sparse_batch_members
+                        )
                 if write_out:
                     state.batch.fetch_resolved_pages(
                         buffers=descriptor.buffer_ids,
@@ -1607,4 +1579,8 @@ class SparseOffloadCacheMixin(_OffloadBase):
             if self._sparse_verify_tokens > 1:
                 state.expected_follower = state.next_follower.get(layer_idx)
                 state.resolve_stream = stream_id if state.expected_follower is not None else None
+                if state.expected_follower is None:
+                    self._sparse_dirty_group_leases.difference_update(
+                        self._sparse_forward_ids or self._sparse_batch_members
+                    )
         return out

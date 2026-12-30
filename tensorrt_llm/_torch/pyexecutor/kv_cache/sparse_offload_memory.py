@@ -569,7 +569,8 @@ def sparse_batch_shape(
         max_blocks_per_seq: Pages the longest request can hold.
         max_total_input_tokens: Tokens one step may ingest across every row. It sizes
             the write-back's work lists: a row advancing ``t`` tokens crosses at most
-            ``t / unit_tokens + 1`` units. The default uses each row's full reservation.
+            ``t / unit_tokens + 1`` units, or ``+ 2`` when partial units are enabled.
+            The default uses each row's full reservation.
         resolve_shared_limit_bytes: Dynamic shared memory limit for offline sizing.
             By default multi-token groups use the current CUDA context's native limit.
     """
@@ -592,11 +593,15 @@ def sparse_batch_shape(
             cache.max_input_tokens, cache.unit_tokens, cache.include_partial_units
         )
         in_flight_units.append(in_flight)
-        flush_capacities.append(
+        extra_per_row = 2 if cache.include_partial_units else 1
+        flush_capacity = (
             max_batch_size * in_flight
             if max_total_input_tokens is None
-            else max_total_input_tokens // cache.unit_tokens + max_batch_size
+            else max_total_input_tokens // cache.unit_tokens + extra_per_row * max_batch_size
         )
+        if flush_capacity > (1 << 31) - 1:
+            raise ValueError(f"Sparse flush capacity {flush_capacity} exceeds int32 limit")
+        flush_capacities.append(flush_capacity)
         chunk_counts = {
             buf.sparse_unit_chunks for layer in group for buf in _fetched_sparse_buffers(layer)
         }

@@ -581,6 +581,7 @@ def _failing_gen_scheduler(
         ladder_calls.append("recompute_pause") or (req_it_end, False)
     )
     sched._has_pending_connector_load = lambda req: False
+    sched._has_pending_sparse_flush = lambda req: False
     sched._suspend_request = lambda req: ladder_calls.append("self_suspend")
     sched._clear_request_runtime_state = types.MethodType(
         KVCacheV2Scheduler._clear_request_runtime_state, sched

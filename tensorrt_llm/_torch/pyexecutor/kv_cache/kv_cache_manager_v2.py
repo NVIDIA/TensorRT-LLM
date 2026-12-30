@@ -3455,6 +3455,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     and tokens_per_block == 32
                     and dtype == DataType.FP8
                 ),
+                extra_error=self._sparse_verify_device_error(spec_config),
             )
         self._sparse_kv_offload = sparse_kv_offload_config
         self._validate_speculative_config(spec_config)
@@ -12847,6 +12848,11 @@ class KVCacheManagerV2(BaseResourceManager):
         steps = 1 if disable_overlap_scheduler else 2
         return max_seq_len in (logical, logical + steps * draft + draft - 1)
 
+    def _sparse_verify_device_error(
+        self, spec_config: Optional["DecodingBaseConfig"]
+    ) -> Optional[Exception]:
+        return None
+
     @staticmethod
     def _check_sparse_kv_offload_config(
         offload_config: SparseKvCacheOffloadConfig,
@@ -12855,6 +12861,7 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         spec_config: Optional["DecodingBaseConfig"],
         allow_dspark: bool = False,
+        extra_error: Optional[Exception] = None,
     ) -> None:
         """Reject sparse KV cache offload settings any rank cannot honor.
 
@@ -12868,7 +12875,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 the pinned-memory limit.
             RuntimeError: Another rank cannot honor the settings.
         """
-        error: Optional[ValueError] = None
+        error: Optional[Exception] = None
         host_history_size = offload_config.host_history_size
         if kv_cache_config.enable_kv_pool_rebalance:
             error = ValueError(
@@ -12882,6 +12889,7 @@ class KVCacheManagerV2(BaseResourceManager):
             and spec_config.spec_dec_mode.is_dspark()
             and spec_config.max_draft_len == spec_config.max_total_draft_tokens == 3
             and not getattr(spec_config, "draft_is_embedded_in_target", False)
+            and not getattr(spec_config, "enable_confidence_scheduling", False)
             and not spec_config._use_shared_kv_cache
         ):
             error = ValueError(
@@ -12919,6 +12927,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"{pinned} exceeds the {limits.memlock_limit / (1 << 30):.2f}GiB "
                     "RLIMIT_MEMLOCK limit."
                 )
+        if error is None and extra_error is not None:
+            error = extra_error
         _raise_on_every_rank(error, mapping, "The sparse KV cache offload config check")
 
     def _setup_sparse_kv_offload(
@@ -12998,9 +13008,10 @@ class KVCacheManagerV2(BaseResourceManager):
         it is held. Each holds one token plus its draft and extra tokens.
         Each reserved graph variant occupies its own index slot.
         """
+        graphs_disabled = getattr(self, "max_cuda_graph_batch_size", None) == 0
         reserved_graph_dummies = (
             max(num_reserved_index_slots, 2 * self._sparse_verify_tokens)
-            if self._sparse_verify_tokens > 1
+            if self._sparse_verify_tokens > 1 and not graphs_disabled
             else num_reserved_index_slots
         )
         num_dummies = (

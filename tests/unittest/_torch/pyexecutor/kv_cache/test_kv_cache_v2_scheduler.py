@@ -6815,13 +6815,21 @@ def test_sparse_verify_rejects_a_context_clamp_or_missing_last_page() -> None:
     manager.mapping = SimpleNamespace(world_size=1, enable_attention_dp=False)
     manager.tokens_per_block = 32
     manager.max_seq_len = 1048576
-    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32768)])
+    manager.impl.cache_tier_list = [Mock()]
+    manager._host_tier_follows_history = False
+    manager._log_sparse_kv_offload_capacity = Mock()
+    # 8 reserved graph dummy blocks leave 32768 < 32769 host pages for 1M + lead.
+    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32776)])
     manager.max_total_draft_tokens = 3
     manager.num_extra_kv_tokens = 2
     with pytest.raises(ValueError, match="full context"):
         manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+    # One more host slot satisfies the 1M + lead boundary when max_seq_len is unclamped.
+    manager.get_host_backed_pool_groups.return_value = [SimpleNamespace(num_slots=32777)]
+    manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+    assert manager._host_history_capacity_blocks == 32769
+    # Clamping max_seq_len below the requested 1M must still be rejected with sufficient slots.
     manager.max_seq_len -= 1
-    manager.get_host_backed_pool_groups.return_value = [SimpleNamespace(num_slots=32769)]
     with pytest.raises(ValueError, match="full context"):
         manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
 
@@ -6960,15 +6968,32 @@ def test_sparse_prepare_offload_recovers_after_mid_group_error() -> None:
         with patch("torch.cuda.current_stream", return_value=other_stream):
             with pytest.raises(RuntimeError, match="resolve stream"):
                 manager.fetch_sparse_indices(state, 69, dummy_tensor, dummy_tensor, dummy_tensor)
-        # Simulate a mid-group abort before follower 69 completes; next step's
-        # prepare_sparse_offload must reset expected_follower and resolve_stream.
+        # Reusing the same un-released Batch lease after a mid-group abort must fail.
+        with pytest.raises(RuntimeError, match="Interrupted sparse selection group"):
+            manager.prepare_sparse_offload(state, [7], beam_width=1)
+        # Re-publishing detaches the dirty lease; retiring row 7 keeps clean rows usable.
+        manager.max_batch_size, manager.max_blocks_per_seq = 2, 16
+        manager._has_sparse_offload_layers = Mock(return_value=True)
+        manager._refresh_sparse_page_index_bufs = manager._set_page_index_bufs = Mock()
+        cache.beam_width, cache.cuda_stream, cache.num_blocks = 1, manager._stream.cuda_stream, 2
+        batch.add_kv_cache.return_value = 0
+        manager._sparse_batch_prepared = False
+        manager.prepare_sparse_batch([7])
+        batch.remove_kv_cache.assert_called_once_with(cache)
+        batch.add_kv_cache.assert_called_once_with(cache)
         manager.prepare_sparse_offload(state, [7], beam_width=1)
-        assert state.expected_follower is None
-        assert state.resolve_stream is None
         manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
         manager.fetch_sparse_indices(state, 69, dummy_tensor, dummy_tensor, dummy_tensor)
         assert state.expected_follower is None
         assert state.resolve_stream is None
+        manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
+        c8 = Mock(is_active=True, beam_width=1, history_length=2, capacity=6, num_blocks=2)
+        c8.cuda_stream = manager._stream.cuda_stream
+        manager.kv_cache_map[8], batch.add_kv_cache.return_value = c8, 1
+        manager._sparse_batch_prepared = False
+        manager.prepare_sparse_batch([8])
+        manager.prepare_sparse_offload(state, [8], beam_width=1)
+        assert state.expected_follower is None and state.resolve_stream is None
 
 
 def test_sparse_verify_dummy_reuse_and_defensive_pop() -> None:
@@ -6988,11 +7013,24 @@ def test_sparse_verify_dummy_reuse_and_defensive_pop() -> None:
         manager.update_forward_resources(step, wait_for_input_copy=Mock())
     cache.resize.assert_not_called()
 
-    # If a dummy ever entered _sparse_pre_capacity (e.g. undersized dummy),
-    # update_forward_resources defensively clears it rather than leaking.
-    manager._sparse_pre_capacity[req.py_request_id] = 3
+    # Undersized dummies keep draft maps empty across growth, execution, resume, and veto.
+    maps = (
+        manager._sparse_pre_capacity,
+        manager._allocated_draft_lens,
+        manager._inflight_draft_lens,
+    )
+    cache.capacity = 3
+    assert manager.try_allocate_generation(req) and cache.capacity == 7 and not any(maps[1:])
+    manager.revert_allocate_generation(req)
+    assert cache.capacity == 3 and not any(maps)
+    assert manager.try_allocate_generation(req) and cache.capacity == 7
     manager.update_forward_resources(step, wait_for_input_copy=Mock())
-    assert req.py_request_id not in manager._sparse_pre_capacity
+    assert not any(maps)
+    for active in (True, False):
+        cache.is_active = active
+        assert manager.try_allocate_generation(req)
+        manager.revert_allocate_generation(req)
+        assert cache.capacity == 7 and not any(maps)
 
 
 def test_prepare_sparse_batch_waits_stream_before_releasing_departing_rows() -> None:
@@ -7096,6 +7134,52 @@ def test_sparse_verify_estimation_mode_and_eight_dummy_variants() -> None:
     manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=64)])
     manager._setup_sparse_kv_offload(Mock(), 1048576, 1)
     assert manager._host_history_capacity_blocks == 64 - 8
+
+    # When CUDA graphs are disabled, omit the 8 graph dummies in estimation and setup.
+    manager.max_cuda_graph_batch_size, manager._log_sparse_kv_offload_capacity = 0, Mock()
+    assert manager._get_dummy_history_blocks(0) == 0 and manager._get_dummy_history_blocks(1) == 1
+    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32769)])
+    for estimating in (True, False):
+        manager.is_estimating_kv_cache = estimating
+        manager.max_seq_len = 1024 if estimating else 1048576
+        manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+        assert manager._host_history_capacity_blocks == 32769
+
+
+def test_sparse_verify_config_checks_confidence_scheduling_and_bound_device() -> None:
+    from tensorrt_llm.bindings.executor import KvCacheConfig
+    from tensorrt_llm.llmapi.llm_args import SparseKvCacheOffloadConfig
+    from tensorrt_llm.mapping import Mapping
+
+    m, off, kv = Mapping(1, 0, tp_size=1), SparseKvCacheOffloadConfig(), KvCacheConfig()
+    dspark = SimpleNamespace(spec_dec_mode=SimpleNamespace(is_dspark=lambda: True))
+    dspark.max_draft_len = dspark.max_total_draft_tokens = 3
+    dspark.draft_is_embedded_in_target = dspark.enable_confidence_scheduling = False
+    dspark._use_shared_kv_cache = False
+    check = KVCacheManagerV2._check_sparse_kv_offload_config
+    check(off, kv, m, spec_config=dspark, allow_dspark=True)
+    dspark.enable_confidence_scheduling = True
+    with pytest.raises(ValueError, match="speculative decoding"):
+        check(off, kv, m, spec_config=dspark, allow_dspark=True)
+    dspark.enable_confidence_scheduling = False
+    dsa = DSACacheManagerV2.__new__(DSACacheManagerV2)
+    dsa._supports_dspark_sparse_offload = True
+    dsa._sparse_verify_tokens, dsa._sparse_max_input_tokens, dsa._sparse_offload_topk = 4, 10, 2048
+    assert dsa._sparse_verify_widths(True, None) == (1, 1)
+    assert dsa._sparse_verify_widths(True, dspark) == (4, 10)
+    sm_map = {3: SimpleNamespace(major=10, minor=3), 1: SimpleNamespace(major=9, minor=0)}
+    with patch.multiple(torch.cuda, is_available=lambda: True, get_device_properties=sm_map.get):
+        with patch("torch.cuda.current_device", return_value=3):
+            assert dsa._sparse_verify_device_error(dspark) is None
+        with patch("torch.cuda.current_device", return_value=1):
+            err = dsa._sparse_verify_device_error(dspark)
+            assert isinstance(err, NotImplementedError)
+            with pytest.raises(NotImplementedError, match="SM103 DSpark"):
+                check(off, kv, m, spec_config=dspark, allow_dspark=True, extra_error=err)
+    stub = SimpleNamespace(_stalled_schedules=0, _lost_kv_requests=[])
+    stub._disagg_gen_init_state_value, stub._has_pending_connector_load = -1, lambda _: False
+    KVCacheV2Scheduler._detect_deadlock(stub, [], set(), [], set(), False)
+    assert stub._stalled_schedules == 0
 
 
 def test_pending_connector_load_is_not_a_recompute_or_eviction_victim() -> None:
