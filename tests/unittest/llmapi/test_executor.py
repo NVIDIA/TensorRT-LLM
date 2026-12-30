@@ -427,7 +427,9 @@ def test_decode_requires_context_identity_for_reuse(
         generation_first: bool) -> None:
     from inputs.test_multimodal import _KwargsHashFakeProcessor
 
+    from tensorrt_llm.conversation_params import ConversationParams
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.scheduling_params import SchedulingParams
 
     llm = _decode_llm()
     llm.input_processor = _KwargsHashFakeProcessor()
@@ -436,16 +438,30 @@ def test_decode_requires_context_identity_for_reuse(
         reply.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     ids = [10, 101, 102, 20]
     local = MultimodalInput([[9] * 8], [1], [2])
+    conversation = ConversationParams(conversation_id="session")
+    scheduling = SchedulingParams(subagent_affinity_id="agent")
     salts = set()
-    for _ in range(2):
-        for inputs in (ids, PreprocessedInputs(ids, MultimodalParams(local))):
+    for bare in (ids, PreprocessedInputs(ids)):
+        for inputs in (bare, PreprocessedInputs(ids, MultimodalParams(local))):
             with patch.object(RequestOutput, "_from_generation_result"):
                 llm.generate_async(inputs,
                                    disaggregated_params=reply,
+                                   conversation_params=conversation,
+                                   scheduling_params=scheduling,
                                    cache_salt="tenant")
-            salts.add(
-                llm._executor.generate_async.call_args.kwargs["cache_salt"])
-    assert len(salts) == 4 and None not in salts and "tenant" not in salts
+            submitted = llm._executor.generate_async.call_args.kwargs
+            if generation_first and inputs is bare:
+                assert submitted["cache_salt"] == "tenant"
+                assert submitted["conversation_params"] == conversation
+                assert submitted[
+                    "scheduling_params"].subagent_affinity_id == "agent"
+            else:
+                assert submitted["conversation_params"] is None
+                assert submitted[
+                    "scheduling_params"].subagent_affinity_id is None
+                salts.add(submitted["cache_salt"])
+    assert len(salts) == (2 if generation_first else 4)
+    assert None not in salts and "tenant" not in salts
     if not generation_first:
         reply.multimodal_input = local
         _decode_keys(llm, PreprocessedInputs(ids, MultimodalParams(local)),

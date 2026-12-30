@@ -346,6 +346,9 @@ If generation receives media, attached embeddings or prepared multimodal state, 
 Generation compares local item hashes and token runs with the context identity before it permits KV reuse.
 A missing or different identity gives the request a private salt.
 This also applies to `generation_first`, where no context reply is available at submission.
+With `generation_first`, token IDs alone cannot distinguish media slots from literal text.
+Generation retains the caller's cache salt and affinity for these requests, including preprocessed IDs.
+Send the media or prepared multimodal state to isolate requests with unverified media.
 Callers must keep these inputs consistent with the transferred KV.
 In ZeroMQ `auto` and `strict` modes, the worker rejects requests with separate context and local mRoPE handles.
 Send only the expanded token IDs with the context reply to use the context positions.

@@ -412,6 +412,10 @@ def _context_identity(
 
     # A legacy sender can supply hashes or positions without any spans.
     legacy = bool(params.multimodal_hashes or params.mrope_position_ids_handle)
+    if (identity is None and not legacy
+            and params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST):
+        # Without a context reply, placeholder IDs can be literal text.
+        return None, False
     if not isinstance(processor, BaseMultimodalInputProcessor):
         if identity is not None:
             raise ValueError(
