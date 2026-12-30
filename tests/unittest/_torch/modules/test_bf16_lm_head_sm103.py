@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -146,8 +147,8 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
 
     verify()
     graph = torch.cuda.CUDAGraph()
-    with monkeypatch.context() as patch:
-        patch.setattr(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False)
+    with monkeypatch.context() as capture_patch:
+        capture_patch.setattr(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False)
         with torch.cuda.graph(graph):
             tokens = verify()
     assert len(calls) == 2
@@ -157,7 +158,24 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
         assert torch.equal(tokens, (x @ head.weight.T).argmax(-1))
         assert worker._fused_target_keys is not None
         assert not worker._fused_target_keys[:6].any()
+
+    # Interrupt eager verification after the head writes a large maximum for token 7.
+    # Replay bypasses Python cleanup. The all-zero input must select token 0 on every row.
+    spec.is_cuda_graph = False
+    x.copy_(head.weight[7])
+    with patch.object(
+        worker, "_reshape_draft_tokens_for_accept", side_effect=torch.cuda.OutOfMemoryError
+    ):
+        with pytest.raises(torch.cuda.OutOfMemoryError):
+            verify()
+    assert len(calls) == 3
+    x.zero_()
+    graph.replay()
+    assert torch.equal(tokens, torch.zeros_like(tokens))
+    assert torch.equal(verify(), tokens)
+
+    spec.is_cuda_graph = True
     spec.is_all_greedy_sample = False
     spec.is_all_temperature_only = True
     verify()
-    assert len(calls) == 2
+    assert len(calls) == 4

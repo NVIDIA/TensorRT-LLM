@@ -908,9 +908,9 @@ def dspark_attention_forward_batched(
             with torch.cuda.stream(side) if on_gpu else nullcontext():
                 # Keep these GEMM outputs live for the RMSNorm/RoPE kernels.
                 main_kv_input = F.linear(main_x, wkv)
-                if not joint_qkv:
-                    block_kv_input = F.linear(x, wkv)
-            if joint_qkv and wqkv is not None:
+                block_kv_input = None if joint_qkv else F.linear(x, wkv)
+            if block_kv_input is None:
+                assert wqkv is not None
                 q_latent, block_kv_input = F.linear(x, wqkv).split((1280, 512), dim=-1)
                 side.wait_stream(main)
             else:

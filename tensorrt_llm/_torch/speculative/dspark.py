@@ -826,9 +826,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._pending_argmax_keys: torch.Tensor | None = None
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
-        # Instance-owned key workspace for fused target verification (isolated from other streams).
         self._sm103_argmax_rows = 0
+        # Keep the graph workspace alive when an eager step needs a larger buffer.
         self._fused_target_keys: Optional[torch.Tensor] = None
+        self._eager_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
         # back-fill projection forked in this forward (_fork_backfill_projection).
@@ -1183,7 +1184,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         """Release the workspace if the previous step skipped acceptance."""
         keys = getattr(self, "_pending_argmax_keys", None)
         if keys is not None:
-            keys.zero_()
+            if torch.cuda.is_current_stream_capturing():
+                # A captured clear would run too late for an eager retry before the first replay.
+                self._eager_target_keys = None
+            else:
+                keys.zero_()
             self._pending_argmax_keys = None
 
     def _ensure_fused_target_keys(self, rows: int, device: torch.device) -> torch.Tensor:
@@ -1194,6 +1199,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._retired_fused_target_keys.append(keys)
             cap = max(rows, prev * 2, 4096)
             keys = self._fused_target_keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+            self._eager_target_keys = None
         return keys
 
     def fused_target_head(
@@ -1244,6 +1250,12 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 and get_sm_version() == 103
                 and torch.cuda.get_device_capability(normalized.device) == (10, 3)
             )
+            # Eager verification can fail before acceptance clears the atomic maxima.
+            # Graph replay skips Python cleanup, so never defer eager keys in the graph buffer.
+            if fuse_keys and not is_temp_only and not torch.cuda.is_current_stream_capturing():
+                if self._eager_target_keys is None:
+                    self._eager_target_keys = torch.zeros_like(key_buf)
+                key_buf = self._eager_target_keys
             if is_temp_only:
                 tokens = bf16_head_gumbel(
                     normalized,
