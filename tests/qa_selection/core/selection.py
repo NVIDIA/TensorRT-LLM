@@ -27,6 +27,7 @@ message names the option to fix.
 from __future__ import annotations
 
 import dataclasses
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, TypeVar
@@ -52,20 +53,36 @@ class Selection:
         check = MachineCheck(request.profile)
         return cls(
             request=request,
-            outcomes=tuple(cls.outcome_of(test, check, request.ladder) for test in tests),
+            outcomes=tuple(cls.outcome_of(test, check, request) for test in tests),
         )
 
     @staticmethod
-    def outcome_of(test: CollectedTest, check: MachineCheck, ladder: Ladder) -> Outcome:
-        """`test`'s blockers, the card's then the GPU count's, and the rung that holds it."""
+    def outcome_of(test: CollectedTest, check: MachineCheck, request: SelectionRequest) -> Outcome:
+        """Check the card and the available GPU capacity independently."""
         demand = GpuDemand.of(test)
-        count_blocker = demand.blocker_against(ladder)
+        requirements = None
+        required_gpus: int | None = demand.required_gpus
+        if request.fixed_topology:
+            if demand.assumed:
+                required_gpus = None
+            per_node = request.effective_gpus_per_node
+            blockers = demand.topology_blockers(per_node, request.total_gpus)
+            rung = None if blockers else per_node
+            requirements = {
+                "min_gpus_per_node": demand.min_gpus_per_node,
+                "min_mpi_world_size": demand.min_mpi_world_size,
+            }
+        else:
+            blocker = demand.blocker_against(request.ladder)
+            blockers = (blocker,) if blocker else ()
+            rung = demand.assign_rung(request.ladder)
         return Outcome(
             nodeid=test.nodeid,
-            blockers=check.blockers(test) + ((count_blocker,) if count_blocker else ()),
-            required_gpus=demand.required_gpus,
+            blockers=check.blockers(test) + blockers,
+            required_gpus=required_gpus,
             required_gpus_from=demand.required_gpus_from,
-            rung=demand.assign_rung(ladder),
+            rung=rung,
+            requirements=requirements,
         )
 
     def partition(self, items: Sequence[T]) -> Tuple[List[T], List[T]]:
@@ -79,7 +96,9 @@ class Selection:
     def report(self, rootdir: Path) -> SelectionOutput:
         """The run's record, written to the request's `out_dir` when it has one."""
         request = self.request
-        report = SelectionReport.of(request.profile, request.ladder, self.outcomes, rootdir)
+        report = SelectionReport.of(
+            request.profile, request.ladder, self.outcomes, rootdir, request.topology
+        )
         return SelectionOutput.of(report, request.out_dir)
 
 
@@ -91,6 +110,34 @@ class SelectionRequest:
     profile: MachineProfile
     ladder: Ladder
     out_dir: Optional[Path]
+    nodes: int = 1
+    gpus_per_node: int | None = None
+
+    @property
+    def fixed_topology(self) -> bool:
+        """A fixed allocation uses one rung for the GPU count on each node."""
+        return self.nodes > 1 or self.gpus_per_node is not None
+
+    @property
+    def effective_gpus_per_node(self) -> int:
+        """Use a full node unless the caller specifies a smaller allocation."""
+        return self.profile.max_gpu_per_node if self.gpus_per_node is None else self.gpus_per_node
+
+    @property
+    def total_gpus(self) -> int:
+        """Capacity across all nodes in this request."""
+        return self.nodes * self.effective_gpus_per_node
+
+    @property
+    def topology(self) -> dict[str, int] | None:
+        """The topology in the record. Ladder runs omit this field."""
+        if not self.fixed_topology:
+            return None
+        return {
+            "nodes": self.nodes,
+            "gpus_per_node": self.effective_gpus_per_node,
+            "total_gpus": self.total_gpus,
+        }
 
     @classmethod
     def of(
@@ -98,9 +145,14 @@ class SelectionRequest:
         machine: str,
         ladder: Optional[str] = None,
         out_dir: Optional[str] = None,
+        *,
+        nodes: int = 1,
+        gpus_per_node: int | None = None,
     ) -> SelectionRequest:
         """The request for the catalogue machine `machine`."""
-        return cls.for_profile(cls.profile_for(machine), ladder, out_dir)
+        return cls.for_profile(
+            cls.profile_for(machine), ladder, out_dir, nodes=nodes, gpus_per_node=gpus_per_node
+        )
 
     @classmethod
     def for_profile(
@@ -108,20 +160,61 @@ class SelectionRequest:
         profile: MachineProfile,
         ladder: Optional[str] = None,
         out_dir: Optional[str] = None,
+        *,
+        nodes: int = 1,
+        gpus_per_node: int | None = None,
     ) -> SelectionRequest:
-        """The request for `profile`, catalogued or generated; the ladder is checked before `out_dir`.
+        """Validate the allocation and output directory before collection.
 
-        An explicit `ladder` replaces the profile's, so the record carries the run's.
+        An explicit ladder replaces the profile's ladder in the record.
+        A fixed allocation preserves the profile and records its topology separately.
         """
-        parsed_ladder = cls.ladder_for(ladder, profile)
-        if ladder is not None:
-            profile = dataclasses.replace(profile, ladder=tuple(parsed_ladder))
-        return cls(
+        if nodes < 1:
+            raise SelectionError("--nodes must be a positive integer")
+        if gpus_per_node is not None and not 1 <= gpus_per_node <= profile.max_gpu_per_node:
+            raise SelectionError(
+                f"--gpus-per-node must be between 1 and {profile.max_gpu_per_node} for {profile.name}"
+            )
+        if nodes > 1 or gpus_per_node is not None:
+            if ladder is not None:
+                raise SelectionError(
+                    "--ladder cannot be combined with --gpus-per-node or multiple nodes"
+                )
+            parsed_ladder = Ladder.of([gpus_per_node or profile.max_gpu_per_node])
+        else:
+            parsed_ladder = cls.ladder_for(ladder, profile)
+            if ladder is not None:
+                profile = dataclasses.replace(profile, ladder=tuple(parsed_ladder))
+        request = cls(
             machine=profile.name,
             profile=profile,
             ladder=parsed_ladder,
             out_dir=cls.out_dir_for(out_dir, profile.name, parsed_ladder),
+            nodes=nodes,
+            gpus_per_node=gpus_per_node,
         )
+        if request.out_dir is not None:
+            request.check_topology(request.out_dir / ArtifactNames.record(request.machine))
+        return request
+
+    def check_topology(self, path: Path) -> None:
+        """Protect lists that share a filename across different allocations."""
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise SelectionError(f"--selection-out-dir: cannot read {path}: {error}") from error
+        if not isinstance(previous, dict):
+            raise SelectionError(f"--selection-out-dir: expected a JSON object in {path}")
+        # A caller can seed local.json with a profile before the first selection.
+        if "tests" not in previous and "topology" not in previous and "profile" in previous:
+            return
+        if previous.get("topology") != self.topology:
+            raise SelectionError(
+                f"--selection-out-dir: {path} records a different topology. "
+                "Use a separate output directory for each topology."
+            )
 
     @classmethod
     def out_dir_for(cls, text: Optional[str], machine: str, ladder: Ladder) -> Optional[Path]:

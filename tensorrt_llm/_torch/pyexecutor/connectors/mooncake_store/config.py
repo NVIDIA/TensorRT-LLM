@@ -439,8 +439,19 @@ class MooncakeStoreConnectorConfig:
         return not self.role.transfers
 
     @staticmethod
-    def from_file(path: str) -> "MooncakeStoreConnectorConfig":
-        """Read the topology from a vLLM-compatible Mooncake JSON config."""
+    def from_file(
+        path: str, pool: Optional["MooncakeStoreConfig"] = None
+    ) -> "MooncakeStoreConnectorConfig":
+        """Read the topology from a vLLM-compatible Mooncake JSON config.
+
+        Args:
+            path: The client config.
+            pool: The server's `mooncake_store` block, if it has one. A chain
+                setting the config leaves out takes the block's value, so a
+                config rendered by a launcher that predates the chain keys
+                does not turn off a host tier the block asked for. A value the
+                config states wins.
+        """
         with open(path) as handle:
             raw = json.load(handle)
         role = str(raw.get("role", StoreRole.BOTH.value)).strip().lower()
@@ -450,6 +461,13 @@ class MooncakeStoreConnectorConfig:
             known = ", ".join(member.value for member in StoreRole)
             raise ValueError(f"role={role!r} in {path} is not one of: {known}") from exc
         delete_delay_s = _json_number(raw, "exclusive_delete_delay_s", path)
+        if delete_delay_s is None and pool is not None:
+            delete_delay_s = getattr(pool, "exclusive_delete_delay_s", None)
+
+        def chain_flag(name: str) -> bool:
+            default = bool(getattr(pool, name, False)) if pool is not None else False
+            return _json_bool(raw, name, default, path)
+
         return MooncakeStoreConnectorConfig(
             master_server_address=raw.get("master_server_address", ""),
             metadata_server=raw.get("metadata_server") or DEFAULT_METADATA_SERVER,
@@ -470,7 +488,8 @@ class MooncakeStoreConnectorConfig:
             stage_through_host=_json_bool(raw, "stage_through_host", False, path),
             # A config provisioned for vLLM carries none of the staging,
             # asynchronous-load and chain settings below, and gets synchronous
-            # loads through 1 GiB of staging and no chain.
+            # loads through 1 GiB of staging. The chain settings it leaves out
+            # come from the server's mooncake_store block, if any.
             staging_buffer_bytes=parse_size(
                 raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_BYTES), strict_units=True
             ),
@@ -479,8 +498,8 @@ class MooncakeStoreConnectorConfig:
             soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
             group_blocks=_json_bool(raw, "group_blocks", False, path),
             stats_interval=_json_number(raw, "stats_interval", path),
-            host_tier_chain=_json_bool(raw, "host_tier_chain", False, path),
-            exclusive_pool=_json_bool(raw, "exclusive_pool", False, path),
+            host_tier_chain=chain_flag("host_tier_chain"),
+            exclusive_pool=chain_flag("exclusive_pool"),
             exclusive_delete_delay_s=(
                 DEFAULT_EXCLUSIVE_DELETE_DELAY_S if delete_delay_s is None else delete_delay_s
             ),
@@ -507,7 +526,7 @@ class MooncakeStoreConnectorConfig:
                 "started by the launcher rather than spawned by the server, "
                 "since it cannot inherit the path."
             )
-        return MooncakeStoreConnectorConfig.from_file(path)
+        return MooncakeStoreConnectorConfig.from_file(path, pool)
 
     def with_store_transport(
         self, rank: int, environ: Optional[Mapping[str, str]] = None

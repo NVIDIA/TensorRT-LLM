@@ -264,3 +264,56 @@ def test_context_gate_is_entered_once_per_rank_whatever_arrived_locally() -> Non
         ["prepare_context_requests:[1]"],
     ]
     assert [h.dist.calls for h in ranks] == [[], []]
+
+
+def test_only_idle_polls_can_wait_for_127_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = CoordinatorHarness()
+    monkeypatch.setattr(h.transceiver, "gen_poll_idle", lambda: True)
+    for _ in range(127):
+        h.coordinator.poll_gen_transfers(batch_full=lambda: True)
+    assert "check_gen_transfer_status:0" not in h.transceiver.call_log
+    h.coordinator.poll_gen_transfers(batch_full=lambda: True)
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+    h.coordinator.poll_gen_transfers(batch_full=lambda: True)
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+
+
+def test_full_batch_keeps_polling_both_ranks_until_idle(clock: dict[str, float]) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = _ranks(group, kv_transfer_timeout_ms=1000)
+    requests = [_receiving(h, 1, started_at=clock["t"]) for h in ranks]
+    for _ in range(3):
+        group.run(lambda rank: ranks[rank].coordinator.poll_gen_transfers(batch_full=lambda: True))
+    assert all(h.transceiver.call_log.count("check_gen_transfer_status:0") == 3 for h in ranks)
+    clock["t"] += 2.0
+    group.run(lambda rank: ranks[rank].coordinator.check_transfer_timeouts())
+    assert all(req.py_kv_transfer_timed_out for req in requests)
+
+
+def test_free_seat_and_attention_dp_force_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = CoordinatorHarness()
+    monkeypatch.setattr(h.transceiver, "gen_poll_idle", lambda: True)
+    h.coordinator.poll_gen_transfers(batch_full=lambda: True)
+    h.coordinator.poll_gen_transfers(batch_full=lambda: False)
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+    adp = CoordinatorHarness(enable_attention_dp=True)
+    monkeypatch.setattr(adp.transceiver, "gen_poll_idle", lambda: True)
+    adp.coordinator.poll_gen_transfers(batch_full=lambda: True)
+    assert adp.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+
+
+def test_recovery_capability_keeps_polling_without_scanning_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+    h = CoordinatorHarness()
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._gen_idle_agreed = True
+    transceiver._agent_recovery = True
+    monkeypatch.setattr(h.transceiver, "gen_poll_idle", transceiver.gen_poll_idle)
+    h.coordinator.poll_gen_transfers(batch_full=lambda: pytest.fail("unexpected request scan"))
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+    transceiver._agent_recovery = False
+    h.coordinator.poll_gen_transfers(batch_full=lambda: True)
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1

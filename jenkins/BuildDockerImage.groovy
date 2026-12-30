@@ -112,6 +112,8 @@ def IMAGE_KEY_TO_TAG = "image_key_to_tag"
 @Field
 def TRTLLM_VERSION_OVERRIDE = "trtllm_version_override"
 @Field
+def RUN_MODE = "run_mode"
+@Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
 def BOLT_PROFILE_REF = "bolt_profile_ref"
@@ -125,6 +127,7 @@ def globalVars = [
     (ACTION_INFO): null,
     (IMAGE_KEY_TO_TAG): [:],
     (TRTLLM_VERSION_OVERRIDE): null,
+    (RUN_MODE): null,
     (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
     // Pre-declared so updateMapWithJson() populates it from the parent: that
     // helper only updates keys already present here, so an absent key is

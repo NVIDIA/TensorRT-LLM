@@ -18,12 +18,11 @@ if TYPE_CHECKING:
 
 class Dsv4RouterLogits(OpWrapper):
     """fp32 `[M, E]` logits of bf16 rows `x` `[M, H]` against the bf16 gate `weight` `[E, H]`, accumulated in fp32:
-    stock's gate itself (`DeepseekV4Gate.forward` -> `router_gemm_autotuned`). Its runner (`RouterGemmRunner`) has two
-    tactics, 0 the engine's low-M warp-MMA kernel with bf16 weights (`low_m_gemm.bf16_lowm_linear`, up to 64 rows) and
-    -1 `dsv3_router_gemm_op` (its per-shape kernel, else cuBLAS); the autotuner picks one per power-of-two row bucket up
-    to 64 (more rows, and a cache miss, run -1). The two sum in different orders, so the logits follow stock's pick bit
-    for bit only by asking the same tuner (GB300 tep8: stock runs tactic 0 on a 19-row prompt and -1 on 36- and 48-row
-    ones, whose logits a fixed low-M kernel missed by ~1e-6 relative -- enough to move one row's routing).
+    stock's gate itself (`DeepseekV4Gate.forward` -> `router_gemm_autotuned`). Both paths share
+    a tuner for the stock router GEMM (tactic -1, also the cache miss fallback) and the low-M warp-MMA
+    kernel (tactic 0, up to 64 rows). On SM103 with PDL, tactic 1 also profiles the native kernel for two
+    or six rows with 32-byte aligned inputs and a 16-byte aligned [384, 5120] weight.
+    Sharing the same tactic matters because even a small change in accumulation order can change routing.
     With `partials` and 12..1280 rows on sm_100 / sm_103 (65..1280 elsewhere) the result is the engine's
     `RouterLogitPartials` instead: fp32 K-chunk partials `[S, M, E]` from one strided-batched GEMM, which
     `dsv4_route_nvfp4_quant` sums (s = 0..S-1) as it loads them, so the split-K reduce launch (from 12 rows, the tuned
@@ -92,7 +91,9 @@ class Dsv4RouterLogits(OpWrapper):
                 return rlp.router_logit_partials(x, weight)
         from tensorrt_llm._torch.custom_ops.torch_custom_ops import router_gemm_autotuned
 
-        return router_gemm_autotuned(x if x.is_contiguous() else x.contiguous(), weight)
+        return router_gemm_autotuned(
+            x if x.is_contiguous() else x.contiguous(), weight, use_sm103_low_m=True
+        )
 
     def reference(
         self, x: torch.Tensor, weight: torch.Tensor, partials: bool = False

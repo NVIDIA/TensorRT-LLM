@@ -408,7 +408,13 @@ def decode_main_bank(
         raise ValueError("CSA2 MAIN bank marks must be contiguous CUDA UINT8[rows]")
     # Rows on 8-byte strides read their payloads as words, so any row can be read.
     readable = main_pool.shape[0] > 0 and main_pool.stride(0) % 8 == 0
-    _compiled(pages.dtype, plan.page_size, marks is not None, readable, False, scale_exponent)(
+    marked = marks is not None
+    from ...fmha import prims_ts_precompile
+
+    if prims_ts_precompile.in_warmup() and not torch.cuda.is_current_stream_capturing():
+        # Warmup context steps may hit only one bank-marking mode; precompile the sibling.
+        _compiled(pages.dtype, plan.page_size, not marked, readable, False, scale_exponent)
+    _compiled(pages.dtype, plan.page_size, marked, readable, False, scale_exponent)(
         main_pool,
         pages,
         offsets,
