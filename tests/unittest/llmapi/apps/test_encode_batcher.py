@@ -500,38 +500,98 @@ async def test_submit_many_input_too_long_enqueues_nothing():
         await batcher.shutdown()
 
 
-async def test_submit_many_failure_cancels_queued_inputs():
-    """When one batch of a group fails, the group's inputs still queued are not encoded.
-
-    The worker may already have taken the next batch of the group when the failure
-    reaches the caller; inputs still waiting in the queue are skipped.
-    """
+@pytest.mark.parametrize("grouped", [False, True], ids=["single", "group"])
+async def test_cancelled_inputs_free_capacity_before_the_worker_drains(grouped: bool) -> None:
+    """A replacement fits between cancellation and the next dequeue."""
     import asyncio
 
     calls = []
 
-    def encode_fn(batch):
-        calls.append([list(t) for t in batch])
-        if len(calls) == 1:
-            raise RuntimeError("encode failed")
-        return [sum(token_ids) for token_ids in batch]
+    def encode_fn(batch: list[list[int]]) -> list[int]:
+        calls.extend(batch)
+        return [tokens[0] for tokens in batch]
 
     batcher = EncodeBatcher(
-        encode_fn,
-        max_batch_size=1,  # one input per batch, so the first batch fails alone
-        max_queue_delay=0.01,
-        max_queue_size=100,
+        encode_fn, max_batch_size=1, max_queue_delay=0, max_queue_size=4 if grouped else 3
     )
+    # Leave the worker stopped to keep both live inputs in the queue.
+    first = asyncio.create_task(batcher.submit([1]))
+    cancelled = asyncio.create_task(
+        batcher.submit_many([[2], [3]]) if grouped else batcher.submit([2])
+    )
+    last = asyncio.create_task(batcher.submit([4]))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    try:
+        replacement = asyncio.create_task(
+            batcher.submit_many([[5], [6]]) if grouped else batcher.submit([5])
+        )
+        await asyncio.sleep(0)
+        await batcher.start()
+        results = await asyncio.wait_for(asyncio.gather(first, last, replacement), timeout=3.0)
+        assert results == [1, 4, [5, 6] if grouped else 5]
+        assert calls == ([[1], [4], [5], [6]] if grouped else [[1], [4], [5]])
+    finally:
+        await batcher.shutdown()
+
+
+async def test_worker_skips_input_cancelled_before_discard() -> None:
+    """A cancelled input dequeued before discard must not take a batch slot."""
+    import asyncio
+
+    calls = []
+
+    def encode_fn(batch: list[list[int]]) -> list[int]:
+        calls.append(batch)
+        return [tokens[0] for tokens in batch]
+
+    batcher = EncodeBatcher(encode_fn, max_batch_size=2, max_queue_delay=0.1, max_queue_size=3)
+    await batcher.start()
+    try:
+        cancelled = asyncio.create_task(batcher.submit([1]))
+        await asyncio.sleep(0)  # The queued input wakes the worker.
+        cancelled.cancel()  # The worker runs before submit() can discard the input.
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+
+        assert await asyncio.wait_for(batcher.submit_many([[2], [3]]), timeout=3.0) == [2, 3]
+        assert calls == [[[2], [3]]]
+    finally:
+        await batcher.shutdown()
+
+
+async def test_submit_many_failure_cancels_queued_inputs() -> None:
+    """A failed group frees its queued slots before the worker can drain them."""
+    import asyncio
+    import threading
+
+    calls = []
+    release = threading.Event()
+
+    def encode_fn(batch: list[list[int]]) -> list[int]:
+        calls.append(batch)
+        if len(calls) == 1:
+            raise RuntimeError("encode failed")
+        # The worker may already be encoding the second input when the caller
+        # gets the error. Keep it from draining the rest before admission.
+        assert release.wait(timeout=5.0)
+        return [sum(tokens) for tokens in batch]
+
+    batcher = EncodeBatcher(encode_fn, max_batch_size=1, max_queue_delay=0.01, max_queue_size=4)
     await batcher.start()
     try:
         with pytest.raises(RuntimeError, match="encode failed"):
             await batcher.submit_many([[1], [2], [3], [4]])
-        # The worker skips the rest of the group and keeps serving.
-        assert await asyncio.wait_for(batcher.submit([5]), timeout=1.0) == 5
+        replacement = asyncio.create_task(batcher.submit_many([[5], [6], [7], [8]]))
+        asyncio.get_running_loop().call_soon(release.set)
+        assert await asyncio.wait_for(replacement, timeout=3.0) == [5, 6, 7, 8]
         assert calls[0] == [[1]]
-        assert calls[-1] == [[5]]
         assert [[3]] not in calls and [[4]] not in calls
     finally:
+        release.set()
         await batcher.shutdown()
 
 

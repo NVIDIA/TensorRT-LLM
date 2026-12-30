@@ -20,7 +20,9 @@ from tensorrt_llm._torch.models.checkpoints.hf.llava_next_weight_mapper import \
     LlavaNextHfWeightMapper
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalParams, split_multimodal_embedding_items)
+    MultimodalParams, _call_hf_processor, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import (_token_id_array, _tokenize_ids,
+                                              _tokenize_text)
 
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
@@ -351,8 +353,7 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         text_prompt = inputs.get("prompt")
         prompt_token_ids = inputs.get("prompt_token_ids")
         if text_prompt:
-            prompt_token_ids = self.tokenizer(
-                text_prompt, return_tensors="pt").input_ids[0].tolist()
+            prompt_token_ids = _tokenize_ids(self.tokenizer, text_prompt)
         elif not prompt_token_ids:
             raise ValueError(
                 "Text prompt or token IDs are required but neither is provided")
@@ -426,13 +427,15 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         prompt_token_ids = inputs.get("prompt_token_ids")
         if prompt_token_ids is not None:
             # Token IDs already provided (e.g. tokenized+MM path): use directly, skip tokenization.
-            input_ids = torch.tensor(prompt_token_ids, dtype=torch.long)
+            input_ids = torch.as_tensor(_token_id_array(prompt_token_ids),
+                                        dtype=torch.long)
         else:
             text_prompt = inputs.get("prompt")
             if not text_prompt:
                 raise ValueError(
                     "Either 'prompt' (text) or 'prompt_token_ids' is required")
-            input_ids = self.tokenizer(text_prompt,
+            input_ids = _tokenize_text(self.tokenizer,
+                                       text_prompt,
                                        return_tensors="pt").input_ids[0]
 
         mm_features = multimodal_embedding["image"]
@@ -467,15 +470,16 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         if not images:
             processor = self.processor
             assert hasattr(processor, "tokenizer")
-            return processor.tokenizer(text_prompt,
-                                       return_tensors="pt").input_ids[0].to(
-                                           torch.int32).tolist(), {}
+            return _tokenize_ids(processor.tokenizer, text_prompt,
+                                 int32=True), {}
 
-        processed_values = self.processor(
-            text=text_prompt,
-            images=images,
-            do_rescale=not (images and isinstance(images[0], torch.Tensor)),
-            return_tensors="pt")
+        processed_values = _call_hf_processor(
+            self.processor,
+            dict(
+                text=text_prompt,
+                images=images,
+                do_rescale=not (images and isinstance(images[0], torch.Tensor)),
+                return_tensors="pt"))
         # Keep image_token_index in-vocab; mm positions are located by
         # the model engine via ``torch.isin(input_ids, mm_token_ids)``.
         fused_input_ids = processed_values['input_ids'][0]

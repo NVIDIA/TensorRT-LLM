@@ -282,6 +282,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
     # _on_lost_kv_cache.
     _lost_kv_error: Optional[RemoteMemError] = None
+    # Active state of the target cache before the last refused generation admission.
+    # Separates genuine self-eviction from rollback of a temporary resume.
+    _failed_gen_was_active: bool = True
     # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
     # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
@@ -293,11 +296,16 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     _block_aligned_context_chunks = False
     _ctx_decoder_held = False
+    # A positive forward limit enables overlap prefetch.
+    _prefetch_batch_size = 0
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
     _num_ctx_decoder_hold_passes = 0
     _num_ctx_decoder_held_requests = 0
+    _gpu_resume_pressure: bool = False
+    _phase2_gpu_can_resume: Optional[bool] = None
+    _ctx_prepare_failed: bool = False
     # Out-of-pages retry gate defaults (set per instance by _oop_gate_init); an instance built
     # without __init__ attempts every pass.
     _oop_gate_track = False
@@ -314,6 +322,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _admission_pass_active: bool = False
     _uncharged_park_ids: frozenset[int] = frozenset()
     _ctx_chunk_cost_policy: Optional["ContextChunkCostPolicy"] = None
+    _gen_paused_ids: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -778,6 +787,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Claimable reuse (probe results capped like the claim) of this scheduling
         # pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
+        self._gpu_resume_pressure = False
+        self._phase2_gpu_can_resume: Optional[bool] = None
+        self._ctx_prepare_failed = False
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
         # Otherwise it ranks on the local cache only.
@@ -975,6 +987,65 @@ class KVCacheV2Scheduler(RequestScheduler):
         if defer_remote_tail_context and remote_mode is not None:
             return False
         return exclusive_remote_mode is None or remote_mode == exclusive_remote_mode
+
+    @property
+    def prioritizes_first_token_gen(self) -> bool:
+        return self._prioritize_first_token_gen
+
+    def set_prefetch_batch_size(self, batch_size: int) -> None:
+        """Limit forward passes to the executor cap during prefetch."""
+        self._prefetch_batch_size = min(batch_size, self.max_num_requests)
+        # Map each rejected request to its free block count and next retry iteration.
+        self._prefetch_floors: dict[int, tuple[int, int]] = {}
+
+    def _free_prefetch_seats(self, active_requests: RequestList) -> int:
+        """Count regular receive seats and discard retry limits for requests that left GEN_INIT."""
+        seated = (
+            self._generation_in_progress_state_value,
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value,
+            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value,
+            self._context_init_state_value,
+            self._encoder_init_state_value,
+        )
+        if self._prefetch_floors:
+            waiting = {
+                req.py_request_id
+                for req in active_requests
+                if req.state_value == self._disagg_gen_init_state_value
+            }
+            for rid in self._prefetch_floors.keys() - waiting:
+                del self._prefetch_floors[rid]
+        # Padding consumes KV and forward budget but has its own reserved slot.
+        occupied = sum(
+            req.state_value in seated and not req.is_attention_dp_dummy for req in active_requests
+        )
+        return max(0, self._prefetch_batch_size - occupied)
+
+    def _try_prefetch(
+        self, req: LlmRequest, budget: BudgetTracker, active_requests: RequestList
+    ) -> ScheduleAction:
+        """Keep one free GPU block for each seat before prefetch."""
+        rid = req.py_request_id
+        free = self.kv_cache_manager.num_free_gpu_blocks()
+        floor = self._prefetch_floors.get(rid)
+        if floor is not None:
+            # Decode growth can fall even when the number of free blocks stays constant.
+            blocks, retry_at = floor
+            if free <= blocks and self._sched_iter < retry_at:
+                return ScheduleAction.SKIP
+            del self._prefetch_floors[rid]
+        action, _ = self._try_schedule_disagg_gen_init(req, budget)
+        if action is not ScheduleAction.SCHEDULED:
+            return action
+        remaining = self.kv_cache_manager.num_free_gpu_blocks()
+        if remaining >= self._prefetch_batch_size and self.kv_cache_manager.prefetch_growth_fits(
+            active_requests, remaining
+        ):
+            return action
+        # A shrink can leave a remote-tail prefix pinned on a GPU-only worker.
+        self.release_context_admission(req)
+        self._prefetch_floors[rid] = (free, self._sched_iter + _OOP_GATE_MAX_SKIP)
+        return ScheduleAction.SKIP
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's KV-transfer window (DisaggTransferAdmissionController).
@@ -1457,7 +1528,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         budget = BudgetTracker(
             self.max_num_tokens,
-            self.max_num_requests,
+            self._prefetch_batch_size or self.max_num_requests,
             self.peft_cache_manager,
             ctx_cost_pass=ctx_cost_pass,
         )
@@ -1497,6 +1568,17 @@ class KVCacheV2Scheduler(RequestScheduler):
                     0 if (req.is_generation_only_request and req.py_decoding_iter == 0) else 1
                 )
             )
+
+        regular_attempts = None
+        prefetch_closed = False
+        if self._prefetch_batch_size:
+            # Keep running decodes first. Landed requests must grow before new receives allocate KV.
+            priority = {
+                LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value: 1,
+                self._disagg_gen_init_state_value: 2,
+            }
+            requests_list.sort(key=lambda req: priority.get(req.state_value, 0))
+            regular_attempts = self._free_prefetch_seats(active_requests)
 
         # Resume deadlines take precedence over the first-token preference.
         if self._gen_resumed_ids:
@@ -1572,7 +1654,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # charge in sync with _try_schedule_generation and scheduleGenerationPrefix.
                 self._lost_kv_error = None
                 failed_allocation_tokens = None
-                if self._try_allocate_generation(req):
+                if self._try_allocate_prefix_generation(req):
                     req_it = 1
                     tokens = 0
                     remaining_tokens = None if max_tokens is None else max_tokens - head_tokens
@@ -1583,7 +1665,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                                 requests_list,
                                 remaining_requests,
                                 remaining_tokens,
-                                self._try_allocate_generation,
+                                self._try_allocate_prefix_generation,
                                 req_it,
                             )
                         )
@@ -1669,10 +1751,21 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req_it += 1
                     continue
 
-                action, tokens = self._try_schedule_disagg_gen_init(req, budget)
+                if regular_attempts == 0:
+                    if prefetch_closed:
+                        req_it += 1
+                        continue
+                    action = self._try_prefetch(req, budget, active_requests)
+                else:
+                    # A failed regular attempt must not give a surplus request an unchecked seat.
+                    if regular_attempts is not None:
+                        regular_attempts -= 1
+                    action, _ = self._try_schedule_disagg_gen_init(req, budget)
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
+                    # Finish the regular attempts but defer all extra receives until the next pass.
+                    prefetch_closed = True
                     req_it += 1
                     continue
                 disagg_candidates.append(req)
@@ -1691,6 +1784,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Budget check for non-disagg requests (disagg bypasses this
             # because it doesn't participate in the forward pass).
             if budget.requests_full:
+                if self._prefetch_batch_size:
+                    # Later generation-init requests can still start a transfer.
+                    req_it += 1
+                    continue
                 break
 
             if not (
@@ -1950,6 +2047,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
 
+        self._phase2_gpu_can_resume = None
         for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
             if starved_pass:
                 if not ctx_requests:
@@ -2067,6 +2165,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         )
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
+                        self._phase2_gpu_can_resume = None
                         self._lost_kv_error = error
                         self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
                         continue
@@ -2123,6 +2222,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         if req.is_first_context_chunk:
                             first_chunk_contributors[first_new_block] = req.py_request_id
 
+        self._phase2_gpu_can_resume = None
         if not self._adp_prefill_hold:
             self._prev_first_chunk_contributors = first_chunk_contributors
         self._ctx_chunk_cap_this_pass = None
@@ -2832,8 +2932,29 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req, self.kv_cache_manager, admitted=False
                 )
             logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
+            # A failed resize can still own a matched prefix that running decodes need.
+            if self._prefetch_batch_size and self._holds_context_cache(req):
+                self.release_context_admission(req)
             return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
+
+    def _snapshot_gpu_can_resume(self) -> bool:
+        """Return cached Phase-2 fresh-cache resume availability across target and draft pools.
+
+        Keeps the cached answer within the current Phase-2 pass across skipped fresh first
+        chunks and consecutive failed fresh first-chunk prepares; cleared when the pressure
+        latch drops, on any other scheduling attempt, on ``RemoteMemError``, and at pass
+        boundaries.
+        """
+        cached = self._phase2_gpu_can_resume
+        if cached is not None:
+            return cached
+        can_resume = bool(self.kv_cache_manager.can_resume_fresh_cache())
+        draft_mgr = self.draft_kv_cache_manager
+        if can_resume and draft_mgr is not None and draft_mgr is not self.kv_cache_manager:
+            can_resume = bool(draft_mgr.can_resume_fresh_cache())
+        self._phase2_gpu_can_resume = can_resume
+        return can_resume
 
     def _try_schedule_context(
         self,
@@ -2857,8 +2978,34 @@ class KVCacheV2Scheduler(RequestScheduler):
         `kv_cache_config.enable_disagg_completion_reservation` is set, a
         connector first chunk can be deferred for completion headroom; the
         rollback below also drops its bound.
+
+        After a fresh first chunk fails preparation above ``max_util_for_resume``,
+        later fresh first chunks skip (chunked) or stop (non-chunked) until GPU
+        utilization drops.
         """
         first_chunk = req.is_first_context_chunk
+        fresh_first_chunk = (
+            first_chunk
+            and not self._holds_context_cache(req)
+            and not self.has_cp_helix
+            and self.kv_cache_manager.dkv is None
+        )
+        if fresh_first_chunk and self._gpu_resume_pressure:
+            if self.kv_cache_manager.completion_admission_blocked(req):
+                return ScheduleAction.SKIP, 0, False
+            if not self._snapshot_gpu_can_resume():
+                logger.debug(
+                    "Context request %s waits for GPU room: utilization above max_util_for_resume",
+                    req.py_request_id,
+                )
+                return (
+                    ScheduleAction.SKIP if self.chunking_enabled else ScheduleAction.STOP,
+                    0,
+                    False,
+                )
+            self._gpu_resume_pressure = False
+            self._phase2_gpu_can_resume = None
+        self._ctx_prepare_failed = False
         gate = False
         if self.chunking_enabled:
             if (
@@ -2880,10 +3027,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         else:
             result = self._try_schedule_context_full(req, budget, preempt_for_pages)
 
+        # A failed fresh first chunk frees its caches below, so GPU utilization is no
+        # higher after it: keep the answer read after the previous such failure, and
+        # drop it after any other attempt.
+        if not (fresh_first_chunk and self._ctx_prepare_failed):
+            self._phase2_gpu_can_resume = None
         if first_chunk and result[0] is not ScheduleAction.SCHEDULED:
             # Failed admission must not retain prefix-reuse holds. Suspension
             # alone cannot release them when the last cache tier is full.
             self.release_context_admission(req)
+            if fresh_first_chunk and self._ctx_prepare_failed:
+                if not self._snapshot_gpu_can_resume():
+                    self._gpu_resume_pressure = True
 
         if gate:
             # After the release: the recorded page counts include what it gave back.
@@ -3015,6 +3170,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Prepare first so block reuse updates context_remaining_length
         # before budget check.
         if not self._prepare_context_pair(req):
+            self._ctx_prepare_failed = True
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
             self._preempt_for_resume(req, preempt_for_pages)
             return ScheduleAction.STOP, 0, False
@@ -3219,6 +3375,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
         if not self._prepare_context_pair(req):
+            self._ctx_prepare_failed = True
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
@@ -3960,10 +4117,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
+        if self.kv_cache_manager.defers_generation_resume(req):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         if failed_allocation_tokens is not None:
-            # Prefix admission already checked the budget and attempted allocation.
-            # Preserve the manager and any lost-KV error for the recovery steps below.
+            # Prefix admission already checked the budget and attempted allocation (or left
+            # it to the deferral above).
+            # Preserve the manager, prior active state, and any lost-KV error for recovery.
             req_tokens = failed_allocation_tokens
+            was_active = self._failed_gen_was_active
         else:
             beam_width = (
                 1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
@@ -3981,9 +4143,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._lost_kv_error = None
             if self._try_allocate_generation(req):
                 return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+            was_active = self._failed_gen_was_active
 
         if self._lost_kv_error is not None:
-            lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+            lost = self._on_lost_kv_cache(
+                req,
+                inflight_request_ids,
+                recompute_paused,
+                rollback_temporary_resume=not was_active,
+            )
             return lost, 0, scheduled_beam_width, req_it_end
 
         success = False
@@ -3994,7 +4162,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             # replace, and costs no running request a suspend or a recompute.
             success = self._try_allocate_generation(req)
             if self._lost_kv_error is not None:
-                lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                lost = self._on_lost_kv_cache(
+                    req,
+                    inflight_request_ids,
+                    recompute_paused,
+                    rollback_temporary_resume=not was_active,
+                )
                 return lost, 0, scheduled_beam_width, req_it_end
 
         if not success and req.py_request_id == pending_multistep_request_id:
@@ -4049,7 +4222,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if self._lost_kv_error is not None:
             # Lost only once a victim made room for its resume; the ladders stopped there.
-            lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+            lost = self._on_lost_kv_cache(
+                req,
+                inflight_request_ids,
+                recompute_paused,
+                rollback_temporary_resume=not was_active,
+            )
             return lost, 0, scheduled_beam_width, req_it_end
 
         if success:
@@ -4070,50 +4248,97 @@ class KVCacheV2Scheduler(RequestScheduler):
         elif self.kv_cache_manager.is_request_active(
             req.py_request_id
         ) and not self._has_pending_connector_load(req):
-            logger.debug(
-                f"[V2Scheduler] Self-evicting request {req.py_request_id} "
-                f"(state={req.state.name}) to free GPU pages"
-            )
+            if was_active:
+                logger.debug(
+                    f"[V2Scheduler] Self-evicting request {req.py_request_id} "
+                    f"(state={req.state.name}) to free GPU pages"
+                )
+                evicted.append(req)
+            # Rollback of a temporary resume frees no net pages and must not clear a stall.
             self._suspend_request(req)
-            evicted.append(req)
 
         return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+
+    def _try_allocate_prefix_generation(self, req: LlmRequest) -> bool:
+        """Admit one generation step from prefix admission.
+
+        Refuses a request whose resume must wait, without touching its cache. The refusal
+        reaches ``_try_schedule_generation``, which checks the deferral first and skips it.
+        """
+        if self.kv_cache_manager.defers_generation_resume(req):
+            return False
+        return self._try_allocate_generation(req)
 
     def _try_allocate_generation(self, req: LlmRequest) -> bool:
         """Atomically admit one generation step in target and draft pools.
 
         The draft pool mirrors the target pool's requests and token counts (a
-        standalone drafter's pool may use its own ``tokens_per_block``), so a
-        draft-side failure just means this request does not fit. Roll the target growth back and report
-        a plain allocation failure, letting the caller run the same evict /
-        recompute-pause / self-suspend ladder it uses for target-pool pressure.
+        standalone drafter's pool may use its own ``tokens_per_block``). A
+        target ``RemoteMemError`` records ``self._lost_kv_error`` and returns
+        False. A draft refusal or draft ``RemoteMemError`` rolls the target
+        growth back and leaves the target active for the scheduler retry ladder.
+        ``_try_schedule_generation`` suspends both pools once it gives up on
+        the request, or rolls back a temporary resume if lost-KV recovery fails
+        the request alone.
 
         An unpaired draft pool sizes itself in ``prepare_resources`` rather than
         here, but its mirror still has to be admitted under this rollback: see
         ``_admit_unpaired_draft``.
         """
+        draft_kv_manager = self.draft_kv_cache_manager
+        target_was_active = (
+            self.kv_cache_manager.is_request_active(req.py_request_id)
+            if draft_kv_manager is not None
+            else True
+        )
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
                 self._short_manager = self.kv_cache_manager
+                self._failed_gen_was_active = (
+                    target_was_active
+                    if draft_kv_manager is not None
+                    else self.kv_cache_manager._last_gen_alloc_was_active
+                )
                 return False
         except RemoteMemError as error:
             # Its resume read pages a failed remote cache level took with it: no room brings them back.
             self._lost_kv_error = error
+            self._failed_gen_was_active = (
+                target_was_active
+                if draft_kv_manager is not None
+                else self.kv_cache_manager.is_request_active(req.py_request_id)
+            )
             return False
 
-        draft_manager = self._joint_draft_manager
-        if draft_manager is None:
-            if self._admit_unpaired_draft(req):
-                return True
-        elif draft_manager.try_allocate_generation(req):
+        if draft_kv_manager is None:
             return True
 
-        self._short_manager = self.draft_kv_cache_manager
+        draft_manager = self._joint_draft_manager
+        try:
+            ok = (
+                self._admit_unpaired_draft(req)
+                if draft_manager is None
+                else draft_manager.try_allocate_generation(req)
+            )
+        except RemoteMemError as error:
+            self._lost_kv_error = error
+            ok = False
+        if ok:
+            return True
+
+        self._short_manager = draft_kv_manager
+        self._failed_gen_was_active = target_was_active
+        # Shrink target capacity while the target cache is active.
         self.kv_cache_manager.revert_allocate_generation(req)
         return False
 
     def _on_lost_kv_cache(
-        self, req: LlmRequest, inflight_request_ids: set[int], recompute_paused: RequestList
+        self,
+        req: LlmRequest,
+        inflight_request_ids: set[int],
+        recompute_paused: RequestList,
+        *,
+        rollback_temporary_resume: bool = False,
     ) -> ScheduleAction:
         """Handle *req* after its cache's resume raised ``_lost_kv_error``: pages it needs were on a remote cache
         level that failed, which the manager retires and unlinks from the reuse tree.
@@ -4148,7 +4373,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed remote cache level and "
                 f"cannot recompute them here; failing it: {error}"
             )
-            self._clear_request_runtime_state(req)
+            if (
+                rollback_temporary_resume
+                and self.kv_cache_manager.is_request_active(req.py_request_id)
+                and not self._has_pending_connector_load(req)
+            ):
+                self._suspend_request(req)
+            else:
+                self._clear_request_runtime_state(req)
             if all(lost is not req for lost, _ in self._lost_kv_requests):
                 message = f"KV cache pages lost with a failed remote cache level: {error}"
                 self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
@@ -4466,6 +4698,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             # Defer terminal failure until a non-held pass tests Phase 2 admission.
             return
+        if any(self.kv_cache_manager.is_request_active(rid) for rid in self._gen_paused_ids):
+            # Paused GEN residents keep active GPU pages until their pause ends.
+            return
 
         self._stalled_schedules += 1
         if self._stalled_schedules < self._DEADLOCK_STALL_ITERS:
@@ -4610,7 +4845,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"kv_connector={has_connector}; "
             f"cache_tier_below_gpu={self.kv_cache_manager.has_cache_tier_below_gpu}; "
             f"transfers_in_flight={transfers_in_flight}; "
-            f"local_retiring_gen_receives={self._retiring_gen_receives_probe()}"
+            f"local_retiring_gen_receives={self._retiring_gen_receives_probe()}; "
+            f"gpu_resume_pressure={getattr(self, '_gpu_resume_pressure', False)}"
         )
 
     def _free_kv_caches(self, req: LlmRequest) -> None:
