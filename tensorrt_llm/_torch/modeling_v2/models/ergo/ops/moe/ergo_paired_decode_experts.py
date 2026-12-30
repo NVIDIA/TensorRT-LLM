@@ -104,8 +104,8 @@ class ErgoPairedDecodeExperts(OpWrapper):
     bit for bit with `ergo_shared_decode_experts` and `ergo_pair_exchange` on the same inputs,
     eagerly and in CUDA graph replays.
 
-    The DEP32 worker runs the op on a 32-rank exchange, with or without one replica slot per rank.
-    With replica slots the routes name slots and the expert weights hold every slot of this rank.
+    The DEP32 worker runs the op on a 32-rank exchange with one replica slot per rank. With replica
+    slots the routes name slots and the expert weights hold every slot of this rank.
     `_ergo_dep32_decode_experts_rank_job.py` runs the 32-rank cells without replica slots on eight
     trays. It compares the op with its reference, and bit for bit with the 16-rank launch on the
     same tokens. `_ergo_decode_replicas_rank_job.py` runs the cells with replica slots. It compares
