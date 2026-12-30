@@ -495,6 +495,7 @@ def test_token_graph_capture_and_replay_enter_moe_iteration_context() -> None:
             return {"logits": torch.tensor([[2.0]])}
 
     runner = object.__new__(EncoderRunner)
+    runner._mapping = SimpleNamespace(world_size=1)
     runner._moe_load_balancer = load_balancer
     runner._encoder_cuda_graph_runner = _GraphRunner()
     prepared = EncoderPreparedInputs(
