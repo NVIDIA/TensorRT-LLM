@@ -393,7 +393,7 @@ def _watch_attached_frontends(children: list, interval_s: float = 1.0) -> thread
                 if code is None or stopping.is_set():
                     continue
                 del alive[frontend_id]
-                if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+                if envs.PROMETHEUS_MULTIPROC_DIR:
                     # Lazy: prometheus_client reads the directory at import.
                     from prometheus_client import multiprocess
 
