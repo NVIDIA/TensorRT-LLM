@@ -120,7 +120,6 @@ BASELINE = {
         "test_http_handlers_forward_hints OpenAIServer",
     ],
     "tests/unittest/llmapi/test_llm_serving.py": [
-        "test_openai_completion_list_prompt_stream_reuses_stream_metadata.run_request OpenAIServer",
         "test_startup_metrics_by_server_info OpenAIServer",
     ],
     "tests/unittest/llmapi/test_rl_control_auth.py": [

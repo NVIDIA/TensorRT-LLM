@@ -6,8 +6,8 @@ import json
 
 import pytest
 from fastapi.responses import StreamingResponse
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
-from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import GenerationResultBase
 from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
@@ -257,24 +257,21 @@ def test_startup_metrics_by_server_info(
 
 
 @pytest.mark.parametrize(("prompt", "expected_indexes"), [("A", {0}), (["A", "B"], {0, 1})])
-def test_openai_completion_stream_reuses_stream_metadata(prompt, expected_indexes) -> None:
+def test_openai_completion_stream_reuses_stream_metadata(
+    tmp_path, prompt, expected_indexes
+) -> None:
     async def run_request():
         generator = _FakeCompletionGenerator()
-        server = object.__new__(OpenAIServer)
-        server.generator = generator
-        server.model = "test-model"
-        server.model_config = _FakeModelConfig()
-        server.tokenizer = None
-        server.metrics_collector = None
-        server._collect_perf_metrics = False
-        server._input_proc_executor = None
-        server._adjusted_steady_clock = AdjustedSteadyClock()
-
-        request = CompletionRequest(model="test-model", prompt=prompt, stream=True)
-        response = await server.openai_completion(request, _FakeRawRequest())
-        assert isinstance(response, StreamingResponse)
-        chunks = [chunk async for chunk in response.body_iterator]
-        return generator, _stream_payloads_from_chunks(chunks)
+        with isolated_serve_env(tmp_path) as env:
+            server = env.build_openai_server(AggConfig(model_name="test-model"))
+            server.generator = generator
+            server.model_config = _FakeModelConfig()
+            server.tokenizer = None
+            request = CompletionRequest(model="test-model", prompt=prompt, stream=True)
+            response = await server.openai_completion(request, _FakeRawRequest())
+            assert isinstance(response, StreamingResponse)
+            chunks = [chunk async for chunk in response.body_iterator]
+            return generator, _stream_payloads_from_chunks(chunks)
 
     generator, payloads = asyncio.run(run_request())
     # A second worker starts its own executor ID sequence at 100.
