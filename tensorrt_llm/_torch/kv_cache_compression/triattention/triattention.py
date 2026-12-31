@@ -247,8 +247,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         draft_kv_cache_manager: Optional[KVCacheManagerV2] = None,
     ) -> None:
         """Finalize state whose geometry is owned by the constructed KVCMs."""
-        if self.kv_cache_manager is not None:
-            self.unbind_kv_cache_managers()
         # Only the owning PP rank can see a local override. Report it during coordinated binding.
         if self._vanilla_layer is not None:
             raise ValueError(
@@ -269,13 +267,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         ):
             raise ValueError("Dense draft compaction requires full-attention layers")
-        max_draft_tokens = int(kv_cache_manager.max_total_draft_tokens)
-        # Cover acceptance at the threshold and one resumed step.
-        width = self.budget + self.beta + 2 * max_draft_tokens + 1
-        alignment = _SELECTION_WIDTH_ALIGNMENT
-        self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
-        shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
-        self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
         windows = self._attention_windows.copy()
         for layer in draft_layers:
             windows.setdefault(layer, None)
@@ -293,9 +284,17 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             if draft_kv_cache_manager is not None
             else None
         )
+        shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
+        self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         try:
-            self._initialize_dense_kv(layout, draft_layout)
+            # Cover acceptance at the threshold and one resumed step.
+            width = self.budget + self.beta + 2 * int(kv_cache_manager.max_total_draft_tokens) + 1
+            alignment = _SELECTION_WIDTH_ALIGNMENT
+            self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
+            self._initialize_dense_kv(
+                layout, draft_layout, score_token_capacity=self._selection_width_capacity + 128
+            )
         except BaseException:
             self.unbind_kv_cache_managers()
             raise
@@ -600,7 +599,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     # ---- persistent state + score runtime ----
 
-    def _initialize_dense_kv(self, layout: KVLayout, draft_layout: KVLayout | None = None) -> None:
+    def _initialize_dense_kv(
+        self,
+        layout: KVLayout,
+        draft_layout: KVLayout | None = None,
+        *,
+        score_token_capacity: int,
+    ) -> None:
         """Compile scoring against the same views that will be used for movement."""
         draft_layers = self.kv_cache_manager.draft_layer_ids
         # Only full-attention target layers need calibration. The mover keeps the full layout.
@@ -616,7 +621,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 layer_pool_ids=tuple(layout.layer_pool_ids[i] for i in scored),
                 dense_layers=tuple(range(len(scored))),
                 global_layer_ids=tuple(layout.global_layer_ids[i] for i in scored),
-                blocks_per_request=layout.blocks_per_request,
             )
         anchor_pool = score_layout.layer_pools[score_layout.dense_layers[0]]
         device = anchor_pool.device
@@ -627,36 +631,43 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention calibration has {self._calibration_q_real.shape[0]} layers, "
                 f"but this PP rank references global layer {max(global_layers)}"
             )
-        layer_ids = torch.as_tensor(global_layers, device=self._calibration_q_real.device)
         mapping = self.kv_cache_manager.mapping
         tp_size = int(mapping.tp_size) if mapping.tp_group_shares_requests else 1
         _, heads, num_freqs = self._calibration_q_real.shape
+        # The phase kernel writes one value per omega. Scoring reads one per query frequency.
+        num_omega, num_scales = self._omega.numel(), self._freq_scale_sq.numel()
+        if num_omega != num_freqs or num_scales < num_freqs:
+            raise ValueError(
+                f"TriAttention calibration requires {num_freqs} omega values and at least "
+                f"{num_freqs} freq_scale_sq values, got {num_omega} and {num_scales}"
+            )
         if heads % tp_size:
             raise ValueError("TriAttention calibration heads must divide evenly across TP ranks")
+        layer_ids = torch.as_tensor(global_layers, device=self._calibration_q_real.device)
         num_q_heads = heads // tp_size
         start = mapping.tp_rank * num_q_heads if tp_size > 1 else 0
         self._num_layers = len(score_layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
-        score_width = self._selection_width_capacity + 128
-        buffers = cast(KVCCBuffers, self.buffers)
+        buffers = cast(KVCCBuffers, self.kvcc_buffers)
         # TP union agrees on one request before each collective.
-        capacity = reserve_score_buffers(
+        score_configs = reserve_score_buffers(
             buffers,
             score_layout,
-            1 if self.cross_rank_stages else self.kv_cache_manager.max_batch_size,
+            1 if "scoring" in self.cross_rank_stages else self.kv_cache_manager.max_batch_size,
             num_q_heads,
             num_freqs,
-            score_width,
+            score_token_capacity,
             self.eviction_mode == "union",
-            workspace_bytes=_SCORE_WORKSPACE_TARGET_BYTES,
+            score_workspace_target_bytes=_SCORE_WORKSPACE_TARGET_BYTES,
         )
-        self._reserve_selection(buffers, tp_size, capacity)
+        request_capacity = len(score_configs)
+        self._reserve_selection(buffers, tp_size, request_capacity)
         caches = [(self.kv_cache_manager, layout)]
         if draft_layout is not None:
             caches.append((self.draft_kv_cache_manager, draft_layout))
         DenseKVCompaction.reserve(
-            buffers, caches, self.budget, self._selection_rows_per_request, capacity
+            buffers, caches, self.budget, self._selection_rows_per_request, request_capacity
         )
         for name, source in (
             ("q_real", self._calibration_q_real),
@@ -668,21 +679,24 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 source.index_select(0, layer_ids)[:, start : start + num_q_heads],
                 alignment=16,
             )
-        buffers.constant("omega", self._omega)
+        buffers.constant("omega", self._omega, torch.float32)
         buffers.constant("freq_scale_sq", self._freq_scale_sq, alignment=16)
-        buffers.reserve("mean_cos", (capacity, num_freqs), torch.float32, alignment=16)
-        buffers.reserve("mean_sin", (capacity, num_freqs), torch.float32, alignment=16)
+        buffers.reserve("mean_cos", (request_capacity, num_freqs), torch.float32, alignment=16)
+        buffers.reserve("mean_sin", (request_capacity, num_freqs), torch.float32, alignment=16)
 
         buffers.allocate(device)
         self._score_q_real, self._score_q_imag = buffers["q_real"], buffers["q_imag"]
         self._score_mlr_coef = buffers["mlr_coef"]
-        self._phase_omega = buffers["omega"]
-        self._score_freq_scale_sq = buffers["freq_scale_sq"]
+        self._phase_omega = buffers["omega"].view(-1)
+        self._score_freq_scale_sq = buffers["freq_scale_sq"].view(-1)
         self._mean_cos, self._mean_sin = buffers["mean_cos"], buffers["mean_sin"]
         self._bind_selection(buffers)
         self.compaction = DenseKVCompaction(buffers, caches, self._kept_ordinal_rows)
         self._build_score_runtime(
-            score_token_capacity=score_width, score_layout=score_layout, buffers=buffers
+            score_token_capacity=score_token_capacity,
+            score_layout=score_layout,
+            score_configs=score_configs,
+            buffers=buffers,
         )
         self._warmup_eviction()
 
@@ -760,11 +774,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         *,
         score_token_capacity: int,
         score_layout: KVLayout,
+        score_configs: dict[int, tuple[int, ...]],
         buffers: KVCCBuffers,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
         score_scratch, launch_score = build_score_pipeline(
             score_layout,
+            score_configs=score_configs,
             block_offsets=self.compaction.block_offsets,
             source_lengths=self.compaction.source_lengths,
             prompt_lengths=self.compaction.prefix_lengths,

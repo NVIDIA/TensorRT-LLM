@@ -265,7 +265,8 @@ def test_optional_modelopt_scales_map_pp_layers_and_default_missing_layers(tmp_p
         )
         == 1
     )
-    assert not _codec_state(native).buffers.nbytes
+    buffers = _codec_state(native).buffers
+    assert buffers.device_bytes == 0 and buffers.host_bytes > 0
     assert metadata.scales[:6].tolist() == [
         [2.0, 0.5, 1.0, 1.0],
         [4.0, 0.25, 1.0, 1.0],
@@ -491,6 +492,9 @@ def test_nvfp4_lifecycles_share_storage_and_publish_only_on_success() -> None:
         num_kv_heads_per_layer=(1, 1),
         head_dim_per_layer=(16, 16),
     )
+    assert state.buffers is None and state.lifecycle_metadata == ()
+    assert not provider.configure(state, [])
+    assert state.buffers is None and state.lifecycle_metadata == ()
     lifecycles = []
     for layer in (0, 1):
         hot = {
@@ -508,10 +512,14 @@ def test_nvfp4_lifecycles_share_storage_and_publish_only_on_success() -> None:
     assert all(not table[2:].any() for table in tables)
     assert [m.wide[:2, 0].tolist() for m in metadata] == [[4096, 8192], [12288, 16384]]
 
+    saved_tables = [table.clone() for table in tables]
+    lifecycles[0].layers[0]["key"].raw_base = 32768
     lifecycles[1].layers[1]["key"].raw_base = 0
     with pytest.raises(ValueError, match="invalid address"):
         provider.configure(state, lifecycles)
     assert state.buffers is buffers and state.lifecycle_metadata is metadata
+    for table, saved in zip(tables, saved_tables, strict=True):
+        assert torch.equal(table, saved)
 
 
 def test_provider_rejects_invalid_resolved_hot_buffers() -> None:

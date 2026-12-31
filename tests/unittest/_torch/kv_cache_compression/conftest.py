@@ -6,15 +6,22 @@
 import json
 import os
 import tempfile
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from unittest import mock
 
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers
 from tensorrt_llm.mapping import Mapping
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
+        TriAttentionCompressionManager,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
 def encode_block_offsets(page_ids: torch.Tensor) -> torch.Tensor:
@@ -384,7 +391,9 @@ def make_request(request_id, **overrides):
 
 
 @contextmanager
-def mocked_eviction_internals(manager, *, capacity=1):
+def mocked_eviction_internals(
+    manager: "TriAttentionCompressionManager", *, capacity: int = 1
+) -> Iterator[mock.Mock]:
     """Exercise scheduling, publication and resize without running CUDA."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import DenseKVCompaction
 
@@ -457,32 +466,28 @@ def torch_tri_score_oracle(
 
 def make_cute_buffers(
     *,
-    eviction_mode,
-    layer_pools,
-    max_requests,
-    seq_len,
-    num_q_heads,
-    q_real,
-    q_imag,
-    mlr_coef,
-    freq_scale_sq,
-    omega,
-    offsets,
-    decode_width=None,
-    keep_count=1,
-    protected_tail_capacity=0,
-    layer_pool_ids=None,
-    normalize_scores=True,
-    target=None,
-):
-    """Build a bare manager with a real score pipeline over test pools."""
+    eviction_mode: str,
+    layer_pools: Sequence[torch.Tensor],
+    max_requests: int,
+    seq_len: int,
+    num_q_heads: int,
+    q_real: torch.Tensor,
+    q_imag: torch.Tensor,
+    mlr_coef: torch.Tensor,
+    freq_scale_sq: torch.Tensor,
+    omega: torch.Tensor,
+    decode_width: int | None = None,
+    keep_count: int = 1,
+    protected_tail_capacity: int = 0,
+    layer_pool_ids: Sequence[int] | None = None,
+    normalize_scores: bool = True,
+    target: "KVCacheManagerV2 | None" = None,
+) -> "TriAttentionCompressionManager":
+    """Bind the production buffers to the exact geometry under test."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-        DenseKVCompaction,
         build_dense_kv_layout,
     )
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-        TriAttentionCompressionManager,
-    )
+    from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
 
     num_layers = len(layer_pools)
     assert int(q_real.shape[1]) == num_q_heads
@@ -505,53 +510,28 @@ def make_cute_buffers(
         target.layer_offsets = {i: i for i in target.pp_layers}
         target.layer_to_pool_mapping_dict = dict(enumerate(layer_pool_ids))
         target.get_buffers = lambda layer, kv_layout: layer_pools[layer]
-    manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    manager._attention_windows = {}
+    manager = triattention.TriAttentionCompressionManager.__new__(
+        triattention.TriAttentionCompressionManager
+    )
     manager.kv_cache_manager = target
     manager.draft_kv_cache_manager = None
+    manager.kvcc_buffers = KVCCBuffers()
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
     manager._selection_width_capacity = decode_width
-    manager._phase_omega = omega
+    manager._omega = omega
     manager.beta = 1
     manager.budget = keep_count
     manager._freq_scale_sq = freq_scale_sq
-    manager._score_q_real = q_real
-    manager._score_q_imag = q_imag
-    manager._score_mlr_coef = mlr_coef
-    layout = build_dense_kv_layout(target)
-    manager._num_layers = num_layers
-    manager._num_q_heads = num_q_heads
-    manager._num_kv_heads = int(layer_pools[0].shape[2])
-    device = layer_pools[0].device
-    manager._mean_cos = torch.empty(
-        max_requests, q_real.shape[2], dtype=torch.float32, device=device
-    )
-    manager._mean_sin = torch.empty_like(manager._mean_cos)
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_cute_score_fused import (
-        reserve_score_buffers,
-    )
-
-    buffers = manager.buffers = KVCCBuffers()
-    manager._reserve_selection(buffers, tp_size=1, request_capacity=max_requests)
-    caches = [(target, layout)]
-    DenseKVCompaction.reserve(
-        buffers, caches, keep_count, manager._selection_rows_per_request, max_requests
-    )
-    reserve_score_buffers(
-        buffers,
-        layout,
-        max_requests,
-        num_q_heads,
-        q_real.shape[2],
-        seq_len,
-        eviction_mode == "union",
-    )
-    buffers.allocate(device)
-    manager._bind_selection(buffers)
-    manager._score_freq_scale_sq = freq_scale_sq
-    manager.compaction = DenseKVCompaction(buffers, caches, manager._kept_ordinal_rows)
-    manager._build_score_runtime(score_token_capacity=seq_len, score_layout=layout, buffers=buffers)
+    manager._calibration_q_real = q_real
+    manager._calibration_q_imag = q_imag
+    manager._calibration_mlr_coef = mlr_coef
+    # The score oracles exercise full and oversized buckets without running TopK.
+    with (
+        mock.patch.object(triattention, "_SCORE_WORKSPACE_TARGET_BYTES", None),
+        mock.patch.object(manager, "_warmup_eviction"),
+    ):
+        manager._initialize_dense_kv(build_dense_kv_layout(target), score_token_capacity=seq_len)
     return manager
 
 

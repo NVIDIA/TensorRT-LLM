@@ -11,7 +11,8 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.distributed.communicator import Distributed
-from tensorrt_llm._torch.kv_cache_compression.buffers import use_buffers
+from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers, use_buffers
+from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
     DenseKVCompaction,
     build_dense_kv_layout,
@@ -20,6 +21,7 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
     EvictionCapabilities,
     TokenEvictionManager,
 )
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping
 
@@ -28,28 +30,75 @@ from .conftest import make_fake_v2, make_ramp_pools, make_request, make_triatten
 
 class _Positions(TokenEvictionManager):
     capabilities = EvictionCapabilities(
-        kv_layouts=("dense_kv",), parallelism=("tp", "pp", "attention_dp")
+        kv_layouts=("dense_kv",),
+        parallelism=("tp", "pp", "attention_dp"),
+        supports_independent_draft_kv_cache=True,
     )
 
     def should_evict(self, request, source_length):
         return source_length > 4
 
 
-def test_fixed_views_share_storage_only_within_a_binding():
-    policy = _Positions(SimpleNamespace(changes_physical_kv_length=False))
-    cache = make_fake_v2()
-    assert policy.buffers is None
-    policy.bind_kv_cache_managers(cache)
-    buffers = policy.buffers
+@pytest.mark.cpu_only
+def test_empty_views_preserve_shape_without_padding() -> None:
+    buffers = KVCCBuffers()
+    with pytest.raises(ValueError, match="negative dimension"):
+        buffers.reserve("indices", (0, -1), host=True)
+    shape = [0, 2]
+    buffers.reserve("indices", shape, torch.int64, host=True)
+    shape[0] = 1
+    buffers.allocate()
+    indices = buffers["indices"]
+    assert indices.shape == (0, 2) and indices.dtype == torch.int64
+    assert indices.device.type == "cpu" and buffers.host_bytes == 0
+
+    buffers = KVCCBuffers()
+    buffers.reserve("flag", (), torch.uint8)
+    buffers.reserve("empty", (0,), torch.int32, alignment=128)
+    buffers.allocate(torch.device("cpu"))
+    assert buffers["flag"].shape == ()
+    assert buffers["empty"].shape == (0,)
+    assert buffers.device_bytes == 1
+
+
+@pytest.mark.cpu_only
+def test_buffer_alignment_and_retry_after_failed_bind() -> None:
+    buffers = KVCCBuffers()
+    for alignment in (0, 3, 6, 4096):
+        with pytest.raises(ValueError, match="power of two"):
+            buffers.reserve("ids", (1,), alignment=alignment)
+
+    buffers.reserve("flag", (), torch.uint8)
+    buffers.reserve("scores", (3,), torch.float32)
+    buffers.reserve("ids", (1,), alignment=16)
+    cpu = torch.device("cpu")
+    misaligned = torch.empty(21, dtype=torch.uint8, device=cpu)[4:]
+    with mock.patch.object(torch, "empty", return_value=misaligned):
+        with pytest.raises(RuntimeError, match="16-byte alignment"):
+            buffers.allocate(cpu)
+    assert buffers.device_bytes == 0 and buffers.get("ids") is None
+
+    buffers.allocate(cpu)
+    assert buffers["ids"].data_ptr() % 16 == 0
+    assert buffers.device_bytes == 4 + 12 + 1
+
+
+@pytest.mark.cpu_only
+def test_fixed_views_share_storage_only_within_a_binding() -> None:
+    policy = KVCacheCompressionManager(SimpleNamespace(changes_physical_kv_length=True))
+    cache, draft = make_fake_v2(), make_fake_v2(is_draft=True)
+    assert policy.kvcc_buffers is None
+    policy.bind_kv_cache_managers(cache, draft)
+    buffers = policy.kvcc_buffers
     buffers.reserve("scores", (3, 17), torch.float32)
     buffers.reserve("host_rows", (3, 4), host=True)
     buffers.constant("layer_ids", [2, 0, 1], torch.int32)
     buffers.constant("addresses", [256, 512], torch.int64)
-    buffers.allocate()
+    buffers.allocate(torch.device("cpu"))
 
     scores, layers = buffers["scores"], buffers["layer_ids"]
     assert buffers["host_rows"].device.type == "cpu"
-    assert buffers.nbytes == scores.nbytes + layers.nbytes + buffers["addresses"].nbytes
+    assert buffers.device_bytes == scores.nbytes + layers.nbytes + buffers["addresses"].nbytes
     assert buffers.host_bytes == buffers["host_rows"].nbytes
     assert (
         len({v.untyped_storage().data_ptr() for v in (scores, layers, buffers["addresses"])}) == 1
@@ -59,59 +108,74 @@ def test_fixed_views_share_storage_only_within_a_binding():
     assert buffers["addresses"].tolist() == [256, 512]
     with pytest.raises(RuntimeError, match="already bound"):
         buffers.reserve("late", (1,))
-    policy.unbind_kv_cache_managers()
-    assert policy.buffers is None
-    policy.bind_kv_cache_managers(cache)
-    policy.buffers.reserve("scores", scores.shape, scores.dtype)
-    policy.buffers.allocate()
-    rebound = policy.buffers["scores"]
+    assert cache.kv_compression_manages_history and draft.kv_compression_manages_history
+    serving = make_fake_v2()
+    bind_compression_manager(policy, serving.mapping, serving, None)
+    assert not cache.kv_compression_manages_history and not draft.kv_compression_manages_history
+    assert serving.kv_compression_manages_history
+    assert policy.kvcc_buffers is not buffers
+    policy.kvcc_buffers.reserve("scores", scores.shape, scores.dtype)
+    policy.kvcc_buffers.allocate(scores.device)
+    rebound = policy.kvcc_buffers["scores"]
     assert rebound.untyped_storage().data_ptr() != scores.untyped_storage().data_ptr()
     rebound.zero_()
     assert scores.eq(1).all()
     policy.unbind_kv_cache_managers()
+    assert policy.kvcc_buffers is None
+    assert not serving.kv_compression_manages_history
 
 
 @pytest.mark.parametrize("device_staging", [False, True])
-def test_direct_positions_use_prompt_page_snapshot(device_staging):
+def test_direct_positions_use_prompt_page_snapshot(device_staging: bool) -> None:
     if not device_staging and not prefer_pinned():
         pytest.skip("host source tensors are not GPU-addressable")
 
     pools = make_ramp_pools(3, pages=4, device="cuda")
     cache = make_fake_v2(num_layers=3)
+    draft = make_fake_v2(is_draft=True)
+    draft_pool = pools[0].clone()
     cache.layer_to_pool_mapping_dict = {i: 0 for i in cache.pp_layers}
     cache.max_attention_window_vec = [None, 2, 3]
-    cache.num_pools = 1
-    cache.tokens_per_block = cache._ledger_tokens_per_block = 32
-    cache.max_blocks_per_seq, cache.max_batch_size = 4, 2
-    cache._page_table_materializer.uses_device_staging = device_staging
+    cache.max_blocks_per_seq, draft.max_blocks_per_seq = 4, 12
     cache.get_buffers = lambda layer, kv_layout: pools[layer]
-    cache.kv_cache_map = {
-        i: SimpleNamespace(
-            is_active=True, capacity=11, history_length=4, resize=mock.Mock(return_value=True)
-        )
-        for i in (0, 1)
-    }
+    draft.get_buffers = lambda layer, kv_layout: draft_pool
+    for manager in (cache, draft):
+        manager.num_pools, manager.max_batch_size = 1, 2
+        manager.tokens_per_block = manager._ledger_tokens_per_block = 32
+        manager._page_table_materializer.uses_device_staging = device_staging
+        manager.kv_cache_map = {
+            i: SimpleNamespace(
+                is_active=True, capacity=11, history_length=4, resize=mock.Mock(return_value=True)
+            )
+            for i in (0, 1)
+        }
     policy = _Positions(SimpleNamespace(changes_physical_kv_length=True))
-    policy.bind_kv_cache_managers(cache)
+    policy.bind_kv_cache_managers(cache, draft)
     requests = [make_request(i, py_prompt_len=4) for i in (0, 1)]
     batch = policy.collect_eviction_requests(requests, reserved_ids={0, 1})
     positions = torch.tensor([[4, 6, 8], [5, 7, -1]], dtype=torch.int32, device="cuda")
-    layout = build_dense_kv_layout(cache)
-    caches = [(cache, layout)]
-    DenseKVCompaction.reserve(policy.buffers, caches, positions.size(1), 1, cache.max_batch_size)
-    policy.buffers.allocate(positions.device)
-    moves = DenseKVCompaction(policy.buffers, caches, positions)
-    assert moves.page_tables[0].base_rows.is_cuda is device_staging
-    assert moves.page_tables[0].base_rows.data_ptr() % 16 == 0
-    assert moves.block_offsets.data_ptr() % 16 == 0
+    caches = [(manager, build_dense_kv_layout(manager)) for manager in (cache, draft)]
+    draft.max_seq_len = 160  # The draft snapshot now needs 8 blocks instead of 12.
+    buffers = policy.kvcc_buffers
+    DenseKVCompaction.reserve(buffers, caches, positions.size(1), 1, cache.max_batch_size)
+    buffers.allocate(positions.device)
+    with torch.device("cuda"):
+        moves = DenseKVCompaction(buffers, caches, positions)
+    for table, width in zip(moves.page_tables, (4, 8), strict=True):
+        assert table.base_rows.is_cuda is device_staging
+        assert table.copy_indices[2].device == table.base_rows.device
+        assert table.copy_indices[2].tolist() == [0, 1]
+        assert table.base_rows.data_ptr() % 16 == table.block_offsets.data_ptr() % 16 == 0
+        assert table.base_rows.shape[-1] == table.block_offsets.shape[-1] == width
     destinations = [range(4, 7), range(4, 6)]
     before = [pool.clone() for pool in pools]
 
-    def gather(live, snapshot, ids, width):
+    def gather(live: torch.Tensor, snapshot: torch.Tensor, ids: list[int], width: int) -> None:
         snapshot[0, :, 0].copy_(live[0, ids, 0, :width])
 
-    cache.index_mapper.gather_k_block_offsets.side_effect = gather
-    cache.host_kv_cache_block_offsets[0, :2, 0, 0] = torch.tensor([1, 2])
+    for manager in (cache, draft):
+        manager.index_mapper.gather_k_block_offsets.side_effect = gather
+        manager.host_kv_cache_block_offsets[0, :2, 0, 0] = torch.tensor([1, 2])
     with use_buffers(moves.last_use) as stream:
         # Request 1's 3-token window starts at 3, inside the committed prefix.
         with pytest.raises(ValueError, match="committed history"):
@@ -126,12 +190,14 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging):
                 moves.prepare_inputs(batch[:1], stream, [invalid])
         moves.prepare_inputs(batch, stream, destinations)
         cache.host_kv_cache_block_offsets.zero_()
+        draft.host_kv_cache_block_offsets.zero_()
         moves.compact(2)
     policy.commit_eviction(batch, destinations)
     for i, kept in enumerate(([4, 6, 8], [5, 7])):
         end, page = destinations[i].stop, i + 1
         expected = [0, 1, 2, 3, *kept, 10]
         assert torch.equal(pools[0][page, :, :, : end + 1], before[0][page, :, :, expected])
+        assert torch.equal(draft_pool[page, :, :, : end + 1], before[0][page, :, :, expected])
         for layer, window in enumerate((2, 3), 1):
             assert torch.equal(
                 pools[layer][page, :, :, end - window : end + 1],
@@ -161,6 +227,17 @@ def test_local_selection_needs_no_rank_agreement():
     with mock.patch.object(Distributed, "get", side_effect=AssertionError("unexpected collective")):
         policy.on_context_chunk_end(requests[1:])
         assert [r.request for r in policy.collect_eviction_requests(requests)] == requests[1:]
+
+
+@pytest.mark.cpu_only
+def test_shared_eviction_requires_shared_requests() -> None:
+    cache = make_fake_v2()
+    cache.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+    policy = _Positions(SimpleNamespace(changes_physical_kv_length=True))
+    policy.cross_rank_stages = ("scoring",)
+    with pytest.raises(ValueError, match="share requests"):
+        policy.bind_kv_cache_managers(cache)
+    assert policy.kvcc_buffers is None and not cache.kv_compression_manages_history
 
 
 @pytest.mark.cpu_only

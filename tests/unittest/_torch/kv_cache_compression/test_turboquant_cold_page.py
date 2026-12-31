@@ -9,6 +9,7 @@ indices, exactly as KVCacheManagerV2 calls it.
 
 import math
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -56,7 +57,7 @@ def _provider(bits=4, seed=0, *, pretrained_config=None, skip_rope=False):
 
 
 class _Codec:
-    """Hot slots, pinned cold pages, and one configured lifecycle of a TurboQuant provider.
+    """Hot slots and pinned cold pages for the configured TurboQuant lifecycles.
 
     ``layers`` maps a layer id to ``{role: (heads, tokens, elements)}``; roles other than key and
     value are stored as raw bytes by the codec. Every buffer gets ``slots`` hot slots.
@@ -64,18 +65,19 @@ class _Codec:
 
     def __init__(
         self,
-        provider,
-        layers,
+        provider: TurboQuantColdPageQuantizationCompression,
+        layers: dict[int, dict[str, tuple[int, int, int]]],
         *,
-        runtime="bf16",
-        slots=8,
-        pages=8,
-        cache_config=None,
-        num_kv_heads=None,
-        head_dim=None,
-        pp_layers=None,
-        is_draft=False,
-    ):
+        runtime: str = "bf16",
+        slots: int = 8,
+        pages: int = 8,
+        cache_config: SimpleNamespace | None = None,
+        num_kv_heads: Sequence[int] | None = None,
+        head_dim: Sequence[int] | None = None,
+        pp_layers: Sequence[int] | None = None,
+        is_draft: bool = False,
+        lifecycle_groups: Sequence[Sequence[int]] | None = None,
+    ) -> None:
         self.provider = provider
         self.dtype, data_type = _DTYPES[runtime]
         self.hot = {
@@ -112,31 +114,33 @@ class _Codec:
             or tuple(first.get(lid, (1, 1, 1))[2] for lid in range(num_layers)),
             is_draft=is_draft,
         )
-        lifecycle = SimpleNamespace(
-            layers={
-                layer_id: {
-                    role: SimpleNamespace(
-                        raw_base=self.hot[(layer_id, role)].data_ptr(),
-                        raw_slot_bytes=self.slot_bytes[(layer_id, role)],
-                        raw_bytes=self.slot_bytes[(layer_id, role)],
-                    )
-                    for role in buffers
+        groups = lifecycle_groups if lifecycle_groups is not None else (self.state.layer_ids,)
+        lifecycles = [
+            SimpleNamespace(
+                layers={
+                    layer_id: {
+                        role: SimpleNamespace(
+                            raw_base=self.hot[layer_id, role].data_ptr(),
+                            raw_slot_bytes=self.slot_bytes[layer_id, role],
+                            raw_bytes=self.slot_bytes[layer_id, role],
+                        )
+                        for role in layers[layer_id]
+                    }
+                    for layer_id in group
                 }
-                for layer_id, buffers in layers.items()
-                if layer_id in self.state.layer_ids
-            }
-        )
-        self.layers = lifecycle.layers
-        (properties,) = provider.configure(self.state, [lifecycle])
-        self.cold_page_bytes = int(properties.cold_page_bytes)
-        self.location = properties.page_index_location
+            )
+            for group in groups
+        ]
+        properties = provider.configure(self.state, lifecycles)
+        self.cold_page_bytes = max(int(prop.cold_page_bytes) for prop in properties)
+        self.location = properties[0].page_index_location
         self.cold = torch.zeros(pages * self.cold_page_bytes, dtype=torch.uint8, pin_memory=True)
         self.stream = torch.cuda.Stream()
 
-    def _pairs(self, dst, src):
+    def _pairs(self, dst: Sequence[int], src: Sequence[int]) -> torch.Tensor:
         return torch.tensor(list(zip(dst, src)), dtype=torch.int32, device="cuda")
 
-    def encode(self, pages, slots, lifecycle=0):
+    def encode(self, pages: Sequence[int], slots: Sequence[int], lifecycle: int = 0) -> None:
         pairs = self._pairs(pages, slots)
         self.provider.encode_cold_pages(
             self.state,
@@ -148,7 +152,7 @@ class _Codec:
         )
         self.stream.synchronize()
 
-    def decode(self, slots, pages, lifecycle=0):
+    def decode(self, slots: Sequence[int], pages: Sequence[int], lifecycle: int = 0) -> None:
         pairs = self._pairs(slots, pages)
         self.provider.decode_cold_pages(
             self.state,
@@ -662,13 +666,20 @@ def test_encoding_is_deterministic_and_seeded(bits):
 
 
 @requires_cuda
-def test_turboquant_lifecycles_share_device_storage_with_distinct_launch_tables():
+@pytest.mark.parametrize("bits", [4, 3.5])
+def test_turboquant_lifecycles_share_device_storage_with_distinct_launch_tables(
+    bits: float,
+) -> None:
     layers = {i: {"key": (1, 32, 576), "index_key": (1, 32, 132)} for i in range(3)}
-    codec = _Codec(_provider(4), layers, num_kv_heads=(1,) * 3, head_dim=(576,) * 3)
-    lifecycles = [
-        SimpleNamespace(layers={i: codec.layers[i] for i in indices}) for indices in ((0,), (1, 2))
-    ]
-    codec.provider.configure(codec.state, lifecycles)
+    codec = _Codec(
+        _provider(bits),
+        layers,
+        slots=2,
+        pages=2,
+        num_kv_heads=(1,) * 3,
+        head_dim=(576,) * 3,
+        lifecycle_groups=((0,), (1, 2)),
+    )
     first, second = codec.state.lifecycle_metadata
     assert second.cold_page_bytes == 2 * first.cold_page_bytes
     tables = [launch.table for m in (first, second) for launch in m.launches]
@@ -676,20 +687,33 @@ def test_turboquant_lifecycles_share_device_storage_with_distinct_launch_tables(
     assert all(table.is_cuda for table in tables)
     assert len({table.untyped_storage().data_ptr() for table in tables}) == 1
     assert len({table.data_ptr() for table in tables}) == 4
-    assert first.launches[0].encode_args[2] is second.launches[0].encode_args[2]
+    idle, active = first.launches[0], second.launches[0]
+    assert idle.encode_args[2] is active.encode_args[2]
+    initial_split = idle.split.clone() if bits == 3.5 else None
+    if initial_split is not None:
+        assert not idle.chosen.any() and not active.chosen.any()
 
     generator = torch.Generator(device="cuda").manual_seed(7)
     for layer in range(3):
-        codec.hot[layer, "key"][0].normal_(generator=generator)
+        key = codec.hot[layer, "key"][0]
+        key.normal_(generator=generator)
+        if bits == 3.5:
+            key[..., -1] *= 25
         codec.hot[layer, "index_key"][0].fill_(layer + 1)
+    codec.cold.fill_(0xAB)
     torch.cuda.current_stream().synchronize()
-    codec.encode([0], [0], lifecycle=1)
-    codec.decode([1], [0], lifecycle=1)
+    codec.encode([1], [0], lifecycle=1)
+    assert codec.cold[: second.cold_page_bytes].eq(0xAB).all()
+    assert codec.cold[second.cold_page_bytes :].ne(0xAB).any()
+    if initial_split is not None:
+        assert active.chosen.all() and _high(active.split, 575).all()
+        assert not idle.chosen.any() and torch.equal(idle.split, initial_split)
+    codec.decode([1], [1], lifecycle=1)
     assert not codec.hot[0, "index_key"][1].any()
     assert not codec.hot[0, "key"][1].any()
     for layer in (1, 2):
         key = codec.hot[layer, "key"]
-        assert _nmse(key[0], key[1]) < 1.15 * PAPER_MSE[4]
+        assert _nmse(key[0], key[1]) < 1.15 * PAPER_MSE[math.floor(bits)]
         index = codec.hot[layer, "index_key"]
         assert torch.equal(index[1], index[0])
 
@@ -710,7 +734,7 @@ def test_mla_latent_with_a_lossless_auxiliary_buffer(bits, tokens):
         if launch.fractional:
             views.extend((launch.split, launch.chosen))
     assert len({v.untyped_storage().data_ptr() for v in views}) == 1
-    assert views[0].untyped_storage().nbytes() == codec.state.buffers.nbytes
+    assert views[0].untyped_storage().nbytes() == codec.state.buffers.device_bytes
     generator = torch.Generator(device="cuda").manual_seed(7)
     values = {
         key: _vectors("outlier_channels", (4, *codec.hot[key].shape[1:]), generator)

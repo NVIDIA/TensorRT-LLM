@@ -102,10 +102,10 @@ class CompactionParams:
 def reserve_move_buffers(
     buffers: KVCCBuffers,
     layout: "KVLayout",
-    capacity: int,
+    request_capacity: int,
     keep_count: int,
     decision_rows: int,
-    tail: int,
+    protected_tail_capacity: int,
     cache_index: int,
 ) -> None:
     """Reserve the packed sources and pointer tables for one cache."""
@@ -113,7 +113,10 @@ def reserve_move_buffers(
     layers = len(layout.dense_layers)
     per_layer = layers > 1 and decision_rows == layers * heads
     prefix = (layers, heads) if per_layer else (heads,)
-    buffers.reserve(("move_sources", cache_index), (*prefix, (keep_count + tail) * capacity))
+    buffers.reserve(
+        ("move_sources", cache_index),
+        (*prefix, (keep_count + protected_tail_capacity) * request_capacity),
+    )
     ordered = [layer for _, group in layout.move_groups for layer in group]
     buffers.constant(
         ("pool_addresses", cache_index),
@@ -126,7 +129,10 @@ def reserve_move_buffers(
             ("source_layers", cache_index), [slots[i] for i in ordered[:layers]], torch.int32
         )
     for window in layout.sliding_layers:
-        buffers.reserve(("sliding_sources", cache_index, window), (1, (window + tail) * capacity))
+        buffers.reserve(
+            ("sliding_sources", cache_index, window),
+            (1, (window + protected_tail_capacity) * request_capacity),
+        )
 
 
 def build_compaction_params(

@@ -36,8 +36,9 @@ from .quantization_for_cold_page import (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tensorrt_llm.bindings.internal.kv_cache_compression import ResolvedHotLifecycle
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, KVCacheManagerConfig
 
 _ScalePair = tuple[float, float]
 _LayerScales = dict[str, _ScalePair]
@@ -287,7 +288,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
     def build_codec_state(
         self,
-        cache_config: object,
+        cache_config: "KVCacheManagerConfig",
         *,
         runtime_dtype: DataType,
         pp_layers: Sequence[int],
@@ -380,7 +381,10 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         )
 
     def build_lifecycle_metadata(
-        self, buffers: KVCCBuffers, codec_state: _ColdPageCodecState, lifecycles: Sequence[object]
+        self,
+        buffers: KVCCBuffers,
+        codec_state: _ColdPageCodecState,
+        lifecycles: Sequence["ResolvedHotLifecycle"],
     ) -> tuple[_Nvfp4ColdPageMetadata, ...]:
         # Each native launch takes three fixed-size tables with zero padding.
         shape = (len(lifecycles), _MAX_BUFFERS_PER_LAUNCH)
@@ -409,7 +413,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 layout = codec_state.layer_layouts[int(layer_id)]
                 layer_buffers: tuple[_Nvfp4BufferLayout, ...] = layout.buffers
                 rows = layout.num_kv_heads * layout.tokens_per_page
-                stride = layout.raw_row_stride_elements
+                row_stride_elements = layout.raw_row_stride_elements
 
                 # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
                 # per compressed buffer][buffers copied whole][16-byte padding].
@@ -424,7 +428,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                     buffer.role: rows
                     * (buffer.quantized_range_elements + buffer.rope_residual_elements)
                     // _ELEMENTS_PER_SCALE
-                    + rows * (stride - buffer.quantized_range_elements) * element_bytes
+                    + rows * (row_stride_elements - buffer.quantized_range_elements) * element_bytes
                     for buffer in compressed
                 }
                 data_cursor = cold_page_bytes
@@ -469,7 +473,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                         layout.num_kv_heads if is_compressed else 0,
                         layout.tokens_per_page if is_compressed else 0,
                         buffer.quantized_range_elements if is_compressed else 0,
-                        stride if is_compressed else 0,
+                        row_stride_elements if is_compressed else 0,
                         buffer.quantized_range_start if is_compressed else 0,
                     )
                     scale = buffer.scales or _Nvfp4Scales(1.0, 1.0)

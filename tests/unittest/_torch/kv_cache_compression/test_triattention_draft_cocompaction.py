@@ -246,22 +246,44 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
 
 
 @pytest.mark.cpu_only
-def test_eviction_reuses_full_rounds_and_a_short_tail():
+def test_eviction_reuses_full_rounds_and_a_short_tail() -> None:
     manager = _make_triattention(budget=4, beta=4)
     requests = [_make_request(i, py_prompt_len=2) for i in range(5)]
+    calls = mock.Mock()
+    stream = mock.Mock()
+    calls.event.device = torch.device("cpu")
+    calls.resize.return_value = True
+    manager.kv_cache_manager._stream = calls.consumer
     manager.kv_cache_manager.kv_cache_map = {
-        i: SimpleNamespace(
-            capacity=10, history_length=2, is_active=True, resize=mock.Mock(return_value=True)
-        )
+        i: SimpleNamespace(capacity=10, history_length=2, is_active=True, resize=calls.resize)
         for i in range(5)
     }
-    with _mocked_eviction_internals(manager, capacity=2) as prepare:
+    with (
+        _mocked_eviction_internals(manager, capacity=2) as prepare,
+        mock.patch(
+            "tensorrt_llm._torch.kv_cache_compression.buffers.current_cuda_stream",
+            return_value=stream,
+        ),
+    ):
+        manager.compaction.last_use = calls.event
+        manager.compaction.compact = calls.compact
         manager.on_generation_step_end(SimpleNamespace(generation_requests=requests))
     rounds = [
         [item.request.py_request_id for item in call.args[0]] for call in prepare.call_args_list
     ]
     assert rounds == [[0, 1], [2, 3], [4]]
     assert all(request.py_num_compressed_tokens == 4 for request in requests)
+    expected = []
+    for batch in rounds:
+        expected.extend(
+            [
+                mock.call.compact(len(batch)),
+                mock.call.event.record(stream),
+                mock.call.consumer.wait_event(calls.event),
+            ]
+        )
+        expected.extend([mock.call.resize(6, None)] * len(batch))
+    assert calls.mock_calls == expected
 
 
 @pytest.mark.cpu_only

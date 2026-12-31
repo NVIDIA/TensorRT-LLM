@@ -3117,7 +3117,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
         self.draft_kv_cache_manager: Optional["KVCacheManagerV2"] = None
-        self.buffers: Optional[KVCCBuffers] = None
+        self.kvcc_buffers: Optional[KVCCBuffers] = None
 
     def bind_kv_cache_managers(
         self,
@@ -3133,10 +3133,14 @@ class KVCacheCompressionManager(BaseResourceManager):
                 draft_kv_cache_manager, KVCacheManagerV2):
             raise TypeError(
                 "draft KV-cache compression requires KVCacheManagerV2")
+        if self._binding_state == "bound":
+            self.unbind_kv_cache_managers()
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
+        self.kvcc_buffers = KVCCBuffers()
+        # Direct binds finish here. The executor waits for all ranks to succeed.
         if self._binding_state != "binding":
-            self.buffers = KVCCBuffers()
+            self._binding_state = "bound"
             self._set_history_ownership(self.config.changes_physical_kv_length)
 
     # A plugin can bind private buffers without retaining a KVCM reference.
@@ -3151,10 +3155,11 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def unbind_kv_cache_managers(self) -> None:
         """Release this phase's pools without closing a caller-owned observer."""
-        self.buffers = None
+        self.kvcc_buffers = None
         self._pending_prefills = None
         if self._binding_state != "binding":
             self._set_history_ownership(False)
+            self._binding_state = "detached"
         self.kv_cache_manager = self.draft_kv_cache_manager = None
 
     def shutdown(self) -> None:

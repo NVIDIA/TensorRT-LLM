@@ -11,7 +11,6 @@ from ..distributed.communicator import Distributed, ReduceOp, TorchDist
 from ..memory.monitor import providers as monitor_providers
 from ..pyexecutor.connectors.registry import uses_connector
 from ..pyexecutor.resource_manager import KVCacheCompressionManager, ResourceManagerType
-from .buffers import KVCCBuffers
 
 
 def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
@@ -60,7 +59,6 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
             if manager._binding_state == "bound":
                 manager.unbind_kv_cache_managers()
             manager._binding_state = "binding"
-            manager.buffers = KVCCBuffers()
             manager.bind_kv_cache_managers(target, draft)
             failed = False
         finally:

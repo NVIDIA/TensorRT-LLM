@@ -3,29 +3,30 @@
 
 """Plan fixed storage per KVCC binding and order its use across CUDA streams."""
 
-from collections.abc import Hashable, Iterator
+from collections.abc import Hashable, Iterator, Sequence
 from contextlib import contextmanager
 
 import torch
+from numpy.typing import ArrayLike
 
 from tensorrt_llm._utils import current_cuda_stream, prefer_pinned
 from tensorrt_llm.math_utils import pad_up
 
-from ..memory_buffer_utils import get_size_in_byte
+from ..memory_buffer_utils import Buffers, get_size_in_byte
 
 
 class KVCCBuffers:
     """Declare named views, then allocate once before any kernel keeps their addresses."""
 
     def __init__(self) -> None:
-        self.nbytes = self.host_bytes = 0
+        self.device_bytes = self.host_bytes = 0
         self._layout = {}
         self._views: dict[Hashable, torch.Tensor] = {}
 
     def reserve(
         self,
         name: Hashable,
-        shape: tuple[int, ...],
+        shape: Sequence[int],
         dtype: torch.dtype = torch.int32,
         *,
         host: bool = False,
@@ -37,6 +38,11 @@ class KVCCBuffers:
             raise RuntimeError("KVCC buffer layout is already bound")
         if name in self._layout:
             raise ValueError(f"Duplicate KVCC buffer {name!r}")
+        shape = tuple(shape)
+        if any(dim < 0 for dim in shape):
+            raise ValueError(f"KVCC buffer {name!r} has a negative dimension in {shape}")
+        if not 1 <= alignment <= 128 or alignment & (alignment - 1):
+            raise ValueError("KVCC alignment must be a power of two from 1 to 128 bytes")
         space = "host" if host else "device"
         if not host and initial is not None and not initial.is_cuda:
             space = "static"
@@ -45,7 +51,7 @@ class KVCCBuffers:
     def constant(
         self,
         name: Hashable,
-        data,
+        data: torch.Tensor | ArrayLike,
         dtype: torch.dtype | None = None,
         *,
         host: bool = False,
@@ -62,58 +68,75 @@ class KVCCBuffers:
         if not self._layout:
             return
 
-        # Pack host constants at the front for one upload. Put the least constrained
-        # views on either side of the boundary so small tables can share the space.
-        def packing_order(name):
+        # Keep CPU constants together for one upload. Within each region, wider
+        # types go first so naturally aligned arrays pack back to back.
+        def packing_order(name: Hashable) -> tuple[bool, int]:
             space, alignment, *_ = self._layout[name]
-            return alignment if space == "device" else -alignment
+            return space == "device", -alignment
 
-        offsets = {"host": 0, "device": 0}
+        offsets: dict[str, int] = {}
+        base_alignment = {"host": 1, "device": 1}
         regions = []
-        static_bytes = 0
+        upload_bytes = 0
         for name in sorted(self._layout, key=packing_order):
             space, alignment, shape, dtype, initial = self._layout[name]
             target = "device" if space == "static" else space
-            start = pad_up(offsets[target], alignment)
-            end = start + get_size_in_byte(shape, dtype)
-            offsets[target] = end
-            if space == "static":
-                static_bytes = end
-            regions.append((name, space, slice(start, end), shape, dtype, initial))
+            start = offsets.setdefault(target, 0)
+            size_bytes = get_size_in_byte(shape, dtype)
+            if size_bytes:
+                base_alignment[target] = max(base_alignment[target], alignment)
+                if start % alignment:
+                    start = pad_up(start, alignment)
+                offsets[target] = start + size_bytes
+                if space == "static":
+                    upload_bytes = offsets[target]
+            else:
+                # Empty views need a dtype-aligned offset but consume no padding.
+                start = 0
+            regions.append((name, space, slice(start, start + size_bytes), shape, dtype, initial))
 
         storage = {}
-        self.host_bytes, self.nbytes = offsets["host"], offsets["device"]
-        if self.nbytes:
-            device = device if device is not None else current_cuda_stream().device
-            storage["device"] = torch.empty(self.nbytes, dtype=torch.uint8, device=device)
-            storage["static"] = storage["device"][:static_bytes]
-        if self.host_bytes:
-            storage["host"] = torch.empty(
-                self.host_bytes,
+        device_bytes = offsets.get("device", 0)
+        for space, size_bytes in offsets.items():
+            host = space == "host"
+            if not host and device is None:
+                device = current_cuda_stream().device
+            data = torch.empty(
+                size_bytes,
                 dtype=torch.uint8,
-                device="cpu",
-                pin_memory=bool(self.nbytes) and prefer_pinned(),
+                device="cpu" if host else device,
+                pin_memory=host and bool(device_bytes) and prefer_pinned(),
             )
+            alignment = base_alignment[space]
+            if data.data_ptr() % alignment:
+                raise RuntimeError(f"KVCC {space} storage needs {alignment}-byte alignment")
+            storage[space] = data
+            if not host:
+                storage["static"] = data[:upload_bytes]
+
+        views = {}
         staging = None
-        if static_bytes and storage["device"].is_cuda:
+        if upload_bytes and storage["device"].is_cuda:
             staging = torch.empty_like(storage["static"], device="cpu", pin_memory=prefer_pinned())
         for name, space, region, shape, dtype, initial in regions:
-            view = storage[space][region].view(dtype).view(shape)
+            view = Buffers._view_as(storage[space][region], shape, dtype)
             if initial is not None:
                 if staging is not None and space == "static":
-                    staging[region].view(dtype).view(shape).copy_(initial)
+                    Buffers._view_as(staging[region], shape, dtype).copy_(initial)
                 else:
                     view.copy_(initial)
-            self._views[name] = view
+            views[name] = view
         if staging is not None:
-            # Other consumers may start on a different stream immediately after binding.
+            # Upload all CPU constants on the current stream.
             storage["static"].copy_(staging)
+        self._views = views
+        self.host_bytes, self.device_bytes = offsets.get("host", 0), device_bytes
         self._layout.clear()
 
     def __getitem__(self, name: Hashable) -> torch.Tensor:
         return self._views[name]
 
-    def get(self, name: Hashable, default=None):
+    def get(self, name: Hashable, default: torch.Tensor | None = None) -> torch.Tensor | None:
         return self._views.get(name, default)
 
 

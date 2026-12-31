@@ -508,7 +508,7 @@ class TestKvCacheCreatorLifecycle:
 
 
 def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
-    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
 
     observer = KVCacheCompressionManager(_compression_config())
     observer.shutdown = MagicMock(wraps=observer.shutdown)
@@ -530,42 +530,48 @@ def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
     observer.shutdown.assert_called_once()
 
 
-def test_private_observer_rebind_and_close_failure():
-    from tensorrt_llm._torch.kv_cache_compression import runtime
+def test_private_observer_rebind_and_close_failure() -> None:
+    from tensorrt_llm._torch.kv_cache_compression import manager_lifecycle
+
+    private_buffers: dict[str, bytearray] = {}
 
     class Observer(KVCacheCompressionManager):
-        scratch = None
+        buffers: dict[str, bytearray]
+        scratch: bytearray | None = None
 
-        def bind_kv_cache_managers(self, target, draft=None):
+        def bind_kv_cache_managers(self, target: object, draft: object | None = None) -> None:
+            assert self.buffers is private_buffers
+            assert self.kvcc_buffers is None
             assert self.scratch is None
             self.scratch = bytearray(16)
 
-        def unbind_kv_cache_managers(self):
+        def unbind_kv_cache_managers(self) -> None:
             assert self.scratch is not None
             self.scratch = None
 
     observer = Observer(_compression_config())
+    observer.buffers = private_buffers
     observer.shutdown = MagicMock(side_effect=OSError("sink flush failed"))
     args = SimpleNamespace(
         extra_resource_managers={ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: observer}
     )
     mapping = SimpleNamespace(world_size=1)
-    runtime.release_compression_manager(observer)  # Construction failed before binding.
+    manager_lifecycle.release_compression_manager(observer)  # Construction failed before binding.
     observer.shutdown.assert_not_called()
-    runtime.bind_compression_manager(observer, mapping, object(), None)
+    manager_lifecycle.bind_compression_manager(observer, mapping, object(), None)
     for _ in range(2):  # Executor and cache creator share this binding.
-        runtime.release_compression_manager(observer, profiling_args=args)
+        manager_lifecycle.release_compression_manager(observer, profiling_args=args)
     assert observer.scratch is None
-    runtime.bind_compression_manager(observer, mapping, object(), None)
+    manager_lifecycle.bind_compression_manager(observer, mapping, object(), None)
     with pytest.raises(OSError, match="sink flush failed"):
-        runtime.release_compression_manager(observer)
+        manager_lifecycle.release_compression_manager(observer)
     with pytest.raises(RuntimeError, match="shutdown previously failed"):
-        runtime.release_compression_manager(observer)
+        manager_lifecycle.release_compression_manager(observer)
     observer.shutdown.assert_called_once_with()
 
 
 def test_kvcc_connector_admission():
-    from tensorrt_llm._torch.kv_cache_compression.runtime import validate_connector
+    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import validate_connector
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
     )
@@ -626,7 +632,7 @@ def test_kvcc_connector_admission():
 
 
 def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cache_manager):
-    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
 
     class Observer(KVCacheCompressionManager):
         __slots__ = ("pool",)
@@ -656,7 +662,7 @@ def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cac
 
 @pytest.mark.parametrize("failure", [None, "local", "peer"])
 def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure):
-    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
 
     manager = KVCacheCompressionManager(_PhysicalLengthChangingConfig(algorithm="test"))
 
@@ -676,6 +682,7 @@ def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure)
         dist.return_value.allreduce.assert_called_once()
         assert fake_kv_cache_manager.kv_compression_manages_history == (failure is None)
         assert manager.kv_cache_manager is (fake_kv_cache_manager if failure is None else None)
+        assert (manager.kvcc_buffers is None) == (failure is not None)
         assert manager._binding_state == ("detached" if failure else "bound")
 
 
