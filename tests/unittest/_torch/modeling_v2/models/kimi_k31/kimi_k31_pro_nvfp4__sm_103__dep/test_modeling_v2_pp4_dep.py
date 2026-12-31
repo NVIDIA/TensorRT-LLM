@@ -192,7 +192,9 @@ def test_missing_pp_first_chunk_is_retried_on_every_stage(monkeypatch):
         assert released == [req]
         assert batch.context_requests == [other]
         assert (
-            KVCacheManagerV2.context_reuse_claim_limit(SimpleNamespace(_spec_recompute_tail=0), req)
+            KVCacheManagerV2.context_reuse_claim_limit(
+                SimpleNamespace(required_prompt_tail=None, _spec_recompute_tail=0), req
+            )
             == 0
         )
 
@@ -225,7 +227,9 @@ def test_pp_collective_claim_depth(monkeypatch, common, refused, cap, recompute,
     assert released == ([] if accepted else [req])
     assert req._k31_pp_reuse_cap == cap and req._k31_pp_recompute_prefix == recompute
     assert scheduler._k31_pp_admit_counts == {category: 1}
-    manager = SimpleNamespace(_spec_recompute_tail=0, _k31_pp_reuse_caps={9: 149000})
+    manager = SimpleNamespace(
+        required_prompt_tail=None, _spec_recompute_tail=0, _k31_pp_reuse_caps={9: 149000}
+    )
     assert KVCacheManagerV2.context_reuse_claim_limit(manager, req) == (
         0 if recompute else min(cap, 149000) if cap is not None else 149000
     )
@@ -466,7 +470,9 @@ def test_pp_disagg_pipeline_overlap_hooks(monkeypatch):
     sb_rt, _, _ = serialized_rt.to_scheduler_result([fake_req])
     assert getattr(sb_rt, "_k31_ctx_chunks", None) == {77: (128, 64, (256,))}
 
-    fake_kvcm = SimpleNamespace(_spec_recompute_tail=0, _k31_pp_reuse_caps={77: 128})
+    fake_kvcm = SimpleNamespace(
+        required_prompt_tail=None, _spec_recompute_tail=0, _k31_pp_reuse_caps={77: 128}
+    )
     assert KVCacheManagerV2.context_reuse_claim_limit(fake_kvcm, fake_req) == 128
     fake_kvcm._k31_pp_reuse_caps = {}
     assert KVCacheManagerV2.context_reuse_claim_limit(fake_kvcm, fake_req) is None

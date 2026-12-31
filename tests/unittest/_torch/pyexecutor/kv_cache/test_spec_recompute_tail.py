@@ -16,7 +16,7 @@
 
 Hidden-state-conditioned drafters capture target hidden states only for tokens
 that physically run through a target forward, so a prefix-cache hit starves the
-drafter of context. ``_spec_recompute_claim_limit`` (V2 manager) caps the reuse
+drafter of context. ``_recompute_claim_limit`` (V2 manager) caps the reuse
 CLAIM of a cache-hit request at a block-aligned position that leaves at least
 ``context_recompute_tail`` prompt tokens to recompute; capping the claim (rather
 than rewinding the cursor after it) keeps every page the recompute needs
@@ -24,7 +24,7 @@ materialized, which a rewind cannot guarantee for sliding-window layers.
 ``KVCacheManager._maybe_rewind_reused_context`` (V1 manager) rewinds the context
 start instead, and is therefore gated to managers without windowed layers.
 
-``_spec_recompute_claim_limit`` is deliberately a module-level function taking
+``_recompute_claim_limit`` is deliberately a module-level function taking
 the manager scalars explicitly: the V2 scheduler tests bind the real
 ``prepare_context`` onto a bare ``Mock`` manager (setting ``_spec_recompute_tail``
 to 0), where a method-dispatched helper would resolve to an auto-created Mock
@@ -38,7 +38,7 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
-    _spec_recompute_claim_limit,
+    _recompute_claim_limit,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 
@@ -50,7 +50,7 @@ def _req(prompt_len, is_dummy=False):
 
 
 def _limit(req, *, tail, tokens_per_block=4, is_draft=False):
-    return _spec_recompute_claim_limit(
+    return _recompute_claim_limit(
         req, tail=tail, tokens_per_block=tokens_per_block, is_draft=is_draft
     )
 
@@ -81,7 +81,7 @@ class TestSpecRecomputeClaimLimit:
         # manager with _spec_recompute_tail = 0; the remaining scalars arrive
         # as auto-created Mock attributes and must not be touched.
         assert (
-            _spec_recompute_claim_limit(
+            _recompute_claim_limit(
                 _req(prompt_len=16), tail=0, tokens_per_block=Mock(), is_draft=Mock()
             )
             is None
@@ -233,6 +233,7 @@ def _reserve(
     local_end: int,
     offered_end: int,
     tail: int,
+    compression_tail: int = 0,
     tokens_per_block: int = 4,
 ) -> Mock:
     connector = Mock()
@@ -249,6 +250,7 @@ def _reserve(
     mgr.reuse_match_backoff = 0
     mgr._connector_safe_prefix_end = KVCacheManagerV2._connector_safe_prefix_end.__get__(mgr)
     mgr._spec_recompute_tail = tail
+    mgr.required_prompt_tail = (lambda request: compression_tail) if compression_tail else None
     mgr.is_draft = False
     mgr.context_reuse_claim_limit.side_effect = (
         lambda r: KVCacheManagerV2.context_reuse_claim_limit(mgr, r)
@@ -271,6 +273,13 @@ class TestConnectorReservationRecomputeCap:
         # through the local target forward.
         connector.trim_prefix_reservation.assert_called_once_with(req, 8, 24)
         assert req.context_current_position == 24
+        assert req.context_chunk_size == 9
+
+    def test_kvcc_preserves_its_tail_on_the_context_worker(self):
+        req = _ConnectorReq(prompt_len=33)
+        req.is_context_only_request = True
+        connector = _reserve(req, local_end=8, offered_end=32, tail=0, compression_tail=9)
+        connector.trim_prefix_reservation.assert_called_once_with(req, 8, 24)
         assert req.context_chunk_size == 9
 
     def test_a_reservation_already_leaving_the_tail_local_is_untouched(self):
@@ -308,6 +317,7 @@ class TestPromptLogprobsReuseClaimLimit:
     def _mgr(self, *, tail=0, shared_draft_block_width=0, is_draft=False):
         return SimpleNamespace(
             _spec_recompute_tail=tail,
+            required_prompt_tail=None,
             _shared_draft_block_width=shared_draft_block_width,
             tokens_per_block=4,
             is_draft=is_draft,

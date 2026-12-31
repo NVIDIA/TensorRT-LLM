@@ -145,6 +145,9 @@ def _requires_adp_capture_key_agreement(model: torch.nn.Module) -> bool:
 class ModelEngine:
     """Own model setup and coordinate runner execution and resource lifetimes."""
 
+    # KVCC binds this once for the lifetime of its attention subscriptions.
+    prepare_query_capture: Callable[[ScheduledRequests], None] | None = None
+
     def __init__(
         self,
         *,
@@ -1356,6 +1359,8 @@ class ModelEngine:
         runtime_draft_len: int = 0,
     ):
         assert resource_manager is not None, "scheduled execution requires a resource manager"
+        if self.prepare_query_capture is not None and not self._warmup_depth:
+            self.prepare_query_capture(batch)
         inputs = make_scheduled_inputs(
             batch,
             new_tensors_device,

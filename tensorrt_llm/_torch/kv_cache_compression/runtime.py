@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import torch
 
+from tensorrt_llm._utils import CudaStreamScope
+
 from ..distributed.communicator import Distributed, ReduceOp, TorchDist
 from ..memory.monitor import providers as monitor_providers
 from ..pyexecutor.connectors.registry import uses_connector
 from ..pyexecutor.resource_manager import KVCacheCompressionManager, ResourceManagerType
+from .buffers import KVCCBuffers
 
 
 def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
@@ -45,7 +48,19 @@ def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
     raise NotImplementedError("KV compression can release pages published to the KV connector")
 
 
-def bind_compression_manager(manager, mapping, target, draft) -> None:
+def initialize_compression_manager(configured, args, model_engine, *, is_disagg: bool) -> None:
+    """Prepare the iteration policy before allocating caches. The codec can be separate."""
+    extra = getattr(args, "extra_resource_managers", {})
+    policy = extra.get(ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, configured)
+    if isinstance(policy, KVCacheCompressionManager) and policy.query_capture is not None:
+        if policy._binding_state == "bound":
+            policy.unbind_kv_cache_managers()
+        policy.query_capture.initialize(model_engine, is_disagg=is_disagg)
+
+
+def bind_compression_manager(
+    manager, mapping, target, draft, *, model_engine=None, max_num_sequences=None
+) -> None:
     """Bind the registered instance. Publish history ownership after all ranks succeed."""
     if not isinstance(manager, KVCacheCompressionManager):
         manager.bind_kv_cache_managers(target, draft)
@@ -59,7 +74,22 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
             if manager._binding_state == "bound":
                 manager.unbind_kv_cache_managers()
             manager._binding_state = "binding"
-            manager.bind_kv_cache_managers(target, draft)
+            capture = manager.query_capture
+            if capture is None:
+                manager.bind_kv_cache_managers(target, draft)
+            else:
+                buffers = manager.kvcc_buffers = KVCCBuffers()
+                capture.reserve(buffers, model_engine, target, max_num_sequences)
+                with CudaStreamScope(target._stream):
+                    manager.bind_kv_cache_managers(target, draft)
+                    if (
+                        manager.kv_cache_manager is not target
+                        or manager.kvcc_buffers is not buffers
+                    ):
+                        raise RuntimeError("Query capture requires the base KVCC binding")
+                    # Only a policy with outstanding reservations allocates here.
+                    buffers.allocate()
+                    capture.bind(buffers, model_engine)
             failed = False
         finally:
             if group is not None:
@@ -69,6 +99,14 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
                     flag = torch.tensor(flag, device="cpu")
                 if group.allreduce(flag, op=ReduceOp.MAX) and not failed:
                     raise RuntimeError("KV compression binding failed on another rank")
+        # Publish the reuse constraint only after all ranks have bound their sources.
+        # A stage with no local queries must still honor the same prefix limit.
+        if capture is not None and capture.requires_prompt_recomputation:
+            if group is not None and mapping.pp_size > 1:
+                missing = set(capture.layers).difference(*group.allgather(target.pp_layers))
+                if missing:
+                    raise ValueError(f"No pipeline stage owns query layers {sorted(missing)}")
+            target.required_prompt_tail = capture.recompute_tail
         manager._binding_state = "bound"
         manager._set_history_ownership(manager.config.changes_physical_kv_length)
     except BaseException:

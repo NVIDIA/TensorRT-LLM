@@ -5089,8 +5089,14 @@ class KvCacheCreator:
         if not estimating_kv_cache:
             self._warn_if_admitted_concurrency_outruns_graph_capture()
 
+        from ..kv_cache_compression.runtime import \
+            initialize_compression_manager
         compression_manager = self._create_kv_cache_compression_manager(
             self_kv_cache_config, has_separate_one_model_draft)
+        initialize_compression_manager(compression_manager,
+                                       self._llm_args,
+                                       self._model_engine,
+                                       is_disagg=self._is_disagg)
         cold_page_codec_provider = (
             compression_manager if compression_manager is not None
             and compression_manager.provides_cold_page_codec else None)
@@ -6452,8 +6458,12 @@ def create_py_executor_resources(
     if compression_manager is not None:
         from ..kv_cache_compression.runtime import bind_compression_manager
         bind_compression_manager(
-            compression_manager, mapping, kv_cache_manager,
-            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER))
+            compression_manager,
+            mapping,
+            kv_cache_manager,
+            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
+            model_engine=model_engine,
+            max_num_sequences=max_num_sequences)
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the
