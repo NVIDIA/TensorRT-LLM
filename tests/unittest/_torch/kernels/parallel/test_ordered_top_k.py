@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bitwise tests of the ordered top-k kernel against ``torch.topk``: values, ids and their order."""
 
+from unittest import mock
+
 import pytest
 import torch
 
@@ -57,21 +59,43 @@ def test_matches_torch_topk(top_k, width, dtype):
         _assert_bitwise(kernel.ordered_top_k(logits, top_k), torch.topk(logits, top_k, dim=-1))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("top_k", [2, 16])
+def test_selected_signed_zeros(top_k, dtype):
+    """``+0.0`` and ``-0.0`` tie, and each selected zero keeps its sign."""
+    zeros = torch.zeros(top_k, dtype=dtype, device="cuda")
+    zeros[1::2] = -0.0
+    logits = torch.full((ROWS, kernel.MIN_WIDTH), -1.0, dtype=dtype, device="cuda")
+    logits[0::2, :top_k] = zeros
+    logits[1::2, :top_k] = -zeros
+    assert kernel.supports_logits(logits, top_k)
+    _assert_bitwise(kernel.ordered_top_k(logits, top_k), torch.topk(logits, top_k, dim=-1))
+
+
 @pytest.mark.parametrize("top_k", [16, 32])
 def test_shards_merge_to_the_torch_result(top_k, monkeypatch):
     """Four vocabulary shards, reduced and merged, on the kernel path and on the torch path."""
     ranks, shard = 4, 50512
+    select = mock.Mock(wraps=kernel.ordered_top_k)
+    merge = mock.Mock(wraps=kernel.merge_ordered_top_k)
+    monkeypatch.setattr(kernel, "ordered_top_k", select)
+    monkeypatch.setattr(kernel, "merge_ordered_top_k", merge)
     for values in ("randn", *TIED):
         logits = _logits(values, ROWS, ranks * shard, torch.bfloat16).view(8, 7, -1)
         shards = [s.contiguous() for s in logits.split(shard, dim=-1)]
         results = []
         for available in (True, False):
             monkeypatch.setattr(dispatch, "IS_CUTLASS_DSL_AVAILABLE", available)
+            select.reset_mock()
+            merge.reset_mock()
             pairs = [
                 dispatch.shard_top_k_pairs(s, top_k, rank * shard) for rank, s in enumerate(shards)
             ]
             gathered = torch.cat(pairs, dim=-1)
             results.append((gathered, *dispatch.merge_top_k_pairs(gathered, top_k)))
+            # Only the kernel path runs the kernel.
+            assert select.call_count == (ranks if available else 0)
+            assert merge.call_count == (1 if available else 0)
         _assert_bitwise(*results)
 
 
@@ -93,6 +117,25 @@ def test_dispatch_falls_back_to_torch():
     assert unaligned.is_contiguous() and not kernel.supports_logits(unaligned, 16)
     assert kernel.supports_logits(logits, 16)
     _assert_bitwise(dispatch.ordered_top_k(logits, 16), torch.topk(logits, 16, dim=-1))
+
+
+def test_row_limit():
+    """The kernel takes ``MAX_ROWS`` rows, and one more row takes ``torch.topk``."""
+    top_k = 2
+    for rows in (kernel.MAX_ROWS, kernel.MAX_ROWS + 1):
+        fits = rows <= kernel.MAX_ROWS
+        gathered = _logits("randn", rows, 4 * top_k, torch.float32)
+        gathered[..., 0::2] = torch.arange(2 * top_k, device="cuda")
+        assert kernel.supports_pairs(gathered, top_k) == fits
+        values, selected = torch.topk(gathered[..., 1::2], top_k, dim=-1)
+        ids = gathered[..., 0::2].gather(-1, selected).long()
+        _assert_bitwise(dispatch.merge_top_k_pairs(gathered, top_k), (values, ids))
+        logits = torch.empty((rows, kernel.MIN_WIDTH), dtype=torch.bfloat16, device="cuda")
+        assert kernel.supports_logits(logits, top_k) == fits
+    with pytest.raises(ValueError, match="rows"):
+        kernel.merge_ordered_top_k(gathered, top_k)
+    with pytest.raises(ValueError, match="rows"):
+        kernel.ordered_top_k(logits, top_k)
 
 
 def test_replays_from_a_cuda_graph():

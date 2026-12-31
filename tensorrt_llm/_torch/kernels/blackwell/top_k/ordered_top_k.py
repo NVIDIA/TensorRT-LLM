@@ -72,6 +72,8 @@ WIDTH_MULTIPLE = 8
 #: Narrowest row :func:`supports_logits` accepts. For many FP32 rows of 2,048 values or less,
 #: ``torch.topk`` can sort the selected values stably, which depends on k and the row count.
 MIN_WIDTH = 4096
+#: Most rows one launch takes. The rows are the grid's second dimension, which CUDA limits.
+MAX_ROWS = 65535
 _HIST = 256
 
 #: Source and output layouts.
@@ -150,6 +152,11 @@ def _bits_f32(x, *, loc=None, ip=None):
 def _check_top_k(top_k: int) -> None:
     if not MIN_TOP_K <= top_k <= MAX_TOP_K:
         raise ValueError(f"the kernel selects the top {MIN_TOP_K} to {MAX_TOP_K}, got {top_k}")
+
+
+def _check_rows(rows: int) -> None:
+    if rows > MAX_ROWS:
+        raise ValueError(f"the kernel takes at most {MAX_ROWS} rows, got {rows}")
 
 
 class TopKKernel:
@@ -1120,7 +1127,8 @@ def _last_chunk(width: int, chunk: int) -> int:
 def supports_logits(logits: torch.Tensor, top_k: int) -> bool:
     """Whether :func:`ordered_top_k` takes ``logits`` (``[..., width]``) and returns torch's order.
 
-    The rows must be contiguous, aligned BF16 / FP32 values in whole 16-byte vectors.
+    There must be at most ``MAX_ROWS`` rows of contiguous, aligned BF16 / FP32 values in whole
+    16-byte vectors.
     """
     if not MIN_TOP_K <= top_k <= MAX_TOP_K or logits.device.type != "cuda" or logits.numel() == 0:
         return False
@@ -1131,13 +1139,16 @@ def supports_logits(logits: torch.Tensor, top_k: int) -> bool:
         width >= MIN_WIDTH
         and width % WIDTH_MULTIPLE == 0
         and _last_chunk(width, CHUNK) >= top_k
+        and logits.numel() // width <= MAX_ROWS
         and logits.data_ptr() % SRC_ALIGN == 0
         and torch.cuda.get_device_capability(logits.device) in SUPPORTED_CAPABILITIES
     )
 
 
 def supports_pairs(gathered: torch.Tensor, top_k: int) -> bool:
-    """Whether :func:`merge_ordered_top_k` takes ``gathered`` (``[..., 2 m]`` FP32 pairs)."""
+    """Whether :func:`merge_ordered_top_k` takes ``gathered``: at most ``MAX_ROWS`` rows of
+    ``[..., 2 m]`` FP32 pairs.
+    """
     if not MIN_TOP_K <= top_k <= MAX_TOP_K or gathered.device.type != "cuda":
         return False
     if gathered.dtype != torch.float32 or not gathered.is_contiguous() or gathered.numel() == 0:
@@ -1145,6 +1156,7 @@ def supports_pairs(gathered: torch.Tensor, top_k: int) -> bool:
     return (
         gathered.shape[-1] % 2 == 0
         and top_k <= gathered.shape[-1] // 2 <= CHUNK
+        and gathered.numel() // gathered.shape[-1] <= MAX_ROWS
         and gathered.data_ptr() % SRC_ALIGN == 0
         and torch.cuda.get_device_capability(gathered.device) in SUPPORTED_CAPABILITIES
     )
@@ -1179,6 +1191,7 @@ def ordered_top_k(
     if lamport and not index_order:
         raise ValueError("lamport applies to the index-ordered pairs")
     rows, width = logits.shape
+    _check_rows(rows)
     if logits.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError(f"ordered_top_k takes BF16 or FP32 logits, got {logits.dtype}")
     if width < top_k or width % WIDTH_MULTIPLE:
@@ -1275,6 +1288,7 @@ def merge_ordered_top_k(
     """
     _check_top_k(top_k)
     rows, cols = gathered.shape
+    _check_rows(rows)
     m = cols // 2
     if m < top_k or m > CHUNK:
         raise ValueError(f"merge_ordered_top_k takes {top_k}..{CHUNK} pairs per row, got {m}")
@@ -1303,6 +1317,7 @@ def merge_ordered_top_k(
 
 
 __all__ = [
+    "MAX_ROWS",
     "MAX_TOP_K",
     "MIN_TOP_K",
     "TopKKernel",
