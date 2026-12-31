@@ -476,13 +476,8 @@ def test_mtp_compact_rows_preserve_loop(
         ("guided", "guided decoding"),
         ("sa", "suffix automaton"),
         ("hidden_capture", "hidden-state capture"),
-        ("rank_tokens", "cross-rank counts"),
-        ("rank_seqs", "cross-rank counts"),
-        ("attention_tokens", "cross-rank counts"),
         ("compile", "draft loop compilation"),
         ("capture", "draft loop CUDA graph capture"),
-        ("compiled_module", "compiled draft layer"),
-        ("compiled_forward", "compiled draft layer"),
         ("fp32", "expected a 2D BF16 CUDA tensor"),
         ("single_token", "no extra prompt rows or inconsistent token count"),
     ],
@@ -504,20 +499,13 @@ def test_mtp_context_kept_rows_guards(
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     elif case == "capture":
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    elif case == "compiled_module":
-        layer.compile(backend="eager")
-    elif case == "compiled_forward":
-        layer.forward = torch.compile(layer.forward, backend="eager")
     prompt = 1 if case == "single_token" else 5
-    metadata = _Meta([prompt, 3], 1, [20, 30])
-    if case == "attention_tokens":
-        metadata.all_rank_num_tokens = [8]
+    metadata = SimpleNamespace(num_ctx_tokens=prompt)
+    seq_lens = torch.tensor([prompt, 3], dtype=torch.int32, device="cuda")
     spec = SimpleNamespace(
         runtime_draft_len=2,
         batch_indices_cuda=torch.arange(2, dtype=torch.int32, device="cuda"),
         is_layer_capture=lambda index: case == "hidden_capture" and index == 0,
-        all_rank_num_tokens=[8] if case == "rank_tokens" else None,
-        all_rank_num_seqs=[2] if case == "rank_seqs" else None,
     )
     dtype = torch.float32 if case == "fp32" else torch.bfloat16
     inputs = {"hidden_states": torch.empty(prompt + 3, H, device="cuda", dtype=dtype)}
@@ -525,7 +513,7 @@ def test_mtp_context_kept_rows_guards(
 
     def select() -> torch.Tensor | None:
         return worker._step0_pick_rows(
-            draft, inputs, spec, metadata, metadata.seq_lens_cuda, accepted, 1, 1, False
+            draft, inputs, spec, metadata, seq_lens, accepted, 1, 1, False
         )
 
     if reason is None:

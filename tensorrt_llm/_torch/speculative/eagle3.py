@@ -586,7 +586,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             # These layers use a separate generation-only path. The compact
             # epilogue reads the same original indices as the eager loop.
             if not num_contexts or not self._can_pick_context_rows(
-                    layer, inputs, spec_metadata, attn_metadata):
+                    inputs["hidden_states"], spec_metadata, num_contexts,
+                    attn_metadata.num_ctx_tokens):
                 return None
         decline = ("spec-decode fast paths"
                    if use_epilogue and not context_only else None)
@@ -972,34 +973,24 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                              compact=kept_counts is None and use_epilogue
                              and not spec_metadata.is_layer_capture(0))
 
-    def _can_pick_context_rows(self, layer: nn.Module, inputs: dict,
-                               spec_metadata: SpecMetadata,
-                               attn_metadata: AttentionMetadata) -> bool:
+    def _can_pick_context_rows(self, hidden: torch.Tensor,
+                               spec_metadata: SpecMetadata, num_contexts: int,
+                               num_ctx_tokens: int) -> bool:
         """Check that no other consumer needs the full step-0 output."""
-        hidden = inputs["hidden_states"]
-        ctx_tokens = attn_metadata.num_ctx_tokens
         if self.guided_decoder is not None:
             reason = "guided decoding"
         elif self.sa_enhancer is not None:
             reason = "suffix automaton"
         elif spec_metadata.is_layer_capture(0):
             reason = "hidden-state capture"
-        elif (spec_metadata.all_rank_num_tokens is not None
-              or spec_metadata.all_rank_num_seqs is not None
-              or attn_metadata.all_rank_num_tokens is not None):
-            reason = "cross-rank counts"
         elif torch.compiler.is_compiling():
             reason = "draft loop compilation"
         elif torch.cuda.is_current_stream_capturing():
             reason = "draft loop CUDA graph capture"
-        # The layer can run under torch.compile even when the loop runs eagerly.
-        elif (getattr(layer, "_compiled_call_impl", None) is not None
-              or hasattr(layer.forward, "_torchdynamo_orig_callable")):
-            reason = "compiled draft layer"
         elif (not isinstance(hidden, torch.Tensor) or not hidden.is_cuda
               or hidden.dtype != torch.bfloat16 or hidden.ndim != 2):
             reason = "expected a 2D BF16 CUDA tensor"
-        elif not attn_metadata.num_contexts < ctx_tokens <= hidden.shape[0]:
+        elif not num_contexts < num_ctx_tokens <= hidden.shape[0]:
             reason = "no extra prompt rows or inconsistent token count"
         else:
             return True
