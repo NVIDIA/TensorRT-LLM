@@ -64,6 +64,14 @@ def test_defers_when_the_pool_cannot_keep_the_headroom():
     assert gate.admits(arriving) is None
 
 
+@pytest.mark.parametrize("available, expected", [(264, (100, 16)), (262, None)])
+def test_gen_init_charges_drafts_once(available, expected):
+    gate, arriving = _headroom_pass(available)
+    arriving.prompt_len = 6397
+    arriving.py_draft_tokens = [0] * 3
+    assert gate.admits(arriving) == expected
+
+
 def test_the_manager_counts_full_attention_growth_per_pool_group():
     """Full-attention layer groups grow with tokens; sliding-window groups and the KDA state do not."""
     manager = object.__new__(K31HybridCacheManager)

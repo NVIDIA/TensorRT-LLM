@@ -246,6 +246,9 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         # No lender attached, so a resize has no one to tell.
         _sharing=None,
     )
+    mgr._generation_step_rewind = lambda request, slots: KVCacheManagerV2._generation_step_rewind(
+        mgr, request, slots
+    )
     mgr._generation_history_length = lambda request: KVCacheManagerV2._generation_history_length(
         mgr, request
     )
@@ -478,7 +481,7 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
     "cp_type, backend, use_v2, estimates, skip_est",
     [
         ("HELIX", "TRTLLM", True, False, True),
-        ("HELIX", "TRTLLM", False, False, False),
+        pytest.param("HELIX", "TRTLLM", False, False, False, marks=pytest.mark.post_merge),
         ("RING", "TRTLLM", True, False, False),
         ("ULYSSES", "TRTLLM", True, True, False),
         ("ULYSSES", "VANILLA", True, False, True),
@@ -562,6 +565,7 @@ def _failing_gen_scheduler(
         _recompute_pause_waiter_id=None,
         _recompute_pause_wait_iters=0,
         kv_cache_manager=SimpleNamespace(
+            defers_generation_resume=lambda req: False,
             try_allocate_generation=lambda req: False,
             _last_gen_alloc_was_active=True,
             is_request_active=lambda request_id: True,

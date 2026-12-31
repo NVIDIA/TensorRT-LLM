@@ -104,6 +104,7 @@ def _is_supported(fmha_cls, batch, **overrides) -> bool:
     return fmha_cls(attn).is_supported(qkv, None, None, metadata, forward_args)
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 def test_paged_context_without_fused_kernel_is_declined():
     with native_batch(
@@ -119,6 +120,7 @@ def test_paged_context_without_fused_kernel_is_declined():
             attn.forward(qkv, None, None, metadata)
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 def test_no_library_error_when_trtllm_gen_is_enabled_but_unavailable(
     monkeypatch: pytest.MonkeyPatch,
@@ -145,12 +147,14 @@ def test_no_library_error_when_trtllm_gen_is_enabled_but_unavailable(
         assert "TLLM_FMHA_LIBS" not in str(exc.value)
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 def test_unfused_context_without_paged_context_is_admitted():
     with native_batch(_UNFUSED_DTYPE, num_contexts=1, num_generations=0) as batch:
         assert _is_supported(UnfusedFmha, batch)
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 def test_generation_only_batch_skips_the_paged_context_refusal():
     with native_batch(
@@ -159,6 +163,7 @@ def test_generation_only_batch_skips_the_paged_context_refusal():
         assert _is_supported(FallbackFmha, batch)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
     reason="trtllm-gen kernels need an SM100-family GPU",
@@ -180,6 +185,7 @@ def test_trtllm_gen_serves_page_sizes_outside_the_cubin_table(
         assert _is_supported(TrtllmGenFmha, batch)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
     reason="trtllm-gen NVFP4-KV kernels need an SM100-family GPU",
@@ -218,6 +224,7 @@ def test_trtllm_gen_serves_nvfp4_kv_across_page_sizes(
         )
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 def test_unfused_declines_fp8_output():
     if torch.cuda.get_device_capability() < (8, 9):

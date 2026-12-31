@@ -36,7 +36,10 @@ import numpy as np
 import torch
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 
-from tensorrt_llm._torch.models.kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
+from tensorrt_llm._torch.models.kimi_k3_processor_utils import (
+    KimiK3TokenIdExpansionMixin,
+    _checked_media_ids,
+)
 from tensorrt_llm._torch.models.kimi_k3_processor_utils import as_pil_image as _as_pil_image
 from tensorrt_llm.inputs import (
     BaseMultimodalDummyInputsBuilder,
@@ -47,6 +50,7 @@ from tensorrt_llm.inputs import (
     TextPrompt,
 )
 from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
+from tensorrt_llm.inputs.tokenization import _tokenize_ids
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -432,7 +436,7 @@ class K31InputProcessor(
         tokens_per_media = [(h // merge_kh) * (w // merge_kw) for _, h, w in grid_thws.tolist()]
         new_ids: List[int] = []
         media_idx = 0
-        for tok in input_ids.tolist():
+        for tok in _checked_media_ids(input_ids):
             if tok == placeholder_id:
                 if media_idx >= len(tokens_per_media):
                     raise ValueError(
@@ -446,7 +450,6 @@ class K31InputProcessor(
                 new_ids.append(tok)
         if media_idx != len(images):
             raise ValueError(f"Found {media_idx} media placeholders for {len(images)} input images")
-        input_ids = torch.tensor(new_ids, dtype=torch.int32)
 
         multimodal_data: Dict[str, Any] = {}
         pixel_values = processed.get("pixel_values")
@@ -455,9 +458,7 @@ class K31InputProcessor(
             image_entry["image_grid_thw"] = grid_thws
             multimodal_data["image"] = image_entry
 
-        return input_ids.to(torch.int32).tolist(), {
-            "multimodal_data": multimodal_data,
-        }
+        return new_ids, {"multimodal_data": multimodal_data}
 
 
 # Prompt placeholders of the Kimi K3 / K3.1 vision input (registered for ``kimi_k31`` by
@@ -1378,7 +1379,7 @@ class KimiPromptEncoder:
         tok = self._hf_tokenizer
         split = self._fast_split(text)
         if split is None:
-            return self._tokenizer(text, return_tensors="pt").input_ids[0].tolist()
+            return _tokenize_ids(self._tokenizer, text)
         pattern, added = split
         use_cache = self._prefix_cache_enabled()
         matched_len, ids = self._lookup_prefix(text) if use_cache else (0, [])
