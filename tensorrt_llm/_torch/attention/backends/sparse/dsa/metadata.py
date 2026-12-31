@@ -476,13 +476,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         layers = get_sparse_offload_metadata_layers(self)
         local_layers = manager.pp_layers
         indexer_mask = manager.indexer_k_cache_local_layer_mask
-        self.sparse_offload_next_shared_layer = {
-            previous: following
-            for previous, following, has_indexer in zip(
-                local_layers, local_layers[1:], indexer_mask[1:]
-            )
-            if not has_indexer and previous in layers and following in layers
-        }
+        self.sparse_offload_next_shared_layer = (
+            {}
+            if getattr(manager, "_sparse_verify_tokens", 1) > 1
+            else {
+                previous: following
+                for previous, following, has_indexer in zip(
+                    local_layers, local_layers[1:], indexer_mask[1:]
+                )
+                if not has_indexer and previous in layers and following in layers
+            }
+        )
         batch = manager.max_batch_size
         init_config = manager.impl.init_config
         # Query tokens a request feeds one forward: the sampled token and its drafts.

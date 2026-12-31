@@ -320,11 +320,11 @@ def select_sparse_history_units(
     native Batch capacity B. ``history_lengths`` [B] is the Batch-owned,
     published history watermark in original tokens.
 
-    ``out`` is caller-owned [B, queries_per_request * K], disjoint from the
-    inputs. The i-th query of a request fills segment i of its row, columns
-    [i * K, (i + 1) * K); a request with fewer queries leaves the rest -1. Only
-    ordinals below both the unit length and history_lengths // unit_tokens are
-    fetched.
+    ``out`` (and ``masks_out`` when given) is caller-owned [B, queries_per_request * K],
+    disjoint from the inputs (including ``masks``). The i-th query of a request fills
+    segment i of its row, columns [i * K, (i + 1) * K); a request with fewer queries
+    leaves the rest -1. Only ordinals below both the unit length and
+    history_lengths // unit_tokens are fetched.
     Top-k order and padding positions are preserved; in-flight units and invalid
     selections become -1. Batch rows without a live query are overwritten with
     -1 on every call, including when a graph's Q is smaller than B. No tensor
@@ -335,7 +335,7 @@ def select_sparse_history_units(
     selection gets mask 0, and rows without a live query are cleared like ``out``.
     """
     device = out.device
-    specs = (
+    for tensor, name, ndim, is_output in (
         (topk_indices, "topk_indices", 2, False),
         (request_indices, "request_indices", 1, False),
         (batch_rows, "batch_rows", 1, False),
@@ -343,8 +343,7 @@ def select_sparse_history_units(
         (unit_lengths, "unit_lengths", 1, False),
         (history_lengths, "history_lengths", 1, False),
         (out, "out", 2, True),
-    )
-    for tensor, name, ndim, is_output in specs:
+    ):
         check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
     num_rows, width = out.shape
     num_queries, topk = topk_indices.shape
@@ -370,11 +369,8 @@ def select_sparse_history_units(
         raise ValueError("Every query must name a request with a unit length")
     if unit_lengths.numel() > num_rows:
         raise ValueError("Unit-length rows must fit the native Batch capacity")
-    outs = ((out, "out"),) + (() if masks_out is None else ((masks_out, "masks_out"),))
-    ins = tuple((t, n) for t, n, _, is_out in specs if not is_out) + (
-        () if masks is None else ((masks, "masks"),)
-    )
-    _check_disjoint_outputs(*outs, inputs=ins)
+    if masks_out is not None:
+        _check_disjoint_outputs((out, "out"), (masks_out, "masks_out"))
 
     with torch.cuda.device(device):
         # Clear separately: padded queries can carry stale or invalid request IDs,

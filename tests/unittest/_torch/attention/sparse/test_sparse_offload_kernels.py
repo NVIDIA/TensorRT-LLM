@@ -484,6 +484,35 @@ def test_sparse_offload_rejects_negative_strides() -> None:
             _run(tk, hp, up, rp, sp[:, :1])
         with pytest.raises(ValueError, match="must not alias"):
             _run(sp.view(1, 2, 2)[:, :1], hp, up, rp, sp)
+    disjoint_calls: list[tuple] = []
+    with (
+        patch.multiple(
+            ok,
+            check_sparse_offload_tensor=lambda *a, **kw: None,
+            _check_disjoint_outputs=lambda *a, **kw: disjoint_calls.append((a, kw)),
+        ),
+        patch("torch.cuda.device", return_value=nullcontext()),
+    ):
+        empty_tk = torch.empty((0, 2), dtype=torch.int32)
+        out_buf, m_out = (
+            torch.empty((1, 2), dtype=torch.int32),
+            torch.empty((1, 2), dtype=torch.int32),
+        )
+        ok.select_sparse_history_units(empty_tk, rw[:0], rw, ac, up, hl, out_buf, unit_tokens=1)
+        assert not disjoint_calls
+        ok.select_sparse_history_units(
+            empty_tk,
+            rw[:0],
+            rw,
+            ac,
+            up,
+            hl,
+            out_buf,
+            unit_tokens=1,
+            masks=empty_tk,
+            masks_out=m_out,
+        )
+        assert len(disjoint_calls) == 1 and disjoint_calls[0][1] == {}
 
 
 @_requires_cuda

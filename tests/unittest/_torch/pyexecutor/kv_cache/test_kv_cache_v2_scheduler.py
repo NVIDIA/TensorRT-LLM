@@ -7302,6 +7302,74 @@ def test_sparse_verify_config_checks_confidence_scheduling_and_bound_device() ->
     assert stub._stalled_schedules == 0
 
 
+def test_dsa_metadata_disables_cross_stream_shared_prefetch_in_verify_mode() -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+        DSAtrtllmAttentionMetadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.offload import SparseOffloadLayerDescriptor
+
+    layers = {
+        layer: SparseOffloadLayerDescriptor(
+            buffer_ids=(layer,),
+            arena_base_addresses=(0,),
+            arena_row_counts=(1,),
+            data_buffer_index=0,
+            scale_buffer_index=None,
+            group_id=0,
+            unit_tokens=1,
+            selection_owner=0,
+            selection_id=0,
+        )
+        for layer in (0, 1)
+    }
+
+    def _init_map(verify_tokens: int) -> dict[int, int]:
+        queries, in_flight = (4, 10) if verify_tokens > 1 else (1, 1)
+        mgr = SimpleNamespace(
+            _supports_dspark_sparse_offload=verify_tokens > 1,
+            _sparse_verify_tokens=verify_tokens,
+            _sparse_max_input_tokens=in_flight,
+            _sparse_offload_topk=64,
+            _sparse_offload_allows_speculation=False,
+            max_batch_size=2,
+            max_beam_width=1,
+            max_draft_len=3 if verify_tokens > 1 else 0,
+            max_total_draft_tokens=3 if verify_tokens > 1 else 0,
+            pp_layers=[0, 1],
+            indexer_k_cache_local_layer_mask=[True, False],
+            impl=SimpleNamespace(
+                init_config=SimpleNamespace(
+                    sparse_queries_per_request=queries,
+                    sparse_max_in_flight_tokens=in_flight,
+                )
+            ),
+            _validate_sparse_history_policy=lambda: None,
+            get_sparse_offload_descriptors=lambda: layers,
+            allocate_sparse_offload_state=lambda alloc, ls, topk: SimpleNamespace(layers=ls),
+        )
+        draft = (
+            SimpleNamespace(is_draft=True, _sparse_kv_offload=None) if verify_tokens > 1 else None
+        )
+        meta = object.__new__(DSAtrtllmAttentionMetadata)
+        meta.kv_cache_manager = mgr
+        meta.draft_kv_cache_manager = draft
+        meta.beam_width = 1
+        meta.max_draft_tokens = 3 if verify_tokens > 1 else 0
+        meta.max_total_draft_tokens = 3 if verify_tokens > 1 else 0
+        meta.sparse_mla_topk = 64
+        meta.enable_ragged_verification = False
+        meta.is_cuda_graph = False
+        meta.cuda_graph_buffers = {}
+        meta._offloads_dsa_latent = lambda: True
+        meta.get_empty = lambda _b, shape, dtype, **_kw: torch.empty(shape, dtype=dtype)
+        with patch.multiple(torch.cuda, Stream=Mock, Event=Mock):
+            meta._init_dsa_sparse_offload_state()
+        return meta.sparse_offload_next_shared_layer
+
+    assert _init_map(verify_tokens=4) == {}
+    assert _init_map(verify_tokens=1) == {0: 1}
+
+
 def test_pending_connector_load_is_not_a_recompute_or_eviction_victim() -> None:
     manager = make_kv_cache_manager(can_evict=True)
     connector = Mock()
