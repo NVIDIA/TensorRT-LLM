@@ -585,6 +585,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 umma_mbar_0: cute.struct.MemRange[Int64, self.num_umma_stages * 2]
                 umma_mbar_1: cute.struct.MemRange[Int64, self.num_umma_stages * 2]
                 sfb_war_mbar: cute.struct.MemRange[Int64, 2]
+                sfb_ready_mbar: cute.struct.MemRange[Int64, 1]
                 tmem_holding_buf: Int32
 
             self.kernel(
@@ -801,7 +802,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
             )
 
             tmem_alloc_barrier = SubsetNamedBarrier(barrier_id=1, num_threads=320)
-            sfb_sync_barrier = SubsetNamedBarrier(barrier_id=2, num_threads=64)
+            # One arrival covers all SFB copies for a query.
+            sfb_ready = storage.sfb_ready_mbar.data_ptr()
+            if warp_idx == 0:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(sfb_ready, 1)
+
             tmem_dealloc_barrier = SubsetNamedBarrier(
                 barrier_id=3, num_threads=self.num_math_threads
             )
@@ -1308,9 +1314,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 tCtSFB1_s2t = thr_copy_s2t_sfb1.partition_D(tCtSFB1_compact)
                                 cute.copy(tiled_copy_s2t_sfb1, tCsSFB1_s2t, tCtSFB1_s2t)
 
-                            # Order the scale copy before the partner warp reads its TMEM columns.
-                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-                            sfb_sync_barrier.arrive_and_wait()
+                            # Signal the partner warp after the last SFB copy completes.
+                            with cute.arch.elect_one():
+                                tcgen05.commit(sfb_ready)
 
                         kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
                         kv_stage = kv_cons_state_umma_0.index
@@ -1438,6 +1444,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 if is_leader_cta:
                     num_k_blocks_1 = cute.size(tCrA_1.shape[2])
                     q_stage_1 = Int32(0)
+                    sfb_ready_phase = Int32(0)
 
                     while has_work:
                         q_idx_old = q_idx
@@ -1451,7 +1458,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 q_cons_state_umma_1.advance()
                             q_pipeline.consumer_wait(q_cons_state_umma_1)
                             q_stage_1 = q_cons_state_umma_1.index
-                            sfb_sync_barrier.arrive_and_wait()
+                            cute.arch.mbarrier_wait(sfb_ready, sfb_ready_phase)
+                            sfb_ready_phase ^= 1
                             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         kv_pipeline_1.consumer_wait(kv_cons_state_umma_1)
