@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Iterator
+
 import pytest
 from utils.util import force_ampere
 
@@ -13,7 +15,7 @@ from .llm_test_utils import (
     llm_check_output,
     prompts,
 )
-from .model_paths import get_model_path, llama_model_path, qwen3_tokenizer_model_name
+from .model_paths import get_model_path, qwen3_tokenizer_model_name
 
 pytestmark = pytest.mark.threadleak(enabled=False)
 
@@ -31,32 +33,27 @@ def test_llm_generate_async_with_stream_interval(chunked):
         model_path, max_num_tokens=max_num_tokens, stream_interval=4, enable_chunked_prefill=chunked
     ) as llm:
         sampling_params = SamplingParams(max_tokens=13, ignore_eos=True, detokenize=False)
-        step = 0
-        last_step_len = 0
         prompt = "The capital of France is "
         if chunked:
             prompt = prompt * max_num_tokens
-        for output in llm.generate_async(prompt, sampling_params=sampling_params, streaming=True):
-            current_step_len = len(output.outputs[0].token_ids)
-            # The output lens of each step need to be [1, 3, 4, 4, 1]
-            if step == 0:
-                assert current_step_len == 1
-            elif step == 1:
-                assert current_step_len - last_step_len == 3
-            elif step == 2 or step == 3:
-                assert current_step_len - last_step_len == 4
-            else:
-                assert current_step_len - last_step_len == 1
-            step += 1
-            last_step_len = current_step_len
+        token_counts = [
+            len(output.outputs[0].token_ids)
+            for output in llm.generate_async(
+                prompt, sampling_params=sampling_params, streaming=True
+            )
+        ]
+        assert token_counts == [1, 4, 8, 12, 13]
+
+
+@pytest.fixture(scope="module", params=[get_model_path(qwen3_tokenizer_model_name)])
+def llm(request: pytest.FixtureRequest) -> Iterator[LLM]:
+    """Share the Qwen engine across the stop-word and bad-word cases."""
+    with LLM(model=request.param, kv_cache_config=global_kvcache_config) as engine:
+        yield engine
 
 
 @force_ampere
-def test_generate_with_stop_words():
-    llm = LLM(
-        model=llama_model_path,
-        kv_cache_config=global_kvcache_config,
-    )
+def test_generate_with_stop_words(llm: LLM) -> None:
     # The model continues "A B C" with space-separated letters, so the token
     # it generates for N is the space-prefixed " N"; with BPE tokenizers
     # (e.g. Qwen3) that differs from the token of a bare "N".
@@ -136,18 +133,7 @@ def test_generate_with_stop_words():
 
 
 @force_ampere
-@pytest.mark.parametrize(
-    "model_path",
-    [
-        get_model_path(qwen3_tokenizer_model_name),
-    ],
-)
-def test_generate_with_detokenization_stop_words(model_path):
-    llm = LLM(
-        model=model_path,
-        kv_cache_config=global_kvcache_config,
-    )
-
+def test_generate_with_detokenization_stop_words(llm: LLM) -> None:
     # Format the prompt using chat template
     messages = [{"role": "user", "content": "Say exactly: Hello there! How can I help"}]
 
@@ -206,18 +192,7 @@ def test_generate_with_detokenization_stop_words(model_path):
 
 
 @force_ampere
-@pytest.mark.parametrize(
-    "model_path",
-    [
-        get_model_path(qwen3_tokenizer_model_name),
-    ],
-)
-def test_generate_with_detokenization_stop_words_streaming(model_path):
-    llm = LLM(
-        model=model_path,
-        kv_cache_config=global_kvcache_config,
-    )
-
+def test_generate_with_detokenization_stop_words_streaming(llm: LLM) -> None:
     # Format the prompt using chat template
     messages = [{"role": "user", "content": "Say exactly: Hello there! How can I help"}]
 
@@ -271,12 +246,7 @@ def test_generate_with_detokenization_stop_words_streaming(model_path):
 
 
 @force_ampere
-def test_generate_with_bad_words():
-    llm = LLM(
-        model=llama_model_path,
-        kv_cache_config=global_kvcache_config,
-    )
-
+def test_generate_with_bad_words(llm: LLM) -> None:
     # The model continues "A B C" with space-separated letters, so the tokens
     # it generates are the space-prefixed ones (" N", " I", " J"); with BPE
     # tokenizers (e.g. Qwen3) these differ from the tokens of bare "N" / "I J".

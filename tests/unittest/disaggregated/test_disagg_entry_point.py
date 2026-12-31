@@ -101,7 +101,7 @@ def _raw_request(*headers: tuple) -> Request:
         await asyncio.Future()  # The connected client sends no more messages.
         return {"type": "http.disconnect"}
 
-    return Request(
+    request = Request(
         {
             "type": "http",
             "headers": list(headers),
@@ -109,6 +109,9 @@ def _raw_request(*headers: tuple) -> Request:
         },
         receive=receive,
     )
+    # FastAPI reads the body before the endpoint runs; receive() is left for disconnects.
+    request._body = b"{}"
+    return request
 
 
 def _chat_request(**overrides) -> ChatCompletionRequest:
@@ -267,9 +270,8 @@ def test_upstream_error_keeps_its_status(tmp_path):
 def test_context_length_error_returns_the_worker_envelope(tmp_path):
     with isolated_serve_env(tmp_path) as env:
         server, counters = _server_with_counters(env)
-        worker_body = OpenAIServer.create_error_response(
-            context_length_exceeded_message(2048, 4096)
-        ).body.decode()
+        response = OpenAIServer.create_error_response(context_length_exceeded_message(2048, 4096))
+        worker_body = bytes(response.body).decode()
         # The error the way openai_client raises one: post_json/_send_request
         # use message=f"{reason}: {body[:2048]}" with the worker's response text.
         entry_point = AsyncMock(
@@ -392,7 +394,8 @@ def test_anthropic_messages_still_counts_like_chat(tmp_path):
     with isolated_serve_env(tmp_path) as env:
         server, counters = _server_with_counters(env)
         server._service = SimpleNamespace(
-            openai_chat_completion=AsyncMock(return_value=_chat_response())
+            openai_chat_completion=AsyncMock(return_value=_chat_response()),
+            context_cancellation_enabled=False,
         )
         client = env.client(server.app, lifespan=False)
 

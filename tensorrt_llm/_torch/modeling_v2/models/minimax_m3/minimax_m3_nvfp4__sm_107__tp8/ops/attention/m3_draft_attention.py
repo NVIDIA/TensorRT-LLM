@@ -38,12 +38,5 @@ class M3DraftAttention(GroupedDraftAttentionBase):
         Cell(why="a context chunk's draft rows", spec=dict(reqs=1, context=512)),
     )
 
-    note = """
-    `reference` is exact (float64) causal softmax attention: Q rotated by the backend's NeoX RoPE at each token's
-    position, over the drafter layer's K / V rows read back from its FP8 cache (dequantized by the backend's
-    ``kv_scale_quant_orig``). What remains between the two is the FMHA's own arithmetic (Q's rounding to the
-    kernel's input precision, its P rounding and accumulation order), which the test bounds.
-    """
-
 
 m3_draft_attention = M3DraftAttention()

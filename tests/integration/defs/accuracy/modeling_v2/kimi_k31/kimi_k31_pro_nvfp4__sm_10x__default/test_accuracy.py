@@ -18,6 +18,7 @@ The NVFP4 checkpoint and the DFlash2 drafter are in ``../_common.py``.
 """
 
 import os
+import platform
 
 import pytest
 
@@ -29,6 +30,7 @@ from tensorrt_llm.llmapi import (
     KvCacheConfig,
     MoeConfig,
 )
+from tensorrt_llm.llmapi.mpi_session import get_mpi_world_size
 
 from ....accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
 from ..._env import scoped_env_overrides
@@ -87,6 +89,8 @@ class TestModelingV2KimiK31ProNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
     )
     def test_gsm8k(self, deployment):
         """GSM8K on an aggregated server of the validated recipe, and at DEP16 the acceptance length."""
+        if deployment == "tep8" and platform.machine() == "x86_64" and get_mpi_world_size() > 1:
+            pytest.skip("The multi-node TEP8 recipe does not support x86_64 hosts")
         for path in (self.MODEL_PATH, NVFP4_DFLASH2_PATH):
             if not os.path.exists(path):
                 pytest.skip(f"Model directory {path} does not exist")

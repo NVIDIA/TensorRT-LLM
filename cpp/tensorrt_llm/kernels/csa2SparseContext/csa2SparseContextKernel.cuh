@@ -63,6 +63,12 @@
 #endif
 #endif
 
+#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH_FEAT_SM103_ALL) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1030)
+#define CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED 1
+#endif
+#endif
+
 TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels::csa2SparseContext
@@ -139,7 +145,11 @@ struct KernelParams
     float const* attnSinks;
     int numTokens;
     int bankRows;
-    // kFp8Out only (see Csa2SparseContextParams).
+    // kBf16 direct store (SM103 engine).
+    uint16_t* out;
+    int64_t outTokenStride;
+    int64_t outHeadStride;
+    // kFp8Block128 only (see Csa2SparseContextParams).
     uint8_t* fp8Out;
     int64_t fp8GroupStride;
     int64_t fp8TokenStride;
@@ -151,6 +161,11 @@ struct KernelParams
     void const* positions;
     bool positions64;
     float const* ropeCosSin;
+    int64_t ropeCosSinRows;
+    // kMxfp8 only (see Csa2SparseContextParams).
+    uint8_t* mxfp8Out;
+    uint8_t* mxfp8Scale;
+    int mxfp8ScaleRows;
 };
 
 #if defined(CSA2_SPARSE_CONTEXT_ARCH_SUPPORTED)
@@ -162,6 +177,38 @@ __device__ __forceinline__ uint32_t smemAddress(void const* ptr)
 {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
+
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+#define CSA2_SM103_TMEM_LD_RED32(OP_SUFFIX, ADDR, V_PTR, OUT_MAX)                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        uint32_t* r = reinterpret_cast<uint32_t*>(V_PTR);                                                              \
+        asm volatile("tcgen05.ld.red.sync.aligned.32x32b.x32." OP_SUFFIX                                               \
+                     " {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"                                        \
+                     "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, [%33];"                   \
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), \
+                     "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]),          \
+                     "=r"(r[15]), "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]),        \
+                     "=r"(r[22]), "=r"(r[23]), "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]),        \
+                     "=r"(r[29]), "=r"(r[30]), "=r"(r[31]), "=f"(OUT_MAX)                                              \
+                     : "r"(ADDR));                                                                                     \
+    } while (false)
+
+__device__ __forceinline__ float tmemLoadRed32Max(uint32_t address, float* v)
+{
+    float m;
+    CSA2_SM103_TMEM_LD_RED32("f32.max", address, v, m);
+    return m;
+}
+
+__device__ __forceinline__ void tmemLoadRed32MaxAbs(uint32_t address, float* v, float& maxAbs)
+{
+    CSA2_SM103_TMEM_LD_RED32("max.abs.f32", address, v, maxAbs);
+}
+
+#undef CSA2_SM103_TMEM_LD_RED32
+
+#endif
 
 __device__ __forceinline__ void mbarInit(uint64_t* bar, uint32_t count)
 {
@@ -470,21 +517,22 @@ __device__ __forceinline__ float2 bf16PairToFloat2(uint32_t w)
     return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xFFFF0000U));
 }
 
-//! RoPE position of a token.
+//! RoPE position of a token, clamped to row 0 if out of [0, ropeCosSinRows) for graph-safe memory bounds.
 __device__ __forceinline__ int64_t ropePosition(KernelParams const& p, int token)
 {
-    return p.positions64 ? __ldg(static_cast<int64_t const*>(p.positions) + token)
-                         : __ldg(static_cast<int32_t const*>(p.positions) + token);
+    int64_t const pos = p.positions64 ? __ldg(static_cast<int64_t const*>(p.positions) + token)
+                                      : __ldg(static_cast<int32_t const*>(p.positions) + token);
+    return (pos < 0 || pos >= p.ropeCosSinRows) ? 0 : pos;
 }
 
-//! Writes 128-channel block 2 * kHalf + oHalf of `head` (BF16 pairs of an epilogue thread's TMEM columns
-//! 128 * kHalf to 128 * kHalf + 127 at packed + 64 * kHalf) as the o_a projection's E4M3 input, exactly as
-//! inverseRopeFp8Quant writes it from the BF16 output. Block 3 ends with the head's 64 RoPE channels, rotated back in
-//! GPT-J pairs with the token's cos/sin row (cosSin) first. A block's scale is max(amax, 1e-12) / 448, amax ignoring
-//! NaN; its values are multiplied by 448 / max(amax, 1e-12) (fast division) and rounded to E4M3 with saturation.
+//! Writes 128-channel block 2 * kHalf + oHalf of `head` (64 BF16 pairs in `v`) as the o_a projection's E4M3 input,
+//! exactly as inverseRopeFp8Quant writes it from the BF16 output. Block 3 ends with the head's 64 RoPE channels,
+//! rotated back in GPT-J pairs with the token's cos/sin row (cosSin) first. A block's scale is max(amax, 1e-12) / 448,
+//! amax ignoring NaN; its values are multiplied by 448 / max(amax, 1e-12) (fast division) and rounded to E4M3 with
+//! saturation.
 template <int kHalf>
-__device__ __forceinline__ void storeFp8Output(
-    KernelParams const& p, uint32_t const (&packed)[128], int head, int oHalf, int token, float const* cosSin)
+__device__ __forceinline__ void storeFp8Block128(
+    KernelParams const& p, uint32_t const* v, int head, int oHalf, int token, float const* cosSin)
 {
     int const group = head / p.headsPerGroup;
     int const headInGroup = head - group * p.headsPerGroup;
@@ -493,7 +541,6 @@ __device__ __forceinline__ void storeFp8Output(
     {
         constexpr int half = kHalf;
         int const block = 2 * half + oHalf;
-        uint32_t const* const v = packed + 64 * half;
         bool const rope = half == 1 && oHalf == 1;
         // BF16 maxima are exact and, like fmaxf, skip NaN; the RoPE block's last 32 pairs are rotated FP32 (zeroed so
         // they are defined on the other path too; undefined there, ptxas keeps them live across the token loop).
@@ -559,6 +606,13 @@ __device__ __forceinline__ void storeFp8Output(
                          : "memory");
         }
     }
+}
+
+template <int kHalf>
+__device__ __forceinline__ void storeFp8Output(
+    KernelParams const& p, uint32_t const (&packed)[128], int head, int oHalf, int token, float const* cosSin)
+{
+    storeFp8Block128<kHalf>(p, packed + 64 * kHalf, head, oHalf, token, cosSin);
 }
 
 //! Zeroes the scales of the padding rows numTokens .. fp8ScaleRows - 1, as inverseRopeFp8Quant does; t in [0, 128).
@@ -756,27 +810,43 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 mbarWait(&sm.sFull[sb], (g >> 1) & 1);
                 tcFenceAfter();
                 float s[64];
-                tmemLoad32(tmemBase + laneOffset + kTmemS + 64 * sb, s);
-                tmemLoad32(tmemBase + laneOffset + kTmemS + 64 * sb + 32, s + 32);
+                uint32_t const address = tmemBase + laneOffset + kTmemS + 64 * sb;
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+                float const lo = tmemLoadRed32Max(address, s);
+                float const hi = tmemLoadRed32Max(address + 32, s + 32);
+#else
+                tmemLoad32(address, s);
+                tmemLoad32(address + 32, s + 32);
+#endif
                 tmemLoadWait();
                 tcFenceBefore();
                 mbarArrive(&sm.sEmpty[sb]);
 
                 int valid = keys - k * kBlockKeys - keyHalf * 64;
                 valid = valid < 0 ? 0 : (valid > 64 ? 64 : valid);
-                if (valid < 64)
-                {
-#pragma unroll
-                    for (int j = 0; j < 64; ++j)
-                    {
-                        s[j] = j < valid ? s[j] : -INFINITY;
-                    }
-                }
                 float mx = -INFINITY;
-#pragma unroll
-                for (int j = 0; j < 64; j += 2)
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+                // LDRED includes padding. Only a complete half can use the hardware maximum.
+                if (valid == 64)
                 {
-                    mx = fmaxf(mx, fmaxf(s[j], s[j + 1]));
+                    mx = fmaxf(lo, hi);
+                }
+                else
+#endif
+                {
+                    if (valid < 64)
+                    {
+#pragma unroll
+                        for (int j = 0; j < 64; ++j)
+                        {
+                            s[j] = j < valid ? s[j] : -INFINITY;
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 64; j += 2)
+                    {
+                        mx = fmaxf(mx, fmaxf(s[j], s[j + 1]));
+                    }
                 }
                 mx *= scaleLog2;
                 sm.rowMax[sb][t] = mx;
@@ -902,9 +972,17 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             // Epilogue of this query: wait for its last PV and the softmax row statistics.
             int const gLast = g - 1;
             mbarWait(&sm.statsFull[item & 1], (item >> 1) & 1);
-            mbarWait(&sm.pvDone[gLast & 1][0], (gLast >> 1) & 1);
-            mbarWait(&sm.pvDone[gLast & 1][1], (gLast >> 1) & 1);
-            tcFenceAfter();
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+            constexpr bool kWaitPerHalf = kFp8Out && !kBf16Q;
+#else
+            constexpr bool kWaitPerHalf = false;
+#endif
+            if constexpr (!kWaitPerHalf)
+            {
+                mbarWait(&sm.pvDone[gLast & 1][0], (gLast >> 1) & 1);
+                mbarWait(&sm.pvDone[gLast & 1][1], (gLast >> 1) & 1);
+                tcFenceAfter();
+            }
             float const l = sm.rowSum[item & 1][head] + sm.rowSum[item & 1][head + 64];
             float const m = sm.rowMaxFinal[item & 1][head];
             mbarArrive(&sm.statsEmpty[item & 1]);
@@ -914,6 +992,13 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
 #pragma unroll
             for (int half = 0; half < 2; ++half)
             {
+                // PV commits each half separately. Read the first half while the second is still in flight.
+                // Both phases are observed before oEmpty lets the next query overwrite O.
+                if constexpr (kWaitPerHalf)
+                {
+                    mbarWait(&sm.pvDone[gLast & 1][half], (gLast >> 1) & 1);
+                    tcFenceAfter();
+                }
                 float o[128];
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
@@ -1133,10 +1218,13 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 }
                 else
                 {
-                    r.x = (pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : 0;
-                    r.y = (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : 0;
-                    r.z = (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : 0;
-                    r.w = (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : 0;
+                    // Pad from live keys in this query. This spreads tail gathers across the bank and
+                    // prevents an unselected NaN in row zero from entering the dense PV product.
+                    int const padRow = __ldg(rowIndices);
+                    r.x = (pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : padRow;
+                    r.y = (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : padRow;
+                    r.z = (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : padRow;
+                    r.w = (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : padRow;
                 }
                 return r;
             };

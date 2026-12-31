@@ -44,12 +44,36 @@ __device__ int getOwnerDeviceGpu(unsigned long long int stepAndOwner)
 
 __device__ unsigned long long int getCurrentStep(unsigned long long int stepAndOwner)
 {
-    return stepAndOwner >> 2U;
+    return (stepAndOwner & MoeLoadBalanceSingleLayerSignal::kStepMask) >> 2U;
 }
 
 __device__ bool isDisabled(unsigned long long int stepAndOwner)
 {
     return stepAndOwner >= MoeLoadBalanceSingleLayerSignal::kDisabled;
+}
+
+__device__ __forceinline__ unsigned long long int loadSignalAcquireSys(MoeLoadBalanceSingleLayerSignal* signal)
+{
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700))
+    unsigned long long int val;
+    asm volatile("ld.acquire.sys.u64 %0, [%1];" : "=l"(val) : "l"(&signal->stepAndOwner) : "memory");
+    return val;
+#else
+    unsigned long long int val = signal->stepAndOwner;
+    __threadfence_system();
+    return val;
+#endif
+}
+
+__device__ __forceinline__ void storeSignalReleaseSys(
+    MoeLoadBalanceSingleLayerSignal* signal, unsigned long long int val)
+{
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700))
+    asm volatile("st.release.sys.u64 [%0], %1;" : : "l"(&signal->stepAndOwner), "l"(val) : "memory");
+#else
+    __threadfence_system();
+    signal->stepAndOwner = val;
+#endif
 }
 
 __device__ __forceinline__ void moeWaitSignalForGpuStageFunc(MoeLoadBalanceSingleLayerSignal* signal, int* enabled)
@@ -58,7 +82,7 @@ __device__ __forceinline__ void moeWaitSignalForGpuStageFunc(MoeLoadBalanceSingl
     int stepEnable = 0;
     do
     {
-        unsigned long long int loaded = signal->stepAndOwner;
+        unsigned long long int loaded = loadSignalAcquireSys(signal);
         int owner = getOwnerDeviceGpu(loaded);
         bool disabled = isDisabled(loaded);
         if (owner == MoeLoadBalanceSingleLayerSignal::kGPU || disabled)
@@ -96,9 +120,9 @@ __global__ void moeSetSignalForCpuStageKernel(MoeLoadBalanceSingleLayerSignal* s
     if (threadIdx.x == 0 and blockIdx.x == 0)
     {
         unsigned long long int loaded = signal->stepAndOwner;
-        if (!isDisabled(loaded))
+        if (!isDisabled(loaded) && !(loaded & MoeLoadBalanceSingleLayerSignal::kSkipCpuStage))
         {
-            signal->stepAndOwner |= MoeLoadBalanceSingleLayerSignal::kCPU;
+            storeSignalReleaseSys(signal, loaded | MoeLoadBalanceSingleLayerSignal::kCPU);
         }
     }
 }
@@ -114,7 +138,7 @@ void moeWaitSignalForGpuStageForTest(MoeLoadBalanceSingleLayerSignal* signal, in
     bool ready = false;
     do
     {
-        auto loaded = signal->stepAndOwner;
+        auto loaded = __atomic_load_n(&signal->stepAndOwner, __ATOMIC_ACQUIRE);
         ready = getOwnerDevice(loaded) == MoeLoadBalanceSingleLayerSignal::kGPU;
         if (ready)
         {
@@ -139,8 +163,13 @@ void moeSetSignalForCpuStageDevice(MoeLoadBalanceSingleLayerSignal* signal, cuda
 
 void moeSetSignalForCpuStageForTest(MoeLoadBalanceSingleLayerSignal* signal)
 {
-    std::atomic_thread_fence(std::memory_order_release);
-    signal->stepAndOwner += MoeLoadBalanceSingleLayerSignal::kCPU;
+    auto loaded = __atomic_load_n(&signal->stepAndOwner, __ATOMIC_RELAXED);
+    if (loaded < MoeLoadBalanceSingleLayerSignal::kDisabled
+        && !(loaded & MoeLoadBalanceSingleLayerSignal::kSkipCpuStage))
+    {
+        std::atomic_thread_fence(std::memory_order_release);
+        __atomic_store_n(&signal->stepAndOwner, loaded | MoeLoadBalanceSingleLayerSignal::kCPU, __ATOMIC_RELEASE);
+    }
 }
 
 template <typename TYPE>
@@ -183,12 +212,27 @@ __global__ void shiftWindowKernel(MoeLoadBalanceMetaInfo metaInfo, int* const en
     typedExpertTokenCountPtr[threadIdx.x] = oldExpertTokenCount;
 }
 
+template <bool SINGLE_BLOCK_FIRST_STAGE = false>
 __global__ void statisticKernel(MoeLoadBalanceMetaInfo metaInfo, int* expertTokenCount, int totalEltCount,
     int* const enabled, int* const gatheredRawExpertIds)
 {
     extern __shared__ int sharedExpertCount[];
+    if constexpr (SINGLE_BLOCK_FIRST_STAGE)
+    {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
     if (*enabled == 0)
     {
+        if constexpr (SINGLE_BLOCK_FIRST_STAGE)
+        {
+            for (int i = threadIdx.x; i < metaInfo.expertCount; i += blockDim.x)
+            {
+                expertTokenCount[i] = 0;
+            }
+        }
         return;
     }
     for (int i = threadIdx.x; i < metaInfo.expertCount; i += blockDim.x)
@@ -196,10 +240,13 @@ __global__ void statisticKernel(MoeLoadBalanceMetaInfo metaInfo, int* expertToke
         sharedExpertCount[i] = 0;
     }
     __syncthreads();
+    if constexpr (!SINGLE_BLOCK_FIRST_STAGE)
+    {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    cudaGridDependencySynchronize();
-    cudaTriggerProgrammaticLaunchCompletion();
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
 #endif
+    }
     for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < totalEltCount; idx += gridDim.x * blockDim.x)
     {
         int expertId = gatheredRawExpertIds[idx];
@@ -211,12 +258,19 @@ __global__ void statisticKernel(MoeLoadBalanceMetaInfo metaInfo, int* expertToke
     __syncthreads();
     for (int i = threadIdx.x; i < metaInfo.expertCount; i += blockDim.x)
     {
-        atomicAdd_system(&expertTokenCount[i], sharedExpertCount[i]);
+        if constexpr (SINGLE_BLOCK_FIRST_STAGE)
+        {
+            expertTokenCount[i] = sharedExpertCount[i];
+        }
+        else
+        {
+            atomicAdd_system(&expertTokenCount[i], sharedExpertCount[i]);
+        }
     }
 }
 
 __global__ void updateLoadFactorKernel(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatisticInfo statisticInfo,
-    int* expertTokenCountPtr, int* const enabled)
+    int* expertTokenCountPtr, int* const enabled, int numRanks)
 {
     if (*enabled == 0)
     {
@@ -227,7 +281,15 @@ __global__ void updateLoadFactorKernel(MoeLoadBalanceMetaInfo metaInfo, MoeLoadB
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
-    int expertTokenCount = expertTokenCountPtr[expertIdx];
+    if (expertIdx >= metaInfo.expertCount)
+    {
+        return;
+    }
+    int expertTokenCount = 0;
+    for (int rank = 0; rank < numRanks; ++rank)
+    {
+        expertTokenCount += expertTokenCountPtr[rank * metaInfo.expertCount + expertIdx];
+    }
     float* loadFactor = statisticInfo.expertLoadFactor;
     loadFactor[expertIdx] = loadFactor[expertIdx] * statisticInfo.decayFactor + expertTokenCount;
 }
@@ -252,7 +314,8 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
             threadCount /= 2;
             kernelFunc = shiftWindowKernel<int2>;
         }
-        dim3 gridDim(statisticInfo.rawDataWindowSize + 1);
+        // Block 0 zeroes window 0 and block b > 0 moves window b - 1 into window b.
+        dim3 gridDim(statisticInfo.rawDataWindowSize);
         dim3 blockDim(threadCount);
         int* expertTokenCount = statisticInfo.expertTokenCount;
         void* args[]
@@ -275,8 +338,8 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
             blockCount = smCount;
         }
         int sharedMemorySize = metaInfo.expertCount * sizeof(int);
-        launchWithPdlWhenEnabled("statisticKernel", statisticKernel, blockCount, threadCount, sharedMemorySize, stream,
-            metaInfo, statisticInfo.expertTokenCount, totalEltCount, enabled, gatheredRawExpertIds);
+        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<false>, blockCount, threadCount, sharedMemorySize,
+            stream, metaInfo, statisticInfo.expertTokenCount, totalEltCount, enabled, gatheredRawExpertIds);
     }
 
     if (isLastStage)
@@ -285,7 +348,7 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
         int threadCount = 128;
         int blockCount = (metaInfo.expertCount + threadCount - 1) / threadCount;
         launchWithPdlWhenEnabled("updateLoadFactor", updateLoadFactorKernel, blockCount, threadCount, 0, stream,
-            metaInfo, statisticInfo, statisticInfo.expertTokenCount, enabled);
+            metaInfo, statisticInfo, statisticInfo.expertTokenCount, enabled, /*numRanks=*/1);
     }
 }
 
@@ -294,6 +357,22 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
     cudaStream_t stream)
 {
     static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+    int const kStatThreadCount = 1024;
+    int const totalEltCount = numTotalTokens * metaInfo.topK;
+    int statBlockCount = numTotalTokens > 0 ? (totalEltCount + kStatThreadCount - 1) / kStatThreadCount : 0;
+    if (statBlockCount > smCount)
+    {
+        statBlockCount = smCount;
+    }
+
+    if (isFirstStage && statBlockCount == 1)
+    {
+        int sharedMemorySize = metaInfo.expertCount * sizeof(int);
+        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<true>, 1, kStatThreadCount, sharedMemorySize,
+            stream, metaInfo, localExpertTokenCount, totalEltCount, enabled, localRawExpertIds);
+        return;
+    }
+
     if (isFirstStage)
     {
         // shift window and zero expertTokenCount
@@ -322,26 +401,19 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
     if (numTotalTokens > 0)
     {
         // do the statistic into expertTokenCount and maybe also expertLoadFactor;
-        int threadCount = 1024;
-        int totalEltCount = numTotalTokens * metaInfo.topK;
-        int blockCount = (totalEltCount + threadCount - 1) / threadCount;
-        if (blockCount > smCount)
-        {
-            blockCount = smCount;
-        }
         int sharedMemorySize = metaInfo.expertCount * sizeof(int);
-        launchWithPdlWhenEnabled("statisticKernel", statisticKernel, blockCount, threadCount, sharedMemorySize, stream,
-            metaInfo, localExpertTokenCount, totalEltCount, enabled, localRawExpertIds);
+        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<false>, statBlockCount, kStatThreadCount,
+            sharedMemorySize, stream, metaInfo, localExpertTokenCount, totalEltCount, enabled, localRawExpertIds);
     }
 }
 
 void moeHierarchicalStatisticUpdate(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatisticInfo statisticInfo,
-    int* globalExpertTokenCount, int* const enabled, cudaStream_t stream)
+    int* expertTokenCounts, int* const enabled, cudaStream_t stream, int numRanks)
 {
     int threadCount = 128;
     int blockCount = (metaInfo.expertCount + threadCount - 1) / threadCount;
     launchWithPdlWhenEnabled("updateLoadFactor", updateLoadFactorKernel, blockCount, threadCount, 0, stream, metaInfo,
-        statisticInfo, globalExpertTokenCount, enabled);
+        statisticInfo, expertTokenCounts, enabled, numRanks);
 }
 
 template <int MAX_EXPERT_COUNT = 1024, int THREAD_COUNT = 256, int ITEM_PER_THREAD = 4>
@@ -661,15 +733,20 @@ void moeWaitSignalForCpuStageHost(MoeLoadBalanceSingleLayerSignal* signal)
     std::atomic_thread_fence(std::memory_order_acquire);
 }
 
-void moeSetSignalForGpuStageHost(MoeLoadBalanceSingleLayerSignal* signal, int64_t iterId, bool enableStatistic)
+void moeSetSignalForGpuStageHost(
+    MoeLoadBalanceSingleLayerSignal* signal, int64_t iterId, bool enableStatistic, bool needCpuStage)
 {
     std::atomic_thread_fence(std::memory_order_release);
     bool skipStep = !enableStatistic;
-    unsigned long long value = iterId << 2U;
+    unsigned long long value = static_cast<unsigned long long>(iterId) << 2U;
     value += MoeLoadBalanceSingleLayerSignal::kGPU;
     if (skipStep)
     {
         value |= MoeLoadBalanceSingleLayerSignal::kSkipStep;
+    }
+    if (!needCpuStage)
+    {
+        value |= MoeLoadBalanceSingleLayerSignal::kSkipCpuStage;
     }
     __atomic_store_n(&signal->stepAndOwner, value, __ATOMIC_RELEASE);
 }

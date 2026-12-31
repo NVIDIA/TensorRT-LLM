@@ -59,14 +59,9 @@ class Fp8ScaledGemm(OpWrapper):
         scale_w: torch.Tensor,
         dtype: torch.dtype,
         cuda_core: bool = False,
-        rubin: bool = False,
         output_buffer_kind: int = int(BufferKind.DEFAULT),
         group: list[int] | None = None,
     ) -> torch.Tensor:
-        if rubin:
-            return torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
-                x, weight, input_scale=scale_x, weight_scale=scale_w, output_dtype=dtype
-            )
         mm = torch.ops.trtllm.cuda_scaled_mm if cuda_core else torch.ops.trtllm.cublas_scaled_mm
         return mm(
             x,
@@ -87,7 +82,6 @@ class Fp8ScaledGemm(OpWrapper):
         scale_w,
         dtype,
         cuda_core=False,
-        rubin=False,
         output_buffer_kind=int(BufferKind.DEFAULT),
         group=None,
     ):
@@ -102,7 +96,6 @@ class Fp8ScaledGemm(OpWrapper):
         scale_w,
         dtype,
         cuda_core=False,
-        rubin=False,
         output_buffer_kind=int(BufferKind.DEFAULT),
         group=None,
     ):

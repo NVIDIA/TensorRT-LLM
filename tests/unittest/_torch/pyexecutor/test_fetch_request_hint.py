@@ -45,6 +45,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.canceled_req_ids = []
     stub._disable_mpi = False
     stub.is_shutdown = False
+    stub._context_sends_pending = False
     # Iteration stats off: the idle wait publishes no heartbeats.
     stub.enable_iter_perf_stats = False
     stub.dist = Mock(rank=rank)
@@ -68,6 +69,10 @@ def _make_stub_executor(rank=0, queued_items=None):
         PyExecutor._has_pending_context_retirement, stub
     )
     stub._fetch_drain_cancellations = MethodType(PyExecutor._fetch_drain_cancellations, stub)
+    stub._context_cancellation_targets = MethodType(PyExecutor._context_cancellation_targets, stub)
+    stub.supports_logical_context_cancellation = MethodType(
+        PyExecutor.supports_logical_context_cancellation, stub
+    )
     # No generation-side receive is retiring.
     stub.disagg = SimpleNamespace(
         has_retiring_gen_receives=False, supports_logical_context_cancellation=lambda req: False
@@ -144,7 +149,9 @@ def test_pending_control_with_draining_connector_ignores_hint():
     future = RequestQueueItem(12, Mock())
     stub = _with_connector(_make_stub_executor(queued_items=[cancel, future]), draining_loads=True)
     stub.control_requests = [RequestQueueItem(CONTROL_REQUEST_ID)]
-    stub.active_requests = [SimpleNamespace(py_request_id=11, is_child=False)]
+    stub.active_requests = [
+        SimpleNamespace(py_request_id=11, is_child=False, py_disaggregated_params=None)
+    ]
     stub._handle_special_queue_items = MethodType(PyExecutor._handle_special_queue_items, stub)
     waiting_queue = FCFSWaitingQueue()
 
@@ -204,3 +211,16 @@ def test_idle_transfer_poll_is_tp_wide_under_attention_dp():
     stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
         datetime.timedelta(milliseconds=5000), wait_for_batch=True
     )
+
+
+def test_pending_native_send_preserves_configured_idle_polling() -> None:
+    stub = _with_tracked_transfers(_make_stub_executor(), local_inflight=True)
+    stub.dist.world_size = 1
+    waiting_queue = FCFSWaitingQueue()
+
+    _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=None)
+
+    stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
+        datetime.timedelta(milliseconds=5000), wait_for_batch=True
+    )
+    assert stub.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is True

@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
@@ -141,39 +142,56 @@ def _plan_takes_maxscore_tile(plan) -> bool:
     return takes
 
 
+@dataclass(frozen=True)
+class PrefillProxyRule:
+    """How a target plans the prefill indexer proxy pass (the max-score fmha_sm100 pass). Max-score plans need no split
+    merge, so every option gives the same score table bits.
+
+    ``qo_tile``: maxscore_qo_tile for a step whose longest planned query span exceeds 128 rows, when the loaded planner
+    accepts it; ``kv_splits`` is then that plan's num_kv_splits. ``kv_splits_by_rows``: ``((max_rows, top_split,
+    min_kv_pages_per_split), ...)`` in ascending max_rows: the first entry covering the step's longest planned query
+    span gives S and F, and the plan takes S halved until ceil(max kv_len / page) / S >= F (down to 1), over every
+    planned request. A span of at most 128 rows takes it under the planner's own tile; a longer span takes it only with
+    the tile.
+    """
+
+    qo_tile: Optional[int] = None
+    kv_splits: Optional[int] = None
+    kv_splits_by_rows: Optional[Tuple[Tuple[int, int, int], ...]] = None
+
+
 def proxy_plan_kwargs(
-    policy,
+    rule: Optional[PrefillProxyRule],
     fmha_sm100,
     qo_lens_cpu: torch.Tensor,
     kv_lens_cpu: torch.Tensor,
     rows: Optional[Tuple[int, int]],
     page_size: int,
 ) -> dict:
-    """Extra fmha_sm100_plan arguments for a prefill proxy plan over batch rows ``rows`` under
-    MsaRuntimePolicy.prefill_proxy_* (or {} for the plain plan). Shared by prepare()'s plan and the inline plan.
+    """Extra fmha_sm100_plan arguments for a prefill proxy plan over batch rows ``rows`` under ``rule`` (or {} for the
+    plain plan). Shared by prepare()'s plan and the inline plan.
 
     A span longer than 128 rows takes maxscore_qo_tile (and its splits) only where the loaded planner accepts it:
     without the tile, splits alone leave the 160..15K-row proxy as slow as one split. A span of
     at most 128 rows keeps the planner's own tile and takes only the split rule. Every choice gives the same score
     table bits as the plain plan (0 differing scores in every config).
     """
-    if policy is None or rows is None:
+    if rule is None or rows is None:
         return {}
     first, last = rows
     if last <= first:
         return {}
     max_rows = int(qo_lens_cpu[first:last].max())
-    # The policy fields come with RuntimeHooks' MsaRuntimePolicy; an engine without them plans the plain proxy.
-    tile = getattr(policy, "prefill_proxy_qo_tile", None)
+    tile = rule.qo_tile
     kwargs: dict = {}
     if max_rows > 128:
         if tile is None or not _plan_takes_maxscore_tile(fmha_sm100.fmha_sm100_plan):
             return {}
         kwargs["maxscore_qo_tile"] = tile
-        splits = getattr(policy, "prefill_proxy_kv_splits", None) or 1
+        splits = rule.kv_splits or 1
     else:
         splits = 1
-    table = getattr(policy, "prefill_proxy_kv_splits_by_rows", None)
+    table = rule.kv_splits_by_rows
     bucket = next((entry for entry in table if max_rows <= entry[0]), None) if table else None
     if bucket is not None:
         # The step's longest KV sets the floor; multi-request steps land within 3% of their best split this way.
@@ -207,11 +225,11 @@ def _proxy_max_score(
     kv_indices: torch.Tensor,
     sm_scale: float,
     causal: bool,
-    policy=None,
+    proxy_rule: Optional[PrefillProxyRule] = None,
 ) -> torch.Tensor:
     """Run the fmha_sm100 MQA proxy pass and return the per-block max score.
 
-    ``policy`` (MsaRuntimePolicy) plans it under the same prefill proxy rule as prepare()'s plan (proxy_plan_kwargs).
+    ``proxy_rule`` plans it under the same prefill proxy rule as prepare()'s plan (proxy_plan_kwargs).
 
     Follows MSA's two-call pattern: fmha_sm100_plan builds the plan with
     output_maxscore and num_kv_heads 1, then fmha_sm100 runs with output_o
@@ -244,7 +262,7 @@ def _proxy_max_score(
         **{
             "num_kv_splits": 1,
             **proxy_plan_kwargs(
-                policy,
+                proxy_rule,
                 fmha_sm100,
                 qo_lens_cpu,
                 kv_lens_cpu,
@@ -700,14 +718,14 @@ def _group_max_reduce(
 
 
 # The proxy writes every valid block and selection masks the rest. Reusing the
-# step buffer avoids allocating and filling it at each sparse layer. A model
-# opt-in (RuntimeHooks.proxy_ms_reuse), armed by the executor
-# (arm_proxy_ms_reuse); kill switch TRTLLM_M31_DISABLE_PROXY_MS_REUSE=1.
+# step buffer avoids allocating and filling it at each sparse layer. Armed by
+# the M3.1 targets when they build their MSA attention (arm_proxy_ms_reuse);
+# kill switch TRTLLM_M31_DISABLE_PROXY_MS_REUSE=1.
 _PROXY_MS_REUSE = False
 
 
 def arm_proxy_ms_reuse() -> None:
-    """Reuse the step's proxy max-score buffer in this process (RuntimeHooks.proxy_ms_reuse), unless killed."""
+    """Reuse the step's proxy max-score buffer in this process, unless killed."""
     global _PROXY_MS_REUSE
     _PROXY_MS_REUSE = os.environ.get("TRTLLM_M31_DISABLE_PROXY_MS_REUSE", "0") != "1"
 
@@ -855,7 +873,7 @@ class MsaIndexer:
         kv_lens_cpu: Optional[torch.Tensor] = None,
         qo_offset_cpu: Optional[torch.Tensor] = None,
         proxy_plan: Optional[tuple] = None,
-        proxy_policy=None,
+        proxy_rule: Optional[PrefillProxyRule] = None,
         max_score: Optional[torch.Tensor] = None,
         n_valid_blocks: Optional[torch.Tensor] = None,
         block_table: Optional[torch.Tensor] = None,
@@ -935,7 +953,7 @@ class MsaIndexer:
                 qo_offset_cpu=qo_offset_cpu,
                 kv_indices=kv_indices,
                 idx_sm_scale=idx_sm_scale,
-                policy=proxy_policy,
+                proxy_rule=proxy_rule,
             )
 
         if n_valid_blocks is None:
@@ -970,7 +988,7 @@ class MsaIndexer:
             qo_offset_cpu=ctx_lens[2],
             kv_indices=kv_indices,
             idx_sm_scale=idx_sm_scale,
-            policy=proxy_policy,
+            proxy_rule=proxy_rule,
         )
         if PREFILL_SELECT_TILE:
             # The combined table is head-major like an unsplit one (see
@@ -1053,7 +1071,7 @@ class MsaIndexer:
         qo_offset_cpu: Optional[torch.Tensor],
         kv_indices: torch.Tensor,
         idx_sm_scale: float,
-        policy=None,
+        proxy_rule: Optional[PrefillProxyRule] = None,
     ) -> torch.Tensor:
         """Run the fmha_sm100 proxy pass over `idx_q` and return its max score.
 
@@ -1070,7 +1088,7 @@ class MsaIndexer:
                 kv_indices=kv_indices,
                 sm_scale=idx_sm_scale,
                 causal=True,
-                policy=policy,
+                proxy_rule=proxy_rule,
             )
         global _proxy_ms_step
         fmha_sm100 = require_msa_module()

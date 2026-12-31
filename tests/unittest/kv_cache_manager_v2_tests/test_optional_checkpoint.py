@@ -117,7 +117,7 @@ def test_reuse_status_and_optional_selection_bindings(
         assert source.resize(8)
         source.commit(tokens[4:source_end], is_end=True)
         groups = [manager.get_layer_group_id(i) for i in range(3)]
-        source_indices = [source.get_base_page_indices(group).copy() for group in groups]
+        source_indices = [list(source.get_base_page_indices(group)) for group in groups]
         source.close()
         retention = (
             KvCacheRetentionConfig(
@@ -498,7 +498,7 @@ def test_sink_required_claims_sinks_and_selects_window():
         assert source.resize(16)
         source.commit(tokens)
         one_sink, two_sinks = (manager.get_layer_group_id(i) for i in (1, 2))
-        old = {group: source.get_base_page_indices(group).copy() for group in (one_sink, two_sinks)}
+        old = {group: list(source.get_base_page_indices(group)) for group in (one_sink, two_sinks)}
         source.close()
 
         # Window present: selecting it reuses the old window as well as the sinks.
@@ -596,7 +596,7 @@ def test_sink_required_selects_window_at_partial_endpoint():
         # The min snapshot also publishes the partial block 3 (tokens 12-13).
         source.commit(tokens)
         group = manager.get_layer_group_id(1)
-        old = source.get_base_page_indices(group).copy()
+        old = list(source.get_base_page_indices(group))
         source.close()
 
         readers = []

@@ -1,0 +1,250 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Append a context-carrying step to global HND E4M3 pages without rewriting reused prefix rows."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+
+import torch
+import triton
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._utils import prefer_pinned
+
+from ...kernels.paged_kv import append_kv
+from ...kernels.paged_verify_launch import HEAD_DIM, PAGE, QUERY_ROWS
+
+
+@dataclass(frozen=True)
+class ContextRows:
+    start: int
+    count: int
+    kv_length: int
+
+
+@dataclass(frozen=True)
+class MixedAppendPlan:
+    """Immutable step geometry. Only the generation lengths are read live from the executor."""
+
+    contexts: tuple[ContextRows, ...]
+    generations: int
+    generation_width: int
+    context_tokens: int
+    tile_count: int
+    max_context_kv: int
+    descriptors: torch.Tensor
+
+    @classmethod
+    def generation_only(cls, width: int, lengths: torch.Tensor) -> MixedAppendPlan:
+        """No context descriptors are read or uploaded on a generation-only launch."""
+        if width not in (1, QUERY_ROWS) or lengths.ndim != 1 or lengths.numel() < 1:
+            raise ValueError("Expected a nonempty linear generation batch")
+        return cls((), lengths.numel(), width, 0, 1, 0, lengths)
+
+    @classmethod
+    def prepare(
+        cls,
+        query_lengths: Sequence[int],
+        kv_lengths: Sequence[int],
+        *,
+        generations: int,
+        generation_width: int,
+        device: torch.device,
+    ) -> MixedAppendPlan:
+        if not query_lengths or len(query_lengths) != len(kv_lengths):
+            raise ValueError("Need a query length and KV length per context request")
+        if generations < 0 or generation_width < 1:
+            raise ValueError("Invalid generation shape")
+        rows = []
+        start = 0
+        for q, kv in zip(query_lengths, kv_lengths, strict=True):
+            if not 0 < q <= kv < 2**31:
+                raise ValueError("Invalid context length")
+            rows.append(ContextRows(start, q, kv))
+            start += q
+        if start + generations * generation_width >= 2**31:
+            raise ValueError("Mixed step exceeds the row-index range")
+        source = torch.tensor(
+            [(r.start, r.count, r.kv_length) for r in rows],
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=device.type == "cuda" and prefer_pinned(),
+        )
+        if device.type == "cuda":
+            from .step_copy import copy_context_descriptors
+
+            descriptors = copy_context_descriptors(source, device)
+        else:
+            descriptors = source
+        max_rows = max(max(query_lengths), generation_width if generations else 0)
+        return cls(
+            tuple(rows),
+            generations,
+            generation_width,
+            start,
+            triton.cdiv(max_rows, 16),
+            max(kv_lengths),
+            descriptors,
+        )
+
+    def active_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
+        count = len(self.contexts) + self.generations
+        if (
+            lengths.ndim != 1
+            or lengths.numel() < count
+            or lengths.dtype != torch.int32
+            or not lengths.is_contiguous()
+        ):
+            raise ValueError("Expected one device int32 KV length per active request")
+        return lengths[:count]
+
+
+class MixedKvAppend(OpWrapper):
+    """Append context and generation rows with separate K/V block tables; only context V tails are cleared."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="cross-page context and generation share a batch",
+            spec={"queries": (18, 6), "kv": (43, 32), "gen": (35,)},
+        ),
+        Cell(
+            why="one KV head with context V-tail clear and generation on another page",
+            spec={"kv_heads": 1, "queries": (4,), "kv": (33,), "gen": (35,)},
+        ),
+        Cell(
+            why="TP4 generation-only batch beside an inactive lane",
+            spec={"width": 1, "queries": (), "kv": (), "gen": (33, 0)},
+        ),
+    )
+
+    def __call__(
+        self,
+        plan: MixedAppendPlan,
+        qkv: torch.Tensor,
+        pages: torch.Tensor,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        active = plan.active_lengths(lengths)
+        if (
+            pages.ndim != 4
+            or pages.size(1) not in (1, 2)
+            or pages.shape[2:] != (PAGE, HEAD_DIM)
+            or pages.size(0) < 2
+            or pages.size(0) * pages.size(1) * PAGE >= 2**31
+            or not pages.is_contiguous()
+            or pages.dtype != torch.float8_e4m3fn
+        ):
+            raise ValueError("Expected unit-scale HND E4M3 pages with one or two local KV heads")
+        hkv = pages.size(1)
+        if (
+            qkv.shape
+            != (plan.context_tokens + plan.generations * plan.generation_width, 10 * hkv * HEAD_DIM)
+            or qkv.dtype != torch.bfloat16
+            or qkv.stride(1) != 1
+            or qkv.stride(0) < qkv.size(1)
+            or qkv.stride(0) >= 2**31
+        ):
+            raise ValueError("Expected dense BF16 Q/K/V rows for the entire mixed step")
+        if (
+            table.ndim != 3
+            or table.size(0) < active.numel()
+            or table.size(1) != 2
+            or table.size(2) < 1
+            or table.stride(2) != 1
+            or table.dtype != torch.int32
+            or table.stride(1) < table.size(2)
+            or table.stride(0) < table.stride(1) + table.size(2)
+            or max(table.stride()) >= 2**31
+            or plan.max_context_kv > table.size(2) * PAGE
+        ):
+            raise ValueError("Missing or invalid K/V page table for an active request")
+        if any(t.device != pages.device for t in (qkv, table, active, plan.descriptors)):
+            raise ValueError("Mixed attention operands must share a device")
+        append_kv(
+            qkv,
+            pages,
+            table,
+            active,
+            gen_q=plan.generation_width,
+            nctx=len(plan.contexts),
+            context_rows=plan.context_tokens,
+            tiles=plan.tile_count,
+            descriptors=plan.descriptors,
+        )
+        return pages
+
+    def reference(
+        self,
+        plan: MixedAppendPlan,
+        qkv: torch.Tensor,
+        pages: torch.Tensor,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Update only owned slots in a copy, rounding finite K/V to nearest E4M3."""
+        result = pages.clone()
+        hkv = pages.size(1)
+        for r, item in enumerate(_rows(plan, lengths)):
+            if item.kv_length == 0:
+                continue
+            first = item.kv_length - item.count
+            for pos in range(first, item.kv_length):
+                row = item.start + pos - first
+                kv = (
+                    qkv[row, 8 * hkv * HEAD_DIM :]
+                    .view(2, hkv, HEAD_DIM)
+                    .float()
+                    .clamp(-448, 448)
+                    .to(pages.dtype)
+                )
+                for plane, src in enumerate(kv):
+                    block = int(table[r, plane, pos // PAGE])
+                    result[block, :, pos % PAGE].copy_(src)
+            if r < len(plan.contexts) and item.kv_length % PAGE:
+                last_v = int(table[r, 1, (item.kv_length - 1) // PAGE])
+                result[last_v, :, item.kv_length % PAGE :].zero_()
+        return result
+
+    def is_valid(
+        self,
+        plan: MixedAppendPlan,
+        qkv: torch.Tensor,
+        pages: torch.Tensor,
+        table: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> None:
+        assert all(
+            t.untyped_storage().data_ptr() != pages.untyped_storage().data_ptr()
+            for t in (qkv, table, lengths, plan.descriptors)
+        )
+        # Readers may share a prefix; a writer (including V-tail clearing) must own its slots.
+        touched: dict[int, tuple[int, int]] = {}
+        for r, item in enumerate(_rows(plan, lengths)):
+            n = item.kv_length
+            if n == 0:
+                continue
+            assert item.count <= n <= table.size(2) * PAGE
+            first = n - item.count
+            for plane, lane in enumerate(table[r, :, : triton.cdiv(n, PAGE)].tolist()):
+                for page, block in enumerate(lane):
+                    assert 0 <= block < pages.size(0)
+                    end = min(PAGE, n - page * PAGE)
+                    start = min(PAGE, max(0, first - page * PAGE))
+                    if plane == 1 and r < len(plan.contexts) and n % PAGE and page == n // PAGE:
+                        start, end = min(start, n % PAGE), PAGE
+                    prev_end, prev_start = touched.get(block, (0, PAGE))
+                    assert start >= prev_end and prev_start >= end, "shared writable KV slots"
+                    touched[block] = max(end, prev_end), min(start, prev_start)
+
+
+def _rows(plan: MixedAppendPlan, lengths: torch.Tensor) -> Iterator[ContextRows]:
+    yield from plan.contexts
+    for i, n in enumerate(plan.active_lengths(lengths)[len(plan.contexts) :].tolist()):
+        yield ContextRows(plan.context_tokens + i * plan.generation_width, plan.generation_width, n)
+
+
+mixed_kv_append = MixedKvAppend()

@@ -15,16 +15,39 @@
 
 import asyncio
 import itertools
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.bench.benchmark.utils.asynchronous import LlmManager
 from tensorrt_llm.bench.dataclasses.general import InferenceRequest
-from tensorrt_llm.executor.postproc_worker import PostprocParams
+from tensorrt_llm.bench.dataclasses.reporting import PerfItemTuple
+from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocParams
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.asyncio
+async def test_llm_manager_empty_stream_records_completion():
+    llm = MagicMock(spec=LLM)
+    output = llm.generate_async.return_value
+    output.__aiter__.return_value = []
+    output.prompt_token_ids = [1]
+    response = MagicMock(id=7, outputs=[MagicMock(token_ids=[])], finished=True, decoding_iter=0)
+    output.aresult = AsyncMock(return_value=response)
+    outbox = asyncio.Queue()
+    manager = LlmManager(llm=llm, outbox=outbox, streaming=True, concurrency=1)
+
+    request = InferenceRequest(task_id=0, input_ids=[1], output_tokens=1)
+    await manager.process_request(request, SamplingParams(), PostprocParams())
+
+    output.aresult.assert_awaited_once_with()
+    item = outbox.get_nowait()
+    assert isinstance(item, PerfItemTuple)
+    assert item.request_id == response.id
+    assert item.time_on_first_token is None
+    assert outbox.empty()
 
 
 @pytest.mark.asyncio

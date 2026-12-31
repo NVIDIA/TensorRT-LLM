@@ -11,11 +11,13 @@ import copy
 import dataclasses
 import importlib
 import importlib.util
+import json
 import runpy
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import unquote
+from unittest.mock import Mock
+from urllib.parse import parse_qsl, unquote
 
 import pytest
 
@@ -158,6 +160,8 @@ class World(m.GitHub):
         self.overrides: dict[str, dict | list] = {}
         self.state = "BLOCKED"
         self.tamper_auto = False
+        self.in_queue = False
+        self.queue_removals: list[dict] = []
         self.fail_create = False
         self.comments: list[dict] = []
         self.fail_comment_before = False
@@ -167,6 +171,25 @@ class World(m.GitHub):
         self.source_body = b.metadata.template(_VENDOR, _UPSTREAM).replace(
             "/pull/123", "/pull/4829"
         )
+
+    def add_closed_release_pr(self, number: int) -> None:
+        """Model a closed, unmerged release PR that shares the promotion branch."""
+        self.prs[number] = {
+            "number": number,
+            "node_id": f"PR_{number}",
+            "head": copy.deepcopy(self.prs[99]["head"]),
+            "base": {"ref": f"release/{number}"},
+            "state": "closed",
+            "merged_at": None,
+        }
+
+    def writes_since(self, index: int = 0) -> list[tuple[str, str, dict | None]]:
+        return [
+            (method, endpoint, payload)
+            for method, endpoint, payload in self.calls[index:]
+            if method != "GET"
+            and not (endpoint == "graphql" and payload and payload["query"].startswith("query("))
+        ]
 
     def args(self, **overrides: object) -> argparse.Namespace:
         values = dict(
@@ -252,17 +275,52 @@ class World(m.GitHub):
             query = payload["query"]
             pr = self.prs[99]
             if query.startswith("query"):
+                if "timelineItems" in query:
+                    return {
+                        "data": {
+                            "node": {
+                                "headRefOid": pr["head"]["sha"],
+                                "mergeCommit": {"oid": pr["merge_commit_sha"]},
+                                "timelineItems": {"nodes": self.queue_removals},
+                            }
+                        }
+                    }
+                assert "baseRefName" in query
                 return {
                     "data": {
-                        "node": {"headRefOid": pr["head"]["sha"], "mergeStateStatus": self.state}
+                        "node": {
+                            "headRefOid": pr["head"]["sha"],
+                            "baseRefName": pr["base"]["ref"],
+                            "mergeStateStatus": self.state,
+                            "isMergeQueueEnabled": any(
+                                rule["type"] == "merge_queue"
+                                for rule in self.overrides.get(
+                                    f"repos/{_CONSUMER}/rules/branches/main", []
+                                )
+                            ),
+                            "isInMergeQueue": self.in_queue,
+                            "autoMergeRequest": pr["auto_merge"],
+                            "merged": pr["merged"],
+                            "closed": pr["state"] == "closed",
+                        }
                     }
                 }
+            if "dequeuePullRequest" in query:
+                assert payload["variables"]["id"] == pr["node_id"] and self.in_queue
+                self.in_queue = False
+                return {"data": {}}
             if "disablePullRequestAutoMerge" in query:
                 pr["auto_merge"] = None
                 return {"data": {}}
             data = payload["variables"]["input"]
             assert data["expectedHeadOid"] == pr["head"]["sha"]
-            if "enablePullRequestAutoMerge" in query:
+            if "enablePullRequestAutoMerge" in query and "mergeMethod" not in data:
+                assert set(data) == {"expectedHeadOid", "pullRequestId"}
+                if self.state == "CLEAN":
+                    self.in_queue = True
+                else:
+                    pr["auto_merge"] = {"enabled_by": {"login": "maintainer"}}
+            elif "enablePullRequestAutoMerge" in query:
                 pr["auto_merge"] = {
                     "merge_method": "squash",
                     "commit_title": data["commitHeadline"],
@@ -344,13 +402,23 @@ class World(m.GitHub):
                     self.get(f"repos/{_CONSUMER}/pulls/17"),
                     *copy.deepcopy(list(self.prs.values())),
                 ]
-            return copy.deepcopy(list(self.prs.values()))
+            filters = dict(parse_qsl(route.split("?", 1)[1]))
+            matches = [
+                copy.deepcopy(pr)
+                for pr in self.prs.values()
+                if pr["head"]["label"] == filters["head"]
+                and ("base" not in filters or filters["base"] == pr["base"]["ref"])
+                and filters.get("state", "open") in ("all", pr["state"])
+            ]
+            size = int(filters.get("per_page", "30"))
+            start = (int(filters.get("page", "1")) - 1) * size
+            return matches[start : start + size]
         if route.startswith("pulls/") and "/files?" in route:
             return [{"filename": self.lock}]
         if route == "pulls" and method == "POST":
             if self.fail_create:
                 raise RuntimeError("simulated PR creation failure")
-            branch = payload["head"].split(":")[1]
+            owner, branch = payload["head"].split(":", 1)
             head = _git(self.fork, "rev-parse", f"refs/heads/{branch}")
             self.prs[99] = dict(
                 number=99,
@@ -358,8 +426,13 @@ class World(m.GitHub):
                 state="open",
                 merged=False,
                 user={"login": "maintainer"},
-                head={"sha": head},
-                base={"ref": "main"},
+                head={
+                    "sha": head,
+                    "ref": branch,
+                    "label": payload["head"],
+                    "repo": {"full_name": f"{owner}/{payload['head_repo']}"},
+                },
+                base={"ref": payload["base"]},
                 updated_at="2020-01-01T00:00:00Z",
                 html_url="https://github.com/NVIDIA/TensorRT-LLM/pull/99",
                 body=payload["body"],
@@ -396,6 +469,7 @@ class World(m.GitHub):
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> World:
+    monkeypatch.delenv("INFERENCE_API_KEY", raising=False)
     instance = World(tmp_path, getattr(request, "param", m._LOCK))
 
     def github(*args, lock: str) -> World:
@@ -496,7 +570,16 @@ def test_resume_after_upstream_head_moves_retains_snapshot(world: World) -> None
     assert resumed.record == original.record
 
 
-def test_bot_attribution_survives_retry_and_squash_merge(world: World) -> None:
+@pytest.mark.parametrize("merge_path", ["direct", "queue-ready", "queue-waiting"])
+def test_bot_attribution_survives_retry_and_squash_merge(
+    world: World, merge_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queued = merge_path != "direct"
+    if queued:
+        world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+            {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+        ]
+        world.state = "CLEAN" if merge_path == "queue-ready" else "BLOCKED"
     args = world.args(publish=True, auto_merge=True)
     original = m._make_plan(args, world)
     provenance = {
@@ -522,19 +605,71 @@ def test_bot_attribution_survives_retry_and_squash_merge(world: World) -> None:
     # Model GitHub completing the already-armed auto-merge asynchronously.
     followup = world.prs[99]
     saved = followup["auto_merge"]
+    if queued:
+        mutations = [
+            payload["query"]
+            for _, route, payload in world.calls
+            if route == "graphql" and payload["query"].startswith("mutation")
+        ]
+        assert len(mutations) == 1
+        assert "enablePullRequestAutoMerge" in mutations[0]
+        assert world.in_queue if merge_path == "queue-ready" else saved
+        squash_message = f"{original.title} (#99)\n"
+        if merge_path == "queue-ready":
+            # A repository can use the editable PR description as the squash body.
+            assert "downstream adaptation" in followup["body"]
+            squash_message += followup["body"].replace(
+                "downstream adaptation", "edited attribution"
+            )
+    else:
+        squash_message = f"{saved['commit_title']}\n\n{saved['commit_message']}\n"
     tree = _git(world.consumer, "rev-parse", f"{followup['head']['sha']}^{{tree}}")
+    pre_merge_sha = world.main
     world.main = _git(
         world.consumer,
         "commit-tree",
         tree,
         "-p",
         world.main,
-        text=f"{saved['commit_title']}\n\n{saved['commit_message']}\n",
+        text=squash_message,
     )
     followup.update(merged=True, merged_at="today", state="closed", merge_commit_sha=world.main)
+    if queued:
+        if merge_path == "queue-waiting":
+            world.queue_removals = [{"reason": "manual", "beforeCommit": {"oid": world.main}}]
+            with pytest.raises(ValueError, match="no matching completed queue merge"):
+                m._make_plan(args, world)
+        world.queue_removals = [{"reason": "merged", "beforeCommit": {"oid": pre_merge_sha}}]
+        with pytest.raises(ValueError, match="no matching completed queue merge"):
+            m._make_plan(args, world)
+        world.queue_removals[0]["beforeCommit"]["oid"] = world.main
+    if merge_path == "direct":
+        api = world.api
+
+        def unavailable(
+            endpoint: str, *, method: str = "GET", payload: dict | None = None
+        ) -> dict | list:
+            if endpoint == "graphql" and payload and "timelineItems" in payload["query"]:
+                raise RuntimeError("HTTP 503")
+            return api(endpoint, method=method, payload=payload)
+
+        with monkeypatch.context() as offline:
+            offline.setattr(world, "api", unavailable)
+            with pytest.raises(RuntimeError, match="Cannot read queue history.*Retry.*HTTP 503"):
+                m._make_plan(args, world)
+    key = (original.base_branch, original.branch)
+    assert world.verified_followups[key] == followup["node_id"]
     completed = m._make_plan(args, world)
     assert completed.completed_pr["merged"]
+    assert key not in world.verified_followups
     assert completed.record == original.record
+    if queued:
+        endpoint = f"repos/{_CONSUMER}/commits/{world.main}"
+        landed = world.get(endpoint)
+        landed["files"].append({"filename": "unexpected.py"})
+        world.overrides[endpoint] = landed
+        with pytest.raises(ValueError, match="change only the vendor lock"):
+            m._make_plan(args, world)
 
 
 def test_scoped_attribution_preserves_excluded_tail_during_promotion_and_recovery(
@@ -725,6 +860,109 @@ def test_auto_merge_tampering_disables_request(world: World) -> None:
     with pytest.raises(ValueError, match="verification failed"):
         m._publish(args, world, m._make_plan(args, world))
     assert world.prs[99]["auto_merge"] is None
+
+
+@pytest.mark.parametrize("already_armed", [True, False], ids=["pending-before", "queued-after"])
+def test_changed_followup_head_cancels_queue_request(
+    world: World, monkeypatch: pytest.MonkeyPatch, already_armed: bool
+) -> None:
+    world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+        {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+    ]
+    args = world.args(publish=True)
+    plan = m._make_plan(args, world)
+    pr = m._publish(args, world, plan)
+    live = world.prs[pr["number"]]
+    if already_armed:
+        live["auto_merge"] = {"enabled_by": {"login": "maintainer"}}
+        live["head"]["sha"] = "b" * 40
+    else:
+        world.state = "CLEAN"
+        api = world.api
+
+        def change_after_request(
+            endpoint: str, *, method: str = "GET", payload: dict | None = None
+        ) -> dict | list:
+            response = api(endpoint, method=method, payload=payload)
+            if world.in_queue:
+                live["head"]["sha"] = "b" * 40
+            return response
+
+        monkeypatch.setattr(world, "api", change_after_request)
+    with pytest.raises(ValueError, match="head changed"):
+        m._arm_auto_merge(world, plan, pr, "")
+    assert live["auto_merge"] is None and not world.in_queue
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["pending-enters-queue", "already-queued"])
+def test_poll_disarms_rejected_open_followup(
+    world: World, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+        {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+    ]
+    world.state = "CLEAN" if queued else "BLOCKED"
+    with contextlib.closing(b.Store(":memory:")) as store:
+        monitor = b.Monitor(_bot_args(world, publish=True), world, store)
+        monitor.poll()
+        followup = world.prs[99]
+        assert world.in_queue if queued else followup["auto_merge"]
+        checkpoint = len(world.calls)
+        monitor.poll()
+        assert not world.writes_since(checkpoint)
+        # A new commit adds an unrelated file on top of the verified follow-up.
+        worktree = world.root / f"promotion-17-{world.reviewed[:12]}"
+        _write(worktree, "unexpected.py", "value = 1\n")
+        followup["head"]["sha"] = _commit(worktree, "unrelated change")
+        monitor.args.publish = False
+        monitor.poll()
+        assert "change only the vendor lock" in store.get("problem:17")
+        assert not world.writes_since(checkpoint)
+        assert world.in_queue if queued else followup["auto_merge"]
+
+        api = world.api
+
+        def moved_to_queue(
+            endpoint: str, *, method: str = "GET", payload: dict | None = None
+        ) -> dict | list:
+            if (
+                endpoint == "graphql"
+                and payload
+                and "disablePullRequestAutoMerge" in payload["query"]
+            ):
+                world.in_queue = True
+                followup["auto_merge"] = None
+                raise RuntimeError("Request already entered the queue")
+            return api(endpoint, method=method, payload=payload)
+
+        monitor.args.publish = True
+        if queued:
+            attempts = 0
+
+            def deny_dequeue(
+                endpoint: str, *, method: str = "GET", payload: dict | None = None
+            ) -> dict | list:
+                nonlocal attempts
+                if endpoint == "graphql" and payload and "dequeuePullRequest" in payload["query"]:
+                    attempts += 1
+                    raise RuntimeError("Permission denied")
+                return api(endpoint, method=method, payload=payload)
+
+            with monkeypatch.context() as denied:
+                denied.setattr(world, "api", deny_dequeue)
+                monitor.poll()
+            problem = store.get("problem:17")
+            assert (
+                "change only the vendor lock" in problem
+                and "Cannot confirm cancellation" in problem
+            )
+            assert "Permission denied" in problem and world.in_queue and attempts == 3
+        monkeypatch.setattr(world, "api", moved_to_queue)
+        monitor.poll()
+        assert "change only the vendor lock" in store.get("problem:17")
+        assert followup["auto_merge"] is None and not world.in_queue
+        writes = world.writes_since(checkpoint)
+        assert len(writes) == 1 and "dequeuePullRequest" in writes[0][2]["query"]
 
 
 @pytest.mark.parametrize("field,value", [("merged", False), ("base", {"ref": "release"})])
@@ -1194,9 +1432,27 @@ def test_upstream_main_rechecks_dev_before_valid_feedback(
     assert not world.prs
 
 
+@pytest.fixture
+def review_curl(world: World, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Intercept the review transport while keeping local Git operations real."""
+    monkeypatch.setenv("INFERENCE_API_KEY", " test-key ")
+    curl = Mock(return_value=subprocess.CompletedProcess(["curl"], 0, "202"))
+    run = subprocess.run
+
+    def dispatch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        if command[0] == "curl":
+            env = kwargs.pop("env", None)
+            filtered = isinstance(env, dict) and "INFERENCE_API_KEY" not in env
+            return curl(command, review_key_filtered=filtered, **kwargs)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    return curl
+
+
 @pytest.mark.parametrize("completed", [False, True])
 def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
-    world: World, completed: bool
+    world: World, completed: bool, review_curl: Mock
 ) -> None:
     _pin_upstream(world)
     args = world.args(upstream_pr=[], publish=True, auto_merge=True)
@@ -1208,6 +1464,8 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
     _write(world.source, "later.txt", "upstream advances after promotion\n")
     world.upstream = _commit(world.source, "new upstream tip")
     world.source_body = "<!-- vendor-promotion:start --> invalid edited metadata"
+    if completed:
+        world.add_closed_release_pr(98)
     world.calls.clear()
     with contextlib.closing(b.Store(":memory:")) as store:
         b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
@@ -1215,16 +1473,39 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
             assert store.get("complete:17")
     resumed = m._make_plan(args, world)
     m._publish(args, world, resumed)
+    assert review_curl.call_count == 0
     assert resumed.record == original_record
-    assert len(world.prs) == len(world.comments) == 1
+    if completed:
+        assert not world.writes_since()
+    assert len(world.prs) == (2 if completed else 1)
+    assert len(world.comments) == 1
     assert not world.source_comments
     assert not any(route.startswith(f"repos/{_UPSTREAM}/pulls/") for _, route, _ in world.calls)
 
 
-def test_bot_promotes_merged_upstream_pin_without_metadata(world: World) -> None:
+def test_bot_promotes_merged_upstream_pin_without_metadata(
+    world: World, review_curl: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    def timeout_before_ci(command: list[str], *, timeout: int, **_: object) -> None:
+        assert not world.comments
+        assert world.prs[99]["auto_merge"] is None
+        raise subprocess.TimeoutExpired(command, timeout)
+
     _pin_upstream(world)
+    review_curl.side_effect = timeout_before_ci
     with contextlib.closing(b.Store(":memory:")) as store:
         b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
+    assert review_curl.call_count == 1
+    request = review_curl.call_args
+    command = request.args[0]
+    assert command[-1] == "https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/api/review"
+    assert json.loads(command[command.index("--data") + 1]) == {"prs": [99]}
+    assert "Content-Type: application/json" in command and "@-" in command
+    assert "test-key" not in " ".join(command)
+    assert request.kwargs["review_key_filtered"]
+    assert request.kwargs["input"] == "Authorization: Bearer test-key\n"
+    assert request.kwargs["timeout"] == 10
+    assert "PR #99: review request failed (TimeoutExpired)" in caplog.text
     pr = world.prs[99]
     record = m._record_from_message(pr["auto_merge"]["commit_message"])
     assert record["version"] == 2
@@ -1271,7 +1552,7 @@ def test_upstream_main_recovery_rejects_tampered_proof(world: World, tamper: str
     }
     with pytest.raises(ValueError, match=expected[tamper]):
         m._recover_plan(args, world, m._plan_identity(args, world))
-    assert all(method == "GET" for method, _, _ in world.calls)
+    assert not world.writes_since()
     assert not any(call[0] == "push" for call in world.git_calls)
 
 
@@ -1412,7 +1693,7 @@ def test_unsupported_auto_merge_settings_fail_before_push(world: World, setting:
         data[f"allow_{'auto_merge' if setting == 'auto' else 'squash_merge'}"] = False
         world.overrides[f"repos/{_CONSUMER}"] = data
     args = world.args(publish=True, auto_merge=True)
-    with pytest.raises(ValueError, match="allow|Merge queues"):
+    with pytest.raises(ValueError, match="allow|SQUASH merge queue"):
         m._publish(args, world, m._make_plan(args, world))
     assert not any(args[0] == "push" for args in world.git_calls)
 
@@ -1528,6 +1809,9 @@ def test_cli_invalid_flags(flags: list[str], message: str, capfd: pytest.Capture
 
 
 def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
+    key_filtered = "INFERENCE_API_KEY" not in m.vendor._git_environment(isolated=False)
+    assert key_filtered
     monkeypatch.setenv("GH_CONFIG_DIR", "/tmp/test-gh-config")
     monkeypatch.setenv("GIT_AUTHOR_NAME", "Real Maintainer")
     monkeypatch.setenv("GIT_DIR", "/unrelated/git")
@@ -1537,14 +1821,17 @@ def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) 
         env = kwargs["env"]
         assert env["GH_CONFIG_DIR"] == "/tmp/test-gh-config"
         assert env["GIT_AUTHOR_NAME"] == "Real Maintainer"
-        assert env["GIT_LFS_SKIP_SMUDGE"] == "1"
-        assert "GIT_DIR" not in env
-        assert "GIT_LITERAL_PATHSPECS" not in env
-        assert "shell" not in kwargs
+        filtered = {"INFERENCE_API_KEY", "GIT_DIR", "GIT_LITERAL_PATHSPECS"}.isdisjoint(env)
+        assert filtered
+        if command[0] == "git":
+            assert env["GIT_LFS_SKIP_SMUDGE"] == "1"
+        shell_passed = "shell" in kwargs
+        assert not shell_passed
         return subprocess.CompletedProcess(command, 0, "ok\n", "")
 
     monkeypatch.setattr(m.subprocess, "run", run)
     assert m._run(["git", "status"]) == "ok"
+    assert m._run(["gh", "api", "user"]) == "ok"
 
 
 def test_metadata_missing_and_duplicate_rejected() -> None:
@@ -1633,6 +1920,27 @@ def test_wait_timeout_preserves_enabled_auto_merge(
     with pytest.raises(TimeoutError, match="still pending"):
         m._publish(args, world, m._make_plan(args, world))
     assert world.prs[99]["auto_merge"]
+
+
+def test_wait_dequeues_changed_head(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.overrides[f"repos/{_CONSUMER}/rules/branches/main"] = [
+        {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+    ]
+    world.state = "CLEAN"
+    args = world.args(publish=True, auto_merge=True, wait=True)
+
+    get = world.get
+
+    def changed_on_wait(endpoint: str) -> dict:
+        if world.in_queue and endpoint == f"repos/{_CONSUMER}/pulls/99":
+            assert world.prs[99]["auto_merge"] is None
+            world.prs[99]["head"]["sha"] = "b" * 40
+        return get(endpoint)
+
+    monkeypatch.setattr(world, "get", changed_on_wait)
+    with pytest.raises(ValueError, match="changed while waiting"):
+        m._publish(args, world, m._make_plan(args, world))
+    assert not world.in_queue
 
 
 def test_source_fetch_uses_reviewed_sha_when_no_local_checkout(world: World) -> None:
@@ -1788,11 +2096,18 @@ def test_completed_promotion_ignores_later_live_state(
     world.calls.clear()
     world.git_calls.clear()
     args.source_repo = world.root / "missing-source"
+    # An active match on the next page must prevent automatic selection.
+    for number in range(100, 200):
+        world.add_closed_release_pr(number)
+    world.prs[199]["state"] = "open"
+    with pytest.raises(ValueError, match="Ambiguous"):
+        m._make_plan(args, world)
+    world.prs[199]["state"] = "closed"
     resumed = m._make_plan(args, world)
     assert resumed.completed_pr["merge_commit_sha"] == merged
     assert resumed.record == plan.record
     m._publish(args, world, resumed)
-    assert all(method == "GET" for method, _, _ in world.calls)
+    assert not world.writes_since()
     assert not any(call[0] in ("fetch", "push", "commit", "worktree") for call in world.git_calls)
     assert len(world.comments) == 1
 
@@ -1916,7 +2231,10 @@ def test_ci_comment_failure_is_resumable_without_duplicates(world: World, after:
 
 
 @pytest.mark.parametrize("same_actor", [False, True])
-def test_ci_comment_search_paginates_and_checks_author(world: World, same_actor: bool) -> None:
+@pytest.mark.parametrize("retarget", [False, True], ids=["unchanged", "retarget-on-page-two"])
+def test_ci_comment_search_paginates_and_checks_author(
+    world: World, same_actor: bool, retarget: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     world.comments = [{"body": "unrelated", "user": {"login": "maintainer"}}] * 100
     world.comments.append(
         {
@@ -1925,12 +2243,26 @@ def test_ci_comment_search_paginates_and_checks_author(world: World, same_actor:
         }
     )
     args = world.args(publish=True)
-    m._publish(args, world, m._make_plan(args, world))
-    assert len(world.comments) == (101 if same_actor else 102)
+    plan = m._make_plan(args, world)
+    if retarget:
+        api = world.api
+
+        def retarget_on_page_two(endpoint: str, **kwargs: object) -> dict | list:
+            result = api(endpoint, **kwargs)
+            if endpoint.endswith("/issues/99/comments?per_page=100&page=2"):
+                world.prs[99]["base"]["ref"] = "release/other"
+            return result
+
+        monkeypatch.setattr(world, "api", retarget_on_page_two)
+        with pytest.raises(ValueError, match="closed or changed"):
+            m._publish(args, world, plan)
+    else:
+        m._publish(args, world, plan)
+    assert len(world.comments) == (101 if same_actor or retarget else 102)
     assert any("comments?per_page=100&page=2" in route for _, route, _ in world.calls)
 
 
-@pytest.mark.parametrize("change", ["closed", "head"])
+@pytest.mark.parametrize("change", ["closed", "head", "base"])
 def test_ci_request_rejects_changed_pr(world: World, change: str) -> None:
     world.fail_comment_before = True
     args = world.args(publish=True)
@@ -1940,13 +2272,26 @@ def test_ci_request_rejects_changed_pr(world: World, change: str) -> None:
     verified = copy.deepcopy(world.prs[99])
     if change == "closed":
         world.prs[99]["state"] = "closed"
-    else:
+    elif change == "head":
         world.prs[99]["head"]["sha"] = "b" * 40
+    else:
+        world.prs[99]["base"]["ref"] = "release/other"
     world.calls.clear()
     with pytest.raises(ValueError, match="closed or changed"):
         m._ensure_ci_skip(world, plan, verified)
     assert all(method == "GET" for method, _, _ in world.calls)
     assert not world.comments
+
+
+def test_auto_merge_rejects_retarget_after_ci_skip(world: World) -> None:
+    args = world.args(publish=True)
+    plan = m._make_plan(args, world)
+    pr = m._publish(args, world, plan)
+    world.prs[pr["number"]]["base"]["ref"] = "release/other"
+    checkpoint = len(world.calls)
+    with pytest.raises(ValueError, match="base changed"):
+        m._arm_auto_merge(world, plan, pr, "")
+    assert not world.writes_since(checkpoint)
 
 
 def test_generated_body_passes_repository_checklist(world: World) -> None:
@@ -2113,20 +2458,9 @@ def test_bot_recovers_publication_after_cache_loss(
     if not pr.get("merged"):
         saved = copy.deepcopy(pr["auto_merge"])
         assert saved["merge_method"] == "squash"
-        writes = [
-            (method, endpoint, payload)
-            for method, endpoint, payload in world.calls
-            if method != "GET"
-            and (endpoint != "graphql" or payload["query"].startswith("mutation"))
-        ]
+        writes = world.writes_since()
         resumed.inspect(17)
-        repeated = [
-            (method, endpoint, payload)
-            for method, endpoint, payload in world.calls
-            if method != "GET"
-            and (endpoint != "graphql" or payload["query"].startswith("mutation"))
-        ]
-        assert writes == repeated
+        assert writes == world.writes_since()
         tree = _git(world.consumer, "rev-parse", f"{pr['head']['sha']}^{{tree}}")
         world.main = _git(
             world.consumer,
@@ -2151,7 +2485,7 @@ def test_bot_recovers_publication_after_cache_loss(
     final = b.Monitor(args, world, store)
     final.inspect(17)
     assert store.get("complete:17") == pr["html_url"]
-    assert all(method == "GET" for method, _, _ in world.calls[calls_before:])
+    assert not world.writes_since(calls_before)
     assert m._lock_at(world, _CONSUMER, world.main).commit == world.reviewed
     if committed:
         assert (
@@ -2161,7 +2495,60 @@ def test_bot_recovers_publication_after_cache_loss(
     store.close()
 
 
-@pytest.mark.parametrize("tamper", ["identity", "diff", "dco", "canonical", "closed"])
+@pytest.mark.parametrize("conflict", ["retargeted", "closed-release"])
+def test_rejected_followup_stops_recovery_without_creating_another_pr(
+    world: World, conflict: str
+) -> None:
+    args = world.args(publish=True, auto_merge=True)
+    plan = m._make_plan(args, world)
+    created = Mock()
+    m._publish(args, world, plan, on_created=created)
+    m._publish(args, world, plan, on_created=created)
+    live = world.prs[99]
+    live["head"]["sha"] = "b" * 40
+    if conflict == "closed-release":
+        world.add_closed_release_pr(98)
+        reason = "Ambiguous"
+        publish_reason = "Ambiguous.*#99"
+    else:
+        live["base"]["ref"] = "release/other"
+        reason = publish_reason = "base changed"
+    checkpoint = len(world.calls)
+    with pytest.raises(ValueError, match=reason):
+        m._recover_plan(world.args(), world, plan)
+    assert live["auto_merge"] and not world.writes_since(checkpoint)
+    with pytest.raises(ValueError, match=publish_reason):
+        m._publish(args, world, plan, on_created=created)
+    assert live["auto_merge"] is None
+    assert not any(route.endswith("/pulls") for _, route, _ in world.writes_since(checkpoint))
+    created.assert_called_once_with(99)
+
+
+def test_unverified_off_base_pr_is_not_disarmed(world: World) -> None:
+    args = world.args(publish=True, auto_merge=True)
+    plan = m._make_plan(args, world)
+    world.fail_create = True
+    with pytest.raises(RuntimeError, match="creation failure"):
+        m._publish(args, world, plan)
+    world.fail_create = False
+    world.api(
+        f"repos/{_CONSUMER}/pulls",
+        method="POST",
+        payload={
+            "head": f"maintainer:{plan.branch}",
+            "head_repo": "TensorRT-LLM",
+            "base": "release/other",
+            "body": "Independent release PR",
+        },
+    )
+    world.in_queue = True
+    checkpoint = len(world.calls)
+    with pytest.raises(ValueError, match=r"#99.*in merge queue"):
+        m._recover_plan(args, world, m._plan_identity(args, world))
+    assert world.in_queue and not world.writes_since(checkpoint)
+
+
+@pytest.mark.parametrize("tamper", ["identity", "diff", "dco", "canonical", "closed", "fork"])
 def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper: str) -> None:
     args = world.args(publish=True)
     original = m._make_plan(args, world)
@@ -2179,6 +2566,8 @@ def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper:
         commit["commit"]["message"] = m._record_text(original.record)
     elif tamper == "canonical":
         _advance_canonical(world)
+    elif tamper == "fork":
+        pr["head"]["repo"]["full_name"] = "maintainer/other"
     else:
         pr["state"] = "closed"
     world.overrides[endpoint] = commit
@@ -2186,11 +2575,11 @@ def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper:
     world.git_calls.clear()
     with pytest.raises(ValueError):
         m._recover_plan(args, world, m._plan_identity(args, world))
-    assert all(method == "GET" for method, _, _ in world.calls)
+    assert not world.writes_since()
     assert not any(call[0] in ("push", "commit", "worktree") for call in world.git_calls)
 
 
-def test_bot_cold_recovery_dry_run_and_superseded_history(world: World) -> None:
+def test_bot_cold_recovery_dry_run_and_superseded_history(world: World, review_curl: Mock) -> None:
     args = argparse.Namespace(
         migrate_canonical_branch_from=None,
         refresh_branch=[],
@@ -2219,3 +2608,4 @@ def test_bot_cold_recovery_dry_run_and_superseded_history(world: World) -> None:
     assert all(method == "GET" for method, _, _ in world.calls)
     assert not world.git_calls
     assert world.prs[99]["auto_merge"] is None
+    assert review_curl.call_count == 0

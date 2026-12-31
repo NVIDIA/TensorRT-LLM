@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 import copy
 import hashlib
@@ -105,6 +105,10 @@ class _LTX23CUDAGraphRunner(_LTX2CUDAGraphRunner):
         super().capture(key, remember_outputs, args, kwargs)
         # Outputs of distinct mask/shape graphs must not alias freed storage.
         self._graph_output_refs[key] = outputs[0]
+
+    def clear(self) -> None:
+        super().clear()
+        self._mask_fingerprints.clear()
 
     @staticmethod
     def _clone_value(value):

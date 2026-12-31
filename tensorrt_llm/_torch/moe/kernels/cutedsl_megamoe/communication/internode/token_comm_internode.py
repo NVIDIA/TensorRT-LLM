@@ -495,7 +495,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         self._nvlink_barrier.assign_local_rank(local_rank)
 
     @cute.jit
-    def reset_tail(self) -> None:
+    def reset_tail(self, pdl_after_drain: bool = False) -> None:
         """Kernel tail: node-local drain, rail barrier across the logical nodes, counter reset, publish.
 
         The rail barrier (legacy ``internode_rail_barrier``) keeps every logical node in the same
@@ -507,7 +507,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         (``_issue_rail_arrival``); the tail only waits for the peers' signals.
         """
         if cutlass.const_expr(not self.relays):
-            TokenCommNonDeterministic.reset_tail(self)
+            TokenCommNonDeterministic.reset_tail(self, pdl_after_drain=pdl_after_drain)
         else:
             transfer_warp_idx = self._transfer_warp_idx
             lane_idx = self._lane_idx
@@ -531,6 +531,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                     self._rail_barrier()
                     self._router.stamp(self._device_workspace, 14)
             iket.range_pop()
+            if cutlass.const_expr(pdl_after_drain):
+                cute.arch.griddepcontrol_launch_dependents()
             total_reset_threads = self.promised_launchable_sm_count * self.transfer_thread_count
             global_reset_thread = self._linear_cta_idx * Int32(self.transfer_thread_count) + transfer_thread_idx
             iket.range_push("tail.reset_workspace")

@@ -44,6 +44,8 @@ from tensorrt_llm.mapping import Mapping
 
 
 @pytest.mark.skipif(getSMVersion() < 100, reason="RocketKV requires SM100 (Blackwell)")
+# The LLM sizes its KV cache from the GPU's free memory, which other xdist workers would share.
+@pytest.mark.no_xdist
 @pytest.mark.parametrize("backend", ["pytorch"])
 @pytest.mark.parametrize("model_name", ["llama-3.1-model/Llama-3.1-8B-Instruct"])
 @pytest.mark.parametrize("attention_backend", ["VANILLA", "TRTLLM"])
@@ -234,7 +236,11 @@ def create_test_metadata(
         (6, 3),  # bs=6, mixed (3 contexts + 3 generations)
     ],
 )
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True],
+    ids=["v1", "v2"],
+)
 def test_sparse_kv_predict(
     batch_size, num_contexts, use_kv_cache_manager_v2, make_rocket_kv_cache_manager
 ):
@@ -474,7 +480,11 @@ def test_sparse_kv_predict(
         (6, 2),  # bs=6, mixed (2 ctx + 4 gen)
     ],
 )
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True],
+    ids=["v1", "v2"],
+)
 def test_sparse_attn_predict(
     batch_size, num_contexts, use_kv_cache_manager_v2, make_rocket_kv_cache_manager
 ):
@@ -787,6 +797,7 @@ def test_sparse_attn_predict(
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(getSMVersion() < 100, reason="RocketKV requires SM100 (Blackwell)")
 def test_rocketkv_kt_cache_sized_by_kt_dtype_not_kv_dtype():
     """get_cache_bytes_per_token() must size the KT (key-landmark) cache from the KT
@@ -829,6 +840,7 @@ def test_rocketkv_kt_cache_sized_by_kt_dtype_not_kv_dtype():
         kv_cache_manager.shutdown()
 
 
+@pytest.mark.post_merge
 def test_rocket_add_dummy_requests_forwards_capture_sampling_params(mocker):
     """RocketKVCacheManager overrides add_dummy_requests with an explicit
     signature that must stay in sync with KVCacheManager.add_dummy_requests's

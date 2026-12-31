@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -114,8 +114,18 @@ public:
     ////////////////
     // Epilogue
     ////////////////
-    using FusionOp = cutlass::epilogue::fusion::Sm90LinCombAuxAllReduce<OneShot, TileBarrierType, LayoutD, ElementD,
-        ElementCompute, ElementC>;
+    //! FP8 kernels also take optional scale vectors (A_scale per row of A, B_scale per row of B) and a bias per row
+    //! of D. SM90 configs run transposed, so each row of D is an output column of the caller's problem.
+    static constexpr bool kScaledEpilogue
+        = cute::is_same_v<ElementA, cutlass::float_e4m3_t> && cute::is_same_v<ElementB, cutlass::float_e4m3_t>;
+    static_assert(!kScaledEpilogue || cute::is_same_v<LayoutD, cutlass::layout::ColumnMajor>,
+        "The FP8 epilogue applies the bias along rows of D, which must be the caller's output columns.");
+
+    using FusionOp = cute::conditional_t<kScaledEpilogue,
+        cutlass::epilogue::fusion::Sm90ScaledLinCombPerRowBiasAuxAllReduce<OneShot, TileBarrierType, LayoutD, ElementD,
+            ElementCompute, ElementD, ElementC>,
+        cutlass::epilogue::fusion::Sm90LinCombAuxAllReduce<OneShot, TileBarrierType, LayoutD, ElementD, ElementCompute,
+            ElementC>>;
 
     using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<cutlass::arch::Sm90,
         cutlass::arch::OpClassTensorOp, TileShape_MNK, ClusterShape_MNK,
@@ -128,9 +138,12 @@ public:
     static constexpr int CollectiveThreads
         = cute::is_base_of_v<cutlass::gemm::KernelTmaWarpSpecializedCooperative, MainLoopScheduleType> ? 256 : 128;
 
+    //! At two ranks, FP8 kernels wait until the peer has read every stage tile before exiting. The next call on the
+    //! same workspace reuses those tiles and their flags.
     using CollectiveAllReduce
         = cutlass::communication::collective::CollectiveAllReduceMulticastWarpSpecialized<ElementD, CollectiveThreads,
-            4 /* Unroll */, TileShape_MNK, StrideD, TileBarrierType, LayoutD, OneShot>;
+            4 /* Unroll */, TileShape_MNK, StrideD, TileBarrierType, LayoutD, OneShot,
+            kScaledEpilogue /* SyncTwoRankTileReuse */>;
 
     ////////////////
     // Mainloop
@@ -155,12 +168,13 @@ public:
     public:
         using BarrierT = typename TileBarrierType::T;
 
-        PersistentWorkspace(int64_t M, int64_t N, std::set<int> ranks)
-            : _ranks(ranks)
+        PersistentWorkspace(int64_t M, int64_t N, runtime::IpcNvlsRendezvousPtr rendezvous)
+            : _rendezvous(std::move(rendezvous))
             , _num_elements(M * N)
         {
             assert(M > 0 && "M is 0.");
             assert(N > 0 && "N is 0.");
+            TLLM_CHECK_WITH_INFO(_rendezvous != nullptr, "NVLS rendezvous must not be null");
             // barriers to know when each tile ready to be consumed by AR
             _num_tile_barriers = CollectiveAllReduce::get_num_barrier_flags(M, N);
             // need barrier per warpgroup to indicate broadcast complete, this is safe.
@@ -172,23 +186,24 @@ public:
         /////////////////////////////////////////
         void allocate() override
         {
-            _tile_barriers.reset(_num_tile_barriers, _ranks);
-            _completion_barriers.reset(_num_completion_barriers, _ranks);
-            if (_ranks.size() == 2)
+            _tile_barriers.reset(_num_tile_barriers, _rendezvous);
+            _completion_barriers.reset(_num_completion_barriers, _rendezvous);
+            if (_rendezvous->size() == 2)
             {
-                _stage_buf.reset(_num_elements, _ranks);
+                _stage_buf.reset(_num_elements, _rendezvous);
             }
 
-            TLLM_CUDA_CHECK(
-                cudaMemset(_tile_barriers.getUnicastPointer(), 0, _tile_barriers.getCapacity() * sizeof(BarrierT)));
-            TLLM_CUDA_CHECK(cudaMemset(
-                _completion_barriers.getUnicastPointer(), 0, _completion_barriers.getCapacity() * sizeof(BarrierT)));
+            _rendezvous->runLocalSetup("GEMM+allreduce barrier initialization",
+                [&]
+                {
+                    TLLM_CUDA_CHECK(cudaMemset(
+                        _tile_barriers.getUnicastPointer(), 0, _tile_barriers.getCapacity() * sizeof(BarrierT)));
+                    TLLM_CUDA_CHECK(cudaMemset(_completion_barriers.getUnicastPointer(), 0,
+                        _completion_barriers.getCapacity() * sizeof(BarrierT)));
 
-            // Ensure local memset is visible across all processes
-            if (_ranks.size() > 1)
-            {
-                MPI_group_barrier(_ranks);
-            }
+                    // Complete local writes before exchanging success with the other ranks.
+                    TLLM_CUDA_CHECK(cudaDeviceSynchronize());
+                });
         }
 
         int free() override
@@ -203,7 +218,7 @@ public:
             size_t size_bytes = 0;
             size_bytes += _num_tile_barriers * sizeof(BarrierT);
             size_bytes += _num_completion_barriers * sizeof(BarrierT);
-            if (_ranks.size() == 2)
+            if (_rendezvous->size() == 2)
             {
                 size_bytes += _num_elements * sizeof(ElementD);
             }
@@ -228,13 +243,14 @@ public:
         size_t _num_tile_barriers = 0;
         size_t _num_completion_barriers = 0;
         size_t _num_elements = 0;
-        std::set<int> _ranks;
+        runtime::IpcNvlsRendezvousPtr _rendezvous;
         DeviceAllocationNvls<BarrierT> _tile_barriers;
         DeviceAllocationNvls<BarrierT> _completion_barriers;
         DeviceAllocationNvls<ElementD> _stage_buf;
     };
 
-    GemmAllReduceImplTwoshot_Sm90()
+    explicit GemmAllReduceImplTwoshot_Sm90(runtime::IpcNvlsRendezvousPtr rendezvous = nullptr)
+        : _rendezvous(std::move(rendezvous))
     {
         int device_id = -1;
         TLLM_CUDA_CHECK(cudaGetDevice(&device_id));
@@ -246,11 +262,18 @@ public:
     {
         auto [M, N, K, L] = max_problem.problem_size;
         assert(L == 1 && "batched GEMM not supported yet.");
-        return std::make_shared<PersistentWorkspace>(M, N, max_problem.ranks);
+        auto rendezvous = _rendezvous ? _rendezvous : runtime::makeMpiIpcNvlsRendezvous(max_problem.ranks);
+        return std::make_shared<PersistentWorkspace>(M, N, std::move(rendezvous));
     }
 
     int run(ProblemArgs const& problem, cudaStream_t stream) override
     {
+        if constexpr (!kScaledEpilogue)
+        {
+            TLLM_CHECK_WITH_INFO(problem.A_scale == nullptr && problem.B_scale == nullptr && problem.bias == nullptr,
+                "Scale vectors and bias need FP8 operands.");
+        }
+
         Gemm gemm;
         auto arguments = getArgs(problem);
 
@@ -301,15 +324,30 @@ private:
             ipc_ptr_D = workspace->_stage_buf.getIpcUnicastPointers();
         }
 
+        typename CollectiveEpilogue::FusionCallbacks::Arguments fusion_args{};
+        fusion_args.alpha = problem.alpha;
+        fusion_args.beta = problem.beta;
+        fusion_args.alpha_ptr = problem.alpha_ptr;
+        fusion_args.multicast_ptr_aux = mc_ptr_D;
+        fusion_args.ptr_aux = ptr_D;
+        fusion_args.dAux = stride_D;
+        fusion_args.barrier_params = skip_AR ? typename TileBarrierType::Params{} : workspace->getTileBarrierParams();
+        fusion_args.rank = problem.rank;
+        fusion_args.num_ranks = static_cast<int>(problem.ranks.size());
+        if constexpr (kScaledEpilogue)
+        {
+            fusion_args.col_scale_ptr = static_cast<float const*>(problem.A_scale);
+            fusion_args.row_scale_ptr = static_cast<float const*>(problem.B_scale);
+            // The reduction sums every rank's tile, so only one rank adds the bias.
+            fusion_args.bias_ptr = problem.rank == 0 ? static_cast<ElementD const*>(problem.bias) : nullptr;
+        }
+
         return typename Gemm::Arguments{cutlass::gemm::GemmUniversalMode::kGemm, {M, N, K},
             {// Mainloop arguments
                 reinterpret_cast<ElementA const*>(problem.A), stride_A, reinterpret_cast<ElementB const*>(problem.B),
                 stride_B},
             {// Epilogue arguments
-                {problem.alpha, problem.beta, problem.alpha_ptr, nullptr, mc_ptr_D, ptr_D, stride_D,
-                    skip_AR ? typename TileBarrierType::Params{} : workspace->getTileBarrierParams(), problem.rank,
-                    static_cast<int>(problem.ranks.size())},
-                reinterpret_cast<ElementC const*>(problem.C), stride_C, (ElementD*) nullptr, stride_D},
+                fusion_args, reinterpret_cast<ElementC const*>(problem.C), stride_C, (ElementD*) nullptr, stride_D},
             {// AllReduce arguments
                 mc_ptr_D, mc_ptr_out, ipc_ptr_D, ipc_ptr_out, stride_D,
                 skip_AR ? typename TileBarrierType::Params{} : workspace->getTileBarrierParams(),
@@ -319,6 +357,8 @@ private:
             {// TileScheduler arguments
                 1, RasterOrderOptions::AlongN}};
     }
+
+    runtime::IpcNvlsRendezvousPtr _rendezvous;
 
     // Holds the number of SMs on the GPU.
     // This information is used by the underlying kernel.

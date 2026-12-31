@@ -101,8 +101,8 @@ front ends, run the same weights on each rank of the replica.
 The model must support encoder DP, `N` must divide `tensor_parallel_size`,
 and both pipeline and context parallel sizes must equal 1. Ray accepts
 `N = 1` and `N = tensor_parallel_size`. A worker that skips its encoder
-has no encoder items to distribute or share. If the model still builds and
-runs its encoder with `disable_mm_encoder: true`, the encoder uses `N`.
+has no encoder items to distribute or share. A worker with
+`disable_mm_encoder: true` rejects prefill requests with raw media.
 
 When replicas split a batch, each raw multimodal request needs item records
 with `output_embedding_lengths` for every input modality. The executor
@@ -230,6 +230,7 @@ Wide-EP introduces the concept of **expert slots** that are decoupled from speci
 - **Online EPLB**: Dynamic expert placement that adapts to real-time traffic patterns
 - **Per-layer dynamic EPLB**: Expert placement re-planned for every MoE layer on every forward pass, with hot-expert weights copied into helper slots on the GPU (`MEGAMOE_CUTEDSL` backend only)
 - **Warmup expert placement** (`moe_config.load_balancer.warmup_placement`, prototype): Placement of static load-balancer layers learned online from the served traffic, in up to `max_migrations` rounds that each swap a bounded share of slots between heavy and light ranks and move the expert weights GPU to GPU in place. It needs `layer_updates_per_iter: 0` and pure expert parallelism (`moe_expert_parallel_size` above 1 and equal to the world size, no MoE cluster parallelism), and re-places only `MEGAMOE_CUTEDSL` layers; a model whose MoE layers all run other backends is rejected at load
+- **Adaptive EPLB** (`mode: adaptive`, prototype): During decode, hot experts are replicated into spare slots when a calibrated time model predicts that the replication repays its copy cost (`MEGAMOE_CUTEDSL` backend only)
 - Layer-wise weight redistribution to minimize inference disruption
 
 ### Architecture Overview
@@ -245,10 +246,11 @@ The system maintains a routing table that maps Expert IDs to Slot IDs, which can
 
 1. **Start with offline EPLB** for production deployments with known workload patterns
 2. **Use online EPLB** for dynamic workloads or when traffic patterns change frequently
-3. **Use per-layer dynamic EPLB** for context-heavy (prefill) serving on the `MEGAMOE_CUTEDSL` backend when the hot experts change from one batch to the next. Online EPLB refreshes a few layers per iteration from decayed statistics, so it follows the recent average load; per-layer dynamic EPLB re-plans each layer from the routing of the current forward pass. It runs without CUDA graphs, so prefer online EPLB for generation-heavy deployments that rely on them. See [Per-Layer Dynamic EP Load Balancer](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#per-layer-dynamic-ep-load-balancer) for its requirements.
-4. **Monitor expert statistics** to understand workload distribution
-5. **Tune max_num_tokens** based on your memory constraints and EP size
-6. **Test with representative datasets** to validate load balancing effectiveness
+3. **Use per-layer dynamic EPLB** for context-heavy (prefill) serving on the `MEGAMOE_CUTEDSL` backend when the hot experts change from one batch to the next. Online EPLB refreshes a few layers per iteration from decayed statistics, so it follows the recent average load; per-layer dynamic EPLB re-plans each layer from the routing of the current forward pass. It runs without decode CUDA graphs (only `planner: halo_r` supports breakable prefill CUDA graphs), so prefer online EPLB for generation-heavy deployments that rely on them. See [Per-Layer Dynamic EP Load Balancer](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#per-layer-dynamic-ep-load-balancer) for its requirements.
+4. **Use adaptive EPLB** for generation-heavy serving with CUDA graphs on `MEGAMOE_CUTEDSL` when the expert load shifts over a run, and enable it per deployment by the rows each expert receives per decode step. See [Adaptive EP Load Balancer](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#adaptive-ep-load-balancer) for its requirements and [When to turn it on](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#when-to-turn-it-on).
+5. **Monitor expert statistics** to understand workload distribution
+6. **Tune max_num_tokens** based on your memory constraints and EP size
+7. **Test with representative datasets** to validate load balancing effectiveness
 
 ### References
 

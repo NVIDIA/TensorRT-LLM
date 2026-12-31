@@ -58,7 +58,9 @@ def test_cpu_ci_subprocess_inherits_thread_budget() -> None:
     if not os.environ.get("stageName", "").startswith("CPU-"):
         pytest.skip("Requires the CPU-only CI launcher and its worker cgroup")
 
-    expected_threads = _cpu_worker_threads()
+    # pytest-xdist workers of one entry share the pod's budget equally.
+    xdist_workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    expected_threads = max(1, _cpu_worker_threads() // xdist_workers)
     result = subprocess.run(
         [
             sys.executable,

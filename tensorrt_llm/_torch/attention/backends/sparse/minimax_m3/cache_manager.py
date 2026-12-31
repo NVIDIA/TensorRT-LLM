@@ -38,8 +38,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
+from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheManagerV2,
@@ -72,11 +72,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     PageIndexMode,
 )
 
-from ..offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
-    SparseOffloadCacheMixin,
-    SparseOffloadLayerDescriptor,
-)
+from ..offload import SparseOffloadCacheMixin, SparseOffloadLayerDescriptor
 from .common import get_sparse_layer_ids
 
 if TYPE_CHECKING:
@@ -303,22 +299,20 @@ _KV_POOL_ZERO_INIT = os.environ.get("TRTLLM_M3_KV_POOL_ZERO_INIT", "1") == "1"
 def _require_trtllm_gen_extra_page_route(tokens_per_block: int) -> None:
     """Fail at setup, not at the first prefill, when the P128 opt-in has no FMHA (SM107).
 
-    On SM107 only FlashInfer TRTLLM-Gen has paged-context kernels for the extra
-    page sizes (its cubins ship with it), so the route exists iff it is enabled.
+    On SM107 only the native trtllm_gen library has paged-context kernels for the extra
+    page sizes, which it generates with NVRTC.
     """
     if get_sm_version() != 107:
         return
     # Imported here: the FMHA backends import the attention classes this module serves.
-    from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-        FlashInferTrtllmGenFmha,
-    )
     from tensorrt_llm._torch.attention.backends.fmha.registry import get_enabled_fmha_lib_classes
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 
-    if FlashInferTrtllmGenFmha not in get_enabled_fmha_lib_classes():
+    if TrtllmGenFmha not in get_enabled_fmha_lib_classes():
         raise RuntimeError(
-            f"SM107 with {tokens_per_block}-token KV pages needs the flashinfer_trtllm_gen FMHA "
-            "library, the only one with paged-context kernels for this page size here, but "
-            "TLLM_FMHA_LIBS excludes it. Keep flashinfer_trtllm_gen in TLLM_FMHA_LIBS (or unset it)."
+            f"SM107 with {tokens_per_block}-token KV pages needs the trtllm_gen FMHA library, "
+            "the only one with paged-context kernels for this page size here, but "
+            "TLLM_FMHA_LIBS excludes it. Keep trtllm_gen in TLLM_FMHA_LIBS (or unset it)."
         )
 
 
@@ -341,6 +335,11 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
     Attention reads the layer's selected history through
     ``get_sparse_arena_buffers``, whose rows are sparse cache arena cells.
     """
+
+    if TYPE_CHECKING:
+        sparse_layer_ids: list[int]
+
+        def is_nvfp4_layer(self, layer_idx: int) -> bool: ...
 
     _m3_offloaded_layer_ids: frozenset[int] = frozenset()
     # A head-major page holds one chunk per KV head, so the fetch moves only the heads that read a unit.
@@ -368,6 +367,8 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
         config = super()._build_cache_config(config)
         if not self._enable_kv_cache_offload:
             return config
+        offload = self._sparse_kv_offload
+        assert offload is not None
         if self.tokens_per_block != 128:
             raise ValueError("MiniMax-M3 KV cache offload requires 128-token pages")
         if self.dtype not in (DataType.FP8, DataType.NVFP4, DataType.BF16, DataType.HALF):
@@ -404,7 +405,9 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
                 num_selected_units=self._sparse_offload_topk,
                 unit_tokens=self.tokens_per_block,
                 tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
+                max_seq_len=self.max_seq_len,
+                gpu_cache_factor=offload.gpu_cache_factor,
+                max_in_flight_tokens=config.sparse_max_in_flight_tokens,
                 include_partial_units=True,
             )
             layers.append(sparse_layer)
@@ -510,11 +513,11 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
         if not shared:
             return 0
         # Deduplicated per-head selections, write slots, request IDs, unit lengths,
-        # and the logical-block to arena-page table, for eager and graph metadata.
+        # and the logical-block to arena-page table, for each metadata holding the state.
         entries = self.max_batch_size * (
             self._sparse_offload_topk + 3 + self._get_max_blocks_per_seq(self.max_seq_len)
         )
-        return shared + SPARSE_OFFLOAD_STATE_COPIES * entries * torch.int32.itemsize
+        return shared + self._sparse_offload_state_copies() * entries * torch.int32.itemsize
 
 
 class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
@@ -563,8 +566,8 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
     _draft_page_table_materializers: Tuple[_BasePageTableMaterializer, ...] = ()
     _draft_index_scales: Optional[torch.Tensor] = None
     _draft_kv_offsets: Optional[torch.Tensor] = None
-    # Extra page sizes trtllm-gen may use with this manager (see
-    # FlashInferTrtllmGenFmha); set with the virtual pools.
+    # Page sizes outside the trtllm-gen cubin table this manager uses (the
+    # native trtllm_gen library generates their kernels); set with the virtual pools.
     trtllm_gen_extra_tokens_per_block: frozenset = frozenset()
     # A standalone DFlash/DSpark drafter's layers may join as explicit draft layer specs: their own
     # lifecycle keeps them out of the index-K pools, and size-only coalescing keeps the target pools.
@@ -1076,7 +1079,7 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         # Native layers run at the target's 128-token pages. trtllm-gen has P128
         # kernels for their dense-GQA shapes but not for every shape, so opt in
         # here rather than in the global allowlist. On SM107 this opt-in is the
-        # only route for these layers: FallbackFmha has no P128 paged-context kernels.
+        # only route for these layers: the native FMHA libraries have no P128 paged-context kernels.
         if self.tokens_per_block == 128:
             # On SM107 the dense layers keep SDPA (see the model's native dense attention
             # setup), so only the shared draft layers need the route there.
@@ -1183,7 +1186,9 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         )
         if self.skip_unchanged_block_offsets:
             address = dst_tensor.untyped_storage().data_ptr()
-            guard = self._unchanged_copies.setdefault(address, DeviceCopyBuffer(dst_tensor))
+            guard = self._unchanged_copies.setdefault(
+                address, DeviceCopyBuffer(dst_tensor, site=None)
+            )
             if num_contexts != 0 or (
                 dst_tensor.is_cuda and torch.cuda.is_current_stream_capturing()
             ):
@@ -1223,6 +1228,10 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
 
         if guard is not None:
             guard.record(self.host_kv_cache_block_offsets, key=key)
+
+    def forget_block_offsets(self, dst_tensor: torch.Tensor) -> None:
+        """Drop cached unchanged-copy bookkeeping for a retired block-offset buffer."""
+        self._unchanged_copies.pop(dst_tensor.untyped_storage().data_ptr(), None)
 
     def update_resources(self, scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None):
         # Only tree acceptance relocates draft KV, which M3's pool layout cannot do.
@@ -1874,7 +1883,9 @@ class MiniMaxM3DraftKVCacheView:
         )
         if manager.skip_unchanged_block_offsets:
             address = dst_tensor.untyped_storage().data_ptr()
-            guard = self._unchanged_copies.setdefault(address, DeviceCopyBuffer(dst_tensor))
+            guard = self._unchanged_copies.setdefault(
+                address, DeviceCopyBuffer(dst_tensor, site=None)
+            )
             if num_contexts != 0 or (
                 dst_tensor.is_cuda and torch.cuda.is_current_stream_capturing()
             ):
@@ -1899,6 +1910,10 @@ class MiniMaxM3DraftKVCacheView:
             )
         if guard is not None:
             guard.record(self.host_kv_cache_block_offsets, key=key)
+
+    def forget_block_offsets(self, dst_tensor: torch.Tensor) -> None:
+        """Drop cached unchanged-copy bookkeeping for a retired draft block-offset buffer."""
+        self._unchanged_copies.pop(dst_tensor.untyped_storage().data_ptr(), None)
 
 
 def get_minimax_m3_kv_cache_manager_cls():

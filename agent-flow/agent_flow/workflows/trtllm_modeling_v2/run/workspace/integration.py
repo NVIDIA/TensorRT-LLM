@@ -116,6 +116,8 @@ class Outcome:
     #: The worktree is not in a state to integrate (uncommitted changes, not on
     #: its branch): its worker can put it right in a short turn.
     repairable: bool = False
+    #: Repo-relative paths changed by the integrated commits.
+    files: tuple[str, ...] = ()
 
 
 class Integration:
@@ -388,6 +390,8 @@ class Integration:
                     base=head,
                     conflicts=tuple(conflicts),
                 )
+            history = git_checked(tree, "log", "--format=", "--name-only", f"{head}..{branch}")
+            changed_files = tuple(sorted(set(history.splitlines()) - {""}))
             merged = self._git(self.repo, "merge", "--ff-only", "--quiet", branch)
             for _ in range(LOCK_RETRIES):
                 # Another git process held the checkout's index lock for a moment.
@@ -398,7 +402,9 @@ class Integration:
             if merged.returncode != 0:
                 return Outcome(False, f"fast-forward of {branch} failed: {merged.stderr.strip()}")
             self._record(task_id, git_checked(self.repo, "rev-parse", branch))
-            return Outcome(True, f"integrated {branch} ({ahead} commit(s))", int(ahead))
+            return Outcome(
+                True, f"integrated {branch} ({ahead} commit(s))", int(ahead), files=changed_files
+            )
 
     def _audit(self, tree: Path, head: str, branch: str) -> str:
         """What in the task's own commits breaks the run's commit rules, said for its worker; "" if nothing."""
@@ -582,11 +588,12 @@ def worktree_block(tree: Path, repo: Path, scratch: bool) -> str:
         f"commit there and nowhere else; do not touch `{repo}`. Read paths relative to your "
         "worktree where the prompt names the checkout. Commit with\n\n"
         f"    git -C {tree} add <path> [path...] && git -C {tree} commit -s -m <message>\n\n"
-        f"Run a gate on your work with `--tree {tree}`. When you finish, the orchestrator "
-        "checks your commits, rebases them onto the checkout and runs your task's checks "
-        "there; uncommitted changes are not integrated and fail the task."
-        + _sparse_note(tree)
-        + _behind_note(tree, repo, scratch=False)
+        "When you finish, the orchestrator checks your commits, rebases them onto the "
+        "checkout and runs your task's checks there; uncommitted changes are not integrated "
+        "and fail the task. You need not run those checks yourself first: run one on your "
+        f"work (`--tree {tree}`) to debug a failure, and only the datasets that show it "
+        "(`--datasets generate` answers the boot prompts on one load; a benchmark takes "
+        "longer)." + _sparse_note(tree) + _behind_note(tree, repo, scratch=False)
     )
 
 

@@ -10,6 +10,7 @@ layers that re-derive layouts and re-validate arguments on every call. A mixed
 batch through forward_core must reproduce the generic entries bit for bit on
 the same kernels."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,7 @@ import tensorrt_llm._torch.modules.fla.flashinfer_chunk as fc
 import tensorrt_llm._torch.modules.fla.fused_sigmoid_gating_recurrent as fsg
 import tensorrt_llm._torch.modules.mamba.gdn_mixer as gm
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from tensorrt_llm._utils import is_sm_100f
 
@@ -59,8 +60,18 @@ def _make_mixer():
 
 
 class _CacheManager:
+    mamba_layer_cache: Callable[[int], SimpleNamespace]
+    is_speculative: Callable[[], bool]
+    gdn_verify_mode = GDNVerifyMode.INTERMEDIATE
+    gdn_fused_verify = False
+    use_gdn_cached_replay_all_layer_commit = False
+    intermediate_state_indices = None
+
     def __init__(self, slots):
         self.slots = slots
+
+    def all_layer_state_pools(self):
+        return None
 
     def get_state_indices(self, request_ids, is_padding):
         return self.slots[: len(request_ids)]
@@ -106,7 +117,11 @@ def test_forward_core_direct_launches_match_generic_entries(monkeypatch, ctx_len
     def run(direct):
         conv, ssm = conv0.clone(), ssm0.clone()
         layer_cache = SimpleNamespace(
-            conv=conv, temporal=ssm, intermediate_conv_window=None, intermediate_ssm=None
+            conv=conv,
+            temporal=ssm,
+            intermediate_conv_window=None,
+            intermediate_ssm=None,
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
         )
         manager = _CacheManager(slots)
         manager.mamba_layer_cache = lambda layer_idx: layer_cache
@@ -228,7 +243,11 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
 
         conv, ssm = conv0.clone(), ssm0.clone()
         layer_cache = SimpleNamespace(
-            conv=conv, temporal=ssm, intermediate_conv_window=None, intermediate_ssm=None
+            conv=conv,
+            temporal=ssm,
+            intermediate_conv_window=None,
+            intermediate_ssm=None,
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
         )
         manager = _CacheManager(slots)
         manager.mamba_layer_cache = lambda layer_idx: layer_cache

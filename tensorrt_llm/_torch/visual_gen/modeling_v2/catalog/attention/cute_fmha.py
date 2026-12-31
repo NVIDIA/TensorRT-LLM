@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from typing import Literal
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
 from ._cute_fmha_launcher import (
     _check_cute_runtime_available,
@@ -15,6 +16,7 @@ from ._cute_fmha_launcher import (
     cutlass,
     is_cute_fmha_supported,
 )
+from ._key_padding import AttentionOpWrapper
 
 __all__ = ["cute_fmha", "is_cute_fmha_supported"]
 
@@ -28,7 +30,7 @@ def _smooth_qk(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     ) * scale.bfloat16()
 
 
-class CuteFMHA(OpWrapper):
+class CuteFMHA(AttentionOpWrapper):
     """Full self-attention on equal, unpadded BSHD queries, keys and values.
 
     Returns BSHD output in the query dtype and FP32 base-2 logsumexp in BHS order.
@@ -45,7 +47,10 @@ class CuteFMHA(OpWrapper):
         Cell("BF16 Q/K and E4M3 V", dict(qk_dtype="bf16")),
         Cell("Dynamic E4M3 Q/K/V", dict(qk_dtype="fp8")),
         Cell("MXFP8 Q/K and E4M3 V", dict(qk_dtype="mxfp8")),
-        Cell("NVFP4 Q/K with per-channel E4M3 V scales", dict(qk_dtype="nvfp4", v_block_size=1)),
+        Cell(
+            "NVFP4 Q/K with per-channel E4M3 V scales",
+            dict(qk_dtype="nvfp4", v_scale_granularity="per_channel"),
+        ),
     )
 
     def __call__(
@@ -56,7 +61,7 @@ class CuteFMHA(OpWrapper):
         *,
         sm_scale: float,
         qk_dtype: str | None = None,
-        v_block_size: int | None = None,
+        v_scale_granularity: Literal["per_tensor", "per_channel"] | None = None,
         skip_softmax_threshold_scale_factor: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _check_cute_runtime_available()
@@ -65,7 +70,7 @@ class CuteFMHA(OpWrapper):
         if qk_dtype in ("mxfp8", "nvfp4"):
             q, k = _smooth_qk(q, k)
 
-        # V is tensor-scaled by default. MXFP8/NVFP4 with v_block_size=1 use an (H, D) scale.
+        # V is tensor-scaled by default. MXFP8/NVFP4 with v_scale_granularity per_channel use an (H, D) scale.
         v_dequant_scale = 1.0
         q_sf = k_sf = qk_cutlass_dtype = None
         qk_sf_vec = 0
@@ -82,7 +87,7 @@ class CuteFMHA(OpWrapper):
                 sm_scale = sm_scale * gs_q * gs_k
                 qk_cutlass_dtype = cutlass.Float4E2M1FN if qk_sf_vec == 16 else cutlass.Float8E4M3FN
             v, v_dequant_scale, scale_v_channels = _quantize_fp8(
-                v, per_head_channel=qk_sf_vec != 0 and v_block_size == 1
+                v, per_head_channel=qk_sf_vec != 0 and v_scale_granularity == "per_channel"
             )
 
         # Materialize packed-QKV views where Inductor can fuse the copies with quantization.
@@ -115,7 +120,7 @@ class CuteFMHA(OpWrapper):
         *,
         sm_scale: float,
         qk_dtype: str | None = None,
-        v_block_size: int | None = None,
+        v_scale_granularity: Literal["per_tensor", "per_channel"] | None = None,
         skip_softmax_threshold_scale_factor: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Dense attention before lossy quantization or softmax skipping."""
@@ -135,13 +140,14 @@ class CuteFMHA(OpWrapper):
         *,
         sm_scale: float,
         qk_dtype: str | None = None,
-        v_block_size: int | None = None,
+        v_scale_granularity: Literal["per_tensor", "per_channel"] | None = None,
         skip_softmax_threshold_scale_factor: float | None = None,
     ) -> None:
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         assert q.dtype == k.dtype == v.dtype and q.dtype in (torch.bfloat16, torch.float16)
         assert q.device == k.device == v.device
         assert qk_dtype in (None, "bf16", "fp8", "mxfp8", "nvfp4")
+        assert v_scale_granularity in (None, "per_tensor", "per_channel")
 
 
 cute_fmha = CuteFMHA()

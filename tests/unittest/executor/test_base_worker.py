@@ -3,27 +3,36 @@
 import importlib
 import importlib.util
 import pickle
+import re
 import sys
 import time
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, RLock
 from types import MethodType, ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import \
+    ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import (FinishReason, RequestType,
+                                            SamplingConfig)
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
-from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
 from utils.llm_data import llm_models_root
@@ -34,12 +43,15 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm.executor import base_worker
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
+from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.result import GenerationResult, LogProbsResult
-from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
+                                         RequestRejectedError,
                                          context_length_exceeded_message)
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
@@ -64,7 +76,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         SimpleNamespace(sampling_params=SimpleNamespace(
             return_perf_metrics=return_metrics))
     }
-    monkeypatch.setattr("tensorrt_llm.executor.result._build_perf_metrics_dict",
+    monkeypatch.setattr("tensorrt_llm.executor.utils._build_perf_metrics_dict",
                         lambda value: value)
 
     wrapped = base_worker._maybe_wrap_response(
@@ -74,8 +86,39 @@ def test_response_metrics_are_deserialized_only_when_requested(
         assert wrapped is response
         deserialize.assert_not_called()
     else:
+        assert isinstance(wrapped, base_worker.ResponseWrapper)
         assert wrapped.request_perf_metrics is metrics
         deserialize.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("collective", [False, True])
+def test_shutdown_stops_response_thread_with_admission_closed(collective):
+    """Checkpoint admission does not control ownership of the response thread."""
+    worker = object.__new__(GenerationExecutorWorker)
+    worker.doing_shutdown = False
+    worker.rpc_server = None
+    worker.llm_args = SimpleNamespace(backend="pytorch")
+    worker.engine = MagicMock()
+    worker.engine.can_enqueue_requests.return_value = False
+    worker.await_response_thread = MagicMock()
+    worker.await_response_thread.is_alive.return_value = True
+    worker._handle_background_error = MagicMock()
+    thread = worker.await_response_thread
+    engine = worker.engine
+    with (
+            patch("tensorrt_llm.executor.worker.uses_collective_shutdown",
+                  return_value=collective),
+            patch("tensorrt_llm.executor.worker.mpi_comm") as comm,
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch("torch.cuda.empty_cache"),
+    ):
+        comm.return_value.allgather.side_effect = lambda value: [value]
+        worker.shutdown()
+    thread.stop.assert_called_once()
+    thread.join.assert_called_once()
+    engine.shutdown.assert_called_once()
+    assert worker.engine is None
 
 
 @pytest.mark.cpu_only
@@ -231,7 +274,7 @@ def test_cancelled_stream_keeps_cached_prompt_logprobs() -> None:
     generation_result = GenerationResult(
         generation_request, logprob_params=LogprobParams(prompt_logprobs=0))
     cached = [{11: "cached prompt logprob"}]
-    generation_result._cached_prompt_logprobs = cached
+    setattr(generation_result, "_cached_prompt_logprobs", cached)
     worker = SimpleNamespace(_results={7: generation_result})
     request = LlmRequest(request_id=1,
                          client_id=7,
@@ -401,6 +444,7 @@ def test_enqueue_request_wraps_lora_load_error():
         "Request", (), {
             "id": 1,
             "prompt_adapter_request": None,
+            "prompt_embeds": None,
             "lora_request": type("LoraRequest", (), {"adapter_id": 999})(),
         })()
 
@@ -409,37 +453,97 @@ def test_enqueue_request_wraps_lora_load_error():
         worker._enqueue_request(request)
 
 
-@pytest.mark.cpu_only
-def test_helix_v2_generation_budget_at_sequence_limit():
-    """A Helix prompt on KVCacheManagerV2 counts whole against max_seq_len."""
-    worker = object.__new__(BaseWorker)
-    worker.doing_shutdown = True
+@pytest.fixture
+def cp_worker(monkeypatch: pytest.MonkeyPatch) -> BaseWorker:
+    worker = BaseWorker()
+    monkeypatch.setattr(worker, "start", lambda: None)
+    worker.rank = 0
     worker._lora_manager = None
-    worker.max_seq_len = 1024
-    worker.mapping = Mapping(world_size=8,
-                             cp_size=8,
-                             cp_config={"cp_type": "HELIX"})
-    worker.engine = SimpleNamespace(
-        is_generation_model=True,
-        kv_cache_manager=Mock(spec=KVCacheManagerV2),
-        enqueue_request=Mock(return_value=1),
-    )
+    worker.max_seq_len = 16
+    worker.engine = Mock(is_generation_model=True)
+    worker.engine.enqueue_request.return_value = 1
+    worker.doing_shutdown = True
+    return worker
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cp_type,use_v2,prompt_len,max_tokens,expected",
+    [
+        ("HELIX", True, 15, 8, 1),
+        ("HELIX", True, 16, 1, 0),
+        ("HELIX", False, 30, 8, 1),
+        ("ULYSSES", False, 15, None, 1),
+        ("ULYSSES", True, 17, 1, 0),
+        ("ULYSSES", True, 10, 3, 3),
+    ],
+)
+def test_cp_generation_budget_at_sequence_limit(cp_worker: BaseWorker,
+                                                cp_type: str, use_v2: bool,
+                                                prompt_len: int,
+                                                max_tokens: int | None,
+                                                expected: int) -> None:
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={"cp_type": cp_type})
+    worker.engine.kv_cache_manager = Mock(
+        spec=KVCacheManagerV2) if use_v2 else None
     request = GenerationRequest(
-        prompt_token_ids=[1] * 1024,
-        sampling_params=SamplingParams(max_tokens=1)).set_id(3)
+        prompt_token_ids=[1] * prompt_len,
+        sampling_params=SamplingParams(max_tokens=max_tokens))
+    if expected == 0:
+        with pytest.raises(RequestRejectedError) as error:
+            worker.submit(request)
+        assert str(error.value) == context_length_exceeded_message(
+            16, prompt_len)
+        worker.engine.enqueue_request.assert_not_called()
+        return
 
-    with pytest.raises(RequestError) as error:
-        worker._enqueue_request(request)
+    worker.submit(request)
+    admitted = worker.engine.enqueue_request.call_args.args[0]
+    assert admitted.max_tokens == expected
+    assert admitted.num_input_tokens == prompt_len
 
-    assert str(error.value) == context_length_exceeded_message(1024, 1024)
-    worker.engine.enqueue_request.assert_not_called()
 
-    request = GenerationRequest(
-        prompt_token_ids=[1] * 1023,
-        sampling_params=SamplingParams(max_tokens=8)).set_id(4)
-    assert worker._enqueue_request(request) == 1
-    worker.engine.enqueue_request.assert_called_once()
-    assert worker.engine.enqueue_request.call_args.args[0].max_tokens == 1
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("chunked,prompt_len", [(False, 8), (False, 9),
+                                                (True, 9)])
+def test_ulysses_prefill_budget(cp_worker: BaseWorker, chunked: bool,
+                                prompt_len: int) -> None:
+    """Every rank must fit the full prompt in one step unless prefill can split it."""
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={"cp_type": "ULYSSES"})
+    worker.llm_args = SimpleNamespace(enable_chunked_prefill=chunked,
+                                      max_num_tokens=8)
+    request = GenerationRequest(prompt_token_ids=[1] * prompt_len,
+                                sampling_params=SamplingParams(max_tokens=1))
+    if prompt_len == 9 and not chunked:
+        with pytest.raises(RequestRejectedError, match=r"max_num_tokens \(8\)"):
+            worker.submit(request)
+        worker.engine.enqueue_request.assert_not_called()
+    else:
+        worker.submit(request)
+        worker.engine.enqueue_request.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_prompt_that_generates_nothing_may_fill_max_seq_len(
+        cp_worker: BaseWorker) -> None:
+    cp_worker.engine.is_generation_model = False
+    for prompt_len in (16, 17):
+        request = GenerationRequest(
+            prompt_token_ids=[1] * prompt_len,
+            sampling_params=SamplingParams(max_tokens=1))
+        if prompt_len == 16:
+            cp_worker.submit(request)
+            continue
+        with pytest.raises(RequestRejectedError) as error:
+            cp_worker.submit(request)
+        assert str(error.value) == context_length_exceeded_message(16, 17)
+    cp_worker.engine.enqueue_request.assert_called_once()
 
 
 def test_lora_request_does_not_probe_filesystem_on_init(tmp_path):
@@ -482,6 +586,7 @@ def test_lora_identity_rejects_conflicting_request(
             worker._enqueue_request(
                 SimpleNamespace(id=1,
                                 prompt_adapter_request=None,
+                                prompt_embeds=None,
                                 lora_request=conflict))
     assert warning.call_args.args[1:3] == ("7", (path, "hf"))
     assert worker._lora_manager.load_from_ckpt.call_count == 1
@@ -911,7 +1016,8 @@ def test_prompt_adapter_rejected_before_loading_or_changing_tokens() -> None:
             prompt_adapter_request=object())
     request.id = 1
     # An unsupported adapter must fail before accessing any worker resources.
-    with pytest.raises(RequestError, match="Prompt adapters are not supported"):
+    with pytest.raises(RequestRejectedError,
+                       match="Prompt adapters are not supported"):
         BaseWorker._enqueue_request((SimpleNamespace()), request)
 
     worker = MagicMock(rank=0,
@@ -921,7 +1027,8 @@ def test_prompt_adapter_rejected_before_loading_or_changing_tokens() -> None:
     worker._get_logprob_params.return_value = None
     worker._enqueue_request.side_effect = lambda req: BaseWorker._enqueue_request(
         (worker), req)
-    with pytest.raises(RequestError, match="Prompt adapters are not supported"):
+    with pytest.raises(RequestRejectedError,
+                       match="Prompt adapters are not supported"):
         BaseWorker.submit((worker), request)
     assert worker._results == {}
     assert worker._client_id_to_request_id == {}
@@ -963,6 +1070,278 @@ def test_submit_cleans_up_failed_enqueue(
         assert worker._client_id_to_request_id == {7: 70, 8: 80}
 
 
+@pytest.mark.cpu_only
+def test_submit_rejection_reaches_postproc_worker() -> None:
+    """The error of a request its submit rejected takes the request's postproc lane.
+
+    The rejection leaves no result behind, and with postproc workers but no
+    direct result route the postproc workers are the error's only way to the
+    proxy; they pass an ErrorResponse through without request parameters.
+    """
+    request = GenerationRequest(prompt_token_ids=[10, 11],
+                                sampling_params=SamplingParams(max_tokens=8))
+    request.set_id(7)
+    worker = MagicMock(
+        rank=0,
+        _results={},
+        _client_id_to_request_id={},
+        frontend_result_queues=None,
+        result_queue=None,
+        postproc_config=SimpleNamespace(num_postprocess_workers=2))
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params.return_value = None
+    worker._enqueue_request.side_effect = RequestError(
+        context_length_exceeded_message(max_context_length=131072,
+                                        num_prompt_tokens=131263))
+    with pytest.raises(RequestError) as exc_info:
+        BaseWorker.submit(worker, request)
+    assert worker._results == {}
+
+    # What worker_main queues for the rejected request.
+    error = ErrorResponse(request.id, exc_info.value, request.id)
+    postproc_batches = [[], []]
+    rsp_batch = []
+    base_worker._send_rsp(worker,
+                          error,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+
+    assert postproc_batches[0] == []
+    assert rsp_batch == []
+    (inp, ) = postproc_batches[1]
+    assert inp.rsp is error
+    assert inp.sampling_params is None
+    assert inp.postproc_params is None
+    assert inp.disaggregated_params is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case",
+    ["cancel_first", "cancel_during_prepare", "auto", "strict", "malformed"])
+def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
+    """Use the real submit/cancel boundaries, retaining an unrelated request."""
+    from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
+                                                   DisaggScheduleStyle)
+    from tensorrt_llm.executor.context_cancellation import \
+        ContextCancellationReservations
+
+    engine = Mock(kv_connector_manager=None)
+    engine.supports_logical_context_cancellation.return_value = True
+    engine._can_enqueue_cancellation.return_value = True
+    engine.can_enqueue_requests.return_value = True
+    worker = MagicMock(rank=0,
+                       engine=engine,
+                       _results={8: "healthy"},
+                       _client_id_to_request_id={8: 80})
+    worker._context_cancellation_reservations = ContextCancellationReservations(
+    )
+    worker._check_context_cancellation_capability = MethodType(
+        BaseWorker._check_context_cancellation_capability, worker)
+    worker.supports_logical_context_cancellation = MethodType(
+        BaseWorker.supports_logical_context_cancellation, worker)
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params.return_value = None
+    worker._effective_cache_salt = MethodType(BaseWorker._effective_cache_salt,
+                                              worker)
+    worker._request_logits_processors = MethodType(
+        BaseWorker._request_logits_processors, worker)
+    worker._enqueue_request = Mock(
+        wraps=MethodType(BaseWorker._enqueue_request, worker))
+    worker.mapping = SimpleNamespace(cp_size=1)
+    worker.max_seq_len = 32
+    engine.enqueue_request.return_value = 17
+    token = BaseWorker.reserve_context_cancellation(
+        worker, 17, "a" * 32,
+        time.time_ns() // 1_000_000 + 60_000)
+    request = GenerationRequest(
+        prompt_token_ids=[10, 11],
+        sampling_params=SamplingParams(max_tokens=1, end_id=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only",
+            disagg_request_id=17,
+            schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+            context_cancellation_token=token))
+    request.set_id(7)
+    if case == "malformed":
+        request.disaggregated_params.context_cancellation_token = "x.\u00e9"
+        with pytest.raises(RequestError,
+                           match="Invalid context cancellation token"):
+            BaseWorker.submit(worker, request)
+        worker._enqueue_request.assert_not_called()
+        engine.enqueue_request.assert_not_called()
+        assert worker._results == {8: "healthy"}
+        assert worker._client_id_to_request_id == {8: 80}
+    elif case == "cancel_first":
+        assert BaseWorker.cancel_context_cancellation(worker,
+                                                      token) == "not_submitted"
+        with pytest.raises(RequestError, match="admission is closed"):
+            BaseWorker.submit(worker, request)
+        worker._enqueue_request.assert_not_called()
+        engine.enqueue_request.assert_not_called()
+        assert worker._results == {8: "healthy"}
+        assert worker._client_id_to_request_id == {8: 80}
+    elif case == "cancel_during_prepare":
+        preparing, finish_prepare = Event(), Event()
+
+        sampling_config = request.sampling_params._get_sampling_config
+
+        def prepare() -> SamplingConfig:
+            """Hold request construction before the engine queue boundary."""
+            preparing.set()
+            assert finish_prepare.wait(5)
+            return sampling_config()
+
+        def cancel_while_preparing() -> str:
+            """An unrelated reservation and both cancellations can finish now."""
+            peer = BaseWorker.reserve_context_cancellation(
+                worker, 18, "b" * 32,
+                time.time_ns() // 1_000_000 + 60_000)
+            assert BaseWorker.cancel_context_cancellation(
+                worker, peer) == "not_submitted"
+            return BaseWorker.cancel_context_cancellation(worker, token)
+
+        with patch.object(
+                SamplingParams, "_get_sampling_config",
+                side_effect=prepare), ThreadPoolExecutor(max_workers=2) as pool:
+            submission = pool.submit(BaseWorker.submit, worker, request)
+            try:
+                assert preparing.wait(5)
+                assert pool.submit(cancel_while_preparing).result(
+                    timeout=5) == "not_submitted"
+            finally:
+                finish_prepare.set()
+            with pytest.raises(RequestError, match="admission is closed"):
+                submission.result(timeout=5)
+        with pytest.raises(RequestError, match="admission is closed"):
+            BaseWorker.submit(worker, request)
+        worker._enqueue_request.assert_called_once()
+        engine.enqueue_request.assert_not_called()
+        engine.cancel_context_request.assert_not_called()
+        assert worker._results == {8: "healthy"}
+        assert worker._client_id_to_request_id == {8: 80}
+    else:
+        from tensorrt_llm.executor.worker import _incoming_requests
+        from tensorrt_llm.executor.zmq_wire.disagg_codec import \
+            DisaggNotSupportedError
+        from tensorrt_llm.llmapi.engine_client.proxy import \
+            GenerationExecutorProxy
+
+        # Use the batched classic IPC path so the proxy must serialize the
+        # request and rank zero must decode it before checking admission.
+        sender = Mock(_closed=False, _submissions_closed=False)
+        queue = Mock(spec=["get", "hmac_key"], hmac_key=b"test-wire-key")
+        proxy = Mock(spec=GenerationExecutorProxy,
+                     _frontend_postproc_pool=None,
+                     peer_protocol_minor=2,
+                     _serve_engine_wire_mode=case,
+                     _request_sender=sender,
+                     _frontend_id=0,
+                     _wire_session_key=None,
+                     request_queue=queue)
+        proxy._request_send_stopped.return_value = False
+        proxy._adapt_legacy_whisper_request.side_effect = (
+            GenerationExecutorProxy._adapt_legacy_whisper_request)
+        if case == "strict":
+            with pytest.raises(DisaggNotSupportedError,
+                               match="context_cancellation_token"):
+                GenerationExecutorProxy._send_request(proxy, request)
+            sender.send.assert_not_called()
+            engine.enqueue_request.assert_not_called()
+            assert BaseWorker.cancel_context_cancellation(
+                worker, token) == "not_submitted"
+            return
+        assert GenerationExecutorProxy._send_request(proxy, request)
+        sender.send.assert_called_once()
+        (payload, ) = sender.send.call_args.args
+        assert isinstance(payload, bytes)
+        queue.get.side_effect = [[payload], None]
+        (request, ) = _incoming_requests(queue, serve_engine_wire_mode=case)
+        assert isinstance(request, GenerationRequest)
+        BaseWorker.submit(worker, request)
+        engine.enqueue_request.assert_called_once()
+        envelope = engine.enqueue_request.call_args.args[0]
+        assert envelope.py_disaggregated_params.context_cancellation_token == token
+        # The completed HTTP result no longer owns routing; the exact token
+        # still reaches the executor's retained request via its normal queue.
+        BaseWorker._pop_result(worker, 7)
+        assert BaseWorker.cancel_context_cancellation(worker, token) == "queued"
+        engine.cancel_context_request.assert_called_once_with(token)
+        assert worker._results == {8: "healthy"}
+        assert worker._client_id_to_request_id == {8: 80}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("supported", [False, 1, None])
+def test_context_token_worker_rejects_unsupported_capability(
+        supported: object) -> None:
+    """A worker cannot reserve or cancel on an absent or non-boolean capability."""
+    engine = Mock()
+    engine.supports_logical_context_cancellation.return_value = supported
+    worker = Mock(rank=0, engine=engine)
+    worker._check_context_cancellation_capability = MethodType(
+        BaseWorker._check_context_cancellation_capability, worker)
+    worker.supports_logical_context_cancellation = MethodType(
+        BaseWorker.supports_logical_context_cancellation, worker)
+    with pytest.raises(ValueError, match="not supported"):
+        BaseWorker.reserve_context_cancellation(
+            worker, 17, "a" * 32,
+            time.time_ns() // 1_000_000 + 60_000)
+    with pytest.raises(ValueError, match="not supported"):
+        BaseWorker.cancel_context_cancellation(worker, "opaque")
+    worker._context_cancellation_reservations.reserve.assert_not_called()
+    worker._context_cancellation_reservations.cancel.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_context_token_worker_does_not_acknowledge_closed_cancellation_queue(
+) -> None:
+    """A consumed token cannot return a queued receipt after enqueue rejection."""
+    from tensorrt_llm.executor.context_cancellation import \
+        ContextCancellationReservations
+
+    engine = Mock()
+    engine.supports_logical_context_cancellation.return_value = True
+    engine.cancel_context_request.side_effect = RuntimeError(
+        "cancellation queue is closed")
+    worker = Mock(rank=0, engine=engine)
+    worker._check_context_cancellation_capability = MethodType(
+        BaseWorker._check_context_cancellation_capability, worker)
+    worker.supports_logical_context_cancellation = MethodType(
+        BaseWorker.supports_logical_context_cancellation, worker)
+    worker._context_cancellation_reservations = ContextCancellationReservations(
+    )
+    token = worker._context_cancellation_reservations.reserve(
+        17, "a" * 32,
+        time.time_ns() // 1_000_000 + 60_000)
+    with worker._context_cancellation_reservations.admission(
+            token, 17) as enqueue_guard:
+        with enqueue_guard:
+            engine.enqueue_request(17)
+    with pytest.raises(RuntimeError, match="queue is closed"):
+        BaseWorker.cancel_context_cancellation(worker, token)
+    engine.cancel_context_request.assert_called_once_with(token)
+
+
+@pytest.mark.cpu_only
+def test_context_token_worker_rejects_closed_admission_before_reserving(
+) -> None:
+    """A supported worker cannot issue a new token after request admission closes."""
+    engine = Mock()
+    engine.supports_logical_context_cancellation.return_value = True
+    engine.can_enqueue_requests.return_value = False
+    worker = Mock(rank=0, engine=engine)
+    worker._check_context_cancellation_capability = MethodType(
+        BaseWorker._check_context_cancellation_capability, worker)
+    worker.supports_logical_context_cancellation = MethodType(
+        BaseWorker.supports_logical_context_cancellation, worker)
+    with pytest.raises(RuntimeError, match="admission is closed"):
+        BaseWorker.reserve_context_cancellation(
+            worker, 17, "a" * 32,
+            time.time_ns() // 1_000_000 + 60_000)
+    worker._context_cancellation_reservations.reserve.assert_not_called()
+
+
 def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     """Load the real Ray executor with cluster-only imports stubbed."""
     importlib.import_module("tensorrt_llm.executor.ray.utils")
@@ -987,9 +1366,10 @@ def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     gpu_worker.RayWorkerWrapper = MagicMock()
     for name, module in dependencies.items():
         monkeypatch.setitem(sys.modules, name, module)
-    source = Path(base_worker.__file__).parent / "ray" / "executor.py"
+    package_root = Path(base_worker.__file__).parents[1]
+    source = package_root / "llmapi/engine_client/ray_executor.py"
     spec = importlib.util.spec_from_file_location(
-        "tensorrt_llm.executor.ray._submit_test", source)
+        "tensorrt_llm.llmapi.engine_client._submit_test", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.RayExecutor
@@ -1021,7 +1401,7 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
     proxy._get_logprob_params.return_value = None
 
     if unsupported_adapter:
-        with pytest.raises(RequestError,
+        with pytest.raises(RequestRejectedError,
                            match="Prompt adapters are not supported"):
             executor_class.submit(proxy, request)
         proxy.rpc_client.submit.assert_not_called()
@@ -1035,6 +1415,110 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
             need_response=False)
         assert request.id == 7
         assert proxy._results == {7: result, 8: peer_result}
+
+
+@pytest.fixture
+def multimodal_enqueue_case(
+) -> tuple[BaseWorker, GenerationRequest, ExecutorRequestQueue]:
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 8, False, 0)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    enqueue_request=queue.enqueue_request)
+    request = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=1, end_id=2),
+        multimodal_params=MultimodalParams(
+            multimodal_data={
+                "mrope_config": {
+                    "mrope_position_deltas": torch.tensor([[7]],
+                                                          dtype=torch.int32)
+                }
+            }))
+    request.set_id(11)
+    return worker, request, queue
+
+
+@pytest.mark.cpu_only
+def test_enqueue_transfers_media_ownership(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+) -> None:
+    worker, request, queue = multimodal_enqueue_case
+    result = GenerationResult(request)
+    request_id = worker._enqueue_request(request)
+    item = queue.request_queue.get_nowait()
+    assert item.id == request_id
+    envelope = item.request
+    assert envelope is not None
+    assert envelope.inputs.multimodal_data is not None
+    delta = envelope.inputs.multimodal_data["mrope_config"][
+        "mrope_position_deltas"]
+    tensor_ref = weakref.ref(delta)
+    storage_ref = StorageWeakRef(delta.untyped_storage())
+    del delta
+    assert request.multimodal_params is None
+    assert result._generation_request.multimodal_params is None
+    assert torch.equal(tensor_ref(), torch.tensor([[7]], dtype=torch.int32))
+    assert not storage_ref.expired()
+    envelope.inputs.multimodal_data = None
+    assert tensor_ref() is None
+    assert storage_ref.expired()
+
+
+class _RequestErrorWithField(RequestError):
+    """A request error that carries a field, as structured engine errors do."""
+
+    def __init__(self, message: str, field: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_error", [False, True])
+@pytest.mark.parametrize("accept_first", [False, True])
+def test_failed_enqueue_preserves_media_ownership(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+    accept_first: bool,
+    request_error: bool,
+) -> None:
+    worker, request, queue = multimodal_enqueue_case
+    original_params = request.multimodal_params
+    assert original_params is not None
+    assert original_params.multimodal_data is not None
+    assert worker.engine is not None
+
+    # A request error reaches the caller as it is; any other error is
+    # wrapped in one.
+    error = (_RequestErrorWithField("enqueue failed", "prompt")
+             if request_error else RuntimeError("enqueue failed"))
+
+    def failing_enqueue(envelope: ExecutorRequest) -> None:
+        if accept_first:
+            queue.enqueue_request(envelope)
+        raise error
+
+    worker.engine.enqueue_request = failing_enqueue
+    with pytest.raises(RequestError, match="enqueue failed") as raised:
+        worker._enqueue_request(request)
+    assert (raised.value is error) == request_error
+    if request_error:
+        assert isinstance(raised.value, _RequestErrorWithField)
+        assert raised.value.field == "prompt"
+    assert request.multimodal_params is original_params
+    assert torch.equal(
+        original_params.multimodal_data["mrope_config"]
+        ["mrope_position_deltas"], torch.tensor([[7]], dtype=torch.int32))
+    if accept_first:
+        queued_request = queue.request_queue.get_nowait().request
+        assert queued_request is not None
+        assert queued_request.py_multimodal_data is original_params.multimodal_data
+    else:
+        assert queue.request_queue.empty()
 
 
 @pytest.mark.cpu_only
@@ -1076,12 +1560,14 @@ def test_worker_enqueues_serializable_python_input_envelope(
         arrival_time=123.0,
     ).set_id(11)
 
+    request._checkpoint_validation_token = "private-probe" if simple else None
     assert worker._enqueue_request(request) == 42
     assert len(captured) == 1
     envelope = captured[0]
     assert isinstance(envelope, ExecutorRequest)
     assert not hasattr(envelope.request, "py_logprobs_mode")
     restored = pickle.loads(pickle.dumps(envelope))
+    assert restored.py_checkpoint_validation_token == request._checkpoint_validation_token
     parent = executor_request_to_llm_request(42, restored, [43, 44], False)
     for translated in (parent, *parent.child_requests):
         assert translated.py_client_id == 11
@@ -1093,6 +1579,504 @@ def test_worker_enqueues_serializable_python_input_envelope(
         assert translated.py_return_routed_experts
         torch.testing.assert_close(translated.py_multimodal_data["embedding"],
                                    torch.ones(2, 4))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("output", ["generation_logits", "logprobs"])
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
+def test_generation_first_rejects_generation_logits(request_type: str,
+                                                    schedule_style: str,
+                                                    output: str) -> None:
+    # The auxiliary transfer carries no first-token logits, whatever the
+    # prompt, and under one-model speculative decoding no first-token logprob.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
+    logits = output == "generation_logits"
+    if not logits:
+        worker.llm_args = SimpleNamespace(speculative_config=SimpleNamespace(
+            spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True)))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2,
+                       return_generation_logits=logits,
+                       logprobs=None if logits else 0,
+                       logprobs_simple_format=not logits),
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+
+    if schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestRejectedError,
+                           match="return_generation_logits"
+                           if logits else "logprobs are not supported"):
+            worker._enqueue_request(request)
+        assert not captured
+    else:
+        assert worker._enqueue_request(request) == 42
+
+
+@pytest.mark.cpu_only
+# One-model drafting admits only logprobs=0 in the simple format.
+@pytest.mark.parametrize("logprobs", [None, 0])
+@pytest.mark.parametrize("mtp", [True, False])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
+def test_generation_first_logprobs_refused_with_one_model_drafting(
+        logprobs: int | None, mtp: bool, schedule_style: str) -> None:
+    # A generation_first request never receives the first token's score, so
+    # with one-model drafting asking for logprobs is refused before enqueue.
+    # context_first hands the score over.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = SimpleNamespace(speculative_config=MTPDecodingConfig(
+        max_draft_len=1) if mtp else None)
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2,
+                       logprobs=logprobs,
+                       logprobs_simple_format=logprobs is not None),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+    if logprobs is not None and mtp and schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError, match="generation_first"):
+            worker._enqueue_request(request)
+        assert not captured
+    else:
+        assert worker._enqueue_request(request) == 42
+
+
+@pytest.mark.cpu_only
+def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
+    # A generation_first generation-only request carries the rows; the worker
+    # enqueues only their identity.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    stub = _prompt_embeds_worker("float16")
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = stub.llm_args
+    worker._cache_manager_keys_rows = stub._cache_manager_keys_rows
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        model_engine=stub.engine.model_engine,
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2),
+        prompt_embeds=embeds,
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST),
+    ).set_id(11)
+
+    assert worker._enqueue_request(request) == 42
+    enqueued = captured[0].inputs.prompt_embeds
+    assert enqueued.embeds is None
+    assert enqueued.digest == embeds.digest
+    assert enqueued.row_digests == embeds.row_digests
+    assert request.prompt_embeds.embeds is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+def test_first_postproc_params_carry_prompt_embeds_identity(
+        request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, embeds = build_prompt_embeds(None, torch.ones(3, 8))
+    result = SimpleNamespace(
+        _params_transmitted=False,
+        sampling_params=None,
+        postproc_params=None,
+        disaggregated_params=DisaggregatedParams(request_type=request_type),
+        _generation_request=SimpleNamespace(prompt_embeds=embeds))
+
+    _, _, params = base_worker._get_params_for_first_rsp(
+        SimpleNamespace(_results={1: result}), 1)
+
+    if request_type == "context_only":
+        # A postproc record has no request, so the context result reads it here.
+        assert params.prompt_embeds.digest == embeds.digest
+        assert params.prompt_embeds.embeds is None
+    else:
+        assert params.prompt_embeds is None
+    assert base_worker._get_params_for_first_rsp(
+        SimpleNamespace(_results={1: result}), 1) == (None, None, None)
+
+
+def _prompt_embeds_worker(torch_dtype: str,
+                          keys_rows: bool = True) -> SimpleNamespace:
+    """A worker serving a hidden-size-4 model that admits prompt_embeds.
+
+    The checkpoint config names no dtype; the model runs in ``torch_dtype``.
+    """
+    model = SimpleNamespace(
+        supports_prompt_embeds=True,
+        prompt_embeds_config_unsupported_reason=lambda: None,
+        config=SimpleNamespace(hidden_size=4, torch_dtype=None),
+        model_config=SimpleNamespace(torch_dtype=torch_dtype),
+    )
+    return SimpleNamespace(
+        llm_args=SimpleNamespace(
+            speculative_config=None,
+            parallel_config=SimpleNamespace(enable_attention_dp=False,
+                                            cp_size=1),
+        ),
+        engine=SimpleNamespace(model_engine=SimpleNamespace(model=model)),
+        _cache_manager_keys_rows=lambda: keys_rows,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ("no_rows", "carries no rows"),
+        ("no_backend", "requires the PyTorch backend"),
+        ("speculative_decoding",
+         r"with speculative decoding \(the engine is not set up\)"),
+        ("speculative_decoding_admitted", None),
+        ("attention_dp", "with attention data parallelism"),
+        ("context_parallel", "with context parallelism"),
+        ("model_refusal", "by SimpleNamespace: it reads token ids"),
+        # An encoder-only executor has no model_engine.
+        ("no_model_engine", "requires a decoder-only generation model"),
+        ("hidden_size",
+         r"hidden size \(3\) does not match the model hidden size \(4\)"),
+        ("past_prompt", "positions exceed the prompt length"),
+        # The float16 limit, the largest bfloat16 below it, and 65536 in each.
+        ("float32_at_limit", None),
+        ("float32_above_limit", "float16 range"),
+        ("bfloat16_below_limit", None),
+        ("bfloat16_above_limit", "float16 range"),
+        # A bfloat16 model: float32 rows up to its limit, and the float32 limit.
+        ("float32_at_bfloat16_limit", None),
+        ("float32_above_bfloat16_limit", "bfloat16 range"),
+    ])
+def test_prompt_embeds_admission(case: str, match: str | None) -> None:
+    # Each rejection reaches the caller with its reason; the worker serves a
+    # float16 model unless the case names bfloat16's limit.
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    worker = _prompt_embeds_worker(
+        "bfloat16" if case.endswith("bfloat16_limit") else "float16")
+    rows, prompt_len = torch.ones(2, 4), 2
+    if case == "no_backend":
+        worker.llm_args = None
+    elif case.startswith("speculative_decoding"):
+        # Refused until setup_engine records the engine's verdict (None admits).
+        worker.llm_args.speculative_config = object()
+        worker._speculative_prompt_embeds_reason = (
+            None if case.endswith("admitted") else
+            BaseWorker._speculative_prompt_embeds_reason)
+    elif case == "attention_dp":
+        worker.llm_args.parallel_config.enable_attention_dp = True
+    elif case == "context_parallel":
+        worker.llm_args.parallel_config.cp_size = 2
+    elif case == "model_refusal":
+        worker.engine.model_engine.model.prompt_embeds_config_unsupported_reason = (
+            lambda: "it reads token ids")
+    elif case == "no_model_engine":
+        worker.engine = SimpleNamespace()
+    elif case == "hidden_size":
+        rows = torch.ones(2, 3)
+    elif case == "past_prompt":
+        prompt_len = 1
+    else:
+        value = {
+            "float32_at_limit": 65504.0,
+            "bfloat16_below_limit": 65280.0,
+            "float32_at_bfloat16_limit": torch.finfo(torch.bfloat16).max,
+            "float32_above_bfloat16_limit": torch.finfo(torch.float32).max,
+        }.get(case, 65536.0)
+        dtype = torch.float32 if case.startswith("float32") else torch.bfloat16
+        rows = torch.tensor([[0.5, -value, 1.0, 2.0]], dtype=dtype)
+    _, embeds = build_prompt_embeds(None, rows)
+    request = GenerationRequest(list(range(prompt_len)),
+                                SamplingParams(max_tokens=1),
+                                prompt_embeds=embeds)
+    if case == "no_rows":
+        request.prompt_embeds = SimpleNamespace(embeds=None)
+    if match is None:
+        BaseWorker._check_prompt_embeds(worker, request)
+    else:
+        with pytest.raises(RequestRejectedError, match=match):
+            BaseWorker._check_prompt_embeds(worker, request)
+
+
+def _speculative_prompt_embeds_engine(
+        draft_model: Any, target_manager_cls: type,
+        draft_manager_cls: type | None) -> SimpleNamespace:
+    """An engine with ``draft_model`` as its drafter.
+
+    Managers are left unconstructed: only their class declarations are read.
+    """
+    model = SimpleNamespace(spec_worker=object(), draft_model=draft_model)
+    return SimpleNamespace(
+        model_engine=SimpleNamespace(model=model),
+        kv_cache_manager=object.__new__(target_manager_cls),
+        draft_kv_cache_manager=(None if draft_manager_cls is None else
+                                object.__new__(draft_manager_cls)))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case, match", [
+    ("mtp_eagle", None),
+    ("separate_v2_draft_manager", None),
+    ("ngram", "decoding mode NGRAM"),
+    ("vanilla_mtp", "decoding mode MTP;"),
+    ("dynamic_tree", "dynamic tree"),
+    ("suffix_automaton", "suffix automaton"),
+    ("relaxed_acceptance", "relaxed acceptance"),
+    ("shared_target_kv", "over the target KV cache"),
+    ("pipeline_parallel", "pipeline parallelism"),
+    ("drafter_without_rows", "MTP drafter that does not read"),
+    ("draft_manager_keys_ids", "draft KV cache manager \\(KVCacheManager\\)"),
+    pytest.param("v1_target_and_draft", None, marks=pytest.mark.post_merge),
+    ("mtp_inside_the_model", "MTP drafter that does not read"),
+])
+def test_speculative_prompt_embeds_allowlist(case: str,
+                                             match: str | None) -> None:
+    # Only one-model MTP-Eagle with a row-reading drafter admits
+    # prompt_embeds; each other mode is named in the reason.
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.executor.base_worker import \
+        _speculative_prompt_embeds_unsupported_reason
+    from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
+                                              NGramDecodingConfig,
+                                              SAEnhancerConfig)
+
+    config = {
+        "ngram":
+        lambda: NGramDecodingConfig(max_draft_len=3),
+        "vanilla_mtp":
+        lambda: MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True),
+        "dynamic_tree":
+        lambda: MTPDecodingConfig(
+            max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2),
+        "suffix_automaton":
+        lambda: MTPDecodingConfig(max_draft_len=3, sa_config=SAEnhancerConfig()
+                                  ),
+        "relaxed_acceptance":
+        lambda: MTPDecodingConfig(max_draft_len=3,
+                                  use_relaxed_acceptance_for_thinking=True),
+    }.get(case, lambda: MTPDecodingConfig(max_draft_len=3))()
+    if case == "shared_target_kv":
+        config._use_shared_kv_cache = True
+    llm_args = SimpleNamespace(
+        speculative_config=config,
+        parallel_config=SimpleNamespace(
+            pp_size=2 if case == "pipeline_parallel" else 1))
+    draft_model = {
+        "mtp_inside_the_model": None,
+        "drafter_without_rows": SimpleNamespace(takes_prompt_embeds_rows=False),
+    }.get(case, SimpleNamespace(takes_prompt_embeds_rows=True))
+    engine = _speculative_prompt_embeds_engine(
+        draft_model,
+        KVCacheManager if case == "v1_target_and_draft" else KVCacheManagerV2, {
+            "separate_v2_draft_manager": KVCacheManagerV2,
+            "draft_manager_keys_ids": KVCacheManager,
+            "v1_target_and_draft": KVCacheManager,
+        }.get(case))
+    reason = _speculative_prompt_embeds_unsupported_reason(llm_args, engine)
+    if match is None:
+        assert reason is None
+    else:
+        assert re.search(match, reason), reason
+
+
+@pytest.mark.cpu_only
+def test_setup_engine_records_speculative_prompt_embeds_reason(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The verdict is computed once from the built engine, and admission reads
+    # it. A model that runs MTP inside its own forward (no draft model) starts.
+    import tensorrt_llm._torch.pyexecutor.model_loader as model_loader
+    import tensorrt_llm._torch.pyexecutor.py_executor_creator as creator
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    engine = SimpleNamespace(
+        max_seq_len=None,
+        model_engine=SimpleNamespace(
+            model=SimpleNamespace(spec_worker=object(), draft_model=None)),
+        kv_cache_manager=None,
+        draft_kv_cache_manager=None)
+    monkeypatch.setattr(BaseWorker, "_configure_device", lambda self: None)
+    monkeypatch.setattr(model_loader, "construct_checkpoint_loader",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(creator, "create_py_executor", lambda **kwargs: engine)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._backend = "pytorch"
+    worker._hf_model_dir = None
+    worker._tokenizer = None
+    worker._resource_governor_queue = None
+    worker._lora_config = None
+    worker.llm_args = SimpleNamespace(
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        parallel_config=SimpleNamespace(to_mapping=lambda: None, pp_size=1),
+        checkpoint_loader=None,
+        checkpoint_format=None,
+        mx_config=None,
+        checkpoint_io_policy=None,
+        load_format=None,
+        is_partial_model_loading=False,
+        max_seq_len=None,
+    )
+    BaseWorker.setup_engine(worker)
+    assert worker.engine is engine
+    assert worker._speculative_prompt_embeds_reason == (
+        "an MTP drafter that does not read prompt-embedding rows")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize(
+    "v2", [True, pytest.param(False, marks=pytest.mark.post_merge)],
+    ids=["v2", "v1"])
+@pytest.mark.parametrize("schedule_style",
+                         [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
+def test_prompt_embeds_disaggregated_deployment_checks(
+        request_type: str, v2: bool, schedule_style: str | None) -> None:
+    # Both roles pass the full checks under every schedule style; the V1
+    # transceiver cannot key blocks by rows.
+    # The generation role holds only the identity of float32 rows for a float16 model.
+    from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
+                                                   DisaggScheduleStyle)
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=1),
+        prompt_embeds=pe.identity_only()
+        if request_type == "generation_only" else pe,
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            schedule_style=None
+            if schedule_style is None else DisaggScheduleStyle[schedule_style],
+        ),
+    )
+    worker = _prompt_embeds_worker("float16", keys_rows=v2)
+    if v2:
+        BaseWorker._check_prompt_embeds(worker, request)
+    else:
+        with pytest.raises(RequestRejectedError,
+                           match="use_kv_cache_manager_v2"):
+            BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("candidates", [
+    dict(n=2, top_k=4),
+    dict(n=1, best_of=2, top_k=4),
+    dict(n=2, use_beam_search=True),
+    dict(use_beam_search=True, beam_width_array=[1, 2])
+])
+def test_prompt_embeds_generation_first_rejects_candidates(
+        candidates: dict, request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=1, **candidates),
+        prompt_embeds=pe,
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
+    worker = _prompt_embeds_worker("float16", keys_rows=True)
+    with pytest.raises(RequestRejectedError, match="only n=1 and best_of=1"):
+        BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "v2, connector, keys_rows",
+    [(True, None, True),
+     pytest.param(False, None, False, marks=pytest.mark.post_merge),
+     (True, object(), False)],
+    ids=["v2", "v1", "v2_connector"],
+)
+def test_prompt_embeds_cache_salt(v2: bool, connector: object | None,
+                                  keys_rows: bool) -> None:
+    # Where blocks are keyed by ids alone (V1, external KV stores) the salt scopes the prompt.
+    import pickle
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
+        KVCacheManagerV2
+    from tensorrt_llm.inputs.prompt_embeds import (build_prompt_embeds,
+                                                   prompt_embeds_cache_salt)
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    params = SamplingParams(max_tokens=1)
+    worker = SimpleNamespace(
+        llm_args=SimpleNamespace(kv_connector_config=connector),
+        _cache_manager_keys_rows=lambda: v2,
+    )
+    worker._kv_cache_keys_prompt_embeds = lambda: BaseWorker._kv_cache_keys_prompt_embeds(
+        worker)
+    plain = GenerationRequest([1, 2, 3], params, cache_salt="s")
+    embeds = GenerationRequest([1, 2, 3],
+                               params,
+                               cache_salt="s",
+                               prompt_embeds=pe)
+    assert embeds.cache_salt == "s"
+    assert BaseWorker._effective_cache_salt(worker, plain) == "s"
+    salt = BaseWorker._effective_cache_salt(worker, embeds)
+    assert salt == ("s" if keys_rows else prompt_embeds_cache_salt(
+        "s", pe.digest))
+    assert KVCacheManagerV2.keys_prompt_embeds_rows
+    # A plain request cannot claim the derived salt of an embedding request.
+    derived = prompt_embeds_cache_salt("s", pe.digest)
+    claimed = GenerationRequest([1, 2, 3], params, cache_salt=derived)
+    assert BaseWorker._effective_cache_salt(worker,
+                                            claimed) not in (derived, None)
+    restored = pickle.loads(pickle.dumps(embeds))
+    assert torch.equal(restored.prompt_embeds.embeds, pe.embeds)
+    assert restored.prompt_embeds.row_digests == pe.row_digests
 
 
 @pytest.mark.cpu_only
@@ -1187,6 +2171,7 @@ def test_other_ranks_pack_final_responses_and_the_leader_forwards_them(
             9: 109
         })
     worker._results_lock = RLock()
+    worker._streaming_clients = None
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched([packed])
@@ -1245,6 +2230,7 @@ def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
             2: 102
         })
     worker._results_lock = RLock()
+    worker._streaming_clients = None
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched(drained)
@@ -1253,3 +2239,118 @@ def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
     order = [getattr(response, "client_ids", response) for response in batch]
     assert order == [chunk, [1], [2]]
     assert not worker._results
+
+
+def _make_disagg_worker(
+    kv_cache_transceiver: object | None = None,
+) -> tuple[BaseWorker, ExecutorRequestQueue]:
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 8, False, 0)
+    worker = object.__new__(BaseWorker)
+    worker.rank = 0
+    worker.doing_shutdown = True
+    worker.proxy_holds_results = False
+    worker.postproc_queues = None
+    worker.postproc_config = SimpleNamespace(enabled=False)
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker._results = {}
+    worker._client_id_to_request_id = {}
+    worker._last_client_id = 0
+    worker.start = lambda: None
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params = lambda req: None
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=kv_cache_transceiver,
+        enqueue_request=queue.enqueue_request,
+    )
+    return worker, queue
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["generation_only", "context_only"])
+def test_submit_rejects_disaggregated_request_type_without_transceiver(
+        request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=None)
+    rejected = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type=request_type),
+    )
+    with pytest.raises(RequestError, match="kv_cache_transceiver is disabled"):
+        worker.submit(rejected)
+
+    assert worker._results == {}
+    assert worker._client_id_to_request_id == {}
+    assert queue.get_request_queue_size() == 0
+
+    plain = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+    )
+    ctrl = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_and_generation"),
+    )
+    assert worker.submit(plain) is not None
+    assert worker.submit(ctrl) is not None
+    assert queue.get_request_queue_size() == 2
+    plain_item = queue.request_queue.get_nowait()
+    ctrl_item = queue.request_queue.get_nowait()
+    assert (plain_item.request.request_type ==
+            RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+    assert (ctrl_item.request.request_type ==
+            RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION)
+
+
+@pytest.mark.cpu_only
+def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=object())
+
+    missing_type = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type=None),
+    )
+    with pytest.raises(RequestError, match="Unknown request type"):
+        worker.submit(missing_type)
+
+    missing_ctx_id = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only"),
+    )
+    with pytest.raises(RequestError, match="ContextPhaseParams"):
+        worker.submit(missing_ctx_id)
+
+    assert worker._results == {}
+    assert queue.get_request_queue_size() == 0
+
+    valid_ctx = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    valid_gen = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=4, end_id=2),
+        disaggregated_params=DisaggregatedParams(request_type="generation_only",
+                                                 ctx_request_id=7),
+    )
+    assert worker.submit(valid_ctx) is not None
+    assert worker.submit(valid_gen) is not None
+    assert queue.get_request_queue_size() == 2
+    ctx_item = queue.request_queue.get_nowait()
+    gen_item = queue.request_queue.get_nowait()
+    assert ctx_item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
+    assert gen_item.request.context_phase_params is not None
+    assert gen_item.request.context_phase_params.req_id == 7

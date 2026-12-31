@@ -71,23 +71,23 @@ def test_batching_quantization_eligibility(
 
 @pytest.mark.parametrize("pipeline_cls", [FluxPipeline, Flux2Pipeline])
 @pytest.mark.parametrize(
-    "backend,qk_dtype,v_dtype,v_block_size,expected",
+    "backend,qk_dtype,v_dtype,v_scale_granularity,expected",
     [
-        ("CUDNN", None, None, 0, True),
-        ("CUDNN", "fp8", "fp8", 0, False),
-        ("CUDNN", "mxfp8", "mxfp8", 0, True),
-        ("FLASHINFER", None, None, 0, True),
-        ("FLASHINFER", "mxfp8", "fp8", 0, False),
-        ("FLASHINFER", "nvfp4", "fp8", 0, False),
-        ("FLASHINFER", "nvfp4", "nvfp4", 0, False),
-        ("TRTLLM", None, None, 0, True),
-        ("CUTEDSL", None, None, 0, True),
-        ("CUTEDSL", "bf16", "fp8", 0, False),
-        ("CUTEDSL", "fp8", "fp8", 0, False),
-        ("CUTEDSL", "mxfp8", "fp8", 0, False),
-        ("CUTEDSL", "mxfp8", "fp8", 1, False),
-        ("CUTEDSL", "nvfp4", "fp8", 0, False),
-        ("CUTEDSL", "nvfp4", "fp8", 1, False),
+        ("CUDNN", None, None, "per_tensor", True),
+        ("CUDNN", "fp8", "fp8", "per_tensor", False),
+        ("CUDNN", "mxfp8", "mxfp8", "per_tensor", True),
+        ("FLASHINFER", None, None, "per_tensor", True),
+        ("FLASHINFER", "mxfp8", "fp8", "per_tensor", False),
+        ("FLASHINFER", "nvfp4", "fp8", "per_tensor", False),
+        ("FLASHINFER", "nvfp4", "nvfp4", "per_tensor", False),
+        ("TRTLLM", None, None, "per_tensor", True),
+        ("CUTEDSL", None, None, "per_tensor", True),
+        ("CUTEDSL", "bf16", "fp8", "per_tensor", False),
+        ("CUTEDSL", "fp8", "fp8", "per_tensor", False),
+        ("CUTEDSL", "mxfp8", "fp8", "per_tensor", False),
+        ("CUTEDSL", "mxfp8", "fp8", "per_channel", False),
+        ("CUTEDSL", "nvfp4", "fp8", "per_tensor", False),
+        ("CUTEDSL", "nvfp4", "fp8", "per_channel", False),
     ],
 )
 def test_batching_attention_quantization_eligibility(
@@ -95,7 +95,7 @@ def test_batching_attention_quantization_eligibility(
     backend: str,
     qk_dtype: str | None,
     v_dtype: str | None,
-    v_block_size: int,
+    v_scale_granularity: str,
     expected: bool,
 ) -> None:
     pipeline = pipeline_cls.__new__(pipeline_cls)
@@ -106,7 +106,11 @@ def test_batching_attention_quantization_eligibility(
         attention=AttentionConfig(
             backend=backend,
             quant_attention_config=(
-                {"qk_dtype": qk_dtype, "v_dtype": v_dtype, "v_block_size": v_block_size}
+                {
+                    "qk_dtype": qk_dtype,
+                    "v_dtype": v_dtype,
+                    "v_scale_granularity": v_scale_granularity,
+                }
                 if qk_dtype is not None
                 else None
             ),
@@ -117,19 +121,19 @@ def test_batching_attention_quantization_eligibility(
 
 @pytest.mark.parametrize("pipeline_cls", [FluxPipeline, Flux2Pipeline])
 @pytest.mark.parametrize(
-    "qk_dtype,block_sizes,expected",
+    "quant_attention_config,expected",
     [
-        ("bf16", (0, 0, 0), False),
-        ("fp8", (0, 0, 0), False),
-        ("int8", (1, 4, 1), True),
-        ("fp8", (1, 4, 1), True),
+        ({"qk_dtype": "bf16", "v_dtype": "fp8"}, False),
+        ({"qk_dtype": "fp8", "v_dtype": "fp8"}, False),
+        ({"algorithm": "sage_attention", "qk_dtype": "int8", "k_block_size": 4}, True),
+        ({"algorithm": "sage_attention", "qk_dtype": "fp8", "k_block_size": 4}, True),
+        ({"algorithm": "vc_attention", "qk_dtype": "bf16"}, True),
     ],
-    ids=["per-tensor-v", "per-tensor-qkv", "sage-int8", "sage-fp8"],
+    ids=["per-tensor-v", "per-tensor-qkv", "sage-int8", "sage-fp8", "vc-qk16"],
 )
 def test_batching_trtllm_attention_recipe_eligibility(
     pipeline_cls: type[FluxPipeline] | type[Flux2Pipeline],
-    qk_dtype: str,
-    block_sizes: tuple[int, int, int],
+    quant_attention_config: dict,
     expected: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -140,16 +144,7 @@ def test_batching_trtllm_attention_recipe_eligibility(
     pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
     pipeline.transformer = torch.nn.Linear(2, 2)
     pipeline.transformer.model_config = SimpleNamespace(
-        attention=AttentionConfig(
-            backend="TRTLLM",
-            quant_attention_config={
-                "qk_dtype": qk_dtype,
-                "v_dtype": "fp8",
-                "q_block_size": block_sizes[0],
-                "k_block_size": block_sizes[1],
-                "v_block_size": block_sizes[2],
-            },
-        )
+        attention=AttentionConfig(backend="TRTLLM", quant_attention_config=quant_attention_config)
     )
     assert pipeline.supports_dynamic_batching is expected
 

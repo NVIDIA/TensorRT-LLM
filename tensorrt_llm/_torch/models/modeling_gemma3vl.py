@@ -3,7 +3,7 @@
 
 import copy
 import dataclasses
-from typing import Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
 from transformers import (AutoProcessor, AutoTokenizer, Gemma3Config,
@@ -18,6 +18,8 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                                  MultimodalItemMetadata, _call_hf_processor)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -30,6 +32,16 @@ from .modeling_multimodal_utils import (_MULTIMODAL_ENV_NAME, _is_mm_disagg,
                                         fuse_input_embeds)
 from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
+
+if TYPE_CHECKING:
+    from transformers.models.gemma3.image_processing_gemma3 import \
+        Gemma3ImageProcessor
+    from transformers.models.gemma3.processing_gemma3 import Gemma3Processor
+
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    class _Gemma3Processor(Gemma3Processor):
+        image_processor: Gemma3ImageProcessor
 
 
 class Gemma3InputProcessor(BaseMultimodalInputProcessor,
@@ -68,12 +80,17 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_Gemma3Processor":
         return self._processor
 
     @property
     def dtype(self) -> torch.dtype:
         return self._dtype
+
+    def get_mm_token_ids(self) -> torch.Tensor:
+        # Gemma 3 keeps its image soft token inside the vocabulary, so the
+        # out-of-vocabulary fallback of the item search cannot find it.
+        return torch.tensor([self.config.image_token_index], dtype=torch.int32)
 
     @nvtx_range("[Vision] preprocess")
     def _preprocess(self, inputs):
@@ -86,12 +103,14 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         do_rescale = self.processor.image_processor.do_rescale
         if images is not None and isinstance(images[0], torch.Tensor):
             do_rescale = False
-        processor_output = self.processor(
-            text=text_prompt,
-            images=images,
-            do_rescale=do_rescale,
-            return_tensors="pt",
-        ).to(dtype=self.dtype)
+        processor_output = _call_hf_processor(
+            self.processor,
+            dict(
+                text=text_prompt,
+                images=images,
+                do_rescale=do_rescale,
+                return_tensors="pt",
+            )).to(dtype=self.dtype)
 
         input_ids = processor_output["input_ids"]
         pixel_values = processor_output.get("pixel_values")
@@ -105,13 +124,18 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         input_ids, pixel_values = self._preprocess(inputs)
         multimodal_data = None
         if pixel_values is not None:
-            multimodal_data = {
-                "multimodal_data": {
-                    "image": {
-                        "pixel_values": pixel_values
-                    }
-                },
-            }
+            media = {"image": {"pixel_values": pixel_values}}
+            count = len(inputs["multi_modal_data"]["image"])
+            # Each uncropped image produces one fixed-size projector output.
+            if pixel_values.shape[0] == count:
+                media[
+                    MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                        [("image", i) for i in range(count)],
+                        output_embedding_lengths=[
+                            self.config.mm_tokens_per_image
+                        ] * count,
+                    )
+            multimodal_data = {"multimodal_data": media}
         return input_ids[0].to(torch.int32).tolist(), multimodal_data
 
 
@@ -187,6 +211,16 @@ class Gemma3VLM(PreTrainedModel):
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     @classmethod
+    def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
+        """Use FlashInfer and no block reuse: image prefills cannot start from cached KV."""
+        return {
+            "attn_backend": "FLASHINFER",
+            "kv_cache_config": {
+                "enable_block_reuse": False
+            },
+        }
+
+    @classmethod
     def get_preferred_kv_cache_manager_version(cls,
                                                pretrained_config: Any = None
                                                ) -> Literal["V2"]:
@@ -208,6 +242,11 @@ class Gemma3VLM(PreTrainedModel):
                 "Gemma3VLM does not support disaggregated inference yet. Please unset "
                 f"the {_MULTIMODAL_ENV_NAME} environment variable, or set it to '0'."
             )
+        if model_config.attn_backend.upper() != "FLASHINFER":
+            raise ValueError(
+                "Gemma3ForConditionalGeneration requires "
+                "attn_backend='FLASHINFER' (the default for this model), got "
+                f"{model_config.attn_backend!r}.")
 
         config = model_config.pretrained_config
         super().__init__(config)

@@ -18,12 +18,13 @@ import json
 import pickle
 from dataclasses import fields
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
-from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.llmapi.llm import BaseLLM, _read_config_eos_token_id
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
@@ -246,11 +247,21 @@ def test_chat_request_with_default_logprobs_fields_round_trips():
     assert ChatCompletionRequest.model_validate(request.model_dump()).top_logprobs == 0
 
 
-def test_chat_template_request_override_respects_runtime_policy():
+@pytest.mark.parametrize(
+    "template_fields",
+    [
+        pytest.param({"chat_template": "{{ messages }}"}, id="field"),
+        pytest.param({"chat_template_kwargs": {"chat_template": "custom-template"}}, id="kwargs"),
+        pytest.param({"chat_template_kwargs": {"chat_template": ""}}, id="empty-kwargs"),
+    ],
+)
+def test_chat_template_request_override_respects_runtime_policy(
+    template_fields: dict[str, str | dict[str, str]],
+) -> None:
     request = ChatCompletionRequest(
         model="test",
         messages=[{"role": "user", "content": "hi"}],
-        chat_template="{{ messages }}",
+        **template_fields,
     )
 
     with pytest.raises(ValueError, match="chat_template cannot be supplied"):
@@ -259,11 +270,35 @@ def test_chat_template_request_override_respects_runtime_policy():
     ensure_request_chat_template_allowed(request, allow_request_chat_template=True)
 
 
-def test_kv_cache_truncate_chat_template_respects_runtime_policy():
+@pytest.mark.parametrize(
+    "chat_template_kwargs", [None, {"chat_template": None}, {"enable_thinking": False}]
+)
+def test_chat_template_kwargs_without_override_are_allowed(
+    chat_template_kwargs: dict[str, bool | None] | None,
+) -> None:
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "hi"}],
+        chat_template_kwargs=chat_template_kwargs,
+    )
+
+    ensure_request_chat_template_allowed(request, allow_request_chat_template=False)
+
+
+@pytest.mark.parametrize(
+    "template_fields",
+    [
+        pytest.param({"chat_template": "{{ messages }}"}, id="field"),
+        pytest.param({"chat_template_kwargs": {"chat_template": "custom-template"}}, id="kwargs"),
+    ],
+)
+def test_kv_cache_truncate_chat_template_respects_runtime_policy(
+    template_fields: dict[str, str | dict[str, str]],
+) -> None:
     request = KVCacheTruncateRequest(
         model="test",
         messages=[{"role": "user", "content": "hi"}],
-        chat_template="{{ messages }}",
+        **template_fields,
     )
 
     with pytest.raises(ValueError, match="chat_template cannot be supplied"):
@@ -272,7 +307,16 @@ def test_kv_cache_truncate_chat_template_respects_runtime_policy():
     ensure_request_chat_template_allowed(request, allow_request_chat_template=True)
 
 
-def test_resource_governor_rejects_request_chat_template_by_default():
+@pytest.mark.parametrize(
+    "template_fields",
+    [
+        pytest.param({"chat_template": "{{ messages }}"}, id="field"),
+        pytest.param({"chat_template_kwargs": {"chat_template": "custom-template"}}, id="kwargs"),
+    ],
+)
+def test_resource_governor_rejects_request_chat_template_by_default(
+    template_fields: dict[str, str | dict[str, str]],
+) -> None:
     governor = ResourceGovernor(
         resource_governor_queue=None,
         tokenizer=None,
@@ -281,13 +325,14 @@ def test_resource_governor_rejects_request_chat_template_by_default():
     request = KVCacheTruncateRequest(
         model="test",
         messages=[{"role": "user", "content": "hi"}],
-        chat_template="{{ messages }}",
+        **template_fields,
     )
 
     response = asyncio.run(governor._truncate_kv_cache(request))
 
     assert response.status_code == 400
     assert json.loads(response.body)["error"]
+    assert "chat_template cannot be supplied" in json.loads(response.body)["error"]
 
 
 def test_completion_logprobs_assignment_revalidates():
@@ -523,6 +568,20 @@ def test_thinking_budget_logits_processor_continues_end_sequence_on_stale_view()
     assert torch.equal(_run(processor, stale), torch.zeros(1, 1, 8))
 
 
+def test_llm_prepare_sampling_params_attaches_thinking_budget() -> None:
+    class Tokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return {"<think>": [1], "</think>": [2]}[text]
+
+    llm = _TestLLM(reasoning_parser="qwen3")
+    llm._tokenizer = Tokenizer()
+    llm._hf_model_config = None
+    llm._generation_config = None
+    llm._generation_config_explicit_values = {}
+    params = llm._prepare_sampling_params(SamplingParams(thinking_token_budget=4, end_id=2))
+    assert isinstance(params.logits_processor, ThinkingBudgetLogitsProcessor)
+
+
 def test_add_thinking_budget_logits_processor_uses_reasoning_parser_tokens():
     class FakeTokenizer:
         def encode(self, text, add_special_tokens=False):
@@ -625,11 +684,12 @@ class _WordTokenizer:
 
 
 def _prepare_sampling_params(
-    sampling_params: SamplingParams, tokenizer, generation_config=None
+    sampling_params: SamplingParams, tokenizer, generation_config=None, config_eos_token_id=None
 ) -> SamplingParams:
     llm = _TestLLM()
     llm._tokenizer = tokenizer
     llm._hf_model_config = None
+    llm._config_eos_token_id = config_eos_token_id
     llm._generation_config = generation_config
     llm._generation_config_explicit_values = {}
     return llm._prepare_sampling_params(sampling_params)
@@ -691,3 +751,174 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
     else:
         assert sampling_params.end_id == -1
         assert sampling_params.stop_token_ids is None
+
+
+def test_reused_sampling_params_refresh_model_eos_and_keep_user_stops() -> None:
+    """Reusing a prepared request must neither retain old EOS ids nor hide explicit stops."""
+    params = _prepare_sampling_params(
+        SamplingParams(stop_token_ids=[42]), _WordTokenizer(), SimpleNamespace(eos_token_id=[0, 9])
+    )
+    assert params._model_eos_stop_token_ids == {9}
+    params = _prepare_sampling_params(params, None)
+    assert params.end_id == 0 and params.stop_token_ids == [42, 9]
+    pending = pickle.loads(pickle.dumps(params))
+    params = _prepare_sampling_params(
+        pending, _tokenizer_with_eos(2), SimpleNamespace(eos_token_id=[2, 8])
+    )
+    assert pending.end_id == 0
+    assert pending._get_stop_reasons_and_words() == [(42, [42]), (9, [9])]
+    assert params.end_id == params.pad_id == 2
+    assert params.stop_token_ids == [42, 8]
+    assert params._model_eos_stop_token_ids == {8}
+
+    params.stop_token_ids = [8]
+    params.pad_id = 17
+    assert not params._model_eos_stop_token_ids
+    params._setup(_WordTokenizer(), None, SimpleNamespace(eos_token_id=[0, 8, 9]))
+    assert params.stop_token_ids == [8, 9]
+    assert params._model_eos_stop_token_ids == {9}
+    assert params.pad_id == 17
+
+    params.end_id = -1
+    params = _prepare_sampling_params(
+        params, _WordTokenizer(), SimpleNamespace(eos_token_id=[0, 9])
+    )
+    assert params.end_id == -1
+    assert params.stop_token_ids == [8]
+    assert not params._model_eos_stop_token_ids
+
+
+def test_reused_sampling_params_keep_explicit_pad_equal_to_model_default() -> None:
+    """An explicit pad remains user-owned even when it equals the first tokenizer's EOS."""
+    params = _prepare_sampling_params(SamplingParams(pad_id=0), _WordTokenizer())
+    params = _prepare_sampling_params(params, _tokenizer_with_eos(2))
+    assert params.end_id == 2 and params.pad_id == 0
+
+
+def _tokenizer_with_eos(eos_token_id: Optional[int]) -> _WordTokenizer:
+    tokenizer = _WordTokenizer()
+    tokenizer.eos_token_id = eos_token_id
+    return tokenizer
+
+
+@pytest.mark.parametrize(
+    "tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids",
+    [
+        (2, 200006, None, 2, None),
+        (None, 200006, None, 200006, None),
+        (None, [7, 7, 8, 9], None, 7, [8, 9]),
+        (None, 7, [9, 10], None, [9, 10]),
+        (None, None, None, None, None),
+    ],
+    ids=[
+        "tokenizer_first",
+        "config",
+        "list_without_a_repeated_end_id",
+        "generation_config_instead",
+        "none",
+    ],
+)
+def test_prepare_sampling_params_resolves_the_end_of_generation(
+    tokenizer_eos, config_eos, generation_eos, end_id, stop_token_ids
+):
+    """Without an EOS in the tokenizer, config.json names it, unless generation_config does.
+
+    Multi-part chat formats may have no single terminator: the tokenizer then declares no EOS,
+    and a checkpoint without generation_config.json names it only in config.json. A list's first
+    entry becomes end_id, the others stop tokens; Hugging Face reads the model config only for a
+    checkpoint without generation_config.json.
+    """
+    generation_config = (
+        None if generation_eos is None else SimpleNamespace(eos_token_id=generation_eos)
+    )
+    params = _prepare_sampling_params(
+        SamplingParams(), _tokenizer_with_eos(tokenizer_eos), generation_config, config_eos
+    )
+    assert params.end_id == end_id
+    assert params.pad_id == end_id
+    assert params.stop_token_ids == stop_token_ids
+
+
+@pytest.mark.parametrize(
+    "config_eos, generation_config, expected",
+    [
+        ([7, 8, 9, 9], None, [8, 42, 9]),
+        (None, SimpleNamespace(eos_token_id=[9, 42, 10]), [8, 42, 9, 10]),
+    ],
+    ids=["config", "generation_config"],
+)
+def test_prepare_sampling_params_appends_eos_ids_to_a_copy_of_the_requests_stop_tokens(
+    config_eos, generation_config, expected
+):
+    """The request's stop tokens stay first, and the list the request passed is not changed."""
+    request_stop_token_ids = [8, 42]
+    params = _prepare_sampling_params(
+        SamplingParams(stop_token_ids=request_stop_token_ids),
+        _tokenizer_with_eos(None),
+        generation_config,
+        config_eos,
+    )
+    assert params.stop_token_ids == expected
+    assert params._get_stop_words()[-len(expected) :] == [[i] for i in expected]
+    assert request_stop_token_ids == [8, 42]
+
+
+@pytest.mark.parametrize(
+    "generation_config, ignore_eos, warned",
+    [(None, False, True), (SimpleNamespace(eos_token_id=[9]), False, False), (None, True, False)],
+    ids=["nothing_ends_generation", "generation_config_stop_tokens", "ignore_eos"],
+)
+def test_prepare_sampling_params_warns_only_when_nothing_ends_generation(
+    monkeypatch, generation_config, ignore_eos, warned
+):
+    import tensorrt_llm.sampling_params as sampling_params_module
+
+    keys = []
+    monkeypatch.setattr(
+        sampling_params_module.logger, "warning_once", lambda *msg, key: keys.append(key)
+    )
+    _prepare_sampling_params(
+        SamplingParams(ignore_eos=ignore_eos), _tokenizer_with_eos(None), generation_config
+    )
+    assert keys == (["sampling_params_no_eos"] if warned else [])
+
+
+def test_prepare_sampling_params_explicit_end_id_is_not_overridden():
+    params = _prepare_sampling_params(SamplingParams(end_id=42), _tokenizer_with_eos(2), None, 7)
+    assert params.end_id == 42
+
+
+@pytest.mark.parametrize(
+    "config, hf_model_config, expected",
+    [
+        ({"eos_token_id": 7, "text_config": {"eos_token_id": 8}}, None, 7),
+        ({"text_config": {"eos_token_id": [200006, 200010]}}, None, [200006, 200010]),
+        ({"eos_token_id": [5, 300000, 6], "vocab_size": 1000}, None, [5, 6]),
+        ({"eos_token_id": 300000, "vocab_size": 1000}, None, None),
+        ({"eos_token_id": 5, "llm_config": {"vocab_size": 4}}, None, None),
+        ({"eos_token_id": 5, "vocab_size": 1000}, SimpleNamespace(vocab_size=4), None),
+        ({"model_type": "llama", "vocab_size": 128256}, LlamaConfig(), None),
+        ({"eos_token_id": True}, None, None),
+    ],
+    ids=[
+        "top_level_before_text_config",
+        "text_config_list",
+        "list_inside_the_vocabulary",
+        "id_outside_the_vocabulary",
+        "llm_config_vocabulary",
+        "loaded_config_vocabulary",
+        "class_default_not_taken",
+        "not_an_id",
+    ],
+)
+def test_read_config_eos_token_id(tmp_path, config, hf_model_config, expected):
+    """The EOS config.json names, read from the file, within the vocabulary."""
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert _read_config_eos_token_id(tmp_path, hf_model_config) == expected
+
+
+def test_read_config_eos_token_id_without_a_config_file(tmp_path):
+    assert _read_config_eos_token_id(tmp_path, None) is None
+    assert _read_config_eos_token_id(None, None) is None
+    (tmp_path / "config.json").write_text("{not json")
+    assert _read_config_eos_token_id(tmp_path, None) is None

@@ -12,10 +12,15 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.fp4_mla.cache_layout import Fp4MlaCacheLayout
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        KVCacheManagerV2 as _LayoutBase,
+    )
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+else:
+    _LayoutBase = object
 
 
-class Fp4MlaLayoutHooks:
+class Fp4MlaLayoutHooks(_LayoutBase):
     """Forwards the layout hooks of a V2 manager to its FP4 MLA cache layout.
 
     A manager that stores an MLA latent cache as NVFP4 holds an

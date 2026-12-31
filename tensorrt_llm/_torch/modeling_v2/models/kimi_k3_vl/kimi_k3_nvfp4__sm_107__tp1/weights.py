@@ -24,18 +24,23 @@ import os
 import threading
 import weakref
 from contextlib import ExitStack
+from functools import partial
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
-from safetensors import safe_open
 from torch import nn
 
+from tensorrt_llm._torch.mmap_utils import SafetensorsPreader, release_file_page_cache
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import CUTEDSL_GROUPED_GEMM_NVFP4_ID
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
 from ..common.parallel import TensorParallelMode
 from ..common.weight_io import run_concurrently, text_model_weights
+from ..common.weights import K3CuteDslNvfp4WeightsSpec
 from ..ops.gemm.sm107_linear import Bf16Linear, Fp8BlockScaleLinear, shard_range
+
+moe_weights_spec = partial(K3CuteDslNvfp4WeightsSpec, sm=107, impl_id=CUTEDSL_GROUPED_GEMM_NVFP4_ID)
 
 _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
     ".self_attn.mixer.k_b_proj_trans",
@@ -926,21 +931,13 @@ class KimiK3DefaultTextWeights:
                         split_file_jobs.append((job, files))
 
             def drop_file_pages(file_name: str):
-                path = os.path.join(ckpt_dir, file_name)
-                try:
-                    fd = os.open(path, os.O_RDONLY)
-                    try:
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    pass
+                release_file_page_cache([os.path.join(ckpt_dir, file_name)])
 
             def load_expert_file(file_name: str, jobs: list):
                 if device.type == "cuda":
                     torch.cuda.set_device(device)
                 path = os.path.join(ckpt_dir, file_name)
-                with safe_open(path, framework="pt", device="cpu") as fh:
+                with SafetensorsPreader(path) as fh:
                     # A job lands here only when every key it needs -- optional
                     # ones included, see the grouping above -- is in this file,
                     # so presence in this file is the whole question.
@@ -958,7 +955,7 @@ class KimiK3DefaultTextWeights:
                                 else None
                             ),
                         )
-                # Handle closed -> pages unmapped -> the drop takes effect.
+                # Read with pread, not mapped: the drop takes effect at once.
                 drop_file_pages(file_name)
 
             def load_split_file_expert(job, files):
@@ -967,9 +964,7 @@ class KimiK3DefaultTextWeights:
                 with ExitStack() as stack:
                     handles = {
                         file_name: stack.enter_context(
-                            safe_open(
-                                os.path.join(ckpt_dir, file_name), framework="pt", device="cpu"
-                            )
+                            SafetensorsPreader(os.path.join(ckpt_dir, file_name))
                         )
                         for file_name in files
                     }

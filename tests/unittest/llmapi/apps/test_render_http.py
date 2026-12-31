@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 
 from tensorrt_llm.serve.render import (
     RENDERED_REQUEST_SCHEMA_VERSION,
@@ -68,7 +69,7 @@ def client(tokenizer):
 
 class TestStandaloneApp:
     def test_serves_exactly_the_render_routes_health_and_server_info(self, client) -> None:
-        paths = {route.path for route in client.app.routes}
+        paths = {route.path for route in client.app.routes if isinstance(route, Route)}
 
         assert "/v1/chat/completions/render" in paths
         assert "/v1/completions/render" in paths
@@ -171,6 +172,13 @@ class TestStandaloneApp:
 
         assert response.status_code == 400
         assert "Multimodal" in response.json()["message"]
+
+    def test_completion_render_refuses_prompt_embeds(self, client: TestClient) -> None:
+        body = {"model": "m", "prompt": "hello world"}
+        assert client.post("/v1/completions/render", json=body).status_code == 200
+        response = client.post("/v1/completions/render", json={**body, "prompt_embeds": "AAAA"})
+        assert response.status_code == 400
+        assert "prompt_embeds" in response.text
 
     def test_a_named_tool_choice_stays_in_the_echoed_request(self, client) -> None:
         body = {
@@ -356,7 +364,7 @@ class TestEmbeddedMounting:
 
         mounted = mount_render_endpoints(app, server)
 
-        paths = {route.path for route in app.routes}
+        paths = {route.path for route in app.routes if isinstance(route, Route)}
         assert mounted is enabled
         assert ("/v1/chat/completions/render" in paths) is enabled
         assert ("/v1/completions/render" in paths) is enabled
@@ -366,7 +374,7 @@ class TestEmbeddedMounting:
         app = FastAPI()
 
         assert mount_render_endpoints(app, server, enabled=True) is True
-        paths = {route.path for route in app.routes}
+        paths = {route.path for route in app.routes if isinstance(route, Route)}
         assert "/v1/chat/completions/render" in paths
         # Executing ids uses the worker's existing token-in routes; only the two render
         # routes are added (FastAPI's own docs routes are not ours).

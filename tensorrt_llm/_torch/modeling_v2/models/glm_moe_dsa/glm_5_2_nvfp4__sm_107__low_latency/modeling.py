@@ -31,6 +31,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSABackendF
 from tensorrt_llm._torch.distributed import AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.modules.swiglu import swiglu
@@ -42,6 +43,7 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.kernel_inputs import (
 from tensorrt_llm._torch.speculative import MTPEagleWorker, SpecMetadata, get_num_extra_kv_tokens
 from tensorrt_llm._torch.utils import EventType
 
+from . import _three_kernel_moe as _three_kernel
 from . import native_ops
 from . import weights as _weights
 from ._dsa import forward_generation_sparse_attn
@@ -130,6 +132,7 @@ _SUPPORTED_TP = (4, 8, 16)
 _LOGITS_EXCHANGE_BYTES = 16 << 20
 
 
+@PrefillCudaGraph.supported()
 class PrefillTarget:
     """Forwards that carry context rows: the decoder stack the context server runs."""
 
@@ -202,6 +205,7 @@ class _DraftState:
     half_done: torch.cuda.Event
 
 
+@PrefillCudaGraph.supported()
 class DecodeTarget:
     """Generation kernels selected from the actual row count and TP mapping.
 
@@ -322,6 +326,9 @@ class DecodeTarget:
             self._full_context = FullContextIndexer(self, core._decode_context_capacity, device)
         if self.mapping.tp_size == 8:
             self._prepare_tp8_rows(device)
+        self._three = None
+        if _three_kernel.enabled() and self.mapping.tp_size == _three_kernel.RANKS:
+            self._three = _three_kernel.ThreeKernelMoe(self.mapping, device)
         self._megakernel = GlmMegakernel.create(self)
 
     def _prepare_tp8_rows(self, device: torch.device) -> None:
@@ -1498,6 +1505,10 @@ class DecodeTarget:
         mlp = layer.mlp
         backend = getattr(mlp.experts, "backend", mlp.experts)
         rows = hidden_states.shape[0]
+        if self._three is not None and rows <= _three_kernel.ROWS and quantized is None:
+            state = self._three.layer_state(layer)
+            if state is not None:
+                return self._three(state, hidden_states, residual, layer.next_layer_layernorm)
 
         if quantized is None:
             self._quant_fork.record()
@@ -1756,6 +1767,8 @@ class ModelingV2Glm52Nvfp4Sm107LowLatency(
     # that module, which the steps with context requests run (PrefillTarget).
     moe_impls_honored = frozenset({"trtllm.trtllm_gen.fused_moe.nvfp4"})
     draft_moe_impls_honored = frozenset()
+    #: The step targets ``_select_target`` hands the steps to.
+    step_targets = (PrefillTarget, DecodeTarget)
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:

@@ -31,37 +31,68 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, T
 from cutlass._mlir.dialects import llvm
 
 from ..quant_def import CombineFormat
+from .live_rows import live_rows_at
 from .constants import Nvfp4E2M1RcpLimit
 from .dsl_helpers import mark_alignment
-from .ptx_helpers import nanosleep
+from .ptx_helpers import nanosleep, stg_v8_b32
 
 
 # ---------------------------------------------------------------------------
 # fp4 (e2m1) -> fp32 register decode.
 #
 # Blackwell has no e2m1->f32 upconvert: the framework's ``term.load().to(f32)``
-# lowers to an ALU subnormal-normalization path (~60% DRAM SOL). Both helpers
-# below force a table-driven decode instead; ``e2m1_reg`` (N e2m1 codes, N % 8
-# == 0) is read as packed b32 words and N fp32 values are written into
-# ``fp32_reg`` in code order. The 16 e2m1 values are exact in fp32, so the two
-# decoders are bit-for-bit identical (cross-check the optimal one against the
-# cvt one over all 16 codes).
+# lowers to an ALU subnormal-normalization path (~60% DRAM SOL). The helpers
+# below force table- or instruction-driven decode instead; ``e2m1_reg`` (N e2m1
+# codes, N % 8 == 0) is read as packed b32 words and N fp32 values are written
+# into ``fp32_reg`` in code order. The 16 e2m1 values are exact in fp32, so all
+# three decoders are bit-for-bit identical (cross-check against the cvt path
+# over all 16 codes).
 # ---------------------------------------------------------------------------
 
 
 @cute.jit
-def cvt_e2m1_to_fp32_cvt_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -> None:
-    """Decode via the e2m1->f16 HW cvt (``cvt.rn.f16x2.e2m1x2``) then widen f16->f32.
+def cvt_e2m1_words_to_fp32_bf16_ptx(
+    src_words: cute.Tensor, fp32_reg: cute.Tensor, word_offset: int, num_words: int
+) -> None:
+    """SM103+ native ``cvt.rn.bf16x2.e2m1x2`` + shift-to-fp32 (bitwise exact, 12 ops / 8 elems)."""
+    dst_words = cute.recast_tensor(fp32_reg, Int32)
+    for w in cutlass.range_constexpr(num_words):
+        res = llvm.inline_asm(
+            llvm.StructType.get_literal([T.i32()] * 8),
+            [src_words[word_offset + w].ir_value()],
+            "{\n"
+            "  .reg .b8  b0, b1, b2, b3;\n"
+            "  .reg .b32 p0, p1, p2, p3;\n"
+            "  mov.b32 {b0, b1, b2, b3}, $8;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p0, b0;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p1, b1;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p2, b2;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p3, b3;\n"
+            "  shl.b32 $0, p0, 16;\n"
+            "  and.b32 $1, p0, 0xFFFF0000;\n"
+            "  shl.b32 $2, p1, 16;\n"
+            "  and.b32 $3, p1, 0xFFFF0000;\n"
+            "  shl.b32 $4, p2, 16;\n"
+            "  and.b32 $5, p2, 0xFFFF0000;\n"
+            "  shl.b32 $6, p3, 16;\n"
+            "  and.b32 $7, p3, 0xFFFF0000;\n"
+            "}",
+            "=r,=r,=r,=r,=r,=r,=r,=r,r",
+            has_side_effects=False,
+        )
+        for i in cutlass.range_constexpr(8):
+            dst_words[w * 8 + i] = Int32(llvm.extractvalue(T.i32(), res, [i]))
 
-    Safe baseline: the per-pair ``cvt`` instruction is itself a two-op hardware sequence, so
-    the e2m1->f16 step already avoids ALU normalization; f16->f32 is one cheap
-    ``cvt.f32.f16`` per element.
-    """
-    src_words = cute.recast_tensor(e2m1_reg, Int32)  # (N,) e2m1 -> (N/8,) b32
-    for w in cutlass.range_constexpr(cute.size(src_words)):
+
+@cute.jit
+def cvt_e2m1_words_to_fp32_cvt_ptx(
+    src_words: cute.Tensor, fp32_reg: cute.Tensor, word_offset: int, num_words: int
+) -> None:
+    """SM100+ ``cvt.rn.f16x2.e2m1x2`` + ``cvt.f32.f16`` decode from packed b32 words."""
+    for w in cutlass.range_constexpr(num_words):
         res = llvm.inline_asm(
             llvm.StructType.get_literal([T.f32()] * 8),
-            [src_words[w].ir_value()],
+            [src_words[word_offset + w].ir_value()],
             "{\n"
             "  .reg .b8  b0, b1, b2, b3;\n"
             "  .reg .b32 p0, p1, p2, p3;\n"
@@ -89,6 +120,18 @@ def cvt_e2m1_to_fp32_cvt_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -> No
         )
         for i in cutlass.range_constexpr(8):
             fp32_reg[w * 8 + i] = Float32(llvm.extractvalue(T.f32(), res, [i]))
+
+
+@cute.jit
+def cvt_e2m1_to_fp32_cvt_ptx(e2m1_reg: cute.Tensor, fp32_reg: cute.Tensor) -> None:
+    """Decode via the e2m1->f16 HW cvt (``cvt.rn.f16x2.e2m1x2``) then widen f16->f32.
+
+    Safe baseline: the per-pair ``cvt`` instruction is itself a two-op hardware sequence, so
+    the e2m1->f16 step already avoids ALU normalization; f16->f32 is one cheap
+    ``cvt.f32.f16`` per element.
+    """
+    src_words = cute.recast_tensor(e2m1_reg, Int32)  # (N,) e2m1 -> (N/8,) b32
+    cvt_e2m1_words_to_fp32_cvt_ptx(src_words, fp32_reg, 0, cute.size(src_words))
 
 
 @cute.jit
@@ -327,11 +370,13 @@ class TopkReduce:
         self.num_topk = int(num_topk)
         self.num_experts = None if num_experts is None else int(num_experts)
         self.combine_format = combine_format
-        # ``sm_arch=None`` means "Blackwell or newer", the greenfield default.
-        # SM90 has no packed f32x2 math, so the Hopper MegaMoE kernel passes its
-        # arch explicitly and gets the scalar form of _fma/_fmul below.
+        # ``sm_arch=None`` means "Blackwell or newer" without SM103+ specialization.
+        # SM90 passes its arch explicitly for scalar _fma/_fmul; Blackwell MegaMoE
+        # passes ``sm_100`` / ``sm_103`` so SM103+ enables the fast ``cvt.rn.bf16x2.e2m1x2``
+        # plain-FP4 path (SM100 stays on the generic path, which matched or beat it on GB200).
         self.sm_arch = sm_arch
         self.use_scalar_math = False
+        self._use_bf16_e2m1_cvt = False
         if sm_arch is not None:
             arch_code = sm_arch.removeprefix("sm_")
             if arch_code[-1:] in ("a", "f"):
@@ -342,6 +387,7 @@ class TopkReduce:
             if arch_number < 90:
                 raise ValueError(f"sm_arch must target SM90 or newer, got {sm_arch!r}.")
             self.use_scalar_math = arch_number < 100
+            self._use_bf16_e2m1_cvt = arch_number >= 103
             if self.use_scalar_math and combine_format.name != "bf16":
                 raise ValueError(
                     f"sm_arch={sm_arch!r} only supports BF16 combine, got {combine_format.name!r}."
@@ -501,6 +547,11 @@ class TopkReduce:
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk) global expert ids
         local_rank: Optional[Int32] = None,
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, added after the top-k terms
+        # With shared_term: the address of the forward's live-row word and the launch's rows; the shared term is added
+        # to the live rows of those only (helpers/live_rows.py), as the shared expert computed them. None: every row.
+        shared_live_word: Optional[Int64] = None,
+        shared_rows: Optional[Int32] = None,
+        use_pdl: cutlass.Constexpr[bool] = False,
     ):
         """Launch the reduce.
 
@@ -549,11 +600,17 @@ class TopkReduce:
             if cutlass.const_expr(self.internode is not None):
                 raise ValueError("shared_term is not supported by the internode reduce.")
             shared_term = shared_term_view(shared_term, self.hidden)
+        if cutlass.const_expr((shared_live_word is None) != (shared_rows is None)):
+            raise ValueError("shared_live_word and shared_rows come together.")
+        if cutlass.const_expr(shared_live_word is not None and shared_term is None):
+            raise ValueError("shared_live_word bounds the shared term: it needs shared_term.")
 
         if cutlass.const_expr(self.ll_encoded):
             if cutlass.const_expr(topk_indices is None):
                 raise ValueError("The polled bf16 reduce needs topk_indices to skip dropped slots.")
-            self._reduce_bf16_ll(combine_quant, topk_score, reduced_output, topk_indices, shared_term).launch(
+            self._reduce_bf16_ll(
+                combine_quant, topk_score, reduced_output, topk_indices, shared_term, shared_live_word, shared_rows
+            ).launch(
                 grid=grid, block=block, stream=stream, use_pdl=True
             )
             return
@@ -590,6 +647,9 @@ class TopkReduce:
                 )
 
         launch_kwargs = dict(grid=grid, block=block, stream=stream)
+        pdl_enabled: cutlass.Constexpr[bool] = bool(use_pdl) and (not self.use_scalar_math)
+        if cutlass.const_expr(pdl_enabled):
+            launch_kwargs["use_pdl"] = True
         if cutlass.const_expr(self.min_blocks_per_mp is not None):
             launch_kwargs["min_blocks_per_mp"] = self.min_blocks_per_mp
             # With a launch bound and no explicit carveout the DSL queries the
@@ -599,12 +659,30 @@ class TopkReduce:
             launch_kwargs["preferred_smem_carveout"] = 0
         if cutlass.const_expr(self.persistent):
             self._reduce_persistent(
-                combine_quant, sf, topk_score, reduced_output, counters, num_tokens_dev, topk_indices, shared_term
+                combine_quant,
+                sf,
+                topk_score,
+                reduced_output,
+                counters,
+                num_tokens_dev,
+                topk_indices,
+                shared_term,
+                shared_live_word,
+                shared_rows,
+                pdl_enabled,
             ).launch(**launch_kwargs)
         else:
-            self._reduce_static(combine_quant, sf, topk_score, reduced_output, topk_indices, shared_term).launch(
-                **launch_kwargs
-            )
+            self._reduce_static(
+                combine_quant,
+                sf,
+                topk_score,
+                reduced_output,
+                topk_indices,
+                shared_term,
+                shared_live_word,
+                shared_rows,
+                pdl_enabled,
+            ).launch(**launch_kwargs)
 
     # -- kernels --------------------------------------------------------------
 
@@ -617,10 +695,18 @@ class TopkReduce:
         reduced_output: cute.Tensor,         # (token, hidden)
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk)
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, or None
+        shared_live_word: Optional[Int64] = None,
+        shared_rows: Optional[Int32] = None,
+        use_pdl: cutlass.Constexpr[bool] = False,
     ):
         """One thread per (token, hidden_tile) worker; the grid carries the
         token count. This is the default path."""
         worker_idx = cute.arch.block_idx()[0] * Int32(self._threads) + cute.arch.thread_idx()[0]
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_wait()
+        shared_bound = None
+        if cutlass.const_expr(shared_live_word is not None):
+            shared_bound = live_rows_at(shared_live_word, shared_rows)
         self._reduce_cell(
             worker_idx,
             combine_quant,
@@ -631,7 +717,11 @@ class TopkReduce:
             self.require_predicate,
             topk_indices,
             shared_term,
+            shared_bound,
+            launch_dependents_before_store=use_pdl,
         )
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
     # -- persistent scheduler (opt in) ----------------------------------------
@@ -717,6 +807,8 @@ class TopkReduce:
         reduced_output: cute.Tensor,
         topk_indices: cute.Tensor,
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, or None
+        shared_live_word: Optional[Int64] = None,
+        shared_rows: Optional[Int32] = None,
     ):
         """The bf16 ``_reduce_cell`` over the self-validating plane: poll, reduce, zero.
 
@@ -851,9 +943,17 @@ class TopkReduce:
             if cutlass.const_expr(shared_term is not None):
                 # The shared output carries no self-validating encoding: wait for the producer grid, then add it.
                 cute.arch.griddepcontrol_wait()
-                add_shared_term(
-                    acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread), hidden_per_thread
-                )
+                if cutlass.const_expr(shared_live_word is None):
+                    add_shared_term(
+                        acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
+                        hidden_per_thread,
+                    )
+                elif token_idx < live_rows_at(shared_live_word, shared_rows):
+                    # Rows past the bound hold no shared output of this launch.
+                    add_shared_term(
+                        acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
+                        hidden_per_thread,
+                    )
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
             out.store(acc.load().to(out_dtype))
@@ -884,6 +984,9 @@ class TopkReduce:
         num_tokens_dev: cute.Tensor,  # int32 x1: valid token count
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk)
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, or None
+        shared_live_word: Optional[Int64] = None,
+        shared_rows: Optional[Int32] = None,
+        use_pdl: cutlass.Constexpr[bool] = False,
     ):
         """Fixed-grid form of the three ``_reduce_*`` kernels above.
         """
@@ -895,7 +998,13 @@ class TopkReduce:
         warp = tid // Int32(lanes)
         bid = cute.arch.block_idx()[0]
 
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         num_tokens = max(Int32(0), min(Int32(reduced_output.shape[0]), num_tokens_dev[0]))
+        shared_bound = None
+        if cutlass.const_expr(shared_live_word is not None):
+            shared_bound = live_rows_at(shared_live_word, shared_rows)
 
         num_units = (num_tokens * Int32(hidden_tiles) + Int32(lanes - 1)) // Int32(lanes)
 
@@ -936,6 +1045,7 @@ class TopkReduce:
                 True,
                 topk_indices,
                 shared_term=shared_term,
+                shared_bound=shared_bound,
             )
 
             if need_fetch:
@@ -947,6 +1057,8 @@ class TopkReduce:
                 res_lo = res_lo + Int32(1)
             else:
                 unit = num_units  # seed unit was this warp's only unit
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
     @cute.jit
@@ -961,6 +1073,8 @@ class TopkReduce:
         needs_guard: cutlass.Constexpr[bool] = True,
         topk_indices: Optional[cute.Tensor] = None,
         shared_term: Optional[cute.Tensor] = None,
+        shared_bound: Optional[Int32] = None,
+        launch_dependents_before_store: cutlass.Constexpr[bool] = False,
     ):
         """One ``(token, hidden_tile)`` cell, format-dispatched at compile time.
 
@@ -970,7 +1084,8 @@ class TopkReduce:
 
         ``needs_guard=False`` elides the bounds check entirely, which is what
         the static path wants when ``hidden_tiles`` is a whole number of CTAs.
-        ``shared_term`` adds one more unweighted BF16 term after the top-k fold.
+        ``shared_term`` adds one more unweighted BF16 term after the top-k fold, to the rows below
+        ``shared_bound`` only when that is given.
         """
         hidden_per_thread = self.hidden_per_thread
         hidden_tiles = self.hidden_tiles
@@ -1001,14 +1116,38 @@ class TopkReduce:
                 for k in cutlass.range_constexpr(num_topk):
                     score_reg[k] = score_dtype(1)
 
+            use_ballot: cutlass.Constexpr[bool] = (
+                (topk_indices is not None) and (hidden_tiles % 32 == 0) and (num_topk <= 31)
+            )
+            valid_mask = Int32(-1)
+            if cutlass.const_expr(use_ballot):
+                lane_idx = cute.arch.lane_idx()
+                lane_valid = cutlass.Boolean(False)
+                if lane_idx < Int32(num_topk):
+                    idx_val = topk_indices[token_idx, lane_idx]
+                    if cutlass.const_expr(topk_indices.element_type is cutlass.Int32):
+                        lane_valid = cutlass.Uint32(idx_val) < cutlass.Uint32(self.num_experts)
+                    else:
+                        lane_valid = cutlass.Uint64(idx_val) < cutlass.Uint64(self.num_experts)
+                valid_mask = Int32(cute.arch.vote_ballot_sync(lane_valid))
+
             acc = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
 
             # One load per (thread, topk) term, at most 128 bits, on every arch.
             # Stores may tile to two 128-bit stores when the bf16 result is wider than
-            # the quantized input (e4m3 / e2m1 at 16 elems); that is the layout
-            # the kernel always had.
+            # the quantized input (e4m3 / e2m1 at 16 elems) unless 32 B aligned on SM100+.
             load_bits = min(128, hidden_per_thread * fmt.act_dtype.width)
             store_bits = min(128, hidden_per_thread * out_dtype.width)
+            use_fast_fp4_plain: cutlass.Constexpr[bool] = (
+                fmt.is_quantized
+                and (fmt.act_dtype is cutlass.Float4E2M1FN)
+                and (topk_score is None)
+                and (out_dtype is cutlass.BFloat16)
+                and (not self.use_scalar_math)
+                and self._use_bf16_e2m1_cvt
+                and (hidden_per_thread in (16, 32))
+                and (os.environ.get("MEGA_F4CVT_USE_MANUAL", "0") != "1")
+            )
 
             if cutlass.const_expr(not fmt.is_quantized):
                 load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=load_bits)
@@ -1027,7 +1166,16 @@ class TopkReduce:
                 # budget decision, steerable only via min_blocks_per_mp.
                 for k in cutlass.range_constexpr(0, num_topk, 1):
                     term = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
-                    if cutlass.const_expr(topk_indices is not None):
+                    if cutlass.const_expr(use_ballot):
+                        valid_route = ((valid_mask >> Int32(k)) & Int32(1)) != Int32(0)
+                        term.fill(0)
+                        if valid_route:
+                            cute.copy(
+                                load_atom,
+                                mark_alignment(codes[k, None], hidden_per_thread * cutlass.BFloat16.width // 8),
+                                term,
+                            )
+                    elif cutlass.const_expr(topk_indices is not None):
                         expert = topk_indices[token_idx, Int32(k)]
                         valid_route = (expert >= 0) & (expert < self.num_experts)
                         term.fill(0)
@@ -1069,6 +1217,71 @@ class TopkReduce:
                             else:
                                 # +0 seed: a -0.0 first term yields +0.0 (main's semantics).
                                 acc[i], acc[i + 1] = self._fma(value_pair, score, (Float32(0.0), Float32(0.0)))
+            elif cutlass.const_expr(use_fast_fp4_plain):
+                # Depth-aware direct combine_sf indexing + streaming loads to preserve full
+                # 8-blocks/SM occupancy without register spill, paired with SM103 native E2M1 decode.
+                n_sub: cutlass.Constexpr[int] = hidden_per_thread // 16
+                words_per_k: cutlass.Constexpr[int] = hidden_per_thread // 8
+                scale_regs = cute.make_rmem_tensor((num_topk * n_sub,), cutlass.BFloat16)
+                if cutlass.const_expr(prefetch):
+                    for s_blk in cutlass.range_constexpr(n_sub):
+                        sf_blk_idx = hidden_tile_idx * Int32(n_sub) + Int32(s_blk)
+                        for k in cutlass.range_constexpr(num_topk):
+                            if cutlass.const_expr(cute.depth(combine_sf.layout) >= 2):
+                                scale_regs[k * n_sub + s_blk] = combine_sf[token_idx, Int32(k), (Int32(0), sf_blk_idx)]
+                            else:
+                                scale_regs[k * n_sub + s_blk] = combine_sf[token_idx, Int32(k), sf_blk_idx]
+
+                load_atom = cute.make_copy_atom(
+                    cute.nvgpu.CopyUniversalOp(), cutlass.Float4E2M1FN, num_bits_per_copy=load_bits
+                )
+                for k in cutlass.range_constexpr(num_topk):
+                    term = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float4E2M1FN)
+                    valid_k = cutlass.Boolean(True)
+                    if cutlass.const_expr(topk_indices is not None):
+                        if cutlass.const_expr(use_ballot):
+                            valid_k = ((valid_mask >> Int32(k)) & Int32(1)) != Int32(0)
+                        else:
+                            expert = topk_indices[token_idx, Int32(k)]
+                            valid_k = (expert >= 0) & (expert < self.num_experts)
+                        cute.recast_tensor(term, Int32).fill(0)
+                        if valid_k:
+                            cute.copy(
+                                load_atom,
+                                mark_alignment(codes[k, None], hidden_per_thread * cutlass.Float4E2M1FN.width // 8),
+                                term,
+                            )
+                    else:
+                        cute.copy(
+                            load_atom,
+                            mark_alignment(codes[k, None], hidden_per_thread * cutlass.Float4E2M1FN.width // 8),
+                            term,
+                        )
+                    term_words = cute.recast_tensor(term, Int32)
+                    value = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
+                    cvt_e2m1_words_to_fp32_bf16_ptx(term_words, value, 0, words_per_k)
+                    for s_blk in cutlass.range_constexpr(n_sub):
+                        if cutlass.const_expr(not prefetch):
+                            sf_blk_idx = hidden_tile_idx * Int32(n_sub) + Int32(s_blk)
+                            if cutlass.const_expr(cute.depth(combine_sf.layout) >= 2):
+                                scale_regs[k * n_sub + s_blk] = combine_sf[token_idx, Int32(k), (Int32(0), sf_blk_idx)]
+                            else:
+                                scale_regs[k * n_sub + s_blk] = combine_sf[token_idx, Int32(k), sf_blk_idx]
+                        scale = Float32(scale_regs[k * n_sub + s_blk]) * Float32(Nvfp4E2M1RcpLimit)
+                        if cutlass.const_expr(topk_indices is not None):
+                            if not valid_k:
+                                scale = Float32(0.0)
+                        base_i: cutlass.Constexpr[int] = s_blk * 16
+                        for i in cutlass.range_constexpr(0, 16, 2):
+                            deq0, deq1 = self._fmul((value[base_i + i], value[base_i + i + 1]), scale)
+                            if cutlass.const_expr(k != 0):
+                                acc[base_i + i], acc[base_i + i + 1] = cute.arch.add_packed_f32x2(
+                                    (acc[base_i + i], acc[base_i + i + 1]), (deq0, deq1)
+                                )
+                            else:
+                                acc[base_i + i], acc[base_i + i + 1] = cute.arch.add_packed_f32x2(
+                                    (deq0, deq1), (Float32(0.0), Float32(0.0))
+                                )
             else:
                 sf = cute.zipped_divide(combine_sf[token_idx, None, None], (num_topk, hidden_per_thread))[
                     (None, None), (0, hidden_tile_idx)
@@ -1083,7 +1296,14 @@ class TopkReduce:
                 load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), act_dtype, num_bits_per_copy=load_bits)
                 for k in cutlass.range_constexpr(0, num_topk, 1):
                     term = cute.make_rmem_tensor((hidden_per_thread,), act_dtype)
-                    if cutlass.const_expr(topk_indices is not None):
+                    if cutlass.const_expr(use_ballot):
+                        valid_route = ((valid_mask >> Int32(k)) & Int32(1)) != Int32(0)
+                        cute.recast_tensor(term, Int32).fill(0)
+                        if valid_route:
+                            cute.copy(
+                                load_atom, mark_alignment(codes[k, None], hidden_per_thread * act_dtype.width // 8), term
+                            )
+                    elif cutlass.const_expr(topk_indices is not None):
                         expert = topk_indices[token_idx, Int32(k)]
                         valid_route = (expert >= 0) & (expert < self.num_experts)
                         # Packed FP4 has no scalar DSL conversion; clear its bits.
@@ -1129,17 +1349,48 @@ class TopkReduce:
                             acc[i], acc[i + 1] = self._fma(dequant_pair, score, (Float32(0.0), Float32(0.0)))
 
             if cutlass.const_expr(shared_term is not None):
-                add_shared_term(
-                    acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread), hidden_per_thread
-                )
+                if cutlass.const_expr(shared_bound is None):
+                    add_shared_term(
+                        acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
+                        hidden_per_thread,
+                    )
+                elif token_idx < shared_bound:
+                    add_shared_term(
+                        acc, load_shared_term(shared_term, token_idx, hidden_tile_idx, hidden_per_thread),
+                        hidden_per_thread,
+                    )
 
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
             out.store(acc.load().to(out_dtype))
-            cute.copy(
-                cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=store_bits),
-                out,
-                mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
-            )
+            if cutlass.const_expr(launch_dependents_before_store):
+                cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(
+                (not self.use_scalar_math)
+                and (hidden_per_thread * out_dtype.width % 256 == 0)
+                and (dst.iterator.max_alignment >= REDUCE_OPERAND_ALIGN_BYTES)
+            ):
+                out_i32 = cute.recast_tensor(out, cutlass.Int32)
+                dst_base = dst.iterator.toint()
+                n_v8: cutlass.Constexpr[int] = (hidden_per_thread * out_dtype.width) // 256
+                for s_blk in cutlass.range_constexpr(n_v8):
+                    o_off: cutlass.Constexpr[int] = s_blk * 8
+                    stg_v8_b32(
+                        dst_base + Int64(s_blk * 32),
+                        out_i32[o_off + 0],
+                        out_i32[o_off + 1],
+                        out_i32[o_off + 2],
+                        out_i32[o_off + 3],
+                        out_i32[o_off + 4],
+                        out_i32[o_off + 5],
+                        out_i32[o_off + 6],
+                        out_i32[o_off + 7],
+                    )
+            else:
+                cute.copy(
+                    cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), out_dtype, num_bits_per_copy=store_bits),
+                    out,
+                    mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
+                )
 
     @cute.jit
     def run_device(

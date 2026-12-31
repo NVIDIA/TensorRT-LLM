@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Switches of the MiniMax-M3.1 DEP generation target (each target keeps its own copy: targets share only the
-catalog). The MegaMoE local arm, whose MoE identity the target then requires, is read with the MegaMoE backend's own
-rule (``engagement.megamoe_local_requested``), not with these switches.
+"""Switches of the MiniMax-M3.1 DEP generation target. The local MegaMoE runner uses
+`local_plan.megamoe_local_requested` and its own kernel switches.
 
 Every item is on by default; ``TRTLLM_M31_DISABLE_<ID>=1`` turns item ``<ID>`` off and restores the path it replaced
 (``SWITCHES`` lists each id and what it restores). The environment is read once, at import, so every rank and every
@@ -27,13 +26,10 @@ _UNSET = frozenset(("", "0", "false", "off", "no"))
 #: The target's items: id -> what ``TRTLLM_M31_DISABLE_<id>=1`` restores.
 SWITCHES: Dict[str, str] = {
     # Step-loop hooks (modeling.dep_runtime_hooks).
-    "DEP_HOOKS": "the built-in model's step-loop hooks (no target hooks at all)",
+    "DEP_HOOKS": "the built-in model's step-loop hooks (only the drafter pool's sizing / resize fixes stay on)",
     "DEP_STEP_HOOKS": "the engine's step loop: no step-loop group (ordering, timing and input path)",
     "DEP_STEP_INPUTS": "the engine's per-copy step inputs (no packed input path)",
-    "DEP_DEFER_REUSE_COMMIT": "the KV-reuse commit of a finished receive before the step's forward",
     "HOSTTAIL": "the engine's host tail: no speculative input packing or side-stream sampler copy",
-    "SKIP_ACCEPTED_UPLOAD": "the upload of the accepted-draft counts",
-    "BATCH_CHANGED_ONLY": "the drafter batch-map copy on every step",
     "HOST_D2H_SIDE": "the sampler's host copy on the execution stream",
     "SMALL_H2D": "the speculative sampler's small host-to-device copies one by one",
     "PHILOX_PACK": "the Philox seed / offset uploads outside the input pack",
@@ -52,17 +48,16 @@ SWITCHES: Dict[str, str] = {
     "DEP_MSA_POLICY": "the stock MSA metadata path (block-table copies, pool views, block-id tables)",
     "DEP_KERNEL_HOOKS": "the kernel hooks: the engine's MXFP8 GEMM tactics and the full sampler tail",
     "TAIL_BOOKKEEP": "the sampler tail's bookkeeping launches",
-    "DEP_FIX_HOOKS": "the MSA cache and drafter pool without the target's fixes",
+    "DEP_FIX_HOOKS": (
+        "the drafter pool's per-step reserve without the guard page (the pool sizing / resize fixes stay on)"
+    ),
     "DEP_TACTIC_PIN": "each attention-DP rank's own tuned GEMM tactic (no cross-rank merge)",
-    "DEP_TACTIC_BUNDLE": "a tuning run without the FlashInfer MXFP8 tactics in the autotuner cache",
-    "DEP_DISAGG_DRAFT_KV": "an empty drafter window at the start of a disaggregated request",
+    "DEP_TACTIC_BUNDLE": "no bundled tactic pins, and a tuning run without the FlashInfer MXFP8 tactics in its cache",
     # Model items (modeling and the item modules).
     "DEP_DSPARK_GLUE": "the in-tree DSpark drafter glue (ops/dspark/dspark_glue_install installs nothing)",
     "DEP_GEMM_PROVIDER": "the small-M decode MXFP8 GEMMs on FlashInfer's pinned tactic",
     "DEP_GEMM_CUBLASLT": "the small-M decode MXFP8 GEMMs on split-K 2 / the pinned tactic instead of cuBLASLt",
     "DEP_GUMBEL_DRAFT": "the in-tree DSpark ancestral block sampler",
-    "DEP_IDX_PDL": "the index-K producer's trigger at exit and no reader prefetch before its wait",
-    "DEP_IDXK_PRODUCER_NVFP4": "the FP8 index-K sink and its NVFP4 pack on NVFP4 index-K layers",
     "DEP_LC2": "the in-tree Triton sparse decode attention",
     "DEP_LC2_PAD_SKIP": "LC2 reading KV for CUDA-graph padding rows",
     "DEP_LC2_PDL": "the LC2 split launches without PDL",
@@ -83,10 +78,8 @@ SWITCHES: Dict[str, str] = {
     "DEP_SHARED_GU_MXFP8": "the shared expert's gate_up quantizing its activation itself",
     "DEP_SHARED_DOWN_MXFP8": "the shared expert's down quantizing its activation itself",
     "DEP_SHARED_PIN": "the engine's tactic choice for the shared expert's GEMMs",
-    "DEP_TAIL": "the MoE's own top-k reduce and the stock shared-expert add and boundary norm",
-    "DEP_TAIL_NORM": "the top-k reduce folded into the shared-expert add only (form (a)), never into the norm",
     "MEGAMOE_PAD_MASK": "CUDA-graph padding rows routed to experts like real tokens",
-    "MEGAMOE_LOCAL": "the MegaMoE backend without its local arm (read with the backend's rule, engagement.py)",
+    "MEGAMOE_LOCAL": "the standard MegaMoE runner (see local_plan.megamoe_local_requested)",
     "NATIVE_WIDEN_ADD": "the stock widening add of the draft logits and the Markov bias",
     "NORM_L2PF": "the boundary norm without the next qkv_proj weight prefetch",
     "SOFTMAX_MC": "FlashInfer's softmax in the spec sampler",
@@ -159,11 +152,7 @@ def m31_disabled(item_id: str) -> bool:
 _ENABLE_PREFIX = "TRTLLM_M31_ENABLE_"
 
 # Opt-in id -> what TRTLLM_M31_ENABLE_<id>=1 turns on.
-OPT_INS: Dict[str, str] = {
-    "SLOT_IDS_CHANGED": (
-        "the spec sampler's slot-id table uploaded only when it changes (RuntimeHooks spec_slot_ids_changed_only)"
-    ),
-}
+OPT_INS: Dict[str, str] = {}
 
 
 def _read_enabled() -> FrozenSet[str]:

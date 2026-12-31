@@ -94,25 +94,31 @@ MODES = {"plain": None, "records": 7, "replay": 3, "sequential": 9}
 
 def build_manager(mode: str, max_batch_size: int = 8, num_layers: int = 1):
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     num_spec = MODES[mode]
     spec = MTPDecodingConfig(max_draft_len=num_spec) if num_spec else None
+    mamba_mask = [True] * num_layers + [False]
+    attn_mask = [False] * num_layers + [True]
     mgr = KimiK3HybridCacheManager(
-        mamba_d_state=HEAD_DIM,
-        mamba_d_conv=4,
-        mamba_num_heads=HEADS,
-        mamba_n_groups=HEADS,
-        mamba_head_dim=HEAD_DIM,
-        mamba_num_layers=num_layers,
-        mamba_layer_mask=[True] * num_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=HEAD_DIM,
+            conv_kernel=4,
+            num_heads=HEADS,
+            n_groups=HEADS,
+            head_dim=HEAD_DIM,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=64 * max_batch_size, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -121,14 +127,16 @@ def build_manager(mode: str, max_batch_size: int = 8, num_layers: int = 1):
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=spec,
-        layer_mask=[False] * num_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_replay_num_spec=num_spec if mode in ("records", "replay") else None,
         kda_draft_records=mode == "records",
     )
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     cache = mgr.mamba_layer_cache(0)
-    has_replay = bool(getattr(cache, "has_kda_replay_caches", False))
+    has_replay = cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     expected = {
         "plain": (False, False),
         "records": (True, True),
@@ -362,8 +370,10 @@ def committed_window_follows(mgr, slots: list, what: str) -> None:
     """With replay caches, the committed conv window (columns 0..2 of ``kda_conv_q/k/v``) at each request's replay
     slot equals the live conv pool's q / k / v sections at its state slot, bit for bit: what ``commit_conv_window``
     keeps after a prefill or plain decode. Without the caches there is nothing to check."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     cache = mgr.mamba_layer_cache(0)
-    if not bool(getattr(cache, "has_kda_replay_caches", False)):
+    if cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
         return
     rows = torch.tensor(slots, dtype=torch.long, device="cuda")
     replay_rows = torch.tensor(replay_slots_of(mgr, slots), dtype=torch.long, device="cuda")

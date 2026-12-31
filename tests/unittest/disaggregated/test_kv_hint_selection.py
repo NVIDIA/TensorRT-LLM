@@ -162,7 +162,12 @@ def test_candidates_do_not_expose_mutable_input_or_result_state() -> None:
     wire["actions"][0]["payload"].clear()
     decoded = candidate.snapshot().envelope()
     decoded.actions[0].payload.clear()
-    decoded.__pydantic_extra__["producer_metadata"]["trace"].clear()
+    assert decoded.__pydantic_extra__ is not None
+    metadata = decoded.__pydantic_extra__["producer_metadata"]
+    assert isinstance(metadata, dict)
+    trace = metadata["trace"]
+    assert isinstance(trace, list)
+    trace.clear()
 
     assert candidate.families == frozenset({"store"})
     assert candidate.snapshot().envelope().model_dump() == expected

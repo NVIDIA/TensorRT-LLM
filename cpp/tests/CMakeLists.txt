@@ -49,7 +49,7 @@ if(TRTLLM_BUILD_CPP_TEST_BUNDLE)
 endif()
 
 add_custom_target(google-tests)
-foreach(owner common runtime executor batch-manager kernel)
+foreach(owner common runtime executor batch-manager kernel thop)
   add_custom_target(${owner}-tests)
 endforeach()
 
@@ -78,9 +78,25 @@ function(tllm_assert_test_is_component_local target)
   endforeach()
 endfunction()
 
+function(tllm_discover_gtest test_name labels timeout)
+  set(test_properties ENVIRONMENT "CUDA_MODULE_LOADING=LAZY")
+  if(timeout)
+    list(APPEND test_properties TIMEOUT "${timeout}")
+  endif()
+  gtest_discover_tests(
+    ${test_name}
+    ${ARGN}
+    ${test_working_directory}
+    DISCOVERY_MODE
+    PRE_TEST
+    DISCOVERY_TIMEOUT
+    30
+    PROPERTIES LABELS "${labels}" ${test_properties})
+endfunction()
+
 function(add_tllm_gtest test_name)
   set(options FULL_STACK NO_GTEST_MAIN NO_PRETTY_VALUES)
-  set(one_value_args TIMEOUT OWNER TEST_PREFIX)
+  set(one_value_args TIMEOUT OWNER TEST_PREFIX TEST_FILTER)
   set(multi_value_args SOURCES LINK_LIBRARIES LABELS)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "${options}" "${one_value_args}"
                         "${multi_value_args}")
@@ -126,26 +142,18 @@ function(add_tllm_gtest test_name)
   target_compile_definitions(${test_name}
                              PRIVATE TOP_LEVEL_DIR="${TOP_LEVEL_DIR}")
 
-  set(test_properties ENVIRONMENT "CUDA_MODULE_LOADING=LAZY")
-  if(ARG_TIMEOUT)
-    list(APPEND test_properties TIMEOUT "${ARG_TIMEOUT}")
-  endif()
   set(discovery_args)
+  if(ARG_TEST_FILTER)
+    list(APPEND discovery_args TEST_FILTER "${ARG_TEST_FILTER}")
+  endif()
   if(NOT "${ARG_TEST_PREFIX}" STREQUAL "")
     list(APPEND discovery_args TEST_PREFIX "${ARG_TEST_PREFIX}")
   endif()
   if(ARG_NO_PRETTY_VALUES)
     list(APPEND discovery_args NO_PRETTY_VALUES)
   endif()
-  gtest_discover_tests(
-    ${test_name}
-    ${discovery_args}
-    ${test_working_directory}
-    DISCOVERY_MODE
-    PRE_TEST
-    DISCOVERY_TIMEOUT
-    30
-    PROPERTIES LABELS "${ARG_LABELS}" ${test_properties})
+  tllm_discover_gtest(${test_name} "${ARG_LABELS}" "${ARG_TIMEOUT}"
+                      ${discovery_args})
 
   add_dependencies(google-tests ${test_name})
   if(ARG_OWNER)
@@ -208,6 +216,13 @@ function(add_tllm_test_directory_group directory)
   string(REPLACE "/" "-" group "${group}")
   set(group_target "cpp-tests-${group}")
   add_custom_target(${group_target})
+  get_property(
+    shared_targets
+    DIRECTORY "${directory}"
+    PROPERTY TLLM_SHARED_TEST_TARGETS)
+  if(shared_targets)
+    add_dependencies(${group_target} ${shared_targets})
+  endif()
   get_property(
     targets
     DIRECTORY "${directory}"

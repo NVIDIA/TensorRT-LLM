@@ -36,7 +36,6 @@ import torch
 PRE = "model.language_model."
 H = 4096
 V = 154880
-L = 45
 TP = 4
 KDA_HEADS, KDA_D = 64, 128
 KDA_HL = KDA_HEADS // TP
@@ -160,7 +159,7 @@ def param_specs(cfg, lay: Layout) -> dict[str, tuple[tuple[int, ...], torch.dtyp
         )
 
     _, ne, il, _ = lay.experts()
-    for i in range(L):
+    for i in range(cfg.num_hidden_layers):
         n = f"l{i}"
         for w in ("attn", "ffn"):
             p[f"{n}_hc_{w}_fn"] = ((HC_MIX, 4 * H), bf)
@@ -260,6 +259,7 @@ def load(core, weights) -> None:
     cfg = core.cfg
     lay: Layout = core.layout
     r = lay.rank
+    num_layers = cfg.num_hidden_layers  # the MTP layer is stored right after the last one
     w = core.w
     rd = _Reader(weights)
     filled: set[str] = set()
@@ -349,7 +349,7 @@ def load(core, weights) -> None:
 
     e0, ne, il, f0 = lay.experts()
     sliced = il != MOE_I  # (tensor parallel: features [f0, f0 + il) of every expert)
-    for i in range(L):
+    for i in range(num_layers):
         n, p = f"l{i}", f"{PRE}layers.{i}."
         for wname in ("attn", "ffn"):
             put(f"{n}_hc_{wname}_fn", rd(p + f"hc_{wname}_fn"))
@@ -438,7 +438,7 @@ def load(core, weights) -> None:
             torch.cuda.empty_cache()
 
     if lay.mtp:
-        n, p = "mtp", f"{PRE}layers.{L}."
+        n, p = "mtp", f"{PRE}layers.{num_layers}."
         put(f"{n}_enorm", rd(p + "enorm.weight"))
         put(f"{n}_hnorm", rd(p + "hnorm.weight"))
         put(f"{n}_eh_proj", rd(p + "eh_proj.weight"))
@@ -476,11 +476,11 @@ def load(core, weights) -> None:
     for k in leftover:
         if k.startswith("model.visual.") or "lm_head" in k:
             predicted.add(k)
-        elif f"{PRE}layers.{L}." in k and not lay.mtp:
+        elif f"{PRE}layers.{num_layers}." in k and not lay.mtp:
             predicted.add(k)
         elif ".mlp.experts." in k:
             e = int(k.split(".mlp.experts.")[1].split(".")[0])
-            a, cnt, _, _ = lay.experts(mtp=f"{PRE}layers.{L}." in k)
+            a, cnt, _, _ = lay.experts(mtp=f"{PRE}layers.{num_layers}." in k)
             if not a <= e < a + cnt:
                 predicted.add(k)
     assert leftover == predicted, sorted(leftover - predicted)[:16]

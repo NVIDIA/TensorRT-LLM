@@ -147,6 +147,20 @@ def _mean_lpips(model: LPIPSModel, generated: torch.Tensor, reference: torch.Ten
 def _score_video_strict(
     model: LPIPSModel, generated_path: pathlib.Path, reference_path: pathlib.Path, device: str
 ) -> float:
+    def score_frame(frame: np.ndarray, baseline: np.ndarray) -> float:
+        pair = [_video_frames_to_tensor([value], device) for value in (frame, baseline)]
+        return _mean_lpips(model, *pair)
+
+    return score_paired_video_frames(generated_path, reference_path, score_frame, "LPIPS")
+
+
+def score_paired_video_frames(
+    generated_path: pathlib.Path,
+    reference_path: pathlib.Path,
+    score_frame: Callable[[np.ndarray, np.ndarray], float],
+    metric_name: str,
+) -> float:
+    """Average RGB uint8 frame scores with strict pairing and bounded memory."""
     import cv2
 
     generated = cv2.VideoCapture(str(generated_path))
@@ -178,14 +192,17 @@ def _score_video_strict(
                 )
             if not has_generated:
                 break
-            pair = [
-                _video_frames_to_tensor([cv2.cvtColor(value, cv2.COLOR_BGR2RGB)], device)
-                for value in (frame, baseline)
-            ]
-            _validate_paired_video_shapes(*pair)
-            score = _mean_lpips(model, *pair)
+            if frame.shape != baseline.shape:
+                raise ValueError(
+                    f"Generated and reference video frames must have the same shape: "
+                    f"{frame.shape} vs {baseline.shape}"
+                )
+            score = score_frame(
+                cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+                cv2.cvtColor(baseline, cv2.COLOR_BGR2RGB),
+            )
             if not math.isfinite(score):
-                raise ValueError(f"Non-finite LPIPS score: {score}")
+                raise ValueError(f"Non-finite {metric_name} score: {score}")
             total += score
             count += 1
         if not count:

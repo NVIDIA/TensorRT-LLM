@@ -24,12 +24,43 @@ _TEST_GROUP_DIRS = {
 }
 
 
-@pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
-                         indirect=True)
-@pytest.mark.parametrize("test_group", [
-    "batch_manager", "common", "executor", "executor_bounce", "kernels",
-    "runtime", "thop"
-])
+# The test-list validator reads literal pairs to check pytest IDs.
+@pytest.mark.parametrize(
+    "test_group,build_google_tests",
+    [
+        ("batch_manager", "80"),
+        ("batch_manager", "86"),
+        ("batch_manager", "89"),
+        ("batch_manager", "90"),
+        ("common", "80"),
+        ("common", "86"),
+        ("common", "89"),
+        ("common", "90"),
+        ("executor", "80"),
+        ("executor", "86"),
+        ("executor", "89"),
+        ("executor", "90"),
+        ("executor_bounce", "80"),
+        ("executor_bounce", "86"),
+        ("executor_bounce", "89"),
+        ("executor_bounce", "90"),
+        ("kernels", "80"),
+        ("kernels", "86"),
+        ("kernels", "89"),
+        ("kernels", "90"),
+        ("runtime", "80"),
+        ("runtime", "86"),
+        ("runtime", "89"),
+        ("runtime", "90"),
+        ("thop", "80"),
+        ("thop", "86"),
+        ("thop", "89"),
+        ("thop", "90"),
+        ("kvcm_v1", "80"),
+        ("kvcm_v1_fabric", "103"),
+    ],
+    indirect=["build_google_tests"],
+)
 def test_unit_tests(build_google_tests, test_group, build_dir, request):
 
     if test_group in ("batch_manager", "runtime"):
@@ -52,6 +83,7 @@ def test_unit_tests(build_google_tests, test_group, build_dir, request):
     ctest_command = [
         "ctest",
         "--output-on-failure",
+        "--no-tests=error",
         "--test-dir",
         f"{build_dir}/tests/unit_tests/{test_group_dir}",
         "--output-junit",
@@ -63,6 +95,11 @@ def test_unit_tests(build_google_tests, test_group, build_dir, request):
         parallel = int(parallel_override)
 
     cpp_env = {**_os.environ}
+    if test_group == "executor":
+        # Match test_multi_gpu.py: force TCP on loopback for Mooncake local unit tests so
+        # RDMA HCAs without GPUDirect peermem do not fail CUDA memory registration.
+        cpp_env.setdefault("MC_FORCE_TCP", "1")
+        cpp_env.setdefault("TLLM_MOONCAKE_IP_ADDR", "127.0.0.1")
 
     _cpp.parallel_run_ctest(ctest_command,
                             cwd=build_dir,
@@ -117,6 +154,23 @@ def test_haloq_planner_unit_tests(build_haloq_planner_tests: None,
     _cpp.run_command(
         [
             f"{build_dir}/tests/unit_tests/kernels/moe/moeRebalanceHaloQTest",
+            f"--gtest_output=xml:{build_dir}/{xml_name}",
+        ],
+        cwd=build_dir,
+        env={**_os.environ},
+        timeout=600,
+    )
+
+
+def test_modeling_v2_moe_routing_padding_unit_tests(
+        build_modeling_v2_moe_routing_padding_tests: None,
+        build_dir: _pl.Path) -> None:
+
+    xml_name = "results-unit-tests-modeling_v2_moe_routing_padding.xml"
+
+    _cpp.run_command(
+        [
+            f"{build_dir}/tests/unit_tests/kernels/moe/modelingV2MoeRoutingPaddingTest",
             f"--gtest_output=xml:{build_dir}/{xml_name}",
         ],
         cwd=build_dir,

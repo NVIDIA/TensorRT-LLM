@@ -1095,6 +1095,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
+        self.mid_drain_opt = bool(impl_desc.get("mid_drain_opt", False))
         self.fc2_use_bulk = impl_desc["fc2_use_bulk"]
         # fc1/fc2 done flags published with red.async.release (default) instead of the blocking red.release (see flag_batch).
         self.epi_async_release = impl_desc.get("epi_async_release", True)
@@ -1139,6 +1140,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.fc2_output_is_local = not self.communication_enabled or self.token_back_push_data
         self.fc2_use_tma = self.fc2_use_bulk and self.fc2_output_is_local
         self.fc2_use_ublk = self.fc2_use_bulk and not self.fc2_output_is_local
+        self.fc2_wait_read = (not self.publish_fc2_done) and self.fc2_use_bulk
         if self.fc2_output_ring_blocks > 0 and not (self.token_back_push_data and self.fc2_use_tma):
             # Only there is a row of the FC2 output a row of a ring slot: every other store addresses the pool
             # row of its token, for the caller's output or for the metadata of the token it pushes.
@@ -1231,8 +1233,10 @@ class SwapABGatedActEpilogue(KernelComponent):
 
     def _init_shared_expert(self) -> None:
         """The shared expert's gate/up tiles emit MXFP8 through the routed FC1 epilogue path."""
-        if self.quant_kind is not QuantKind.nvfp4 or self.combine_format.is_quantized:
-            raise ValueError("The fused shared expert requires NVFP4 tiles and a bf16 combine.")
+        if self.quant_kind is not QuantKind.nvfp4:
+            raise ValueError("The fused shared expert requires NVFP4 tiles.")
+        if self.combine_format.name not in ("bf16", "16e2m1xbf16"):
+            raise ValueError("The fused shared expert requires bf16 or 16e2m1xbf16 combine.")
         if self.reduce_topk_in_kernel:
             raise ValueError("The fused shared expert requires the separate top-k reduction.")
         if self.act_scale_scratch_enabled:
@@ -1253,6 +1257,10 @@ class SwapABGatedActEpilogue(KernelComponent):
         if amax_slot_count * 4 > stage_bytes:
             raise ValueError("The shared paired amax exchange does not fit one staging stage.")
         self.shared_fc1_staging_bytes = self.subtile_cnt * stage_bytes
+        # Only routed partials cross ranks. TopkReduce reads the local shared term as BF16.
+        self.shared_fc2_overrides = (
+            {"combine_format": CombineFormat.parse("bf16")} if self.combine_format.is_quantized else None
+        )
         # Attributes a SwapABFc1Epilogue reads from its base, set for the shared expert's tiles.
         self.shared_fc1_overrides = {
             "quant_kind": shared_kind,
@@ -1555,10 +1563,11 @@ class SwapABGatedActEpilogue(KernelComponent):
                 no_scale_args,
                 overrides=self.shared_fc1_overrides,
             )
+            shared_local_stg = self.fc2_use_tma or self.combine_format.is_quantized
             shared_fc2_epi = SwapABFc2Epilogue(
                 self,
                 tidx,
-                None if self.fc2_use_tma else fc2_smem_tensor,
+                None if shared_local_stg else fc2_smem_tensor,
                 None,
                 None,
                 shared_args["output"],
@@ -1567,7 +1576,8 @@ class SwapABGatedActEpilogue(KernelComponent):
                 None,
                 None,
                 no_scale_args,
-                local_stg=self.fc2_use_tma,
+                local_stg=shared_local_stg,
+                overrides=self.shared_fc2_overrides,
             )
 
         acc_consumer_state = pipeline.make_pipeline_state(
@@ -1703,7 +1713,16 @@ class SwapABGatedActEpilogue(KernelComponent):
                 work_tile_info = sched_consumer.consume_work()
 
             # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-            cute.arch.cp_async_bulk_wait_group(0)
+            if cutlass.const_expr(self.fc2_wait_read):
+                needs_global_wait = cur_was_linear1 or (
+                    cur_was_shared and prev_work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear1)
+                )
+                if needs_global_wait:
+                    cute.arch.cp_async_bulk_wait_group(0)
+                else:
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+            else:
+                cute.arch.cp_async_bulk_wait_group(0)
             # _fence_rel_gpu()
             wait_only_named_barrier.arrive_and_wait()
 
@@ -1724,6 +1743,9 @@ class SwapABGatedActEpilogue(KernelComponent):
                 flag_tracker = fc2_epi.signal_fc2_done(prev_work_tile_info, work_tile_info, flag_tracker)
         # Tail flush
         flag_tracker.fire()
+        if cutlass.const_expr(self.fc2_wait_read):
+            cute.arch.cp_async_bulk_wait_group(0)
+            wait_only_named_barrier.arrive_and_wait()
 
 
 class _ImmutableAfterInit:
@@ -2563,8 +2585,11 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         optional_epi_args: GatedActEpilogueArgs,
         relay_landing: Optional[cute.Tensor] = None,
         local_stg: bool = False,
+        overrides: Optional[dict] = None,
     ):
         self.base = base
+        for name, value in (overrides or {}).items():
+            setattr(self, name, value)
         self.relay_landing = relay_landing
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
         self.warp_idx = self.tidx // 32
@@ -2581,21 +2606,21 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             # A local output without a TMA descriptor of its own: plain stores.
             self.smem_tensor = None
             self.process_pipeline = make_fc2_stg_process_pipeline(
-                combine_format=base.combine_format,
+                combine_format=self.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
             )
         elif cutlass.const_expr(base.fc2_use_tma):
             self.smem_tensor = smem_tensor
             self.process_pipeline = make_fc2_tma_process_pipeline(
-                combine_format=base.combine_format,
+                combine_format=self.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
             )
         elif cutlass.const_expr(base.fc2_use_ublk):
             self.smem_tensor = smem_tensor
             self.process_pipeline = make_fc2_ublk_process_pipeline(
-                combine_format=base.combine_format,
+                combine_format=self.combine_format,
                 cta_token_tile_size=base.cta_tile_n,
                 cta_hidden_tile_size=base.cta_tile_m,
             )
@@ -2603,13 +2628,13 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             self.smem_tensor = None
             if cutlass.const_expr(base.reduce_topk_in_epilogue):
                 self.process_pipeline = make_fc2_redg_process_pipeline(
-                    combine_format=base.combine_format,
+                    combine_format=self.combine_format,
                     cta_token_tile_size=base.cta_tile_n,
                     cta_hidden_tile_size=base.cta_tile_m,
                 )
             else:
                 self.process_pipeline = make_fc2_stg_process_pipeline(
-                    combine_format=base.combine_format,
+                    combine_format=self.combine_format,
                     cta_token_tile_size=base.cta_tile_n,
                     cta_hidden_tile_size=base.cta_tile_m,
                 )
@@ -2717,9 +2742,10 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         else:
             alpha_val = None
         acc_ready = False
-        if not work_tile_info.peek_ready:
-            acc_ready = True
-            acc_pipeline.consumer_wait(acc_consumer_state)
+        if cutlass.const_expr(not self.base.mid_drain_opt):
+            if not work_tile_info.peek_ready:
+                acc_ready = True
+                acc_pipeline.consumer_wait(acc_consumer_state)
         fc2_output_router = self._make_output_router(work_tile_info)
         # (cta_tile_m, cta_tile_n) -> (epi_tile_m, epi_tile_n, iters)
         tmem_acc_tensor_tiled_by_epi_tile = cute.flat_divide(

@@ -3,7 +3,7 @@
 """Kimi K3.1 MNNVL Lamport all-reduce whose input the producer pushes (SM100 / SM103 / SM107).
 
 Users in the family: the push
-epilogue of :mod:`...kimi_k31_pro_mxfp4__sm_103__tep.kernels.comm.bf16_ar_push_gemm` (the o_proj GEMM), the ops in
+epilogue of :mod:`...kernels.comm.bf16_ar_push_gemm` (the o_proj GEMM), the ops in
 ``ops/comm`` and the attention-residual mix's ``lamport_finish`` mode (which imports this module as ``_lam``).
 
 The engine's MNNVL all-reduce (``trtllm::mnnvl_fusion_allreduce``, ``mnnvlAllreduceKernels.cu``)
@@ -11,7 +11,7 @@ starts by copying every rank's BF16 input row slices into Lamport buffers: in th
 each token row goes to slot ``(t // W, rank)`` of the scatter stage of its owner ``t % W``, in the
 one-shot kernel to slot ``(t, rank)`` of every rank's buffer (multicast). This module splits
 that copy off: a producer stores its output straight into those slots (the push epilogue of
-:mod:`...kimi_k31_pro_mxfp4__sm_103__tep.kernels.comm.bf16_ar_push_gemm`), and
+:mod:`...kernels.comm.bf16_ar_push_gemm`), and
 :class:`LamportFinishKernel` runs the rest of the all-reduce on the same workspace:
 
 * two-shot: the owner of token ``t`` polls its ``W`` slots until no 32-bit word holds the

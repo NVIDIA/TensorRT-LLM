@@ -127,6 +127,7 @@ def _fake_meta():
         greedy_graphs=True,
         shard_temperature_only_graphs=True,
         _sampling_scan_cache=None,
+        _logprob_state=[None, None],
     )
 
 
@@ -265,6 +266,8 @@ def _populate_meta(mode, draft_len=1):
         greedy_graphs=True,
         shard_temperature_only_graphs=True,
         _sampling_scan_cache=None,
+        _logprob_state=[None, None],
+        request_logprob_divisors=None,
         max_num_requests=4,
         max_draft_len=draft_len,
         max_total_draft_tokens=draft_len,
@@ -287,6 +290,7 @@ def _populate_meta(mode, draft_len=1):
         # Not under test.
         prepare_rejection_sampling_buffers=lambda: None,
         prepare_penalty_buffers=lambda: None,
+        prepare_logprob_buffers=lambda: None,
         prepare_logit_edit_buffers=lambda: None,
         logit_edit_state=None,
         prepare_watermark_buffers=lambda: None,
@@ -299,6 +303,7 @@ def _populate_meta(mode, draft_len=1):
         "_scan_one_model_sampling",
         "_sampling_params_buffers_need_update",
         "invalidate_sampling_params_cache",
+        "_populate_logprob_params",
     ):
         setattr(
             meta, name, (lambda fn: lambda *a, **k: fn(meta, *a, **k))(getattr(SpecMetadata, name))

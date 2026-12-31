@@ -225,12 +225,12 @@ def test_cute_dsl_fmha_context_forward(
         pytest.param(4, 2, id="gqa"),
     ],
 )
-@pytest.mark.parametrize("v_block_size", [0, 1])
+@pytest.mark.parametrize("v_scale_granularity", ["per_tensor", "per_channel"])
 def test_cute_dsl_fmha_blockscaled_forward(
     batch_size: int,
     seq_len_q: int,
     seq_len_kv: int,
-    v_block_size: int,
+    v_scale_granularity: str,
     is_causal: bool,
     qk_sf_vec: int,
     qk_cutlass_dtype_name: str,
@@ -287,10 +287,12 @@ def test_cute_dsl_fmha_blockscaled_forward(
         * 0.5
     )
 
-    # Exercise both V modes: one tensor scale (0) and an (H, D) scale tensor (1).
+    # Exercise both V modes: one tensor scale and an (H, D) scale tensor per channel.
     q_q, q_sf, scale_q = _quantize_blockscaled_one(q_bf16, qk_sf_vec)
     k_q, k_sf, scale_k = _quantize_blockscaled_one(k_bf16, qk_sf_vec)
-    v_q, scale_v, scale_v_channels = _quantize_fp8(v_bf16, per_head_channel=v_block_size == 1)
+    v_q, scale_v, scale_v_channels = _quantize_fp8(
+        v_bf16, per_head_channel=v_scale_granularity == "per_channel"
+    )
     qk_cutlass_dtype = getattr(cutlass, qk_cutlass_dtype_name)
 
     out = torch.empty(
@@ -459,13 +461,7 @@ def test_cute_dsl_static_fp8_qkv_forward() -> None:
         num_heads=num_heads,
         head_dim=head_dim,
         dtype=torch.bfloat16,
-        quant_attention_config=QuantAttentionConfig(
-            qk_dtype="fp8",
-            v_dtype="fp8",
-            q_block_size=0,
-            k_block_size=0,
-            v_block_size=0,
-        ),
+        quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
     )
 
     torch.manual_seed(321)

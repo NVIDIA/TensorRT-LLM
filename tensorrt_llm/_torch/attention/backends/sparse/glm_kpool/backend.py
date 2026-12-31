@@ -135,6 +135,8 @@ class _GlmKpoolCacheState:
 class GlmKpoolSparseAttention(TrtllmAttention):
     """NoPE k-pool MLA backend selected by SparseParams(algorithm="glm_kpool")."""
 
+    sparse_params: GlmKpoolSparseParams
+
     Metadata = TrtllmAttentionMetadata
 
     #: FlashMLA tiles the top-k axis in blocks of 64 (``B_TOPK``); index rows

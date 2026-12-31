@@ -42,6 +42,7 @@ from transformers.configuration_utils import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe.routing import (
+    BaseMoeRoutingMethod,
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
@@ -207,6 +208,29 @@ def _build_mapping_from_config(config: ConfigSpec, world_size: int) -> Mapping:
     return mapping
 
 
+class Mistral5FlashRoutingMethod(BaseMoeRoutingMethod):
+    """Select experts on bias-corrected logits and weight them with unbiased sigmoid scores."""
+
+    def __init__(self, top_k: int, bias: torch.Tensor, scale: float) -> None:
+        super().__init__()
+        self.top_k = top_k
+        self.register_buffer("bias", bias, persistent=False)
+        self.scale = scale
+
+    @property
+    def requires_separated_routing(self) -> bool:
+        return True
+
+    def apply(
+        self, router_logits: torch.Tensor, input_ids: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the selected expert IDs and normalized, scaled routing weights."""
+        from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import routing_weights
+
+        weights, ids = routing_weights(router_logits.float(), self.bias, self.top_k, self.scale)
+        return ids, weights
+
+
 def _create_routing_method(
     routing_method_cls,
     top_k: int,
@@ -223,7 +247,7 @@ def _create_routing_method(
     if routing_method_cls in (RenormalizeNaiveMoeRoutingMethod, Llama4RenormalizeMoeRoutingMethod):
         return routing_method_cls(top_k=top_k)
 
-    if routing_method_cls is DeepSeekV3MoeRoutingMethod:
+    if issubclass(routing_method_cls, DeepSeekV3MoeRoutingMethod):
         n_group, topk_group = resolve_deepseek_group_config(profile_model_config)
         e_score_correction_bias = torch.zeros(num_experts, dtype=bias_dtype, device="cuda")
         return routing_method_cls(
@@ -276,6 +300,10 @@ def _create_routing_method(
             num_experts=num_experts,
             callable_e_score_correction_bias=lambda: e_score_correction_bias,
         )
+
+    if routing_method_cls is Mistral5FlashRoutingMethod:
+        bias = torch.zeros(num_experts, dtype=torch.float32, device="cuda")
+        return routing_method_cls(top_k, bias, routed_scaling_factor)
 
     if routing_method_cls is SigmoidRenormMoeRoutingMethod:
         return routing_method_cls(top_k=top_k, num_experts=num_experts)

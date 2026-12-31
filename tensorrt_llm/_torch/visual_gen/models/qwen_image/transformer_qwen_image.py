@@ -20,7 +20,7 @@ from __future__ import annotations
 import functools
 import math
 from collections.abc import Callable
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -39,7 +39,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.parallel import (
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .request_batch import QwenImageBatchLayout
@@ -233,13 +233,33 @@ class AdaLayerNormContinuous(nn.Module):
             self.norm = RMSNorm(hidden_size=embedding_dim, eps=eps, has_weights=elementwise_affine)
         else:
             raise ValueError(f"unknown norm_type {norm_type}")
+        self._batch_invariant_compile = False
 
-    @maybe_compile()
-    def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self._batch_invariant_compile = enabled
+
+    def _forward_impl(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
         emb = self.linear(self.silu(conditioning_embedding).to(x.dtype))
         scale, shift = torch.chunk(emb, 2, dim=1)
         x = self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
         return x
+
+    @maybe_compile()
+    def _forward_default(
+        self, x: torch.Tensor, conditioning_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_impl(x, conditioning_embedding)
+
+    @maybe_compile(options={"batch_invariant": True})
+    def _forward_batch_invariant(
+        self, x: torch.Tensor, conditioning_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_impl(x, conditioning_embedding)
+
+    def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
+        if self._batch_invariant_compile:
+            return self._forward_batch_invariant(x, conditioning_embedding)
+        return self._forward_default(x, conditioning_embedding)
 
 
 # ===========================================================================
@@ -691,6 +711,7 @@ class QwenJointAttention(Attention):
         attention_mask: Optional[torch.Tensor] = None,
         timestep: Optional[torch.Tensor] = None,
         request_batch: QwenImageBatchLayout | None = None,
+        token_tags: Optional[Union[torch.Tensor, Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         seq_txt = encoder_hidden_states.shape[1]
 
@@ -709,12 +730,21 @@ class QwenJointAttention(Attention):
                 joint_v,
                 attention_mask=attention_mask,
                 timestep=timestep,
+                token_tags=token_tags if isinstance(token_tags, tuple) else None,
             )
         elif attention_mask is None or self._supports_key_padding_mask:
             attn_kwargs = {}
             if attention_mask is not None:
                 attn_kwargs["key_padding_mask"] = attention_mask
-            out = self._attn_impl(joint_q, joint_k, joint_v, timestep=timestep, **attn_kwargs)
+            if not isinstance(token_tags, torch.Tensor):
+                token_tags = modality_tags(
+                    (Modality.TEXT, seq_txt),
+                    (Modality.VISUAL, joint_q.shape[1] - seq_txt),
+                    device=joint_q.device,
+                )
+            out = self._attn_impl(
+                joint_q, joint_k, joint_v, timestep=timestep, token_tags=token_tags, **attn_kwargs
+            )
         elif self._uses_sequence_parallel_attention:
             raise NotImplementedError(
                 "Padded Qwen-Image prompts require a key-padding-mask-capable "
@@ -849,6 +879,7 @@ class QwenImageTransformerBlock(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         timestep: Optional[torch.Tensor] = None,
         request_batch: QwenImageBatchLayout | None = None,
+        token_tags: Optional[Union[torch.Tensor, Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         img_mod_params = self.img_mod(temb)
         txt_mod_params = self.txt_mod(temb)
@@ -861,7 +892,11 @@ class QwenImageTransformerBlock(nn.Module):
         txt_modulated, txt_gate1 = self._modulate(self.txt_norm1(encoder_hidden_states), txt_mod1)
 
         # Joint attention.
-        attention_kwargs = {} if request_batch is None else {"request_batch": request_batch}
+        attention_kwargs: Dict[str, Any] = {}
+        if request_batch is not None:
+            attention_kwargs["request_batch"] = request_batch
+        if token_tags is not None:
+            attention_kwargs["token_tags"] = token_tags
         img_attn_output, txt_attn_output = self.attn(
             hidden_states=img_modulated,
             encoder_hidden_states=txt_modulated,
@@ -1291,6 +1326,9 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
         # Bound their retained graphs without evicting live CFG output tensors.
         runner.register_extra_key_fn("request_batch", request_batch_key, max_graphs=16)
 
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self.norm_out.set_batch_invariant_compile(enabled)
+
     def post_load_weights(self) -> None:
         for name, module in self.named_modules():
             if isinstance(module, Linear):
@@ -1345,7 +1383,11 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
 
         # Project text tokens.
         encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        encoder_hidden_states = (
+            self.txt_in(encoder_hidden_states)
+            if request_batch is None
+            else request_batch.apply_to_text(self.txt_in, encoder_hidden_states)
+        )
 
         text_seq_len = encoder_hidden_states.shape[1]
 
@@ -1374,6 +1416,26 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
         ):
             fused_rotary_emb = qwen_joint_freqs_to_cos_sin(image_rotary_emb)
 
+        # Build shared modality tags once outside compiled blocks so attention caches reuse them.
+        token_tags: Optional[Union[torch.Tensor, Tuple[torch.Tensor, ...]]] = None
+        if request_batch is not None:
+            token_tags = tuple(
+                modality_tags(
+                    (Modality.TEXT, length),
+                    (Modality.VISUAL, hidden_states.shape[1]),
+                    device=hidden_states.device,
+                )
+                for length in request_batch.text_lengths
+            )
+        elif block_attention_mask is None or (
+            first_block_attn is not None and first_block_attn._supports_key_padding_mask
+        ):
+            token_tags = modality_tags(
+                (Modality.TEXT, encoder_hidden_states.shape[1]),
+                (Modality.VISUAL, hidden_states.shape[1]),
+                device=hidden_states.device,
+            )
+
         for block in self.transformer_blocks:
             encoder_hidden_states, hidden_states = block(
                 hidden_states=hidden_states,
@@ -1384,6 +1446,7 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
                 attention_mask=block_attention_mask,
                 timestep=timestep,
                 request_batch=request_batch,
+                token_tags=token_tags,
             )
 
         hidden_states = self.sharder.gather(hidden_states, dim=1, unpad_to=image_seq_len)

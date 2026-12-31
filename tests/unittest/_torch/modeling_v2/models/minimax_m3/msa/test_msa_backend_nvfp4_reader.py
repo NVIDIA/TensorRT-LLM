@@ -88,6 +88,7 @@ def test_msa_indexer_nvfp4_pure_decode_reads_pages_under_capture() -> None:
         msa_prefill_n_valid_blocks = None
         _msa_prefill_identity = None
         msa_policy = None
+        prefill_proxy_rule = None
         msa_qo_lens_cpu = None
         msa_kv_lens_cpu = None
         msa_qo_offset_cpu = None

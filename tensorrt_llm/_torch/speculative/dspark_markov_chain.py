@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fused DSpark Markov block chain for a vocabulary-sharded draft head (one launch per block).
+"""Fused DSpark Markov paths for full-vocabulary and vocabulary-sharded draft heads.
 
+``try_unsharded_markov_chain`` uses native per-hop selection for eligible full-vocabulary heads.
 ``markov_chain_fused`` runs ``DSparkMarkovChainKernel`` (``attention/kernels/blackwell/dspark``):
 the ``K`` sequential Markov positions of every row, each a ``W2`` shard GEMV, a local argmax and
 a cross-rank candidate exchange, in one persistent launch. The exchange runs on a one-shot
@@ -22,6 +23,7 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
@@ -30,6 +32,14 @@ from ..cute_dsl_utils import graph_safe_from_dlpack
 # The exchange's entries hold an 18-bit vocabulary id (the vocabulary size marks "no
 # candidate").
 _MAX_VOCAB = (1 << 18) - 1
+# Match the native dispatch limits in cpp/tensorrt_llm/kernels/dsparkMarkovChain.h.
+_SM103_MIN_VOCAB = 4096
+_SM103_MAX_VOCAB = 131072
+_SM103_MAX_HOPS = 8
+_SM103_MARKOV_WIDTH = 256
+_SM103_COLUMNS_PER_VECTOR = 8
+_SM103_VECTOR_BYTES = _SM103_COLUMNS_PER_VECTOR * 2
+
 MAX_ROWS = 8
 MAX_POSITIONS = 8
 # One launch writes one 16-byte candidate per (position, row, source rank, CTA) into every rank's
@@ -167,6 +177,21 @@ def _device_supported(tp_size: int) -> bool:
     return capability in ((10, 0), (10, 3)) or (capability == (10, 7) and tp_size == 8)
 
 
+def _use_pdl() -> bool:
+    """Whether the chain launches as a programmatic dependent of the draft head."""
+    from ..flashinfer_utils import get_env_enable_pdl
+
+    return is_blackwell_datacenter() and get_env_enable_pdl()
+
+
+@functools.lru_cache(maxsize=None)
+def _one_cta_smem(device_index: int) -> int:
+    """Shared memory per CTA keeping PDL-launched CTAs one per SM (0 if a block cannot have it)."""
+    props = torch.cuda.get_device_properties(device_index)
+    want = props.shared_memory_per_multiprocessor // 2 + 3072
+    return want if want <= props.shared_memory_per_block_optin else 0
+
+
 @functools.lru_cache(maxsize=None)
 def _num_ctas(local_vocab: int, device_index: int) -> int:
     sms = torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -186,6 +211,9 @@ def _compiled(
     vocab: int,
     nranks: int,
     num_ctas: int,
+    next_tokens: bool,
+    use_pdl: bool,
+    min_smem: int,
     packed: bool,
 ):
     import cuda.bindings.driver as cuda
@@ -202,6 +230,9 @@ def _compiled(
         vocab=vocab,
         nranks=nranks,
         num_ctas=num_ctas,
+        next_tokens=next_tokens,
+        use_pdl=use_pdl,
+        min_smem=min_smem,
         packed=packed,
     )
     dev = torch.device("cuda")
@@ -210,6 +241,7 @@ def _compiled(
     w1 = torch.empty((vocab, dim), dtype=torch.bfloat16, device=dev)
     bonus = torch.empty((batch,), dtype=torch.int64, device=dev)
     out = torch.empty((batch, block), dtype=torch.int32, device=dev)
+    nxt = torch.empty((batch, block + 1), dtype=torch.int32, device=dev) if next_tokens else None
     ws = torch.empty((nranks + 2,), dtype=torch.int64, device=dev)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     return cute.compile(
@@ -219,6 +251,7 @@ def _compiled(
         graph_safe_from_dlpack(w1),
         graph_safe_from_dlpack(bonus, 8),
         graph_safe_from_dlpack(out, 4),
+        None if nxt is None else graph_safe_from_dlpack(nxt, 4),
         graph_safe_from_dlpack(ws),
         cutlass.Int32(0),
         cutlass.Int32(0),
@@ -256,6 +289,44 @@ def markov_chain_supported(
     )
 
 
+def try_unsharded_markov_chain(
+    base: torch.Tensor,
+    w2: torch.Tensor,
+    w1: torch.Tensor,
+    bonus: torch.Tensor,
+    next_tokens: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Propose batch-one tokens over the full vocabulary when native dispatch is available.
+
+    Base logits are BF16 [1, K, vocab], BF16 weights are both [vocab, 256],
+    and the anchor is int64 [1]. Proposals are int32 [1, K] and optional next inputs
+    are int32 [1, K + 1].
+    """
+    if base.ndim != 3 or not base.is_cuda:
+        return None
+    batch, block, vocab = base.shape
+    if (
+        batch != 1
+        or not 1 < block <= _SM103_MAX_HOPS
+        or not _SM103_MIN_VOCAB <= vocab <= _SM103_MAX_VOCAB
+        or vocab % _SM103_COLUMNS_PER_VECTOR != 0
+        or base.dtype != torch.bfloat16
+        or base.data_ptr() % _SM103_VECTOR_BYTES != 0
+        or w1.shape != (vocab, _SM103_MARKOV_WIDTH)
+        or w2.shape != w1.shape
+        or w1.dtype != base.dtype
+        or w2.dtype != base.dtype
+        or bonus.shape != (1,)
+        or bonus.dtype != torch.int64
+        or any(t.device != base.device or not t.is_contiguous() for t in (base, w1, w2, bonus))
+        or torch.is_autocast_enabled("cuda")
+        or torch.cuda.get_device_capability(base.device) != (10, 3)
+        or not hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103")
+    ):
+        return None
+    return torch.ops.trtllm.dspark_markov_chain_sm103(base, w2, w1, bonus, next_tokens)
+
+
 def markov_chain_fused(
     base: torch.Tensor,
     w2: torch.Tensor,
@@ -264,20 +335,28 @@ def markov_chain_fused(
     offset: int,
     vocab: int,
     workspace: MarkovWorkspace,
-) -> torch.Tensor:
+    next_tokens: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Draft tokens ``[B, K]`` int32 of the Markov chain over this rank's vocabulary shard.
 
     ``base`` ``[B, K, local_vocab]`` BF16 draft-head logits of this rank's shard (global ids
     ``offset ..``), ``w2`` ``[local_vocab, D]`` the matching Markov projection rows, ``w1``
     ``[vocab, D]`` the Markov embedding, ``bonus`` ``[B]`` the tokens preceding position 0. Every
-    rank of the workspace's TP group must call it with the same ``B`` and ``K``.
+    rank of the workspace's TP group must call it with the same ``B`` and ``K``. ``next_tokens``
+    also returns ``[bonus, tokens]`` as ``[B, K + 1]`` int32.
     """
     import cuda.bindings.driver as cuda
     import cutlass
 
     batch, block, local_vocab = base.shape
     out = torch.empty((batch, block), dtype=torch.int32, device=base.device)
+    nxt = (
+        torch.empty((batch, block + 1), dtype=torch.int32, device=base.device)
+        if next_tokens
+        else None
+    )
     num_ctas = _num_ctas(local_vocab, base.device.index)
+    use_pdl = _use_pdl()
     fn = _compiled(
         batch,
         block,
@@ -286,7 +365,10 @@ def markov_chain_fused(
         vocab,
         workspace.nranks,
         num_ctas,
-        packed=torch.cuda.get_device_capability(base.device) == (10, 7),
+        next_tokens,
+        use_pdl,
+        _one_cta_smem(base.device.index) if use_pdl else 0,
+        packed=True,
     )
     bonus = bonus.to(torch.int64).contiguous()
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
@@ -296,9 +378,10 @@ def markov_chain_fused(
         graph_safe_from_dlpack(w1),
         graph_safe_from_dlpack(bonus, 8),
         graph_safe_from_dlpack(out, 4),
+        None if nxt is None else graph_safe_from_dlpack(nxt, 4),
         graph_safe_from_dlpack(workspace.table),
         cutlass.Int32(workspace.rank),
         cutlass.Int32(offset),
         stream,
     )
-    return out
+    return (out, nxt) if next_tokens else out

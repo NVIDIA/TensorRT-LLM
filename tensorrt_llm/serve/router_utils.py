@@ -18,7 +18,6 @@ implementation of block hashing without importing the whole router module.
 """
 
 import base64
-import os
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -39,6 +38,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ReuseScope,
     sequence_to_blockchain_keys,
 )
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_tokenization import (
     resolve_model_type_from_config,
     uses_harmony_tokenization,
@@ -200,9 +200,9 @@ class BlockHashMixin:
         revision, at which the router reads a Mistral-native checkpoint given as a Hugging
         Face Hub ID.
         """
-        env_tokens_per_block = os.environ.get("TRTLLM_KVCACHE_AWARE_ROUTER_HASH_TOKENS_PER_BLOCK")
+        env_tokens_per_block = envs.TRTLLM_KVCACHE_AWARE_ROUTER_HASH_TOKENS_PER_BLOCK
         if env_tokens_per_block is not None:
-            tokens_per_block = int(env_tokens_per_block)
+            tokens_per_block = env_tokens_per_block
         self._tpb_auto = tokens_per_block is None
         self._tokens_per_block = 32 if tokens_per_block is None else tokens_per_block
         self._tokenizers: dict = {}
@@ -630,17 +630,9 @@ class BlockHashMixin:
                 responses_utils._construct_harmony_messages(request, None)
             )
         tools = responses_utils._get_chat_completion_function_tools(request.tools)
-        # As on the worker, developer messages render as system for a chat
-        # template that has no developer role.
-        messages = responses_utils._render_developer_as_system(
-            responses_utils.chat_messages_from_responses_input(request, []),
-            self._get_tokenizer(request.model),
-            None,
-            [tool.model_dump() for tool in tools],
-        )
         chat_request = ChatCompletionRequest.model_construct(
             model=request.model,
-            messages=messages,
+            messages=responses_utils.chat_messages_from_responses_input(request, []),
             tools=tools,
             chat_template_kwargs=responses_utils.reasoning_chat_template_kwargs(request),
             injected_chat_template_kwargs=list(

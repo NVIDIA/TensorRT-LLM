@@ -29,7 +29,9 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
     _qsa_paged_index_scores_qtile_kernel,
     _qsa_paged_kv_store_kernel,
     _qsa_paged_sparse_gqa_splitk_kernel,
+    _qsa_splitk_launch_config,
     _qsa_unscale_block_table_kernel,
+    can_fuse_qsa_splitk_output_gate,
     triton_qsa_decode_pre_indexer,
     triton_qsa_decode_token_mapping,
     triton_qsa_generation_token_mapping,
@@ -78,6 +80,7 @@ def _params(
     )
 
 
+@pytest.mark.cpu_only
 def test_qsa_sparse_params_validate_geometry() -> None:
     assert _params().block_topk == 2
     assert _params().expanded_topk == 11
@@ -100,6 +103,7 @@ def test_qsa_sparse_params_validate_geometry() -> None:
         QSASparseMetadataParams(token_topk=7, compress_ratio=4)
 
 
+@pytest.mark.cpu_only
 def test_average_pool_qsa_keys_uses_group_axis() -> None:
     keys = torch.arange(2 * 4 * 1 * 3, dtype=torch.bfloat16).reshape(2, 4, 1, 3)
     actual = average_pool_qsa_keys(keys)
@@ -107,6 +111,7 @@ def test_average_pool_qsa_keys_uses_group_axis() -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.cpu_only
 def test_expand_qsa_blocks_appends_incomplete_tail() -> None:
     blocks = torch.tensor([[1, 0], [0, -1]], dtype=torch.int32)
     actual = expand_qsa_block_indices(
@@ -122,6 +127,7 @@ def test_expand_qsa_blocks_appends_incomplete_tail() -> None:
     ]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rows, final_topk, expected",
     [(1, 2051, (256, 4)), (127, 2051, (256, 4)), (128, 2051, (4096, 8)), (1, 11, (16, 4))],
@@ -468,6 +474,7 @@ def test_qsa_prefill_compress_matches_gemma_norm_with_identity_rope() -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
 def test_qsa_selection_is_causal_and_score_ordered() -> None:
     q = torch.ones(2, 4, 4)
     compressed = torch.stack(
@@ -488,6 +495,7 @@ def test_qsa_selection_is_causal_and_score_ordered() -> None:
     assert selected[1].tolist() == [4, 5, 6, 7, 0, 1, 2, 3, 8, 9, -1]
 
 
+@pytest.mark.cpu_only
 def test_qsa_position_coordinates_preserve_scheduler_views() -> None:
     positions_1d = torch.arange(5, dtype=torch.int64)
     coordinates_1d = _position_coordinates(positions_1d, 5)
@@ -508,6 +516,7 @@ def test_qsa_position_coordinates_preserve_scheduler_views() -> None:
         _position_coordinates(torch.zeros(2, 1, 5, dtype=torch.int64), 5)
 
 
+@pytest.mark.cpu_only
 def test_qsa_fused_pre_indexer_requires_neox_rope_layout() -> None:
     indexer = object.__new__(QSAIndexer)
     indexer.params = SimpleNamespace(index_head_dim=128, compress_ratio=4)
@@ -708,9 +717,20 @@ def test_qsa_row_metadata_kernels_compile_once() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
+@pytest.mark.parametrize(
+    ("head_dim", "cache_dtype", "classes"),
+    [
+        (64, torch.bfloat16, ((2, (1, 3, 4)), (33, (32, 48, 100)))),
+        # Past 512 programs an e4m3 cache takes two splits of 128-token tiles.
+        (256, torch.float8_e4m3fn, ((600, (513, 1024, 2048)),)),
+    ],
+)
+def test_qsa_kv_store_and_splitk_compile_once_per_launch_class(
+    head_dim: int, cache_dtype: torch.dtype, classes: tuple
+) -> None:
     """K/V store, split-K sparse GQA and its merge: one compiled kernel per launch class for every
-    row count in the class (the split count and PDL follow the row bucket)."""
+    row count in the class (the split count and PDL follow the row bucket, and past 512 rows the
+    cache dtype)."""
     torch.manual_seed(5)
     device = torch.cuda.current_device()
     kernels = (
@@ -718,8 +738,8 @@ def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
         _qsa_paged_sparse_gqa_splitk_kernel,
         _qsa_merge_splitk_kernel,
     )
-    pages, tokens_per_block, head_dim, q_heads = 16, 8, 64, 4
-    k_cache = torch.zeros(pages, 1, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda")
+    pages, tokens_per_block, q_heads = 16, 8, 4
+    k_cache = torch.zeros(pages, 1, tokens_per_block, head_dim, dtype=cache_dtype, device="cuda")
     v_cache = torch.zeros_like(k_cache)
     block_table = torch.arange(pages, dtype=torch.int32, device="cuda").view(2, pages // 2)
 
@@ -748,7 +768,7 @@ def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
             softmax_scale=head_dim**-0.5,
         )
 
-    for first, others in ((2, (1, 3, 4)), (33, (32, 48, 100))):
+    for first, others in classes:
         run(first)
         compiled = [len(k.device_caches[device][0]) for k in kernels]
         for rows in others:
@@ -952,9 +972,9 @@ def test_qsa_metadata_maps_generation_rows_in_one_launch_up_to_the_max(
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) -> None:
+def test_qsa_paged_kv_store_matches_reference_for_packed_rows(cache_dtype: torch.dtype) -> None:
     torch.manual_seed(42)
-    rows = 4
+    rows = 8
     num_pages = 8
     num_kv_heads = 2
     tokens_per_block = 8
@@ -973,8 +993,10 @@ def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) 
         dtype=torch.int32,
         device="cuda",
     )
-    request_indices = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device="cuda")
-    logical_positions = torch.tensor([0, 5, 9, 15], dtype=torch.int64, device="cuda")
+    # A cached context chunk crosses a page boundary. The verify group follows
+    # it, with one padding row beyond the table's valid requests.
+    request_indices = torch.tensor([0, 0, 0, 1, 1, 1, 1, 2], dtype=torch.int32, device="cuda")
+    logical_positions = torch.tensor([6, 7, 8, 12, 13, 14, 15, 0], dtype=torch.int64, device="cuda")
     kv_cache = torch.full(
         (num_pages, 2, num_kv_heads, tokens_per_block, head_dim),
         -2.0,
@@ -984,13 +1006,16 @@ def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) 
     k_cache = kv_cache[:, 0]
     v_cache = kv_cache[:, 1]
     expected_cache = kv_cache.clone()
-    expected_k = expected_cache[:, 0]
-    expected_v = expected_cache[:, 1]
-    page_columns = logical_positions // tokens_per_block
-    pages = block_table[request_indices.to(torch.long), page_columns]
-    within = logical_positions % tokens_per_block
-    expected_k[pages, :, within, :] = k.to(cache_dtype)
-    expected_v[pages, :, within, :] = v.to(cache_dtype)
+    _store_paged_kv_reference(
+        k,
+        v,
+        expected_cache[:, 0],
+        expected_cache[:, 1],
+        request_indices,
+        logical_positions,
+        block_table,
+        tokens_per_block,
+    )
 
     triton_qsa_paged_kv_store(
         k=k,
@@ -1003,8 +1028,7 @@ def test_qsa_paged_kv_store_matches_advanced_indexing(cache_dtype: torch.dtype) 
         tokens_per_block=tokens_per_block,
     )
 
-    torch.testing.assert_close(k_cache.float(), expected_k.float(), rtol=0, atol=0)
-    torch.testing.assert_close(v_cache.float(), expected_v.float(), rtol=0, atol=0)
+    torch.testing.assert_close(kv_cache.view(torch.uint8), expected_cache.view(torch.uint8))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -1029,6 +1053,7 @@ def test_qsa_paged_kv_store_skips_unallocated_pages() -> None:
     torch.testing.assert_close(v_cache, torch.zeros_like(v_cache))
 
 
+@pytest.mark.cpu_only
 def test_qsa_paged_kv_store_rejects_unsupported_storage_dtypes() -> None:
     block_table = torch.zeros((1, 1), dtype=torch.int32)
     request_indices = torch.zeros(1, dtype=torch.int32)
@@ -1155,6 +1180,7 @@ def test_qsa_paged_index_scores_match_reference(rows: int, head_dim: int) -> Non
     torch.testing.assert_close(actual[visible], expected[visible], rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "num_index_heads, expected",
     [(1, 128), (2, 64), (4, 32), (8, 16), (16, 8), (128, 1), (3, 1), (12, 1), (24, 1), (0, 1)],
@@ -1612,6 +1638,7 @@ def test_qsa_fused_decode_pre_indexer_matches_reference() -> None:
     torch.testing.assert_close(position_cache, expected_position_cache)
 
 
+@pytest.mark.cpu_only
 def test_qsa_sparse_gqa_reads_hnd_paged_cache() -> None:
     k_cache = torch.empty(2, 1, 4, 2)
     v_cache = torch.empty_like(k_cache)
@@ -1642,6 +1669,7 @@ def test_qsa_sparse_gqa_reads_hnd_paged_cache() -> None:
     torch.testing.assert_close(actual, expected.unsqueeze(0))
 
 
+@pytest.mark.cpu_only
 def test_qsa_sparse_gqa_all_invalid_row_returns_zero() -> None:
     q = torch.randn(1, 2, 4)
     k_cache = torch.randn(1, 1, 4, 4)
@@ -1664,6 +1692,7 @@ def test_qsa_sparse_gqa_all_invalid_row_returns_zero() -> None:
     torch.testing.assert_close(actual, torch.zeros_like(actual))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "block_table",
     [torch.empty((0, 0), dtype=torch.int32), torch.tensor([[-1]], dtype=torch.int32)],
@@ -1689,10 +1718,14 @@ def test_qsa_reference_kv_store_skips_unallocated_pages(block_table: torch.Tenso
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("head_dim", [64, 256])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_fused_qsa_sparse_gqa_matches_reference(head_dim: int, cache_dtype: torch.dtype) -> None:
+@pytest.mark.parametrize(
+    ("rows", "cache_dtype"),
+    [(4, torch.bfloat16), (4, torch.float8_e4m3fn), (300, torch.float8_e4m3fn)],
+)
+def test_fused_qsa_sparse_gqa_matches_reference(
+    head_dim: int, rows: int, cache_dtype: torch.dtype
+) -> None:
     torch.manual_seed(41)
-    rows = 4
     num_pages = 7
     num_kv_heads = 2
     num_q_heads = 6
@@ -1714,6 +1747,13 @@ def test_fused_qsa_sparse_gqa_matches_reference(head_dim: int, cache_dtype: torc
         dtype=torch.int32,
         device="cuda",
     )
+    if rows > 4:
+        # Past 512 programs an e4m3 cache takes two splits of 128-token tiles. Every other row
+        # leaves the second split's first tile without a valid selection.
+        request_indices = torch.arange(rows, dtype=torch.int32, device="cuda") % 2
+        selected = torch.randint(-1, 32, (rows, 448), dtype=torch.int32, device="cuda")
+        selected[::2, 256:384] = -1
+        assert _qsa_splitk_launch_config(rows, num_kv_heads, 448, cache_dtype) == (128, 2, 4)
     metadata = SimpleNamespace(
         qsa_block_table=block_table,
         kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
@@ -1741,14 +1781,50 @@ def test_fused_qsa_sparse_gqa_matches_reference(head_dim: int, cache_dtype: torc
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_qsa_splitk_merge_output_gate_matches_separate_gate() -> None:
+@pytest.mark.parametrize(("width", "splits"), [(128, 1), (129, 2)])
+def test_qsa_fp8_splitk_splits_only_past_one_tile(width: int, splits: int) -> None:
+    # Past 512 programs an e4m3 cache splits its 128-token tiles in two. A single tile stays in
+    # one split, which has no merge to fuse an output gate into.
+    torch.manual_seed(43)
+    rows, num_kv_heads, head_dim, tokens_per_block = 300, 2, 64, 8
+    q = torch.randn(rows, 6, head_dim, dtype=torch.bfloat16, device="cuda")
+    k_cache = torch.randn(
+        7, num_kv_heads, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    selected = torch.randint(-1, 32, (rows, width), dtype=torch.int32, device="cuda")
+    assert _qsa_splitk_launch_config(rows, num_kv_heads, width, k_cache.dtype) == (128, splits, 4)
+    gate = torch.randn_like(q)
+    assert can_fuse_qsa_splitk_output_gate(q, k_cache, selected, gate) == (splits > 1)
+    args = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=torch.randn_like(k_cache, dtype=torch.bfloat16).to(torch.float8_e4m3fn),
+        selected_tokens=selected,
+        request_indices=torch.arange(rows, dtype=torch.int32, device="cuda") % 2,
+        metadata=SimpleNamespace(
+            qsa_block_table=torch.tensor(
+                [[5, 0, 3, 1], [2, 6, 4, 0]], dtype=torch.int32, device="cuda"
+            ),
+            kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
+        ),
+        softmax_scale=head_dim**-0.5,
+    )
+    actual, expected = qsa_sparse_gqa(**args), qsa_sparse_gqa_reference(**args)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    ("rows", "head_dim", "cache_dtype"), [(1, 256, torch.bfloat16), (300, 64, torch.float8_e4m3fn)]
+)
+def test_qsa_splitk_merge_output_gate_matches_separate_gate(
+    rows: int, head_dim: int, cache_dtype: torch.dtype
+) -> None:
     torch.manual_seed(42)
-    rows = 1
     num_pages = 289
     num_kv_heads = 2
     num_q_heads = 24
     tokens_per_block = 32
-    head_dim = 256
     selected_width = 2051
     q = torch.randn(rows, num_q_heads, head_dim, dtype=torch.bfloat16, device="cuda")
     k_cache = torch.randn(
@@ -1758,16 +1834,17 @@ def test_qsa_splitk_merge_output_gate_matches_separate_gate() -> None:
         head_dim,
         dtype=torch.bfloat16,
         device="cuda",
-    )
-    v_cache = torch.randn_like(k_cache)
+    ).to(cache_dtype)
+    v_cache = torch.randn_like(k_cache, dtype=torch.bfloat16).to(cache_dtype)
     block_table = torch.arange(num_pages, dtype=torch.int32, device="cuda").reshape(1, -1)
     request_indices = torch.zeros(rows, dtype=torch.int32, device="cuda")
-    selected = torch.arange(selected_width, dtype=torch.int32, device="cuda").reshape(rows, -1)
+    selected = torch.arange(selected_width, dtype=torch.int32, device="cuda").repeat(rows, 1)
     output_gate = torch.randn_like(q)
     metadata = SimpleNamespace(
         qsa_block_table=block_table,
         kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
     )
+    assert can_fuse_qsa_splitk_output_gate(q, k_cache, selected, output_gate)
 
     attention = qsa_sparse_gqa(
         q=q,
@@ -1798,6 +1875,41 @@ def test_qsa_splitk_merge_output_gate_matches_separate_gate() -> None:
     fused_sigmoid_mul_inplace(expected.view(rows, num_q_heads * head_dim), output_gate)
 
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_causal_prefix_launch_rejects_an_output_gate() -> None:
+    # Past 512 programs an e4m3 cache fuses the gate into its split-K merge, but query positions
+    # take the causal-prefix kernel instead.
+    rows = 300
+    num_kv_heads = 2
+    head_dim = 64
+    tokens_per_block = 8
+    q = torch.randn(rows, 6, head_dim, dtype=torch.bfloat16, device="cuda")
+    k_cache = torch.randn(
+        2, num_kv_heads, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    selected = torch.full((rows, 259), -1, dtype=torch.int32, device="cuda")
+    output_gate = torch.randn_like(q)
+    metadata = SimpleNamespace(
+        qsa_block_table=torch.zeros(1, 2, dtype=torch.int32, device="cuda"),
+        kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
+    )
+    assert can_fuse_qsa_splitk_output_gate(q, k_cache, selected, output_gate)
+
+    with pytest.raises(ValueError, match="causal-prefix launch cannot fuse an output gate"):
+        qsa_sparse_gqa(
+            q=q,
+            k_cache=k_cache,
+            v_cache=k_cache,
+            selected_tokens=selected,
+            request_indices=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            metadata=metadata,
+            softmax_scale=head_dim**-0.5,
+            query_positions=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+            compress_ratio=4,
+            output_gate=output_gate,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -1863,6 +1975,7 @@ def test_fused_qsa_prefill_bounds_sparse_attention_to_visible_tokens() -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.cpu_only
 def test_qsa_side_buffers_use_exact_geometry_and_one_position_role() -> None:
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._qsa_enabled = True
@@ -1881,6 +1994,7 @@ def test_qsa_side_buffers_use_exact_geometry_and_one_position_role() -> None:
     assert manager.qsa_side_planes_size is None
 
 
+@pytest.mark.cpu_only
 def test_qsa_side_buffers_pack_when_a_page_size_matches_the_main_cache() -> None:
     """An index page the size of a K/V page would coalesce into the K/V pool,
     so both sparse layers' index pages and the position page become one
@@ -1906,6 +2020,7 @@ def test_qsa_side_buffers_pack_when_a_page_size_matches_the_main_cache() -> None
     assert manager.qsa_side_planes_size == packed + 16
 
 
+@pytest.mark.cpu_only
 def test_qsa_position_buffer_keeps_shared_index_mode_outside_dynamo() -> None:
     calls = []
 
@@ -1947,6 +2062,7 @@ def _qsa_record_manager(
     return manager
 
 
+@pytest.mark.cpu_only
 def test_qsa_speculative_commit_restores_rejected_side_cache_entries() -> None:
     index_cache = torch.arange(24, dtype=torch.float32).reshape(3, 2, 1, 4)
     position_cache = torch.arange(18, dtype=torch.int32).reshape(3, 2, 3)
@@ -1977,6 +2093,7 @@ def test_qsa_speculative_commit_restores_rejected_side_cache_entries() -> None:
     assert torch.equal(position_cache[pages[2:], within[2:]], rejected_positions)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("sequence_lengths", "num_contexts", "expected"),
     [
@@ -2000,6 +2117,7 @@ def test_qsa_speculative_snapshot_state_uses_host_lengths(
     assert metadata.qsa_needs_speculative_snapshot is expected
 
 
+@pytest.mark.cpu_only
 def test_qsa_ordinary_mixed_batch_skips_speculative_cache_snapshot() -> None:
     indexer = object.__new__(QSAIndexer)
     torch.nn.Module.__init__(indexer)
@@ -2038,6 +2156,7 @@ def _capture_four_token_verification(
         num_contexts=0,
         num_seqs=1,
         num_tokens=4,
+        num_ctx_tokens=0,
         is_cuda_graph=False,
         qsa_needs_speculative_snapshot=True,
         seq_lens_cuda=torch.tensor([4], dtype=torch.int32),
@@ -2065,6 +2184,7 @@ _MTP_EAGLE_TREE = dict(
 )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "spec_config",
     [None, MTPDecodingConfig(use_mtp_vanilla=True, **_MTP_EAGLE_TREE)],
@@ -2084,6 +2204,7 @@ def test_qsa_multi_token_generation_captures_speculative_cache_snapshot(
     torch.testing.assert_close(record.position_values, position_cache[pages, within])
 
 
+@pytest.mark.cpu_only
 def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
     """A context request and two generation requests have three tokens each in two target
     layers. Each layer gets back the entries of its own rejected tokens, the positions come
@@ -2096,6 +2217,7 @@ def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
         num_contexts=1,
         num_seqs=3,
         num_tokens=9,
+        num_ctx_tokens=3,
         is_cuda_graph=False,
         qsa_needs_speculative_snapshot=True,
         seq_lens_cuda=torch.tensor([3, 3, 3], dtype=torch.int32),
@@ -2135,6 +2257,94 @@ def test_qsa_mixed_batch_restores_each_target_layers_rejected_entries() -> None:
         assert torch.all(cache[~restored] == -1)
 
 
+@pytest.mark.parametrize(
+    ("seq_lens", "num_contexts", "use_graph"),
+    [
+        ([2, 3, 1, 4], 2, False),
+        ([4, 4], 0, True),
+    ],
+    ids=["mixed", "generation-graph"],
+)
+def test_qsa_speculative_snapshot_takes_the_generation_suffix(
+    seq_lens: list[int], num_contexts: int, use_graph: bool
+) -> None:
+    """The snapshot covers exactly the generation rows, without a host sync in a mixed batch
+    and with fresh values on CUDA-graph replay."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    device = "cuda"
+    manager = _qsa_record_manager()
+    indexer = object.__new__(QSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    num_tokens = sum(seq_lens)
+    metadata = SimpleNamespace(
+        num_contexts=num_contexts,
+        num_seqs=len(seq_lens),
+        num_tokens=num_tokens,
+        num_ctx_tokens=sum(seq_lens[:num_contexts]),
+        is_cuda_graph=use_graph,
+        qsa_needs_speculative_snapshot=True,
+        seq_lens_cuda=torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        kv_cache_manager=manager,
+    )
+    request_indices = torch.tensor(
+        [request for request, length in enumerate(seq_lens) for _ in range(length)],
+        dtype=torch.int32,
+        device=device,
+    )
+    tokens = torch.arange(num_tokens, device=device)
+    pages, within = tokens // 2, tokens % 2
+    num_pages = (num_tokens + 1) // 2
+    index_cache = torch.arange(num_pages * 8, dtype=torch.float32, device=device).reshape(
+        num_pages, 2, 1, 4
+    )
+    position_cache = torch.arange(num_pages * 6, dtype=torch.int32, device=device).reshape(
+        num_pages, 2, 3
+    )
+
+    def capture_snapshot() -> None:
+        indexer._capture_speculative_cache_state(
+            layer_idx=0,
+            request_indices=request_indices,
+            pages=pages,
+            within=within,
+            index_cache=index_cache,
+            position_cache=position_cache,
+            metadata=metadata,
+        )
+
+    capture_snapshot()
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            capture_snapshot()
+        index_cache.add_(1)
+        position_cache.add_(1)
+        graph.replay()
+    else:
+        previous_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            capture_snapshot()
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_mode)
+
+    record = manager._qsa_speculative_records[0]
+    generation_rows = request_indices >= num_contexts
+    expected_pages, expected_within = pages[generation_rows], within[generation_rows]
+    torch.testing.assert_close(record.request_indices, request_indices[generation_rows].long())
+    assert record.token_ordinals.tolist() == [
+        ordinal for length in seq_lens[num_contexts:] for ordinal in range(length)
+    ]
+    torch.testing.assert_close(record.pages, expected_pages)
+    torch.testing.assert_close(record.within, expected_within)
+    torch.testing.assert_close(record.index_values, index_cache[expected_pages, expected_within])
+    torch.testing.assert_close(
+        record.position_values, position_cache[expected_pages, expected_within]
+    )
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("spec_config", "layer_idx"),
     [

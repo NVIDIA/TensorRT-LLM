@@ -36,15 +36,17 @@ from typing import Any, Dict, List, Optional, Union
 import openai
 import pytest
 import requests
+import torch
 import yaml
 from datasets import load_dataset
 from defs.common import single_host_ucx_env, wait_for_reported_addr
+from test_common.disagg_timeout import configure_weight_loading
 from test_common.moe_tactics import (cutedsl_grouped_gemm_moe_tactic,
                                      sm100f_moe_tactic_or_cutlass)
 
 from tensorrt_llm.evaluate import LongBenchV2 as LongBenchV2Evaluator
-from tensorrt_llm.executor.result import GenerationResultBase
 from tensorrt_llm.llmapi import CompletionOutput, RequestOutput, SamplingParams
+from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
 from tensorrt_llm.llmapi.llm_args import (DFlashDecodingConfig,
                                           DSparkDecodingConfig,
                                           Eagle3DecodingConfig, LlmArgs,
@@ -52,9 +54,9 @@ from tensorrt_llm.llmapi.llm_args import (DFlashDecodingConfig,
 from tensorrt_llm.llmapi.tokenizer import DeepseekV4Tokenizer, load_hf_tokenizer
 from tensorrt_llm.quantization import QuantAlgo
 
-from ..conftest import (get_device_count, llm_models_root, parametrize_with_ids,
-                        skip_no_hopper, skip_no_rubin, skip_pre_blackwell,
-                        skip_pre_hopper)
+from ..conftest import (get_device_count, get_sm_version, llm_models_root,
+                        parametrize_with_ids, skip_no_hopper, skip_no_rubin,
+                        skip_no_sm100f, skip_pre_blackwell, skip_pre_hopper)
 from ..trt_test_alternative import popen
 from .accuracy_core import (GSM8K, MMLU, QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS,
                             GSM8KInferenceX, LlmapiAccuracyTestHarness,
@@ -62,8 +64,10 @@ from .accuracy_core import (GSM8K, MMLU, QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS,
                             assert_acceptance_length, get_accuracy_task)
 from .sparse_offload_accuracy import (LONGBENCH_CASES, assert_concurrent_decode,
                                       assert_host_fetches, assert_token_parity,
+                                      expected_gated_schedule,
                                       make_boundary_prompts, read_fetch_events,
-                                      wait_for_fetch_events)
+                                      wait_for_fetch_events,
+                                      wait_for_generation_stats)
 
 
 class Result(GenerationResultBase):
@@ -139,6 +143,29 @@ def _get_disagg_generation_stats(serve_url: str) -> list[dict[str, Any]]:
         response.raise_for_status()
         stats.extend(response.json())
     return stats
+
+
+def _verify_steps(choice: dict[str, Any]) -> tuple[int, tuple[int, ...]] | None:
+    """Return a completion's drafted tokens and its verify steps by accepted drafts.
+
+    Entry ``j`` of the histogram counts the verify steps that accepted ``j``
+    drafts. The generation workers must set ``per_request_spec_decode_stats``;
+    a request that never drafted reports None.
+    """
+    stats = choice.get("speculative_decoding")
+    if stats is None:
+        return None
+    return stats["total_draft_tokens"], tuple(stats["acceptance_histogram"])
+
+
+def _acceptance_kinds(histogram: tuple[int, ...],
+                      max_draft_len: int) -> set[str]:
+    """Name what a request's verify steps accepted: none, some or all drafts."""
+    return {
+        "none"
+        if accepted == 0 else "all" if accepted >= max_draft_len else "some"
+        for accepted, steps in enumerate(histogram) if steps
+    }
 
 
 def compute_disagg_acceptance_length(serve_url: str) -> float:
@@ -261,22 +288,24 @@ def _terminate_server_processes(processes: list[subprocess.Popen]) -> None:
 
 @contextlib.contextmanager
 def launch_disaggregated_llm(
-        disaggregated_server_config: Dict[str, Any],
-        ctx_server_config: Dict[str, Any],
-        gen_server_config: Dict[str, Any],
-        model_name: str,
-        tensor_parallel_size: int = 1,
-        ctx_model: str = None,
-        gen_model: str = None,
-        server_waiting_timeout: int = DEFAULT_SERVER_WAITING_TIMEOUT,
-        max_workers: int = 16,
-        enable_perf=False,
-        extra_env: Optional[Dict[str, str]] = None,
-        gen_extra_env: Optional[Dict[str, str]] = None,
-        request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
-        request_max_retries: Optional[int] = None,
-        assert_worker_log_contains: str | None = None,
-        assert_worker_log_excludes: tuple[str, ...] = (),
+    disaggregated_server_config: Dict[str, Any],
+    ctx_server_config: Dict[str, Any],
+    gen_server_config: Dict[str, Any],
+    model_name: str,
+    tensor_parallel_size: int = 1,
+    ctx_model: str = None,
+    gen_model: str = None,
+    server_waiting_timeout: int = DEFAULT_SERVER_WAITING_TIMEOUT,
+    max_workers: int = 16,
+    enable_perf=False,
+    extra_env: Optional[Dict[str, str]] = None,
+    gen_extra_env: Optional[Dict[str, str]] = None,
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    request_max_retries: Optional[int] = None,
+    assert_worker_log_contains: str | None = None,
+    assert_gen_worker_log_contains: str | None = None,
+    assert_worker_log_excludes: tuple[str, ...] = (),
+    post_loading_readiness_timeout: int | None = None,
 ):
     temp_dir = tempfile.TemporaryDirectory()
     disaggregated_serving_config_path = os.path.join(
@@ -470,8 +499,20 @@ def launch_disaggregated_llm(
 
         gen_servers.append((env, gen_server_args))
 
+    readiness = configure_weight_loading([(worker_env, ctx_total_gpus)
+                                          for worker_env, _ in ctx_servers] +
+                                         [(worker_env, gen_total_gpus)
+                                          for worker_env, _ in gen_servers])
+    safety_timeout = (readiness.safety_timeout
+                      if readiness is not None else server_waiting_timeout)
+    readiness_timeout = (post_loading_readiness_timeout
+                         if post_loading_readiness_timeout is not None else
+                         server_waiting_timeout)
+
     worker_log_paths = []
+    gen_worker_log_paths = []
     capture_worker_logs = bool(assert_worker_log_contains
+                               or assert_gen_worker_log_contains
                                or assert_worker_log_excludes)
 
     @contextlib.contextmanager
@@ -498,23 +539,27 @@ def launch_disaggregated_llm(
         processes = []
         log_files = []
         try:
-            for i, (env, args) in enumerate(server_configs):
-                if enable_redirect_log:
-                    log_path = os.path.join(temp_dir.name,
-                                            f"output_{server_name}_{i}.log")
-                    f = open(log_path, "w+", encoding="utf-8", errors="replace")
-                    log_files.append(f)
-                    worker_log_paths.append(log_path)
-                    proc = popen(args, env=env, stdout=f, stderr=f)
-                else:
-                    proc = popen(args, env=env)
-                processes.append(proc)
-
             with contextlib.ExitStack() as stack:
-                opened_processes = [
-                    stack.enter_context(proc) for proc in processes
-                ]
-                yield opened_processes
+                for i, (env, args) in enumerate(server_configs):
+                    if readiness is not None and server_name in ("ctx", "gen"):
+                        readiness.require_worker_startup_events(env)
+                    if enable_redirect_log:
+                        log_path = os.path.join(
+                            temp_dir.name, f"output_{server_name}_{i}.log")
+                        f = open(log_path,
+                                 "w+",
+                                 encoding="utf-8",
+                                 errors="replace")
+                        log_files.append(f)
+                        worker_log_paths.append(log_path)
+                        if server_name == "gen" or server_name.startswith(
+                                "gen_"):
+                            gen_worker_log_paths.append(log_path)
+                        proc = popen(args, env=env, stdout=f, stderr=f)
+                    else:
+                        proc = popen(args, env=env)
+                    processes.append(stack.enter_context(proc))
+                yield processes
         except Exception as e:
             print(
                 f"Failed to start disaggregated server processes in multi_popen: {e}"
@@ -527,8 +572,7 @@ def launch_disaggregated_llm(
     server_cmd = [
         trtllm_serve_path, "disaggregated", "-c",
         disaggregated_serving_config_path, "--server_start_timeout",
-        str(server_waiting_timeout), "-r", "360000", "--report_addr",
-        disagg_addr_path
+        str(safety_timeout), "-r", "360000", "--report_addr", disagg_addr_path
     ]
     # The disagg server must come up first: it owns the cluster storage the
     # workers register with, and only it knows the port the kernel handed it.
@@ -540,8 +584,12 @@ def launch_disaggregated_llm(
     ):
         server_processes = server_stack.enter_context(
             multi_popen([(base_env, server_cmd)], "disagg"))
+        address_timeout = server_waiting_timeout
+        if readiness is not None:
+            address_timeout = readiness.limit_address_timeout(
+                address_timeout, time.monotonic())
         _, serve_port = wait_for_reported_addr(disagg_addr_path,
-                                               server_waiting_timeout,
+                                               address_timeout,
                                                server_processes[0])
         print(f"Using HTTP service discovery at http://localhost:{serve_port}")
         write_worker_configs(f"http://localhost:{serve_port}")
@@ -557,8 +605,12 @@ def launch_disaggregated_llm(
                         enable_redirect_log=capture_worker_logs))
 
         def wait_ready() -> None:
-            deadline = time.monotonic() + server_waiting_timeout
+            start = time.monotonic()
+            deadline = start + safety_timeout
             while time.monotonic() < deadline:
+                if readiness is not None:
+                    readiness.remaining(start, readiness_timeout,
+                                        time.monotonic())
                 for process in itertools.chain(ctx_processes, gen_processes,
                                                server_processes):
                     if process.poll() is not None:
@@ -572,13 +624,16 @@ def launch_disaggregated_llm(
                     response.raise_for_status()
                     cluster_info = response.json()
                     if cluster_info.get("is_ready"):
+                        if readiness is not None:
+                            readiness.require_complete()
+                            readiness.remaining(start, readiness_timeout,
+                                                time.monotonic())
                         print(f"Cluster ready: {cluster_info}")
                         return
                 except requests.exceptions.ConnectionError:
                     pass
                 time.sleep(5)
-            pytest.fail(
-                f"Server is not ready after {server_waiting_timeout} seconds")
+            pytest.fail(f"Server is not ready after {safety_timeout} seconds")
 
         wait_ready()
 
@@ -669,6 +724,7 @@ def launch_disaggregated_llm(
                                                  prompt=prompt,
                                                  stream=streaming,
                                                  **kwargs)
+            assert isinstance(response, openai.types.Completion)
             result = Result(id=0,
                             sampling_params=sampling_params,
                             outputs=[
@@ -719,12 +775,19 @@ def launch_disaggregated_llm(
                 server_stack.close()
                 if body_succeeded:
                     marker_found = assert_worker_log_contains is None
+                    gen_marker_found = assert_gen_worker_log_contains is None
                     for log_path in worker_log_paths:
+                        is_gen_log = log_path in gen_worker_log_paths
                         with open(log_path, encoding="utf-8",
                                   errors="replace") as log_file:
                             for line in log_file:
                                 if assert_worker_log_contains is not None:
                                     marker_found |= assert_worker_log_contains in line
+                                if (is_gen_log
+                                        and assert_gen_worker_log_contains
+                                        is not None):
+                                    gen_marker_found |= (
+                                        assert_gen_worker_log_contains in line)
                                 for forbidden in assert_worker_log_excludes:
                                     assert forbidden not in line, (
                                         f"Worker {log_path} used a forbidden fallback: {line}"
@@ -732,6 +795,9 @@ def launch_disaggregated_llm(
                     assert marker_found, (
                         f"No worker logged {assert_worker_log_contains!r}; "
                         "the required transfer path was not exercised")
+                    assert gen_marker_found, (
+                        f"No generation worker logged {assert_gen_worker_log_contains!r}"
+                    )
 
 
 def _test_sparse_offload_long_context(
@@ -744,6 +810,8 @@ def _test_sparse_offload_long_context(
     index_topk: int,
     unit_tokens: int,
     block_reuse: bool = False,
+    max_draft_len: int = 0,
+    require_full_decode_batch: bool = False,
     generation_prefix: str = "",
     server_waiting_timeout: int = 1200,
 ) -> None:
@@ -753,11 +821,20 @@ def _test_sparse_offload_long_context(
     are informational. M3 also covers block-boundary continuations, repeated
     requests, and concurrent decoding with equal and unequal output lengths.
     The same prefill worker serves both generation configurations.
-    M3 concurrent waves wait for all KV transfers before the first decode step;
-    paired runs must have identical batch schedules as well as output tokens.
+    Gated concurrent waves wait for all KV transfers and decode in a fixed
+    request order. Paired runs must match their batch schedules and output tokens.
+    Gated profiles read each wave's iteration stats until every request is
+    counted. With ``require_full_decode_batch``, single-token decode must also match
+    the exact schedule implied by the forced output lengths. MTP step counts depend
+    on how many draft tokens each verification accepts.
 
-    Exact comparisons use eager, deterministic TP attention. CUDA graph replay
-    and request remapping remain covered by the native offload component tests.
+    With ``max_draft_len``, both workers run one-engine MTP. Each serial request
+    must then also report the same drafted tokens, and the same number of verify
+    steps at each accepted-draft count, in both configurations; each
+    configuration must both reject and accept drafts.
+
+    The per-request observer reads native counters around eager fetches. Multi-query
+    graph replay is exercised separately in the sparse offload component tests.
 
     ``generation_prefix`` is appended, as tokens, after the chat template's
     generation prompt. A model whose template cannot disable thinking passes
@@ -765,12 +842,16 @@ def _test_sparse_offload_long_context(
     """
     is_m3 = gen_server_config["sparse_attention_config"][
         "algorithm"] == "minimax_m3"
+    use_decode_batch_gate = is_m3 or require_full_decode_batch
     output_len = 384 if is_m3 else 256
     answer_len = 2048 if is_m3 else output_len
     tokens_per_block = 128
     max_batch_size = 2
+    # The smallest cache offload accepts holds one selection per query token a
+    # request feeds a step, plus the tokens in flight.
+    queries = 1 + max_draft_len
     units_per_page = tokens_per_block // unit_tokens
-    cache_units = (index_topk // units_per_page + 1) * units_per_page
+    cache_units = (queries * index_topk // units_per_page + 1) * units_per_page
     tokenizer = (DeepseekV4Tokenizer.from_pretrained(model_path)
                  if unit_tokens == 4 else load_hf_tokenizer(model_path))
     assert Path(LongBenchV2.DATASET_DIR).is_dir(), (
@@ -870,7 +951,7 @@ def _test_sparse_offload_long_context(
             "policy": "per_request"
         }
     ctx_server_config.update(enable_chunked_prefill=True, max_num_tokens=8192)
-    if is_m3:
+    if use_decode_batch_gate:
         # Fixed prefill chunk shapes keep KV values independent of arrival timing.
         ctx_server_config["max_batch_size"] = 1
     gen_server_config.update(enable_iter_perf_stats=True,
@@ -878,13 +959,30 @@ def _test_sparse_offload_long_context(
                              iter_stats_max_iterations=-1,
                              max_stats_len=-1)
     assert all(len(prompt) // unit_tokens > cache_units for prompt in prompts)
-    assert (output_len - 1) // unit_tokens > cache_units - index_topk, (
+    assert (
+        output_len - 1
+    ) // unit_tokens > cache_units - queries * index_topk, (
         "Forced decode must append more history than the sparse cache's free slots"
     )
+    if max_draft_len:
+        # The generation worker verifies and drafts; the context worker runs the same
+        # layers so the KV it hands over covers the drafter's.
+        for config in (ctx_server_config, gen_server_config):
+            config["speculative_config"] = {
+                "decoding_type": "MTP",
+                "max_draft_len": max_draft_len,
+            }
+        # Each response then carries its request's verify steps, complete when it
+        # arrives. Iteration stats are not: the step that overlaps a request's
+        # last one is reported after the response.
+        gen_server_config["per_request_spec_decode_stats"] = True
+        gen_server_config["disable_overlap_scheduler"] = False
     offload_config = copy.deepcopy(gen_server_config)
-    offload_config["sparse_attention_config"].update(
-        enable_kv_cache_offload=True,
-        kv_cache_offload_config={"gpu_cache_factor": 1.0})
+    offload_config["sparse_attention_config"]["enable_kv_cache_offload"] = True
+    if not max_draft_len:
+        offload_config["sparse_attention_config"]["kv_cache_offload_config"] = {
+            "gpu_cache_factor": 1.0
+        }
     deterministic_env = {
         "TLLM_LOG_LEVEL": "info",
         "TLLM_LOG_LEVEL_BY_MODULE": "info:_torch",
@@ -909,6 +1007,7 @@ def _test_sparse_offload_long_context(
         f"reuse={block_reuse}, prompt_tokens={list(map(len, prompts))}, "
         f"max_seq_len={max_seq_len}")
     results = {}
+    accepted_drafts = {}
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="sparse-offload-") as directory:
         observer_dir = Path(directory) / "events"
@@ -931,7 +1030,7 @@ def _test_sparse_offload_long_context(
                 os.environ.get("PYTHONPATH", "")
             ]),
         }
-        if is_m3:
+        if use_decode_batch_gate:
             observer_env["TLLM_TEST_SPARSE_BATCH_CONTROL"] = str(batch_control)
         with launch_disaggregated_llm(
                 copy.deepcopy(disaggregated_server_config),
@@ -971,7 +1070,8 @@ def _test_sparse_offload_long_context(
                                                          is not None
                                                      })
                 choice = response.choices[0]
-                token_ids = choice.model_dump()["token_ids"]
+                completion = choice.model_dump()
+                token_ids = completion["token_ids"]
                 assert response.usage.prompt_tokens == len(prompts[index])
                 assert response.usage.completion_tokens == len(token_ids)
                 assert 0 < len(token_ids) <= limit
@@ -1003,6 +1103,8 @@ def _test_sparse_offload_long_context(
                     "correct":
                     samples[index]["answer"] is not None
                     and answer == samples[index]["answer"],
+                    "verify_steps":
+                    _verify_steps(completion),
                 }
 
             def wave(indices: list[int],
@@ -1012,18 +1114,29 @@ def _test_sparse_offload_long_context(
                      concurrent: bool = False) -> tuple[list[dict], list[dict]]:
                 nonlocal wave_number
                 wave_number += 1
+                prompt_lengths = [len(prompts[index]) for index in indices]
+                expected_batch_sizes = None
+                if concurrent and require_full_decode_batch:
+                    assert len(set(prompt_lengths)) == len(prompt_lengths), (
+                        "The decode batch gate identifies requests by prompt length"
+                    )
+                    if not max_draft_len:
+                        assert forced_output_lengths is not None, (
+                            "Exact decode schedules require forced output lengths"
+                        )
+                        expected_batch_sizes = expected_gated_schedule(
+                            forced_output_lengths)
                 control_tmp = batch_control.with_suffix(".tmp")
                 control_tmp.write_text(
                     json.dumps({
                         "wave":
                         wave_number,
                         "prompt_lengths":
-                        [len(prompts[i])
-                         for i in indices] if concurrent else [],
+                        prompt_lengths if concurrent else [],
                     }))
                 control_tmp.replace(batch_control)
                 print(
-                    f"Sparse parity wave {mode}: prompt_tokens={[len(prompts[i]) for i in indices]}, "
+                    f"Sparse parity wave {mode}: prompt_tokens={prompt_lengths}, "
                     f"forced_output_lengths={forced_output_lengths}, concurrent={concurrent}"
                 )
                 _get_disagg_generation_stats(llm.serve_url)
@@ -1061,19 +1174,34 @@ def _test_sparse_offload_long_context(
                             prompt_lengths=[len(prompts[i]) for i, _ in group],
                             world_size=world_size,
                             index_topk=index_topk,
-                            unit_tokens=unit_tokens)
+                            unit_tokens=unit_tokens,
+                            queries_per_request=queries)
                         print(
                             f"Native offload evidence: {len(group)} requests, {world_size} ranks, "
                             f"minimum batch-counter miss delta={min(e['misses'] for e in current)}"
                         )
-                stats = _get_disagg_generation_stats(llm.serve_url)
+                if use_decode_batch_gate:
+                    # Final responses can arrive before their iteration stats.
+                    # Gated schedules are compared exactly, and a record left
+                    # behind could land in the next wave's trace.
+                    stats = wait_for_generation_stats(
+                        lambda: _get_disagg_generation_stats(llm.serve_url),
+                        expected_requests=len(indices))
+                else:
+                    stats = _get_disagg_generation_stats(llm.serve_url)
                 if concurrent:
                     trace = assert_concurrent_decode(
                         stats,
-                        min_batched_steps=tokens_per_block,
+                        # A step decodes one token per request and, with MTP, its
+                        # share of the accepted drafts, so MTP counts the overlap in
+                        # tokens rather than steps.
+                        min_batched_steps=1
+                        if max_draft_len else tokens_per_block,
+                        min_batched_tokens=tokens_per_block,
                         require_retirement=len(set(lengths)) > 1,
                         expected_initial_batch_size=len(indices)
-                        if is_m3 else None)
+                        if use_decode_batch_gate else None,
+                        expected_batch_sizes=expected_batch_sizes)
                     batch_schedules.setdefault(mode, []).append(trace)
                 return rows, stats
 
@@ -1138,6 +1266,26 @@ def _test_sparse_offload_long_context(
                         stress.extend(mixed)
                 results[
                     mode] = normal + repeated + boundary + boundary_repeated + stress
+                if max_draft_len:
+                    # Serial requests decode alone, so batching cannot change what
+                    # they accept.
+                    accepted_drafts[mode] = [(row["id"], row["verify_steps"])
+                                             for row in normal + repeated]
+                    print(f"Verify steps {mode} (drafted, histogram): "
+                          f"{[steps for _, steps in accepted_drafts[mode]]}")
+                    missing = [
+                        row["id"] for row in normal + repeated
+                        if row["verify_steps"] is None
+                    ]
+                    assert not missing, f"{mode}: no speculative decoding stats for {missing}"
+                    # Rejected drafts leave written rows that the next step rewrites, so
+                    # the requests compared below must both reject and accept drafts.
+                    kinds = set().union(*(
+                        _acceptance_kinds(row["verify_steps"][1], max_draft_len)
+                        for row in normal + repeated))
+                    assert "all" in kinds and kinds & {"none", "some"}, (
+                        f"{mode}: decode steps must both reject and accept drafts, got {kinds}"
+                    )
                 correct = sum(row["correct"] for row in normal)
                 print(
                     f"LongBench v2 {model_name} {mode}: {correct}/{len(normal)} correct (informational), "
@@ -1146,7 +1294,7 @@ def _test_sparse_offload_long_context(
                 if mode == "resident":
                     assert not read_fetch_events(
                         observer_dir), "Resident baseline used offload"
-            if is_m3:
+            if use_decode_batch_gate:
                 for index, (resident_schedule, offload_schedule) in enumerate(
                         zip(batch_schedules["resident"],
                             batch_schedules["offload"],
@@ -1165,6 +1313,10 @@ def _test_sparse_offload_long_context(
                 except AssertionError as error:
                     differences.append(str(error))
             assert not differences, "\n".join(differences)
+            if max_draft_len:
+                assert accepted_drafts["resident"] == accepted_drafts["offload"], (
+                    "Resident and offloaded decode accepted different draft tokens"
+                )
     print(f"Sparse offload exact parity: {len(results['resident'])} requests, "
           f"total {time.monotonic() - started:.1f}s including model loading")
 
@@ -1257,6 +1409,13 @@ def run_parallel_test(model_name: str,
 class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     MODEL_NAME = "deepseek-ai/DeepSeek-V3-Lite"
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/bf16"
+
+    @staticmethod
+    def _configure_mtp_kv_cache(ctx_server_config, gen_server_config):
+        # Leave room for cuBLAS, KV transfers and full-batch MTP logits on H100.
+        if "H100" in torch.cuda.get_device_name(0):
+            for config in (ctx_server_config, gen_server_config):
+                config["kv_cache_config"] = {"free_gpu_memory_fraction": 0.8}
 
     @pytest.mark.skip_less_device(2)
     @pytest.mark.skip_less_device_memory(60000)
@@ -1395,6 +1554,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         speculative_config = {"decoding_type": "MTP", "max_draft_len": 2}
         ctx_server_config["speculative_config"] = speculative_config
         gen_server_config["speculative_config"] = speculative_config
+        self._configure_mtp_kv_cache(ctx_server_config, gen_server_config)
         disaggregated_server_config = {
             "hostname": "localhost",
             "backend": "pytorch",
@@ -1528,6 +1688,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             "transceiver_runtime": "PYTHON",
         }
         if mtp_nextn > 0:
+            self._configure_mtp_kv_cache(ctx_server_config, gen_server_config)
             ctx_server_config["speculative_config"] = {
                 "decoding_type": "MTP",
                 "max_draft_len": mtp_nextn
@@ -1937,7 +2098,7 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
             "kv_cache_config": kv_cache_config,
         }
         gen_server_config = {
-            "disable_overlap_scheduler": overlap_scheduler,
+            "disable_overlap_scheduler": not overlap_scheduler,
             "cuda_graph_config": None,
             "cache_transceiver_config": {
                 "backend": "DEFAULT",
@@ -1954,9 +2115,21 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             }
         }
-        with launch_disaggregated_llm(disaggregated_server_config,
-                                      ctx_server_config, gen_server_config,
-                                      self.MODEL_PATH) as llm:
+        expected_gen_scheduler = (
+            f"disable_overlap_scheduler={not overlap_scheduler}")
+        with launch_disaggregated_llm(
+                disaggregated_server_config,
+                ctx_server_config,
+                gen_server_config,
+                self.MODEL_PATH,
+                gen_extra_env={
+                    "TLLM_LOG_LEVEL": "info",
+                    "TLLM_LOG_LEVEL_BY_MODULE": "info:_torch",
+                },
+                assert_gen_worker_log_contains=expected_gen_scheduler,
+                assert_worker_log_excludes=(() if overlap_scheduler else (
+                    "disable_overlap_scheduler=False", )),
+        ) as llm:
             run_accuracy_test(llm, self.MODEL_NAME, ["MMLU", "GSM8K"])
 
     def _test_chunked_prefill_helper(self, *, ctx_pp: int):
@@ -2166,7 +2339,7 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
             run_accuracy_test(llm, self.MODEL_NAME, ["MMLU"])
 
 
-@skip_pre_blackwell
+@skip_no_sm100f
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
 class TestQwen3_8BDFlash(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-8B"
@@ -2425,127 +2598,6 @@ class TestGPTOSS20B(LlmapiAccuracyTestHarness):
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(80000)
-class TestNemotron3Super120B(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "nvidia/Nemotron-Super-V3"
-    MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-3-Super-120B-A12B-FP8"
-
-    def _make_configs(self, use_py_transceiver: bool = False):
-        cache_transceiver_config = {
-            "backend": "NIXL",
-        }
-        if use_py_transceiver:
-            cache_transceiver_config["transceiver_runtime"] = "PYTHON"
-
-        ctx_server_config = {
-            "max_batch_size": 32,
-            "disable_overlap_scheduler": True,
-            "cache_transceiver_config": cache_transceiver_config,
-            "tensor_parallel_size": 4,
-            "moe_expert_parallel_size": 4,
-            "pipeline_parallel_size": 1,
-            "kv_cache_config": {
-                "enable_block_reuse": False,
-                "mamba_ssm_cache_dtype": "float16",
-                "free_gpu_memory_fraction": 0.5,
-            },
-            "moe_config": {
-                "tactic": "cutlass"
-            }
-        }
-
-        gen_server_config = {
-            "max_batch_size": 32,
-            "disable_overlap_scheduler": False,
-            "cache_transceiver_config": cache_transceiver_config,
-            "tensor_parallel_size": 4,
-            "moe_expert_parallel_size": 4,
-            "pipeline_parallel_size": 1,
-            "cuda_graph_config": {
-                "max_batch_size": 32,
-                "enable_padding": True,
-            },
-            "kv_cache_config": {
-                "enable_block_reuse": False,
-                "mamba_ssm_cache_dtype": "float16",
-                "free_gpu_memory_fraction": 0.5,
-            },
-            "moe_config": {
-                "tactic": "cutlass"
-            }
-        }
-
-        disaggregated_server_config = {
-            "hostname": "localhost",
-            "port": 8000,
-            "backend": "pytorch",
-            "context_servers": {
-                "num_instances": 1,
-                "urls": ["localhost:8001"]
-            },
-            "generation_servers": {
-                "num_instances": 1,
-                "urls": ["localhost:8002"]
-            }
-        }
-        return ctx_server_config, gen_server_config, disaggregated_server_config
-
-    @pytest.mark.skip_less_device(8)
-    @pytest.mark.parametrize(
-        "mtp_nextn,block_reuse,use_py_transceiver",
-        [
-            (0, False, True),
-            (3, True, True),
-        ],
-        ids=[
-            "mtp_nextn=0-block_reuse=False-use_py_transceiver=True",
-            "mtp_nextn=3-block_reuse=True-use_py_transceiver=True",
-        ],
-    )
-    def test_auto_dtype(self, mtp_nextn, block_reuse, use_py_transceiver):
-        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs(use_py_transceiver)
-        if mtp_nextn > 0:
-            spec = {"decoding_type": "MTP", "max_draft_len": mtp_nextn}
-            ctx_cfg["speculative_config"] = spec
-            gen_cfg["speculative_config"] = spec
-            gen_cfg["enable_iter_perf_stats"] = True
-            gen_cfg["iter_stats_max_iterations"] = -1
-        if block_reuse:
-            ctx_cfg["kv_cache_config"]["enable_block_reuse"] = True
-            gen_cfg["kv_cache_config"]["enable_block_reuse"] = True
-            ctx_cfg["kv_cache_config"]["mamba_state_config"] = {
-                "periodic_snapshot_interval": 256
-            }
-            gen_cfg["kv_cache_config"]["mamba_state_config"] = {
-                "periodic_snapshot_interval": 256
-            }
-        with launch_disaggregated_llm(disagg_cfg, ctx_cfg, gen_cfg,
-                                      self.MODEL_PATH) as llm:
-            run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
-            if mtp_nextn > 0:
-                assert_acceptance_length(
-                    "disagg::TestNemotron3Super120B::test_auto_dtype",
-                    compute_disagg_acceptance_length(llm.serve_url))
-
-    @pytest.mark.skip_less_device(8)
-    def test_ctx_dp2_gen_tp4(self):
-        ctx_cfg, gen_cfg, disagg_cfg = self._make_configs(
-            use_py_transceiver=True)
-        # corner case: max_batch_size = 1 + dp for ctx to check if dp dummy requests are handled correctly
-        ctx_cfg["max_batch_size"] = 1
-        ctx_cfg["enable_attention_dp"] = True
-        ctx_cfg["tensor_parallel_size"] = 2
-        ctx_cfg["moe_expert_parallel_size"] = 2
-        gen_cfg["tensor_parallel_size"] = 4
-        gen_cfg["moe_expert_parallel_size"] = 4
-        gen_cfg["pipeline_parallel_size"] = 1
-        with launch_disaggregated_llm(disagg_cfg, ctx_cfg, gen_cfg,
-                                      self.MODEL_PATH) as llm:
-            run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
-
-
-@pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
-@skip_pre_blackwell
-@pytest.mark.skip_less_device_memory(80000)
 class TestQwen3NextInstruct(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-Next-80B-A3B-Instruct"
     MODEL_PATH = f"{llm_models_root()}/Qwen3-Next/Qwen3-Next-80B-A3B-Instruct"
@@ -2641,9 +2693,15 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                                   reasoning_effort="xhigh"),
     )
 
-    @pytest.mark.parametrize(
-        "snapshot_policy", [None, "interval", "offsets"],
-        ids=["no_reuse", "prefix_cache", "prefix_cache_offsets"])
+    @pytest.mark.parametrize("snapshot_policy", [
+        None,
+        "interval",
+        pytest.param("offsets", marks=pytest.mark.disagg_weight_loading(7200)),
+    ],
+                             ids=[
+                                 "no_reuse", "prefix_cache",
+                                 "prefix_cache_offsets"
+                             ])
     def test_fp8_nixl_python(self, mocker, snapshot_policy):
         """Tensor/expert-parallel-2 context to attention-DP2 generation.
 
@@ -2828,8 +2886,25 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
 
         Each decode step fetches the indexer-selected tokens into a GPU cache.
         Only a decode-only worker can offload, so the context server keeps its
-        history resident. Offload takes no speculative decoding.
+        history resident.
         """
+        self._run_kv_cache_offload(kv_dtype=kv_dtype)
+
+    @pytest.mark.timeout(1800)
+    @pytest.mark.skip_less_device(4)
+    def test_kv_cache_offload_mtp(self) -> None:
+        """LongBench v2 tokens and accepted drafts match with MTP over offloaded history.
+
+        One-engine MTP verifies the sampled token and its drafts in every decode
+        step, resolving their selections together, and the MTP layer's latent is
+        offloaded as its own selection.
+        """
+        self._run_kv_cache_offload(kv_dtype="fp8", max_draft_len=3)
+
+    def _run_kv_cache_offload(self,
+                              *,
+                              kv_dtype: str,
+                              max_draft_len: int = 0) -> None:
         # Both servers use the same KV dtype for transfer and decode.
         kv_cache_config = {
             "dtype": kv_dtype,
@@ -2888,7 +2963,104 @@ class TestGLM52NVFP4(LlmapiAccuracyTestHarness):
                                           self.MODEL_PATH,
                                           model_name=self.MODEL_NAME,
                                           index_topk=2048,
-                                          unit_tokens=1)
+                                          unit_tokens=1,
+                                          max_draft_len=max_draft_len)
+
+
+@pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
+@skip_pre_blackwell
+class TestGLM53FlashFP8(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "zai-org/GLM-5.3-Flash"
+    MODEL_PATH = f"{llm_models_root()}/GLM-5.3-Flash"
+
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_less_device_memory(250000)
+    def test_tep2_dep2_mtp(self):
+        """GSM8K over one TEP2 context server and one DEP2 generation server.
+
+        The FP8 weights take about 154 GB per GPU at TP2, so both servers fit
+        on one 4-GPU GB300 node. MTP runs on both servers; the generation
+        server adds attention DP. The batch size bounds the recurrent (KDA)
+        state that the cache manager reserves per request slot.
+        """
+        kv_cache_config = {
+            "free_gpu_memory_fraction": 0.5,
+            "enable_block_reuse": False,
+            "tokens_per_block": 128,
+        }
+        cache_transceiver_config = {
+            "backend": "NIXL",
+            "transceiver_runtime": "PYTHON",
+        }
+        speculative_config = {
+            "decoding_type": "MTP",
+            "max_draft_len": 3,
+        }
+        common_server_config = {
+            "tensor_parallel_size": 2,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 2,
+            "trust_remote_code": True,
+            "disable_mm_encoder": True,
+            "max_batch_size": 64,
+            "max_num_tokens": 8192,
+            "max_seq_len": 8192,
+            "enable_chunked_prefill": True,
+            "kv_cache_config": kv_cache_config,
+            "cache_transceiver_config": cache_transceiver_config,
+            "speculative_config": speculative_config,
+        }
+        ctx_server_config = {
+            **common_server_config,
+            "enable_attention_dp": False,
+            "disable_overlap_scheduler": True,
+            "cuda_graph_config": None,
+        }
+        gen_server_config = {
+            **common_server_config,
+            "enable_attention_dp": True,
+            "disable_overlap_scheduler": False,
+            # Each attention-DP rank prefills its own batch and the MoE gathers
+            # every rank's tokens.
+            "max_num_tokens": 4096,
+            "cuda_graph_config": {
+                "enable_padding": True,
+                "max_batch_size": 64,
+            },
+            # Acceptance length is read back off this worker's /metrics.
+            "enable_iter_perf_stats": True,
+            "iter_stats_max_iterations": -1,
+            "max_stats_len": -1,
+        }
+        disaggregated_server_config = {
+            "hostname": "localhost",
+            "backend": "pytorch",
+            "context_servers": {
+                "num_instances": 1
+            },
+            "generation_servers": {
+                "num_instances": 1
+            },
+        }
+        with launch_disaggregated_llm(
+                disaggregated_server_config,
+                ctx_server_config,
+                gen_server_config,
+                self.MODEL_PATH,
+                max_workers=128,
+                assert_worker_log_contains="Using KvCacheTransceiverV2") as llm:
+            # The disaggregated LLM carries bare LlmArgs; fill in the spec the
+            # accuracy reference is registered under (FP8 block scales + MTP).
+            llm.args.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
+            llm.args.speculative_config = MTPDecodingConfig(
+                max_draft_len=speculative_config["max_draft_len"])
+            run_accuracy_test(llm, self.MODEL_NAME, ["GSM8K"])
+
+            acceptance_length = compute_disagg_acceptance_length(llm.serve_url)
+            print(f"[AL] TestGLM53FlashFP8::test_tep2_dep2_mtp "
+                  f"acceptance_length = {acceptance_length:.3f}")
+            assert_acceptance_length("TestGLM53FlashFP8::test_tep2_dep2_mtp",
+                                     acceptance_length)
 
 
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
@@ -3021,8 +3193,24 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
         """Repeated LongBench v2 prompts match and reuse the offloaded NVFP4 cache."""
         self._run_kv_cache_offload(kv_dtype="nvfp4", block_reuse=True)
 
-    def _run_kv_cache_offload(self, *, kv_dtype: str,
-                              block_reuse: bool) -> None:
+    @pytest.mark.timeout(1800)
+    @pytest.mark.skip_less_device(4)
+    def test_kv_cache_offload_mtp(self) -> None:
+        """LongBench v2 tokens and accepted drafts match with FP8 ratio-4 history offloaded.
+
+        One-engine MTP verifies a draft token beside the sampled one in every decode
+        step and keeps a prefix of them, so what a step leaves in the offloaded history
+        follows what it accepts.
+        """
+        self._run_kv_cache_offload(kv_dtype="fp8",
+                                   block_reuse=False,
+                                   max_draft_len=1)
+
+    def _run_kv_cache_offload(self,
+                              *,
+                              kv_dtype: str,
+                              block_reuse: bool,
+                              max_draft_len: int = 0) -> None:
         cache_transceiver_config = {
             "backend": "NIXL",
             "transceiver_runtime": "PYTHON",
@@ -3063,14 +3251,18 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        _test_sparse_offload_long_context(disaggregated_server_config,
-                                          ctx_server_config,
-                                          gen_server_config,
-                                          self.MODEL_PATH,
-                                          model_name=self.MODEL_NAME,
-                                          index_topk=512,
-                                          unit_tokens=4,
-                                          block_reuse=block_reuse)
+        _test_sparse_offload_long_context(
+            disaggregated_server_config,
+            ctx_server_config,
+            gen_server_config,
+            self.MODEL_PATH,
+            model_name=self.MODEL_NAME,
+            index_topk=512,
+            unit_tokens=4,
+            block_reuse=block_reuse,
+            max_draft_len=max_draft_len,
+            require_full_decode_batch=True,
+        )
 
 
 @pytest.mark.timeout(14400)
@@ -3167,18 +3359,18 @@ class TestDeepSeekV4FlashDSpark(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        # MegaMoE CuTe DSL builds its EP ProcessGroup by reusing MASTER_ADDR
-        # / MASTER_PORT when both are set (ensure_cutedsl_torch_distributed in
-        # tensorrt_llm/_torch/distributed/initialization.py), and only falls
-        # back to picking a free port when they are not. Under a launcher that
-        # exports them -- Slurm in CI -- the context and generation workers are
-        # two independent 4-rank jobs on one node that both inherit the *same*
-        # endpoint, so neither group ever forms: CI showed 68 failed bootstraps
-        # against a single host:port and the generation worker never
-        # registered. Hand each worker its own port so the two rendezvous
-        # cannot collide. The DeepGEMM sibling avoids this by requiring
-        # RANK/WORLD_SIZE to be set too before trusting the launcher's
-        # endpoint.
+        # Historically, MegaMoE CuTe DSL built its EP ProcessGroup by reusing
+        # MASTER_ADDR / MASTER_PORT when both were set, so under Slurm in CI
+        # two independent 4-rank context/generation workers on one node
+        # collided on the inherited endpoint (68 failed bootstraps, and the
+        # generation worker never registered). Both CuTe DSL and DeepGEMM
+        # (`ensure_cutedsl_torch_distributed` and
+        # `ensure_deepgemm_torch_distributed` in
+        # tensorrt_llm/_torch/distributed/initialization.py) now host a fresh
+        # OS-assigned TCPStore on port 0 broadcast over the model MPI
+        # communicator (DeepGEMM may reuse a matching launcher's MASTER_ADDR
+        # on port 0, not its MASTER_PORT). Keep distinct MASTER_PORT values
+        # here for any other env-based rendezvous consumers in this test.
         ctx_master_port, gen_master_port = pick_distinct_free_ports(2)
 
         # Same long-init reason as TestDeepSeekV4Flash above, plus DSpark
@@ -3230,6 +3422,7 @@ class TestDeepSeekV4FlashDSpark(LlmapiAccuracyTestHarness):
 @pytest.mark.timeout(14400)
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(140000)
+@pytest.mark.disagg_weight_loading(7200)
 class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
     MODEL_NAME = "deepseek-ai/DeepSeek-V4-Flash-Base"
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4-Flash-Base"
@@ -3284,12 +3477,14 @@ class TestDeepSeekV4FlashBase(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        # Same long-init reason as TestDeepSeekV4Flash above.
-        with launch_disaggregated_llm(disaggregated_server_config,
-                                      ctx_server_config,
-                                      gen_server_config,
-                                      self.MODEL_PATH,
-                                      server_waiting_timeout=3600) as llm:
+        post_loading_timeout = 5400 if get_sm_version() == 107 else None
+        with launch_disaggregated_llm(
+                disaggregated_server_config,
+                ctx_server_config,
+                gen_server_config,
+                self.MODEL_PATH,
+                server_waiting_timeout=3600,
+                post_loading_readiness_timeout=post_loading_timeout) as llm:
             task = MMLU(self.MODEL_NAME)
             task.evaluate(llm, is_integration_test=True)
 

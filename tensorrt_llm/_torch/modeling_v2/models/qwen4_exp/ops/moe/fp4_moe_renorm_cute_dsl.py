@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """NVFP4 MoE layer entered with router logits, on TRT-LLM's CuTe DSL Blackwell
-MoE kernels: Renormalize routing (`renorm_moe_routing_op`), the token sort,
+and Rubin MoE kernels: Renormalize routing (`renorm_moe_routing_op`), the token sort,
 a gathered grouped FC1 GEMM with SwiGLU and NVFP4 requantization in its
 epilogue, and a grouped FC2 GEMM that scatter-adds the routing-weighted rows
 into the output -- the layer `fp4_block_scale_moe_renorm_routed` computes, for
@@ -10,11 +10,14 @@ family's layout."""
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as _cdo
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_block_scale_moe_renorm_routed import (
     CERTIFIED_PAIRS,
     _ckpt,
@@ -77,6 +80,48 @@ class _Fc2HintRunner(_cdo.Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRun
 
 _RUNNERS: dict = {}
 
+# Routing tile to pinned Rubin FC1 and FC2 tactics. The 2-CTA tile reduces
+# prefill GEMM time at large row counts.
+_RUBIN_TILE256_MIN_ROWS = 32768  # capacity: fixed: dispatch threshold
+_RUBIN_TACTICS = {
+    128: (
+        ((128, 256, 256), (128, 256, 128), (1, 1), False, "cpasync"),
+        ((128, 256, 256), (128, 256, 128), (1, 1), False),
+    ),
+    256: (
+        ((256, 256, 256), (256, 256, 128), (2, 1), False, "cpasync"),
+        ((256, 256, 256), (256, 256, 128), (2, 1), False),
+    ),
+}
+_RUBIN_RUNNERS: dict = {}
+
+
+class CuteDslMoeRunners(NamedTuple):
+    rubin: bool
+    small: tuple
+    large: tuple
+
+
+def _rubin_runners(num_experts: int, top_k: int, tile: int) -> tuple:
+    key = (num_experts, top_k, tile)
+    if key not in _RUBIN_RUNNERS:
+        _RUBIN_RUNNERS[key] = (
+            _cdo.Sm107BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+                num_experts,
+                top_k,
+                num_experts,
+                0,
+                tile,
+                16,
+                activation_type=ActivationType.Swiglu,
+                swiglu_limit_scalar=_SWIGLU_LIMIT,
+            ),
+            _cdo.Sm107BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
+                num_experts, top_k, num_experts, 0, tile, torch.bfloat16, 16
+            ),
+        )
+    return _RUBIN_RUNNERS[key]
+
 
 def _runners(num_experts: int, top_k: int) -> tuple:
     """`(fc1, fc2, fc2 with L2 hints)` for a geometry, built once (they hold compiled kernels)."""
@@ -99,6 +144,16 @@ def _runners(num_experts: int, top_k: int) -> tuple:
     return _RUNNERS[key]
 
 
+def prepare_cute_dsl_moe_runners(num_experts: int, top_k: int, *, rubin: bool) -> CuteDslMoeRunners:
+    """Prepare the FC1/FC2 runner pairs for the loaded expert layout."""
+    if rubin:
+        return CuteDslMoeRunners(
+            rubin, _rubin_runners(num_experts, top_k, 128), _rubin_runners(num_experts, top_k, 256)
+        )
+    fc1, fc2, fc2_hint = _runners(num_experts, top_k)
+    return CuteDslMoeRunners(rubin, (fc1, fc2), (fc1, fc2_hint))
+
+
 class Fp4MoeRenormCuteDsl(OpWrapper):
     """One NVFP4 MoE layer whose routing happens inside the call, on the CuTe
     DSL MoE kernels. Same function as `fp4_block_scale_moe_renorm_routed`:
@@ -108,7 +163,8 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
     weighted sum. Returns the combined `[T, H]` bf16 rows.
 
     Operands, in this kernel family's layout (see `weights.py`): `fc1_w`
-    `[E, 2I, H/2]` uint8, `[up ; gate]` rows interleaved in 64-row groups;
+    `[E, 2I, H/2]` uint8, interleaved in up/gate groups of 64 on SM103 or
+    gate/up groups of 16 on SM107;
     `fc1_s` `[E, 2I, H/16]` e4m3 bytes in that row order, 128x4-swizzled;
     `fc2_w` `[E, H, I/2]` as stored; `fc2_s` `[E, H, I/16]` swizzled.
     `hidden_states` / `hidden_states_scale` are the NVFP4 activation with
@@ -120,7 +176,7 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
     accumulator (the routed entry's `output2_scale_scalar`).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = archs.SERVED_ARCHS
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -135,6 +191,14 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
             why="16384 rows: max_num_tokens of the tuned config; the sort's cooperative kernel",
             spec=_ckpt(16384),
         ),
+        Cell(
+            why="1 row: single-request Rubin decode",
+            spec={**_ckpt(1), "capability": archs.SM_107},
+        ),
+        Cell(
+            why="32768 rows: first batch using the 256-row Rubin tile",
+            spec={**_ckpt(_RUBIN_TILE256_MIN_ROWS), "capability": archs.SM_107},
+        ),
     )
 
     note = """
@@ -144,25 +208,25 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
     expert (e2m1 x e4m3-block x fp32-alpha products accumulated in fp32, SwiGLU
     on the FC1 accumulator, the FC2 input requantized to NVFP4 with 16-element
     blocks), but not bitwise: the GEMMs' accumulation order differs, and the
-    weighted sum over a token's experts is a scatter-add with fp32 atomics, so
-    its order -- and the output's last bit -- varies between launches. Both sit
-    inside the routed entry's band against its fp32 reference.
+    weighted sum over a token's experts is a scatter-add whose order can vary
+    between launches. Rubin reduces into the bf16 output buffer.
 
     One FC2 activation scale for all experts: the routed entry takes it per
-    expert (folded into `output1_scale_scalar`); a checkpoint whose experts
-    disagree on `down_proj.input_scale` cannot use this entry as is.
+    expert (folded into `output1_scale_scalar`); this op takes a single scale,
+    and `modeling.py` collapses per-expert `down_proj.input_scale` to `max`.
 
     Kernels (all TRT-LLM's): `trtllm::moe_topk_sort` (routing + tile metadata),
     `trtllm::moe_output_memset_inplace` (zeroes the rows the scatter-add
     touches; on `memset_stream` beside FC1 when given), the gathered FC1 runner
     and the finalize-fused FC2 runner, both with pinned tactics (no AutoTuner
-    lookup); FC2's kernel runs with a K-tile of 128, a row-owned epilogue and,
-    from `L2_HINT_MIN_ROWS` rows, L2 cache hints. Not CUDA-graph certified
-    (prefill steps run eagerly or under the breakable prefill graph).
+    lookup). On SM103, FC2 uses a K-tile of 128, a row-owned epilogue and,
+    from `L2_HINT_MIN_ROWS` rows, L2 cache hints. On SM107, the single-copy
+    backend also uses this op during decode and captures its memset on the
+    main stream.
 
     Hard limits
-      T            certified 4096..16384 (the target calls it from
-                   `_CUTE_DSL_MOE_MIN_ROWS` = 4096 rows)
+      T            SM103 prefill copy: 4096..16384 rows.
+                   SM107 single-copy backend: prefill and decode.
       num_experts  512, top_k 10 (the routed entry's CERTIFIED_PAIRS)
     """
 
@@ -181,20 +245,30 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
         num_experts: int,
         top_k: int,
         memset_stream: torch.cuda.Stream | None = None,
+        *,
+        runners: CuteDslMoeRunners,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         tokens = hidden_states.shape[0]
         hidden = hidden_states.shape[1] * 2
-        fc1, fc2, fc2_hint = _runners(num_experts, top_k)
-        if tokens >= L2_HINT_MIN_ROWS:
-            fc2 = fc2_hint
+        if runners.rubin:
+            large = tokens >= _RUBIN_TILE256_MIN_ROWS
+            tile = 256 if large else 128
+            fc1, fc2 = runners.large if large else runners.small
+            fc1_tactic, fc2_tactic = _RUBIN_TACTICS[tile]
+        else:
+            tile = TILE_TOKENS
+            fc1, fc2 = runners.large if tokens >= L2_HINT_MIN_ROWS else runners.small
+            fc1_tactic, fc2_tactic = FC1_TACTIC, FC2_TACTIC
         # Renormalize routing and the tile sort in one launch: the same (expert, weight) pairs
         # (weights rounded to bf16 once) and slot order as `renorm_moe_routing_op` + `moe_sort`.
         t2e, t2lim, e2p, p2e, _, live, weights = torch.ops.trtllm.moe_topk_sort(
             routing_logits, None, num_experts, top_k, None, None, 0, num_experts, None,
-            TILE_TOKENS, 1,
+            tile, 1,
         )  # fmt: skip
         scales = weights.float()
-        out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
+        if out is None:
+            out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
 
         def memset() -> None:
             torch.ops.trtllm.moe_output_memset_inplace(
@@ -203,7 +277,7 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
                 expanded_idx_to_permuted_idx=e2p,
                 permuted_idx_to_expanded_idx=p2e,
                 num_non_exiting_tiles=live,
-                tile_tokens_dim=TILE_TOKENS,
+                tile_tokens_dim=tile,
                 top_k=top_k,
                 ep_size=1,
                 enable_alltoall=False,
@@ -219,21 +293,21 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
             memset_stream.wait_stream(main)
             with torch.cuda.stream(memset_stream):
                 memset()
-        h, h_sf = fc1.forward(
-            [
-                hidden_states.view(_FP4),
-                fc1_w.view(_FP4),
-                hidden_states_scale.view(torch.uint8).view(tokens, hidden // 16),
-                fc1_s.view(torch.uint8),
-                fc1_alpha,
-                t2e,
-                t2lim,
-                p2e,
-                live,
-                fc2_input_scale,
-            ],
-            tactic=FC1_TACTIC,
-        )
+        fc1_inputs = [
+            hidden_states.view(_FP4),
+            fc1_w.view(_FP4),
+            hidden_states_scale.view(torch.uint8).view(tokens, hidden // 16),
+            fc1_s.view(torch.uint8),
+            fc1_alpha,
+            t2e,
+            t2lim,
+            p2e,
+            live,
+            fc2_input_scale,
+        ]
+        if runners.rubin:
+            fc1_inputs += [None, None]  # Optional outputs for the Rubin runner.
+        h, h_sf = fc1.forward(fc1_inputs, tactic=fc1_tactic)
         if memset_stream is not None:
             main.wait_stream(memset_stream)
         else:
@@ -252,7 +326,7 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
                 live,
                 scales,
             ],
-            tactic=FC2_TACTIC,
+            tactic=fc2_tactic,
         )
         return out
 
@@ -287,6 +361,9 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
         num_experts: int,
         top_k: int,
         memset_stream: torch.cuda.Stream | None = None,
+        *,
+        runners: CuteDslMoeRunners,
+        out: torch.Tensor | None = None,
     ) -> None:
         for name, tensor in (
             ("routing_logits", routing_logits),
@@ -302,6 +379,16 @@ class Fp4MoeRenormCuteDsl(OpWrapper):
             f"(num_experts, top_k) = ({num_experts}, {top_k}) is not certified"
         )
         tokens, half_hidden = hidden_states.shape
+        if out is not None:
+            assert out.shape == (tokens, 2 * half_hidden) and out.dtype == torch.bfloat16
+            assert out.device == hidden_states.device and out.is_contiguous()
+            assert out.data_ptr() % 16 == 0, "out must be 16-byte aligned"
+        if memset_stream is not None:
+            assert memset_stream.device == hidden_states.device
+        if runners.rubin:
+            assert fc1_w.shape[1] % 256 == 0 and (2 * half_hidden) % 256 == 0, (
+                "pinned Rubin FC1 tactics require 2*I and H divisible by 256"
+            )
         assert hidden_states_scale.numel() == tokens * half_hidden * 2 // 16, (
             "hidden_states_scale must hold one linear e4m3 scale a 16-element block"
         )

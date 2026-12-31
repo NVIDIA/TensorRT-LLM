@@ -3,7 +3,9 @@
 """Strict comparisons shared by the sparse offload model tests and their CPU guards."""
 
 import json
+import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 # One complete short-split document per LongBench v2 domain. Selection uses prompt
@@ -136,19 +138,74 @@ class DecodeBatchGate:
         )
 
 
+def expected_gated_schedule(output_lengths: list[int]) -> list[int]:
+    """Compute decode batch sizes after prefill samples each request's first token."""
+    decode_steps = sorted(length - 1 for length in output_lengths)
+    batch_sizes = []
+    previous_step = 0
+    for completed, step in enumerate(decode_steps):
+        batch_sizes.extend([len(decode_steps) - completed] * (step - previous_step))
+        previous_step = step
+    return batch_sizes
+
+
+def wait_for_generation_stats(
+    read_stats: Callable[[], list[dict]], *, expected_requests: int
+) -> list[dict]:
+    """Collect a whole wave's stats, polling until every request is counted.
+
+    Final responses can arrive before their iteration stats. Each read keeps its own
+    timeout, since a read drains the worker's buffer; the 10 s budget only bounds how
+    long to keep polling for a late record.
+
+    The stats end at the record that counts the last completion. With speculative decoding
+    under the overlap scheduler, the step already running at that point reports one more
+    record, and only timing decides whether a read catches it.
+    """
+    deadline = time.monotonic() + 10
+    stats = []
+    completed = 0
+    while True:
+        for stat in read_stats():
+            if completed < expected_requests:
+                stats.append(stat)
+            completed += stat.get("numCompletedRequests", 0)
+        if completed >= expected_requests or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    assert completed == expected_requests, (
+        f"Generation stats cover {completed}/{expected_requests} requests"
+    )
+    return stats
+
+
 def assert_concurrent_decode(
     stats: list[dict],
     *,
     min_batched_steps: int,
+    min_batched_tokens: int = 0,
     require_retirement: bool = False,
     expected_initial_batch_size: int | None = None,
+    expected_batch_sizes: list[int] | None = None,
 ) -> list[int]:
-    """Require sustained overlap and, optionally, decode after a request retires."""
+    """Check sustained overlap, retirement, and any expected decode schedule.
+
+    A batched step decodes one token per request plus, with speculative decoding, its
+    share of the step's accepted drafts. ``min_batched_steps`` bounds the batched steps
+    and ``min_batched_tokens`` the tokens a request decoded in them.
+    """
     active_counts = [
         stat.get("inflightBatchingStats", {}).get("numGenRequests", 0) for stat in stats
     ]
     batched = [i for i, count in enumerate(active_counts) if count > 1]
     assert len(batched) >= min_batched_steps, f"Only {len(batched)} batched decode iterations"
+    batched_tokens = sum(
+        1 + (stats[i].get("specDecodingStats") or {}).get("numAcceptedTokens", 0) / active_counts[i]
+        for i in batched
+    )
+    assert batched_tokens >= min_batched_tokens, (
+        f"Only {batched_tokens} tokens decoded in batched steps; need {min_batched_tokens}"
+    )
     if require_retirement:
         assert 1 in active_counts[batched[-1] + 1 :], (
             "Mixed-length wave did not decode after one request retired: "
@@ -158,6 +215,10 @@ def assert_concurrent_decode(
     if expected_initial_batch_size is not None:
         assert trace[0] == expected_initial_batch_size, (
             f"Parity wave started with {trace[0]} of {expected_initial_batch_size} requests"
+        )
+    if expected_batch_sizes is not None:
+        assert trace == expected_batch_sizes, (
+            f"Expected decode batch sizes {expected_batch_sizes}; observed {trace}"
         )
     print(
         f"Concurrent decode evidence: {len(batched)} batched steps, retirement={require_retirement}"
@@ -172,8 +233,13 @@ def assert_host_fetches(
     world_size: int,
     index_topk: int,
     unit_tokens: int,
+    queries_per_request: int = 1,
 ) -> None:
     """Require fetch participation and positive native misses on every rank.
+
+    A request's selectable history at its first fetch is its prompt plus the
+    ``queries_per_request`` tokens that step feeds. A backend may count the block
+    those tokens only partly fill.
 
     Counters are per native Batch. Serial requests get individual evidence;
     concurrent requests have overlapping counter intervals, which must not be
@@ -197,7 +263,10 @@ def assert_host_fetches(
             )
             assert row["index_topk"] == index_topk and row["unit_tokens"] == unit_tokens
             assert any(
-                abs(units - length // unit_tokens) <= 1 for units in row["selectable_units"]
+                (length - 1) // unit_tokens
+                <= units
+                <= math.ceil((length + queries_per_request) / unit_tokens)
+                for units in row["selectable_units"]
             ), (
                 f"rank {rank}: selectable history {row['selectable_units']} does not match prompt {length}"
             )

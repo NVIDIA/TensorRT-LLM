@@ -6,6 +6,9 @@ import bisect
 import functools
 import re
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -19,6 +22,9 @@ _PREFILL_GROUP_SIZE = 4
 # composition of a chunk does not create a plan (the wrapper requires
 # routes <= rows, so chunks shorter than the bucket plan per row count).
 _PREFILL_ROUTE_BUCKET = 256
+# Cache padded host route offsets by row count and chunk-relative boundaries.
+# Evict the oldest insertion first. Cache hits do not refresh that order.
+_PREFILL_ROUTE_CACHE_SIZE = 256
 # The wrapper re-prepares its launch, with a host readback of the route
 # offsets, whenever the q/out shape changes. Full chunks share one shape;
 # tail chunks are padded to this many rows so each padded shape keeps its
@@ -38,11 +44,25 @@ _KV_BLOCK_SIZE = 4
 _SUPPORTED_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 _SUPPORTED_Q_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_KV_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
-_FP8_MAX = 448.0
 # Positional arguments the vendored metadata plan passes to run_fixed. A
 # flashinfer wheel whose metadata csrc is older or newer than the vendored
 # tree fails the TVM-FFI arity check at the first run instead of launching.
 _METADATA_RUN_FIXED_ARGS = 15
+
+PrimsTSGraphResources = dict[int, tuple[object, torch.Tensor]]
+_graph_resources: ContextVar[PrimsTSGraphResources | None] = ContextVar(
+    "qsa_prims_ts_graph_resources", default=None
+)
+
+
+@contextmanager
+def capture_prims_ts_graph_resources(resources: PrimsTSGraphResources) -> Iterator[None]:
+    """Give the graph runner ownership of storage used by captured PrimTS launches."""
+    token = _graph_resources.set(resources)
+    try:
+        yield
+    finally:
+        _graph_resources.reset(token)
 
 
 @functools.cache
@@ -68,10 +88,10 @@ def prims_ts_available() -> bool:
 
 @functools.cache
 def _metadata_module_reason() -> str | None:
-    from ...prims_ts import q_token_kv_block_sparse_metadata as metadata
+    from ...prims_ts.variants.q_token_kv_block_sparse_metadata import metadata
 
     try:
-        module = metadata._get_prims_ts_q_token_kv_block_sparse_metadata_module()
+        module = metadata.get_metadata_module()
     except Exception as error:
         return f"the metadata module is unavailable: {error}"
     try:
@@ -240,21 +260,71 @@ class _PrimsTSSparseCore:
     def __init__(self) -> None:
         self._plans: dict[tuple, _Plan] = {}
         self._workspace: torch.Tensor | None = None
-        # Graphs captured before a growth keep the old buffer's address.
-        self._retired_workspaces: list[torch.Tensor] = []
+        # Captures outside the graph runner have no teardown hook for these references.
+        self._unmanaged_graph_resources: PrimsTSGraphResources = {}
         self._qo_indptr: dict[tuple, torch.Tensor] = {}
         self._qo_indptr_key: tuple | None = None
         self._qo_indptr_buffer_key: tuple | None = None
+        self._host_route_offsets: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
         self._lock = threading.Lock()
+        # Workspace replacements that dropped prepared plans (see plan_drops()).
+        self.plan_drops = 0
+
+    def clear(self, device_index: int | None = None) -> None:
+        """Release cached PrimTS plans, shared workspace, and route buffers.
+
+        Args:
+            device_index: CUDA device index to clear, or ``None`` to clear all devices.
+        """
+        with self._lock:
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                ws = self._workspace
+                if ws is not None and (device_index is None or ws.device.index == device_index):
+                    self._workspace = None
+                if device_index is None:
+                    if self._plans:
+                        self.plan_drops += 1
+                    self._plans.clear()
+                    self._qo_indptr.clear()
+                    self._qo_indptr_key = None
+                    self._qo_indptr_buffer_key = None
+                    self._host_route_offsets.clear()
+                    self._unmanaged_graph_resources.clear()
+                else:
+                    dropped_keys = [k for k in self._plans if k[0] == device_index]
+                    if dropped_keys:
+                        self.plan_drops += 1
+                    for key in dropped_keys:
+                        del self._plans[key]
+                    for key in [k for k in self._qo_indptr if k[0] == device_index]:
+                        del self._qo_indptr[key]
+                    if self._qo_indptr_key is not None and self._qo_indptr_key[0] == device_index:
+                        self._qo_indptr_key = None
+                        self._qo_indptr_buffer_key = None
+                    for key, (_, res_ws) in list(self._unmanaged_graph_resources.items()):
+                        if res_ws.device.index == device_index:
+                            del self._unmanaged_graph_resources[key]
 
     def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
         ws = self._workspace
         if ws is None or ws.device != device or ws.numel() < nbytes:
-            # Plans bind typed views into the workspace; growth invalidates them.
-            self._plans.clear()
             if ws is not None:
-                self._retired_workspaces.append(ws)
+                # PrimTS launches use one ordered lane. Protect eager uses still
+                # queued on that lane when tensors were allocated on another stream.
+                stream = torch.cuda.current_stream(ws.device)
+                ws.record_stream(stream)
+                for plan in self._plans.values():
+                    prepared = plan.wrapper.prepared_plan
+                    if prepared is not None:
+                        offsets = prepared.attention_plan.qo_indptr
+                        if offsets is not None:
+                            offsets.record_stream(stream)
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
+            if self._plans:
+                self.plan_drops += 1
+            self._plans.clear()
             self._workspace = ws
         return ws
 
@@ -273,14 +343,21 @@ class _PrimsTSSparseCore:
         layout = (device.index, rows, request_boundaries)
         if layout == self._qo_indptr_key:
             return self._qo_indptr[self._qo_indptr_buffer_key]
-        host = make_qo_indptr(
-            torch.tensor(request_boundaries, dtype=torch.int32),
-            rows,
-            group_size=_PREFILL_GROUP_SIZE,
-            device="cpu",
-        )
-        routes = min(rows, -(-(host.numel() - 1) // _PREFILL_ROUTE_BUCKET) * _PREFILL_ROUTE_BUCKET)
-        host = torch.cat([host, host[-1:].expand(routes + 1 - host.numel())])
+        host_key = (rows, request_boundaries)
+        host = self._host_route_offsets.get(host_key)
+        if host is None:
+            host = make_qo_indptr(
+                torch.tensor(request_boundaries, dtype=torch.int32, device="cpu"),
+                rows,
+                group_size=_PREFILL_GROUP_SIZE,
+                device="cpu",
+            )
+            route_count = host.numel() - 1
+            routes = min(rows, -(-route_count // _PREFILL_ROUTE_BUCKET) * _PREFILL_ROUTE_BUCKET)
+            host = torch.cat([host, host[-1:].expand(routes - route_count)])
+            if len(self._host_route_offsets) == _PREFILL_ROUTE_CACHE_SIZE:
+                del self._host_route_offsets[next(iter(self._host_route_offsets))]
+            self._host_route_offsets[host_key] = host
         buffer_key = (device.index, host.numel())
         buffer = self._qo_indptr.get(buffer_key)
         if buffer is None:
@@ -322,8 +399,10 @@ class _PrimsTSSparseCore:
             # with unit scale: the normed Q of this model sits well inside the
             # E4M3 range, and a per-call scale would need a host readback that
             # CUDA-graph capture forbids. This differs numerically from the
-            # Triton path, which upcasts K/V.
-            q = q.clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+            # Triton sparse core, which upcasts K/V.
+            from .kernels import triton_qsa_clamp_cast_fp8
+
+            q = triton_qsa_clamp_cast_fp8(q)
 
         q = q.contiguous()
         if is_decode:
@@ -438,6 +517,17 @@ class _PrimsTSSparseCore:
                     out_dtype=out_dtype,
                 )
                 plan = self._plans[key] = _Plan(wrapper)
+            else:
+                resources = _graph_resources.get()
+                if resources is not None or torch.cuda.is_current_stream_capturing():
+                    # Retain the prepared state itself since the wrapper can replace it.
+                    prepared = plan.wrapper.prepared_plan
+                    workspace = self._workspace
+                    assert workspace is not None
+                    if prepared is not None:
+                        if resources is None:
+                            resources = self._unmanaged_graph_resources
+                        resources[id(prepared)] = (prepared, workspace)
             wrapper = plan.wrapper
             run_out = out.view_as(route_q) if is_decode else out
             run_args = (
@@ -489,6 +579,29 @@ class _PrimsTSSparseCore:
 _CORE = _PrimsTSSparseCore()
 
 
+def clear_prims_ts_core(device_index: int | None = None) -> None:
+    """Release cached plans, workspace, and route buffers held by the process-wide QSA PrimTS core.
+
+    Call only after every CUDA graph that may replay a PrimTS launch is reset
+    and device work is synchronized. KV-cache sleep keeps its graphs; do not
+    call this function there or while another executor on the same device is live.
+
+    Args:
+        device_index: CUDA device index to clear, or ``None`` to clear all devices.
+    """
+    _CORE.clear(device_index=device_index)
+
+
+def plan_drops() -> int:
+    """How many times workspace growth or ``clear()`` dropped prepared plans of the process-wide core.
+
+    The next eager run of each dropped shape prepares it again. A CUDA graph capture of that shape
+    with no eager run first cannot, so a capture pass skips its eager forwards only when no plan
+    was dropped since the warmup-only pass prepared them.
+    """
+    return _CORE.plan_drops
+
+
 def prims_ts_sparse_gqa(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -538,6 +651,10 @@ def prims_ts_sparse_gqa(
 
 
 __all__ = [
+    "PrimsTSGraphResources",
+    "capture_prims_ts_graph_resources",
+    "clear_prims_ts_core",
+    "plan_drops",
     "prims_ts_available",
     "prims_ts_sparse_gqa",
     "resolve_sparse_core_backend",

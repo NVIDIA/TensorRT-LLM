@@ -58,6 +58,8 @@ def _request(
 class _RecomputeExecutor:
     """Minimal stand-in for PyExecutor exposing what recompute_active_requests uses."""
 
+    kv_connector_manager = None
+
     _DISAGG_TRANSFER_BOUND_STATES = PyExecutor._DISAGG_TRANSFER_BOUND_STATES
     _is_disagg_transfer_bound = PyExecutor._is_disagg_transfer_bound
 
@@ -81,12 +83,13 @@ class _RecomputeExecutor:
         # Must never be reached: it gathers under attention-DP.
         raise AssertionError("recompute must not consume the in-flight batch")
 
-    def _terminate_requests(self, requests):
+    def _terminate_requests(self, requests, *, for_recompute=False):
         # Terminating pops the request's response routing and releases its
         # multimodal inputs; a request that is re-prefilled needs both.
         raise AssertionError("recompute must not terminate the requests it re-prefills")
 
-    def _free_request_resources(self, request):
+    def _free_request_resources(self, request, *, for_recompute=False):
+        assert for_recompute is True
         self.freed.append(request)
 
     def _pause_recompute_request(self, request):

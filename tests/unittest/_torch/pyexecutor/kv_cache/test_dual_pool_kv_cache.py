@@ -38,7 +38,12 @@ from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.model_loader import validate_encoder_decoder_kv_cache_config
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
+    CapacitySchedulerPolicy,
+    KvCacheConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -126,7 +131,7 @@ def _make_model_config(
 
 def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     """Mock ModelEngine shell; a real engine needs GPU + loaded weights."""
-    engine = Mock(spec=ModelEngine, model=Mock())
+    engine = Mock(spec=ModelEngine, model=Mock(runtime_hooks=None))
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
@@ -202,6 +207,7 @@ def _make_creator(
 class TestSplitKvCacheBudgetForCross:
     """Test the budget splitting method directly."""
 
+    @pytest.mark.post_merge
     @pytest.mark.parametrize(
         "kv_quant,self_bytes_per_token,self_dtype",
         [
@@ -368,7 +374,9 @@ class TestSplitKvCacheBudgetForCross:
         with pytest.raises(ValueError, match="cross_kv_cache_fraction"):
             creator._split_kv_cache_budget_for_cross()
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     def test_split_free_fraction_when_budget_is_none(self, use_kv_cache_manager_v2: bool) -> None:
         config = _make_kv_cache_config(
             cross_kv_cache_fraction=0.5,
@@ -391,7 +399,9 @@ class TestSplitKvCacheBudgetForCross:
         assert self_config.free_gpu_memory_fraction == pytest.approx(0.4)
         assert config.free_gpu_memory_fraction == pytest.approx(0.8)
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     def test_split_free_fraction_when_budget_is_zero(self, use_kv_cache_manager_v2: bool) -> None:
         config = _make_kv_cache_config(
             cross_kv_cache_fraction=0.5,
@@ -519,7 +529,9 @@ class TestResourceManagerType:
 class TestCrossKvCacheConstruction:
     """Exercise the Steps 4 and 5 construction path beyond helper math."""
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     @pytest.mark.parametrize("kv_quant", [None, QuantAlgo.FP8, QuantAlgo.NVFP4])
     @pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])
@@ -972,7 +984,9 @@ class TestCrossKvCacheConstruction:
             (pytest.approx(0.45), expected_split),
         ]
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     def test_build_managers_preserves_disabled_feature_encoder_reuse(
         self, use_kv_cache_manager_v2: bool
     ) -> None:
@@ -1034,7 +1048,7 @@ class TestKVCacheV2SchedulerCrossParam:
     """KVCacheV2Scheduler should accept and store cross_kv_cache_manager."""
 
     def _make_mock_kv_mgr(self, tokens_per_block=64):
-        mgr = Mock(spec=KVCacheManagerV2)
+        mgr = Mock(spec=KVCacheManagerV2, dkv=None)
         mgr.tokens_per_block = tokens_per_block
         mgr._has_cp_helix = False
         mgr.enable_joint_kv_cache_reuse = False
@@ -1083,7 +1097,7 @@ class TestKVCacheV2SchedulerCrossParam:
         ("cache_transceiver_config", "enable_recompute_pause"),
         [
             (None, True),
-            (SimpleNamespace(backend="NIXL"), False),
+            (CacheTransceiverConfig(backend="NIXL"), False),
         ],
     )
     def test_factory_forwards_v2_scheduler_gates(
@@ -1164,6 +1178,7 @@ class TestKVCacheV2SchedulerCrossParam:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 class TestBindCapacitySchedulerCrossParam:
     """C++-bound V1 ``BindCapacityScheduler`` exposes cross-KV wiring.
 
@@ -1221,6 +1236,7 @@ class TestBindCapacitySchedulerCrossParam:
             impl.assert_called_once_with([], kv_mgr, None, cross_mgr)
 
 
+@pytest.mark.post_merge
 class TestSimpleUnifiedSchedulerCrossParam:
     """V1 Python ``SimpleUnifiedScheduler`` exposes cross-KV wiring."""
 
@@ -1257,6 +1273,7 @@ class TestSimpleUnifiedSchedulerCrossParam:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 class TestV1DualPoolSmoke:
     """Smoke test exercising V1 dual-pool construction.
 
@@ -1347,6 +1364,7 @@ class TestCrossCacheV2Lifecycle:
         manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
         manager.conversation_manager = None
         manager.is_draft = False
+        manager._retained_generation_allocations = {}
         manager._allocated_draft_lens = {}
         manager.kv_compression_manages_history = False
         manager._has_cp_helix = False

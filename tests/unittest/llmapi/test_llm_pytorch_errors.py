@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import random
-
 import pytest
 from utils.util import skip_ray
 
 from tensorrt_llm import LLM
-from tensorrt_llm.executor import GenerationExecutorWorker, RequestError
+from tensorrt_llm.executor import GenerationExecutorWorker
+from tensorrt_llm.executor.utils import RequestRejectedError
 
 from .llm_test_utils import _test_llm_capture_request_error, global_kvcache_config
 from .model_paths import llama_model_path
@@ -23,8 +22,8 @@ class TestLlmError:
         llm = LLM(llama_model_path, kv_cache_config=global_kvcache_config, max_num_tokens=100)
 
         try:
-            with pytest.raises(RequestError, match="should not exceed max_num_tokens"):
-                ids = [random.randint(10, 100) for _ in range(101)]
+            with pytest.raises(RequestRejectedError, match="should not exceed max_num_tokens"):
+                ids = [10] * 101
                 llm.generate([ids])
         finally:
             llm.shutdown()
@@ -36,13 +35,6 @@ class FailingExecutorWorker(GenerationExecutorWorker):
     def __init__(self, *args, **kwargs):
         # Simulate a constructor failure
         raise RuntimeError("Mock GenerationExecutorWorker initialization failed")
-
-
-FailingExecutor = type(
-    "FailingExecutor",
-    (),
-    {"create": classmethod(lambda cls, *args, **kwargs: FailingExecutorWorker(*args, **kwargs))},
-)
 
 
 @skip_ray
@@ -57,7 +49,7 @@ def test_llm_with_proxy_error():
     # Test that the error is properly caught and re-raised by LLM
     # We patch GenerationExecutor.create directly to return our failing worker
     with patch(
-        "tensorrt_llm.executor.executor.GenerationExecutor.create",
+        "tensorrt_llm.llmapi.engine_client.executor.GenerationExecutor.create",
         side_effect=lambda *args, **kwargs: FailingExecutorWorker(*args, **kwargs),
     ):
         with pytest.raises(

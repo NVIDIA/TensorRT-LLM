@@ -39,6 +39,7 @@ only when all ranks line up on the same iteration.
 from __future__ import annotations
 
 import json
+import time
 import types
 from unittest.mock import MagicMock, patch
 
@@ -98,6 +99,9 @@ class _StubRequest:
         num_draft_tokens: int = 0,
         py_draft_tokens=None,
         py_num_accepted_draft_tokens=None,
+        is_last_context_chunk: bool = True,
+        streaming: bool = False,
+        py_batch_idx: int | None = None,
     ):
         _StubRequest._next_id += 1
         self.py_request_id = _StubRequest._next_id
@@ -129,6 +133,9 @@ class _StubRequest:
         self.num_draft_tokens = num_draft_tokens
         self.py_draft_tokens = py_draft_tokens
         self.py_num_accepted_draft_tokens = py_num_accepted_draft_tokens
+        self.is_last_context_chunk = is_last_context_chunk
+        self.streaming = streaming
+        self.py_batch_idx = py_batch_idx
 
     @property
     def is_dummy(self) -> bool:
@@ -180,6 +187,7 @@ class _StubQueueItem:
             request_type = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
         from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 
+        self.num_input_tokens = None
         self.request = types.SimpleNamespace(
             input_token_ids=input_token_ids,
             num_input_tokens=len(input_token_ids),
@@ -219,9 +227,6 @@ def _build_fake_self(
       * ``resource_manager.resource_managers.get(...)`` — a KV cache manager
         reporting zeroed ``KvCacheStats`` and no per-iteration KV stats (the
         KV fields are not exercised here)
-      * ``drafter`` — None (spec-decode block no-ops when
-        ``stats.specdec_stats`` is None, which is the default on a fresh
-        ``IterationStats``)
 
     Per-request aggregation reads:
       * ``executor_request_queue.get_request_queue().queue`` — source for
@@ -258,10 +263,12 @@ def _build_fake_self(
     fake.active_requests = list(active_requests)
     fake.canceled_req_ids = list(canceled_ids)
     fake.inflight_req_ids = set(inflight_ids)
-    # Bind the real dummy-request predicate: a bare MagicMock auto-generates a
-    # child Mock for attribute access (always truthy when called), which would
-    # classify every request as dummy and zero out all per-request aggregates.
+    # Bind the real dummy-request predicate and GPU memory sampler: a bare MagicMock
+    # auto-generates child Mocks for attribute access.
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
     fake._is_stats_dummy_request = PyExecutor._is_stats_dummy_request
+    fake._gpu_mem_usage_sampler = _GpuMemUsageSampler()
     return fake
 
 
@@ -284,7 +291,7 @@ def _invoke_update_iter_stats(
     """Call real ``PyExecutor._update_iter_stats`` unbound; return the stats.
 
     Patches ``torch.cuda.mem_get_info`` so the method can run on hosts
-    without a live CUDA context (the call is unconditional for
+    without a live CUDA context (a measured record queries it for
     ``gpu_mem_usage`` but the value is not consumed by the fields
     under test).
 
@@ -593,10 +600,14 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
             ),
         )
 
+    skipped = normal(1_000_004, 1, RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    skipped.num_input_tokens = 500
+    skipped.gen_skip_prompt = True
     envelope = [
         RequestQueueItem(CONTROL_REQUEST_ID),
         normal(1_000_001, 200),
         normal(1_000_002, 300, RequestType.REQUEST_TYPE_GENERATION_ONLY),
+        skipped,
         normal(1_000_003, 400),
         RequestQueueItem(1_000_003, is_canceled_request=True),
         RequestQueueItem(CONTROL_REQUEST_ID),
@@ -621,9 +632,9 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
     # The cancelled request and the second control item are not backlog.
     assert ifb.num_queued_context_requests == 2
     assert ifb.num_queued_ctx_tokens == 300
-    assert ifb.num_queued_gen_requests == 1
-    assert ifb.num_queued_gen_kv_tokens == 300
-    assert stats.num_queued_requests == 3
+    assert ifb.num_queued_gen_requests == 2
+    assert ifb.num_queued_gen_kv_tokens == 800
+    assert stats.num_queued_requests == 4
 
 
 def test_queued_excludes_current_overlap_batch():
@@ -666,6 +677,120 @@ def test_queued_excludes_current_overlap_batch():
     ifb = collect(None).inflight_batching_stats
     assert ifb.num_queued_context_requests == 4
     assert ifb.num_queued_ctx_tokens == 64 + 700 + 900 + 300
+
+
+def test_early_context_retirement_excludes_scheduled_prefill_from_queued_stats() -> None:
+    """Early context retirement excludes already-scheduled prefills from queued stats."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.py_executor import (
+        BatchState,
+        PyExecutor,
+        ScheduledBatchStats,
+    )
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleState
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+
+    prev_ctx = _StubRequest(
+        context_chunk_size=100,
+        num_tokens=100,
+        is_context_init_state=False,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        streaming=True,
+        py_batch_idx=3,
+    )
+
+    scheduled_ctx = _StubRequest(
+        is_context_init_state=True,
+        context_remaining_length=500,
+        state=LlmRequestState.CONTEXT_INIT,
+    )
+
+    waiting_ctx = _StubRequest(
+        is_context_init_state=True,
+        context_remaining_length=300,
+        state=LlmRequestState.CONTEXT_INIT,
+    )
+
+    prev_batch = ScheduledRequests()
+    prev_batch.append_context_request(prev_ctx)
+    next_batch = ScheduledRequests()
+    next_batch.append_context_request(scheduled_ctx)
+
+    iter_stats = IterationStats()
+    iter_stats.inflight_batching_stats = InflightBatchingStats()
+    fake = _build_fake_self(
+        [],
+        {"num_ctx_tokens": 100},
+        active_requests=[prev_ctx, scheduled_ctx, waiting_ctx],
+    )
+    fake.dist = types.SimpleNamespace(rank=0, world_size=1, pp_size=1, tp_size=1)
+    fake.disable_overlap_scheduler = False
+    fake.enable_attention_dp = False
+    fake.enable_iter_perf_stats = True
+    fake.enable_iter_req_stats = False
+    fake.enable_early_first_token_response = False
+    fake.should_exclude_last_generation_logits = True
+    fake.kv_cache_transceiver = None
+    fake.kv_connector_manager = None
+    fake.kv_cache_manager = None
+    fake.speculation_gate = None
+    fake._defer_generation_only_release = False
+    fake._is_kv_manager_v2 = False
+    fake._pending_num_completed_requests = 0
+    fake._pending_num_new_active_requests = 0
+    fake._has_close_outs_pending_iter_stats = False
+    fake._pending_close_out_requests = []
+    fake._latest_host_step_time_ms = None
+    fake._latest_prev_device_step_time_ms = None
+    fake._moe_load_balancer = None
+    fake.perf_manager.try_compute_gpu_elapsed_time_ms.return_value = None
+    fake.model_engine = types.SimpleNamespace(
+        iter_states={"num_ctx_tokens": 100},
+        attn_metadata=None,
+        kv_cache_dtype_byte_size=2,
+        spec_config=None,
+    )
+    fake._handle_responses = MagicMock(return_value=[])
+    emitted: list[IterationStats] = []
+    fake._append_iter_stats = lambda stats, *_args, **_kwargs: emitted.append(stats)
+    for name in (
+        "_maybe_retire_ready_context_batch",
+        "_retire_inflight_batch_for_control",
+        "_process_previous_batch",
+        "_process_iter_stats",
+        "_update_iter_stats",
+    ):
+        setattr(fake, name, types.MethodType(getattr(PyExecutor, name), fake))
+    fake._dist_size = PyExecutor._dist_size
+    fake.previous_batch = BatchState(
+        scheduled_requests=prev_batch,
+        sample_state=SampleState(
+            requests=[prev_ctx],
+            device=None,
+            sampler_event=SamplerEvent(
+                cuda_event=types.SimpleNamespace(query=lambda: True, synchronize=lambda: None)
+            ),
+        ),
+        iter_stats=iter_stats,
+        iter_id=1,
+        scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=100),
+    )
+
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        return_value=(1 << 30, 1 << 30),
+    ):
+        retired = fake._maybe_retire_ready_context_batch(next_batch)
+
+    assert retired is True
+    assert len(emitted) == 1
+    ifb = emitted[0].inflight_batching_stats
+    assert emitted[0].num_queued_requests == 1
+    assert ifb.num_queued_context_requests == 1
+    assert ifb.num_queued_ctx_tokens == 300
+    assert fake._handle_responses.call_args.kwargs["include_latest_logits"] is True
+    assert prev_ctx.py_batch_idx is None
 
 
 @pytest.mark.parametrize("enable_attention_dp,rank", [(False, 0), (True, 1)])
@@ -1024,6 +1149,45 @@ def test_specdec_aggregates_multiple_real_requests():
     assert sd.num_requests_with_draft_tokens == 2
     # (total_accepted + num_requests_with_draft) / num_requests_with_draft
     assert sd.acceptance_length == (4 + 2) / 2
+    assert sd.iter_latency_ms == 0.0
+    assert sd.draft_overhead == 0.0
+
+
+@pytest.mark.parametrize(
+    ("draft_tokens", "reported_ms", "iteration_ms", "expected_ms", "expected_overhead"),
+    [
+        pytest.param(2, 2.0, 10.0, 2.0, 0.2, id="measured-draft"),
+        pytest.param(0, 2.0, 10.0, 0.0, 0.0, id="no-draft-tokens"),
+        pytest.param(2, None, 10.0, 0.0, 0.0, id="no-fresh-measurement"),
+        pytest.param(2, 2.0, 0.0, 2.0, 0.0, id="zero-iteration-time"),
+    ],
+)
+def test_user_provided_drafter_timing(
+    draft_tokens: int,
+    reported_ms: float | None,
+    iteration_ms: float,
+    expected_ms: float,
+    expected_overhead: float,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.utils import get_spec_drafter
+    from tensorrt_llm.llmapi import UserProvidedDecodingConfig
+
+    drafter = types.SimpleNamespace(last_draft_latency_ms=7.0)
+    executor = _build_fake_self([], None)
+    executor.model_engine.spec_config = UserProvidedDecodingConfig(max_draft_len=2, drafter=drafter)
+    executor.drafter = get_spec_drafter(executor.model_engine, None)
+    stats = PyExecutor._get_init_iter_stats(executor, 0, 0.0)
+    if reported_ms is not None:
+        drafter.last_draft_latency_ms = reported_ms
+
+    batch = _StubScheduledBatch(gen_reqs=[_StubRequest(num_draft_tokens=draft_tokens)])
+    with patch.object(executor._gpu_mem_usage_sampler, "get", return_value=0):
+        PyExecutor._update_iter_stats(executor, stats, iteration_ms, 0, batch, 0)
+
+    spec_stats = json.loads(stats.to_json_str())["specDecodingStats"]
+    assert spec_stats["iterLatencyMS"] == expected_ms
+    assert spec_stats["draftOverhead"] == pytest.approx(expected_overhead)
 
 
 # ---------------------------------------------------------------------------
@@ -2057,3 +2221,105 @@ def test_queued_scan_skips_unreadable_active_request_state():
     ifb = stats.inflight_batching_stats
     assert ifb.num_queued_context_requests == 0
     assert ifb.num_queued_gen_requests == 0
+
+
+def test_update_iter_stats_uses_gpu_mem_usage_sampler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_update_iter_stats`` delegates GPU memory queries to ``_gpu_mem_usage_sampler``."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import (
+        PyExecutor,
+        ScheduledBatchStats,
+        _GpuMemUsageSampler,
+    )
+
+    now = [100.0]
+    samples = iter([(200, 1000), (100, 1000)])
+    calls = 0
+
+    def fake_mem_get_info() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return next(samples)
+
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
+
+    fake_self = _build_fake_self(queued_items=[], model_engine_iter_states={"num_ctx_tokens": 0})
+    fake_self._gpu_mem_usage_sampler = _GpuMemUsageSampler(refresh_interval_s=2.0)
+
+    def _run(iteration: int) -> IterationStats:
+        stats = IterationStats()
+        stats.inflight_batching_stats = InflightBatchingStats()
+        stats.iter = iteration
+        PyExecutor._update_iter_stats(
+            fake_self,
+            stats,
+            iter_latency_ms=10.0,
+            num_completed_requests=0,
+            scheduled_batch=_StubScheduledBatch(),
+            micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=0),
+        )
+        return stats
+
+    first = _run(0)
+    now[0] = 101.0
+    second = _run(1)
+    assert first.gpu_mem_usage == 800
+    assert second.gpu_mem_usage == 800
+    assert calls == 1
+
+    # Advancing past the refresh interval re-queries CUDA and updates gpu_mem_usage.
+    now[0] = 102.0
+    third = _run(2)
+    assert third.gpu_mem_usage == 900
+    assert calls == 2
+
+
+def test_zero_duration_record_reuses_last_measured_gpu_mem_usage():
+    """Idle heartbeats and queue snapshots must not query CUDA.
+
+    The device may be unavailable while the engine is idle, e.g. while its CUDA
+    state is checkpointed, so such records repeat the value read at startup or
+    for the latest measured record.
+    """
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, ScheduledBatchStats
+
+    fake_self = _build_fake_self([], None)
+
+    def _run(consume_deltas):
+        stats = IterationStats()
+        stats.inflight_batching_stats = InflightBatchingStats()
+        PyExecutor._update_iter_stats(
+            fake_self,
+            stats,
+            iter_latency_ms=10.0 if consume_deltas else 0.0,
+            num_completed_requests=0,
+            scheduled_batch=_StubScheduledBatch(),
+            micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=0),
+            consume_deltas=consume_deltas,
+        )
+        return stats
+
+    mem_get_info_target = "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info"
+    unavailable = RuntimeError("CUDA unavailable")
+    with patch(mem_get_info_target, return_value=(2 << 30, 3 << 30)):
+        PyExecutor._emit_initial_stats(fake_self)
+    with patch(mem_get_info_target, side_effect=unavailable) as before_first_request:
+        startup_heartbeat = _run(consume_deltas=False)
+    with patch(mem_get_info_target, return_value=(1 << 30, 3 << 30)):
+        measured = _run(consume_deltas=True)
+    # Move the clock far ahead so that a time-based cache of the reading cannot hide a query.
+    later = time.monotonic() + 3600.0
+    with (
+        patch(mem_get_info_target, side_effect=unavailable) as after_measured,
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.time.monotonic", return_value=later),
+    ):
+        quiescent = _run(consume_deltas=False)
+
+    before_first_request.assert_not_called()
+    after_measured.assert_not_called()
+    assert startup_heartbeat.gpu_mem_usage == 1 << 30
+    assert measured.gpu_mem_usage == 2 << 30
+    assert quiescent.gpu_mem_usage == 2 << 30

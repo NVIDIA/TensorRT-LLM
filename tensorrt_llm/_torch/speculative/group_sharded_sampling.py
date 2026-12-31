@@ -35,17 +35,28 @@ by then), and a call's pushes wait until every member has released the previous 
 
 from __future__ import annotations
 
+import os
 from typing import List, Optional
 
 import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed.peer_buffers import PeerBuffers, PeerTransport
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from .sharded_sampling import prefer_argmax
+
+# Keep the established multi-CTA path unless the deployment opts in.
+_GSS_1CTA = os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
 
 # Logit columns per chunk of a row's slice, and int32 words per program of the row push.
 _BLOCK = 4096
@@ -173,6 +184,41 @@ def _wait_kernel(flags_ptr, calls_ptr, NRANKS: tl.constexpr):
 
 
 @triton.jit
+def _publish_argmax_keys_kernel(
+    keys_ptr,
+    calls_ptr,
+    peers_ptr,
+    stats_offset,
+    max_total_rows,
+    rank,
+    total_rows,
+    NRANKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Decode ordered argmax keys into ``(val_bits, global_col)``, publish to peers, and zero keys."""
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < total_rows
+    key = tl.load(keys_ptr + row, mask=valid, other=0)
+    tl.store(keys_ptr + row, tl.zeros_like(key), mask=valid)
+    hi = ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    lo = (key & 0xFFFFFFFF).to(tl.uint32)
+    global_col = (0xFFFFFFFF - lo).to(tl.uint32)
+    is_nan = hi == 0xFFFFFFFF
+    is_pos = (hi & 0x80000000) != 0
+    val_bits = tl.where(
+        is_nan, 0x7FC00000, tl.where(is_pos, hi & 0x7FFFFFFF, (~hi) & 0xFFFFFFFF)
+    ).to(tl.uint32)
+    tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
+    entry0 = tag | val_bits.to(tl.uint64).to(tl.int64)
+    entry1 = tag | global_col.to(tl.uint64).to(tl.int64)
+    for m in tl.static_range(NRANKS):
+        base = (tl.load(peers_ptr + m).to(tl.uint64) + stats_offset).to(tl.pointer_type(tl.int64))
+        off = (rank * max_total_rows + row) * 2
+        tl.atomic_xchg(base + off, entry0, mask=valid, sem="relaxed", scope="sys")
+        tl.atomic_xchg(base + off + 1, entry1, mask=valid, sem="relaxed", scope="sys")
+
+
+@triton.jit
 def _slice_stats_kernel(
     logits_ptr,
     stride_row,
@@ -208,7 +254,8 @@ def _slice_stats_kernel(
     if sampled:
         s = tl.where(valid, x * (1.0 / temperature), float("-inf"))
         m = tl.max(s, 0)
-        z = tl.sum(tl.where(valid, tl.exp(s - m), 0.0), 0)
+        m_finite = m > float("-inf")
+        z = tl.sum(tl.where(valid & m_finite, tl.exp(s - tl.where(m_finite, m, 0.0)), 0.0), 0)
         tl.store(part_a_ptr + row * num_chunks + chunk, m)
         tl.store(part_b_ptr + row * num_chunks + chunk, z.to(tl.int32, bitcast=True))
     else:
@@ -233,8 +280,15 @@ def _slice_stats_kernel(
         pb = tl.load(part_b_ptr + row * num_chunks + c, mask=live, other=0, volatile=True)
         if sampled:
             top = tl.max(pa, 0)
+            pa_valid = live & (pa > float("-inf"))
+            safe_pa_diff = tl.where(pa_valid, pa - top, 0.0)
             mass = tl.sum(
-                tl.where(live, pb.to(tl.float32, bitcast=True) * tl.exp(pa - top), 0.0), 0
+                tl.where(
+                    pa_valid,
+                    pb.to(tl.float32, bitcast=True) * tl.exp(safe_pa_diff),
+                    0.0,
+                ),
+                0,
             )
             word0 = top.to(tl.int32, bitcast=True)
             word1 = mass.to(tl.int32, bitcast=True)
@@ -256,6 +310,87 @@ def _slice_stats_kernel(
         tl.atomic_xchg(
             bases + offset + 1, tl.broadcast_to(entry1, [NRANKS]), sem="relaxed", scope="sys"
         )
+
+
+@triton.jit
+def _slice_stats_1cta_kernel(
+    logits_ptr,
+    stride_row,
+    params_ptr,
+    part_a_ptr,
+    part_b_ptr,
+    calls_ptr,
+    peers_ptr,
+    stats_offset,
+    max_total_rows,
+    local_vocab,
+    vocab_offset,
+    num_chunks,
+    rank,
+    greedy_threshold,
+    NRANKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NO_INDEX: tl.constexpr,
+):
+    """Single-CTA per row zero-atomic slice stats: loops over all `num_chunks` chunks in registers,
+    writes `part_a/part_b` for temperature rows (consumed by `_select_kernel`), and immediately sends
+    the row's slice stats to all `NRANKS` members with ZERO `tickets` atomics and ZERO volatile reload!"""
+    row = tl.program_id(0)
+    temperature = tl.load(params_ptr + row * 3).to(tl.int32).to(tl.float32, bitcast=True)
+    sampled = temperature > greedy_threshold
+    if sampled:
+        inv_t = 1.0 / temperature
+        top = tl.full([], float("-inf"), dtype=tl.float32)
+        mass = tl.full([], 0.0, dtype=tl.float32)
+        for chunk in tl.range(0, num_chunks):
+            cols = chunk * BLOCK + tl.arange(0, BLOCK)
+            valid = cols < local_vocab
+            x = tl.load(
+                logits_ptr + row.to(tl.int64) * stride_row + cols, mask=valid, other=float("-inf")
+            ).to(tl.float32)
+            s = tl.where(valid, x * inv_t, float("-inf"))
+            m = tl.max(s, 0)
+            m_finite = m > float("-inf")
+            z = tl.sum(tl.where(valid & m_finite, tl.exp(s - tl.where(m_finite, m, 0.0)), 0.0), 0)
+            tl.store(part_a_ptr + row * num_chunks + chunk, m)
+            tl.store(part_b_ptr + row * num_chunks + chunk, z.to(tl.int32, bitcast=True))
+            new_top = tl.maximum(top, m)
+            top_finite = top > float("-inf")
+            top_scale = tl.where(top_finite, tl.exp(tl.where(top_finite, top - new_top, 0.0)), 0.0)
+            m_scale = tl.where(m_finite, tl.exp(tl.where(m_finite, m - new_top, 0.0)), 0.0)
+            mass = mass * top_scale + z * m_scale
+            top = new_top
+        word0 = top.to(tl.int32, bitcast=True)
+        word1 = mass.to(tl.int32, bitcast=True)
+    else:
+        best = tl.full([], float("-inf"), dtype=tl.float32)
+        idx = tl.full([], NO_INDEX, dtype=tl.int32)
+        for chunk in tl.range(0, num_chunks):
+            cols = chunk * BLOCK + tl.arange(0, BLOCK)
+            valid = cols < local_vocab
+            x = tl.load(
+                logits_ptr + row.to(tl.int64) * stride_row + cols, mask=valid, other=float("-inf")
+            ).to(tl.float32)
+            top = tl.max(x, 0)
+            key = tl.where(
+                x != x, cols, tl.where(valid & (x == top), cols + _FIRST_MAX, 2 * _FIRST_MAX)
+            )
+            first = tl.min(key, 0)
+            c_best = tl.where(first < _FIRST_MAX, float("nan"), top)
+            c_idx = (first % _FIRST_MAX) + vocab_offset
+            best, idx = prefer_argmax(best, idx, c_best, c_idx)
+        word0 = best.to(tl.int32, bitcast=True)
+        word1 = idx
+    tag = (tl.load(calls_ptr) & 0x7FFFFFFF) << 32
+    entry0 = tag | (word0.to(tl.int64) & 0xFFFFFFFF)
+    entry1 = tag | (word1.to(tl.int64) & 0xFFFFFFFF)
+    member = tl.arange(0, NRANKS)
+    bases = (tl.load(peers_ptr + member).to(tl.uint64) + stats_offset).to(tl.pointer_type(tl.int64))
+    offset = (rank * max_total_rows + row) * 2
+    tl.atomic_xchg(bases + offset, tl.broadcast_to(entry0, [NRANKS]), sem="relaxed", scope="sys")
+    tl.atomic_xchg(
+        bases + offset + 1, tl.broadcast_to(entry1, [NRANKS]), sem="relaxed", scope="sys"
+    )
 
 
 @triton.jit
@@ -304,7 +439,10 @@ def _select_kernel(
         tops = lo0.to(tl.float32, bitcast=True)
         masses = lo1.to(tl.float32, bitcast=True)
         top = tl.max(tops, 0)
-        weights = masses * tl.exp(tops - top)
+        tops_finite = tops > float("-inf")
+        weights = tl.where(
+            tops_finite, masses * tl.exp(tl.where(tops_finite, tops - top, 0.0)), 0.0
+        )
         total = tl.sum(weights, 0)
         u = _row_uniform(tl.load(params_ptr + row * 3 + 1), tl.load(params_ptr + row * 3 + 2))
         target = u * total
@@ -327,7 +465,10 @@ def _select_kernel(
             pb = tl.load(part_b_ptr + row * num_chunks + c, mask=live, other=0).to(
                 tl.float32, bitcast=True
             )
-            chunk_mass = tl.where(live, pb * tl.exp(pa - chosen_top), 0.0)
+            pa_valid = live & (pa > float("-inf"))
+            chunk_mass = tl.where(
+                pa_valid, pb * tl.exp(tl.where(pa_valid, pa - chosen_top, 0.0)), 0.0
+            )
             chunk_cum = tl.cumsum(chunk_mass, 0)
             chunk_pass = (chunk_cum > residual) & (chunk_mass > 0)
             last_chunk = tl.max(tl.where(chunk_mass > 0, c, -1), 0)
@@ -379,7 +520,10 @@ class GroupShardedVerify:
     the same ``R``.
     """
 
-    def __init__(self, group: Mapping, weight: torch.Tensor, max_rows: int, buffers: PeerBuffers):
+    def __init__(
+        self, group: Mapping, weight: torch.Tensor, max_rows: int, buffers: PeerBuffers
+    ) -> None:
+        self.sm103_argmax_rows = 0
         self.group_size = group.tp_size
         self.rank = group.tp_rank
         self.first_dp_rank = group.rank - group.tp_rank
@@ -409,8 +553,55 @@ class GroupShardedVerify:
         self.slice_logits = torch.empty(
             (total, self.local_vocab), dtype=torch.bfloat16, device="cuda"
         )
+        self._local_keys: Optional[torch.Tensor] = None
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from ..kernels.blackwell.argmax_epilogue import supports_bf16_argmax_head
+
+            if supports_bf16_argmax_head(
+                total,
+                self.local_vocab,
+                self.hidden,
+                self.rows,
+                self.weight,
+                vocab_offset=self.vocab_offset,
+            ):
+                self._local_keys = torch.zeros((total,), dtype=torch.int64, device=weight.device)
+        self._fused_argmax_active = False
+        self._failed_fused_buckets: set[tuple] = set()
         self._count = 0
         self._sampled = False
+
+    def prewarm_fused_argmax(self, max_rows: int) -> int:
+        """Pre-compile reachable BF16 fused slice-argmax buckets up to ``group_size * max_rows``."""
+        if self._local_keys is None or max_rows <= 0:
+            return 0
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_argmax_keys,
+            is_bf16_argmax_ready,
+        )
+
+        total_cap = min(self.group_size * max_rows, self._local_keys.numel())
+        compiled = 0
+        with torch.cuda.device(self.weight.device):
+            for rep_m in bf16_argmax_bucket_rows(total_cap, self.local_vocab):
+                if is_bf16_argmax_ready(rep_m, self.local_vocab, self.weight.device):
+                    continue
+                x_zero = torch.zeros(
+                    (rep_m, self.hidden), dtype=torch.bfloat16, device=self.weight.device
+                )
+                bf16_head_argmax_keys(
+                    x_zero,
+                    self.weight,
+                    self._local_keys,
+                    valid_n=self.local_vocab,
+                    vocab_offset=self.vocab_offset,
+                )
+                self._local_keys[:rep_m].zero_()
+                compiled += 1
+        return compiled
 
     @staticmethod
     def buffer_layout(group_size: int, max_rows: int, hidden: int) -> dict:
@@ -427,14 +618,31 @@ class GroupShardedVerify:
 
     @classmethod
     def create(
-        cls, mapping: Mapping, weight: torch.Tensor, group_size: int, max_rows: int
+        cls,
+        mapping: Mapping,
+        weight: torch.Tensor,
+        group_size: int,
+        max_rows: int,
+        transport: Optional[PeerTransport] = PeerTransport.IPC,
     ) -> Optional["GroupShardedVerify"]:
         """The sampler of this rank's group of ``group_size`` consecutive attention-DP ranks, or None where the group is
-        unsupported (the same answer on every rank). Collective over the attention-DP group."""
+        unsupported (the same answer on every rank). Collective over the attention-DP group.
+
+        ``transport``: how the members map each other's buffers. IPC (the default) needs a node-local group; None lets
+        the peer buffers pick, so a group of every attention-DP rank may also span the nodes of one NVLink domain
+        (MNNVL)."""
+        from tensorrt_llm._utils import mpi_disabled
+
+        spans_nodes = group_size > mapping.gpus_per_node
         if (
-            group_size not in (2, 4, 8)
+            group_size not in (2, 4, 8, 16)
+            or (mpi_disabled() and group_size != mapping.tp_size)
             or mapping.tp_size % group_size
-            or mapping.gpus_per_node % group_size
+            or (
+                (transport is PeerTransport.IPC or group_size != mapping.tp_size)
+                if spans_nodes
+                else mapping.gpus_per_node % group_size
+            )
             or mapping.world_size != mapping.tp_size
             or weight.shape[0] % group_size
             or weight.shape[0] >= _NO_INDEX
@@ -451,7 +659,7 @@ class GroupShardedVerify:
             pp_size=mapping.world_size // group_size,
         )
         nbytes = cls.buffer_layout(group_size, max_rows, weight.shape[1])["end"]
-        buffers = PeerBuffers.create(group, nbytes, transport=PeerTransport.IPC)
+        buffers = PeerBuffers.create(group, nbytes, transport=transport)
         if buffers is None:
             return None
         return cls(group, weight, max_rows, buffers)
@@ -471,16 +679,61 @@ class GroupShardedVerify:
         seeds: Optional[torch.Tensor] = None,
         offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order. With
-        ``temperatures`` (and the rows' Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by
-        :meth:`sample`; without them every row is greedy."""
+        """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order
+        (or a ``[G * R, 0]`` sentinel when a fused BF16 kernel writes greedy keys to
+        ``self._local_keys``). With ``temperatures`` (and the rows'
+        Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by :meth:`sample`;
+        without them every row is greedy."""
         count = rows.shape[0]
         rows = rows.contiguous()
         self._count = count
         g = self.group_size
+        total_rows = g * count
         row_words = self.hidden // 2
         sampled = temperatures is not None
         self._sampled = sampled
+        greedy = not sampled and self._local_keys is not None
+        use_native = greedy and 0 < total_rows <= self.sm103_argmax_rows
+        use_fused = False
+        if greedy and not use_native:
+            from ..kernels.blackwell.argmax_epilogue import (
+                _bf16_cache_key,
+                bf16_head_argmax_keys,
+                is_bf16_argmax_ready,
+            )
+
+            bucket_key = _bf16_cache_key("argmax", total_rows, self.local_vocab, self.weight.device)
+            if bucket_key not in self._failed_fused_buckets:
+                use_fused = is_bf16_argmax_ready(total_rows, self.local_vocab, self.weight.device)
+                if not use_fused and not torch.cuda.is_current_stream_capturing():
+                    # Resolve any eager JIT cache miss before _gather_kernel commits this rank to
+                    # the shared round; remember a failed bucket and fall back cleanly to torch.mm
+                    # so peers never hang in _select_kernel waiting for unpublished stats.
+                    try:
+                        x_zero = torch.zeros(
+                            (total_rows, self.hidden),
+                            dtype=torch.bfloat16,
+                            device=self.weight.device,
+                        )
+                        tmp_keys = torch.zeros(
+                            (total_rows,), dtype=torch.int64, device=self.weight.device
+                        )
+                        bf16_head_argmax_keys(
+                            x_zero,
+                            self.weight,
+                            tmp_keys,
+                            valid_n=self.local_vocab,
+                            vocab_offset=self.vocab_offset,
+                        )
+                        use_fused = is_bf16_argmax_ready(
+                            total_rows, self.local_vocab, self.weight.device
+                        )
+                    except Exception as e:
+                        self._failed_fused_buckets.add(bucket_key)
+                        logger.warning(
+                            f"GroupShardedVerify fused BF16 argmax compile failed for rows={total_rows}; "
+                            f"falling back to materialized logits: {type(e).__name__}: {e}"
+                        )
         dummy = self.calls
         _gather_kernel[(triton.cdiv(count * row_words, _PUSH_WORDS),)](
             rows.view(torch.int32),
@@ -504,8 +757,33 @@ class GroupShardedVerify:
             SAMPLED=sampled,
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
-        out = self.slice_logits[: g * count]
-        torch.mm(self.rows[: g * count], self.weight.t(), out=out)
+        self._fused_argmax_active = False
+        if use_native:
+            assert self._local_keys is not None
+            torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                self.rows[:total_rows],
+                self.weight,
+                self.local_vocab,
+                self.vocab_offset,
+                self._local_keys,
+            )
+            self._fused_argmax_active = True
+        elif use_fused:
+            assert self._local_keys is not None
+            from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
+
+            bf16_head_argmax_keys(
+                self.rows[:total_rows],
+                self.weight,
+                self._local_keys,
+                valid_n=self.local_vocab,
+                vocab_offset=self.vocab_offset,
+            )
+            self._fused_argmax_active = True
+        if self._fused_argmax_active:
+            return self.slice_logits[:total_rows, :0]
+        out = self.slice_logits[:total_rows]
+        torch.mm(self.rows[:total_rows], self.weight.t(), out=out)
         return out
 
     def sample(self, slice_logits: torch.Tensor) -> torch.Tensor:
@@ -515,27 +793,64 @@ class GroupShardedVerify:
         g = self.group_size
         total = g * count
         params = self.params[:total]
-        _slice_stats_kernel[(total, self.num_chunks)](
-            slice_logits,
-            slice_logits.stride(0),
-            params,
-            self.part_a,
-            self.part_b,
-            self.row_tickets,
-            self.calls,
-            self.peers,
-            self.layout["stats"],
-            g * self.max_rows,
-            self.local_vocab,
-            self.vocab_offset,
-            self.num_chunks,
-            self.rank,
-            GREEDY_TEMPERATURE_THRESHOLD,
-            NRANKS=g,
-            BLOCK=_BLOCK,
-            CHUNKS_PAD=self.chunks_pad,
-            NO_INDEX=_NO_INDEX,
-        )
+        if self._fused_argmax_active and slice_logits.shape[1] == 0:
+            self._fused_argmax_active = False
+            _publish_argmax_keys_kernel[(triton.cdiv(total, 128),)](
+                self._local_keys,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.rank,
+                total,
+                NRANKS=g,
+                BLOCK=128,
+            )
+        elif _GSS_1CTA and total >= 512:
+            self._fused_argmax_active = False
+            _slice_stats_1cta_kernel[(total,)](
+                slice_logits,
+                slice_logits.stride(0),
+                params,
+                self.part_a,
+                self.part_b,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.local_vocab,
+                self.vocab_offset,
+                self.num_chunks,
+                self.rank,
+                GREEDY_TEMPERATURE_THRESHOLD,
+                NRANKS=g,
+                BLOCK=_BLOCK,
+                NO_INDEX=_NO_INDEX,
+                num_warps=4,
+            )
+        else:
+            self._fused_argmax_active = False
+            _slice_stats_kernel[(total, self.num_chunks)](
+                slice_logits,
+                slice_logits.stride(0),
+                params,
+                self.part_a,
+                self.part_b,
+                self.row_tickets,
+                self.calls,
+                self.peers,
+                self.layout["stats"],
+                g * self.max_rows,
+                self.local_vocab,
+                self.vocab_offset,
+                self.num_chunks,
+                self.rank,
+                GREEDY_TEMPERATURE_THRESHOLD,
+                NRANKS=g,
+                BLOCK=_BLOCK,
+                CHUNKS_PAD=self.chunks_pad,
+                NO_INDEX=_NO_INDEX,
+            )
         out = torch.empty((count,), dtype=torch.int64, device=slice_logits.device)
         _select_kernel[(total,)](
             slice_logits,

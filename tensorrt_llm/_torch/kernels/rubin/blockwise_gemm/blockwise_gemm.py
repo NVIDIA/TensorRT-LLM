@@ -48,7 +48,10 @@ from cutlass.cutlass_dsl import Int32, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
+
 from ...blackwell.blockwise_gemm.blockwise_gemm import Sm100BlockwiseGemmKernel
+from ...blackwell.utils import wait_for_tmem_alloc
 
 
 @dsl_user_op
@@ -319,7 +322,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         # Named barriers of the split update: 4 + h syncs the stores of MMA_M
         # half h, 6 joins both halves before the TMEM is freed.
         self.split_store_barrier_id = 4
-        self.split_acc_update_done_barrier = pipeline.NamedBarrier(
+        self.split_acc_update_done_barrier = SubsetNamedBarrier(
             barrier_id=6,
             num_threads=self.threads_per_warp
             * len((*self.acc_update_warp_id, *self.epilog_warp_id)),
@@ -801,6 +804,13 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
         )
         return
 
+    @dsl_user_op
+    def _peek(self, probe, state: pipeline.PipelineState, *, loc=None, ip=None) -> cutlass.Boolean:
+        # Paired CTAs wait at the point of use. A speculative cluster wait can stall a prior release.
+        if self.use_2cta_instrs:
+            return cutlass.Boolean(False)
+        return probe(state, loc=loc, ip=ip)
+
     # GPU device kernel with SM107 Bkeep-Breuse support
     @cute.kernel
     def kernel(
@@ -888,6 +898,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            ab_pipeline = cluster_pipeline(ab_pipeline)
 
         # Initialize mainloop scale_pipeline (barrier) and states
         scale_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -921,6 +933,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        if cutlass.const_expr(use_2cta_instrs):
+            acc_pipeline = cluster_pipeline(acc_pipeline)
 
         # Initialize epilogue pipeline (barrier) and states
         epi_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -1250,7 +1264,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 ab_producer_state.reset_count()
                 peek_ab_empty_status = cutlass.Boolean(1)
                 if ab_producer_state.count < k_tile_cnt:
-                    peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
+                    peek_ab_empty_status = self._peek(
+                        ab_pipeline.producer_try_acquire, ab_producer_state
+                    )
                 #
                 # Tma load loop
                 #
@@ -1269,7 +1285,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     ab_producer_state.advance()
                     peek_ab_empty_status = cutlass.Boolean(1)
                     if ab_producer_state.count < k_tile_cnt:
-                        peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
+                        peek_ab_empty_status = self._peek(
+                            ab_pipeline.producer_try_acquire, ab_producer_state
+                        )
 
                     # TMA load A/B
                     cute.copy(
@@ -1444,7 +1462,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
                     # load scaleA/scaleB
                     cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
+                    # SFB broadcasts one scale across the tile, so all lanes share a destination.
+                    with cute.arch.elect_one():
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe, pred=tBpSFB)
 
                     scale_pipeline.producer_commit(scale_producer_state)
 
@@ -1483,7 +1503,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1529,13 +1549,17 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 ab_consumer_state.reset_count()
                 peek_ab_full_status = cutlass.Boolean(1)
                 if ab_consumer_state.count < k_tile_cnt and is_leader_cta:
-                    peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
+                    peek_ab_full_status = self._peek(
+                        ab_pipeline.consumer_try_wait, ab_consumer_state
+                    )
 
                 # Peek (try_wait) Acc buffer empty for k_tile = 0
                 acc_producer_state.reset_count()
                 peek_acc_empty_status = cutlass.Boolean(1)
                 if ab_consumer_state.count < k_tile_cnt and is_leader_cta:
-                    peek_acc_empty_status = acc_pipeline.producer_try_acquire(acc_producer_state)
+                    peek_acc_empty_status = self._peek(
+                        acc_pipeline.producer_try_acquire, acc_producer_state
+                    )
 
                 #
                 # Mma mainloop with SM107 Bkeep-Breuse pattern
@@ -1629,7 +1653,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     peek_ab_full_status = cutlass.Boolean(1)
                     if ab_consumer_state.count < k_tile_cnt:
                         if is_leader_cta:
-                            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
+                            peek_ab_full_status = self._peek(
+                                ab_pipeline.consumer_try_wait, ab_consumer_state
+                            )
 
                     #
                     # Async arrive accumulator buffer full(each kblock)
@@ -1641,8 +1667,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     acc_producer_state.advance()
                     if acc_producer_state.count < k_tile_cnt:
                         if is_leader_cta:
-                            peek_acc_empty_status = acc_pipeline.producer_try_acquire(
-                                acc_producer_state
+                            peek_acc_empty_status = self._peek(
+                                acc_pipeline.producer_try_acquire, acc_producer_state
                             )
 
                 #
@@ -1698,7 +1724,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Bar sync for retrieve tensor memory ptr from shared memory
                 #
-                tmem.wait_for_alloc()
+                wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
                 #
                 # Retrieving tensor memory ptr and make accumulator tensor
@@ -1803,7 +1829,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                     acc_consumer_state.reset_count()
                     peek_acc_full_status = cutlass.Boolean(1)
                     if acc_consumer_state.count < k_tile_cnt:
-                        peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
+                        peek_acc_full_status = self._peek(
+                            acc_pipeline.consumer_try_wait, acc_consumer_state
+                        )
 
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Set tensor memory buffer for current tile
@@ -1891,8 +1919,8 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
                         peek_acc_full_status = cutlass.Boolean(1)
                         if acc_consumer_state.count < k_tile_cnt:
-                            peek_acc_full_status = acc_pipeline.consumer_try_wait(
-                                acc_consumer_state
+                            peek_acc_full_status = self._peek(
+                                acc_pipeline.consumer_try_wait, acc_consumer_state
                             )
 
                     tRT_tAcc = tRT_tAcc_base[(None, None, None, None, None, 0)]
@@ -1940,7 +1968,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 #
                 # Bar sync for retrieve tensor memory ptr from shared memory
                 #
-                tmem.wait_for_alloc()
+                wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
                 #
                 # Retrieving tensor memory ptr and make accumulator tensor
@@ -2200,7 +2228,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
         # The allocator warp (epilog_warp_id[0]) belongs to warp group 1.
         tmem.allocate(self.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
+        wait_for_tmem_alloc(self.tmem_alloc_barrier)
         tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
         # (MMA, MMA_M, MMA_N, STAGE)
         tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -2255,7 +2283,7 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
                 self.threads_per_warp * len(self.acc_update_warp_id),
             ),
         )
-        store_sync_barrier = pipeline.NamedBarrier(
+        store_sync_barrier = SubsetNamedBarrier(
             barrier_id=self.split_store_barrier_id + half_idx,
             num_threads=self.threads_per_warp * len(self.acc_update_warp_id),
         )
@@ -2312,7 +2340,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             acc_consumer_state.reset_count()
             peek_acc_full_status = cutlass.Boolean(1)
             if acc_consumer_state.count < k_tile_cnt:
-                peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
+                peek_acc_full_status = self._peek(
+                    acc_pipeline.consumer_try_wait, acc_consumer_state
+                )
 
             for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                 #
@@ -2371,7 +2401,9 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
 
                 peek_acc_full_status = cutlass.Boolean(1)
                 if acc_consumer_state.count < k_tile_cnt:
-                    peek_acc_full_status = acc_pipeline.consumer_try_wait(acc_consumer_state)
+                    peek_acc_full_status = self._peek(
+                        acc_pipeline.consumer_try_wait, acc_consumer_state
+                    )
 
             #
             # Store this half in subtiles
@@ -2927,3 +2959,10 @@ class SM107BlockwiseGemmKernel(Sm100BlockwiseGemmKernel):
             can_impl = False
 
         return can_impl
+
+
+SM107BlockwiseGemmKernel.kernel.set_name_prefix(
+    SM107BlockwiseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

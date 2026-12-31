@@ -55,9 +55,9 @@ from ..model_config import ModelConfig
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
 from ..pyexecutor.config_utils import resolve_hf_torch_dtype
+from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
-    DISAGG,
     KimiK25ForConditionalGeneration,
     KimiK25InputProcessor,
     KimiK25VisionAttention,
@@ -343,7 +343,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
         # wo projects qkv -> hidden_dim, so q/k/v live in the qkv space.
         qkv_hidden_size = vision_cfg.get("qkv_hidden_size", hidden_dim)
         head_dim = qkv_hidden_size // num_heads
-        self.model_config.pretrained_config.head_dim = head_dim
+        setattr(self.model_config.pretrained_config, "head_dim", head_dim)
         self.model_config._frozen = True
 
         mlp_dim = vision_cfg.get("vt_intermediate_size", vision_cfg.get("intermediate_size", 4096))
@@ -421,7 +421,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
 # ---------------------------------------------------------------------------
 
 
-class KimiK3InputProcessor(KimiK25InputProcessor):
+class KimiK3InputProcessor(KimiK3TokenIdExpansionMixin, KimiK25InputProcessor):
     """Image-only input processor for Kimi K3.
 
     Reuses the K2.5 processor: the K3 ``AutoProcessor`` (``KimiK3Processor``,
@@ -432,7 +432,13 @@ class KimiK3InputProcessor(KimiK25InputProcessor):
     below), which ``KimiK3Processor.update_raw_text`` expands into the
     ``<|media_pad|>`` (id 163605) run that ``call_with_text_prompt`` then
     duplicates to ``(h // merge_kh) * (w // merge_kw)`` tokens per image.
+    Pre-tokenized prompts may use either canonical single-token
+    ``<|media_pad|>`` placeholders or tokenized ``<|kimi_image_placeholder|>``
+    sequences via ``call_with_token_ids``.
     """
+
+    # Kimi K3 rejects a video, so the encoded size limit applies before it is read.
+    decodes_video_bytes = False
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +476,7 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
 
     _VISION_MODEL_CLS = KimiK3VisionModel
     mamba_metadata_cls = KimiLinearForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(KimiLinearForCausalLM.get_recurrent_state_dtype)
 
     @classmethod
     def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
@@ -480,9 +487,8 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         """
         return True
 
-    @classmethod
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional[QuantConfig] = None,
@@ -492,6 +498,12 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         return KimiLinearForCausalLM.get_recurrent_state_spec(
             text_config, quant_config=quant_config
         )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text backbone's cache manager class."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return KimiLinearForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
 
     def __init__(
         self,
@@ -524,7 +536,7 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         # --- Vision encoder (deferred under MetaInitMode, recreated in
         # load_weights) ---
         self.mm_encoder = None
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             try:
                 mm_encoder = self._VISION_MODEL_CLS(model_config)
                 if _has_meta_tensors(mm_encoder):
