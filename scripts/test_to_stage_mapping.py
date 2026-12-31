@@ -66,9 +66,10 @@ sys.path.insert(
         'cbts'))
 from cbts.blocks import block_matches_stage  # noqa: E402
 from cbts.blocks import (TARGET_SHARD_SECONDS, Stage, YAMLIndex,
-                         count_runnable_tests, durations_for_family,
-                         estimate_entries_duration, load_durations,
-                         load_stage_durations, stage_key_for_split, stage_mako)
+                         count_runnable_tests, derive_mako_from_stage,
+                         durations_for_family, estimate_entries_duration,
+                         load_durations, load_stage_durations,
+                         stage_key_for_split, stage_mako)
 
 # Fallback ceiling on one family's shards when its test_stage_configs.json
 # entry has no `maxSplits`. It guards against a corrupted or stale
@@ -193,6 +194,10 @@ class StageQuery:
             stage_config_path, yaml_index, durations, stage_durations)
         # Build dynamic backend mapping from discovered data
         self._backend_keywords = self._discover_backend_keywords()
+        self._stage_orchestrators = {
+            stage: derive_mako_from_stage(stage)['orchestrator']
+            for stage in self.stage_to_yaml
+        }
 
     @staticmethod
     def _parse_stage_mapping(stage_config_path,
@@ -238,7 +243,8 @@ class StageQuery:
 
     def _parse_tests(self, db_dir):
         """Parse tests from YAML files, supporting both .yml and .yaml."""
-        test_map = defaultdict(list)
+        # A test can appear in several blocks with different orchestrators.
+        test_map = defaultdict(lambda: defaultdict(set))
         yaml_stage_tests = defaultdict(lambda: defaultdict(list))
 
         yaml_files = (glob(os.path.join(db_dir, '*.yml')) +
@@ -258,13 +264,14 @@ class StageQuery:
                         continue
 
                     backend = terms.get('backend', '')  # Default to empty
+                    orchestrator = terms.get('orchestrator')
 
                     tests = entry.get('tests', [])
                     # A stage names a test-db context (top-level key), and one
                     # file may hold several, so key by context, not file name.
                     yml = f'{key}.yml'
                     for t in tests:
-                        test_map[t].append((yml, stage, backend))
+                        test_map[t][yml, stage, backend].add(orchestrator)
                         yaml_stage_tests[yml][stage].append(t)
         return test_map, yaml_stage_tests
 
@@ -306,11 +313,18 @@ class StageQuery:
                 result.append(test)
         return result
 
+    def _matches_orchestrator(self, stage, allowed):
+        """A registration without an orchestrator term allows every orchestrator."""
+        return None in allowed or self._stage_orchestrators[stage] in allowed
+
     def tests_to_stages(self, tests):
         result = set()
         for t in tests:
-            for yml, stage_type, backend in self.test_map.get(t, []):
+            for registration, allowed in self.test_map.get(t, {}).items():
+                yml, stage_type, backend = registration
                 for s in self.yaml_to_stages.get(yml, []):
+                    if not self._matches_orchestrator(s, allowed):
+                        continue
                     if stage_type == 'post_merge' and 'Post-Merge' not in s:
                         continue
                     if stage_type == 'pre_merge' and 'Post-Merge' in s:
@@ -355,10 +369,11 @@ class StageQuery:
             # Get all tests for yml/stage_type, then filter by backend
             all_tests = self.yaml_stage_tests.get(yml, {}).get(stage_type, [])
             for test in all_tests:
-                # Check if test's backend matches stage's expected backend
-                test_mappings = self.test_map.get(test, [])
-                for test_yml, test_stage, test_backend in test_mappings:
+                test_mappings = self.test_map.get(test, {})
+                for registration, allowed in test_mappings.items():
+                    test_yml, test_stage, test_backend = registration
                     if (test_yml == yml and test_stage == stage_type
+                            and self._matches_orchestrator(s, allowed)
                             and (expected_backend is None
                                  or test_backend == expected_backend)):
                         result.add(test)
