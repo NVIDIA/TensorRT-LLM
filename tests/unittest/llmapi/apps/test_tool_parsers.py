@@ -7627,8 +7627,9 @@ class TestBuildForcedToolCallDecoding:
             _build_forced_tool_call_decoding
 
         tools = _make_tools(("get_weather", _SCHEMA_LOCATION))
-        # glm4, glm47, qwen3_coder, minimax_m2 do not support structural tags.
-        for parser_name in ("glm4", "glm47", "qwen3_coder", "minimax_m2"):
+        # glm4, glm47, minimax_m2 do not support structural tags. qwen3_coder
+        # builds its own XML grammar (build_forced_structural_tag).
+        for parser_name in ("glm4", "glm47", "minimax_m2"):
             with pytest.raises(ValueError) as exc:
                 _build_forced_tool_call_decoding(tools, parser_name,
                                                  "get_weather")
