@@ -365,6 +365,50 @@ where `clip` is the video's position among the request's videos.
 trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
 and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
 
+### Qwen3-VL video normalization and encoder scheduling
+
+Use `vision_gpu_normalize=True` to transfer eligible RGB pixels as `uint8`.
+The vision encoder rescales and normalizes these pixels on the GPU.
+Qwen3-VL accepts RGB PIL frames and NumPy `uint8` frames in HWC order with a
+compatible processor. It checks the original `mm_processor_kwargs` for
+normalization eligibility before it sends pixels to the encoder.
+
+When the executor uses strict protobuf IPC, the frontend normalizes pixels on
+the CPU. The protocol cannot carry the data types in `VisionNormalization`.
+This also applies to a standalone `MultimodalEncoder` with a strict IPC proxy.
+
+Video sampling options preserve eligibility. Set `do_sample_frames`, `fps`,
+`num_frames`, `min_frames`, `max_frames`, or `video_metadata` directly in
+`mm_processor_kwargs` or in its `videos_kwargs` dictionary. Specify each key
+only once. For example, `{"fps": 4.0, "videos_kwargs": {"max_frames": 32}}`
+limits the sample to 32 frames. Other options, including pixel overrides such
+as `do_rescale` or `image_mean`, select host processing.
+
+This B300 example enables `EAGER` on one GPU. The scheduler advances
+encoder work for active requests before it checks the language model's
+token budget. Pass `**video_kwargs` to `LLM`.
+
+```python
+from tensorrt_llm.llmapi import MultimodalConfig
+
+video_kwargs = {
+    "multimodal_config": MultimodalConfig(
+        vision_gpu_normalize=True,
+        encoder_scheduling_policy="EAGER",
+    ),
+    "encoder_max_num_tokens": 98304,
+}
+```
+
+This single-GPU B300 example budgets 98,304 vision tokens before spatial merging.
+Tune `encoder_max_num_tokens` for your video sizes and available memory.
+Set the language model's `max_num_tokens` separately.
+
+The default encoder cache targets 128 MiB per rank. Requests that repeat
+the same media can reuse cached vision embeddings. If each request uses a
+different video, you can set `encoder_cache_max_bytes=0` in
+`MultimodalConfig` to disable cross-request reuse.
+
 ## Onboarding a Model
 
 Follow [Adding a New Model](../models/adding-new-model.md) for model definition,
