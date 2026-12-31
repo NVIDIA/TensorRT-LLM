@@ -1018,11 +1018,10 @@ def compute_parity(
 
 def install_python_dependencies(llm_src: str) -> None:
     """Install collection dependencies without TRT-LLM binaries."""
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-r", "requirements-dev.txt"],
-        cwd=llm_src,
-        check=True,
-    )
+    cmd = [sys.executable, "-m", "pip", "install", "-r", "requirements-dev.txt"]
+    if index_file := os.environ.get("TRTLLM_PIP_INDEX_FILE"):
+        cmd.extend(["-r", index_file])
+    subprocess.run(cmd, cwd=llm_src, check=True)
 
 
 def _validate_test_db_condition(condition: dict, location: str) -> None:

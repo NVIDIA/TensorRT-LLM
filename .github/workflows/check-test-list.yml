@@ -45,4 +45,5 @@ jobs:
       - name: Check test lists
         env:
           LLM_ROOT: ${{ github.workspace }}
+          PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cu132
         run: python scripts/check_test_list.py --l0 --qa --waive

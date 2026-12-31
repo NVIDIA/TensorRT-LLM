@@ -42,6 +42,7 @@ jobs:
     env:
       # actions/checkout skips LFS only for its own git commands.
       GIT_LFS_SKIP_SMUDGE: 1
+      PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cu132
     steps:
       # The work directories live outside the checkout. Job-level `env` cannot read
       # `runner.temp`, and upload-artifact rejects a path that contains `..`.
