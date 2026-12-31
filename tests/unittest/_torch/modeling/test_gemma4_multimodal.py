@@ -3351,22 +3351,31 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
         ([46341], None, False, False),  # Unsupported layer: keep the dense mask.
         ([2048], [6143], True, False),  # One token below the cutoff.
         ([2048], [6144], True, True),  # Cached tokens also enlarge the dense mask.
+        # The rule weights each context by its new tokens.
+        ([2048, 6144], [12287, 0], True, False),
+        ([2048, 6144], [12288, 0], True, True),
     ],
 )
+@pytest.mark.parametrize("kv_shared", [False, True])
 def test_gemma4_flashinfer_variable_window_selection(
-    context_lens, cached_lens, supported, expected
+    context_lens, cached_lens, supported, expected, kv_shared
 ) -> None:
     from tensorrt_llm._torch.attention.backends import FlashInferAttentionMetadata
     from tensorrt_llm._torch.models import modeling_gemma4
     from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
 
-    layer = SimpleNamespace(
-        is_sliding=True,
-        self_attn=SimpleNamespace(
-            attn=SimpleNamespace(supports_variable_window=lambda _: supported)
-        ),
-    )
-    model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    def make_layer(is_kv_shared_layer):
+        attn = SimpleNamespace(supports_variable_window=lambda _: supported)
+        return SimpleNamespace(
+            is_sliding=True,
+            is_kv_shared_layer=is_kv_shared_layer,
+            self_attn=SimpleNamespace(attn=attn),
+        )
+
+    # A KV-shared sliding layer cannot use bounds, so the batch keeps the dense mask.
+    layers = [make_layer(False), make_layer(kv_shared)]
+    expected = expected and not kv_shared
+    model = SimpleNamespace(model=SimpleNamespace(layers=layers))
     metadata = mock.Mock(spec=FlashInferAttentionMetadata)
     metadata.is_cuda_graph = False
     metadata.num_contexts = len(context_lens)

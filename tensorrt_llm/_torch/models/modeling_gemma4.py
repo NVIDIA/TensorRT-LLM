@@ -1887,8 +1887,10 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             return is_sm_100f() and self._supports_variable_window_attention(attn_metadata)
         if isinstance(attn_metadata, FlashInferAttentionMetadata):
             sliding_layers = [layer for layer in self.model.layers if layer.is_sliding]
+            # KV-shared layers have no key/value inputs, which the Triton kernel needs.
             if not sliding_layers or not all(
-                layer.self_attn.attn.supports_variable_window(attn_metadata)
+                not layer.is_kv_shared_layer
+                and layer.self_attn.attn.supports_variable_window(attn_metadata)
                 for layer in sliding_layers
             ):
                 return False
