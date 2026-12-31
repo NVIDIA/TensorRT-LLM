@@ -137,6 +137,10 @@ SLURM_LOCALID=0 shared_cache_load
 test "$(cat "$jobWorkspace/policies")" = $'other\ntest'
 gzip -t "$jobWorkspace/cache_load_123_0_kernel_cache.json.gz"
 shared_cache_init
+# Single-node slurm_run.sh clears the Slurm environment before pytest.
+unset SLURM_JOB_ID
+shared_cache_export
+test -z "${SLURM_JOB_ID+x}"
 SLURM_PROCID=0 shared_cache_finish 0
 SLURM_PROCID=1 shared_cache_finish 1
 test "$(cat "$jobWorkspace/cache_123_0_0.status")" = 0

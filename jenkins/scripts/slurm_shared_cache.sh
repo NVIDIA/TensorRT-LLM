@@ -72,7 +72,8 @@ shared_cache_init() {
 }
 
 shared_cache_export() {
-    shared_cache_call export
+    [[ -n "${_cache_job:-}" ]] || return 0
+    SLURM_JOB_ID="$_cache_job" shared_cache_call export
 }
 
 shared_cache_finish() {
