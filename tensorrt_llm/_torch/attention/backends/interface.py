@@ -7,9 +7,9 @@ import weakref
 from collections import namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, List,
-                    Literal, NamedTuple, Optional, Protocol, Sequence, Tuple,
-                    Type, TypeVar, Union)
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic,
+                    Iterator, List, Literal, NamedTuple, Optional, Protocol,
+                    Sequence, Tuple, Type, TypeVar, Union)
 
 import torch
 from transformers import configuration_utils
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ...speculative.interface import SpecMetadata
     from ...speculative.spec_tree_manager import SpecTreeManager
     from ..kernels.sage_quant import SageQuantized
+    from ..metadata.base import Metadata as AttentionMetadataV2
     from .fmha.gqa_decode import KvAppendPlan
 
 from tensorrt_llm._utils import get_hf_rope_theta, maybe_pin_memory
@@ -275,6 +276,19 @@ class AttentionMetadata:
         assert self.cross is None or type(self) is type(
             self.cross
         ), "Top level and cross attention sub metadata type mismatched"
+
+    def shared_kv_draft_view(
+            self, num_accepted_tokens: torch.Tensor) -> "AttentionMetadata":
+        """Return one query row per request over the accepted target prefix.
+
+        The assistant reads the same prefix throughout the draft loop.
+        The device tensor contains one accepted token count per request.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support shared-KV drafting.")
+
+    def on_mtp_draft_cache_bound(self, draft_kv_cache_manager) -> None:
+        """Refresh state that depends on the active MTP draft cache."""
 
     def on_update_kv_lens(self):
         pass
@@ -894,6 +908,23 @@ class AttentionMetadata:
             cache_name=cache_name,
             capture_graph=capture_graph,
         )
+
+
+@contextlib.contextmanager
+def bind_attention_metadata(
+    metadata: Union[AttentionMetadata,
+                    "AttentionMetadataV2"]) -> Iterator[None]:
+    """Let attention custom ops read this metadata until the sub-forward ends."""
+    attrs = get_model_extra_attrs()
+    if attrs is None:
+        yield
+        return
+    previous = attrs.get("attention_metadata")
+    attrs["attention_metadata"] = weakref.ref(metadata)
+    try:
+        yield
+    finally:
+        attrs["attention_metadata"] = previous
 
 
 class PositionalEmbedder(Protocol):

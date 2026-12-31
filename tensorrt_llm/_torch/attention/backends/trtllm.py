@@ -28,6 +28,8 @@ import numpy as np
 import torch
 
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import \
+    set_shared_kv_draft_lengths
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
@@ -1438,7 +1440,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             packed_block_offsets.append(block_offsets)
         return packed_block_offsets
 
-    def shared_kv_draft_view(self) -> "TrtllmAttentionMetadata":
+    def shared_kv_draft_view(
+            self,
+            num_accepted_tokens: torch.Tensor) -> "TrtllmAttentionMetadata":
         """Give a read-only assistant one generation row per target request."""
         draft = copy.copy(self)
         draft._seq_lens = torch.ones_like(self.seq_lens)
@@ -1463,6 +1467,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             prompt_lens_cpu=self.prompt_lens_cpu_runtime,
             host_request_types=draft.host_request_types,
         )
+        set_shared_kv_draft_lengths(self, draft, num_accepted_tokens)
         return draft
 
     def _bind_runtime_views(

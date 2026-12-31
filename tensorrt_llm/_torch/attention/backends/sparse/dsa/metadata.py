@@ -929,6 +929,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 "will JIT-compile lazily on first touch instead."
             )
 
+    def on_mtp_draft_cache_bound(self, draft_kv_cache_manager) -> None:
+        # Overlap scheduling corrects the target KV lengths before the cache switch.
+        # Refresh the draft indexer slots with those lengths before its first write.
+        if is_dsa_cache_manager(draft_kv_cache_manager):
+            self.on_update_kv_lens()
+
     def on_update_kv_lens(self, skip_indexer_schedule: bool = False) -> None:
         # After changing the kv_lens/kv_lens_cuda, we may need to update other metadatas.
         # Especially for the changes in DecoderInputPreparer.preprocess_inputs().

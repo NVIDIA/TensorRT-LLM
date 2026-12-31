@@ -1081,27 +1081,23 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         xqa.num_rows = num_rows
         return xqa
 
-    def update_shared_kv_draft_lengths(
-        self,
-        target: "FlashInferAttentionMetadata",
-        num_accepted_tokens: torch.Tensor,
-        num_contexts: int,
-    ) -> None:
-        """Publish the accepted target prefix to assistant decode wrappers."""
-        if not self._is_shared_kv_draft_view:
-            raise RuntimeError(
-                "Draft KV lengths can only be set on the shared-KV view")
-        num_seqs = target.num_seqs
-        cached_lens = target._cached_token_lens[:num_seqs]
-        runtime_lens = self._draft_kv_runtime_lens[:num_seqs]
+    def shared_kv_draft_view(
+            self,
+            num_accepted_tokens: torch.Tensor) -> "FlashInferAttentionMetadata":
+        """Limit the assistant to the target tokens accepted in this step."""
+        draft = self.get_draft_metadata()
+        num_contexts = self.num_contexts
+        gen = slice(num_contexts, self.num_seqs)
+        runtime_lens = draft._draft_kv_runtime_lens
         if num_contexts > 0:
-            runtime_lens[:num_contexts].copy_(
-                cached_lens[:num_contexts] +
-                target.seq_lens_kv_cuda[:num_contexts])
-        runtime_lens[num_contexts:num_seqs].copy_(
-            cached_lens[num_contexts:num_seqs] +
-            num_accepted_tokens[num_contexts:num_seqs])
-        self._update_draft_kv_lengths()
+            torch.add(self._cached_token_lens[:num_contexts],
+                      self.seq_lens_kv_cuda[:num_contexts],
+                      out=runtime_lens[:num_contexts])
+        torch.add(self._cached_token_lens[gen],
+                  num_accepted_tokens[gen],
+                  out=runtime_lens[gen])
+        draft._update_draft_kv_lengths()
+        return draft
 
     def apply_spec_decode_kv_lens_offsets(
         self,

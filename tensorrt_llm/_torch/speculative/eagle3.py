@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Set
 
@@ -16,12 +15,11 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ..attention.backends import AttentionMetadata, TrtllmAttentionMetadata
-from ..attention.backends.flashinfer import FlashInferAttentionMetadata
+from ..attention.backends.interface import (AttentionMetadata,
+                                            bind_attention_metadata)
 from ..attention.backends.sparse.params import MTPIndexShareMetadata
-from ..attention.metadata.core import TrtllmCoreMetadata
+from ..attention.metadata.base import Metadata as AttentionMetadataV2
 from ..attention.metadata.draft.base import DraftMetadata
-from ..attention.metadata.draft.linear_lengths import LinearDraftLengthsMetadata
 from ..model_config import ModelConfig
 from ..modules.bf16_draft_head import is_plain_mtp_shared_head
 from ..modules.logits_processor import LogitsProcessor
@@ -30,7 +28,6 @@ from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import (BaseResourceManager, SlotManager,
                                            SpeculativeAcceptance)
 from ..pyexecutor.scheduler import ScheduledRequests
-from ..utils import get_model_extra_attrs
 from .fused_accept import step0_epilogue
 from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
                         SpecMetadata, SpecWorkerBase,
@@ -456,55 +453,6 @@ class Eagle3OneModelSpecMetadata(SpecMetadata):
                 break
 
 
-@contextlib.contextmanager
-def _draft_attention_metadata(draft):
-    """Make the draft metadata visible to the attention custom ops."""
-    extra_attrs = get_model_extra_attrs()
-    if extra_attrs is None:
-        yield
-        return
-    target = extra_attrs.get("attention_metadata")
-    extra_attrs["attention_metadata"] = weakref.ref(draft)
-    try:
-        yield
-    finally:
-        extra_attrs["attention_metadata"] = target
-
-
-def _shared_kv_draft_metadata(target, num_accepted_tokens: torch.Tensor):
-    """Freeze the accepted target prefix for every Q-only assistant step."""
-    num_contexts = target.num_contexts
-    if isinstance(target, FlashInferAttentionMetadata):
-        draft = target.get_draft_metadata()
-        draft.update_shared_kv_draft_lengths(target, num_accepted_tokens,
-                                             num_contexts)
-        return draft
-
-    if isinstance(target, TrtllmCoreMetadata):
-        lengths = target.get_metadata(LinearDraftLengthsMetadata)
-        assert lengths is not None
-        draft = lengths.shared_kv_draft_view()
-    elif isinstance(target, TrtllmAttentionMetadata):
-        draft = target.shared_kv_draft_view()
-    else:
-        raise TypeError(
-            "Shared-KV MTP requires TRTLLM or FlashInfer attention metadata.")
-
-    draft.num_chunked_ctx_requests = 0
-    draft.host_total_kv_lens[0] = 0
-    draft.host_total_kv_lens[1] = target.kv_lens_runtime.sum()
-    # The target lengths already include the overlap scheduler's correction.
-    # Keep every context token and remove only rejected generation tokens.
-    gen = slice(num_contexts, target.num_seqs)
-    lengths_cuda = draft.kv_lens_cuda_runtime
-    lengths_cuda[:num_contexts].zero_()
-    torch.sub(num_accepted_tokens[gen],
-              target.seq_lens_cuda[gen],
-              out=lengths_cuda[gen])
-    lengths_cuda.add_(target.kv_lens_cuda_runtime)
-    return draft
-
-
 class Eagle3OneModelWorker(SpecWorkerBase):
     """Unified one-model worker for Eagle3 and MTP Eagle speculative decoding.
 
@@ -775,6 +723,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     max_draft_len=runtime_draft_len,
                 )
 
+            uses_metadata_v2 = isinstance(attn_metadata, AttentionMetadataV2)
             if self._uses_external_shared_target_kv:
                 next_new_tokens = None
                 next_draft_tokens = (
@@ -792,9 +741,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             else:
                 # The step-0 sequence lengths, before the draft loop rewrites them.
                 pre_draft_seq_lens = attn_metadata._seq_lens_cuda
-                # Metadata v2 gives the draft loop its own metadata.
-                uses_metadata_v2 = isinstance(attn_metadata, TrtllmCoreMetadata)
-                # Save the target metadata for restoration after the draft loop.
+                # Only metadata v1 modifies the target during the draft loop.
                 if not uses_metadata_v2:
                     self._prepare_attn_metadata_for_spec_dec(attn_metadata)
 
@@ -845,7 +792,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.batch_indices_cuda, batch_size,
                 num_accepted_tokens)
 
-        if not isinstance(attn_metadata, TrtllmCoreMetadata):
+        if not uses_metadata_v2:
             attn_metadata.use_spec_decoding = True
 
         # The state kept beside the declared one is committed only once draft
@@ -890,15 +837,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.context_prompt_lookahead_tokens),
         )
 
-        draft_metadata = _shared_kv_draft_metadata(attn_metadata,
-                                                   num_accepted_tokens)
+        draft_metadata = attn_metadata.shared_kv_draft_view(num_accepted_tokens)
         draft_metadata.use_spec_decoding = False
         draft_metadata.padded_num_tokens = None
         draft_metadata.all_rank_num_tokens = (
             spec_metadata.subseq_all_rank_num_tokens)
 
         next_draft_tokens = []
-        with _draft_attention_metadata(draft_metadata):
+        with bind_attention_metadata(draft_metadata):
             for draft_step in range(spec_metadata.runtime_draft_len):
                 if self.guided_decoder is not None:
                     self.guided_decoder.add_draft_batch(
@@ -991,8 +937,6 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                    accepted_tokens=None,
                                    pre_draft_seq_lens=None):
         """Linear draft loop, unified for Eagle3 and MTP Eagle."""
-        from ..attention.backends.sparse.dsa import is_dsa_cache_manager
-
         runtime_draft_len = spec_metadata.runtime_draft_len
         num_gens = batch_size - num_contexts
         next_draft_tokens = []
@@ -1001,7 +945,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         # reads the pre-loop sequence lengths, since it writes the live ones.
         # V1 updates the target metadata in place. V2 uses separate draft metadata.
         draft_hooks = (attn_metadata.get_metadata(DraftMetadata) if isinstance(
-            attn_metadata, TrtllmCoreMetadata) else None)
+            attn_metadata, AttentionMetadataV2) else None)
         use_epilogue = (pre_draft_seq_lens is not None and self.is_mtp_eagle
                         and self.spec_decode_fast_paths
                         and self.guided_decoder is None and draft_hooks is None
@@ -1034,12 +978,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 attn_metadata.set_in_mtp_draft_loop(True)
                 # Accepted counts let the indexer stash each gen's last-accepted row.
                 attn_metadata.set_mtp_num_accepted(num_accepted_tokens)
-                # The metadata outlives this call, so clear the state even when a
-                # draft step raises: a stale draft-loop flag would make the next
-                # target forward reuse these selections. The loop writes
-                # set_skip_topk on the metadata yielded below, which is this same
-                # object: draft_kv_cache_context swaps buffers in place for every
-                # TrtllmAttentionMetadata, and sparse metadata all derive from it.
+                # Clear the flags on failure so the next target step cannot reuse draft selections.
                 draft_scope.callback(_reset_mtp_index_share, attn_metadata)
             if draft_hooks is not None:
                 draft_hooks.begin_draft_loop_all(num_accepted_tokens)
@@ -1047,23 +986,18 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 draft_hooks.begin_draft_step_all(0)
                 draft_attn_metadata = draft_hooks.draft_metadata
                 draft_scope.enter_context(
-                    _draft_attention_metadata(draft_attn_metadata))
+                    bind_attention_metadata(draft_attn_metadata))
             else:
                 draft_attn_metadata = draft_scope.enter_context(
                     self.draft_kv_cache_context(
                         attn_metadata,
                         draft_kv_cache_manager,
                         enable_draft_locality_domain_forkjoin=True))
+                if self.is_mtp_eagle and draft_kv_cache_manager is not None:
+                    draft_attn_metadata.on_mtp_draft_cache_bound(
+                        draft_kv_cache_manager)
             attn_metadata = draft_attn_metadata
             inputs["attn_metadata"] = draft_attn_metadata
-            if (draft_hooks is None and self.is_mtp_eagle
-                    and is_dsa_cache_manager(draft_kv_cache_manager)):
-                # Overlap scheduling corrects kv_lens_cuda from the runtime
-                # accepted-token counts inside the captured graph. The target
-                # forward refreshes target slot mappings during that correction;
-                # refresh once more after rebinding so the first draft forward
-                # writes the separate DSA indexer cache at the same positions.
-                attn_metadata.on_update_kv_lens()
             for i in range(runtime_draft_len):
                 if uses_mtp_index_share:
                     attn_metadata.set_skip_topk(i > 0)

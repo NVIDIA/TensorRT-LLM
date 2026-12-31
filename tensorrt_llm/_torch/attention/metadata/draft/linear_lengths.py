@@ -25,7 +25,25 @@ from ..core import TrtllmCoreMetadata
 from .base import DraftMetadata
 
 if TYPE_CHECKING:
+    from ...backends.trtllm import TrtllmAttentionMetadata
     from ..batch_inputs import BatchInputs, MetadataConfig
+
+
+def set_shared_kv_draft_lengths(
+    target: TrtllmAttentionMetadata | TrtllmCoreMetadata,
+    draft: TrtllmAttentionMetadata | TrtllmCoreMetadata,
+    num_accepted_tokens: torch.Tensor,
+) -> None:
+    """Keep all context tokens and only the accepted generation tokens."""
+    draft.num_chunked_ctx_requests = 0
+    draft.host_total_kv_lens[0] = 0
+    draft.host_total_kv_lens[1] = target.kv_lens_runtime.sum()
+    # The target lengths already include the overlap scheduler's correction.
+    gen = slice(target.num_contexts, target.num_seqs)
+    lengths = draft.kv_lens_cuda_runtime
+    lengths[: target.num_contexts].zero_()
+    torch.sub(num_accepted_tokens[gen], target.seq_lens_cuda[gen], out=lengths[gen])
+    lengths.add_(target.kv_lens_cuda_runtime)
 
 
 class LinearDraftLengthsMetadata(DraftMetadata):
@@ -56,13 +74,16 @@ class LinearDraftLengthsMetadata(DraftMetadata):
         # The target's latest layout, also after a device-only prepare.
         self._target_inputs = inputs
 
-    def shared_kv_draft_view(self) -> TrtllmCoreMetadata:
+    def shared_kv_draft_view(self, num_accepted_tokens: torch.Tensor) -> TrtllmCoreMetadata:
         """Give a read-only assistant one generation row per target request."""
+        target = self.get_metadata(TrtllmCoreMetadata)
+        assert target is not None
         draft = self.draft_metadata
-        draft._set_rows(self._one_token_per_seq[: draft.num_seqs], num_contexts=0)
+        draft._set_rows(self._one_token_per_seq[: target.num_seqs], num_contexts=0)
         draft.seq_lens_cuda.fill_(1)
         draft.host_request_types_runtime.fill_(1)
         draft.invalidate_step_caches()
+        set_shared_kv_draft_lengths(target, draft, num_accepted_tokens)
         return draft
 
     def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:

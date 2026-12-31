@@ -396,6 +396,13 @@ class TestFlashInferAttention(unittest.TestCase):
                 torch.tensor([28, 29, 30, 31], dtype=torch.int32,
                              device="cuda"),
             )
+
+            # The assistant must ignore rejected tokens, even on a reserved page.
+            accepted = torch.tensor([2], dtype=torch.int32, device="cuda")
+            draft = metadata.shared_kv_draft_view(accepted)
+            self.assertEqual(draft.num_tokens, 1)
+            self.assertEqual(draft._draft_kv_runtime_lens[0].item(), 30)
+            self.assertEqual(metadata._logical_kv_lens[0].item(), 32)
         finally:
             kv_cache_manager.shutdown()
 
