@@ -72,6 +72,7 @@ class Fmha(ABC):
     # per-step counters).
     step_stats_field: ClassVar[Optional[str]] = None
     compile_cost: ClassVar[FmhaCompileCost] = FmhaCompileCost.PREBUILT
+    uses_autotuner: ClassVar[bool] = False
 
     def __init__(self, attn: "TrtllmAttention"):
         self._attn_ref: weakref.ReferenceType["TrtllmAttention"] = weakref.ref(attn)

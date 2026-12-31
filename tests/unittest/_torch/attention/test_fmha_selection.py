@@ -3816,3 +3816,118 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
         assert mv2_fmha.should_dispatch_thop_fmha(base_md) is False
         assert is_fmha_perf_gate_bypassed() is False
     mv2_fmha.clear_thop_fmha_dispatcher_cache()
+
+
+def test_global_selector_autotuner_warmup_exercises_uses_autotuner_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    assert Fmha.uses_autotuner is False
+    assert CuteDslMlaFmha.uses_autotuner is True
+
+    events: list[tuple] = []
+    fast_prebuilt = _make_perf_gated_phased_cls(
+        "FastPrebuiltMlaFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    fast_prebuilt.compile_cost = FmhaCompileCost.PREBUILT
+
+    autotuned_jit = _make_perf_gated_phased_cls(
+        "AutotunedJitMlaFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    autotuned_jit.compile_cost = FmhaCompileCost.FAST_JIT
+    autotuned_jit.uses_autotuner = True
+
+    monkeypatch.setattr(
+        fmha_registry,
+        "FMHA_LIBS",
+        {"fast_prebuilt": fast_prebuilt, "autotuned_jit": autotuned_jit},
+    )
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+
+    attn = FakeAttention()
+    attn.is_mla_enable = True
+    q = torch.empty((1, 128), dtype=torch.bfloat16)
+    meta = _make_metadata(
+        num_contexts=0,
+        num_generations=1,
+        kv_lens=torch.full((1,), 2048, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    ctx = FmhaSelectionContext.from_request(
+        attn, q, meta, fwd, phase=FmhaPhase.GENERATION, sm_version=100
+    )
+
+    store = FmhaPerfTableStore(env_fingerprint="autotuner-env")
+    store.record_many(
+        FmhaStaticSignature.from_context(ctx),
+        ctx.generation_batch_size,
+        ctx.max_kv_len,
+        {"fast_prebuilt": 10.0, "autotuned_jit": 18.0},
+    )
+    selector = GlobalFmhaSelector(
+        perf_tables=store,
+        env_fingerprint="autotuner-env",
+        max_compile_cost=FmhaCompileCost.FAST_JIT,
+    )
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["fast_prebuilt", "autotuned_jit"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+
+    # Normal serving: fastest backend in the offline table wins.
+    fake_tuner = SimpleNamespace(is_tuning_mode=False)
+    monkeypatch.setattr(AutoTuner, "_instance", fake_tuner)
+    assert type(manager.select(attn, q, None, None, meta, fwd)).__name__ == "FastPrebuiltMlaFmha"
+    assert len(manager._cache) == 1
+
+    # During AutoTuner warmup: reachable uses_autotuner backend is exercised without polluting cache.
+    manager._cache.clear()
+    fake_tuner.is_tuning_mode = True
+    decision = selector.select_best(
+        ctx, manager.fmha_libs, q, None, None, meta, fwd, phase=FmhaPhase.GENERATION
+    )
+    assert decision.tier == "autotuner_warmup"
+    assert type(decision.selected).__name__ == "AutotunedJitMlaFmha"
+    assert type(manager.select(attn, q, None, None, meta, fwd)).__name__ == "AutotunedJitMlaFmha"
+    assert len(manager._cache) == 0
+
+    # Respects max_compile_cost even during tuning mode.
+    prebuilt_selector = GlobalFmhaSelector(
+        perf_tables=store,
+        env_fingerprint="autotuner-env",
+        max_compile_cost=FmhaCompileCost.PREBUILT,
+    )
+    prebuilt_decision = prebuilt_selector.select_best(
+        ctx, manager.fmha_libs, q, None, None, meta, fwd, phase=FmhaPhase.GENERATION
+    )
+    assert prebuilt_decision.tier == "perf_exact"
+    assert type(prebuilt_decision.selected).__name__ == "FastPrebuiltMlaFmha"
+
+    # When no perf table exists for the static signature, tuning mode still warms up uses_autotuner.
+    empty_selector = GlobalFmhaSelector(
+        perf_tables=FmhaPerfTableStore(env_fingerprint="empty-env"),
+        env_fingerprint="empty-env",
+        max_compile_cost=FmhaCompileCost.FAST_JIT,
+    )
+    empty_decision = empty_selector.select_best(
+        ctx, manager.fmha_libs, q, None, None, meta, fwd, phase=FmhaPhase.GENERATION
+    )
+    assert empty_decision.tier == "autotuner_warmup"
+    assert type(empty_decision.selected).__name__ == "AutotunedJitMlaFmha"
+
+    # After tuning exits, serving immediately picks the fastest offline winner again.
+    fake_tuner.is_tuning_mode = False
+    assert type(manager.select(attn, q, None, None, meta, fwd)).__name__ == "FastPrebuiltMlaFmha"

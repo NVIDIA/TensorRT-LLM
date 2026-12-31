@@ -425,6 +425,10 @@ class BackendPerfTable:
     def __len__(self) -> int:
         return sum(len(samples) for samples in self._profiles.values())
 
+    def has_signature(self, signature: FmhaStaticSignature) -> bool:
+        """Return whether this table contains any samples for ``signature``."""
+        return bool(self._profiles.get(signature.to_tuple()))
+
     def record(
         self,
         signature: FmhaStaticSignature,

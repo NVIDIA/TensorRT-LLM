@@ -188,6 +188,7 @@ class CuteDslMlaFmha(PhasedFmha):
     """Blackwell CuTe DSL FMHA library for decode-only MLA."""
 
     compile_cost = FmhaCompileCost.FAST_JIT
+    uses_autotuner = True
 
     @staticmethod
     def _get_fp8_scales(

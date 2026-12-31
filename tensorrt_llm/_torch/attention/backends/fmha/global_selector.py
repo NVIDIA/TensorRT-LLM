@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,6 +70,13 @@ _COMPILE_COST_BY_NAME: dict[str, FmhaCompileCost] = {
 
 def _env_flag_enabled(env_name: str) -> bool:
     return os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes")
+
+
+def _is_autotuner_tuning_mode() -> bool:
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    inst = getattr(AutoTuner, "_instance", None)
+    return bool(inst is not None and inst.is_tuning_mode)
 
 
 def resolve_max_compile_cost(
@@ -327,6 +334,20 @@ class GlobalFmhaSelector:
         winner = min(scored, key=lambda item: item[1])
         return winner[0]
 
+    def _backend_has_signature_profile(
+        self,
+        signature: FmhaStaticSignature,
+        lib_name: str,
+    ) -> bool:
+        table = self.perf_tables.get_table(lib_name)
+        if table is None:
+            return False
+        if table.has_signature(signature):
+            return True
+        if signature.kv_replicas > 1:
+            return table.has_signature(replace(signature, kv_replicas=1))
+        return False
+
     def select_best(
         self,
         context: FmhaSelectionContext,
@@ -372,8 +393,34 @@ class GlobalFmhaSelector:
                 feasible_names=feasible_names,
             )
 
-        # Tier 1: per-backend offline performance table prediction for current workload.
         sig = FmhaStaticSignature.from_context(context)
+
+        # During AutoTuner warmup, ensure any reachable backend with an internal
+        # TunableRunner (e.g. cute_dsl_mla) runs so its per-bucket tactics and
+        # JIT kernels are populated before serving / CUDA-graph capture.
+        if _is_autotuner_tuning_mode():
+            max_rank = self.max_compile_cost.rank
+            has_any_profile = any(
+                self._backend_has_signature_profile(sig, name) for name in feasible_names
+            )
+            for fmha in feasible:
+                if not getattr(type(fmha), "uses_autotuner", False):
+                    continue
+                if getattr(type(fmha), "compile_cost", FmhaCompileCost.PREBUILT).rank > max_rank:
+                    continue
+                name = fmha_lib_name(fmha)
+                check_phase = phase if isinstance(fmha, PhasedFmha) else None
+                if self._backend_has_signature_profile(sig, name) or (
+                    not has_any_profile
+                    and fmha.is_supported(q, k, v, metadata, forward_args, phase=check_phase)
+                ):
+                    return FmhaGlobalDecision(
+                        selected=fmha,
+                        tier="autotuner_warmup",
+                        feasible_names=feasible_names,
+                    )
+
+        # Tier 1: per-backend offline performance table prediction for current workload.
         target_b, target_kv = _workload_dims_from_context(context)
         predictions = self.perf_tables.predict_candidates(
             sig,
