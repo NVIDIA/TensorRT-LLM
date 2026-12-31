@@ -590,6 +590,7 @@ def make_kv_cache_manager(
     mgr.probe_connector_prefix.return_value = None
     mgr.resize_context.side_effect = resize_context_fn or (lambda req, n: True)
     mgr.try_allocate_draft_context.side_effect = lambda req, n: True
+    mgr.try_allocate_draft_disagg_gen_init.side_effect = lambda req: True
     mgr.prepare_disagg_gen_init.side_effect = prepare_disagg_gen_init_fn or (lambda req: True)
     mgr._last_gen_alloc_was_active = True
 
@@ -2415,8 +2416,8 @@ class TestUnpairedDraftAdmission:
 
         assert ids(out.generation_requests) == [0]
         draft_mgr.admit_mirror.assert_called_once_with(req)
-        # An unpaired pool still sizes itself in prepare_resources, not here.
-        draft_mgr.try_allocate_generation.assert_not_called()
+        # The admitted mirror grows here, where a shortage can roll back.
+        draft_mgr.try_allocate_generation.assert_called_once_with(req)
 
     def test_a_refused_unpaired_admission_rolls_the_target_back(self):
         """The refusal has to look like any other KV shortage, not like a crash."""
@@ -2505,6 +2506,95 @@ class TestUnpairedDraftAdmission:
         assert ids(out.context_requests) == []
         mgr.suspend_request.assert_not_called()
         mgr.free_resources.assert_called_once_with(req)
+
+    def test_an_unpaired_draft_shortage_on_a_generation_step_rolls_the_target_back(self):
+        """A draft generation shortage rolls back target growth during scheduling."""
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+        req = make_gen_request(0)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.generation_requests) == []
+        draft_mgr.admit_mirror.assert_called_once_with(req)
+        mgr.revert_allocate_generation.assert_called_once_with(req)
+        assert sched._short_manager is draft_mgr
+
+    def test_context_admission_grows_an_unpaired_draft_mirror(self):
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_ctx_request(0, context_remaining_length=100)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        draft_mgr.try_allocate_draft_context.assert_called_once_with(req, 100)
+
+    def test_an_unpaired_draft_shortage_on_a_context_chunk_defers_it(self):
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: False
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_ctx_request(0, context_remaining_length=100)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == []
+        mgr.revert_allocate_context.assert_called_once_with(req)
+        mgr.suspend_request.assert_called_once_with(req)
+        draft_mgr.suspend_request.assert_called_once_with(req)
+        assert sched._short_manager is draft_mgr
+
+    def test_disagg_gen_init_admits_and_sizes_draft_mirror(self):
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_disagg_request(0)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.fitting_disagg_gen_init_requests) == [0]
+        mgr.prepare_disagg_gen_init.assert_called_once_with(req)
+        draft_mgr.try_allocate_draft_disagg_gen_init.assert_called_once_with(req)
+
+    def test_disagg_gen_init_draft_shortage_rolls_back_target(self):
+        """A draft shortage on disagg gen-init releases the target cache and skips."""
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.try_allocate_draft_disagg_gen_init.side_effect = lambda req: False
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_disagg_request(0)
+        # Seed target map as real prepare_disagg_gen_init does.
+        mgr.kv_cache_map[req.py_request_id]
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.fitting_disagg_gen_init_requests) == []
+        mgr.prepare_disagg_gen_init.assert_called_once_with(req)
+        draft_mgr.try_allocate_draft_disagg_gen_init.assert_called_once_with(req)
+        mgr.free_resources.assert_called_once_with(req)
+        assert req.context_current_position == 0
+
+    def test_disagg_gen_init_draft_remote_mem_error_releases_target(self):
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.try_allocate_draft_disagg_gen_init.side_effect = RemoteMemError("draft lost")
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            draft_kv_cache_manager=draft_mgr,
+            recover_lost_kv_per_rank=True,
+        )
+        req = make_disagg_request(0)
+        mgr.kv_cache_map[req.py_request_id]
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.fitting_disagg_gen_init_requests) == []
+        mgr.free_resources.assert_called_once_with(req)
+        assert sched.take_lost_kv_requests() == []
 
     def test_a_joint_draft_pool_is_left_to_its_own_admission(self):
         """Pairing already resumes the draft cache inside its own calls; going

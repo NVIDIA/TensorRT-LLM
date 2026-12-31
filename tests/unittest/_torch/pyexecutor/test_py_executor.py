@@ -6895,16 +6895,17 @@ def test_pad_empty_batch_dummy_is_excluded_from_gen_alloc_revert():
     assert reverted == [real_gen_request]
 
 
-def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
-    # The V2 scheduler grows both pools together, so a skipped batch hands both
-    # back. Attention DP keeps one unified pool and never reaches this pairing.
+@pytest.mark.parametrize("joint_reuse", [True, False])
+def test_revert_gen_alloc_gives_back_both_pools(joint_reuse: bool) -> None:
+    # The V2 scheduler grows both pools together, paired or not, so a skipped
+    # batch hands both back.
     stub = object.__new__(PyExecutor)
     stub.kv_connector_manager = None
     stub.dense_dwdp_manager = None
     stub._is_kv_manager_v2 = True
     stub.kv_cache_manager = Mock()
     stub.draft_kv_cache_manager = Mock()
-    stub.enable_joint_kv_cache_reuse = True
+    stub.enable_joint_kv_cache_reuse = joint_reuse
     gen_request = _make_adp_request(_STATE_GENERATION_IN_PROGRESS, request_id=9)
     scheduled_batch = ScheduledRequests()
     scheduled_batch.generation_requests.append(gen_request)
@@ -6916,6 +6917,77 @@ def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
 
     stub.kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
     stub.draft_kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
+
+
+@pytest.mark.parametrize(
+    ("state", "target_kept_cache", "expect_draft_freed"),
+    [
+        (LlmRequestState.CONTEXT_INIT, False, True),
+        (LlmRequestState.CONTEXT_INIT, True, False),
+        (_STATE_DISAGG_GENERATION_INIT, False, True),
+        (_STATE_DISAGG_GENERATION_INIT, True, True),
+    ],
+)
+def test_revert_ctx_alloc_drops_draft_mirror(
+    state,
+    target_kept_cache: bool,
+    expect_draft_freed: bool,
+) -> None:
+    # Drop the draft mirror whenever the target drops its cache, or for a
+    # deferred disagg gen-init request even when the target kept a reused prefix.
+    stub = object.__new__(PyExecutor)
+    stub._is_kv_manager_v2 = True
+    stub.kv_cache_manager = Mock()
+    stub.kv_cache_manager.revert_allocate_context.return_value = target_kept_cache
+    stub.draft_kv_cache_manager = Mock()
+    stub.enable_joint_kv_cache_reuse = False
+    request = _make_adp_request(state, request_id=5)
+
+    PyExecutor._revert_ctx_alloc(stub, [request])
+
+    stub.kv_cache_manager.revert_allocate_context.assert_called_once_with(request)
+    if expect_draft_freed:
+        stub.draft_kv_cache_manager.free_resources.assert_called_once_with(request)
+    else:
+        stub.draft_kv_cache_manager.free_resources.assert_not_called()
+
+
+def test_revert_context_chunks_reverts_unpaired_draft_pool() -> None:
+    stub = object.__new__(PyExecutor)
+    stub._is_kv_manager_v2 = True
+    stub.enable_joint_kv_cache_reuse = False
+    stub.kv_cache_manager = Mock()
+    stub.draft_kv_cache_manager = Mock()
+    stub._num_dropped_ctx_chunks = 0
+    stub._num_reverted_ctx_tokens = 0
+    request = _make_adp_request(LlmRequestState.CONTEXT_INIT, request_id=6)
+    request.context_chunk_size = 64
+
+    PyExecutor._revert_context_chunks(stub, [request])
+
+    stub.kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(request)
+    stub.draft_kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(request)
+
+
+def test_restart_failed_connector_loads_frees_unpaired_draft_pool() -> None:
+    stub = object.__new__(PyExecutor)
+    stub._is_kv_manager_v2 = True
+    stub.enable_joint_kv_cache_reuse = False
+    stub.execution_stream = Mock()
+    stub.kv_connector_manager = Mock()
+    stub.kv_cache_manager = Mock()
+    stub.draft_kv_cache_manager = Mock()
+    stub.resource_manager = Mock()
+    stub.resource_manager.get_resource_manager.return_value = None
+    request = _make_adp_request(LlmRequestState.CONTEXT_INIT, request_id=7)
+    request.request_id = 7
+    request.py_connector_load_failed = False
+
+    restarted = PyExecutor._restart_failed_connector_loads(stub, [request])
+
+    assert restarted == [7]
+    stub.kv_cache_manager.drop_context_allocation.assert_called_once_with(request)
+    stub.draft_kv_cache_manager.free_resources.assert_called_once_with(request)
 
 
 @pytest.mark.parametrize("capacity_only", [False, True])

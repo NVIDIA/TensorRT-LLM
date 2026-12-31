@@ -1309,6 +1309,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
+        if self.draft_kv_cache_manager is not None:
+            self.draft_kv_cache_manager.begin_completion_admission(active_requests)
         if not self._adp_prefill_hold:
             self._sched_iter += 1
             self._oop_gate_iter += 1
@@ -2910,11 +2912,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens)``.  *tokens* is 0 because disagg requests
         don't participate in the forward pass token budget.
         """
-        # Only the target manager receives prompt KV. Drafters that need it
-        # under disagg keep their layers in that manager (MTP/Eagle fold them
-        # in; DFlash uses explicit draft layer specs). A separate draft manager
-        # gets no transfer and no paired-reuse path here.
+        # Only the target manager receives prompt KV. A separate draft manager
+        # gets no transfer and no paired reuse, but still needs an active, sized
+        # mirror before prepare_resources runs.
         from ..kv_cache.kv_cache_manager_v2 import CompletionCapacityError
+
+        draft_manager = self.draft_kv_cache_manager
+        if draft_manager is not None and draft_manager.completion_admission_blocked(req):
+            return ScheduleAction.SKIP, 0
 
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
@@ -2936,6 +2941,22 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self._prefetch_batch_size and self._holds_context_cache(req):
                 self.release_context_admission(req)
             return ScheduleAction.SKIP, 0
+
+        if draft_manager is not None:
+            try:
+                draft_prepared = draft_manager.try_allocate_draft_disagg_gen_init(req)
+            except RemoteMemError as error:
+                self._lost_kv_error = error
+                return self._on_lost_kv_cache(req, set(), []), 0
+            if not draft_prepared:
+                if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+                    disagg_diagnostics.emit_kv_admission_result(req, draft_manager, admitted=False)
+                logger.debug(
+                    "try_allocate_draft_disagg_gen_init failed for request %s",
+                    req.py_request_id,
+                )
+                self.release_context_admission(req)
+                return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
 
     def _snapshot_gpu_can_resume(self) -> bool:
@@ -3809,14 +3830,19 @@ class KVCacheV2Scheduler(RequestScheduler):
         return True
 
     def _try_allocate_context(self, req: LlmRequest, num_tokens: int) -> bool:
-        """Admit one context chunk in both target and draft KV pools."""
+        """Admit one context chunk in both target and draft KV pools.
+
+        Grows both paired and unpaired draft mirrors during admission so a
+        draft-pool shortage rolls back and retries instead of raising in
+        ``prepare_resources``.
+        """
         if not self.kv_cache_manager.resize_context(req, num_tokens):
             self._short_manager = self.kv_cache_manager
-            if self.enable_joint_kv_cache_reuse:
+            if self.draft_kv_cache_manager is not None:
                 self._suspend_request(req)
             return False
 
-        draft_manager = self._joint_draft_manager
+        draft_manager = self.draft_kv_cache_manager
         if draft_manager is None or draft_manager.try_allocate_draft_context(req, num_tokens):
             return True
         self._short_manager = draft_manager
@@ -4281,9 +4307,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         the request, or rolls back a temporary resume if lost-KV recovery fails
         the request alone.
 
-        An unpaired draft pool sizes itself in ``prepare_resources`` rather than
-        here, but its mirror still has to be admitted under this rollback: see
-        ``_admit_unpaired_draft``.
+        An unpaired draft mirror is admitted first (``_admit_unpaired_draft``)
+        and then grows here like a joint pool; ``prepare_resources`` skips a
+        step the scheduler already grew.
         """
         draft_kv_manager = self.draft_kv_cache_manager
         target_was_active = (
@@ -4313,13 +4339,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_kv_manager is None:
             return True
 
-        draft_manager = self._joint_draft_manager
         try:
-            ok = (
-                self._admit_unpaired_draft(req)
-                if draft_manager is None
-                else draft_manager.try_allocate_generation(req)
-            )
+            ok = self._admit_unpaired_draft(req) and draft_kv_manager.try_allocate_generation(req)
         except RemoteMemError as error:
             self._lost_kv_error = error
             ok = False

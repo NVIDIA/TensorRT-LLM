@@ -7976,8 +7976,9 @@ class PyExecutor:
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
-        if self.enable_joint_kv_cache_reuse:
-            managers.append(self.draft_kv_cache_manager)
+        draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager", None)
+        if draft_kv_cache_manager is not None:
+            managers.append(draft_kv_cache_manager)
         for req in scheduled_batch.generation_requests:
             # The empty-batch padding dummy joins after scheduling, so its
             # capacity was never grown; reverting would shrink it.
@@ -8013,8 +8014,9 @@ class PyExecutor:
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
-        if self.enable_joint_kv_cache_reuse:
-            managers.append(self.draft_kv_cache_manager)
+        draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager", None)
+        if draft_kv_cache_manager is not None:
+            managers.append(draft_kv_cache_manager)
         for req in context_requests:
             for manager in managers:
                 manager.revert_unexecuted_context_chunk(req)
@@ -8096,12 +8098,18 @@ class PyExecutor:
 
     def _revert_ctx_alloc(self, dropped_context_requests):
         """Revert V2 context KV growth for requests deferred after scheduling."""
+        draft_kv_cache_manager = None
+        if getattr(self, "_is_kv_manager_v2", False):
+            draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
+                                             None)
         for req in dropped_context_requests:
-            if not self.kv_cache_manager.revert_allocate_context(req):
-                # The cache was dropped and the shared cursor rewound, so drop
-                # the paired draft pool too or it describes abandoned progress.
-                if self.enable_joint_kv_cache_reuse:
-                    self.draft_kv_cache_manager.free_resources(req)
+            target_kept = self.kv_cache_manager.revert_allocate_context(req)
+            if draft_kv_cache_manager is not None and (
+                    not target_kept or req.is_disagg_generation_init_state):
+                # Drop the draft pool when the target dropped its cache and
+                # rewound the cursor, or when a deferred disagg gen-init holds
+                # no transferred draft KV even if the target kept a reused prefix.
+                draft_kv_cache_manager.free_resources(req)
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
@@ -8895,9 +8903,13 @@ class PyExecutor:
                     charge_budget=False)
                 continue
             self.kv_cache_manager.drop_context_allocation(req)
-            if getattr(self, "enable_joint_kv_cache_reuse", False):
-                # The paired draft pool holds this request's allocation too.
-                self.draft_kv_cache_manager.free_resources(req)
+            draft_kv_cache_manager = None
+            if getattr(self, "_is_kv_manager_v2", False):
+                draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
+                                                 None)
+            if draft_kv_cache_manager is not None:
+                # The draft pool holds this request's allocation too.
+                draft_kv_cache_manager.free_resources(req)
             spec_manager = self.resource_manager.get_resource_manager(
                 ResourceManagerType.SPEC_RESOURCE_MANAGER)
             if spec_manager is not None:
@@ -14943,6 +14955,17 @@ class PyExecutor:
             token_num_upper_bound=token_num, max_num_draft_tokens=draft_reserve)
         if available_tokens < token_num:
             return False
+        draft_kv_cache_manager = None
+        if getattr(self, "_is_kv_manager_v2", False):
+            draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
+                                             None)
+        if (draft_kv_cache_manager is not None
+                and draft_kv_cache_manager is not self.kv_cache_manager):
+            draft_available = draft_kv_cache_manager.get_num_available_tokens(
+                token_num_upper_bound=token_num,
+                max_num_draft_tokens=draft_reserve)
+            if draft_available < token_num:
+                return False
         # For mamba hybrid models using the C++ unified pool, also check that
         # the recurrent-state pool has at least one free block for the dummy.
         if getattr(self.kv_cache_manager, "is_linear_attention", False):
@@ -15253,11 +15276,13 @@ class PyExecutor:
             return
 
         dummy_request_ids = [ATTENTION_DP_DUMMY_REQUEST_ID]
-        # Allocate the paired draft cache with the dummy, where a shortage
-        # degrades to an empty batch, rather than leaving it to the draft
-        # manager's prepare_resources mirror, which raises on one.
-        draft_kv_cache_manager = (self.draft_kv_cache_manager
-                                  if self.enable_joint_kv_cache_reuse else None)
+        # Allocate any V2 draft cache with the dummy, paired or not, so a
+        # shortage degrades to an empty batch instead of raising in
+        # prepare_resources.
+        draft_kv_cache_manager = None
+        if getattr(self, "_is_kv_manager_v2", False):
+            draft_kv_cache_manager = getattr(self, "draft_kv_cache_manager",
+                                             None)
         try:
             # Degrade to an empty batch rather than propagate: the ranks have
             # yet to agree on can_queue, so a rank-local raise would strand the
