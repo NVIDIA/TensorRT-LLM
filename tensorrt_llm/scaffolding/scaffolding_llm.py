@@ -181,7 +181,7 @@ class ScaffoldingLlm:
         except Exception as e:
             print(f'ScaffoldingLLM request exception: {e}')
             traceback.print_exc()
-            request.result.set_output(None)
+            request.result.set_error(e)
             raise
         finally:
             current_scope.reset(token)

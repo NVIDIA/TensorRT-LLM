@@ -26,6 +26,7 @@ class ScaffoldingResult:
         # only support one output for now, so use an empty obj to init
         self.outputs.append(ScaffoldingOutput("", []))
         self._done = False
+        self._error: Optional[BaseException] = None
         self.task_collections = None
 
     @property
@@ -39,6 +40,10 @@ class ScaffoldingResult:
         # terminate
         self.set_output_streaming(None)
 
+    def set_error(self, error: BaseException):
+        self._error = error
+        self.set_output_streaming(None)
+
     def set_output_streaming(self, output: Union[ScaffoldingOutput, Any]):
         self.aqueue.put_nowait(output)
 
@@ -47,10 +52,11 @@ class ScaffoldingResult:
         self.task_collections = task_collections
 
     async def _aresult_step(self):
-        # TODO: error handling or raise exception?
         obj = await self.aqueue.get()
         if obj is None:
             self._done = True
+            if self._error is not None:
+                raise self._error
         else:  # obj is ScaffoldingOutput
             self.outputs[0] = obj
 
@@ -58,11 +64,15 @@ class ScaffoldingResult:
         if not self._done:
             loop = asyncio.get_event_loop()
             asyncio.run_coroutine_threadsafe(self.aresult(), loop).result()
+        elif self._error is not None:
+            raise self._error
         return self
 
     async def aresult(self) -> "ScaffoldingResult":
         while not self._done:
             await self._aresult_step()
+        if self._error is not None:
+            raise self._error
         return self
 
     def __await__(self):

@@ -30,6 +30,7 @@ from transformers import AutoTokenizer
 from tensorrt_llm import LLM
 from tensorrt_llm.executor import GenerationExecutor, GenerationResult
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 
 from .mcp_client import open_mcp_session
@@ -45,6 +46,14 @@ ExecutorCls = GenerationExecutor
 def is_deterministic_mode():
     """Check if SCAFFOLDING_DETERMINISTIC environment variable is set to enable deterministic inference."""
     return int(os.environ.get("SCAFFOLDING_DETERMINISTIC", 0)) == 1
+
+
+def has_stable_output_ranks(result: Any) -> bool:
+    """Return whether result.outputs keeps a fixed candidate order while streaming."""
+    sp = getattr(result, "sampling_params", None)
+    if not isinstance(sp, SamplingParams):
+        return True
+    return not sp.use_beam_search and sp.n == sp.best_of
 
 
 class Worker(ABC):
@@ -590,6 +599,14 @@ class TRTLLMWorker(Worker):
         return worker
 
     def convert_task_params(self, task: GenerationTask):
+        # Convert the default empty stop list to None and snapshot non-empty
+        # lists so later task edits do not mutate SamplingParams.stop.
+        if task.stop == []:
+            stop = None
+        elif isinstance(task.stop, list):
+            stop = list(task.stop)
+        else:
+            stop = task.stop
         sampling_params = SamplingParams(
             max_tokens=task.max_tokens,
             temperature=task.temperature,
@@ -597,7 +614,35 @@ class TRTLLMWorker(Worker):
             top_k=task.top_k,
             return_context_logits=task.return_context_logits,
             logprobs=task.num_logprobs,
-            ignore_eos=task.ignore_eos)
+            ignore_eos=task.ignore_eos,
+            stop=stop,
+            min_tokens=task.min_tokens,
+            seed=task.seed,
+            presence_penalty=task.presence_penalty,
+            frequency_penalty=task.frequency_penalty,
+            detokenize=not task.skip_detokenizer,
+            n=task.n,
+            best_of=task.best_of,
+        )
+        if sampling_params.n is not None and sampling_params.n > 1:
+            logger.warning(
+                "TRTLLMWorker stores only outputs[0] on GenerationTask; "
+                "ignoring %d extra outputs for n=%d.",
+                sampling_params.n - 1,
+                sampling_params.n,
+            )
+        if (sampling_params.best_of is not None
+                and sampling_params.n is not None
+                and sampling_params.best_of > sampling_params.n
+                and (task.streaming_output_flag
+                     or hasattr(task, "streaming_step"))):
+            logger.warning(
+                "TRTLLMWorker defers streaming outputs until completion for "
+                "best_of=%d > n=%d because candidate ranking can change "
+                "during generation.",
+                sampling_params.best_of,
+                sampling_params.n,
+            )
         return sampling_params
 
     async def streaming_generate_helper(
@@ -611,13 +656,16 @@ class TRTLLMWorker(Worker):
                 raise RuntimeError(
                     "Streaming requires an asynchronous request.")
             step_at_least = queue.qsize()
+        ranks_stable = has_stable_output_ranks(generate_result)
         step = 0
         while not generate_result.finished and (step_at_least is None
                                                 or step < step_at_least):
             await anext(generate_result)
             step += 1
-            # do not put the last token to the streaming_output_list
-            if streaming_output_list is not None and not generate_result.finished:
+            # Do not put the last token to streaming_output_list, and wait for
+            # completion when candidate ranking can change between steps.
+            if (streaming_output_list is not None and ranks_stable
+                    and not generate_result.finished):
                 streaming_output_list.append(
                     ScaffoldingOutput(
                         generate_result.outputs[0].text,
@@ -650,8 +698,8 @@ class TRTLLMWorker(Worker):
 
     async def stream_generation_handler(
             self, task: StreamGenerationTask) -> TaskStatus:
-        sampling_params = self.convert_task_params(task)
         if task.request_handle is None:
+            sampling_params = self.convert_task_params(task)
             task.request_handle = self.llm.generate_async(
                 task.input_str, sampling_params=sampling_params, streaming=True)
 
@@ -664,7 +712,9 @@ class TRTLLMWorker(Worker):
             task.request_handle, task.streaming_step,
             task.streaming_output_list if task.streaming_output_flag else None)
 
-        self.fill_task_with_result(task, task.request_handle)
+        if (has_stable_output_ranks(task.request_handle)
+                or task.request_handle.finished):
+            self.fill_task_with_result(task, task.request_handle)
 
         if task.request_handle.finished:
             task.end_flag = True

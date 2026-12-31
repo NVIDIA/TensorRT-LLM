@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Union
 
@@ -83,6 +83,10 @@ REQUEST_METADATA_FIELDS = (
 
 @dataclass
 class GenerationTask(Task):
+    if TYPE_CHECKING:
+        _explicit_fields: set[str] = field(init=False)
+        _initializing: bool = field(init=False)
+
     # input field
     input_tokens: Optional[List[int]] = None
     input_str: Optional[str] = None
@@ -155,13 +159,28 @@ class GenerationTask(Task):
     # OpenAI-compatible server, e.g. the in-process executor path).
     request_id: Optional[str] = None
 
+    def __new__(cls, *args: Any, **kwargs: Any):
+        obj = super().__new__(cls)
+        explicit = set(kwargs.keys())
+        if args:
+            init_fields = [f.name for f in fields(cls) if f.init]
+            explicit.update(init_fields[:len(args)])
+        object.__setattr__(obj, "_explicit_fields", explicit)
+        object.__setattr__(obj, "_initializing", True)
+        return obj
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_initializing", False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if (not self.__dict__.get("_initializing", False)
+                and name in GenerationTask.__dataclass_fields__):
+            self.__dict__.setdefault("_explicit_fields", set()).add(name)
+
     @staticmethod
     def create_from_prompt(prompt: str) -> "GenerationTask":
-        task = GenerationTask()
-        task.input_str = prompt
-        task.skip_tokenizer = False
-        task.skip_detokenizer = False
-        return task
+        return GenerationTask(input_str=prompt)
 
     def clear_request_metadata(self) -> None:
         """Discard the result and request metadata from a previous generation."""
@@ -172,7 +191,9 @@ class GenerationTask(Task):
 
     def copy_for_generation(self) -> GenerationTask:
         """Start an independent candidate with the same prompt and settings."""
+        explicit_fields = set(self.__dict__.get("_explicit_fields", ()))
         candidate = copy.copy(self)
+        candidate.__dict__["_explicit_fields"] = set(explicit_fields)
         candidate.clear_request_metadata()
         candidate.output_str = None
         candidate.output_tokens = None
@@ -186,6 +207,7 @@ class GenerationTask(Task):
             candidate.request_handle = None
             candidate.end_flag = False
             candidate.cancel_flag = False
+        candidate.__dict__["_explicit_fields"] = explicit_fields
         return copy.deepcopy(candidate)
 
     def copy_output_from(self, source: GenerationTask) -> None:
@@ -240,7 +262,8 @@ class StreamGenerationTask(GenerationTask):
                                     streaming_step) -> "StreamGenerationTask":
         stream_task = StreamGenerationTask()
         for k, v in task.__dict__.items():
-            stream_task.__dict__[k] = v
+            stream_task.__dict__[k] = set(
+                v) if k == "_explicit_fields" else v
         stream_task.streaming_step = streaming_step
         return stream_task
 
