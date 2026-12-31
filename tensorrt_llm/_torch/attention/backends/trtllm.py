@@ -5410,6 +5410,19 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     def support_fused_rope(cls) -> bool:
         return True
 
+    def supports_mla_decode_append(self) -> bool:
+        """Allow direct writes only with the backend's standard paged MLA writer."""
+        writer = self.mla_rope_generation
+        if not self.supports_mla_rope_mixing() or getattr(
+                writer, "__self__", None) is not self:
+            return False
+        implementation = getattr(writer, "__func__", None)
+        if implementation is TrtllmAttention.mla_rope_generation:
+            return True
+
+        from .sparse.dsa.backend import DSATrtllmAttention
+        return implementation is DSATrtllmAttention.mla_rope_generation
+
     def supports_mla_rope_mixing(self) -> bool:
         # The MLA RoPE kernels mix the RoPE part of a 512 + 64 latent whose RoPE they append.
         return bool(self.is_mla_enable and self.rope_append

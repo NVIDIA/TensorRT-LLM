@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.kernels.blackwell.mla.rope_quant_append import RopeInputs
 
 
 @triton.jit
@@ -64,6 +69,401 @@ def deterministic_indexer_projection(
             num_warps=8,
         )
     return output
+
+
+@triton.jit
+def _wkwp_splitk_kernel(
+    a_ptr,
+    w_ptr,
+    part_ptr,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    K_SPLIT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    """``part[s, m, n] = sum_{k in split s} a[m, k] w[n, k]``: bf16 ``a`` [M, K], fp32 ``w`` [N, K]
+    rounded to TF32 (to nearest, as cuBLAS's TF32 GEMM rounds; ``a`` is exact in TF32), fp32
+    sums."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_s = tl.program_id(2)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    rk = pid_s * K_SPLIT + tl.arange(0, BLOCK_K)
+    a_ptrs = a_ptr + rm.to(tl.int64)[:, None] * K + rk[None, :]
+    w_ptrs = w_ptr + rn.to(tl.int64)[None, :] * K + rk[:, None]
+    in_m = rm[:, None] < M
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for kk in tl.range(0, K_SPLIT // BLOCK_K, num_stages=STAGES):
+        a = tl.load(a_ptrs + kk * BLOCK_K, mask=in_m, other=0.0).to(tl.float32)
+        w = tl.load(w_ptrs + kk * BLOCK_K).to(tl.int32, bitcast=True)
+        w = tl.inline_asm_elementwise(
+            "cvt.rna.tf32.f32 $0, $1;", "=r,r", [w], dtype=tl.int32, is_pure=True, pack=1
+        ).to(tl.float32, bitcast=True)
+        acc = tl.dot(a, w, acc, input_precision="tf32")
+    out = part_ptr + (pid_s * M + rm.to(tl.int64))[:, None] * N + rn[None, :]
+    tl.store(out, acc, mask=in_m)
+
+
+@triton.jit
+def _rope_pair(x1, x2, c, s):
+    """Production's RoPE of a pair (flashinfer: ``x c + (-/+ y) s`` in fp32, the second product
+    rounded first), rounded to bf16 as the in-place rotation stores it."""
+    o1 = tl.fma(x1, c, -(x2 * s))
+    o2 = tl.fma(x2, c, x1 * s)
+    return o1.to(tl.bfloat16).to(tl.float32), o2.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _ue8m0_scale(amax):
+    """``fused_cat_fp8``'s scale: the power of two at or above ``max(amax, 1e-12) / 448``."""
+    ratio = tl.maximum(amax, 1.0e-12) * (1.0 / 448.0)
+    bits = ratio.to(tl.int32, bitcast=True)
+    exp_bits = (bits & 0x7F800000) + tl.where((bits & 0x007FFFFF) != 0, 0x00800000, 0)
+    return exp_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _mla_rope_pair(x, y, c, s):
+    """The MLA generation RoPE of pairs ``(x, y)`` as ``rope_quant_append`` rounds it
+    (``fma(c, x, -rn(s y))``, ``fma(s, x, rn(c y))`` in fp32), rounded to bf16."""
+    a = tl.fma(c, x, -(s * y))
+    b = tl.fma(s, x, c * y)
+    return a.to(tl.bfloat16).to(tl.float32), b.to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _mla_rope_append(
+    tok,
+    mq_ptr,
+    mq_stride,
+    lat_ptr,
+    lat_stride,
+    mcs_ptr,
+    kvl_ptr,
+    bt_ptr,
+    bt_stride,
+    pool_ptr,
+    qq_ptr,
+    n,
+    block_scale,
+    block_offset,
+    MH: tl.constexpr,
+    NOPE: tl.constexpr,
+    TPB: tl.constexpr,
+):
+    """Rotate Q and append latent KV for a uniform generation row."""
+    tok64 = tok.to(tl.int64)
+    req = tok // n
+    pos = tl.load(kvl_ptr + req) - n + tok % n
+    h = tl.arange(0, MH)
+    d = tl.arange(0, 64)
+    q_dst = qq_ptr + (tok64 * MH + h[:, None]) * 576 + 512 + d[None, :]
+    if pos >= 0:
+        p = tl.arange(0, 32)
+        cs = mcs_ptr + pos.to(tl.int64) * 128 + 2 * p
+        c = tl.load(cs)
+        s = tl.load(cs + 1)
+        q = tl.load(mq_ptr + tok64 * mq_stride + h[:, None] * (NOPE + 64) + NOPE + d[None, :])
+        x, y = tl.split(tl.reshape(q.to(tl.float32), [MH, 32, 2]))
+        a, b = _mla_rope_pair(x, y, c[None, :], s[None, :])
+        qr = tl.reshape(tl.join(a, b), [MH, 64]).to(tl.float8e4nv)
+        tl.store(q_dst, qr.to(tl.uint8, bitcast=True))
+        blk = tl.load(bt_ptr + req.to(tl.int64) * bt_stride + pos // TPB)
+        if blk >= 0:
+            prow = (
+                pool_ptr + ((blk.to(tl.int64) * block_scale + block_offset) * TPB + pos % TPB) * 576
+            )
+            lrow = lat_ptr + tok64 * lat_stride
+            e = tl.arange(0, 512)
+            kv = tl.load(lrow + e).to(tl.float32).to(tl.float8e4nv)
+            tl.store(prow + e, kv.to(tl.uint8, bitcast=True))
+            kx, ky = tl.split(tl.reshape(tl.load(lrow + 512 + d).to(tl.float32), [32, 2]))
+            ka, kb = _mla_rope_pair(kx, ky, c, s)
+            kr = tl.reshape(tl.join(ka, kb), [64]).to(tl.float8e4nv)
+            tl.store(prow + 512 + d, kr.to(tl.uint8, bitcast=True))
+    else:
+        tl.store(q_dst, 0)
+
+
+@triton.jit
+def _indexer_prep_kernel(
+    part_ptr,
+    q_ptr,
+    pos_ptr,
+    cos_sin_ptr,
+    ln_w_ptr,
+    ln_b_ptr,
+    qf8_ptr,
+    qs_ptr,
+    kf8_ptr,
+    ks_ptr,
+    w_ptr,
+    cache_ptr,
+    slot_ptr,
+    slot_s_ptr,
+    M,
+    cache_stride,
+    PAGE_BYTES: tl.constexpr,
+    q_stride,
+    ln_eps,
+    w_factor,
+    mq_ptr,
+    mq_stride,
+    lat_ptr,
+    lat_stride,
+    mcs_ptr,
+    kvl_ptr,
+    bt_ptr,
+    bt_stride,
+    pool_ptr,
+    qq_ptr,
+    rope_n,
+    block_scale,
+    block_offset,
+    SPLITS: tl.constexpr,
+    SPLITS_P2: tl.constexpr,
+    H: tl.constexpr,
+    NEOX: tl.constexpr,
+    MROPE: tl.constexpr,
+    MH: tl.constexpr,
+    NOPE: tl.constexpr,
+    TPB: tl.constexpr,
+):
+    """Use separate programs for K, query heads with weights, and optional MLA RoPE."""
+    tok = tl.program_id(0)
+    tok64 = tok.to(tl.int64)
+    N: tl.constexpr = 128 + H
+    splits = tl.arange(0, SPLITS_P2)
+    in_s = splits < SPLITS
+    pos = tl.load(pos_ptr + tok).to(tl.int64)
+    r32 = tl.arange(0, 32)
+    n64 = tl.arange(0, 64)
+    h = tl.arange(0, H)
+    if NEOX:
+        e1 = r32
+        e2 = r32 + 32
+    else:
+        e1 = 2 * r32
+        e2 = 2 * r32 + 1
+    c = tl.load(cos_sin_ptr + pos * 64 + r32, mask=pos >= 0, other=0.0)
+    s = tl.load(cos_sin_ptr + pos * 64 + 32 + r32, mask=pos >= 0, other=0.0)
+
+    if tl.program_id(1) == 0:
+        d128 = tl.arange(0, 128)
+        ksum = tl.sum(
+            tl.load(
+                part_ptr + (splits[:, None] * M + tok64) * N + d128[None, :],
+                mask=in_s[:, None],
+                other=0.0,
+            ),
+            axis=0,
+        )
+        k = ksum.to(tl.bfloat16).to(tl.float32)
+        mean = tl.sum(k, axis=0) * (1.0 / 128.0)
+        var = tl.sum((k - mean) * (k - mean), axis=0) * (1.0 / 128.0)
+        ln_w = tl.load(ln_w_ptr + d128).to(tl.float32)
+        ln_b = tl.load(ln_b_ptr + d128).to(tl.float32)
+        kn = ((k - mean) * tl.rsqrt(var + ln_eps) * ln_w + ln_b).to(tl.bfloat16).to(tl.float32)
+        k_rot, k_pass = tl.split(tl.trans(tl.reshape(kn, [2, 64])))
+        if NEOX:
+            k1, k2 = tl.split(tl.trans(tl.reshape(k_rot, [2, 32])))
+        else:
+            k1, k2 = tl.split(tl.reshape(k_rot, [32, 2]))
+        k1, k2 = _rope_pair(k1, k2, c, s)
+        kamax = tl.maximum(
+            tl.maximum(tl.max(tl.abs(k1), axis=0), tl.max(tl.abs(k2), axis=0)),
+            tl.max(tl.abs(k_pass), axis=0),
+        )
+        kscale = _ue8m0_scale(kamax)
+        kinv = 1.0 / kscale
+        k1 = (k1 * kinv).to(tl.float8e4nv)
+        k2 = (k2 * kinv).to(tl.float8e4nv)
+        k_pass = (k_pass * kinv).to(tl.float8e4nv)
+        kbase = kf8_ptr + tok64 * 128
+        tl.store(kbase + e1, k1)
+        tl.store(kbase + e2, k2)
+        tl.store(kbase + 64 + n64, k_pass)
+        tl.store(ks_ptr + tok64, kscale)
+        # Slot mappings use logical byte offsets. Cache pages may have a larger
+        # physical stride when multiple layers share an allocation.
+        slot = tl.load(slot_ptr + tok).to(tl.int64)
+        slot_s = tl.load(slot_s_ptr + tok).to(tl.int64)
+        if (pos >= 0) & (slot >= 0) & (slot_s >= 0):
+            page = cache_ptr + (slot // PAGE_BYTES) * cache_stride
+            key = page + slot % PAGE_BYTES
+            tl.store(key + e1, k1.to(tl.uint8, bitcast=True))
+            tl.store(key + e2, k2.to(tl.uint8, bitcast=True))
+            tl.store(key + 64 + n64, k_pass.to(tl.uint8, bitcast=True))
+            tl.store((page + slot_s % PAGE_BYTES).to(tl.pointer_type(tl.float32)), kscale)
+    elif tl.program_id(1) == 1:
+        qrow = q_ptr + tok64 * q_stride + h[:, None] * 128
+        q1 = tl.load(qrow + e1[None, :]).to(tl.float32)
+        q2 = tl.load(qrow + e2[None, :]).to(tl.float32)
+        qp = tl.load(qrow + 64 + n64[None, :]).to(tl.float32)
+        wsum = tl.sum(
+            tl.load(
+                part_ptr + (splits[:, None] * M + tok64) * N + 128 + h[None, :],
+                mask=in_s[:, None],
+                other=0.0,
+            ),
+            axis=0,
+        )
+        q1, q2 = _rope_pair(q1, q2, c[None, :], s[None, :])
+        qamax = tl.maximum(
+            tl.maximum(tl.max(tl.abs(q1), axis=1), tl.max(tl.abs(q2), axis=1)),
+            tl.max(tl.abs(qp), axis=1),
+        )
+        qscale = _ue8m0_scale(qamax)
+        qinv = (1.0 / qscale)[:, None]
+        q1 = (q1 * qinv).to(tl.float8e4nv)
+        q2 = (q2 * qinv).to(tl.float8e4nv)
+        qp = (qp * qinv).to(tl.float8e4nv)
+        qbase = qf8_ptr + (tok64 * H + h[:, None]) * 128
+        tl.store(qbase + e1[None, :], q1)
+        tl.store(qbase + e2[None, :], q2)
+        tl.store(qbase + 64 + n64[None, :], qp)
+        tl.store(qs_ptr + tok64 * H + h, qscale)
+
+        w = wsum * qscale * w_factor
+        tl.store(w_ptr + tok64 * H + h, w)
+
+    elif MROPE:
+        _mla_rope_append(
+            tok,
+            mq_ptr,
+            mq_stride,
+            lat_ptr,
+            lat_stride,
+            mcs_ptr,
+            kvl_ptr,
+            bt_ptr,
+            bt_stride,
+            pool_ptr,
+            qq_ptr,
+            rope_n,
+            block_scale,
+            block_offset,
+            MH,
+            NOPE,
+            TPB,
+        )
+
+
+def fused_indexer_prep(
+    hidden_states: torch.Tensor,
+    w: torch.Tensor,
+    q: torch.Tensor,
+    position_ids: torch.Tensor,
+    cos_sin: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    norm_eps: float,
+    weight_scale_factor: float,
+    cache: torch.Tensor,
+    slot_mapping_fp8: torch.Tensor,
+    slot_mapping_scale: torch.Tensor,
+    *,
+    n_heads: int,
+    is_neox: bool,
+    rope: RopeInputs | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+]:
+    """Run split-K wk|wp projection and fused indexer prep / cache append (+ optional MLA RoPE)."""
+    m, hidden = hidden_states.shape
+    n = w.shape[0]
+    k_split = 512 if m >= 512 and hidden % 512 == 0 else 256
+    splits = hidden // k_split
+    block_m = 16 if m <= 16 else 32
+    block_n = 64 if n % 64 == 0 else 32
+    part = torch.empty((splits, m, n), dtype=torch.float32, device=hidden_states.device)
+    _wkwp_splitk_kernel[(triton.cdiv(m, block_m), n // block_n, splits)](
+        hidden_states,
+        w,
+        part,
+        m,
+        K=hidden,
+        N=n,
+        K_SPLIT=k_split,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=64,
+        STAGES=3 if m <= 64 or m >= 512 else 2,
+        num_warps=4,
+    )
+
+    assert q.shape == (m, n_heads * 128) and q.stride(-1) == 1
+    device = q.device
+    q_fp8 = torch.empty(m, n_heads, 128, dtype=torch.float8_e4m3fn, device=device)
+    q_scale = torch.empty(m, n_heads, 1, dtype=torch.float32, device=device)
+    k_fp8 = torch.empty(m, 128, dtype=torch.float8_e4m3fn, device=device)
+    k_scale = torch.empty(m, 1, dtype=torch.float32, device=device)
+    weights = torch.empty(m, n_heads, dtype=torch.float32, device=device)
+    quant_q = None
+    if rope is None:
+        rope_args = (None, 0, None, 0, None, None, None, 0, None, None, 1, 0, 0)
+        heads, nope, page = 1, 0, 1
+    else:
+        heads, nope, page = rope.q.shape[1], rope.q.shape[2] - 64, rope.tokens_per_block
+        quant_q = torch.empty((m, heads, 576), dtype=torch.uint8, device=device)
+        rope_args = (
+            rope.q,
+            rope.q.stride(0),
+            rope.latent,
+            rope.latent.stride(0),
+            rope.cos_sin,
+            rope.kv_lens,
+            rope.block_table,
+            rope.block_table.stride(0),
+            rope.pool.view(torch.uint8),
+            quant_q,
+            rope.n,
+            rope.block_scale,
+            rope.block_offset,
+        )
+    _indexer_prep_kernel[(m, 3 if rope is not None else 2)](
+        part,
+        q,
+        position_ids,
+        cos_sin,
+        norm_weight,
+        norm_bias,
+        q_fp8,
+        q_scale,
+        k_fp8,
+        k_scale,
+        weights,
+        cache,
+        slot_mapping_fp8,
+        slot_mapping_scale,
+        m,
+        cache.stride(0),
+        cache.shape[1] * 132,
+        q.stride(0),
+        norm_eps,
+        weight_scale_factor,
+        *rope_args,
+        SPLITS=splits,
+        SPLITS_P2=triton.next_power_of_2(splits),
+        H=n_heads,
+        NEOX=is_neox,
+        MROPE=rope is not None,
+        MH=heads,
+        NOPE=nope,
+        TPB=page,
+        num_warps=4,
+    )
+    return q_fp8, k_fp8, k_scale, weights, q_scale, quant_q
 
 
 ########################################################

@@ -1590,6 +1590,7 @@ class AutoTuner:
         inputs: List[torch.Tensor],
         *,
         lookup_only: bool = False,
+        fallback_tactic: object | None = None,
         **kwargs,
     ) -> Tuple:
         """Choose the best runner and tactic combination through performance profiling.
@@ -1600,6 +1601,7 @@ class AutoTuner:
             tuning_config (TuningConfig): Configuration for the tuning process
             inputs (List[torch.Tensor]): Input tensors for profiling
             lookup_only: Keep captured workspaces intact even in a later tuning pass.
+            fallback_tactic: Optional tactic for the first runner on an inference cache miss.
             **kwargs: Arbitrary keyword arguments, will be passed to get_valid_tactics and forward method of each runner
 
         Returns:
@@ -1612,8 +1614,7 @@ class AutoTuner:
             The method profiles different implementations and tactics to find the
             optimal combination based on performance measurements. It caches results
             to avoid redundant profiling of the same configuration.
-            Although runners[0] with tactic=-1 is always treated as the fallback runner.
-            Runner authors are suggested to provide a fallback implementation for each runner to avoid potential issues.
+            Inference uses runners[0] with tactic -1 on a cache miss unless the caller supplies a fallback tactic.
         """
 
         # Check if we're in replay mode via active TacticsCapture
@@ -1704,6 +1705,8 @@ class AutoTuner:
             # TODO: check the stored runner and tactic can implement this shape here
             # Log the cache miss. Expect no cache miss in inference.
             if not is_cache_hit:
+                if fallback_tactic is not None:
+                    best_tactic = fallback_tactic
                 logger.warning_once(
                     f"[AutoTuner] {custom_op} using the fallback tactic, due to cache miss on input shapes={input_shapes}",
                     key=(custom_op, "warning_autotuning_cache_miss_fallback"))

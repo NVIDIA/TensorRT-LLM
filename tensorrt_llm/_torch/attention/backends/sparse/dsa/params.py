@@ -17,7 +17,7 @@ from ..params import SparseBackendForwardArgs, SparseMetadataParams, SparseParam
 ModelConfig = tensorrt_llm.bindings.ModelConfig
 
 if TYPE_CHECKING:
-    pass
+    from tensorrt_llm._torch.attention.kernels.blackwell.mla.rope_quant_append import RopeInputs
 
 
 @dataclass(kw_only=True, slots=True)
@@ -25,6 +25,8 @@ class DSABackendForwardArgs(SparseBackendForwardArgs):
     """DSA inputs passed from the MLA module to its backend."""
 
     indexer_intermediates: Optional[List[torch.Tensor]] = None
+    key_cached: bool = False
+    folded_q: tuple[torch.Tensor, RopeInputs] | None = None
 
 
 @dataclass(frozen=True)

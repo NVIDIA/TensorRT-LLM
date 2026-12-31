@@ -15,12 +15,14 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, nvtx_range, nvtx_range_debug
 from tensorrt_llm.logger import logger
 
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..mixed_precision_high_rows import store_mixed_precision_high_rows
+from .indexer import Indexer
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs
 
@@ -137,8 +139,12 @@ def forward_generation_sparse_attn(
     position_ids: Optional[torch.Tensor] = None,
     latent_cache: Optional[torch.Tensor] = None,
     indexer_intermediates: Optional[List[torch.Tensor]] = None,
+    decode_args: DSABackendForwardArgs | None = None,
 ) -> torch.Tensor:
     if get_sm_version() >= 100:
+        if decode_args is None:
+            decode_args = DSABackendForwardArgs()
+        decode_args.indexer_intermediates = indexer_intermediates
         return self.forward_absorption_generation(
             q,
             compressed_kv,
@@ -147,7 +153,7 @@ def forward_generation_sparse_attn(
             output,
             position_ids=position_ids,
             latent_cache=latent_cache,
-            sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=indexer_intermediates),
+            sparse_backend_args=decode_args,
         )
     return forward_sparse_mla_kvcache_bf16(
         self,
@@ -183,7 +189,10 @@ def forward_sparse_attn(
     """
     output = attn_output[0]
     self.mqa.prepare_sparse_write(attn_metadata)
-    proj_outputs = forward_dsa_proj(self, position_ids, hidden_states, attn_metadata)
+    decode_args = DSABackendForwardArgs()
+    proj_outputs = forward_dsa_proj(
+        self, position_ids, hidden_states, attn_metadata, decode_args=decode_args
+    )
     q, compressed_kv, k_pe, latent_cache = proj_outputs[:4]
     indexer_intermediates = proj_outputs[4:]
     _forward_dsa_attn(
@@ -196,6 +205,7 @@ def forward_sparse_attn(
         position_ids,
         attn_metadata,
         output,
+        decode_args=decode_args,
     )
 
 
@@ -246,13 +256,15 @@ def forward_dsa_proj(
     position_ids: Optional[torch.Tensor],
     hidden_states: torch.Tensor,
     attn_metadata: AttentionMetadata,
+    *,
+    decode_args: DSABackendForwardArgs | None = None,
 ) -> List[torch.Tensor]:
     """Token-wise projections for DSA MLA (CUDA-graph-capturable Op 1).
 
     Runs kv_a_proj, layernorms, q_b_proj, and conditionally
     indexer.pre_indexer_proj().
 
-    IMPORTANT: This method must NOT slice tensors by num_tokens or
+    In piecewise graphs (decode_args=None), never slice by num_tokens or
     access batch-specific metadata, so that all operations are
     unconditionally straight-line for CUDA graph capture.  Slicing
     to num_tokens happens in _forward_dsa_attn (Op 2, outside graph).
@@ -289,31 +301,18 @@ def forward_dsa_proj(
     if use_short_mha_for_ctx and attn_metadata.num_generations == 0:
         return [q, compressed_kv, k_pe, latent_cache]
 
-    # DSA "shared" layer: no indexer projection; the backend predictor
-    # reuses the preceding full layer's top-k.
-    if self.mqa.indexer is None:
+    # Shared layers reuse the preceding full layer's top-k.
+    indexer = self.mqa.indexer
+    if indexer is None:
         return [q, compressed_kv, k_pe, latent_cache]
 
-    # pre_indexer_proj is the CUDA-graph-safe portion: pure token-wise
-    # compute (cublas_mm, rope, FP4/FP8 quantize, weight scaling) with no
-    # access to batch-specific metadata or the k cache. Returns q_scale
-    # as a 5th element so the FP4 dispatch can forward it to the kernel;
-    # the FP8 path ignores it in _forward_dsa_attn.
-    q_fp8, k_fp8, k_scale, weights, q_scale = self.mqa.indexer.pre_indexer_proj(
-        qr, hidden_states, position_ids
-    )
-
-    return [
-        q,
-        compressed_kv,
-        k_pe,
-        latent_cache,
-        q_fp8,
-        k_fp8,
-        k_scale,
-        weights,
-        q_scale,
-    ]
+    # Piecewise graphs replay the projection independently of cache metadata.
+    if decode_args is not None and isinstance(indexer, Indexer):
+        step = indexer.prepare_decode_step(self, attn_metadata, q, latent_cache, decode_args)
+        projections = indexer.pre_indexer_proj(qr, hidden_states, position_ids, prep_step=step)
+    else:
+        projections = indexer.pre_indexer_proj(qr, hidden_states, position_ids)
+    return [q, compressed_kv, k_pe, latent_cache, *projections]
 
 
 def _forward_dsa_attn(
@@ -326,6 +325,8 @@ def _forward_dsa_attn(
     position_ids: Optional[torch.Tensor],
     attn_metadata: AttentionMetadata,
     output: torch.Tensor,
+    *,
+    decode_args: DSABackendForwardArgs | None = None,
 ) -> None:
     """Batch-structure-dependent attention for DSA MLA (Op 2, not graph-captured).
 
@@ -367,7 +368,8 @@ def _forward_dsa_attn(
         indexer_intermediates = [q_fp8, k_fp8, k_scale, weights, q_scale]
         # Update the full mixed batch once before context/generation prediction
         # splits. Context chunk gathers must observe the newly appended keys.
-        self.mqa.indexer._update_k_cache(k_fp8, k_scale, attn_metadata)
+        if decode_args is None or not decode_args.key_cached:
+            self.mqa.indexer._update_k_cache(k_fp8, k_scale, attn_metadata)
     else:
         indexer_intermediates = None
 
@@ -417,6 +419,7 @@ def _forward_dsa_attn(
             latent_cache=latent_cache_gen,
             position_ids=gen_position_ids,
             indexer_intermediates=indexer_intermediates,
+            decode_args=decode_args,
         )
 
     # Join the prev_topk copy forked in sparse_attn_indexer; CUDA graph
@@ -657,6 +660,22 @@ class DSAHooks(MLASparseHooks):
         attn_output: list[torch.Tensor],
         latent_cache_gen: Optional[torch.Tensor],
     ) -> bool:
+        # Returning False delegates eager execution to the whole MLA custom op.
+        # The split projection must stay token-only throughout graph warmup and capture.
+        options = getattr(mla, "_decode_options", None)
+        if (
+            options is not None
+            and options.dsa_prep
+            and not torch.compiler.is_compiling()
+            and not is_torch_compiling()
+            and not is_in_breakable_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from .custom_ops import _extract_extra_attrs
+
+            metadata, _ = _extract_extra_attrs(mla.layer_idx_str)
+            if not metadata.is_cuda_graph and metadata.num_contexts == 0:
+                return False
         forward_sparse_attn_custom_op(
             mla,
             hidden_states,

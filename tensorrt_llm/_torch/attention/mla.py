@@ -947,7 +947,7 @@ class MLA(nn.Module):
                     "fp8_ds_mla cache packing."
                 )
             mqa: TrtllmAttention = self.mqa
-            if not mqa.rope_params.duplicate_data:
+            if not getattr(getattr(mqa, "rope_params", None), "duplicate_data", False):
                 raise ValueError("FP4 MLA requires RopeParams.duplicate_data=True.")
         self.k_b_proj_trans = nn.Parameter(
             torch.empty(
@@ -1007,6 +1007,7 @@ class MLA(nn.Module):
         self._locality_domain_v_b_proj_shards = None
         self._weights_transformed = False
         self._init_fused_q_fp8_context()
+        self._init_blackwell_decode_opt()
 
     def apply_rope(
         self,
@@ -1925,6 +1926,23 @@ class MLA(nn.Module):
         )
         return partial_v.view(num_tokens, self.num_heads_tp * self.v_head_dim)
 
+    def _init_blackwell_decode_opt(self) -> None:
+        self._decode_options = None
+        if (
+            os.getenv("TRTLLM_ENABLE_BLACKWELL_MLA_DECODE_OPT") != "1"
+            or not torch.cuda.is_available()
+            or get_sm_version() not in (100, 103)
+        ):
+            return
+        from .kernels.blackwell.mla.rope_quant_append import resolve_decode_options
+
+        self._decode_options = resolve_decode_options(self)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the enabled Blackwell decode variants before graph warmup."""
+        opt = getattr(self, "_decode_options", None)
+        return opt.prewarm(self, max_num_tokens) if opt is not None else 0
+
     def forward_absorption_generation(
         self,
         q: torch.Tensor,
@@ -1970,19 +1988,31 @@ class MLA(nn.Module):
         mla_bmm2_scale = None
         quant_q_buffer = None
         use_fp8_mla = False
+        opt = getattr(self, "_decode_options", None)
+        bmm_q = rope = v_absorb = None
         if not fp4_mla:
             cu_seqlens_rows = (
                 max(num_seqs, num_tokens) + 1
                 if getattr(attn_metadata, "is_ragged_verify", False)
                 else num_seqs + 1
             )
-            cu_q_seqlens = torch.empty(cu_seqlens_rows, dtype=torch.int32, device=q.device)
-            cu_kv_seqlens = torch.empty(cu_seqlens_rows, dtype=torch.int32, device=q.device)
+            if opt is not None:
+                bmm_q, rope, v_absorb = opt.for_generation(
+                    self, attn_metadata, q, latent_cache, kwargs.get("sparse_backend_args")
+                )
+            if rope is None:
+                cu_q_seqlens = torch.empty(cu_seqlens_rows, dtype=torch.int32, device=q.device)
+                cu_kv_seqlens = torch.empty(cu_seqlens_rows, dtype=torch.int32, device=q.device)
+            else:
+                cu_q_seqlens, cu_kv_seqlens = rope.cu_seqlens
             fmha_scheduler_counter = torch.empty(1, dtype=torch.uint32, device=q.device)
             use_fp8_mla = getattr(self.mqa, "has_fp8_kv_cache", False) or getattr(
                 self.mqa, "has_fp4_kv_cache", False
             )
-            if use_fp8_mla:
+            if rope is not None:
+                mla_bmm1_scale, mla_bmm2_scale = opt.bmm1_scale, opt.bmm2_scale
+                quant_q_buffer = rope.quant_q
+            elif use_fp8_mla:
                 mla_bmm1_scale = torch.empty(2, dtype=torch.float32, device=q.device)
                 mla_bmm2_scale = torch.empty(1, dtype=torch.float32, device=q.device)
                 quant_q_buffer = torch.empty(
@@ -1993,7 +2023,8 @@ class MLA(nn.Module):
                     device=q.device,
                 )
 
-        if hasattr(self, "k_b_proj_trans"):
+        if getattr(self, "k_b_proj_trans", None) is not None:
+            direct_q = bmm_q is not None and bmm_q(self, q, quant_q_buffer)
             fused_q = torch.empty(
                 [
                     num_tokens,
@@ -2008,7 +2039,10 @@ class MLA(nn.Module):
             fp4_rope_kwargs = {"fuse_fp4_q_quant": True} if fuse_fp4_q_quant else {}
 
             def _mla_gen_rope():
-                if self.apply_rotary_emb:
+                if rope is not None:
+                    src = None if direct_q else fused_q
+                    rope.run(src, q_pe, pdl=opt.pdl, scheduler_counter=fmha_scheduler_counter)
+                elif self.apply_rotary_emb:
                     # Non-fused backends (Vanilla / FlashInfer) do not fuse RoPE
                     # in the attention kernel. Reuse apply_rope, which rotates
                     # q's q_pe slice in place, then copy rotated k_pe into the
@@ -2026,6 +2060,8 @@ class MLA(nn.Module):
                         fused_q[..., self.kv_lora_rank :] = q_pe
                     else:
                         mqa: TrtllmAttention = self.mqa
+                        if direct_q:
+                            fp4_rope_kwargs["quant_scale_qkv"] = mqa.kv_scale_orig_quant
                         mqa.mla_rope_generation(
                             fused_q,
                             q_pe,
@@ -2054,7 +2090,9 @@ class MLA(nn.Module):
                 rope_stream = None
             else:
                 rope_stream = self.aux_stream
-            if self.k_b_proj_trans.dtype == torch.bfloat16:
+            if direct_q:
+                _mla_gen_rope()
+            elif self.k_b_proj_trans.dtype == torch.bfloat16:
                 # [num_heads, num_tokens, self.qk_nope_head_dim]
                 q_nope_t = q_nope.transpose(0, 1)
                 # [num_heads, num_tokens, self.kv_lora_rank]
@@ -2149,6 +2187,8 @@ class MLA(nn.Module):
 
         attn_output = output.view([num_tokens, self.num_heads_tp_cp, self.v_head_dim])
 
+        if v_absorb is not None and v_absorb.maybe_run(self, attn_output, attn_out_latent):
+            return output
         if self.v_b_proj.dtype == torch.bfloat16:
             # [num_heads, seq, kv_lora_rank] x [num_heads, kv_lora_rank, v_head_dim]
             # -> [num_heads, seq, v_head_dim]
@@ -2186,7 +2226,7 @@ class MLA(nn.Module):
             # (mlaKernels.cu); the CuTe bmm itself has no shape requirement.
             and self.kv_lora_rank == 512
             and self.qk_rope_head_dim == 64
-            and self.k_b_proj_trans.dtype == torch.bfloat16
+            and getattr(getattr(self, "k_b_proj_trans", None), "dtype", None) == torch.bfloat16
             and bool(getattr(self.mqa, "has_fp8_kv_cache", False))
         )
         if ok:
@@ -2592,6 +2632,7 @@ class MLA(nn.Module):
     def post_load_weights(self) -> None:
         self.transform_weights()
         self.cache_derived_state()
+        self._init_blackwell_decode_opt()
 
     def alias_v_b_proj_to_kv_b_proj(self) -> None:
         """Rebind `v_b_proj` as a view of the V rows of `kv_b_proj.weight`.

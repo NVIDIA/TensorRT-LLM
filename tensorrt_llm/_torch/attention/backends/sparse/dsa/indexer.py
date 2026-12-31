@@ -57,8 +57,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..params import get_indexer_mqa_logits_elem_budget, use_self_sampling_gvr
-from .kernels import deterministic_indexer_projection
-from .params import DSAParams
+from . import kernels
+from .params import DSABackendForwardArgs, DSAParams
 from .throwaway_topk import (
     THROWAWAY_MIN_CONTEXT_ENV,
     THROWAWAY_TOPK_ENV,
@@ -143,6 +143,8 @@ def _run_mqa_logits(
 
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.kernels.blackwell.mla.rope_quant_append import RopeInputs
+    from tensorrt_llm._torch.attention.mla import MLA
     from tensorrt_llm.mapping import Mapping
 
     from ..deepseek_v4.cache_manager import DeepseekV4CacheManager
@@ -151,6 +153,17 @@ if TYPE_CHECKING:
     from .metadata import DSAtrtllmAttentionMetadata
 
     _IndexerCache = DSACacheManager | DSACacheManagerV2 | DeepseekV4CacheManager
+
+
+@dataclass
+class _DecodeStep:
+    """Cache views available only for full-step decode, outside piecewise graphs."""
+
+    metadata: DSAtrtllmAttentionMetadata
+    cache: torch.Tensor
+    rope: RopeInputs | None
+    result: DSABackendForwardArgs
+
 
 # Optional import: fast-hadamard-transform causes CI build issues (requires wheel+torch pre-installed)
 try:
@@ -2820,20 +2833,133 @@ class Indexer(nn.Module):
             "cache_derived_state() must be called before forward()"
         )
         if self._deterministic_projection:
-            return deterministic_indexer_projection(hidden_states, self._fused_wk_wp_weight)
+            return kernels.deterministic_indexer_projection(hidden_states, self._fused_wk_wp_weight)
         if self._indexer_bf16:
             return F.linear(hidden_states, self._fused_wk_wp_weight)
         with _tf32_matmul_enabled():
             return F.linear(_to_float(hidden_states), self._fused_wk_wp_weight)
 
-    def pre_indexer_proj(
-        self, qr: torch.Tensor, hidden_states: torch.Tensor, position_ids: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure token-wise projections (CUDA-graph-capturable).
+    def _supports_decode_prep(self) -> bool:
+        return (
+            not self.use_fp4
+            and not getattr(self, "projection_free", False)
+            and not getattr(self, "_indexer_bf16", False)
+            and not getattr(self, "_deterministic_projection", False)
+            and self.compress_ratio == 1
+            and os.getenv("NVIDIA_TF32_OVERRIDE") != "0"
+        )
 
-        Runs cublas_mm, qk_projection_and_rope, FP8/FP4 quantize, and weight
-        scaling.  Does NOT touch the k cache or any batch-specific metadata,
-        so this can safely run inside a captured CUDA graph partition.
+    def prepare_decode_step(
+        self,
+        mla: MLA,
+        md: DSAtrtllmAttentionMetadata,
+        q: torch.Tensor,
+        latent_cache: torch.Tensor,
+        result: DSABackendForwardArgs,
+    ) -> _DecodeStep | None:
+        """Resolve cache views for the full, uniform decode path."""
+        options = getattr(mla, "_decode_options", None)
+        if options is None or not options.dsa_prep:
+            return None
+        from tensorrt_llm._torch.attention.kernels.blackwell.mla import rope_quant_append
+
+        if (
+            not self._supports_decode_prep()
+            or self.layer_idx != mla.layer_idx
+            or getattr(md, "skip_indexer_for_gen_reqs", False)
+            or not rope_quant_append.is_uniform_decode(md, q)
+        ):
+            return None
+        tokens = q.shape[0]
+        slots = (getattr(md, "slot_mapping_fp8", None), getattr(md, "slot_mapping_scale", None))
+        if not all(
+            isinstance(s, torch.Tensor) and s.is_contiguous() and s.numel() >= tokens for s in slots
+        ):
+            return None
+        get_cache = getattr(md.kv_cache_manager, "get_indexer_k_cache_buffers", None)
+        if not callable(get_cache):
+            return None
+        page = md.kv_cache_manager.tokens_per_block
+        cache = get_cache(self.layer_idx)
+        if (
+            not isinstance(cache, torch.Tensor)
+            or cache.shape[1:] != (page, 1, 132)
+            or cache.data_ptr() % 16
+            or cache.stride(0) % 16
+            or cache.stride(0) < page * 132
+            or not cache[0].is_contiguous()
+        ):
+            return None
+        rope = None
+        if options.rope_quant and 8 <= tokens <= 256 and mla.num_heads_tp in (64, 128):
+            rope = rope_quant_append.resolve_rope_inputs(mla, md, q, latent_cache)
+        return _DecodeStep(md, cache, rope, result)
+
+    def _decode_prep_applies(self, hidden: torch.Tensor, position_ids: torch.Tensor | None) -> bool:
+        """Check projection, rotary table and quantization layouts before launching."""
+        if not (
+            isinstance(getattr(self, "_fused_wk_wp_weight", None), torch.Tensor)
+            and isinstance(position_ids, torch.Tensor)
+        ):
+            return False
+        if not (
+            self._supports_decode_prep()
+            and (self.scale_fmt, self.head_dim, self.rope_dim) == ("ue8m0", 128, 64)
+            and self.n_heads in (32, 64, 128)
+        ):
+            return False
+        return (
+            hidden.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and hidden.shape[1] % 256 == 0
+            and hidden.is_contiguous()
+            and position_ids.is_contiguous()
+        )
+
+    def _pre_indexer_proj_fused(
+        self,
+        qr: torch.Tensor,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        step: _DecodeStep,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return stock indexer outputs and append each token's key in the same launch."""
+        md, cache, rope = step.metadata, step.cache, step.rope
+        norm = self.k_norm
+        q_fp8, k_fp8, k_scale, weights, q_scale, quant_q = kernels.fused_indexer_prep(
+            hidden_states,
+            self._fused_wk_wp_weight,
+            self.wq_b(qr),
+            position_ids,
+            self.rotary_emb.rotary_cos_sin,
+            norm.weight,
+            norm.bias,
+            norm.variance_epsilon,
+            self.weight_scale_factor,
+            cache,
+            md.slot_mapping_fp8,
+            md.slot_mapping_scale,
+            n_heads=self.n_heads,
+            is_neox=self.rotary_emb.is_neox,
+            rope=rope,
+        )
+        step.result.key_cached = True
+        if rope is not None and quant_q is not None:
+            step.result.folded_q = (quant_q, rope)
+        return q_fp8, k_fp8, k_scale, weights, q_scale
+
+    def pre_indexer_proj(
+        self,
+        qr: torch.Tensor,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        *,
+        prep_step: _DecodeStep | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute indexer projections and quantize the query and key.
+
+        The default is token-wise for piecewise CUDA graph capture. Only an
+        explicit full decode step can fuse the indexer cache write.
 
         Returns (q_fp_bytes, k_fp_bytes, k_scale, weights, q_scale). The last
         tensor is only consumed by the FP4 kernel dispatch; the FP8 path
@@ -2854,6 +2980,15 @@ class Indexer(nn.Module):
             hidden_states_bf = hidden_states.unquantized_hidden_states
         else:
             hidden_states_bf = hidden_states
+        if prep_step is not None:
+            prep_step.result.key_cached = False
+            prep_step.result.folded_q = None
+            if (
+                hidden_states_bf.shape[0] == prep_step.metadata.num_tokens
+                and hidden_states_bf.device == prep_step.cache.device
+                and self._decode_prep_applies(hidden_states_bf, position_ids)
+            ):
+                return self._pre_indexer_proj_fused(qr, hidden_states_bf, position_ids, prep_step)
         fused_out = self._project_k_and_weights(hidden_states_bf)
         indexer_k, weights = fused_out.split([self.head_dim, self.n_heads], dim=-1)
         # Cast indexer_k back to model dtype for downstream ops (k_norm, RoPE,
