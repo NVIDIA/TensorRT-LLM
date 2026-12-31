@@ -72,6 +72,7 @@ from tensorrt_llm.llmapi.llm_args import (
     DSparkDecodingConfig,
     KvCacheConfig,
     MoeAdaptiveLoadBalancerConfig,
+    MoeConfig,
     MoeLoadBalancerConfig,
     MoePerLayerDynamicLoadBalancerConfig,
     MoeWarmupPlacementConfig,
@@ -143,6 +144,8 @@ def _on_sm10x(request, monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: request.param)
     _set_mnnvl(monkeypatch, True)
     monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: True)
+    for name in ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"):
+        monkeypatch.delenv(name, raising=False)
     return request.param
 
 
@@ -2554,6 +2557,56 @@ def test_r1_static_eplb_with_warmup_placement_keeps_the_builtin_model():
         ValueError, match="static EPLB with moe_config.load_balancer.warmup_placement"
     ):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize("env_name", ["FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"])
+@pytest.mark.parametrize(
+    "spec_config", [pytest.param(None, id="no-mtp"), pytest.param(_MTP3, id="mtp3")]
+)
+@pytest.mark.parametrize(
+    "via_overrides", [pytest.param(False, id="env"), pytest.param(True, id="env-overrides")]
+)
+def test_r1_deterministic_env_keeps_the_builtin_model(
+    monkeypatch, env_name, spec_config, via_overrides
+):
+    """The default target runs fused MoE finalize and declines deterministic MoE modes."""
+    baseline = _model_config(_r1_config(), spec_config=spec_config, **_DEP4)
+    assert _qualified(modeling_v2_resolve(baseline, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+    if via_overrides:
+        config = baseline
+        auto_args = _llm_args("auto", env_overrides={env_name: "1"})
+        require_args = _llm_args("require", env_overrides={env_name: "1"})
+    else:
+        monkeypatch.setenv(env_name, "1")
+        config = _model_config(_r1_config(), spec_config=spec_config, **_DEP4)
+        assert config.moe_disable_finalize_fusion is True
+        auto_args = _llm_args("auto")
+        require_args = _llm_args("require")
+
+    assert modeling_v2_resolve(config, auto_args) is None
+    with pytest.raises(ValueError, match=f"{env_name}=1"):
+        modeling_v2_resolve(config, require_args)
+
+
+@pytest.mark.parametrize(
+    "spec_config", [pytest.param(None, id="no-mtp"), pytest.param(_MTP3, id="mtp3")]
+)
+def test_r1_deterministic_disable_finalize_fusion_keeps_the_builtin_model(spec_config):
+    """The default target requires fused MoE finalize and declines disabled finalize fusion."""
+    baseline = _model_config(_r1_config(), spec_config=spec_config, **_DEP4)
+    assert _qualified(modeling_v2_resolve(baseline, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+    disabled_cfg = replace(baseline, moe_disable_finalize_fusion=True)
+    assert modeling_v2_resolve(disabled_cfg, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="moe_config.disable_finalize_fusion"):
+        modeling_v2_resolve(disabled_cfg, _llm_args("require"))
+
+    disabled_args_auto = _llm_args("auto", moe_config=MoeConfig(disable_finalize_fusion=True))
+    disabled_args_require = _llm_args("require", moe_config=MoeConfig(disable_finalize_fusion=True))
+    assert modeling_v2_resolve(baseline, disabled_args_auto) is None
+    with pytest.raises(ValueError, match="moe_config.disable_finalize_fusion"):
+        modeling_v2_resolve(baseline, disabled_args_require)
 
 
 @pytest.mark.usefixtures("_glm52_sm")

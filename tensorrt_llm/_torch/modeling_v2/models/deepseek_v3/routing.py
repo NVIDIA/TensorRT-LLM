@@ -12,7 +12,7 @@ error.
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -109,6 +109,8 @@ _EPLB_LAYOUTS = frozenset(
 ALLTOALL_MIN_EP = 16
 # The TRTLLM_FORCE_COMM_METHOD values the routed experts' exchange takes from ALLTOALL_MIN_EP on.
 _EXCHANGES = ("NVLINK_ONE_SIDED", "ALLGATHER")
+# Environment variables that require deterministic MoE execution.
+_DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC")
 
 
 def _multi_node_nvlink() -> bool:
@@ -130,6 +132,16 @@ def _oss_cutlass_moe() -> bool:
     from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
 
     return collect_moe_environment().oss_cutlass_moe
+
+
+def _determinism_env(llm_args: TorchLlmArgs) -> Optional[str]:
+    """Return the active determinism environment variable, or None."""
+    overrides = llm_args.env_overrides or {}
+    for name in _DETERMINISM_ENV:
+        value = str(overrides[name]) if name in overrides else os.environ.get(name, "0")
+        if value == "1":
+            return name
+    return None
 
 
 if TYPE_CHECKING:
@@ -327,6 +339,23 @@ def route(
                 "the open-source CUTLASS MoE kernels; the MTP layer's experts run over the "
                 "alltoall, which needs USING_OSS_CUTLASS_MOE_GEMM=ON"
             )
+
+    # The target runs fused MoE finalize kernels and does not disable finalize fusion.
+    determinism_env = _determinism_env(llm_args)
+    disable_finalize_fusion = bool(
+        model_config.moe_disable_finalize_fusion or llm_args.moe_config.disable_finalize_fusion
+    )
+    if disable_finalize_fusion or determinism_env is not None:
+        reason = (
+            f"{determinism_env}=1"
+            if determinism_env is not None
+            else "moe_config.disable_finalize_fusion"
+        )
+        raise NoTarget(
+            f"{reason} at parallel layout {split}; the default target requires fused "
+            "MoE finalize and does not support moe_disable_finalize_fusion / "
+            "FORCE_DETERMINISTIC / FORCE_MOE_KERNEL_DETERMINISTIC"
+        )
 
     from .r1_0528_nvfp4__sm_10x__default.modeling import ModelingV2DeepseekR10528Nvfp4Sm10xDefault
 
