@@ -1611,11 +1611,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         pre_direct_retire: list = []
         try:
             dead_error = EngineDeadError(error)
-            for client in (getattr(self, "rpc_client",
-                                   None), self._proto_admin_client,
-                           self._proto_control_client):
-                if client is not None:
-                    client._on_worker_error(lambda: EngineDeadError(error))
+            for name in ("rpc_client", "_proto_admin_client",
+                         "_proto_control_client"):
+                on_error = getattr(getattr(self, name, None),
+                                   "_on_worker_error", None)
+                if on_error is not None:
+                    on_error(lambda: EngineDeadError(error))
             admission_lock = self._get_admission_lock()
             acquire_fn = getattr(admission_lock, "acquire", None)
             release_fn = getattr(admission_lock, "release", None)
@@ -5672,7 +5673,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ControlMethod.GET_KV_CAPACITY,
                     control_pb2.GetKvCapacityRequest(),
                     timeout=1.0)
-            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+            except (EngineDeadError, ZmqControlError, TimeoutError,
+                    zmq.ZMQError) as exc:
                 logger.debug(
                     f"Error fetching KV capacity via control RPC: {exc}")
                 return {}
@@ -5701,7 +5703,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if isinstance(capacity, str):
                 capacity = json.loads(capacity)
             return capacity if isinstance(capacity, dict) else {}
-        except (RPCError, json.JSONDecodeError) as e:
+        except (EngineDeadError, RPCError, json.JSONDecodeError) as e:
             logger.debug(f"Error fetching kv cache capacity via RPC: {e}")
             return {}
 
@@ -5788,7 +5790,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ControlMethod.GET_LOAD,
                     control_pb2.GetLoadRequest(),
                     timeout=1.0)
-            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+            except (EngineDeadError, ZmqControlError, TimeoutError,
+                    zmq.ZMQError) as exc:
                 logger.debug(f"Error fetching KV load via control RPC: {exc}")
                 return {}
             assert isinstance(load, control_pb2.LoadInfo)
@@ -5833,7 +5836,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if isinstance(load, str):
                 load = json.loads(load)
             return load if isinstance(load, dict) else {}
-        except (RPCError, json.JSONDecodeError) as e:
+        except (EngineDeadError, RPCError, json.JSONDecodeError) as e:
             logger.debug(f"Error fetching kv cache load via RPC: {e}")
             return {}
 

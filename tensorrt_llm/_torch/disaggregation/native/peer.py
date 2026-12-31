@@ -100,6 +100,8 @@ class PeerRegistrar:
             tuple, RegionMapperBase
         ] = {}  # key: (peer_key, self_lg_pool_key, peer_lg_pool_key)
         self._self_ext_cache = self_extractor
+        # Listener threads can outlive a refused shutdown and still serve registered memory.
+        self.registration_owners: tuple[object, object | None] | None = None
         self._peer_ext_cache: Dict[str, KVRegionExtractorV1] = {}
         self._overlap_cache: dict[tuple[str, int, int], PeerOverlap] = {}
         self._aux_transfer_layout_cache: Dict[str, AuxTransferLayout] = {}

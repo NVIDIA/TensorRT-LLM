@@ -53,6 +53,13 @@ class KvTransportSleepAdapter:
     def validate_sleep_ownership(self) -> None:
         self._tx.validate_sleep_ownership()
 
+    def has_pending_sleep_work(self) -> bool:
+        """Progress cancellation fences and writers that outlive their receive sessions."""
+        return (
+            self._tx.has_pending_sleep_sessions()
+            or self._tx._transfer_worker.has_pending_sleep_work()
+        )
+
     def check_sleep_peers(self) -> None:
         self._tx._transfer_worker.check_sleep_peers()
 
@@ -204,6 +211,7 @@ class SleepWriterTracker:
             return self._overflowed or bool(self.pending)
 
     def check_overflow(self) -> None:
+        """Raise if tracking overflow lost evidence needed to release registered memory."""
         with self._changed:
             if self._overflowed:
                 raise RuntimeError(
@@ -218,6 +226,7 @@ class SleepWriterTracker:
         endpoints: set[str],
         sender: tuple[str, tuple[str, ...]] | None = None,
     ) -> None:
+        """Keep each request and rank pending until all published KV and AUX tokens retire."""
         with self._changed:
             for key, tokens in writers.items():
                 if key not in self.pending and len(self.pending) >= self._MAX_WRITERS:
@@ -235,6 +244,7 @@ class SleepWriterTracker:
                     record.sender = (sender[0], endpoint)
 
     def quiesced(self, rid: int, rank: int) -> None:
+        """Release the writer and its queued cancellation after confirmed retirement."""
         with self._changed:
             self.pending.pop((rid, rank), None)
             self.cancels.closed.pop((rid, rank), None)
@@ -242,6 +252,7 @@ class SleepWriterTracker:
                 self._changed.notify_all()
 
     def acknowledge(self, rid: int, rank: int, token: bytes | None) -> None:
+        """Accept a session ACK only if its token matches the tracked sender when tagged."""
         with self._changed:
             record = self.pending.get((rid, rank))
             if record is None:
@@ -251,6 +262,7 @@ class SleepWriterTracker:
             self.quiesced(rid, rank)
 
     def rejected_writer(self, rid: int, rank: int, token: bytes, endpoint: str) -> str | None:
+        """Return the sender name for a stale route matching this endpoint and KV token."""
         from .transfer import WriteMetaType
 
         with self._changed:
@@ -273,6 +285,7 @@ class SleepWriterTracker:
         *,
         unsubmitted: bool = False,
     ) -> bool:
+        """Consume a matching result. Non-submission also rules out the paired AUX write."""
         from .transfer import WriteMetaType
 
         key = (unique_rid, peer_rank)
@@ -288,6 +301,7 @@ class SleepWriterTracker:
             return True
 
     def defer_unsent(self, keys: tuple[tuple[int, int], ...], endpoints: set[str]) -> None:
+        """Retain only backpressured endpoints still owned by the closed writer keys."""
         if not endpoints:
             return
         with self._changed:
@@ -305,6 +319,7 @@ class SleepWriterTracker:
                 unused.difference_update(record.endpoints)
 
     def retry(self, receiver: Receiver, *, force: bool = False) -> bool:
+        """Retry pending cancels when due or forced. Return whether a round ran."""
         targets: dict[tuple[int, tuple[str, int], tuple[str, bytes] | None], set[str]] = {}
         with self._changed:
             now = time.monotonic()
@@ -405,6 +420,7 @@ class SleepWriterTracker:
                 dealer.stop()
 
     def wait_for_retirement(self, receiver: Receiver, deadline: float) -> None:
+        """Progress all writers until drained or raise at the monotonic deadline."""
         while True:
             if self.pending:
                 receiver._drain_writer_rejections(drain_all=True)

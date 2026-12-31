@@ -52,6 +52,7 @@ def _params() -> DisaggregatedParams:
 def _sender(*, ownership: bool = True) -> transfer_mod.Sender:
     """Use real session/admission logic without network or backend endpoints."""
     sender = object.__new__(transfer_mod.Sender)
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._enforce_physical_ownership = ownership
     sender._sessions_lock, sender._sessions = threading.Lock(), {}
     sender._pre_cancelled_rids = {}
@@ -666,6 +667,7 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
     task = session._kv_tasks[0]
     # Without bounce, rank 1 stands for a silent writer of the selected group.
     task.expected_transfers = 1 if bounce else 2
+    task._writer_routes = list(endpoints.values())
     task._kv_result_report_tokens = dict.fromkeys(endpoints, _KV_RESULT_REPORT_TOKEN)
     assert session.mark_transferring(0)
     session._sender_endpoints.update(endpoints.values())

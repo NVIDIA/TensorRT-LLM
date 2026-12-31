@@ -484,6 +484,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     sender._shared_ucx_progress = False
     with pytest.raises(transfer.PeerIncompatibleError, match="shared UCX progress.*ctx0"):
         receiver._get_sender_info(params)
+    receiver._incompatible_peers.clear()
     sender._shared_ucx_progress = True
     # A replacement can reuse both the bootstrap address and the writer port.
     local = sender._registrar.self_rank_info
@@ -1518,7 +1519,7 @@ def test_unused_adp_rank_sweeps_publications_but_preserves_queued_and_prefilling
     tx._transfer_worker = tw
     tw.prefilling_rids = tx._prefilling_rids
     now = [100.0]
-    monkeypatch.setattr(transfer.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
     sweep = Mock(wraps=sender.sweep_stale_req_infos)
     sender.sweep_stale_req_infos = sweep
     tx.check_context_transfer_status(at_least_request_num=0)
@@ -1654,6 +1655,7 @@ def _published_receive(
     task = rx._kv_tasks[0]
     task.expected_transfers = expected
     task._kv_result_report_tokens = tokens
+    task._writer_routes = [f"ctx{i}" for i in range(max(tokens) + 1)]
     assert rx.mark_transferring(0)
     return rx
 
@@ -1900,7 +1902,7 @@ def test_parked_receiver_checks_the_original_writer_before_retirement(monkeypatc
     with monkeypatch.context() as patch:
         # The new writer has never learned GEN's 900-second receive deadline.
         later = transfer.time.monotonic() + 900
-        patch.setattr(transfer.time, "monotonic", lambda: later)
+        patch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: later))
         replacement._handle_cancel_session(cancel, b"new")
     replacement._messenger.send.assert_called_once_with([b"new", *rejection])
     receiver._next_rejection_poll = 0
@@ -2095,6 +2097,7 @@ def _make_sleep_worker(
         _pending_session_quiescence=set(),
         _retired_rids={},
         _sleep_fenced=False,
+        _peer_kv_bindings=transfer.PeerBindingRefresh(),
         _send_task_queues=[task_queue],
         _pending_settlements=[{}],
         _unreleased_statuses=[],
@@ -2343,7 +2346,7 @@ def test_direct_cancel_retries_after_lost_quiescence_ack(
     reply = Mock()
     sender._get_or_connect_thread_dealer = Mock(return_value=reply)
     now = transfer.time.monotonic()
-    monkeypatch.setattr(transfer.time, "monotonic", lambda: now)
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now))
     assert rx.cancel()
     reply.try_send.return_value = False
     assert sender._send_session_quiesced(queue.pop())

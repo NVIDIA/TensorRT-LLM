@@ -223,7 +223,7 @@ def is_context_length_exceeded_message(message: str) -> bool:
 
 
 class KvTransferShutdownRefused(RuntimeError):
-    """KV pools remain registered until a later shutdown can drain the transfers."""
+    """KV pools remain registered. Only an in-process worker can retry the drain explicitly."""
 
 
 class EngineDeadError(RuntimeError):

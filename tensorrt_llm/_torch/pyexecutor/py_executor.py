@@ -4743,7 +4743,7 @@ class PyExecutor:
             raise NotImplementedError(
                 "Sleep of registered V2 KV cache requires remote "
                 "memory re-registration. For Python NIXL UCX, set "
-                "cache_transceiver_config.enable_kv_sleep=True and "
+                "cache_transceiver_config.enable_kv_sleep=True on the worker releasing KV and "
                 "TRTLLM_NIXL_NUM_THREADS=0 on all peers before startup. "
                 "Otherwise exclude KV_CACHE from release.")
         if region is not None:

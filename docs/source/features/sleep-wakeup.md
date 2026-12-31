@@ -328,7 +328,7 @@ this check, restart it with shared UCX progress. Route a request through
 its bootstrap address before retrying release. A new bootstrap can replace
 a cached route if the writer endpoints still match. An unrelated registration
 cannot clear a failed check. If both bootstrap and writer addresses change,
-restart decode after upgrading all context workers.
+restart the generation workers after upgrading all context workers.
 
 Weights-only sleep does not require this opt-in or a change to the default
 eight UCX threads.
@@ -373,10 +373,20 @@ quiescent agent after a peer descriptor fails to load. A send recovery
 timeout can terminate the MPI job. After overflow, receives can continue,
 but the restrictions persist even if all tracked writers reply.
 
-If a shutdown drain fails, the executor raises `KvTransferShutdownRefused`.
-For rank-local shutdown, call `shutdown()` again after the writers retire.
-Finalizers skip this retry. After overflow or permanent writer loss, stop the
-old writers. Restart the decode process before attempting KV release.
+If an in-process worker raises `KvTransferShutdownRefused` during rank-local
+shutdown, keep the LLM alive and call `shutdown()` again after the writers
+retire. Finalizers skip this retry. Dropping the LLM can leave the registered
+pools allocated until process exit.
+
+With the MPI proxy or RPC executor, retrying `llm.shutdown()` cannot restart
+a refused drain in a remote worker. Rank-local RPC shutdown can return before
+the worker reports a refusal. After a remote refusal, overflow or permanent
+writer loss, stop the old writers and restart the generation process.
+
+With authenticated multi-rank admission, generation ranks recheck cached
+routes before voting. If a route disappears during the vote, the request
+fails admission. Without a vote, dispatch can wait for registration up to
+the transfer timeout.
 
 Shared progress can reduce split-transfer throughput. On a worker with
 `enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect

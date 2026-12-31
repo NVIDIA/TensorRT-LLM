@@ -654,6 +654,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if cache_transceiver_config._rank_info_auth_key is not None and self._gen_need_sync
             else None
         )
+        if self._pending_rank_info_admissions is not None and self.sleep_participant is not None:
+            self._transfer_worker.require_admitted_route()
 
     @staticmethod
     def _gen_idle_poll_skip_applies(mapping: Mapping, gen_need_sync: bool) -> bool:
@@ -785,11 +787,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # The CP ranks of one DP group must therefore admit the same requests
             # in the same iteration. Equal KV capacity is not enough: a client
             # cancel or transfer timeout retires a request rank-locally, so one
-            # CP rank can have room before its peer. The pp=1 loops intersect
-            # the admitted ids over CP first
-            # (DisaggTransferCoordinator.align_gen_admission_across_cp).
-            # The PP loop does not, so _check_compatible rejects attention-DP
-            # with both helix CP and pp_size > 1.
+            # CP rank can have room before its peer. The pp=1 loops align
+            # admissions across CP. The PP loop aligns only synchronous receives
+            # on the first stage, so the general attention-DP restriction remains.
             #
             # Non-DP TP x CP gathers over the world. Its scheduling loop aligns
             # admission over both TP and CP before entering receive_gen_init.
@@ -2410,10 +2410,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Advance each CTX handshake once. A missing vote defers only its own requests.
         finished: dict[RankInfoRegistration, bool] = {}
         local_admissions: dict[int, str | None] = {}
-        recovery = getattr(self, "_agent_recovery", False)
+        recheck_cached = (
+            getattr(self, "_agent_recovery", False) or self.sleep_participant is not None
+        )
         for rid, (req, admission) in pending.items():
-            if recovery and admission is None:
-                # Recovery can invalidate a local success while a remote rank is still voting.
+            if recheck_cached and admission is None:
+                # Recovery and writer replacement can invalidate a route between votes.
                 admission = self._begin_rank_info_admission(req)
                 if admission is not None:
                     pending[rid] = (req, admission)
@@ -3604,19 +3606,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}). "
                 "Python transfer supports only cp_size == 1, Helix or Ulysses CP."
             )
-        # Under attention-DP the gen-side completion consensus spans the helix CP
-        # ranks of a DP group, so they must admit the same gen-init requests in
-        # the same iteration. The pp=1 executor loops align that admission
-        # (DisaggTransferCoordinator.align_gen_admission_across_cp). The PP loop
-        # does not: under attention-DP with tp_size > 1, each rank of the first
-        # PP stage schedules and admits on its own
-        # (PyExecutor._pp_schedule_and_propagate), so a CP rank can admit a
-        # request its peers did not and hang alone in the gen transfer status
-        # collective. With tp_size == 1 only rank 0 schedules and the CP ranks
-        # follow it, but the check rejects that case too to keep one rule; it
-        # costs nothing, since attention-DP then has a single DP rank.
-        # KVCacheManagerV2 rejects the same combination at construction; lift
-        # both checks together.
+        # Helix CP ranks must enter the same generation status collectives.
+        # Synchronous first-stage admission alone does not cover asynchronous PP.
+        # Keep this guard in sync with KVCacheManagerV2.
         if m.enable_attention_dp and m.has_cp_helix() and m.pp_size > 1:
             raise ValueError(
                 "KvCacheTransceiverV2 does not support attention-DP with helix "

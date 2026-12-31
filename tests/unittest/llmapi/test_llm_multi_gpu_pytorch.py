@@ -4,8 +4,8 @@
 
 Tests that can run on one LLM share it through a class-scoped ``llm``
 fixture: each class builds its LLM once and shuts it down before the next
-test outside the class runs. The standby test runs a context engine and a
-generation engine together to exercise the KV transfer.
+test outside the class runs. The TP2 NIXL KV sleep test runs a context engine
+and a generation engine together to exercise the KV transfer.
 
 The tests are ordered so that consecutive LLMs of the same size reuse the
 MPI pool that the session-reuse plugin caches

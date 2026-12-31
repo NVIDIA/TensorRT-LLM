@@ -3685,10 +3685,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     "draft-owned K/V layers with helix context parallelism."
                 )
             if mapping.enable_attention_dp and mapping.pp_size > 1:
-                # Only the pp=1 executor loops call
-                # DisaggTransferCoordinator.align_gen_admission_across_cp. Without
-                # it a CP rank can admit a gen-init request its peers did not
-                # admit and hang alone in the gen transfer status collective.
+                # First-stage PP alignment covers synchronous receives only.
+                # Asynchronous CP ranks can still enter different status collectives.
                 # KvCacheTransceiverV2._check_compatible rejects the same
                 # combination; lift both together.
                 raise ValueError(

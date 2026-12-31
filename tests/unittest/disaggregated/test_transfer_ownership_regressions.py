@@ -3248,6 +3248,7 @@ def test_late_request_data_to_terminal_sender_settles_aux(
 
 def _make_sender_with_cleared_session(rid: int) -> transfer_mod.Sender:
     sender = object.__new__(transfer_mod.Sender)
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._enforce_physical_ownership = False
     sender._sessions_lock, sender._sessions = threading.Lock(), {rid: object()}
     sender._retired_rids = {}
@@ -5457,6 +5458,7 @@ def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch, publicatio
         ctx.send_aux()
         ctx._kv_settled_peer_ranks.add(0)
         session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    session._kv_tasks[0]._writer_routes = ["ctx"]
     session._sender_endpoints = {"ctx"}
     sender._MAX_DEFERRED_RESULTS = 1
     sender._thread_local = threading.local()

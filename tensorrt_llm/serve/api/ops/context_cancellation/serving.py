@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 from tensorrt_llm.executor.context_cancellation import ContextReservationCapacityError
 from tensorrt_llm.executor.rpc import RPCError
+from tensorrt_llm.executor.utils import EngineDeadError
 from tensorrt_llm.serve.disagg_auth import validate_context_cancellation_auth
 from tensorrt_llm.serve.openai_protocol.control import (
     ContextCancellationRequest,
@@ -67,6 +68,10 @@ class ContextCancellationServing:
             )
         except ContextReservationCapacityError as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
+        except EngineDeadError as error:
+            raise HTTPException(
+                status_code=503, detail="Context cancellation worker is unavailable"
+            ) from error
         except RPCError as error:
             if isinstance(error.cause, ContextReservationCapacityError):
                 raise HTTPException(status_code=503, detail=str(error.cause)) from error
@@ -94,6 +99,10 @@ class ContextCancellationServing:
             raise HTTPException(status_code=409, detail="Context cancellation is unsupported")
         try:
             status = await asyncio.to_thread(cancel, request.token)
+        except EngineDeadError as error:
+            raise HTTPException(
+                status_code=503, detail="Context cancellation worker is unavailable"
+            ) from error
         except RPCError as error:
             if isinstance(error.cause, (ValueError, RuntimeError)):
                 raise HTTPException(status_code=409, detail=str(error.cause)) from error
