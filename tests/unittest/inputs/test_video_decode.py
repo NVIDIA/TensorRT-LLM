@@ -1088,6 +1088,20 @@ def test_base64_video_helper_accepts_input_at_limit(monkeypatch: pytest.MonkeyPa
     assert load_base64_video("data:video/mp4;base64,eHh4eA==") == b"xxxx"
 
 
+def test_image_peak_includes_rgba_alpha_mask() -> None:
+    from tensorrt_llm.inputs.media_budget import _DecodedMediaBudget
+
+    def load(mode: str) -> Image.Image:
+        buf = BytesIO()
+        Image.new(mode, (1, 1)).save(buf, "PNG")
+        budget = _DecodedMediaBudget(limit=3, peak_limit=7)
+        return media_io._load_and_convert_image(buf, budget.reserve)
+
+    assert load("RGB").mode == "RGB"
+    with pytest.raises(ValueError, match="peak buffer limit"):
+        load("RGBA")
+
+
 @pytest.mark.asyncio
 async def test_video_tracks_and_image_use_one_request_budget(sample_video_path: str) -> None:
     from transformers import AutoConfig

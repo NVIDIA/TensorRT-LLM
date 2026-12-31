@@ -2255,6 +2255,7 @@ def test_image_reservation_precedes_pixel_decode(monkeypatch):
     budget = media_budget._DecodedMediaBudget(12)
 
     class ImageHeader:
+        mode = "RGB"
         width = height = 2
 
         def load(self):

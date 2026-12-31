@@ -155,7 +155,7 @@ def rgba_to_rgb(
     if image.mode != "RGBA":
         raise ValueError(f"Expected image mode to be 'RGBA', but got '{image.mode}'")
     converted = Image.new("RGB", image.size, background_color)
-    converted.paste(image, mask=image.split()[3])  # 3 is the alpha channel
+    converted.paste(image, mask=image.getchannel("A"))
     return converted
 
 
@@ -559,8 +559,15 @@ def _load_and_convert_image(image, reserver: _DecodedMemoryReserver | None = Non
         image.load()
         return convert_image_mode(image, "RGB")
 
-    rgb_bytes = image.width * image.height * 3
-    reservation = reserver(2 * rgb_bytes, rgb_bytes)
+    pixels = image.width * image.height
+    rgb_bytes = pixels * 3
+    peak_bytes = 2 * rgb_bytes
+    if image.mode in ("RGBA", "F"):
+        # A four-byte source, the RGB result and an alpha mask or grayscale intermediate.
+        peak_bytes = 8 * pixels
+    elif image.mode == "I" or (image.mode != "RGB" and len(image.getbands()) == 4):
+        peak_bytes = 7 * pixels
+    reservation = reserver(peak_bytes, rgb_bytes)
     try:
         image.load()
         reservation.check_cancelled()
