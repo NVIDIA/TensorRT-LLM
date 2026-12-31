@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# Copyright (c) 2025-2027, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -25,10 +25,12 @@ import uuid
 from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
-                    List, Optional)
+                    Iterator, List, Optional)
 
 import aiohttp
 import msgpack
@@ -2132,6 +2134,19 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
 
 class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
+    _local_prefill: ContextVar[tuple[int, int] | None] = ContextVar(
+        "local_prefill", default=None)
+
+    @contextmanager
+    def local_prefill_only(self, request: OpenAIRequest,
+                           max_tokens: int) -> Iterator[None]:
+        """Scope a local-only placement to this lookup, including its to_thread encoder."""
+        token = self._local_prefill.set((id(request), max_tokens))
+        try:
+            yield
+        finally:
+            self._local_prefill.reset(token)
+
     _server_state_class = KvCacheAwareServerState
     _server_state: dict[str, KvCacheAwareServerState]
 
@@ -2351,7 +2366,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         token_lists, block_hashes_by_algo = \
             self._tokenize_and_compute_block_hashes_by_algo(
                 request, algos, cache_salt)
-        return {
+        key = {
             "block_hashes_by_algo":
             block_hashes_by_algo,
             "conv_key":
@@ -2360,6 +2375,10 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             "num_tokens":
             sum(len(token_list) for token_list in token_lists),
         }
+        limit = self._local_prefill.get()
+        if limit is not None and limit[0] == id(request):
+            key["max_local_prefill_length"] = limit[1]
+        return key
 
     async def _route(self, key, exclude_server=None, request=None, req_id=None):
         """Route through the core shared by standalone and coordinator paths.
@@ -2406,19 +2425,26 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if affinity is None:
             affinity = self._route_affinity = OrderedDict()
         winner = None
+        local_limit = (key or {}).get("max_local_prefill_length")
         if conv_key is not None:
             pinned = affinity.get(conv_key)
             if pinned in servers:
                 pinned_idx = servers.index(pinned)
                 if pinned_idx in candidate_idx:
-                    winner = pinned_idx
+                    if local_limit is None or num_tokens - matches[
+                            pinned_idx] <= local_limit:
+                        winner = pinned_idx
+                    else:
+                        # Bypass a cold pin for this lookup without replacing it.
+                        conv_key = None
         if winner is None:
             max_score = max(scores[i] for i in candidate_idx)
             tied = [i for i in candidate_idx if scores[i] == max_score]
             winner = tied[self._rr_counter % len(tied)]
         self._rr_counter += 1
         server = servers[winner]
-        if conv_key is not None:
+        if conv_key is not None and (local_limit is None or num_tokens -
+                                     matches[winner] <= local_limit):
             affinity[conv_key] = server
             affinity.move_to_end(conv_key)
             while len(affinity) > ROUTE_AFFINITY_CACHE_SIZE:

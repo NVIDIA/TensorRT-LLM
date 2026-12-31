@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -41,6 +41,40 @@ def test_remote_tail_batch_rejects_before_submitting_first_context():
     with pytest.raises(ValueError, match="best_of=1"):
         llm.generate([[1], [2]], samples, use_tqdm=False, disaggregated_params=contexts)
     llm.generate_async.assert_not_called()
+
+    # A missing phase is an ordinary request on transports such as gRPC.
+    llm.generate([[1], [2]], samples[1], use_tqdm=False, disaggregated_params=DisaggregatedParams())
+    assert llm.generate_async.call_count == 2
+
+
+@pytest.mark.parametrize("gen_only", ["0", "1"])
+def test_remote_tail_batch_uses_worker_launch_mode(monkeypatch, gen_only):
+    from tensorrt_llm.llmapi.llm import TorchLlmArgs, _TorchLLM
+
+    key = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"
+    monkeypatch.setenv(key, gen_only)
+    llm = object.__new__(_TorchLLM)
+    llm.args = TorchLlmArgs.model_construct(
+        bounded_replay_on_generation=True, env_overrides={key: gen_only}
+    )
+    llm._owns_mpi_session = True
+    llm.generate_async = MagicMock()
+    launch = llm._worker_llm_args()
+    monkeypatch.setenv(key, "0" if gen_only == "1" else "1")
+    assert launch.env_overrides is not None and launch.env_overrides[key] == gen_only
+    params = [
+        DisaggregatedParams(request_type="context_only", disagg_request_id=1),
+        DisaggregatedParams(request_type="generation_only", disagg_request_id=2),
+    ]
+    samples = [SamplingParams(), SamplingParams(n=2, temperature=0.8)]
+    if gen_only == "1":
+        params[0].request_type = "generation_only"
+        llm.generate([[1], [2]], samples, use_tqdm=False, disaggregated_params=params)
+        assert llm.generate_async.call_count == 2
+    else:
+        with pytest.raises(ValueError, match="best_of=1"):
+            llm.generate([[1], [2]], samples, use_tqdm=False, disaggregated_params=params)
+        llm.generate_async.assert_not_called()
 
 
 def test_disaggregated_params_ctx_dp_rank():

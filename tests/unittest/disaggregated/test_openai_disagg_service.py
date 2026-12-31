@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# Copyright (c) 2025-2027, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -228,6 +228,44 @@ async def test_remote_tail_cold_local_prefill_skips_context_worker(monkeypatch):
     gen_request = service._gen_client.send_request.call_args.args[0]
     assert gen_request.disaggregated_params is None
     assert gen_request.n == 2
+
+
+@pytest.mark.asyncio
+async def test_conditional_chat_rejection_does_not_pin_cold_server(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service("context_first")
+    service._config.bounded_replay_on_generation = True
+    service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=5)
+    a, b = "a:8000", "b:8000"
+    router = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=[a, b], tokens_per_block=4
+    )
+    service._gen_router = router
+    service._gen_client = mock.Mock(spec=OpenAIHttpClient)
+    service._gen_client.start_reservation_renewal.return_value = None
+    router._rr_counter = 0
+    monkeypatch.setattr(router, "_poll_server_on_finish", mock.Mock())
+    monkeypatch.setattr(
+        router,
+        "_tokenize_and_compute_block_hashes_by_algo",
+        lambda req, algos, salt: ([[1] * 9], {algo: [[11, 12]] for algo in algos}),
+    )
+    request = ChatCompletionRequest(
+        model="m", messages=[{"role": "user", "content": "hello"}], n=2, temperature=0.8
+    )
+    with pytest.raises(HTTPException) as error:
+        await service._send_disagg_request_ctx_first(request)
+    assert error.value.status_code == 400
+    assert router._get_server_load(a) == 0
+
+    router._server_state[b].add_blocks([11])
+    assert await service._check_conditional_disagg(request, 2) == (b, False)
+    await router.finish_request(request)
+    # The successful local turn stays pinned even when load favors cold A.
+    for _ in range(5):
+        await router._server_state[b].increment_load(request)
+    assert await service._check_conditional_disagg(request, 3) == (b, False)
+    await router.finish_request(request)
 
 
 @pytest.mark.asyncio

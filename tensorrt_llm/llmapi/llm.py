@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -105,6 +105,11 @@ def _processor_option_errors(
             raise
         reason = str(error) or type(error).__name__
         raise RequestRejectedError(f"mm_processor_kwargs: {reason}") from error
+
+
+def _has_sampling_siblings(sampling: Optional[SamplingParams]) -> bool:
+    return (sampling is not None and not sampling.use_beam_search
+            and (sampling.best_of or sampling.n) > 1)
 
 
 def _has_mm_handoff(handoff: Optional[DisaggregatedParams]) -> bool:
@@ -437,6 +442,7 @@ class BaseLLM:
     _supervised_attach_info: Optional[dict] = None
     _is_attached_frontend: bool = False
     _is_remote_engine_frontend: bool = False
+    _remote_tail_gen_only: bool | None = None
     _tokenizer_dir: Optional[Path] = None
     _unresolved_tokenizer: str | None = None
     input_processor: InputProcessor | BaseMultimodalInputProcessor
@@ -830,6 +836,18 @@ class BaseLLM:
             return cls._is_unbatched_inputs(value)
         return True
 
+    def _validate_remote_tail_sampling(self, params: DisaggregatedParams,
+                                       sampling: SamplingParams) -> None:
+        if self._is_remote_engine_frontend:
+            # gRPC GEN benchmarks skip rendezvous but remain phased requests.
+            if params.request_type in ("context_only", "generation_only"):
+                from .engine_client.grpc import capabilities
+                num_seq = sampling.best_of or sampling.n
+                capabilities.validate_disagg_num_sequences(num_seq)
+        elif _uses_kv_handoff(params.get_request_type(),
+                              benchmark_gen_only=self._remote_tail_gen_only):
+            raise ValueError(_REMOTE_TAIL_SAMPLING_ERROR)
+
     @classmethod
     def _item_at(cls,
                  maybe_batched: Any,
@@ -1048,15 +1066,15 @@ class BaseLLM:
         # leave earlier context handoffs without a caller to consume them.
         if (len(request_inputs_list) > 1 and disaggregated_params is not None
                 and sampling_params is not None
-                and getattr(self.args, "bounded_replay_on_generation", False)):
+                and getattr(self.args, "bounded_replay_on_generation", False)
+                and (isinstance(sampling_params, list)
+                     or _has_sampling_siblings(sampling_params))):
             for i in range(len(request_inputs_list)):
                 params = self._item_at(disaggregated_params, i)
                 sampling = self._item_at(sampling_params, i)
-                if (params is not None and sampling is not None
-                        and not sampling.use_beam_search
-                        and (sampling.best_of or sampling.n) > 1
-                        and _uses_kv_handoff(params.get_request_type())):
-                    raise ValueError(_REMOTE_TAIL_SAMPLING_ERROR)
+                if (params is not None and params.request_type is not None
+                        and _has_sampling_siblings(sampling)):
+                    self._validate_remote_tail_sampling(params, sampling)
 
         futures = []
         for i, request_input in enumerate(request_inputs_list):
@@ -2946,6 +2964,25 @@ class _TorchLLM(BaseLLM):
             return
         raise ValueError(bucket_config_error)
 
+    def _worker_llm_args(self) -> TorchLlmArgs:
+        """Use the same GEN-only mode for worker launch and batch preflight."""
+        args = self.args
+        if not args.bounded_replay_on_generation or self._is_attached_frontend:
+            return args
+        key = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"
+        overrides = args.env_overrides or {}
+        # A caller-supplied pool can have a different environment. Only an
+        # explicit override is known to be replayed on those workers.
+        if key not in overrides and args.orchestrator_type != "ray" and (
+                not self._owns_mpi_session or get_spawn_proxy_process_env()):
+            return args
+        mode = overrides.get(key, os.getenv(key, "0"))
+        self._remote_tail_gen_only = mode == "1"
+        return args.model_copy(
+            update={"env_overrides": {
+                **overrides, key: mode
+            }})
+
     def _build_model(self):
         if (self._supervised_attach_info is not None
                 and getattr(self.args, "encode_only", False) is True):
@@ -3058,8 +3095,13 @@ class _TorchLLM(BaseLLM):
             hf_model_dir=self._hf_model_dir,
             tokenizer=self.tokenizer,
             tokenizer_dir=self._tokenizer_dir,
-            llm_args=self.args,
+            llm_args=self._worker_llm_args(),
             **remote_kwargs)
+        if self._remote_tail_gen_only is not None:
+            from ..executor.worker import GenerationExecutorWorker
+            if isinstance(self._executor, GenerationExecutorWorker):
+                # In-process execution shares the caller's live environment.
+                self._remote_tail_gen_only = None
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:
         """Validate that only arguments supported by the PyTorch backend are passed.

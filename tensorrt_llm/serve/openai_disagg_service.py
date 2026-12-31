@@ -1,4 +1,4 @@
-# Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# Copyright (c) 2025-2027, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -821,15 +821,18 @@ class OpenAIDisaggregatedService(OpenAIService):
                 return False
         return True
 
+    def _requires_multiple_handoffs(self, request: UCompletionRequest) -> bool:
+        return (
+            isinstance(request, (CompletionRequest, ChatCompletionRequest))
+            and self._config.bounded_replay_on_generation
+            and not request.use_beam_search
+            and (request.n != 1 or request.best_of not in (None, 1))
+        )
+
     def _get_ctx_request(
         self, request: UCompletionRequest, disagg_request_id: Optional[int]
     ) -> UCompletionRequest:
-        if (
-            self._config.bounded_replay_on_generation
-            and isinstance(request, (CompletionRequest, ChatCompletionRequest))
-            and not request.use_beam_search
-            and (request.n != 1 or request.best_of not in (None, 1))
-        ):
+        if self._requires_multiple_handoffs(request):
             raise HTTPException(status_code=400, detail=_REMOTE_TAIL_SAMPLING_ERROR)
         update = {
             "disaggregated_params": DisaggregatedParams(
@@ -939,9 +942,21 @@ class OpenAIDisaggregatedService(OpenAIService):
                 raise TypeError(
                     "conditional disaggregation requires a KV-cache-aware generation router"
                 )
-            # Query kv cache status and select a best gen_server.
-            # The server is reserved for generation request
-            gen_server, info = await self._gen_router.get_next_server(request, req_id=req_id)
+            # Multi-sample chats can only run locally. A rejected placement
+            # must not pin the conversation to a server that needs a handoff.
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and self._requires_multiple_handoffs(request)
+                and not envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY
+            ):
+                with local_gen_router.local_prefill_only(
+                    request, self.conditional_disagg_config.max_local_prefill_length
+                ):
+                    gen_server, info = await self._gen_router.get_next_server(
+                        request, req_id=req_id
+                    )
+            else:
+                gen_server, info = await self._gen_router.get_next_server(request, req_id=req_id)
             match_length = info["match_length"]
             total_length = info["num_tokens"]
             # V4.1 remote-tail deployments can safely prefill a short cold

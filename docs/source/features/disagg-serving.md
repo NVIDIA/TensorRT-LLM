@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Disaggregated Serving
@@ -664,6 +664,12 @@ For more samples, start independent context and generation pairs with distinct
 `disagg_request_id` values. Direct clients should check both requests before
 submitting either one. If the generation worker rejects a request, the client
 must cancel any context request it started separately.
+
+When attaching to a running IPC worker or reusing a worker pool without an
+explicit override, keep `TRTLLM_DISAGG_BENCHMARK_GEN_ONLY` consistent between
+the frontend and workers. These connections do not report the worker's mode.
+A mismatch can cause batch validation to reject a local request or submit a
+context request before a later generation request fails.
 
 Remote-tail handoffs disable HTTP retries on the generation hop in context-first
 serving, and on both hops in generation-first serving. Retrying one side cannot
