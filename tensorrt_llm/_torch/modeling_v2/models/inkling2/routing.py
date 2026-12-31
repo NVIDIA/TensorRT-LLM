@@ -8,6 +8,7 @@ fails in `auto` and `require` alike, with the reason `NoTarget` states.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
@@ -35,6 +36,8 @@ MAX_SEQ_LEN = 262144
 _SMALL_WINDOWS = tuple(None if layer % 6 == 5 else 1024 for layer in range(48))
 #: The released checkpoint's expert format per layer: NVFP4 in layers 0-39, MXFP8 in 40-47.
 _SMALL_EXPERT_FORMATS = (ExpertFormat.NVFP4,) * 40 + (ExpertFormat.MXFP8,) * 8
+#: Environment variables that request deterministic MoE finalize.
+_MOE_DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC")
 
 #: A window per layer; None is the whole context.
 Windows = Tuple[Optional[int], ...]
@@ -100,6 +103,17 @@ def _expert_formats(pretrained_config: Any, text: Any) -> Tuple[bool, Optional[s
     except (AttributeError, OSError, TypeError, ValueError) as error:
         return False, str(error)
     return formats == _SMALL_EXPERT_FORMATS, None
+
+
+def _moe_deterministic_requested(model_config: ModelConfig, llm_args: TorchLlmArgs) -> bool:
+    """Return whether this deployment requires deterministic MoE finalize."""
+    if model_config.moe_disable_finalize_fusion or llm_args.moe_config.disable_finalize_fusion:
+        return True
+    overrides = llm_args.env_overrides or {}
+    return any(
+        (str(overrides[name]) if name in overrides else os.environ.get(name, "0")) == "1"
+        for name in _MOE_DETERMINISM_ENV
+    )
 
 
 @routes("Inkling2ForConditionalGeneration", has_builtin=False)
@@ -177,6 +191,10 @@ def route(
         "no LoRA (lora_config unset)": llm_args.lora_config is None,
         "no routed experts in the output (enable_return_routed_experts off)": (
             not llm_args.enable_return_routed_experts
+        ),
+        "no deterministic MoE finalize (moe_disable_finalize_fusion / FORCE_DETERMINISTIC / "
+        "FORCE_MOE_KERNEL_DETERMINISTIC off; expert kernels reduce with atomics)": (
+            not _moe_deterministic_requested(model_config, llm_args)
         ),
         f"an explicit max_seq_len of at most {MAX_SEQ_LEN}": 0
         < (llm_args.max_seq_len or 0)
