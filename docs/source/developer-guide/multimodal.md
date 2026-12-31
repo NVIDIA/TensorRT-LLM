@@ -312,7 +312,11 @@ An excessive request returns HTTP 400 or gRPC `INVALID_ARGUMENT` before
 submission. Reduce the number of items, image resolution or video frame count.
 For example, 690 full HD RGB frames fit in 4 GiB without other media.
 The `video.max_decoded_frame_bytes` value in `--media_io_kwargs` limits the
-peak for each clip. A request can lower that limit. The request peak still applies.
+peak for each clip. An HTTP chat request can lower that limit with its own
+`media_io_kwargs`. With separate OpenEngine prefill and decode servers, prefill
+rejects per-request video options and decode ignores them. Set the same video
+options on both servers. `mm_embedding_serve` has no `--media_io_kwargs` option.
+The request peak still applies.
 
 ## Reuse tokenized media prompts
 
