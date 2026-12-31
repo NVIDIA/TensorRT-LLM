@@ -481,6 +481,10 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     """
 
     supports_prompt_embeds = True
+    # Only the context forward resets a fresh slot's KDA state. A prefill row
+    # with no cached tokens starts from zero conv and recurrent state. A decode
+    # row reads the slot as it is.
+    resets_recurrent_state_in_context = True
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
@@ -641,6 +645,11 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         """The indexer state of the sparse layers is an extra buffer of the V2 manager."""
         return True
+
+    @staticmethod
+    def allows_separate_draft_kv_cache(pretrained_config: Any) -> bool:
+        """Share the target cache because ``draft_kv_cache_context`` does not switch the glm_kpool slot tables."""
+        return False
 
     @staticmethod
     def get_attention_backend_cls(

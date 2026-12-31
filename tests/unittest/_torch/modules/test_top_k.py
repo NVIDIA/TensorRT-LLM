@@ -1247,3 +1247,149 @@ def test_gvr_v2_prefill_capture_compiled_uses_engine(monkeypatch) -> None:
     _prefill_call(top_k, torch.randn(3, 8))
 
     runner.assert_called_once()
+
+
+def test_gvr_v2_decode_forwards_remap_and_capture_fallback(monkeypatch) -> None:
+    """Forward gvr_remap to run_varlen and fall back cleanly to bare GVR or radix under capture."""
+    runner = _install_fake_selfsampling_runner(monkeypatch)
+    fake = sys.modules["tensorrt_llm._torch.kernels.blackwell.top_k"]
+    decode = Mock()
+    monkeypatch.setattr(torch.ops.trtllm, "indexer_topk_decode", decode)
+    top_k = TopK(
+        2,
+        decode_implementation=TopKImplementation.CUTE_DSL_GVR,
+        gvr_deterministic=True,
+        gvr_sorting="ascending",
+    )
+    scores = torch.randn(2, 16)
+    lengths = torch.full((2,), 16, dtype=torch.int32)
+    output = torch.empty(2, 2, dtype=torch.int32)
+    remap = {
+        "req_id": torch.zeros(2, dtype=torch.int32),
+        "block_table": torch.zeros(2, 1, dtype=torch.int32),
+        "block_size": 64,
+        "stride_factor": 128,
+        "layer_id": 0,
+        "fused_only": True,
+        "done": False,
+    }
+
+    # Eager mode forwards remap directly and never probes varlen_ready.
+    ready_spy = Mock(return_value=True)
+    fake.selfsampling_topk_varlen_ready = ready_spy
+    remap["done"] = True
+    top_k(
+        scores,
+        output,
+        is_prefill=False,
+        sequence_lengths=lengths,
+        scan_lengths=lengths,
+        max_seq_len=16,
+        gvr_ext_kwargs={"gvr_remap": remap},
+    )
+    assert runner.call_args.kwargs["remap"] is remap
+    assert remap["done"] is False
+    assert "adaptive_split" not in runner.call_args.kwargs
+    ready_spy.assert_not_called()
+    decode.assert_not_called()
+
+    # Eager mode forwards private workspace + explicit adaptive_split only when both are provided.
+    priv_ws = torch.zeros(16, dtype=torch.uint8)
+    runner.reset_mock()
+    top_k(
+        scores,
+        output,
+        is_prefill=False,
+        sequence_lengths=lengths,
+        scan_lengths=lengths,
+        max_seq_len=16,
+        gvr_ext_kwargs={"gvr_workspace": priv_ws, "gvr_adaptive_split": True},
+    )
+    assert runner.call_args.kwargs["workspace"] is priv_ws
+    assert runner.call_args.kwargs["adaptive_split"] is True
+    runner.reset_mock()
+    top_k(
+        scores,
+        output,
+        is_prefill=False,
+        sequence_lengths=lengths,
+        scan_lengths=lengths,
+        max_seq_len=16,
+        gvr_ext_kwargs={"gvr_adaptive_split": True},
+    )
+    assert "workspace" not in runner.call_args.kwargs
+    assert "adaptive_split" not in runner.call_args.kwargs
+
+    # Capture with fused-remap launcher ready keeps remap attached and propagates adaptive_split.
+    monkeypatch.setattr(TopK, "_decode_capturing", staticmethod(lambda s: True))
+    ready_calls: list[dict] = []
+
+    def _ready_fused(_scores: torch.Tensor, _out: torch.Tensor, **kw: int | bool) -> bool:
+        ready_calls.append(kw)
+        return kw.get("remap_block_size") == 64 and kw.get("remap_sort") is True
+
+    fake.selfsampling_topk_varlen_ready = _ready_fused
+    runner.reset_mock()
+    top_k(
+        scores,
+        output,
+        is_prefill=False,
+        sequence_lengths=lengths,
+        scan_lengths=lengths,
+        max_seq_len=16,
+        gvr_ext_kwargs={
+            "gvr_remap": remap,
+            "gvr_workspace": priv_ws,
+            "gvr_adaptive_split": True,
+        },
+    )
+    assert runner.call_args.kwargs["remap"] is remap
+    assert runner.call_args.kwargs["workspace"] is priv_ws
+    assert runner.call_args.kwargs["adaptive_split"] is True
+    assert ready_calls == [
+        {
+            "next_n": 1,
+            "compress_ratio": 1,
+            "max_seq_len": 16,
+            "deterministic": True,
+            "remap_block_size": 64,
+            "remap_sort": True,
+            "adaptive_split": True,
+        }
+    ]
+
+    # Capture with only bare launcher ready drops remap and resets a reused done=True flag.
+    fake.selfsampling_topk_varlen_ready = lambda _s, _o, **kw: kw.get("remap_block_size", 0) == 0
+    remap["done"] = True
+    runner.reset_mock()
+    top_k(
+        scores,
+        output,
+        is_prefill=False,
+        sequence_lengths=lengths,
+        scan_lengths=lengths,
+        max_seq_len=16,
+        gvr_ext_kwargs={"gvr_remap": remap},
+    )
+    assert "remap" not in runner.call_args.kwargs
+    assert remap["done"] is False
+    decode.assert_not_called()
+
+    # Capture with neither launcher ready falls back to CUDA radix and resets done=True.
+    fake.selfsampling_topk_varlen_ready = lambda _s, _o, **kw: False
+    remap["done"] = True
+    runner.reset_mock()
+    top_k(
+        scores,
+        output,
+        is_prefill=False,
+        sequence_lengths=lengths,
+        scan_lengths=lengths,
+        max_seq_len=16,
+        gvr_ext_kwargs={"gvr_remap": remap},
+        radix_aux_indices=torch.empty(2, 10, 2, dtype=torch.int32),
+        radix_aux_logits=torch.empty(2, 10, 2, dtype=torch.float32),
+    )
+    assert remap["done"] is False
+    runner.assert_not_called()
+    decode.assert_called_once()

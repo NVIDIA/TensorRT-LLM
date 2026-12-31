@@ -19,7 +19,7 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -889,7 +889,7 @@ def test_pp_loop_call_propagates_actual_slot(
     owner._forward_step_inter_pp = lambda *args, **kwargs: (
         py_executor.PyExecutor._forward_step_inter_pp(owner, *args, **kwargs)
     )
-    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None))
+    monkeypatch.setattr(torch.cuda, "Event", lambda **flags: SimpleNamespace(record=lambda: None))
     monkeypatch.setattr(py_executor, "SamplerEvent", lambda **kwargs: None, raising=False)
     with (
         execution_trace_observer(tmp_path / "pp.json") as observer,
@@ -1156,6 +1156,9 @@ def test_executor_owner_scope_preserves_body_exception(
     )
     if dependency == "sampler":
         owner.sampler = SimpleNamespace(update_requests=fail)
+        owner._apply_sample_results = MethodType(
+            py_executor.PyExecutor._apply_sample_results, owner
+        )
     elif dependency == "perf_manager":
         owner.perf_manager = SimpleNamespace(get_timestamp=fail)
     else:

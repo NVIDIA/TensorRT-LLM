@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Inputs of the DeCo preparation shared by all kernel families: rank_pair, sample_rows, modality_grams, basis_inputs,
-hadamard and the record of the compensation of a call that the host API hands to a family (Compensation). What the
-functions need is built on first use and kept: the default rows per sequence length, row count and device,
-the priorities of a tagged sequence and the rotation per device. Building them is not capturable, so a first use under
-CUDA graph capture raises (the rule of a capture: api.py). The last two draws of given tokens are kept as well, for
-the calls of a forward that pass the same tensors."""
+"""Inputs of the DeCo preparation shared by all kernel families: rank_pair, sample_rows, key_order, prefix_lengths,
+modality_grams, basis_inputs, hadamard and the record of the compensation of a call that the host API hands to a
+family (Compensation). What the functions need is built on first use and kept: the default rows per sequence length,
+row count and device, the priorities and unmasked key order per sequence length, and the rotation per device. Building
+them is not capturable, so a first use under CUDA graph capture raises (the rule of a capture: api.py). Recent draws,
+row orders, prefix lengths, and key orders for caller tensors are kept outside capture when those tensors carry a
+version counter."""
 
 import functools
 from contextlib import nullcontext
@@ -27,9 +28,10 @@ import torch
 import triton
 import triton.language as tl
 
+from .._deco_eligibility import indexed_device as _indexed
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
-from .runtime import Basis, not_under_capture
+from .runtime import Basis, capture_cached, capture_graph, capture_token, not_under_capture
 
 # Sort key of a position outside the order of a tagged sequence. The key exceeds every priority.
 _NOT_DRAWN = 1 << 30
@@ -40,6 +42,15 @@ _MIN_PRIORITIES = 1 << 16
 # Two are kept: the rows of Q and the rows of K of a call may be draws of two rates.
 _KEPT_DRAWS = 2
 _token_draws = []
+# Recent row orders, newest first. Each entry is (tensors, key, order, ready).
+# Four entries hold the Q and K orders of two cross-attention calls.
+_KEPT_ORDERS = 4
+_row_orders = []
+# Recent prefix bool masks and int32 valid lengths derived from caller key_padding_mask tensors.
+_prefix_masks = []
+_prefix_lengths = []
+# Recent key permutations (key_order) for tagged or masked calls, newest first.
+_key_orders = []
 
 
 class Compensation(NamedTuple):
@@ -153,35 +164,10 @@ def _sample_count(s: int, pair: tuple[int, int], rate: float | None, min_rows: i
     return max(rows, min_rows)
 
 
-def _indexed(device: torch.device | str) -> torch.device:
-    """Return the device with its index ("cuda": the current CUDA device), so that cached tensors stay per device."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return device
-
-
 def _version(tensor: torch.Tensor | None) -> int | None:
     """Return the version counter of a tensor, which a write in place advances; None for no tensor and for an
     inference tensor, which has none."""
     return None if tensor is None or tensor.is_inference() else tensor._version
-
-
-def capture_graph(device: torch.device) -> torch.cuda.CUDAGraph | None:
-    """Get the capturing PyTorch graph that owns temporary allocations, or None in eager mode."""
-    if device.type != "cuda" or not torch.cuda.current_stream(device).is_capturing():
-        return None
-    with torch.cuda.device(device):
-        try:
-            graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
-        except RuntimeError:
-            # A CUDA runtime capture is not registered with the PyTorch allocator.
-            graph = None
-    if not isinstance(graph, torch.cuda.CUDAGraph):
-        raise RuntimeError(
-            "DeCo operations that allocate temporary tensors require torch.cuda.CUDAGraph during capture."
-        )
-    return graph
 
 
 def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> torch.Tensor:
@@ -192,6 +178,141 @@ def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> 
         if not stream.is_capturing():
             stream.wait_event(ready)
     return tensor
+
+
+def _cached_lookup(
+    entries: list,
+    tensors: tuple[torch.Tensor | None, ...],
+    key: tuple[object, ...],
+    device: torch.device,
+):
+    """Look up a recent cached result by tensor identity and value key across CUDA streams."""
+    for kept_tensors, kept_key, value, ready in entries:
+        if kept_key == key and all(a is b for a, b in zip(kept_tensors, tensors)):
+            if ready is not None:
+                # Wait for the producer and keep this storage live on the consumer after eviction.
+                stream = torch.cuda.current_stream(device)
+                stream.wait_event(ready)
+                for tensor in value if isinstance(value, tuple) else (value,):
+                    tensor.record_stream(stream)
+            return value
+    return None
+
+
+def _cached_store(
+    entries: list,
+    limit: int,
+    tensors: tuple[torch.Tensor | None, ...],
+    key: tuple[object, ...],
+    value: object,
+    device: torch.device,
+) -> None:
+    """Record a CUDA ready event for ``value`` and retain the newest ``limit`` entries."""
+    ready = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+    entries.insert(0, (tensors, key, value, ready))
+    del entries[limit:]
+
+
+def _cached_call(
+    entries: list,
+    limit: int,
+    tensors: tuple[torch.Tensor | None, ...],
+    extra_key: tuple[object, ...],
+    device: torch.device,
+    compute,
+    *,
+    non_inference: bool = False,
+):
+    """Run ``compute()`` and cache the result by tensor identity and version.
+
+    Outside CUDA graph capture, caches up to ``limit`` entries in ``entries`` when every non-None
+    tensor has a version counter. Inside a PyTorch CUDA graph capture, caches within the active
+    ``(capture_id, stream)`` so all layers sharing the same tensors inside one graph run
+    ``compute()`` once per graph replay and keep its output storage live throughout capture.
+    """
+    versions = tuple(_version(t) for t in tensors)
+    has_versions = all(t is None or v is not None for t, v in zip(tensors, versions))
+    token = capture_token(device)
+    if token is not None:
+        if has_versions:
+            cap_key = (id(entries), versions, extra_key, device)
+            return capture_cached(cap_key, tensors, compute, non_inference=non_inference)
+        return compute()
+    cache_key = None
+    if has_versions:
+        cache_key = (*versions, *extra_key, device)
+        cached = _cached_lookup(entries, tensors, cache_key, device)
+        if cached is not None:
+            return cached
+    if cache_key is not None and non_inference:
+        with torch.inference_mode(False):
+            value = compute()
+    else:
+        value = compute()
+    if cache_key is not None:
+        _cached_store(entries, limit, tensors, cache_key, value, device)
+    return value
+
+
+_INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+
+
+def _check_key_tags(key_tags: object, seq_len_kv: int, device: torch.device) -> None:
+    if (
+        not torch.is_tensor(key_tags)
+        or key_tags.dim() != 1
+        or key_tags.shape[0] != seq_len_kv
+        or key_tags.dtype not in _INT_DTYPES
+        or key_tags.device != device
+    ):
+        got = (
+            f"shape={tuple(key_tags.shape)}, dtype={key_tags.dtype}, device={key_tags.device}"
+            if torch.is_tensor(key_tags)
+            else type(key_tags).__name__
+        )
+        raise ValueError(
+            f"key_tags must be a 1-D integer tensor of shape {(seq_len_kv,)} on {device}; got {got}"
+        )
+
+
+def _check_valid_kv_lens(valid_kv_lens: object, device: torch.device) -> None:
+    if (
+        not torch.is_tensor(valid_kv_lens)
+        or valid_kv_lens.dim() != 1
+        or valid_kv_lens.dtype not in _INT_DTYPES
+        or valid_kv_lens.device != device
+    ):
+        got = (
+            f"shape={tuple(valid_kv_lens.shape)}, dtype={valid_kv_lens.dtype}, device={valid_kv_lens.device}"
+            if torch.is_tensor(valid_kv_lens)
+            else type(valid_kv_lens).__name__
+        )
+        raise ValueError(f"valid_kv_lens must be a 1-D integer tensor on {device}; got {got}")
+
+
+def check_perm(perm: torch.Tensor, batch: int, seq_len_kv: int, device: torch.device) -> int:
+    """Validate a key permutation tensor and return its batch stride (``0`` or ``seq_len_kv``)."""
+    if (
+        not torch.is_tensor(perm)
+        or perm.dtype != torch.int32
+        or perm.device != device
+        or not perm.is_contiguous()
+        or perm.dim() != 2
+        or perm.shape[1] != seq_len_kv
+        or perm.shape[0] not in (1, batch)
+        or (perm.numel() > 0 and perm.data_ptr() % 16 != 0)
+    ):
+        got = (
+            f"shape={tuple(perm.shape)}, dtype={perm.dtype}, device={perm.device}, "
+            f"align={perm.data_ptr() % 16}"
+            if torch.is_tensor(perm)
+            else type(perm).__name__
+        )
+        raise ValueError(
+            f"perm must be a 16-byte aligned contiguous int32 tensor of shape {(1, seq_len_kv)} "
+            f"or {(batch, seq_len_kv)} on {device}; got {got}"
+        )
+    return 0 if perm.shape[0] == 1 else seq_len_kv
 
 
 def sample_rows(
@@ -220,7 +341,8 @@ def sample_rows(
       or the minimum sampling floor with no rank, independent of GPU architecture.
     """
     device = _indexed(device)
-    graph = capture_graph(device) if s == 0 or tokens is not None else None
+    if s == 0 or tokens is not None:
+        capture_graph(device)
     if device.type == "cpu":
         pair = (0, 0) if rank is None else _explicit_rank(rank, None)
         m = _sample_count(s, pair, rate, min_rows)
@@ -235,33 +357,20 @@ def sample_rows(
         return _on_current_stream(_sample_rows(s, device, m))
     # Even a hit in the draw cache must warm the rank table needed by a subsequent capture.
     rank_table = _permutation_ranks(s, device)
-    token_version = _version(tokens)
-    key = None
-    if graph is None and token_version is not None:
-        key = (tokens, token_version, s, device, m)
-        for kept, rows, drawn in _token_draws:
-            if kept[0] is tokens and kept[1:] == key[1:]:
-                if drawn is not None:
-                    # Wait for the producer and keep this storage live on the consumer after cache eviction.
-                    stream = torch.cuda.current_stream(device)
-                    stream.wait_event(drawn)
-                    rows.record_stream(stream)
-                return rows
-    token_counts = tokens.to(device=device, dtype=torch.bool).sum(-1, keepdim=True)
-    tokens = torch.arange(s, device=device) < token_counts
-    k = min(m, s)
-    priority = _on_current_stream(rank_table)
-    drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
-    num_drawn = token_counts.clamp(max=m)
-    # Slot j holds draw j modulo the number drawn: a short draw repeats.
-    index = torch.arange(m, device=device) % num_drawn.clamp(min=1)
-    rows = drawn_rows.gather(-1, index)
-    rows = rows.masked_fill(num_drawn == 0, 0).to(torch.int32)
-    if key is not None:
-        drawn = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
-        _token_draws.insert(0, (key, rows, drawn))
-        del _token_draws[_KEPT_DRAWS:]
-    return rows
+
+    def _compute_draw():
+        token_counts = tokens.to(device=device, dtype=torch.bool).sum(-1, keepdim=True)
+        tokens_prefix = torch.arange(s, device=device) < token_counts
+        k = min(m, s)
+        priority = _on_current_stream(rank_table)
+        drawn_rows = torch.where(tokens_prefix, priority, s).topk(k, largest=False).indices
+        num_drawn = token_counts.clamp(max=m)
+        # Slot j holds draw j modulo the number drawn: a short draw repeats.
+        index = torch.arange(m, device=device) % num_drawn.clamp(min=1)
+        rows = drawn_rows.gather(-1, index)
+        return rows.masked_fill(num_drawn == 0, 0).to(torch.int32)
+
+    return _cached_call(_token_draws, _KEPT_DRAWS, (tokens,), (s, m), device, _compute_draw)
 
 
 @functools.cache
@@ -313,6 +422,131 @@ def _sample_rows(
     return rows, ready
 
 
+def _priority_prefix(device: torch.device, seq_len: int) -> torch.Tensor:
+    """Return the first ``seq_len`` distinct 30-bit integer priorities on ``device``."""
+    capacity = max(_MIN_PRIORITIES, 1 << (seq_len - 1).bit_length())
+    return _on_current_stream(_priorities(device, capacity))[:seq_len]
+
+
+@functools.cache
+def _key_order_unmasked(
+    s: int, device: torch.device
+) -> tuple[torch.Tensor, torch.cuda.Event | None]:
+    """Return the cached priority-ordered permutation ``[1, s]`` of all keys and its CUDA event."""
+    not_under_capture(device, f"key order of sequence length {s}")
+    priority = _priority_prefix(device, s)
+    perm = torch.argsort(priority, stable=True).to(torch.int32).unsqueeze(0).contiguous()
+    ready = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+    return perm, ready
+
+
+def key_order(
+    seq_len_kv: int,
+    device: torch.device | str = "cuda",
+    *,
+    key_tags: torch.Tensor | None = None,
+    valid_kv_lens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return the int32 key permutation ``perm`` for DeCo-Attention preparation.
+
+    * Shape is ``[1, seq_len_kv]`` when ``valid_kv_lens`` is ``None`` (shared across batch and
+      heads) and ``[B, seq_len_kv]`` when ``valid_kv_lens`` is provided (per batch element,
+      shared across heads).
+    * Valid keys are grouped strictly by modality tag (``tag >= 0``, ascending: ``VISUAL = 0``,
+      then ``TEXT = 1``, ``AUDIO = 2``, ``ACTION = 3``, ...) without mixing modalities, and
+      ordered within each modality by the deterministic 30-bit integer hash ``_priorities``
+      (independent of PyTorch RNG streams across versions and devices). Without ``key_tags``,
+      all valid keys share one modality.
+    * Padded keys (``pos >= valid_kv_lens[b]``, or ``tag < 0``) remain after valid keys in caller
+      order so prefix masking is preserved.
+    * The returned tensor may be shared with later calls; clone it before writing.
+    """
+    device = _indexed(device)
+    if key_tags is not None:
+        _check_key_tags(key_tags, seq_len_kv, device)
+    if valid_kv_lens is not None:
+        _check_valid_kv_lens(valid_kv_lens, device)
+    if seq_len_kv == 0:
+        capture_graph(device)
+        batch = 1 if valid_kv_lens is None else valid_kv_lens.shape[0]
+        return torch.empty((batch, 0), dtype=torch.int32, device=device)
+    if key_tags is None and valid_kv_lens is None:
+        return _on_current_stream(_key_order_unmasked(seq_len_kv, device))
+    capture_graph(device)
+    # Even a cache hit must warm the priority table needed by a subsequent CUDA graph capture.
+    priority = _priority_prefix(device, seq_len_kv)
+
+    def _compute_order() -> torch.Tensor:
+        if key_tags is None:
+            assert valid_kv_lens is not None
+            clamped = valid_kv_lens.to(dtype=torch.int64).clamp(0, seq_len_kv).to(dtype=torch.int32)
+            pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
+            keys = torch.where(pos < clamped[:, None], priority[None], _NOT_DRAWN)
+        else:
+            tags64 = key_tags.to(dtype=torch.int64)
+            prio64 = priority.to(torch.int64)
+            if key_tags.dtype == torch.int64:
+                # Full-range int64 tags cannot pack alongside the 30-bit priority in one int64.
+                # Stably sort by (pad_bucket, tag_if_valid, priority_if_valid_else_pos).
+                pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
+                if valid_kv_lens is not None:
+                    clamped = (
+                        valid_kv_lens.to(dtype=torch.int64)
+                        .clamp(0, seq_len_kv)
+                        .to(dtype=torch.int32)
+                    )
+                    in_prefix = pos < clamped[:, None]
+                    pad_bucket = torch.where(in_prefix, torch.where(tags64[None] >= 0, 0, 1), 2).to(
+                        torch.int8
+                    )
+                else:
+                    pad_bucket = torch.where(tags64 >= 0, 0, 1).to(torch.int8)[None]
+                valid_nonneg = pad_bucket == 0
+                inner = torch.where(valid_nonneg, priority[None], pos)
+                p1 = torch.argsort(inner, dim=-1, stable=True)
+                tag_key = torch.where(valid_nonneg, tags64[None], 0).gather(-1, p1)
+                p2 = p1.gather(-1, torch.argsort(tag_key, dim=-1, stable=True))
+                return (
+                    p2.gather(-1, torch.argsort(pad_bucket.gather(-1, p2), dim=-1, stable=True))
+                    .to(torch.int32)
+                    .contiguous()
+                )
+            # Pack (tag, 30-bit priority) into int64 so modalities stay disjoint in ascending
+            # tag order while keys within each modality are shuffled deterministically.
+            pad_tag = 1 << 62
+            keys = torch.where(tags64 >= 0, (tags64 << 30) | prio64, pad_tag)[None]
+            if valid_kv_lens is not None:
+                clamped = (
+                    valid_kv_lens.to(dtype=torch.int64).clamp(0, seq_len_kv).to(dtype=torch.int32)
+                )
+                pos = torch.arange(seq_len_kv, dtype=torch.int32, device=device)[None]
+                keys = torch.where(pos < clamped[:, None], keys, pad_tag + 1)
+        return torch.argsort(keys, dim=-1, stable=True).to(torch.int32).contiguous()
+
+    return _cached_call(
+        _key_orders,
+        _KEPT_ORDERS,
+        (key_tags, valid_kv_lens),
+        (seq_len_kv,),
+        device,
+        _compute_order,
+    )
+
+
+def prefix_lengths(tokens: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Return int32 ``[B]`` valid prefix counts from ``tokens``, cached by mask identity/version."""
+    device = _indexed(device)
+    return _cached_call(
+        _prefix_lengths,
+        _KEPT_DRAWS,
+        (tokens,),
+        (),
+        device,
+        lambda: tokens.to(device=device, dtype=torch.bool).sum(dim=1, dtype=torch.int32),
+        non_inference=True,
+    )
+
+
 @functools.cache
 def _hadamard_cpu() -> torch.Tensor:
     h = torch.ones(1, 1, device="cpu")
@@ -355,11 +589,25 @@ _Selection = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def _ordered_rows(
     tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
 ) -> _Selection:
-    """Pack all valid text/audio in sequence order, then valid visuals in priority order."""
+    """Pack all valid non-visual rows in sequence order, then valid visuals in priority order.
+
+    Outside capture, reuse a recent order if the tags and tokens tensors and versions match."""
+    return _cached_call(
+        _row_orders,
+        _KEPT_ORDERS,
+        (tags, tokens),
+        (),
+        device,
+        lambda: _order_rows(tags, tokens, device),
+    )
+
+
+def _order_rows(
+    tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
+) -> _Selection:
     seq_len = tags.numel()
     tags = tags.to(device).reshape(-1)
-    capacity = max(_MIN_PRIORITIES, 1 << (seq_len - 1).bit_length())
-    priority = _on_current_stream(_priorities(device, capacity))[:seq_len]
+    priority = _priority_prefix(device, seq_len)
     keys = torch.where(tags == 0, priority, _NOT_DRAWN).masked_fill(tags > 0, -1)[None]
     if tokens is not None:
         keys = torch.where(tokens.to(device), keys, _NOT_DRAWN)
@@ -767,6 +1015,31 @@ def modality_grams_and_k_mean(
         return grams, k_mean
 
 
+def _prefix_mask(
+    tokens: torch.Tensor | None,
+    valid_seq_lens: torch.Tensor,
+    seq_len_kv: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build ``arange(seq_len_kv) < valid_seq_lens[:, None]``, reusing it by caller mask identity."""
+
+    def _compute_mask() -> torch.Tensor:
+        positions = torch.arange(seq_len_kv, dtype=torch.int32, device=device)
+        return positions < valid_seq_lens[:, None]
+
+    if tokens is None:
+        return _compute_mask()
+    return _cached_call(
+        _prefix_masks,
+        _KEPT_DRAWS,
+        (tokens,),
+        (seq_len_kv,),
+        device,
+        _compute_mask,
+        non_inference=True,
+    )
+
+
 def smoothing_basis_inputs(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -811,8 +1084,7 @@ def smoothing_basis_inputs(
     )
     if token_tags is not None or kv_token_tags is not None:
         if valid_seq_lens is not None:
-            positions = torch.arange(seq_len_kv, dtype=torch.int32, device=q.device)
-            tokens = positions < valid_seq_lens[:, None]
+            tokens = _prefix_mask(tokens, valid_seq_lens, seq_len_kv, q.device)
         if qk_smoothing:
             grams, k_mean = modality_grams_and_k_mean(
                 q,

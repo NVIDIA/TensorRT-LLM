@@ -23,9 +23,9 @@ VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")
 # The alignment the launches assume of their pointers: of the address of a workspace and of every buffer offset in it
 ALIGN = 256
 # The default draw of the rows of a compensation basis takes one token in SAMPLE_FRAC, and at least twice the
-# channels of the larger compensation term (never fewer than MIN_SAMPLE_ROWS)
-SAMPLE_FRAC = 256
-MIN_SAMPLE_ROWS = 64
+# channels of the larger compensation term (never fewer than MIN_SAMPLE_ROWS).
+SAMPLE_FRAC = 64
+MIN_SAMPLE_ROWS = 1024
 # A Gram matrix of the rows of a compensation basis whose trace is below this counts as zero, like the one of zero
 # rows: the squares of its tokens are too close to the smallest FP32 to hold its directions
 MIN_GRAM_TRACE = 2.0**-100
@@ -157,6 +157,12 @@ RESCALE_THRESHOLDS = {
     "fp8": (RESCALE_THRESHOLD, 0.0, 2.0),
     "nvfp4": (RESCALE_THRESHOLD, 0.0, 2.0, 6.0, 8.0),
 }
+
+
+# Mean bias (in log2) of the FP8-PV P landing: log2(1 / (2 ln^2 2)). Their LSE stores subtract it.
+LSE_LANDING_BIAS_LOG2 = -math.log2(2.0 * math.log(2.0) ** 2)
+# Mean bias (in log2) of the NVFP4-PV P landing: FP8 bias plus log2(sqrt(2) / 1.5). Its LSE store subtracts it.
+LSE_LANDING_BIAS_LOG2_NVFP4 = LSE_LANDING_BIAS_LOG2 + 0.5 - math.log2(1.5)
 
 
 def p_prescale_log2(rescale_threshold: float) -> int:

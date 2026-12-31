@@ -52,6 +52,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -303,7 +304,7 @@ class _Fa4Slot:
         staging = tuple(
             torch.zeros(t.shape, dtype=t.dtype, pin_memory=pinned) for t in prefix.table_arrays()
         )
-        return cls(prefix=prefix, rows=rows, staging=staging, copied=torch.cuda.Event())
+        return cls(prefix=prefix, rows=rows, staging=staging, copied=host_completion_event("fence"))
 
     def upload(self, groups: PrefixGroups) -> None:
         """Upload the step's prefix request tables."""
@@ -342,6 +343,8 @@ class _BeamStepState:
     config: _Config
     num_pages: int
     """Pages in the primary pool; bounds every page index handed to a kernel."""
+    pool_generation: int = -1
+    """KV-cache manager ``pool_generation`` that ``num_pages`` was read against."""
     plan: Optional[_HostPlan] = None
     wrappers: Dict[_PlanKey, Any] = field(default_factory=dict)
     fa4_slots: Dict[_PlanKey, _Fa4Slot] = field(default_factory=dict)
@@ -459,6 +462,7 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
     state = metadata.fmha_plan_caches.get(LIB_NAME)
     kv_cache_manager = metadata.kv_cache_manager
     first_layer = min(kv_cache_manager.layer_offsets)
+    generation = getattr(kv_cache_manager, "pool_generation", 0)
     if state is None:
         # The layout facts come from the first layer's pool; every layer must
         # share it (run_generation checks).
@@ -476,6 +480,7 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
             page_stride=page_stride,
             config=_Config.from_env(),
             num_pages=int(pool.size(0)),
+            pool_generation=generation,
         )
         metadata.fmha_plan_caches[LIB_NAME] = state
         if state.is_cuda_graph:
@@ -485,6 +490,10 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
                 "max_tokens served (each extra position costs a little per step).",
                 key=f"{LIB_NAME}_max_tail",
             )
+    elif state.pool_generation != generation:
+        pool = kv_cache_manager.get_buffers(first_layer, kv_layout="HND")
+        state.num_pages = int(pool.size(0))
+        state.pool_generation = generation
     state.step_counter += 1
 
     beam_width = metadata.beam_width

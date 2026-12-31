@@ -142,6 +142,18 @@ class TestGlmImageTransformer(unittest.TestCase):
             timestep,
         ) = _make_inputs(config, dtype, self.DEVICE)
 
+        recorded_tags: list[list[int]] = []
+        attn_impl = model.transformer_blocks[0].attn1._attn_impl
+
+        def record_attn_impl(
+            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: object
+        ) -> torch.Tensor:
+            token_tags = kwargs["token_tags"]
+            assert isinstance(token_tags, torch.Tensor)
+            recorded_tags.append(token_tags.tolist())
+            return attn_impl(q, k, v, **kwargs)
+
+        model.transformer_blocks[0].attn1._attn_impl = record_attn_impl
         with torch.no_grad():
             output = model(
                 hidden_states=hidden_states,
@@ -160,6 +172,12 @@ class TestGlmImageTransformer(unittest.TestCase):
         # Note: With random weights, NaN can occur. For unit tests, we only check shape.
         # Full numerical correctness is tested in TestFluxHuggingFaceComparison.
         self.assertEqual(output.shape, hidden_states.shape)
+        patch = model.config.patch_size
+        image_tokens = (hidden_states.shape[2] // patch) * (hidden_states.shape[3] // patch)
+        self.assertEqual(
+            recorded_tags,
+            [[1] * encoder_hidden_states.shape[1] + [0] * image_tokens],
+        )
 
 
 class TestGlmImageHuggingFaceComparison(unittest.TestCase):

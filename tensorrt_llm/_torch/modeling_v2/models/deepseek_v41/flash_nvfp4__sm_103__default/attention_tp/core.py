@@ -761,9 +761,8 @@ class _Layer(nn.Module):
             torch.cuda.current_stream().synchronize()
         # the split boundaries' one-shot all-reduce (`ModelingV2Core.post_load`)
         self.lamport = lamport
-        # Under attention TP every rank computes the same residual stream (replicated), so boundaries of up to 8 rows
-        # take their coefficients in one CUDA-core launch (the built-in `mHC._fma_coefficients_ready`): its TF32-rounded
-        # weight and an arrival ticket per boundary.
+        # Each TP rank has the same residual. Prepare a TF32-rounded weight and an arrival
+        # ticket per boundary for the single-launch mixer (TF32 MMA or FMA).
         self._fma = None
         if hc_fma_fits(1, self.dim, self.hc):
             self._fma = {
@@ -836,8 +835,8 @@ class _Layer(nn.Module):
 
     def _coefficients(self, which: str, residual: torch.Tensor, release_after_wait: bool = False):
         """The boundary's own (pre, post, comb) on the side stream -> (pre, post, comb, event to wait on). Up to 8 rows
-        in one CUDA-core launch (the built-in model's), which with `release_after_wait` lets its dependents launch from
-        its dependency wait on; else the mixer GEMM and bigfuse."""
+        use a single MMA or FMA launch. With release_after_wait, dependents can launch after
+        the dependency wait. Larger batches use the mixer GEMM and bigfuse."""
         scale, base = getattr(self, f"hc_{which}_scale"), getattr(self, f"hc_{which}_base")
         tail = (self.hc, self.sinkhorn, self.norm_eps, self.hc_eps, _HC_POST_MULT)
         fma = self._fma is not None and hc_fma_fits(residual.shape[0], self.dim, self.hc)
@@ -987,9 +986,10 @@ class _Layer(nn.Module):
         )[1]
 
     def publish_global(self, residual: torch.Tensor, pre_mix: torch.Tensor, ctx) -> None:
-        """Bounded-replay boundary (the last unpooled KV owner, stock's `prepare_ced_global_kv`): publish the compressed
-        KV and index-key rows of every row of the step from the resolved stream, normalized by the layer's own attention
-        boundary, before the rows are narrowed to the final window."""
+        """Normalize the full attention input at the last unpooled KV owner.
+
+        Publish the live KV and index-key rows before reducing the input to the final window.
+        """
         h = self._boundary("attn", None, residual, None, None, pre_mix)[4]
         self.attn.publish_global(h, ctx)
 
@@ -1621,10 +1621,12 @@ class ModelingV2Core(DecoderModel):
         return flashinfer_rmsnorm(h, self.norm, self.norm_eps)
 
     def _enter_decoder(self, layer, st: _HcState, ctx: StepCtx, plan, attn_metadata):
-        """The bounded-replay boundary, stock's `_enter_bounded_replay`: the decoder row counts (under attention DP,
-        every rank's); where the rows or window floors change, the stream is resolved, the owner layer's compressed rows
-        of every row are published, only the plan's rows are kept (the last `window` rows of each prompt chunk, every
-        generation row) and the plan's per-request SWA floors apply. -> (state, ctx, kept rows or None)"""
+        """Apply the decoder row counts and per-request SWA floors at the bounded-replay boundary.
+
+        If local metadata changes, resolve the stream and publish the owner's live rows.
+        Keep the last `window` rows of each prompt chunk and all generation rows.
+        Return the state, context and retained row indices, or None for the indices if all rows remain.
+        """
         if plan.replay_all_rank_num_tokens is not None:
             attn_metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
         if not plan.updates_local_metadata:
@@ -1794,11 +1796,10 @@ class ModelingV2Core(DecoderModel):
         # a context step's Encoder recovery: per request its Global end and the floor of its SWA reads
         hist_end = floor = None
         if not paged and self._recovery is not None:
-            hist_end, floor = (
-                maybe_pin_memory(torch.tensor(v, dtype=torch.int64)).to(
-                    step.positions.device, non_blocking=True
-                )
-                for v in self._recovery
+            ends, floors = self._recovery
+            hist_end = ends if any(ends) else None
+            floor = maybe_pin_memory(torch.tensor(floors, dtype=torch.int64)).to(
+                step.positions.device, non_blocking=True
             )
         swa = engine_swa_tables(attn_metadata, self.cfg.num_hidden_layers)
         return StepCtx(

@@ -75,6 +75,7 @@ def executor(clock):
         dist=SimpleNamespace(rank=0, pp_size=1, tp_size=1),
         _fmha_step_stats_enabled=False,
         perf_manager=SimpleNamespace(take_encoder_gpu_times_ms=Mock(return_value=[])),
+        _mm_encoder_reuse_cache=None,
         control_requests=[],
         _stats_has_pending_work=False,
         _has_pending_iteration_stats_work=lambda: False,
@@ -580,6 +581,7 @@ def _attention_dp_rank(rank, clock):
         enable_attention_dp=True,
         dist=SimpleNamespace(rank=rank, pp_size=1, tp_size=2),
         perf_manager=SimpleNamespace(take_encoder_gpu_times_ms=lambda: []),
+        _mm_encoder_reuse_cache=None,
         _fmha_step_stats_enabled=False,
         control_requests=[],
         _stats_has_pending_work=False,
@@ -1012,6 +1014,7 @@ def test_pending_work_includes_model_batches_and_native_transfers(
         _pp_ring_is_drained=lambda: not pp_pending,
         control_requests=[object()] if control else [],
         _has_close_outs_pending_iter_stats=close_outs,
+        _context_sends_pending=False,
         async_transfer_manager=SimpleNamespace(has_any_inflight_requests=lambda: native_transfer),
     )
     assert PyExecutor._has_pending_iteration_stats_work(stub) == (
@@ -1028,6 +1031,7 @@ def test_drained_pipeline_ignores_retained_previous_batch():
         _pp_ring_is_drained=lambda: True,
         control_requests=[],
         _has_close_outs_pending_iter_stats=False,
+        _context_sends_pending=False,
         async_transfer_manager=None,
     )
     assert not PyExecutor._has_pending_iteration_stats_work(stub)

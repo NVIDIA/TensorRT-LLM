@@ -39,6 +39,8 @@ import bisect
 import contextlib
 import copy
 import os
+import re
+import sys
 import threading
 from array import array
 from collections import OrderedDict
@@ -62,6 +64,7 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
 __all__ = [
+    "BoundaryPrefixTokenCache",
     "OffsetTokenizer",
     "PrefixTokenCache",
     "PrefixTokenCacheConfig",
@@ -463,6 +466,8 @@ class PrefixTokenCache:
     leaves the cache enabled.
     """
 
+    _log_name = "Prefix token cache"
+
     def __init__(self, config: PrefixTokenCacheConfig) -> None:
         self._config = config
         self._lock = threading.Lock()
@@ -565,7 +570,7 @@ class PrefixTokenCache:
             report = self.requests % LOG_EVERY_REQUESTS == 0
             summary = self.summary() if report else None
         if summary is not None:
-            logger.info(f"Prefix token cache: {summary}")
+            logger.info(f"{self._log_name}: {summary}")
 
     def summary(self) -> str:
         """One-line hit-rate and occupancy summary. Caller need not hold the lock."""
@@ -837,6 +842,147 @@ class PrefixTokenCache:
         bucket.pop(eid, None)
         if not bucket:
             del self._buckets[key]
+
+
+class BoundaryPrefixTokenCache(PrefixTokenCache):
+    """Reuse exact segments of an expanded prompt, including segments after edits.
+
+    The tokenizer must isolate each marker before normalization and BPE merges.
+    Charge each distinct segment once against this adapter's own memory budget.
+    """
+
+    _log_name = "Media token cache"
+
+    def __init__(self, config: PrefixTokenCacheConfig, markers: tuple[str, ...]) -> None:
+        super().__init__(config)
+        self._reused_segments = 0
+        self._total_segments = 0
+        self._marker_pattern = re.compile("|".join(map(re.escape, markers)))
+        self._segments: OrderedDict[str, array] = OrderedDict()
+        self._evicted: dict[int, int] = {}
+        self._lru_hits = 0
+        self._payload_bytes = 0
+
+    @property
+    def _total_bytes(self) -> int:
+        if not self._segments:
+            return 0
+        return (
+            self._payload_bytes
+            + sys.getsizeof(self._segments)
+            + sys.getsizeof(self._evicted)
+            + 2 * len(self._evicted) * sys.getsizeof(sys.maxsize)
+        )
+
+    def summary(self) -> str:
+        """Report segment reuse and the memory charged to this adapter."""
+        return (
+            f"{self._reused_segments}/{self._total_segments} segments reused, "
+            f"{len(self._segments)} segments, {self._total_chars} cached chars, "
+            f"{self._total_bytes} bytes"
+        )
+
+    def _lookup_segments(self, parts: list[str]) -> dict[str, array]:
+        found = {}
+        with self._lock:
+            oldest = next(iter(self._segments), None)
+            # Refresh the head last so the oldest conversation loses its tail first.
+            for part in reversed(parts):
+                ids = self._segments.get(part)
+                if ids is not None:
+                    self._segments.move_to_end(part)
+                    found[part] = ids
+            if oldest is not None and oldest in found:
+                self._lru_hits += 1
+        return found
+
+    def _store_segments(self, parts: list[str], fresh: dict[str, list[int]]) -> None:
+        """Caller holds the lock. Prefer new sessions to repeated scans beyond capacity."""
+        limit = self._config.max_total_chars
+        budget = 2 * limit
+        largest = 0
+        for part in reversed(parts):
+            if part in self._segments:
+                self._segments.move_to_end(part)
+                continue
+            if part not in fresh or len(part) > limit:
+                continue
+            ids = array("i", fresh[part])
+            size = sys.getsizeof(part) + sys.getsizeof(ids)
+            # Hashes affect admission only. A hit on the oldest segment signals an
+            # active rotation. Defer a displaced segment until it fits or returns
+            # without another such hit, when it can displace idle history.
+            key = hash(part)
+            if key in self._evicted:
+                if self._evicted[key] != self._lru_hits and (
+                    self._total_chars + len(part) > limit or self._total_bytes + size > budget
+                ):
+                    self._evicted[key] = self._lru_hits
+                    continue
+                del self._evicted[key]
+
+            self._segments[part] = ids
+            # Insertion can grow the index. Check its new size before evicting older entries.
+            if len(self._segments) > 1 and size + self._total_bytes - self._payload_bytes > budget:
+                self._segments.popitem()
+                if self._total_bytes > budget:
+                    # Removing a rejected entry can leave a larger index allocated.
+                    self._segments = self._segments.copy()
+            else:
+                self._total_chars += len(part)
+                self._payload_bytes += size
+            while self._total_chars > limit or self._total_bytes > budget:
+                if len(self._segments) == 1 and self._evicted:
+                    self._evicted.clear()
+                    continue
+                text, old = self._segments.popitem(last=False)
+                self._total_chars -= len(text)
+                old_size = sys.getsizeof(text) + sys.getsizeof(old)
+                self._payload_bytes -= old_size
+                if len(self._evicted) >= len(self._segments):
+                    self._evicted.clear()
+                if not self._segments:
+                    # Release the index allocation when even one entry exceeds the budget.
+                    self._segments.clear()
+                elif old_size > largest:
+                    # Track larger victims so small tails cannot fill the history.
+                    largest = old_size
+                    self._evicted[hash(text)] = -1
+
+    def _encode(self, tokenizer: Callable[..., Mapping[str, Sequence]], text: str) -> list[int]:
+        parts = []
+        start = 0
+        for marker in self._marker_pattern.finditer(text):
+            parts.append(text[start : marker.end()])
+            start = marker.end()
+        if start < len(text):
+            parts.append(text[start:])
+
+        found = self._lookup_segments(parts)
+        missing = list(dict.fromkeys(part for part in parts if part not in found))
+        # Batch distinct misses outside the lock. Local references survive eviction.
+        if missing:
+            encoded = tokenizer(missing, add_special_tokens=False, return_attention_mask=False)
+            fresh = dict(zip(missing, encoded["input_ids"], strict=True))
+        else:
+            fresh = {}
+        # A bare opening marker is common to unrelated conversations.
+        first = int(bool(parts) and self._marker_pattern.fullmatch(parts[0]) is not None)
+        reused = sum(part in found for part in parts[first:])
+        with self._lock:
+            self._reused_segments += reused
+            self._total_segments += len(parts) - first
+            if reused:
+                self.hits += 1
+            else:
+                self.misses += 1
+            if fresh:
+                self._store_segments(parts, fresh)
+
+        result = []
+        for part in parts:
+            result.extend(found[part].tolist() if part in found else fresh[part])
+        return result
 
 
 def _common_prefix_len(a: str, b: str) -> int:

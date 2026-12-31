@@ -696,6 +696,37 @@ def test_qwen3_moe_backends_bucketed_refit_matches_single_shot_load(
     )
 
 
+@requires_hopper
+@pytest.mark.parametrize(
+    "moe_tactic",
+    # TRTLLM-Gen converts all experts on each refit, so it does not support a partial refit.
+    [tactic for tactic in MOE_TACTICS["nvfp4"] if tactic != "trtllm_gen"],
+)
+@skip_pre_blackwell
+def test_qwen3_moe_partial_refit_matches_load_of_the_merged_checkpoint(moe_tactic: str) -> None:
+    """A refit of one expert keeps the other experts, also those of a layer that it omits."""
+    skip_unless_moe_tactic_runs_here(moe_tactic)
+    config = _qwen3_config(True)
+    config.num_hidden_layers = 2
+    checkpoint = _qwen3_checkpoint(config, "nvfp4")
+    update = {
+        name: tensor
+        for name, tensor in _qwen3_checkpoint(config, "nvfp4", seed=1).items()
+        if ".layers.0.mlp.experts.1." in name
+    }
+    assert update
+
+    reference, mapper = _make_model(config, "nvfp4", moe_tactic)
+    refit(reference, mapper, [{**checkpoint, **update}])
+    expected = model_state(reference)
+    del reference, mapper
+
+    model, mapper = _make_model(config, "nvfp4", moe_tactic)
+    refit(model, mapper, [checkpoint])
+    refit(model, mapper, [update])
+    assert_same_state(model, expected, "partial refit")
+
+
 # ---------------------------------------------------------------------------------------------
 # Qwen3.5
 # ---------------------------------------------------------------------------------------------

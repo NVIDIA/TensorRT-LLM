@@ -609,6 +609,18 @@ the native operator is unavailable or declines the call. The engine requires
 a build that supports its GPU. CUDA Graph replay keeps the path selected at
 capture time.
 
+On SM103, the following paths run automatically for eligible draft steps.
+
+- For single-token queries with 64 heads and 128-token pages, K64 attention runs
+  above half the available SM count in requests per rank. If compilation fails,
+  that grid size and PDL mode use ordinary attention for the rest of the process.
+- Strict acceptance and generation preparation use multiple CTAs from 64
+  requests for draft lengths 1 and 3.
+- The BF16 add-base argmax head uses a wider tile from 256 rows.
+- With attention DP, eligible local MoE post updates fold into the next stage
+  at 64–1,023 rows or into the final head at 64–1,536 rows. Only a split
+  stage entry can consume unreduced local expert rows.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0

@@ -18,9 +18,9 @@ l0_h100:
   tests:
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
   - unittest/llmapi/test_memory_profiling.py::test_multimodal_encoder_profile_survives_release_resume
-  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip
-  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_public_activation_ids
-  - unittest/_torch/moe/test_moe_impl.py::test_cutlass_fp8_block_scales_skewed_routing
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_cutlass_moe_routing_round_trip
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_cutlass_moe_public_activation_ids
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_cutlass_fp8_block_scales_skewed_routing
   # Covers the GPU cases of tests/unittest/_torch/attention/ on H100; its cpu_only cases
   # run on CPU (l0_cpu). kernels/ has no entry of its own on any list, so this entry is
   # what runs it here. multi_gpu/ is excluded; distributed cases run on Blackwell
@@ -72,7 +72,7 @@ l0_h100:
   - unittest/_torch/moe/impls/test_trtllm_triton_fp8_act_grouped_gemm.py
   # ------------- MoE: test_moe_impl (by impl) ---------------
   # Any CUDA GPU: MegaMoE CuteDSL's input staging captured in a CUDA graph.
-  - unittest/_torch/moe/test_moe_impl.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_megamoe_staging_cuda_graph_replay_resets_rows_an_eager_launch_wrote
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
@@ -99,7 +99,7 @@ l0_h100:
   # Compile the portable Winograd transforms on Hopper before merge.
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py -k "test_spatial_winograd_transforms"
   - unittest/_torch/kernels/parallel_hw_agnostic
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py --ignore=unittest/_torch/moe/kernels/serial/decode
   - unittest/_torch/kernels/serial
   # Only key models in H100: llama
   - unittest/_torch/modeling/test_modeling_llama.py
@@ -112,7 +112,6 @@ l0_h100:
   # Register the full EXAONE suite on Hopper to include the SM90-only
   # chunked-prefill and KV-cache-reuse scenarios.
   - unittest/_torch/modeling/test_modeling_exaone4_5.py
-  - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py::TestQwen3_5VL::test_all
   - unittest/disaggregated/test_agent_multi_backends.py
   - unittest/disaggregated/test_extractor.py
   - unittest/disaggregated/test_kv_transfer.py
@@ -124,7 +123,7 @@ l0_h100:
   - unittest/disaggregated/test_cache_transceiver_precheck_e2e.py
   # One -k entry runs the single-GPU KV cache event cases in one inner pytest session.
   # The cases share one MPI worker, and CBTS tracks each listed name.
-  - unittest/llmapi/test_llm_kv_cache_events.py -k "test_kv_cache_event_data_serialization or test_mm_keys_in_stored_events or test_cache_salt_in_stored_events or test_non_ascii_cache_salt_in_stored_events or test_expected_kv_cache_events or test_expected_v2_kv_cache_events or test_kv_cache_event_async_api or test_llm_kv_events_api"
+  - unittest/llmapi/test_llm_kv_cache_events.py -k "test_mm_keys_in_stored_events or test_cache_salt_in_stored_events or test_non_ascii_cache_salt_in_stored_events or test_expected_kv_cache_events or test_expected_v2_kv_cache_events or test_kv_cache_event_async_api or test_llm_kv_events_api"
   - unittest/llmapi/test_return_routed_experts.py
   - unittest/llmapi/test_lm_head_dtype.py
   - unittest/scaffolding
@@ -166,8 +165,6 @@ l0_h100:
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_feature_combinations[bf16-kv-v2-decoder-graphs-on-greedy]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[bf16-kv-v2-decoder-graphs-on-beam2]
   - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v2]
-  - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v1-python-scheduler]
-  - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v1-cpp-scheduler]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[token-limit]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[request-limit]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_concurrent_requests_encoder_step_limits[within-limits]
@@ -251,6 +248,23 @@ l0_h100:
       backend: pytorch
       orchestrator: mpi
   tests:
+  - unittest/_torch/attention/test_attention_backends.py::test_attention_backend -m post_merge -k "phi3_mha_hd96 and v1"
+  - unittest/_torch/attention/test_attention_mla.py::test_attention_mla -m post_merge -k "v1_kv_cache"
+  # Start UCX in a separate process from NIXL.
+  - unittest/others/test_kv_cache_transceiver.py -k "test_kv_cache_transceiver_single_process and NIXL and mha and ctx_fp16_gen_fp16"
+  - unittest/others/test_kv_cache_transceiver.py -k "test_kv_cache_transceiver_single_process and UCX and mha and ctx_fp16_gen_fp16"
+  - unittest/_torch/modeling/test_modeling_qwen3_5_vl.py::TestQwen3_5VL::test_all
+  - unittest/_torch/multimodal/test_mm_encoder_standalone.py -m post_merge
+  - unittest/_torch/modeling/test_modeling_deepseekv3.py -m post_merge
+  - unittest/_torch/modeling/test_modeling_kimi_k25.py -m post_merge
+  - unittest/disaggregated/test_extractor.py -m post_merge
+  - unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization
+  - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v1-python-scheduler]
+  - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v1-cpp-scheduler]
+  - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_input_above_max_num_tokens_fails_alone[kv-v1-python-scheduler]
+  - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_input_above_max_num_tokens_fails_alone[kv-v1-cpp-scheduler]
+  - llmapi/test_llm_api_pytorch_t5.py::test_t5_v2_decode_beyond_encoder_length[False]
+  - llmapi/test_llm_api_pytorch_t5.py::test_t5_v2_decode_beyond_encoder_length[True]
   # ------------- PyTorch tests ---------------
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py::test_triton_mxfp4_matches_kernel_layouts[hopper-w8-cuda]
   # Qwen3.5-35B-A3B MoE watermarking (68 GB checkpoint); the 4B dense variant runs pre-merge.
@@ -367,7 +381,7 @@ l0_h100:
   - accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3VL::test_auto_dtype[forced_chunked_prefill]
   - accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8]
   # ---- moved to post-merge (MoE CI optimization) ----
-  - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
+  - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.)"
   # SM90 runs of the SM-agnostic MoE checks that pre-merge runs on B200 (l0_b200).
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py

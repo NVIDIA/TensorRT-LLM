@@ -87,15 +87,21 @@ from ModelCores of other families that have similar parts.
 trtllm-modeling-v2 intake e2e --task "$TASK"
 ```
 
-This writes `test_e2e.py` and `e2e_cases.yaml` into
+If at least one check uses the `datasets` runner, this writes `test_e2e.py` and `e2e_cases.yaml` into
 `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`. Do not edit them by hand.
 Run the command again after each change to the task.
+
+With only existing pytest nodes (`verification.<feature>.e2e.pytest`), it writes neither file.
 
 ### 4. Test on GPUs before you commit
 
 `accept` measures only committed code, and a full benchmark can take an hour or more. Use `gate`
 to find problems early. It runs one check of the task on the checkout as it is, with the same
-environment and launch settings as `accept`:
+environment and launch settings as `accept`.
+
+If `e2e` specifies `pytest`, `--datasets generate` still runs the configured nodes in full.
+For pytest, omit `--datasets` and keep `--tree "$REPO"`. Use this shortcut only for a generated
+case that includes `generate`:
 
 ```bash
 trtllm-modeling-v2 gate e2e --task "$TASK" --unit core --member tp1 \
@@ -115,8 +121,8 @@ Repeat until the checks that you need pass. A `gate` result is for debugging onl
 
 ### 5. Commit and accept
 
-Add the cases to a test list in `tests/integration/test_lists/test-db/`, by case ID
-(`.../test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`). Commit the code, the tests and the
+Add generated cases to a test list in `tests/integration/test_lists/test-db/`, by case ID
+(`.../test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`). Commit the code, the tests and any
 generated files with `git commit -s`. Then run `accept` on the clean checkout:
 
 ```bash

@@ -23,11 +23,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import tensorrt_llm._torch.modeling_v2 as _modeling_v2
+import pytest
 
-# The package, not this file: the tree under audit lives under tensorrt_llm/
-# while this test lives under tests/.
-_ROOT = Path(_modeling_v2.__file__).resolve().parent
+pytestmark = pytest.mark.cpu_only
+
+_ROOT = Path(__file__).resolve().parents[4] / "tensorrt_llm/_torch/modeling_v2"
 
 # Each pattern, and what to say instead of it.
 _STALE_CLAIM_PATTERNS = (
@@ -67,6 +67,7 @@ def _package_files():
 
 def test_no_file_pins_a_version_or_a_date():
     """Report every stale claim at once, with the line and what to write instead."""
+    assert (_ROOT / "__init__.py").is_file(), f"Missing Modeling V2 source tree: {_ROOT}"
     offences = []
     for path in _package_files():
         text = path.read_text(encoding="utf-8", errors="ignore")
