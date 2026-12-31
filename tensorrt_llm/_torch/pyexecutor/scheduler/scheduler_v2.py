@@ -2962,12 +2962,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         Keeps the cached answer within the current Phase-2 pass across skipped fresh first
         chunks and consecutive failed fresh first-chunk prepares; cleared when the pressure
         latch drops, on any other scheduling attempt, on ``RemoteMemError``, and at pass
-        boundaries.
+        boundaries. A target pool above the limit is read again after its deferred closes run.
         """
         cached = self._phase2_gpu_can_resume
         if cached is not None:
             return cached
         can_resume = bool(self.kv_cache_manager.can_resume_fresh_cache())
+        if not can_resume and self.kv_cache_manager.flush_deferred_closes():
+            # Deferred closes still hold pages; running them now is never earlier than the
+            # immediate close they replace, as in _try_schedule_generation.
+            can_resume = bool(self.kv_cache_manager.can_resume_fresh_cache())
         draft_mgr = self.draft_kv_cache_manager
         if can_resume and draft_mgr is not None and draft_mgr is not self.kv_cache_manager:
             can_resume = bool(draft_mgr.can_resume_fresh_cache())
