@@ -5409,10 +5409,10 @@ void StorageManager::waitForPageIo(Page& page)
     else
     {
         // Mark and detach this page immediately so callers observe ioFailed while sibling batch tickets still run.
+        recordFailedDiskTicket(page.diskIoTicket);
+        detachFailedPage(page.sharedFromThis());
         auto const failedTicket = std::move(page.diskIoTicket);
         page.diskBackgroundWrite.reset();
-        recordFailedDiskTicket(failedTicket);
-        detachFailedPage(page.sharedFromThis());
         reapDiskIo();
     }
 }
@@ -5553,12 +5553,12 @@ void StorageManager::reapDiskIo()
             ++numFailedPages;
             if (auto page = record.pages[i].lock())
             {
+                detachFailedPage(page);
                 if (page->diskIoTicket == record.pageTickets[i])
                 {
                     page->diskIoTicket.reset();
                     page->diskBackgroundWrite.reset();
                 }
-                detachFailedPage(page);
             }
         }
         int const err = failed.front()->error();
