@@ -82,9 +82,10 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     ScheduledRequests,
     SchedulerOutput,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason, RequestType
+from tensorrt_llm.bindings.executor import FinishReason, Request, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.base_worker import BaseWorker
@@ -715,6 +716,114 @@ def test_pp_loop_retires_sole_cancelled_parked_context_request_without_new_arriv
         stage.sampler.release_request.assert_called_once_with(request)
         stage.resource_manager.free_resources.assert_called_once_with(request)
         stage._release_multimodal_resources.assert_called_once_with(request)
+
+
+def test_adp_pp_pending_termination_keeps_idle_decision_consistent_across_tp_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attention-DP lanes agree on the idle path while one lane awaits PP termination.
+
+    Args:
+        monkeypatch: Fixture isolating environment and queue reads.
+    """
+    group = FakeDistGroup(world_size=2, tp_size=2, timeout_s=0.8)
+    engines: list[PyExecutor] = []
+    for rank in range(2):
+        engine = _make_executor(monkeypatch)
+        engine.dist = group.rank(rank)
+        engine.dist.cp_rank = 0
+        engine.dist.cp_config = {}
+        engine.dist.has_cp_helix = False
+        engine.enable_attention_dp = True
+        engine.is_benchmark_disagg = False
+        engine.is_warmup = False
+        engine._kv_connector_deadlines = {}
+        engine._disable_mpi = True
+        engine.control_requests = []
+        engine.request_accumulated = []
+        engine._kv_load_tracker = SimpleNamespace(enabled=False, begin_step=Mock(return_value=None))
+        engine._kv_cache_capacity = 0
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.num_fetch_requests = 0
+        engine.num_fetch_requests_cur_rank = 0
+        engine._enable_non_overlap_adp_forward_intent = False
+        engine._update_adp_dummy_role = Mock()
+        engine.should_exclude_last_generation_logits = False
+        engine.track_unique_tokens = False
+        engine._postlaunch_build = False
+        engine._postlaunch_items = []
+        engine._num_embeddings = 1234
+        engine.max_num_active_requests = 1
+        engine._get_request_admission_capacity = lambda: 2
+        engine._is_kv_manager_v2 = False
+        engine.hang_detector = MagicMock()
+        engine.executor_request_queue = ExecutorRequestQueue(
+            dist=engine.dist,
+            max_batch_size=8,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=1000.0,
+        )
+        engine.request_broadcaster = RequestBroadcaster(
+            dist=engine.dist, hang_detector=engine.hang_detector
+        )
+        engine._disagg_pp_termination_handler = DisaggPPTerminationHandler(
+            engine.dist, engine._on_disagg_pp_termination
+        )
+        engines.append(engine)
+
+    # Only ADP lane 1 holds a retiring request; lane 0's dummy bypassed the PP handler.
+    retiring_request = _request(1, context=True)
+    handler_lane1 = engines[1]._disagg_pp_termination_handler
+    assert isinstance(handler_lane1, DisaggPPTerminationHandler)
+    handler_lane1.terminate(retiring_request)
+
+    raw_queue = engines[0].executor_request_queue.request_queue
+    original_get = raw_queue.get
+    get_blocks: list[bool] = []
+
+    def record_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
+        get_blocks.append(block)
+        if block:
+            raise queue.Empty
+        return original_get(block=False, timeout=timeout)
+
+    monkeypatch.setattr(raw_queue, "get", record_get)
+
+    # Both lanes must skip the idle tp_allreduce and perform a non-blocking fetch.
+    assert group.run(
+        lambda rank: engines[rank]._fetch_new_requests(engines[rank].waiting_queue, [])
+    ) == [[], []]
+    assert get_blocks == [False]
+
+    # Retiring PP requests must not consume an admission slot (capacity = 1 per lane = 2 total).
+    for req_id in (10, 11):
+        raw_queue.put_nowait(
+            RequestQueueItem(
+                req_id,
+                Request([1, 2, 3, 4], 4, type=RequestType.REQUEST_TYPE_CONTEXT_ONLY),
+            )
+        )
+    admitted = group.run(
+        lambda rank: engines[rank]._fetch_new_requests(engines[rank].waiting_queue, [])
+    )
+    assert [len(reqs) for reqs in admitted] == [1, 1]
+
+    for engine in engines:
+        engine.is_shutdown = True
+    assert [engine.should_stop_processing for engine in engines] == [False, False]
+
+    # Once PP termination completes, both lanes agree on the idle path and shutdown readiness.
+    handler_lane1._pending_termination.clear()
+    for engine in engines:
+        engine.is_shutdown = False
+    assert group.run(
+        lambda rank: engines[rank]._fetch_new_requests(engines[rank].waiting_queue, [])
+    ) == [[], []]
+    assert get_blocks[-1] is True
+
+    for engine in engines:
+        engine.is_shutdown = True
+    assert [engine.should_stop_processing for engine in engines] == [True, True]
 
 
 def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> None:

@@ -1189,6 +1189,7 @@ class PyExecutor:
     _stage_timing = False
     should_exclude_last_generation_logits = False
     _disagg_pp_termination_handler: Optional[DisaggPPTerminationHandler] = None
+    _pp_termination_has_pending = False
     # Set on a rank that reports completions while requests its first-token
     # check finished, which run no batch, wait for an iteration-stats record.
     _has_close_outs_pending_iter_stats = False
@@ -4972,11 +4973,19 @@ class PyExecutor:
             not self._has_pending_context_retirement() and \
             not self._has_pending_pp_termination()
 
-    def _has_pending_pp_termination(self) -> bool:
-        """Return whether this stage holds a request awaiting PP termination."""
+    def _local_pending_pp_terminations(self) -> int:
+        """Return how many requests on this rank await PP termination."""
         handler = getattr(self, "_disagg_pp_termination_handler", None)
-        return (isinstance(handler, DisaggPPTerminationHandler)
-                and handler.has_pending_terminations)
+        return (handler.num_pending_terminations if isinstance(
+            handler, DisaggPPTerminationHandler) else 0)
+
+    def _has_pending_pp_termination(self) -> bool:
+        """Return a TP-group-consistent flag for pending PP terminations."""
+        if getattr(self,
+                   "enable_attention_dp", False) and PyExecutor._dist_size(
+                       getattr(self, "dist", None), "tp_size") > 1:
+            return getattr(self, "_pp_termination_has_pending", False)
+        return PyExecutor._local_pending_pp_terminations(self) > 0
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -12863,7 +12872,8 @@ class PyExecutor:
                     if remote_tail_adp else None,
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
-                    iter_stats_enabled=self.enable_iter_perf_stats)
+                    iter_stats_enabled=self.enable_iter_perf_stats,
+                    num_pp_terminations=self._local_pending_pp_terminations())
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -12875,6 +12885,10 @@ class PyExecutor:
                     for state in all_rank_states)
             self._kv_connector_has_pending = any(s.num_connector_transfers
                                                  for s in all_rank_states)
+            self._pp_termination_has_pending = (isinstance(
+                getattr(self, "_disagg_pp_termination_handler", None),
+                DisaggPPTerminationHandler) and any(s.num_retiring_requests
+                                                    for s in all_rank_states))
             # Reuse the routing exchange to skip deadline/control voting when
             # the fleet has no transfers. New work is checked by start_batch;
             # async saves enter this snapshot on the following iteration.
@@ -12904,11 +12918,9 @@ class PyExecutor:
                     (s.num_pending_new_requests
                      for s in all_rank_states if s.rank == 0), None)
         else:
-            pp_handler = getattr(self, "_disagg_pp_termination_handler", None)
-            pp_terminating = (pp_handler.num_pending_terminations if isinstance(
-                pp_handler, DisaggPPTerminationHandler) else 0)
             total_num_active_requests = len(active_requests)
-            total_num_live_requests = total_num_active_requests + pp_terminating
+            total_num_live_requests = (total_num_active_requests +
+                                       self._local_pending_pp_terminations())
             if self.adp_router.exclude_retiring_requests:
                 # Retiring requests hold a seat from the overlap headroom, not
                 # one that admission hands out (see
