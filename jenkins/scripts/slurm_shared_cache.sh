@@ -18,13 +18,14 @@
 # These hooks run in the read-only test container. Only sbatch can launch the writer.
 shared_cache_call() {
     [[ -n "${TRTLLM_CACHE_APPS:-}" && "${DISABLE_SHARED_CACHE:-0}" != 1 ]] || return 0
-    local entry name dir adapter
+    local entry name dir adapter ready tmp request result
     for entry in $TRTLLM_CACHE_APPS; do
         name=${entry%%:*}
         [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || continue
         dir="/tmp/trtllm_shared/$name/data"
         adapter="$llmSrcNode/jenkins/scripts/shared_cache_adapters/$name"
-        if [[ "$1" != load && ! -f "$dir/.loaded.json" ]]; then
+        ready="${dir%/*}/.ready-${SLURM_JOB_ID}"
+        if [[ "$1" != load && ! -f "$ready" ]]; then
             continue
         fi
         if [[ "$1" == export ]]; then
@@ -33,8 +34,29 @@ shared_cache_call() {
             fi
             continue
         fi
-        TRTLLM_CACHE_POLICY="${entry#*:}" timeout -k 5s "$2" python3 -I "$adapter.py" "$1" ||
-            echo "[shared_cache] $name $1 failed or timed out. Continue without the result."
+        tmp=$(mktemp -d) || continue
+        request="$tmp/request.json"
+        result="$tmp/result.json"
+        if printf '%s' "${entry#*:}" | base64 -d > "$request"; then
+            if timeout -k 5s "$2" python3 -I "$adapter.py" "$1" --request "$request" --result "$result"; then
+                # A cold miss still prepares a local directory for newly compiled files.
+                if [[ "$1" == load && -d "$dir" && -s "$result" ]] &&
+                    python3 -IS -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["status"] not in ("ok", "miss"))' "$result"; then
+                    touch "$ready" || echo "[shared_cache] Cannot activate $name."
+                fi
+            else
+                echo "[shared_cache] $name $1 failed or timed out. Continue without the result."
+            fi
+            if [[ -s "$result" && -n "${jobWorkspace:-}" ]]; then
+                gzip -c "$result" > "$jobWorkspace/cache_${1}_${SLURM_JOB_ID}_${SLURM_NODEID:-0}_$name.json.gz" ||
+                    echo "[shared_cache] Cannot save $name $1 report."
+            else
+                echo "[shared_cache] Missing $name $1 report."
+            fi
+        else
+            echo "[shared_cache] Invalid $name policy."
+        fi
+        rm -rf -- "$tmp" || echo "[shared_cache] Cannot remove temporary files."
     done
 }
 

@@ -2429,6 +2429,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
     Utils.exec(pipeline, script: "env | sort && pwd && ls -alh")
 
+    boolean collectCacheReports = false
+    String cacheReports = "shared-cache/${jobUID}"
+
     // Captured so the finally can suppress this attempt's junit when the failure is
     // a retryable infra failure (a retry follows) -- otherwise a stage that fails
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
@@ -2728,6 +2731,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def sharedCache = (retryContext?.attempt ?: 1) == 1 ?
                     getSharedCacheLaunch(cluster, partition.clusterName, stageName, llmSrcLocal,
                         gpuCount > 0 ? 'gpu' : 'cpu', !disaggMultiNodeMode && !modelExpress, aggMultiNodeMode) : null
+                collectCacheReports = sharedCache != null
                 if (sharedCache) {
                     mounts += sharedCache.mounts
                 }
@@ -3497,6 +3501,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
+                def fetchCacheReports = collectCacheReports ?
+                    "mkdir -p '${cacheReports}' && timeout 30 " + scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/cache_*.json.gz", "${cacheReports}/") : ":"
                 def scpPhaseTimelineCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/phase_timeline.jsonl", "${stageName}/")
                 def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
@@ -3567,6 +3573,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml
                             ${scpCollectionCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no collection logs to fetch"
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
+                            ${fetchCacheReports} || echo "[shared_cache] No reports for ${stageName}"
                             ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
                             ${sshRefreshCacheCmd}
                             rm -f '${finalXmlMarker}'
@@ -3730,6 +3737,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // failure classifies as UserFailure -> not suppressed -> reported.
             boolean suppressTestReporting = (caughtStageError != null && retryContext != null) &&
                 retryContextAllowsRetry(pipeline, retryContext, caughtStageError, false)
+            if (collectCacheReports) {
+                try {
+                    archiveArtifacts(artifacts: "${cacheReports}/cache_*.json.gz", allowEmptyArchive: true, followSymlinks: false)
+                } catch (InterruptedException e) {
+                    throw e
+                } catch (Exception e) {
+                    echo "[shared_cache] Cannot archive ${stageName} reports: ${e.message}"
+                }
+            }
             uploadPhaseTimeline(llmSrcLocal, "${WORKSPACE}/${stageName}/phase_timeline.jsonl", stageName, "sbatch", postTag, [
                 "PHASE_TIMELINE_CLUSTER=${partition.clusterName ?: ''}",
                 "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",

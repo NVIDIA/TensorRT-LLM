@@ -119,15 +119,23 @@ set -euo pipefail
 source "$1/slurm_shared_cache.sh"
 jobWorkspace=$2
 SLURM_JOB_ID=123
-TRTLLM_CACHE_APPS=" assets:other kernel_cache:test"
+TRTLLM_CACHE_APPS=" assets:b3RoZXI= kernel_cache:dGVzdA=="
 TRTLLM_CACHE_WRITEBACK=123_0
 llmSrcNode=$1/../..
 # A failed adapter should not suppress the next app's load.
-timeout() { echo "$TRTLLM_CACHE_POLICY" >> "$jobWorkspace/policies"; [[ $TRTLLM_CACHE_POLICY != other ]]; }
+timeout() {
+    [[ $8 == --request && ${10} == --result ]]
+    local value
+    value=$(cat "$9")
+    echo "$value" >> "$jobWorkspace/policies"
+    [[ $value != other ]] || return 1
+    echo '{"status":"miss"}' > "${11}"
+}
 SLURM_LOCALID=1 shared_cache_load
 test ! -e "$jobWorkspace/policies"
 SLURM_LOCALID=0 shared_cache_load
 test "$(cat "$jobWorkspace/policies")" = $'other\ntest'
+gzip -t "$jobWorkspace/cache_load_123_0_kernel_cache.json.gz"
 shared_cache_init
 SLURM_PROCID=0 shared_cache_finish 0
 SLURM_PROCID=1 shared_cache_finish 1

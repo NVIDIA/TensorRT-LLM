@@ -17,18 +17,20 @@
 
 Run `python3 -I host_writer.py OUTPUT.pyz DESTINATION [RUNTIME.py]` in the image.
 Use a reviewed kernel_cache.py from the matching TRT-LLM revision.
-Install the bundle as /opt/trtllm-ci/cache-writers/<image>.sqsh.pyz on each node.
-Only root can update the bundle and its parent directories.
+Install under /opt/trtllm-ci/cache-writers/kernel_cache/<image>.sqsh.pyz as root,
+or pin the shared bundle digest in the Jenkins library. See docs/shared-cache.md.
 """
 
 import base64
 import ctypes
+import gzip
 import json
 import os
 import re
 import stat
 import sys
 import sysconfig
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -104,7 +106,7 @@ def confine(local, root):
     os.close(fd)
 
 
-def store(root, policy):
+def store(root, policy, workspace):
     import adapter
     import runtime
 
@@ -146,6 +148,14 @@ def store(root, policy):
     versions.update(architecture=runtime._gpu_architecture(gpu[0]), driver=gpu[1])
     if not versions["architecture"]:
         raise ValueError("Unknown GPU architecture")
+    # Open only a new file before restricting filesystem access to the handoff and cache.
+    report = None
+    try:
+        report = tempfile.NamedTemporaryFile(
+            dir=workspace, prefix=f"cache_store_{job}_{node}_", suffix=".json.gz", delete=False
+        )
+    except OSError as error:
+        print(f"[shared_cache] Cannot create store report: {error}", file=sys.stderr)
     confine(handoff, root)
     local = handoff / "data"
     for path in local.rglob("*"):
@@ -157,13 +167,35 @@ def store(root, policy):
     result = adapter.inspect_local(
         root, local, app, runtime, adapter.writer_identity(request), profile=profile
     )
+    elapsed = round(1000 * (time.monotonic() - start))
+    if report:
+        event = dict(
+            operation="store",
+            status="ok" if any(v.get("published") for v in result.values()) else "skip",
+            cluster=request["cluster"],
+            app=app["name"],
+            version=app["version"],
+            job=request["job"],
+            build=request["build"],
+            stage=request["stage"],
+            slurm_job=job,
+            node=node,
+            attempt=attempt,
+            duration_ms=elapsed,
+            result=result,
+        )
+        try:
+            with report:
+                report.write(gzip.compress(json.dumps(event).encode()))
+        except OSError as error:
+            print(f"[shared_cache] Cannot write store report: {error}", file=sys.stderr)
     for entry in result.values():
         entry.pop("published_hashes", None)
     print(
         "[shared_cache] host store",
         json.dumps(result),
         "duration_ms",
-        round(1000 * (time.monotonic() - start)),
+        elapsed,
     )
 
 

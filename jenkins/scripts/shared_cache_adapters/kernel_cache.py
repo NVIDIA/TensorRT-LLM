@@ -517,16 +517,6 @@ def inspect_local(root, local, app, module, identity=None, *, profile=None):
         )
         if not identity:
             result[name].update(evidence="local_atime", used_hashes=[old[f] for f in used])
-            if os.environ.get("jobWorkspace"):
-                output = (
-                    Path(os.environ["jobWorkspace"])
-                    / f"cache_usage_{os.environ['SLURM_JOB_ID']}_{os.environ['SLURM_NODEID']}_{name}.json"
-                )
-                output.write_text(
-                    json.dumps(
-                        {"loaded": list(old.values()), "observed_reads": [old[f] for f in used]}
-                    )
-                )
             continue
         files = {}
         keys = {}
@@ -744,6 +734,8 @@ def main() -> None:
     status = "ok"
     reason = ""
 
+    request = {}
+
     def timeout(signum, frame):
         raise TimeoutError("Cache deadline exceeded")
 
@@ -776,7 +768,23 @@ def main() -> None:
         if args.result:
             with tempfile.TemporaryDirectory(dir=args.result.parent) as tmp:
                 pending = Path(tmp) / "result"
-                pending.write_text(json.dumps({**summary, **result}))
+                context = (
+                    {key: request.get(key) for key in ("cluster", "stage", "job", "build")}
+                    if isinstance(request, dict)
+                    else {}
+                )
+                app = request.get("app", {}) if isinstance(request, dict) else {}
+                if not isinstance(app, dict):
+                    app = {}
+                context.update(
+                    operation=operation,
+                    app=app.get("name"),
+                    version=app.get("version"),
+                    node=os.environ.get("SLURM_NODEID"),
+                    slurm_job=os.environ.get("SLURM_JOB_ID"),
+                    attempt=os.environ.get("SLURM_RESTART_COUNT", "0"),
+                )
+                pending.write_text(json.dumps({**context, **summary, **result}))
                 pending.replace(args.result)
     result.pop("loaded_caches", None)
     for data in result.values():
