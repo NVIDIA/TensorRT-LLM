@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -15,8 +17,15 @@ from tensorrt_llm.mapping import Mapping, MpiTopology
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ....catalog.comm.token_sharded_projection import (
+    token_sharded_fp8_gather_gemm,
+    token_sharded_fp8_gemm_reduce_scatter,
+)
 from .linear_strategies import H3LinearStrategy, build_linear_strategy
 from .projection_weights import load_projection
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
 
 
 class TensorParallelSubgroup(MpiTopology):
@@ -158,6 +167,7 @@ class Linear(nn.Module):
         # Set by the loader when the checkpoint carries a calibrated NVFP4 activation scale.
         self.has_static_input_scale = False
         self._strategy: H3LinearStrategy = build_linear_strategy(self)
+        self._token_tp: TokenShardedTP | None = None
         self._weights_created = False
         self._weights_transformed = False
         if not skip_create_weights_in_init:
@@ -240,15 +250,96 @@ class Linear(nn.Module):
         if self._weights_transformed:
             return
         self._strategy.post_load_weights(self)
+        if self._token_tp is not None and self._ce_fp8_eligible:
+            weight, scale = self.weight, self.weight_scale
+            n, k = weight.shape
+            scale_cols = (k // 128 + 3) // 4
+            if (
+                weight.dtype != torch.float8_e4m3fn
+                or not weight.is_contiguous()
+                or scale.dtype != torch.int32
+                or tuple(scale.shape) != (n, scale_cols)
+                or scale.stride() != (1, (n + 3) // 4 * 4)
+            ):
+                raise ValueError("H3 token-sharded CE needs packed SM100 FP8 projection weights.")
         self._weights_transformed = True
+
+    @property
+    def _ce_fp8_eligible(self) -> bool:
+        return (
+            self.has_fp8_block_scales
+            and self.packed_sm100
+            and self.dtype == torch.bfloat16
+            and self.in_features > 0
+            and self.in_features % 128 == 0
+        )
+
+    def set_token_tp(self, tp: TokenShardedTP) -> None:
+        """Use the H3-owned token layout around this projection's existing GEMM strategy."""
+        if self.tp_mode not in ("column", "row") or self.tp_size != tp.tp_size:
+            raise ValueError("H3 token-sharded TP requires a projection in the same TP group.")
+        self._token_tp = tp
+        if self.tp_mode == "row":
+            self.all_reduce = None
+        if self._ce_fp8_eligible:
+            if self.tp_mode == "column":
+                tp.note_fp8_gather_operands(self.in_features)
+            else:
+                tp.note_fp8_row_operands(self.in_features, self.out_features)
 
     def output_allocation(self) -> tuple[int, list[int] | None]:
         if self.all_reduce is not None:
             return self.all_reduce.output_allocation()
         return int(BufferKind.DEFAULT), None
 
+    @property
+    def fp8_low_m_limit(self) -> int:
+        return getattr(self._strategy, "fp8_low_m_limit", 0)
+
+    def can_use_ce_reduce_scatter(self, x: torch.Tensor) -> bool:
+        """Check the activation dtype and row count before choosing the SwiGLU output format."""
+        tp = self._token_tp
+        return tp is not None and token_sharded_fp8_gemm_reduce_scatter.can_use(
+            tp,
+            x,
+            eligible=self._ce_fp8_eligible,
+            low_m_limit=self.fp8_low_m_limit,
+        )
+
     def forward(self, x: torch.Tensor | tuple) -> torch.Tensor:
+        tp = self._token_tp
+        if tp is not None and self.tp_mode == "column":
+            if not isinstance(x, torch.Tensor):
+                raise TypeError("H3 token-sharded column projections require tensor inputs.")
+            plan = tp.plan
+            if x.ndim not in (2, 3):
+                raise ValueError("H3 token-sharded projections require 2D or 3D activations.")
+            output_rows = (plan.seq_len,) if x.ndim == 2 else (plan.batch_size, plan.seq_len)
+            if token_sharded_fp8_gather_gemm.can_use(
+                tp,
+                x,
+                eligible=self._ce_fp8_eligible,
+                low_m_limit=self.fp8_low_m_limit,
+            ):
+                y = token_sharded_fp8_gather_gemm(tp, x, self.weight, self.weight_scale, self.bias)
+                return y.view(*output_rows, -1)
+            gathered = tp.all_gather(x.reshape(plan.local_rows, -1))
+            x = gathered.view(*output_rows, -1)
         bias = self.bias if self.tp_mode != "row" or self.tp_rank == 0 else None
+        if tp is not None and self.tp_mode == "row":
+            plan = tp.plan
+            local_rows = (
+                (plan.batch_size, plan.local_rows)
+                if isinstance(x, torch.Tensor) and x.ndim == 3
+                else (plan.local_rows,)
+            )
+            if isinstance(x, torch.Tensor) and self.can_use_ce_reduce_scatter(x):
+                y = token_sharded_fp8_gemm_reduce_scatter(
+                    tp, x, self.weight, self.weight_scale, self.bias
+                )
+            else:
+                y = tp.reduce_scatter(self._strategy.forward(self, x, bias))
+            return y.view(*local_rows, -1)
         y = self._strategy.forward(self, x, bias)
         if self.all_reduce is not None:
             y = self.all_reduce(y)

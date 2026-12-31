@@ -653,12 +653,14 @@ class TokenShardedTP:
         # validated once at the first effective begin().
         self._ce_state: "CeGatherState | None" = None
         self._ce_consumers: list[nn.Module] = []
+        self._v2_ce_gather_ks: list[int] = []
         self._ce_validated: bool = False
         # Copy-engine reduce-scatter: the same lifecycle over its own state
         # (token_sharded_ce_reduce_scatter.CeReduceScatterState, own pool) and the row
         # projections the adapters noted.
         self._rs_state: "CeReduceScatterState | None" = None
         self._rs_consumers: list[nn.Module] = []
+        self._v2_ce_row_shapes: list[tuple[int, int]] = []
         self._rs_validated: bool = False
 
     @classmethod
@@ -741,6 +743,10 @@ class TokenShardedTP:
                 f"TokenShardedTP: TP ranks disagree on the token layout {layout}; all "
                 "ranks of a TP group must run the transformer on identically shaped inputs."
             )
+
+    def check_shape_agreement(self, batch_size: int, seq_len: int) -> None:
+        """Check the caller's unpadded logical shape before a model-specific plan rounds it."""
+        self._check_rank_agreement(batch_size, seq_len)
 
     @property
     def plan(self) -> TokenShardPlan:
@@ -1078,6 +1084,71 @@ class TokenShardedTP:
         if self._ce_state is not None:
             _note_gather_consumer(self._ce_state, consumer)
 
+    def note_fp8_gather_operands(self, k: int) -> None:
+        """Reserve the shared CE gather for a V2 projection with packed FP8 operands."""
+        if self.gather_mode != "nccl":
+            self._v2_ce_gather_ks.append(k)
+            if self._ce_state is not None:
+                self._ce_state.note_consumer(k)
+
+    def note_fp8_row_operands(self, k: int, n: int) -> None:
+        """Reserve the shared CE reduce-scatter for a V2 row projection."""
+        if self.reduce_scatter_mode != "nccl":
+            self._v2_ce_row_shapes.append((k, n))
+            if self._rs_state is not None:
+                self._rs_state.note_row_consumer(k, out_features=n)
+
+    def fp8_ce_gather_gemm(
+        self,
+        act: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Gather local BF16 rows with CE and multiply by packed FP8 weights."""
+        p = self.plan
+        fp8, scale = self._check_fp8(quantize_fp8_block(act), "fp8_ce_gather_gemm")
+        out = torch.ops.trtllm.token_sharded_fp8_ce_gather_gemm(
+            fp8,
+            scale,
+            weight,
+            weight_scale,
+            self.group_name,
+            p.tp_rank,
+            p.tp_size,
+            p.batch_size,
+            p.seq_len,
+            p.padded_seq_len,
+        )
+        return out + bias if bias is not None else out
+
+    def fp8_ce_gemm_reduce_scatter(
+        self,
+        act: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Multiply full BF16 rows and reduce-scatter the partials with CE."""
+        p = self.plan
+        padded = self.pad_row_input(act)
+        fp8, scale = self._check_fp8(
+            quantize_fp8_block(padded), "fp8_ce_gemm_reduce_scatter", rows=p.padded_rows
+        )
+        return torch.ops.trtllm.token_sharded_fp8_ce_gemm_reduce_scatter(
+            fp8,
+            scale,
+            weight,
+            weight_scale,
+            bias,
+            self.group_name,
+            p.tp_rank,
+            p.tp_size,
+            p.batch_size,
+            p.seq_len,
+            p.padded_seq_len,
+        )
+
     @property
     def effective_gather_mode(self) -> GatherMode:
         """``"copy_engine"`` once the probe at the first :meth:`begin` accepted it, else
@@ -1237,6 +1308,8 @@ class TokenShardedTP:
                 )
             for consumer in self._ce_consumers:
                 _note_gather_consumer(state, consumer)
+            for k in self._v2_ce_gather_ks:
+                state.note_consumer(k)
             self._ce_state = state
         return self._ce_state
 
@@ -1379,6 +1452,8 @@ class TokenShardedTP:
                 )
             for consumer in self._rs_consumers:
                 _note_row_consumer(state, consumer)
+            for k, n in self._v2_ce_row_shapes:
+                state.note_row_consumer(k, out_features=n)
             self._rs_state = state
         return self._rs_state
 

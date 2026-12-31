@@ -26,13 +26,14 @@ from PIL import Image
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
 from ..components.attention_adapters import PADDED_ATTENTION
-from ..components.linear import TensorParallelSubgroup
+from ..components.linear import Linear, TensorParallelSubgroup
 from ..components.text_encoder import encode_text_tokens
 from ..components.transformer import (
     MiniMaxH3Transformer3DModel,
@@ -54,6 +55,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
     _supports_seacache = True
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
+        self._token_tp: TokenShardedTP | None = None
         self.text_encoder_tp_size = int(
             getattr(getattr(pipeline_config, "parallel", None), "text_encoder_tp_size", 1)
         )
@@ -81,9 +83,11 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "tp_size * ulysses_size=world_size."
                 )
             assert vgm is not None
-            if vgm.ulysses_size > 1 and not takes_key_padding_mask(pipeline_config.attention):
+            if (
+                vgm.ulysses_size > 1 or getattr(pipeline_config.parallel, "token_sharded_tp", False)
+            ) and not takes_key_padding_mask(pipeline_config.attention):
                 raise NotImplementedError(
-                    f"MiniMax-H3 Ulysses requires {PADDED_ATTENTION}. Other attention "
+                    f"MiniMax-H3 sequence-sharded attention requires {PADDED_ATTENTION}. Other attention "
                     "configurations do not support the required packed-row padding mask."
                 )
         self._setup_text_encoder_group(world_size)
@@ -121,11 +125,69 @@ class MiniMaxH3Pipeline(H3PipelineBase):
 
     def _init_transformer(self) -> None:
         config = self.pipeline_config.primary_model_config
-        self.transformer = MiniMaxH3Transformer3DModel(
-            config,
-            attention_cls=trunk_attention_for(config),
-            attention_runtime=self.attention_runtime,
-        )
+        # BasePipeline may build another Transformer for per-step precision changes.
+        # Both variants must share the TP plan and the group's CE workspaces.
+        if config.parallel.token_sharded_tp and self._token_tp is None:
+            self._token_tp = TokenShardedTP.from_model_config(config)
+        try:
+            self.transformer = MiniMaxH3Transformer3DModel(
+                config,
+                attention_cls=trunk_attention_for(config),
+                attention_runtime=self.attention_runtime,
+                token_tp=self._token_tp,
+            )
+        except BaseException:
+            if self._token_tp is not None:
+                self._token_tp.close()
+            raise
+
+    def cleanup(self) -> None:
+        try:
+            super().cleanup()
+        finally:
+            if (tp := getattr(self, "_token_tp", None)) is not None:
+                tp.close()
+
+    def prepare_token_sharded_copy_engines(self) -> None:
+        """Resolve H3's CE eligibility after every precision variant has loaded weights."""
+        tp = self._token_tp
+        if tp is None:
+            return
+        for projection, attr in (("column", "gather_mode"), ("row", "reduce_scatter_mode")):
+            mode = getattr(tp, attr)
+            if mode == "nccl":
+                continue
+            # Uneven head shards can select different low-M kernels. Every rank must
+            # choose the same collective for each projection, for every input length.
+            cutoffs = tuple(
+                module.fp8_low_m_limit if module._ce_fp8_eligible else None
+                for _, model in self.transformer_quant_models()
+                for module in model.modules()
+                if isinstance(module, Linear)
+                and module.tp_mode == projection
+                and module._token_tp is tp
+            )
+            by_rank = [None] * tp.tp_size
+            dist.all_gather_object(by_rank, cutoffs, group=tp._control_group or tp.group)
+            if any(peer != cutoffs for peer in by_rank):
+                reason = (
+                    f"TP ranks disagree on {projection} projection eligibility or low-M cutoffs"
+                )
+            elif all(cutoff is None for cutoff in cutoffs):
+                reason = f"no eligible FP8 block-scale {projection} projection"
+            else:
+                continue
+            if mode == "copy_engine":
+                raise RuntimeError(f"tp_{attr}='copy_engine' cannot run: {reason}.")
+            setattr(tp, attr, "nccl")
+            if self.rank == 0:
+                logger.info(f"MiniMax-H3 token TP uses NCCL for {projection}: {reason}.")
+        if tp.reduce_scatter_mode == "copy_engine":
+            try:
+                tp._require_rs_backend(tp._ensure_rs_state())
+            except BaseException:
+                tp.close()
+                raise
 
     def load_transformer_weights(self, checkpoint_dir: str) -> dict:
         if self.workflow == "ref2va":

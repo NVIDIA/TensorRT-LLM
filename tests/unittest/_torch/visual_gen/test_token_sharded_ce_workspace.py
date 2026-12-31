@@ -307,6 +307,8 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     tp.reduce_scatter_mode = "copy_engine" if protocol == "reduce_scatter" else "nccl"
     tp._ce_state = state if protocol == "gather" else None
     tp._rs_state = state if protocol == "reduce_scatter" else None
+    tp._ce_consumers, tp._v2_ce_gather_ks = [], []
+    tp._rs_consumers, tp._v2_ce_row_shapes = [], []
     return tp, state
 
 

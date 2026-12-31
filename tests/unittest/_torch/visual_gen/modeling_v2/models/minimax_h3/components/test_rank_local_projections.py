@@ -198,6 +198,54 @@ def _mapping(size: int, rank: int) -> SimpleNamespace:
     )
 
 
+@pytest.mark.cpu_only
+def test_token_tp_sharder_keeps_padded_h3_attention_rows_and_mask() -> None:
+    """The CE plan and H3's packed metadata must agree on their padded row count."""
+    seq_len, tp_size, row_align = 130, 2, 64
+    for rank in range(tp_size):
+        begun = []
+        checked = []
+        tp = SimpleNamespace(
+            tp_size=tp_size,
+            tp_rank=rank,
+            group=object(),
+            row_align=row_align,
+            begin=lambda batch, rows: begun.append((batch, rows)),
+            check_shape_agreement=lambda batch, rows: checked.append((batch, rows)),
+        )
+        sharder = H3SequenceSharder(None, num_attention_heads=2, token_tp=tp)
+        sharder.begin(1, seq_len)
+        assert checked == [(1, seq_len)]
+        assert begun == [(1, 256)]
+        assert sharder.local_row_range(seq_len) == (rank * 128, (rank + 1) * 128)
+        hidden = torch.randn(1, seq_len, 4)
+        tags = torch.zeros(seq_len, dtype=torch.int32)
+        result = shard_dit_inputs(
+            hidden,
+            torch.zeros(seq_len, dtype=torch.int32),
+            torch.zeros(seq_len, dtype=torch.int32),
+            tags,
+            (torch.ones(seq_len, 4), torch.zeros(seq_len, 4)),
+            sharder,
+            H3PaddingDelivery.MASK,
+            False,
+        )
+        local, _, _, rotary, mask, _, padded_tags = result
+        assert local.shape == (1, 128, 4)
+        assert rotary[0].shape == rotary[1].shape == (256, 4)
+        assert mask.shape == (1, 256)
+        assert mask[0, :seq_len].all() and not mask[0, seq_len:].any()
+        assert padded_tags.shape == (256,)
+        sharder.begin(1, seq_len)
+        assert checked == [(1, seq_len)]
+        sharder.begin_request()
+        sharder.begin(1, seq_len)
+        assert checked == [(1, seq_len), (1, seq_len)]
+        with pytest.raises(NotImplementedError, match="batch_size=1"):
+            sharder.begin(2, seq_len)
+        assert checked[-1] == (2, seq_len)
+
+
 class _RankSharder(H3SequenceSharder):
     """One rank of the real sharder; the all-gather returns what the test collected."""
 

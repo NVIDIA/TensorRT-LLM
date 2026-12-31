@@ -46,6 +46,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pi
     MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
 from tensorrt_llm._torch.visual_gen.pipeline import _PipelineUlyssesCEContext
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -200,6 +201,7 @@ def _logic_h3_ulysses_and_parallel_vae(
     tp_size: int = 1,
     ulysses_size: int = 2,
     head_plan: str | None = None,
+    token_sharded: bool = False,
 ) -> None:
     assert world_size == tp_size * ulysses_size
     device = torch.device("cuda", rank)
@@ -231,7 +233,15 @@ def _logic_h3_ulysses_and_parallel_vae(
         ce_context = _PipelineUlyssesCEContext(device)
     runtime = H3AttentionRuntime()
     runtime.ulysses_ce_context = ce_context
-    candidate = MiniMaxH3Transformer3DModel(config, attention_runtime=runtime).to(device).eval()
+    token_tp = None
+    if token_sharded:
+        config.parallel = ParallelConfig(tp_size=tp_size, tp_layout="token_sharded")
+        token_tp = TokenShardedTP.from_model_config(config)
+    candidate = (
+        MiniMaxH3Transformer3DModel(config, attention_runtime=runtime, token_tp=token_tp)
+        .to(device)
+        .eval()
+    )
     assert "_ulysses_ce_context" not in config.attention_metadata_state
     if async_ulysses:
         candidate.load_state_dict(_split_fused_qkv(reference.state_dict(), candidate.state_dict()))
@@ -327,11 +337,17 @@ def _logic_h3_ulysses_and_parallel_vae(
                 ]
             else:
                 actual = candidate(**inputs)
+                if token_tp is not None:
+                    assert token_tp.plan.local_rows == 3  # five packed rows padded to six
     finally:
         if ce_context is not None:
             ce_context.close()
+        if token_tp is not None:
+            token_tp.close()
     torch.testing.assert_close(actual.sample, expected.sample, **tolerance)
     torch.testing.assert_close(actual.audio_sample, expected.audio_sample, **tolerance)
+    if token_sharded:
+        return  # The VAE does not use the transformer's TP layout.
     # Exercise the same VAE group and real gathers, including an idle tail rank
     # (3x3 tiles) and the fewer-tiles-than-ranks fallback.
     torch.manual_seed(43)
@@ -831,6 +847,19 @@ def test_h3_ulysses_head_groups(backend: str, run_h3_ranks: Callable[..., None])
             pytest.skip(reason)
         assert not reason, reason
     run_h3_ranks(2, _logic_h3_ulysses_head_groups, backend)
+
+
+def test_h3_token_sharded_tensor_parallel(run_h3_ranks) -> None:
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires two CUDA GPUs")
+    run_h3_ranks(
+        2,
+        _logic_h3_ulysses_and_parallel_vae,
+        "VANILLA",
+        tp_size=2,
+        ulysses_size=1,
+        token_sharded=True,
+    )
 
 
 @pytest.mark.parametrize("tp_size,ulysses_size", [(2, 1), (4, 1), (2, 2)])

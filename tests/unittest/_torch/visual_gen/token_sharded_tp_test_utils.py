@@ -78,7 +78,9 @@ def simulated_helper(
     ts._plans = {(plan.batch_size, plan.seq_len): plan}
     ts._plan = plan
     ts._ce_state, ts._ce_consumers, ts._ce_validated = None, [], False
+    ts._v2_ce_gather_ks = []
     ts._rs_state, ts._rs_consumers, ts._rs_validated = None, [], False
+    ts._v2_ce_row_shapes = []
     return ts
 
 

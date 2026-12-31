@@ -166,6 +166,7 @@ class MiniMaxH3Attention(nn.Module):
         )
         self.fuse_qkv_qk_epilogue = (
             not self.use_async_ulysses
+            and not model_config.parallel.token_sharded_tp
             and h3_qkv_qk_norm_rope.supports_module(
                 qkv_proj=self.qkv_proj,
                 norm_q=self.norm_q,
@@ -244,12 +245,18 @@ class MiniMaxH3Attention(nn.Module):
         for norm in (self.norm_q, self.norm_k):
             if norm.allreduce is not None or norm.use_gemma or norm.weight.dtype != torch.bfloat16:
                 return False
-        cos, sin = rotary_emb
         if (
             not hidden_states.is_cuda
             or hidden_states.dtype != torch.bfloat16
             or hidden_states.ndim != 3
-            or cos.shape != (hidden_states.shape[1], cos.shape[-1])
+        ):
+            return False
+        cos, sin = rotary_emb
+        tp = self.qkv_proj._token_tp
+        # QKV gathers the full padded sequence before the separate norm and RoPE kernel.
+        seq_len = tp.plan.seq_len if tp is not None else hidden_states.shape[1]
+        if (
+            cos.shape != (seq_len, cos.shape[-1])
             or sin.shape != cos.shape
             or cos.shape[-1] % 32
             or cos.shape[-1] > self.head_dim
@@ -375,6 +382,8 @@ class MiniMaxH3Attention(nn.Module):
             )
         else:
             query, key, value = self.get_qkv(hidden_states)
+            # A token-sharded column projection gathers the full padded sequence.
+            batch_size, sequence_length = query.shape[:2]
             query = query.view(
                 batch_size, sequence_length, self.local_num_attention_heads, self.head_dim
             )

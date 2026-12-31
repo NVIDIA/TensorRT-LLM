@@ -72,7 +72,11 @@ class GatedMLP(nn.Module):
 
     def _can_fuse_gate_up_swiglu_bf16(self, x):
         return h3_gate_up_swiglu.can_use(
-            enabled=self._fuse_gate_up_swiglu_static and self.fuse_bf16_gate_up_swiglu,
+            enabled=(
+                self._fuse_gate_up_swiglu_static
+                and self.fuse_bf16_gate_up_swiglu
+                and self.gate_up_proj._token_tp is None
+            ),
             weight=self.gate_up_proj.weight,
             x=x,
         )
@@ -86,9 +90,13 @@ class GatedMLP(nn.Module):
             self._sm_supports_swiglu_block_fp8
             and self.down_proj.has_fp8_block_scales
             and self.down_proj.packed_sm100
+            and not self.down_proj.can_use_ce_reduce_scatter(h)
         ):
             packed = swiglu_block_fp8(h.reshape(-1, h.shape[-1]))
             out = self.down_proj(packed)
-            return out.reshape(*h.shape[:-1], out.shape[-1])
+            return out.reshape(*x.shape[:-1], out.shape[-1])
         scale = self.down_proj.input_scale if self.down_proj.has_fp8_qdq else None
+        if self.down_proj._token_tp is not None:
+            activated = swiglu(h.reshape(-1, h.shape[-1]), scale)
+            return self.down_proj(activated).reshape(*x.shape[:-1], -1)
         return self.down_proj(swiglu(h, scale))

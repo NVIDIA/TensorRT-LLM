@@ -27,6 +27,9 @@ _VISUAL_GEN_SERVICES = {
     "models.modeling.BaseDiffusionModel",
     "output.CudaPhaseTimer",
     "output.PipelineOutput",
+    # Shared V1/V2 token TP transport and its workspace contract, owned by the H3 pipeline.
+    "parallel.token_sharded_ce_workspace.CeWorkspace",
+    "parallel.token_sharded_tp.TokenShardedTP",
     "parallel.ulysses_peer_write.UlyssesPeerWrite",
     "pipeline.BasePipeline",
     "pipeline._PipelineUlyssesCEContext",
@@ -110,6 +113,9 @@ _H3_PROVIDERS = {
     },
 }
 _CATALOG_PROVIDERS = {
+    "comm/token_sharded_projection.py": {
+        "tensorrt_llm.quantization.utils.fp8_utils.unpack_col_major_tma_aligned_packed_tensor",
+    },
     "attention/flash_attention_4.py": {
         f"{_TORCH}.cute_dsl_utils.FA_DISABLE_2CTA_ENV",
         f"{_TORCH}.cute_dsl_utils.fa4_import_with_2cta_off",

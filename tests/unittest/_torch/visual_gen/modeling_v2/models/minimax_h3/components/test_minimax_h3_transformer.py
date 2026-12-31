@@ -147,6 +147,16 @@ def _make_model_config(
 
 
 @pytest.mark.cpu_only
+def test_h3_constructs_with_pipeline_owned_token_tp() -> None:
+    config = _make_model_config()
+    config.parallel = ParallelConfig(tp_size=2, tp_layout="token_sharded")
+    tp = SimpleNamespace(tp_size=2, tp_rank=0, group=object(), row_align=1)
+    model = h3.MiniMaxH3Transformer3DModel(config, token_tp=tp)
+    assert model.sharder.token_tp is tp
+    assert model.token_refiner.sharder.token_tp is tp
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("plan", [None, "auto"])
 def test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata(
     monkeypatch: pytest.MonkeyPatch, plan: str | None
@@ -2028,6 +2038,10 @@ def test_ulysses_refiner_masks_padding_and_restores_sequence(
 
         class RankSharder:
             size = world_size
+            row_multiple = world_size
+
+            def begin(self, batch_size, seq_len):
+                pass
 
             def shard(self, tensor, dim):
                 assert dim == 1
@@ -2118,6 +2132,10 @@ def test_ulysses_forward_aligns_metadata_and_unpads_outputs(
 
         class RankSharder:
             size = world_size
+            row_multiple = world_size
+
+            def begin(self, batch_size, seq_len):
+                pass
 
             def shard(self, tensor, dim):
                 assert tensor.shape[dim] == padded_length
@@ -2200,7 +2218,7 @@ def test_refiner_rejects_padding_without_mask_support() -> None:
     refiner = h3.MiniMaxH3TokenRefiner.__new__(h3.MiniMaxH3TokenRefiner)
     nn.Module.__init__(refiner)
     refiner._padding_delivery = H3PaddingDelivery.NONE
-    refiner.sharder = SimpleNamespace(size=2)
+    refiner.sharder = SimpleNamespace(size=2, row_multiple=2, begin=lambda *_: None)
     with pytest.raises(NotImplementedError, match="key_padding_mask"):
         refiner(torch.zeros(1, 3, 4))
 

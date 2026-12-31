@@ -26,16 +26,32 @@ from .attention_adapters import PADDED_ATTENTION, H3PaddingDelivery
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_workspace import CeWorkspace
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
 
 
 class H3SequenceSharder:
     """Partition padded H3 rows for the token refiner and DiT."""
 
-    def __init__(self, mapping: "VisualGenMapping | None", *, num_attention_heads: int):
+    def __init__(
+        self,
+        mapping: "VisualGenMapping | None",
+        *,
+        num_attention_heads: int,
+        token_tp: "TokenShardedTP | None" = None,
+    ):
+        self.token_tp = token_tp
+        self._checked_shapes: set[tuple[int, int]] = set()
+        if token_tp is not None:
+            self.size, self.rank, self.group = token_tp.tp_size, token_tp.tp_rank, token_tp.group
+            self.row_multiple = self.size * token_tp.row_align
+            return
         if mapping is None:
             self.size, self.rank, self.group = 1, 0, None
+            self.row_multiple = 1
             return
         self.size, self.rank, self.group = mapping.seq_size, mapping.seq_rank, mapping.seq_group()
+        self.row_multiple = self.size
         if self.size > 1 and self.group is None:
             raise ValueError("H3 sequence sharding requires a sequence process group.")
         if num_attention_heads % mapping.ulysses_size:
@@ -57,8 +73,44 @@ class H3SequenceSharder:
     def local_row_range(self, seq_len: int) -> tuple[int, int]:
         """Rows ``[start, stop)`` that ``shard`` keeps of ``seq_len`` rows, once they are padded
         to a multiple of the rank count."""
-        rows = (seq_len + _padding_to_multiple(seq_len, self.size)) // self.size
+        rows = (seq_len + _padding_to_multiple(seq_len, self.row_multiple)) // self.size
         return self.rank * rows, (self.rank + 1) * rows
+
+    def begin(self, batch_size: int, seq_len: int) -> None:
+        if self.token_tp is None:
+            return
+        key = (batch_size, seq_len)
+        if key not in self._checked_shapes:
+            self.token_tp.check_shape_agreement(*key)
+            if batch_size != 1:
+                raise NotImplementedError(
+                    "MiniMax-H3 token-sharded TP currently requires batch_size=1."
+                )
+            self._checked_shapes.add(key)
+        # H3 attention consumes the padded key mask, so its gathered Q/K/V must retain
+        # every padded row. Treat the padded sequence as the TP plan's logical length.
+        padded = seq_len + _padding_to_multiple(seq_len, self.row_multiple)
+        self.token_tp.begin(batch_size, padded)
+
+    def begin_request(self) -> None:
+        """Check the original shape again for each generation request."""
+        self._checked_shapes.clear()
+
+    def close(self) -> None:
+        if self.token_tp is not None:
+            self.token_tp.close()
+
+    @property
+    def ce_workspaces(self) -> tuple["CeWorkspace", ...]:
+        """Expose live transport workspaces to pipeline failure and cleanup accounting."""
+        tp = self.token_tp
+        if tp is None:
+            return ()
+        return tuple(
+            state.transport
+            for state in (tp._ce_state, tp._rs_state)
+            if state is not None and state.transport is not None
+        )
 
     def shard_rope(
         self, rope: tuple[torch.Tensor, torch.Tensor], *, seq_len: int, seq_dim: int
@@ -68,11 +120,20 @@ class H3SequenceSharder:
         cos, sin = rope
         if cos.size(seq_dim) != seq_len:
             raise ValueError(f"H3 RoPE has {cos.size(seq_dim)} rows, expected {seq_len}.")
+        if self.token_tp is not None:
+            # Token TP gathers Q/K/V before attention, so RoPE keeps those same rows.
+            return rope
         return self.shard(cos, seq_dim), self.shard(sin, seq_dim)
 
     def gather(self, tensor: torch.Tensor, dim: int, *, unpad_to: int) -> torch.Tensor:
         if self.size == 1:
             return tensor
+        if self.token_tp is not None:
+            if dim != 1:
+                raise ValueError("H3 token-sharded TP gathers on the sequence dimension.")
+            return self.token_tp.unshard(tensor.reshape(self.token_tp.plan.local_rows, -1))[
+                :, :unpad_to
+            ]
         tensor = tensor.contiguous()
         parts = [torch.empty_like(tensor) for _ in range(self.size)]
         dist.all_gather(parts, tensor, group=self.group)
@@ -115,7 +176,7 @@ def shard_refiner_inputs(
     padding_delivery: H3PaddingDelivery,
 ) -> tuple[torch.Tensor, torch.Tensor | None, int | None]:
     seq_len = hidden_states.shape[1]
-    pad = _padding_to_multiple(seq_len, sharder.size)
+    pad = _padding_to_multiple(seq_len, sharder.row_multiple)
     key_padding_mask = None
     valid_seq_len = None
     if pad:
@@ -167,7 +228,7 @@ def shard_dit_inputs(
     they are, and every other output is what the call without it returns.
     """
     sequence_length = token_tags.shape[0]
-    pad = _padding_to_multiple(sequence_length, sharder.size)
+    pad = _padding_to_multiple(sequence_length, sharder.row_multiple)
     if has_existing_padding is None:
         has_existing_padding = bool((token_tags < 0).any())
     valid_seq_len = None

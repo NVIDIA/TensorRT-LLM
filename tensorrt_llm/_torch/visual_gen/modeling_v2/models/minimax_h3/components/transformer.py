@@ -29,6 +29,7 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
 from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig, VCQuantAttentionConfig
@@ -451,6 +452,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         model_config: DiffusionModelConfig,
         fuse_bf16_gate_up_swiglu: bool = False,
         attention_runtime: H3AttentionRuntime | None = None,
+        token_tp: TokenShardedTP | None = None,
     ) -> None:
         super().__init__()
         dense_attention = _dense_attention_model_config(model_config).attention
@@ -459,6 +461,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         self.sharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
+            token_tp=token_tp,
         )
         self.refiner_blocks = nn.ModuleList(
             [
@@ -495,6 +498,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         step_context: H3StepContext | None = None,
     ) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
+        self.sharder.begin(hidden_states.shape[0], seq_len)
         hidden_states, key_padding_mask, valid_seq_len = shard_refiner_inputs(
             hidden_states, self.sharder, self._padding_delivery
         )
@@ -747,9 +751,12 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         attention_cls: Optional trunk attention class overriding ``MiniMaxH3Attention``.
         attention_runtime: Optional pipeline-owned ``H3AttentionRuntime`` shared across
             transformer blocks and variants; creates a local runtime when omitted.
+        token_tp: Optional pipeline-owned token-sharded TP transport.
     """
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
+    _supports_token_sharded_tp = True
+    sharder: H3SequenceSharder
 
     @property
     def _supports_key_padding_mask(self) -> bool:
@@ -761,7 +768,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
         attention_runtime: H3AttentionRuntime | None = None,
+        token_tp: TokenShardedTP | None = None,
     ) -> None:
+        if model_config.parallel.token_sharded_tp and attention_cls is MiniMaxH3VSAAttention:
+            raise NotImplementedError("FastH3 VSA does not support token-sharded TP.")
         super().__init__(model_config)
         padding = key_padding(model_config.attention)
         self._padding_delivery = padding_delivery(model_config.attention)
@@ -769,6 +779,14 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self._takes_token_tags = takes_token_tags(model_config.attention)
         self._takes_step_context = takes_step_context(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
+        if model_config.parallel.token_sharded_tp and quant_algo not in (
+            None,
+            QuantAlgo.FP8_BLOCK_SCALES,
+        ):
+            raise NotImplementedError(
+                "H3 token-sharded TP supports BF16 or FP8_BLOCK_SCALES projections; "
+                "per-tensor activation quantization must exclude padded rows."
+            )
         dynamic_weights = model_config.dynamic_weight_quant
         dynamic_supported = (
             quant_algo in (QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4)
@@ -814,9 +832,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         norm_eps = float(cfg.norm_eps)
         qk_norm_eps = float(cfg.qk_norm_eps)
         final_norm_eps = float(cfg.final_norm_eps)
+        if model_config.parallel.token_sharded_tp != (token_tp is not None):
+            raise ValueError("H3 token-sharded TP requires a pipeline-owned transport.")
+        self._token_tp = token_tp
         self.sharder = H3SequenceSharder(
             model_config.visual_gen_mapping,
             num_attention_heads=num_attention_heads,
+            token_tp=self._token_tp,
         )
 
         video_patch_dim = in_channels * patch_size[0] * patch_size[1] * patch_size[2]
@@ -905,6 +927,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             model_config=model_config,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
             attention_runtime=self.attention_runtime,
+            token_tp=self._token_tp,
         )
         self.transformer_blocks = nn.ModuleList(
             [
@@ -937,6 +960,11 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
 
         self.apply_quant_config_exclude_modules()
+        if self._token_tp is not None:
+            for root in (self.token_refiner.refiner_blocks, self.transformer_blocks):
+                for module in root.modules():
+                    if isinstance(module, Linear) and module.tp_mode in ("column", "row"):
+                        module.set_token_tp(self._token_tp)
 
     def cleanup(self) -> None:
         """Release attention workspaces, plan caches, cuDNN graphs, and CUDA streams."""
@@ -1343,6 +1371,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
 
         if static_context.sequence_length != sequence_length:
             raise ValueError("static_context RoPE length must match the packed sequence length.")
+
+        self.sharder.begin(hidden_states.shape[0], sequence_length)
 
         if static_context.text_embeds.shape[1] != text_indices.numel():
             raise ValueError("text_indices must contain one entry for every cached text embedding.")

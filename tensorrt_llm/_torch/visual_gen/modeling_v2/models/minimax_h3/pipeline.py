@@ -1006,6 +1006,13 @@ class H3PipelineBase(BasePipeline):
         # Collective: every rank starts a request here, also after a request that failed. An
         # attention call that the last request abandoned on every rank is closed now, so that
         # request does not cost this one; ranks that cannot be realigned raise here alike.
+        for _, model in self.transformer_quant_models():
+            for sharder in (
+                getattr(model, "sharder", None),
+                getattr(getattr(model, "token_refiner", None), "sharder", None),
+            ):
+                if sharder is not None and getattr(sharder, "token_tp", None) is not None:
+                    sharder.begin_request()
         for runtime in self._iter_attention_runtimes():
             exchanges = runtime.find_resource(H3UlyssesPeerWriteExchanges)
             if exchanges is not None:
