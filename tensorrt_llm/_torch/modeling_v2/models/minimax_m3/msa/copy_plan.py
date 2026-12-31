@@ -67,6 +67,7 @@ def msa_copy_plan(
                 CopySite.SPEC_RNG_REQUEST_OFFSETS,
                 CopySite.SPEC_RNG_SEEDS,
                 CopySite.SPEC_RNG_OFFSETS,
+                CopySite.SPEC_BATCH_SLOT_IDS,
             }
         )
     prologue = prologue_op if early_copy else None

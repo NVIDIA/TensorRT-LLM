@@ -10,7 +10,12 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.speculative.interface import OneModelSamplingParams, SpecMetadata
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.speculative.interface import (
+    OneModelSamplingParams,
+    SpecMetadata,
+    SpeculativeDecodingMode,
+)
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
@@ -35,11 +40,11 @@ def _meta() -> SpecMetadata:
 
 def _request(slot: int, seed: Optional[int]) -> types.SimpleNamespace:
     return types.SimpleNamespace(
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
         py_seq_slot=slot,
         py_decoding_iter=0,
         py_request_id=slot,
         sampling_config=types.SimpleNamespace(seed=seed),
-        # The normalized parameters LlmRequest caches; only the seed is read here.
         py_spec_sampling_params=OneModelSamplingParams(
             temperature=0.7,
             top_k=torch.iinfo(torch.int32).max,
@@ -91,27 +96,38 @@ def test_packed_uploads_land_at_the_flush_with_the_plain_values():
 
 def test_graph_replay_reads_the_current_philox_window():
     plain, packed = _meta(), _meta()
+    requests = [_request(2, seed=1234), _request(0, seed=None)]
     # Allocate the graph's inputs and advance both generators by the same window.
-    _populate(plain)
-    _populate(packed)
+    for meta in (plain, packed):
+        meta.spec_dec_mode = SpeculativeDecodingMode.DSPARK
+        meta.runtime_draft_len = MAX_DRAFT_LEN
+        meta.use_rejection_sampling = True
+        meta.vocab_size = 32
+        meta.populate_sampling_params_for_one_model(requests)
     plan = msa_copy_plan(in_graph=True, parallel_scatter=True, early_copy=True, merge_rng=True)
     copier = device_copy.DeviceCopier(plan, torch.device("cuda", torch.cuda.current_device()))
     graph = torch.cuda.CUDAGraph()
+    assert packed.batch_slot_ids is not None and plain.batch_slot_ids is not None
     torch.cuda.synchronize()
     with device_copy.active(copier), torch.cuda.graph(graph):
         assert device_copy.capture_prologue() is copier
         observed = _rng_state(packed)
+        observed["batch_slot_ids"] = packed.batch_slot_ids[: len(requests)].clone()
 
     previous_offset = 0
-    for _ in range(2):
-        _populate(plain)
+    for seeded_row, batch in enumerate((requests, requests[::-1])):
+        plain.populate_sampling_params_for_one_model(batch)
         expected = _rng_state(plain)
-        offset = expected["request_offsets"][0].item()
+        expected["batch_slot_ids"] = plain.batch_slot_ids[: len(batch)]
+        offset = expected["request_offsets"][seeded_row].item()
         assert offset > previous_offset
         previous_offset = offset
         with device_copy.active(copier):
             device_copy.begin()
-            _populate(packed)
+            packed.populate_sampling_params_for_one_model(batch)
+            # An eager slot-ID upload would also flush the four Philox copies.
+            for name in observed:
+                assert copier.writes_pending(getattr(packed, name)), name
             device_copy.flush(in_graph=True)
         graph.replay()
         copier.on_graph_replay()
