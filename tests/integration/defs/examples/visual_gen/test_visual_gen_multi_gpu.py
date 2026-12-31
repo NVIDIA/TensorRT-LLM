@@ -358,6 +358,35 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
     else:
         finish_patch = nullcontext()
 
+    def verify_backend(pipeline: object) -> None:
+        if "fp8_attention" not in kwargs:
+            return
+        from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
+        from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
+        from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
+
+        expected_type = (
+            TrtllmAttention if kwargs["attention_backend"] == "TRTLLM" else CuDNNAttention
+        )
+        checked = 0
+        for name in ("transformer", "transformer_2"):
+            transformer = getattr(pipeline, name, None)
+            if transformer is None:
+                continue
+            checked += 1
+            attention = transformer.blocks[0].attn1.attn
+            assert type(attention) is UlyssesAttention
+            assert type(attention.inner_backend) is expected_type
+            assert (attention._ce_exchange is not None) == use_ce
+            recipe = attention.inner_backend.quant_attention_config
+            if kwargs["fp8_attention"]:
+                assert recipe is not None and recipe.qk_dtype == recipe.v_dtype == "fp8"
+                if expected_type is CuDNNAttention:
+                    assert attention.inner_backend.quant_dtype == "fp8"
+            else:
+                assert recipe is None
+        assert checked > 0
+
     with finish_patch:
         generated_video = _run_wan_lpips_pipeline(
             kwargs["model_path"],
@@ -373,6 +402,7 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
             parallel=parallel,
             fully_eager=True,
             quant_attention_config=quant_attention_config,
+            verify_pipeline=verify_backend,
         )
     if use_ce:
         assert ce_completed, f"Rank {rank} did not complete a Ulysses CE exchange"
