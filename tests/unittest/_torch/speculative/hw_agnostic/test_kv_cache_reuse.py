@@ -45,7 +45,7 @@ def test_eagle3_one_model_kv_cache_reuse() -> None:
         attn_backend="TRTLLM",
         disable_overlap_scheduler=True,
         cuda_graph_config=CudaGraphConfig(batch_sizes=[1]),
-        max_batch_size=1,
+        max_batch_size=2,
         kv_cache_config=kv_cache_config,
         max_seq_len=8192,
     )
@@ -54,6 +54,7 @@ def test_eagle3_one_model_kv_cache_reuse() -> None:
         speculative_config=Eagle3DecodingConfig(
             max_draft_len=4,
             speculative_model=eagle_model_dir,
+            draft_len_schedule={1: 4},  # A batch of two requests drafts nothing.
         ),
     )
     prompt = ("The quick brown fox jumped over the lazy dog. " * 20).strip() + " Once upon a time,"
@@ -68,6 +69,10 @@ def test_eagle3_one_model_kv_cache_reuse() -> None:
     llm_spec.generate(poison_prompt, SamplingParams(max_tokens=8, temperature=0))
     cold_result = llm_spec.generate(prompt, sampling_params)
     reuse_result = llm_spec.generate(prompt, sampling_params)
+    # The salt keeps the blocks above out of reach, so a step without drafts writes these.
+    undrafted_salt = "written without drafts"
+    llm_spec.generate([poison_prompt, prompt], sampling_params, cache_salt=undrafted_salt)
+    undrafted_reuse_result = llm_spec.generate(prompt, sampling_params, cache_salt=undrafted_salt)
     llm_spec.shutdown()
 
     cold_acceptance = float(cold_result.avg_decoded_tokens_per_iter)
@@ -77,6 +82,10 @@ def test_eagle3_one_model_kv_cache_reuse() -> None:
     assert reuse_acceptance > 1.0
     assert reuse_result.cached_tokens >= 64
     assert reuse_acceptance >= cold_acceptance - 0.2
+
+    undrafted_reuse_acceptance = float(undrafted_reuse_result.avg_decoded_tokens_per_iter)
+    assert undrafted_reuse_result.cached_tokens >= 64
+    assert undrafted_reuse_acceptance >= cold_acceptance - 0.2
 
 
 if __name__ == "__main__":

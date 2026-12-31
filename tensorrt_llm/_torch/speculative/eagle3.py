@@ -4,7 +4,7 @@
 import contextlib
 import weakref
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, List, Optional, Set
+from typing import TYPE_CHECKING, ClassVar, Iterator, List, Optional, Set
 
 import torch
 import torch.nn.functional as F
@@ -51,6 +51,29 @@ if TYPE_CHECKING:
 class Eagle3CopySite(CopySiteEnum):
     BATCH_INDICES = ("eagle3.batch_indices", Direction.H2D)
     SLOT_IDS = ("eagle3.slot_ids", Direction.H2D)
+
+
+@contextlib.contextmanager
+def _draft_loop_metadata(
+        draft_hooks: DraftMetadata,
+        num_accepted_tokens: torch.Tensor) -> Iterator[TrtllmCoreMetadata]:
+    """Yield the metadata v2 of a draft loop, ready for its first step."""
+    # The attention custom ops resolve the metadata from the model's extra
+    # attributes, not from their arguments.
+    extra_attrs = get_model_extra_attrs()
+    target_metadata_ref = (extra_attrs.get("attention_metadata")
+                           if extra_attrs is not None else None)
+    draft_hooks.begin_draft_loop_all(num_accepted_tokens)
+    try:
+        draft_hooks.begin_draft_step_all(0)
+        if extra_attrs is not None:
+            extra_attrs["attention_metadata"] = weakref.ref(
+                draft_hooks.draft_metadata)
+        yield draft_hooks.draft_metadata
+    finally:
+        if extra_attrs is not None:
+            extra_attrs["attention_metadata"] = target_metadata_ref
+        draft_hooks.end_draft_loop_all()
 
 
 def _reset_mtp_index_share(attn_metadata: MTPIndexShareMetadata) -> None:
@@ -683,11 +706,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             spec_metadata.prompt_embeds_draft_rows = None
 
         runtime_draft_len = spec_metadata.runtime_draft_len
-        # skip the draft forward if the runtime draft length is 0
         if runtime_draft_len == 0:
-            return self.skip_drafting(input_ids, position_ids, hidden_states,
-                                      logits, attn_metadata, spec_metadata,
-                                      draft_model)
+            return self._forward_without_drafting(input_ids, position_ids,
+                                                  hidden_states, logits,
+                                                  attn_metadata, spec_metadata,
+                                                  draft_model, resource_manager)
 
         batch_size = attn_metadata.num_seqs
         num_contexts = attn_metadata.num_contexts
@@ -819,6 +842,49 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             'next_draft_tokens': next_draft_tokens,
             'next_new_tokens': next_new_tokens,
         }
+
+    def _forward_without_drafting(self, input_ids, position_ids, hidden_states,
+                                  logits, attn_metadata, spec_metadata,
+                                  draft_model, resource_manager):
+        """Run a step that the draft length schedule leaves without drafts.
+
+        The target still commits its tokens, so the drafter's attention runs on
+        them. Its KV cache then has no gap when a later step drafts again, or
+        when a later request reuses these blocks.
+        """
+        outputs = self.skip_drafting(input_ids, position_ids, hidden_states,
+                                     logits, attn_metadata, spec_metadata,
+                                     draft_model)
+        drafter = getattr(draft_model, "model", None)
+        # Without a schedule only the acceptance rate gate gives a draft length
+        # of zero. The gate is permanent, so nothing reads the drafter KV again.
+        # The drafter inputs of a dynamic tree need a full tree path per request.
+        if (not getattr(drafter, "supports_kv_only", False)
+                or self.spec_config.draft_len_schedule is None
+                or self.use_dynamic_tree):
+            return outputs
+
+        inputs = self.prepare_1st_drafter_inputs(
+            input_ids=input_ids,
+            position_ids=position_ids.squeeze(0),
+            hidden_states=hidden_states,
+            accepted_tokens=outputs["new_tokens"],
+            attn_metadata=attn_metadata,
+            spec_metadata=spec_metadata,
+            draft_model=draft_model)
+        if isinstance(attn_metadata, TrtllmCoreMetadata):
+            draft_scope = _draft_loop_metadata(
+                attn_metadata.get_metadata(DraftMetadata),
+                outputs["new_tokens_lens"])
+        else:
+            draft_scope = self.draft_kv_cache_context(
+                attn_metadata,
+                self.get_draft_kv_cache_manager(resource_manager),
+                enable_draft_locality_domain_forkjoin=True)
+        with draft_scope as draft_attn_metadata:
+            inputs.update(attn_metadata=draft_attn_metadata, kv_only=True)
+            self._run_draft_forward(draft_model, inputs, spec_metadata, 0)
+        return outputs
 
     def _forward_external_shared_target_kv_draft_loop(
         self,
@@ -1008,20 +1074,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # TrtllmAttentionMetadata, and sparse metadata all derive from it.
                 draft_scope.callback(_reset_mtp_index_share, attn_metadata)
             if draft_hooks is not None:
-                draft_hooks.begin_draft_loop_all(num_accepted_tokens)
-                draft_scope.callback(draft_hooks.end_draft_loop_all)
-                draft_hooks.begin_draft_step_all(0)
-                draft_attn_metadata = draft_hooks.draft_metadata
-                # The attention custom ops resolve the metadata from the
-                # model's extra attributes, not from their arguments.
-                extra_attrs = get_model_extra_attrs()
-                if extra_attrs is not None:
-                    target_metadata_ref = extra_attrs.get("attention_metadata")
-                    extra_attrs["attention_metadata"] = weakref.ref(
-                        draft_attn_metadata)
-                    draft_scope.callback(extra_attrs.__setitem__,
-                                         "attention_metadata",
-                                         target_metadata_ref)
+                draft_attn_metadata = draft_scope.enter_context(
+                    _draft_loop_metadata(draft_hooks, num_accepted_tokens))
             else:
                 draft_attn_metadata = draft_scope.enter_context(
                     self.draft_kv_cache_context(
