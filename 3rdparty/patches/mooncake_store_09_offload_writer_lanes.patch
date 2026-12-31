@@ -67,10 +67,10 @@ index ca579d2e..2fd1810b 100644
      __builtin_cpu_init();
      if (__builtin_cpu_supports("sse4.2")) return ExtendSse42;
 diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
-index 2160ebf6..23ba522a 100644
+index f95598ac..41b7c05c 100644
 --- a/mooncake-store/include/storage_backend.h
 +++ b/mooncake-store/include/storage_backend.h
-@@ -1659,6 +1659,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1673,6 +1673,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      // writes (offset_parallel_write.h).
      bool serial_offload_{true};
      std::unique_ptr<detail::OffsetWriterPool> writer_pool_;
@@ -88,7 +88,7 @@ index 2160ebf6..23ba522a 100644
  
      // Second chance (offset_second_chance.h); MOONCAKE_OFFSET_SECOND_CHANCE
      // at construction, default off.
-@@ -1681,6 +1692,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+@@ -1695,6 +1706,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      void SetSerialBatchLoadForTest(bool serial) { serial_batch_load_ = serial; }
      void SetSerialOffloadForTest(bool serial) { serial_offload_ = serial; }
      bool SerialOffloadForTest() const { return serial_offload_; }
@@ -106,10 +106,10 @@ index 2160ebf6..23ba522a 100644
      void SetSecondChanceForTest(bool on) { second_chance_ = on; }
      bool SecondChanceEnabled() const { return second_chance_; }
 diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
-index 386cd37b..3aee8475 100644
+index 386cd37b..04135946 100644
 --- a/mooncake-store/src/offset_parallel_write.h
 +++ b/mooncake-store/src/offset_parallel_write.h
-@@ -42,6 +42,29 @@ inline bool offset_serial_offload_requested() {
+@@ -42,6 +42,31 @@ inline bool offset_serial_offload_requested() {
      return !(v && std::strcmp(v, "0") == 0);
  }
  
@@ -120,7 +120,9 @@ index 386cd37b..3aee8475 100644
 +// unparsable -> the serial loop; MOONCAKE_OFFLOAD_WRITERS=N opts in. With
 +// SERIAL_OFFLOAD=0 the backend keeps kOffsetWriters lanes (knob not read).
 +inline constexpr size_t kOffloadWritersDefault = 1;
-+inline constexpr size_t kOffloadWritersMax = 16;
++// BatchOffload flushes every kOffsetWriteGroup records and waits for them, so
++// more lanes than that would only idle.
++inline constexpr size_t kOffloadWritersMax = kOffsetWriteGroup;
 +
 +inline size_t offload_writers_from_value(const char* v) {
 +    if (v == nullptr || *v == '\0') return kOffloadWritersDefault;
@@ -140,10 +142,10 @@ index 386cd37b..3aee8475 100644
  // runs jobs, so RunAll never waits on an idle pool.
  class OffsetWriterPool {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 70baf46c..c0459be5 100644
+index 99e99ce2..1481c0b3 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
-@@ -3672,9 +3672,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
+@@ -3915,9 +3915,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
      capacity_ = file_storage_config_.total_size_limit;
      serial_batch_load_ = detail::offset_serial_batchload_requested();
      serial_offload_ = detail::offset_serial_offload_requested();
@@ -161,7 +163,7 @@ index 70baf46c..c0459be5 100644
      if (!serial_batch_load_) {
          LOG(INFO) << "OffsetAllocatorStorageBackend: parallel BatchLoad "
                       "(MOONCAKE_OFFSET_SERIAL_BATCHLOAD=0)";
-@@ -3684,6 +3692,10 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
+@@ -3927,6 +3935,10 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
                << (second_chance_ ? "ON (MOONCAKE_OFFSET_SECOND_CHANCE=1)" : "OFF");
  }
  
@@ -172,7 +174,7 @@ index 70baf46c..c0459be5 100644
  OffsetAllocatorStorageBackend::~OffsetAllocatorStorageBackend() {
      try {
          if (cfg_.persist_mode == OffsetPersistMode::kDisabled) return;
-@@ -5097,7 +5109,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5346,7 +5358,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
      };
  
      // ---- Parallel writes (offset_parallel_write.h) ----
@@ -184,7 +186,7 @@ index 70baf46c..c0459be5 100644
      struct PendingWrite {
          std::string key;
          const std::vector<Slice>* slices;
-@@ -5192,10 +5207,25 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5441,10 +5456,25 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
      };
      auto flush_pending = [&]() {
          if (pending.empty()) return;
@@ -214,7 +216,7 @@ index 70baf46c..c0459be5 100644
          // Only records that own whole 4 KiB blocks go in parallel. A record
          // that starts or ends mid-block is written read-modify-write and may
          // share that block with a neighbor, so those are written one at a
-@@ -5206,14 +5236,13 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5455,14 +5485,13 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
          jobs.reserve(pending.size());
          for (auto& pw : pending) {
              if (pw.offset % kBlk == 0 && pw.record_size % kBlk == 0) {
@@ -231,7 +233,7 @@ index 70baf46c..c0459be5 100644
          // Commit in submission order (same order as the serial path).
          for (auto& pw : pending) {
              if (!pw.ok) continue;  // allocation released with `pending`
-@@ -5463,6 +5492,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+@@ -5712,6 +5741,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
              iovs.push_back({slice.ptr, slice.size});
          }
  
@@ -263,3 +265,65 @@ index 091fcb4d..421419b8 100644
  #else
      EXPECT_EQ(crc32c_detail::SelectExtend(), crc32c_detail::ExtendSoftware);
  #endif
+diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
+index 2b3efc3e..fa437f3d 100644
+--- a/mooncake-store/tests/storage_backend_test.cpp
++++ b/mooncake-store/tests/storage_backend_test.cpp
+@@ -5201,6 +5201,57 @@ TEST_F(StorageBackendTest,
+         << "key_k's extent was reused; nothing valid remains at M1";
+ }
+ 
++TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_WriterLanesCapped) {
++    // MOONCAKE_OFFLOAD_WRITERS=16 runs kOffsetWriteGroup lanes: a batch
++    // flushes (and waits) every kOffsetWriteGroup records. Sixteen whole-block
++    // records, one failing its write: the other fifteen are committed.
++    // Both settings are read at construction; restore them afterwards.
++    struct EnvGuard {
++        std::string name;
++        std::optional<std::string> old;
++        EnvGuard(const char* n, const char* value) : name(n) {
++            if (const char* v = std::getenv(n)) old = v;
++            setenv(n, value, 1);
++        }
++        ~EnvGuard() {
++            old ? setenv(name.c_str(), old->c_str(), 1)
++                : unsetenv(name.c_str());
++        }
++    };
++    auto config = MakeOffsetPersistConfig(data_path, 4 * 1024 * 1024);
++    OffsetAllocatorBackendConfig backend_cfg;
++    std::optional<OffsetAllocatorStorageBackend> made;
++    {
++        EnvGuard writers("MOONCAKE_OFFLOAD_WRITERS", "16");
++        EnvGuard serial("MOONCAKE_OFFSET_SERIAL_OFFLOAD", "1");
++        made.emplace(config, backend_cfg);
++    }
++    auto& backend = *made;
++    ASSERT_TRUE(backend.Init());
++    EXPECT_EQ(backend.OffloadLanesForTest(), 8U);  // kOffsetWriteGroup
++    backend.SetTestWriteFailurePredicate(
++        [](const std::string& key) { return key == "w7"; });
++    std::vector<std::unique_ptr<char[]>> buffers;
++    std::unordered_map<std::string, std::vector<Slice>> batch;
++    for (int i = 0; i < 16; ++i) {
++        const std::string key = "w" + std::to_string(i);
++        const size_t value_len =
++            8192 -
++            OffsetAllocatorStorageBackend::RecordHeader::ValueOffsetInRecord(
++                key.size());
++        batch.merge(
++            MakeSingleKeyBatch(key, std::string(value_len, 'v'), buffers));
++    }
++    auto res = backend.BatchOffload(batch, NoopCompleteHandler(), nullptr);
++    ASSERT_TRUE(res.has_value());
++    EXPECT_EQ(res.value(), 15);
++    EXPECT_GE(backend.LaneFlushesForTest(), 2);
++    for (int i = 0; i < 16; ++i) {
++        const std::string key = "w" + std::to_string(i);
++        EXPECT_EQ(backend.IsExist(key).value_or(false), i != 7) << key;
++    }
++}
++
+ TEST_F(StorageBackendTest,
+        OffsetAllocatorStorageBackend_Persist_OversizedKeyRejected) {
+     // Keys above kMaxKeyLen (1MB) are rejected at write time so they
