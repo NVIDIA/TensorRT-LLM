@@ -459,10 +459,17 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..7be3693c89ed8983b89e8821788f8536
          q,
          k,
 diff --git a/sol_attn/sm100/mainloop.py b/sol_attn/sm100/mainloop.py
-index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b9a1f724a 100644
+index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..b41142680b5bfa417ecd7a9685f6b414d3ebaf61 100644
 --- a/sol_attn/sm100/mainloop.py
 +++ b/sol_attn/sm100/mainloop.py
-@@ -12,13 +12,15 @@ import cutlass.cute as cute
+@@ -1,3 +1,6 @@
++# NVIDIA Corporation modified this file in 2026 for TensorRT-LLM.
++# The changes adapt the imports and synchronization for the SM100 kernel.
++
+ """Sol-Attn forward kernel for Blackwell SM100.
+ 
+ The kernel routes two physical N64 halves at a time and accumulates their exact
+@@ -12,13 +15,15 @@ import cutlass.cute as cute
  import cutlass.pipeline as pipeline
  import cutlass.utils as utils
  import cutlass.utils.blackwell_helpers as sm100_utils
@@ -481,7 +488,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
  
  from .softmax import (
      _load_m64_n128_score as _load_pair_score,
-@@ -27,8 +29,8 @@ from .softmax import (
+@@ -27,8 +32,8 @@ from .softmax import (
  )
  from . import math as mma_utils
  
@@ -492,7 +499,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
      sol_attn_popc_b32,
      sol_attn_route_is_exact,
  )
-@@ -450,19 +452,16 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -450,19 +455,16 @@ def _sol_attn_sm100_bf16_kernel(
      )
  
      tmem_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=THREADS)
@@ -516,7 +523,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
          barrier_id=6, num_threads=5 * 32
      )
      tmem = utils.TmemAllocator(
-@@ -498,6 +497,7 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -498,6 +500,7 @@ def _sol_attn_sm100_bf16_kernel(
          consumer_group=one_thread,
          tx_count=q_bytes,
          barrier_storage=storage.q_mbar_ptr.data_ptr(),
@@ -524,7 +531,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
      )
      pack_k_pipe = fa_pipeline.PipelineTmaUmma.create(
          num_stages=PAIR_STAGES,
-@@ -505,6 +505,7 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -505,6 +508,7 @@ def _sol_attn_sm100_bf16_kernel(
          consumer_group=one_thread,
          tx_count=pack_k_bytes,
          barrier_storage=storage.pack_k_mbar_ptr.data_ptr(),
@@ -532,7 +539,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
      )
      pack_v_pipe = fa_pipeline.PipelineTmaUmma.create(
          num_stages=PAIR_STAGES,
-@@ -512,18 +513,21 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -512,18 +516,21 @@ def _sol_attn_sm100_bf16_kernel(
          consumer_group=one_thread,
          tx_count=pack_v_bytes,
          barrier_storage=storage.pack_v_mbar_ptr.data_ptr(),
@@ -554,7 +561,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
      )
  
      mQ_cur = mQ_mkl[None, None, head_idx, batch_idx]
-@@ -594,6 +598,8 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -594,6 +601,8 @@ def _sol_attn_sm100_bf16_kernel(
      pack_o_shape = tiled_pack_pv.partition_shape_C(PACK_PV_TILE[:2])
      pack_o_template = tiled_pack_pv.make_fragment_C(pack_o_shape)
  
@@ -563,7 +570,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
      tmem.wait_for_alloc()
      tmem_ptr = tmem.retrieve_ptr(Float32)
      # The 256-column allocation leaves the second half of SM TMEM available to
-@@ -690,8 +696,13 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -690,8 +699,13 @@ def _sol_attn_sm100_bf16_kernel(
          q_producer.advance()
  
      is_owner = warp_idx >= Int32(1) and warp_idx <= Int32(4)
@@ -578,7 +585,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
  
      # One register-resident online state and one TMEM-O initialization bit span
      # every route/exact transaction in every runtime group.
-@@ -1132,11 +1143,8 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -1132,11 +1146,8 @@ def _sol_attn_sm100_bf16_kernel(
                          owner_tidx,
                      )
                      owner_o_initialized = Int32(1)
@@ -592,7 +599,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
              if warp_idx == Int32(0):
                  route_exact_count = Int32(route_packet[4])
                  route_has_approx = route_exact_count < valid_route_count
-@@ -1175,10 +1183,6 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -1175,10 +1186,6 @@ def _sol_attn_sm100_bf16_kernel(
              # next-half QK; owner-warp 0 cannot overwrite the packet until
              # that QK's pair-score completion has released all owners.
  
@@ -603,7 +610,7 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..54b5c190077eeb93977c2b4eb0065e4b
          # The cumulative count covers half 0 followed by half 1.  Pairing this
          # one ordered stream removes cross-half odd padding without retaining
          # either physical score fragment.
-@@ -1447,6 +1451,11 @@ def _sol_attn_sm100_bf16_kernel(
+@@ -1447,6 +1454,11 @@ def _sol_attn_sm100_bf16_kernel(
      if warp_idx == Int32(0):
          q_pipe.consumer_release(q_consumer)
          q_consumer.advance()

@@ -1,3 +1,6 @@
+# NVIDIA Corporation modified this file in 2026 for TensorRT-LLM.
+# The changes adapt the imports and synchronization for the SM100 kernel.
+
 """Sol-Attn forward kernel for Blackwell SM100.
 
 The kernel routes two physical N64 halves at a time and accumulates their exact
