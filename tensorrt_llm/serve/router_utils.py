@@ -540,6 +540,9 @@ class BlockHashMixin:
         # worker cannot see the rendered text and decides nothing from it: usage adjustments
         # (kimi_k3) and reasoning modes read off the prompt are lost. Ids whose serving
         # semantics cannot be preserved that way are not forwarded; the worker renders them.
+        if request.truncate_prompt_tokens is not None:
+            # Replaying only the suffix can change the worker's parser decisions.
+            return rendered.token_ids
         context = PreparedContext.model_validate(rendered.context)
         request_reason = None
         if getattr(request.tool_choice, "function", None) is not None:
@@ -607,7 +610,8 @@ class BlockHashMixin:
         token_lists = [tokenizer(prompt)["input_ids"] for prompt in prompts]
         # Replace string prompts with token IDs so the worker server
         # skips re-tokenization
-        request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
+        if request.truncate_prompt_tokens is None:
+            request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
         return token_lists
 
     def _tokenize_responses_request(self, request: ResponsesRequest) -> list[int]:
@@ -688,6 +692,18 @@ class BlockHashMixin:
             block_hashes.append(hash_list)
         return block_hashes
 
+    @staticmethod
+    def _uncertain_prefix(request: OpenAIRequest, token_lists: Optional[list[list[int]]]) -> bool:
+        # A render fingerprint does not guarantee the worker's truncation policy.
+        limit = getattr(request, "truncate_prompt_tokens", None)
+        if limit is None:
+            return False
+        if token_lists is None or (
+            isinstance(request, ChatCompletionRequest) and request.prompt_token_ids is None
+        ):
+            return True
+        return any(len(ids) > limit for ids in token_lists)
+
     def _tokenize_and_compute_block_hashes(
         self, request: OpenAIRequest
     ) -> tuple[list[list[int]], list[list[int]]]:
@@ -719,6 +735,9 @@ class BlockHashMixin:
     ) -> tuple[list[list[int]], dict[str, list[list[BlockHash]]]]:
         """Synchronous tokenize + per-algorithm block hashes for thread offload."""
         token_lists = self._tokenize(request)
+        if self._uncertain_prefix(request, token_lists):
+            # Keep the load estimate even if the workers cannot share a prefix key.
+            return token_lists, {}
         return token_lists, {
             hash_algo: self._compute_block_hashes(token_lists, hash_algo, cache_salt=cache_salt)
             for hash_algo in set(hash_algos)

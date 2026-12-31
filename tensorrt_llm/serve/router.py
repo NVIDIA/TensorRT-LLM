@@ -1821,7 +1821,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             block_hashes_by_algo,
             "conv_key":
             self._content_affinity_key(
-                request, token_lists[0] if len(token_lists) == 1 else None),
+                request, token_lists[0] if len(token_lists) == 1 else None)
+            if block_hashes_by_algo else None,
             "num_tokens":
             sum(len(token_list) for token_list in token_lists),
         }
@@ -2727,6 +2728,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             int_sequences = self._text_to_int_sequences([text])
             skip_count = self._hash_skip_count * self.CHAR_PER_TOKEN
 
+        if self._uncertain_prefix(
+                request, int_sequences
+                if token_ids is not None or self._use_token_ids else None):
+            return []
         if skip_count > 0:
             int_sequences = [seq[skip_count:] for seq in int_sequences]
 
@@ -2829,6 +2834,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         token_ids = self._try_extract_token_ids(request)
         if token_ids is None and self._use_token_ids:
             token_ids = self._tokenize(request)
+        if self._uncertain_prefix(request, token_ids):
+            return []
         if token_ids is not None:
             tokens = array("i", token_ids[0][self._hash_skip_count:])
             if sys.byteorder != "little":

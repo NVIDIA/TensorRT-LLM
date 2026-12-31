@@ -60,6 +60,7 @@ from tensorrt_llm.inputs.prefix_token_cache import tokenization_routing_key
 from tensorrt_llm.inputs.prompt_embeds import prebuild_prompt_embeds
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
                                           DefaultInputProcessor)
+from tensorrt_llm.inputs.tokenization import prompt_id_limit
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
 from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
@@ -3217,7 +3218,16 @@ class OpenAIServer:
                     prompt_ids = prompt.get("prompt_token_ids") if isinstance(
                         prompt, dict) else None
                     if prompt_ids is not None and len(prompt_ids) > 0:
-                        tail_ids = prompt_ids[-16:]
+                        tail_size = 16
+                        limit = prompt_id_limit(request.truncate_prompt_tokens,
+                                                disaggregated_params)
+                        if (limit is not None and not mm_data
+                                and not mm_embeddings
+                                and not getattr(self.model_config,
+                                                "is_encoder_decoder", False)
+                                and not self._is_external_grpc_engine()):
+                            tail_size = min(tail_size, limit)
+                        tail_ids = prompt_ids[-tail_size:]
                         if hasattr(tail_ids, "tolist"):
                             tail_ids = tail_ids.tolist()
                         tail_text = self.tokenizer.decode(

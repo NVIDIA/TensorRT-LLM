@@ -501,6 +501,11 @@ class SamplingParams:
 
         self.logprobs_mode = LogprobMode(self.logprobs_mode)
 
+        if self.truncate_prompt_tokens is not None and (
+            isinstance(self.truncate_prompt_tokens, bool)
+            or not isinstance(self.truncate_prompt_tokens, int)
+        ):
+            raise ValueError("truncate_prompt_tokens must be an integer")
         if self.truncate_prompt_tokens is not None and self.truncate_prompt_tokens < 1:
             raise ValueError(
                 f"truncate_prompt_tokens must be >= 1, got {self.truncate_prompt_tokens}"

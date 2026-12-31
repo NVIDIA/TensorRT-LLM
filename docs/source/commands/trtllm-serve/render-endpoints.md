@@ -84,6 +84,8 @@ set to that item's own prompt:
 
 The original request is always valid to send to a worker. The ids only let the worker skip rendering.
 
+With `truncate_prompt_tokens`, forward the original `request` unchanged. Replaying only the rendered suffix can change how the worker detects reasoning markers or handles prompt echo.
+
 ### Completions
 
 Add the ids as the `prompt` of each item's `request`:

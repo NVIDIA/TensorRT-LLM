@@ -71,6 +71,7 @@ from ..inputs.multimodal import (MultimodalParams, _conflicting_mm_field,
 from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
+from ..inputs.tokenization import prompt_id_limit
 from ..logger import logger
 from ..mapping import CpType
 from ..sampling_params import SamplingParams
@@ -1249,8 +1250,12 @@ class BaseLLM:
                                   sampling_params,
                                   is_gen_only=is_gen_only)
             if _postproc_params:
-                _postproc_params.postproc_args.num_prompt_tokens = len(
-                    prompt_token_ids)
+                args = _postproc_params.postproc_args
+                args.num_prompt_tokens = len(prompt_token_ids)
+                # Only the part of a trailing generation opener that survived counts.
+                if args.num_truncated_prompt_tokens:
+                    args.num_prompt_tokens_offset = min(
+                        args.num_prompt_tokens_offset, args.num_prompt_tokens)
         except BaseException:
             if (isinstance(inputs, PreprocessedInputs)
                     and inputs.prompt_embeds is not None):
@@ -1531,15 +1536,6 @@ class BaseLLM:
               and inputs.get("multi_modal_data") is None
               and inputs.get("multi_modal_embeddings") is None):
             prompt_token_ids = inputs['prompt_token_ids']
-            # Embedding positions index the original IDs, even after splitting off the rows.
-            limit = sampling_params.truncate_prompt_tokens
-            if (limit is not None and len(prompt_token_ids) > limit
-                    and prompt_embeds is None and disaggregated_params is None
-                    and not self._is_encoder_decoder_model()):
-                if postproc_params and postproc_params.postproc_args:
-                    postproc_params.postproc_args.num_truncated_prompt_tokens = (
-                        len(prompt_token_ids) - limit)
-                prompt_token_ids = prompt_token_ids[-limit:]
             multimodal_data = {}
             # NOTE: when running in `generation_only` for disagg, this is the code path we expect to hit.
             if disaggregated_params is not None and disaggregated_params.mrope_position_ids_handle is not None:
@@ -1651,6 +1647,34 @@ class BaseLLM:
                 raise ValueError(
                     "Multimodal handoff differs from the processed prompt or item runs"
                 )
+
+        # A processor can return plain IDs after it checks media placeholders.
+        # Prepared inputs, handoffs and positioned rows keep their original layout.
+        limit = prompt_id_limit(sampling_params.truncate_prompt_tokens,
+                                disaggregated_params)
+        if (limit is not None and prompt_token_ids is not None
+                and len(prompt_token_ids) > limit and prepared is None
+                and prompt_embeds is None and multimodal_params is None
+                and not inputs.get("multi_modal_data")
+                and inputs.get("multi_modal_embeddings") is None
+                and not has_mm_handoff and not self._is_encoder_decoder_model()
+                and (disaggregated_params is None
+                     or disaggregated_params.prompt_embeds is None)):
+            dropped = len(prompt_token_ids) - limit
+            # Validate the full prompt, including the IDs the executor will never see.
+            if getattr(self, "_is_remote_engine_frontend", False) is True:
+                from .engine_client.grpc.request_mapper import \
+                    apply_prompt_truncation
+                prompt_token_ids = apply_prompt_truncation(
+                    prompt_token_ids, sampling_params)
+            else:
+                if isinstance(
+                        prompt_token_ids, list
+                ) and not BaseLLM._is_token_id_list(prompt_token_ids):
+                    raise TypeError("prompt_token_ids must contain integers")
+                prompt_token_ids = prompt_token_ids[-limit:]
+            if postproc_params and postproc_params.postproc_args:
+                postproc_params.postproc_args.num_truncated_prompt_tokens = dropped
 
         if export_handles:
             assert multimodal_params is not None

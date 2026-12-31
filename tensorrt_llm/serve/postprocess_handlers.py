@@ -943,10 +943,12 @@ class CompletionPostprocArgs(PostprocArgs):
         )
 
 
-def create_completion_logprobs(token_ids: List[int],
-                               tokenizer: TransformersTokenizer,
-                               logprobs: List[float] | TokenLogprobs,
-                               initial_offset: int = 0) -> CompletionLogProbs:
+def create_completion_logprobs(
+        token_ids: List[int],
+        tokenizer: TransformersTokenizer,
+        logprobs: List[float] | TokenLogprobs,
+        initial_offset: int = 0,
+        first_token: Optional[str] = None) -> CompletionLogProbs:
     assert len(token_ids) == len(logprobs), \
             "token_ids and logprobs have different lengths"
     text_offset = []
@@ -956,17 +958,18 @@ def create_completion_logprobs(token_ids: List[int],
     # A token's offset is where it starts: the length of the text before it.
     offset = initial_offset
     for token_id, logprob in zip(token_ids, logprobs):
+        token = first_token if not tokens and first_token is not None else tokenizer.decode(
+            token_id)
         if isinstance(logprob, dict):
             token_logprobs.append(max(logprob[token_id].logprob, -9999.0))
             top_logprobs_list.append({
-                tokenizer.decode(tid):
+                (token if tid == token_id else tokenizer.decode(tid)):
                 max(lp.logprob, -9999.0)
                 for tid, lp in logprob.items()
             })
         else:
             token_logprobs.append(max(logprob, -9999.0))
 
-        token = tokenizer.decode(token_id)
         text_offset.append(offset)
         offset += len(token)
         tokens.append(token)
@@ -1014,10 +1017,14 @@ def create_echo_prompt_logprobs(
         tokens.append(token)
         offsets.append(offset)
         offset += len(token)
+    first_token = (tokens[-1] if scored_ids
+                   and scored_ids[0] == prompt_token_ids[unscored - 1] else
+                   None)
     scored = create_completion_logprobs(scored_ids,
                                         tokenizer,
                                         prompt_logprobs[:len(scored_ids)],
-                                        initial_offset=offset)
+                                        initial_offset=offset,
+                                        first_token=first_token)
     top_logprobs = ([None] * unscored + scored.top_logprobs if prompt_logprobs
                     and isinstance(prompt_logprobs[0], dict) else [])
     return CompletionLogProbs(text_offset=offsets + scored.text_offset,

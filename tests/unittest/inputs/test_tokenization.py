@@ -42,8 +42,7 @@ def tokenizer():
 PROMPT = "hello world again hello world"
 
 
-@pytest.mark.parametrize("as_dict", [False, True])
-@pytest.mark.parametrize("limit", [None, 1, 2, 4, 5])
+@pytest.mark.parametrize("as_dict,limit", [(False, k) for k in (None, 1, 2, 4, 5)] + [(True, 2)])
 def test_truncate_token_ids(as_dict: bool, limit: Optional[int]) -> None:
     llm = SimpleNamespace(
         _copy_prompt_inputs=BaseLLM._copy_prompt_inputs, _is_encoder_decoder_model=lambda: False
@@ -54,6 +53,42 @@ def test_truncate_token_ids(as_dict: bool, limit: Optional[int]) -> None:
     result, *_ = BaseLLM._preprocess(llm, inputs, params)
     assert result == (ids[-limit:] if limit is not None else ids)
     assert ids == [10, 20, 30, 40]
+    if limit is None or limit >= len(ids):
+        assert result is ids
+
+
+@pytest.mark.parametrize("limit", [True, 5.5])
+def test_truncate_token_ids_requires_integer(limit: Any) -> None:
+    with pytest.raises(ValueError, match="truncate_prompt_tokens"):
+        SamplingParams(truncate_prompt_tokens=limit)
+
+
+@pytest.mark.parametrize("inputs", ["text", {"prompt_token_ids": [10, 20], "multi_modal_data": {}}])
+def test_truncate_plain_processor_output(inputs: Any) -> None:
+    from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
+
+    seen = []
+
+    def process(prompt, params):
+        seen.append(prompt)
+        return [10, 20], {}
+
+    llm = SimpleNamespace(
+        _copy_prompt_inputs=BaseLLM._copy_prompt_inputs,
+        _is_encoder_decoder_model=lambda: False,
+        args=SimpleNamespace(disable_mm_encoder=False),
+        input_processor=process,
+    )
+    args = PostprocArgs()
+    result, *_ = BaseLLM._preprocess(
+        llm,
+        inputs,
+        SamplingParams(truncate_prompt_tokens=1),
+        postproc_params=PostprocParams(postproc_args=args),
+    )
+    assert len(seen) == 1
+    assert result == [20]
+    assert args.num_truncated_prompt_tokens == 1
 
 
 def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
@@ -63,6 +98,7 @@ def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
     # Completions can save the full prompt IDs before handing them to BaseLLM.
     ids = [10, 20, 30, 40]
     args = CompletionPostprocArgs(echo=True, prompt="a b c d", prompt_token_ids=ids.copy())
+    args.num_prompt_tokens_offset = 3
     llm = MagicMock(_encode_only=False)
     llm._executor.is_shutdown.return_value = False
     llm.args.return_perf_metrics = False
@@ -81,6 +117,7 @@ def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
     assert llm._executor.generate_async.call_args.args[0] == [30, 40]
     assert args.num_truncated_prompt_tokens == 2
     assert args.num_prompt_tokens == 2
+    assert args.num_prompt_tokens_offset == 2
 
 
 def test_truncate_token_ids_preserves_generation_handoff() -> None:

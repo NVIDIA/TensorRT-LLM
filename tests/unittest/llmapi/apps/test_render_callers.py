@@ -201,6 +201,52 @@ class TestRouterWriteBack:
         assert ids == self._expected_ids(tokenizer, request)
         assert request.prompt_token_ids == ids
 
+    def test_binding_limit_keeps_text_for_the_worker(self, router, tokenizer) -> None:
+        from tensorrt_llm.serve.openai_protocol import CompletionRequest
+
+        self._trust(router, tokenizer)
+        text = CompletionRequest(model="m", prompt="hello world", truncate_prompt_tokens=1)
+        chat = chat_request(truncate_prompt_tokens=1)
+        for request in (text, chat):
+            key = router._routing_key_sync(request)
+            assert not key["block_hashes_by_algo"]
+            assert key["num_tokens"] > 0
+        assert text.prompt == "hello world"
+        assert chat.prompt_token_ids is None
+
+    def test_harmony_limits_only_plain_ids(self) -> None:
+        res = resources(None, use_harmony=True)
+        request = chat_request(truncate_prompt_tokens=1)
+        with mock.patch.object(res.extension, "render_prompt", return_value=[10, 20]):
+            assert render_chat(request, res).token_ids == [20]
+        media = [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.com/img"}}],
+            }
+        ]
+        request = chat_request(messages=media, prompt_token_ids=[10, 20], truncate_prompt_tokens=1)
+        assert render_chat(request, res).token_ids == [10, 20]
+
+    def test_binding_limit_skips_prefix_routing_but_keeps_load(self) -> None:
+        from tensorrt_llm.serve.openai_protocol import CompletionRequest
+
+        router, patcher = _Router.build(None, ["server1"])
+        ids = list(range(96))
+        chat = chat_request(prompt_token_ids=ids, truncate_prompt_tokens=2)
+        try:
+            for request in (
+                CompletionRequest(model="m", prompt=ids, truncate_prompt_tokens=2),
+                chat,
+            ):
+                key = router._routing_key_sync(request)
+                assert not key["block_hashes_by_algo"]
+                assert key["conv_key"] is None
+                assert key["num_tokens"] == len(ids)
+            assert chat.prompt_token_ids == ids
+        finally:
+            patcher.stop()
+
     def test_ids_are_not_forwarded_when_a_worker_reports_no_fingerprint(
         self, router, tokenizer
     ) -> None:

@@ -322,6 +322,17 @@ class TestCompletionsRender:
         # Each item carries its own prompt, not the whole batch.
         assert [item["request"]["prompt"] for item in prepared] == ["hello", "world"]
 
+    def test_render_id_suffix_preserves_the_original_request(self) -> None:
+        client = TestClient(build_render_app(resources(None), served_model_name="m"))
+        ids = [10, 20, 30, 40]
+        (completion,) = self._render(client, ids, truncate_prompt_tokens=2).json()
+        assert completion["token_ids"] == [30, 40]
+        assert completion["request"]["prompt"] == ids
+        body = {**CHAT_BODY, "prompt_token_ids": ids, "truncate_prompt_tokens": 2}
+        chat = client.post("/v1/chat/completions/render", json=body).json()
+        assert chat["token_ids"] == [30, 40]
+        assert chat["request"]["prompt_token_ids"] == ids
+
     def test_token_prompts_pass_through(self, client) -> None:
         (single,) = self._render(client, [5, 6, 7]).json()
         batch = self._render(client, [[1, 2], [3]]).json()

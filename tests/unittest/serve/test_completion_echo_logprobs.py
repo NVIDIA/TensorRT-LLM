@@ -72,7 +72,7 @@ class _Tokenizer:
         return "".join(_TEXT[t] for t in ids)
 
 
-def _args(stream=False, n=1, truncated=0):
+def _args(stream=False, n=1, truncated: int = 0):
     request = CompletionRequest(
         model="m", prompt="The sky is", echo=True, logprobs=1, max_tokens=2, stream=stream, n=n
     )
@@ -188,7 +188,7 @@ def test_echo_with_logprobs_requests_prompt_logprobs_only_on_pytorch_backend(
 
 
 @pytest.mark.parametrize("truncated", [0, 2])
-def test_response_reports_prompt_then_generated_logprobs(truncated):
+def test_response_reports_prompt_then_generated_logprobs(truncated: int):
     output = SimpleNamespace(
         index=0,
         text=" blue",
@@ -223,7 +223,7 @@ def test_response_reports_prompt_then_generated_logprobs(truncated):
 
 
 @pytest.mark.parametrize("truncated", [0, 2])
-def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(truncated):
+def test_stream_reports_prompt_logprobs_in_the_first_chunk_only(truncated: int):
     args = _args(stream=True, truncated=truncated)
     first = _stream_logprobs(
         args,
@@ -467,7 +467,7 @@ def test_echo_prompt_logprobs_with_flat_floats_keeps_top_logprobs_empty(
     assert result.top_logprobs == []
 
 
-def test_truncated_echo_reuses_decoding_without_merging_positions():
+def test_truncated_echo_reuses_decoding_without_merging_positions() -> None:
     tokenizer = _Tokenizer()
     with patch.object(tokenizer, "decode", wraps=tokenizer.decode) as decode:
         result = create_echo_prompt_logprobs(
@@ -477,6 +477,22 @@ def test_truncated_echo_reuses_decoding_without_merging_positions():
     assert result.tokens == ["The", " sky", "The", " sky", " is"]
     assert result.text_offset == [0, 3, 7, 10, 14]
     assert result.token_logprobs == [None, None, None, None, -0.5]
+
+
+@pytest.mark.parametrize("top", [False, True])
+def test_truncated_echo_decodes_the_boundary_once(top: bool) -> None:
+    tokenizer = _Tokenizer()
+    scores = (
+        [{10: Logprob(logprob=-0.5, rank=1), 11: Logprob(logprob=-1.0, rank=2)}] if top else [-0.5]
+    )
+    with patch.object(tokenizer, "decode", wraps=tokenizer.decode) as decode:
+        result = create_echo_prompt_logprobs(
+            [10, 10, 10], tokenizer, scores, num_truncated_tokens=1
+        )
+        assert decode.call_count == (2 if top else 1)
+    assert result.text_offset == [0, 3, 6]
+    assert result.token_logprobs == [None, None, -0.5]
+    assert result.top_logprobs == ([None, None, {"The": -0.5, " sky": -1.0}] if top else [])
 
 
 def test_echo_prompt_logprobs_single_token_with_dicts_reports_none_top_logprob():

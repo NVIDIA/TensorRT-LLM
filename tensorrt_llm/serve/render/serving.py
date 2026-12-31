@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from tensorrt_llm.serve import envs
 
-from .chat import arender_chat, tokenize_rendered
+from .chat import arender_chat, rendered_prompt_ids, tokenize_rendered
 from .prompt_types import (
     PreparedContext,
     ReasoningParserKwargs,
@@ -188,7 +188,7 @@ class ServingRender:
                 except UnsupportedRenderError as error:
                     raise RenderRequestError(400, str(error)) from error
             else:
-                token_ids = list(prompt)
+                token_ids = rendered_prompt_ids(request, resources, prompt)
             results.append(
                 RenderedRequest(
                     kind="completion",

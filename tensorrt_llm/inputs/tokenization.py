@@ -271,6 +271,20 @@ def _encode(tokenizer: Any, prompt: str, add_special_tokens: bool, kwargs: dict)
         return tokenizer.encode(prompt, allowed_special=TIKTOKEN_ALLOWED_SPECIAL_TOKENS)
 
 
+def prompt_id_limit(limit: int | None, disaggregated_params: Any) -> int | None:
+    """Only aggregate requests without fixed media positions can drop prompt IDs."""
+    if (
+        limit is not None
+        and disaggregated_params is not None
+        and (
+            disaggregated_params.request_type != "context_and_generation"
+            or disaggregated_params.multimodal_positions is not None
+        )
+    ):
+        return None
+    return limit
+
+
 def tokenize_prompt(
     tokenizer: Any,
     prompt: str,
