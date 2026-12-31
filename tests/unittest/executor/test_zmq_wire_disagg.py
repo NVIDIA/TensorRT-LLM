@@ -4363,3 +4363,268 @@ def test_disagg_prompt_embeds_context_handoff_and_generation_roundtrip() -> None
             handle=1213,
             prompt_embeds=identity,
         )
+
+    # 11. Originating generation-first context_only requests omit KvHandoff.prompt_embeds
+    #     (field 23) on context responses even when the response handoff's own schedule_style is
+    #     UNSPECIFIED, both via encode_result_handoff / step encoders and end-to-end through
+    #     worker_decode_raw_frame + worker_publish_responses (and lazy stream-state fallback).
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        encode_step_responses,
+        encode_step_responses_bytes,
+    )
+    from tensorrt_llm.executor.zmq_wire.transport import (
+        ChannelTag,
+        pack_raw_frame,
+        unpack_raw_frame,
+    )
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
+
+    gf_ctx_res = _context_result()
+    gf_ctx_res.context_phase_params.prompt_embeds = identity
+    gf_encoded = disagg_codec.encode_result_handoff(
+        gf_ctx_res,
+        handle=1215,
+        prompt_embeds=identity,
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+    )
+    gf_encoded_kv = pb.disagg_pb2.KvHandoff()
+    gf_encoded_kv.ParseFromString(gf_encoded.handoff_bytes)
+    assert gf_encoded_kv.schedule_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED
+    assert not gf_encoded_kv.HasField("prompt_embeds")
+    assert disagg_codec.decode_handoff(gf_encoded)["prompt_embeds"] is None
+
+    # Pre-existing unsigned SignedHandoff with UNSPECIFIED schedule_style skips field 23 when
+    # originating context request is generation-first, and rejects one that already carries it.
+    gf_preexisting_out = disagg_codec.encode_result_handoff(
+        types.SimpleNamespace(signed_handoff=orig_signed),
+        handle=1215,
+        prompt_embeds=identity,
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+    )
+    assert gf_preexisting_out.SerializeToString() == orig_signed.SerializeToString()
+    with pytest.raises(ValueError, match="GENERATION_FIRST"):
+        disagg_codec.encode_result_handoff(
+            types.SimpleNamespace(signed_handoff=attached),
+            handle=1215,
+            schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        )
+
+    # Direct step encoders skip field 23 when schedule_style_by_client is generation-first.
+    gf_smsg = encode_step_responses(
+        [ZmqStepResponse(1215, 1215, result=gf_ctx_res)],
+        frame_seq=1,
+        prompt_embeds_by_client={1215: identity},
+        schedule_style_by_client={1215: DisaggScheduleStyle.GENERATION_FIRST},
+    )
+    gf_step_kv = pb.disagg_pb2.KvHandoff()
+    gf_step_kv.ParseFromString(gf_smsg.frame.extras[0].handoff.handoff_bytes)
+    assert not gf_step_kv.HasField("prompt_embeds")
+
+    gf_smsg_bytes = encode_step_responses_bytes(
+        [ZmqStepResponse(1215, 1215, result=gf_ctx_res)],
+        frame_seq=2,
+        prompt_embeds_by_client={1215: identity},
+        schedule_style_by_client={1215: "generation_first"},
+    )
+    gf_smsg_parsed = pb.session_pb2.ServerMessage()
+    gf_smsg_parsed.ParseFromString(gf_smsg_bytes)
+    gf_step_bytes_kv = pb.disagg_pb2.KvHandoff()
+    gf_step_bytes_kv.ParseFromString(gf_smsg_parsed.frame.extras[0].handoff.handoff_bytes)
+    assert not gf_step_bytes_kv.HasField("prompt_embeds")
+
+    # End-to-end strict ZeroMQ context_only + generation_first request -> worker publish.
+    gf_ctx_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only",
+            schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        ),
+        prompt_embeds=embeds,
+    ).set_id(1216)
+    gf_ctx_cmsg = encode_generation_requests([gf_ctx_req])
+    gf_ctx_raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, gf_ctx_cmsg.SerializeToString(), key)
+    (rebuilt_gf_ctx,) = worker_decode_raw_frame(gf_ctx_raw, key, worker=worker)
+    assert rebuilt_gf_ctx.disaggregated_params is not None
+    assert (
+        rebuilt_gf_ctx.disaggregated_params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+    )
+    assert rebuilt_gf_ctx.prompt_embeds is not None
+    assert torch.equal(rebuilt_gf_ctx.prompt_embeds.embeds, embeds.embeds)
+
+    lane.sent.clear()
+    gf_pub_res = _context_result()
+    gf_pub_res.context_phase_params.prompt_embeds = identity
+    assert (
+        worker_publish_responses(
+            worker,
+            [ZmqStepResponse(1216, 1216, result=gf_pub_res)],
+            mode="strict",
+        )
+        is True
+    )
+    raw_tag, _raw_sub, raw_smsg_payload = unpack_raw_frame(lane.sent[0], key)
+    assert raw_tag == ChannelTag.SERVER_MESSAGE
+    raw_smsg = pb.session_pb2.ServerMessage()
+    raw_smsg.ParseFromString(raw_smsg_payload)
+    raw_kv = pb.disagg_pb2.KvHandoff()
+    raw_kv.ParseFromString(raw_smsg.frame.extras[0].handoff.handoff_bytes)
+    assert raw_kv.schedule_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED
+    assert not raw_kv.HasField("prompt_embeds")
+    (dec_gf_ctx,) = proxy_decode_raw_frame(lane.sent[0], key)
+    dec_gf_res = require_step_result(dec_gf_ctx)
+    assert isinstance(dec_gf_res.context_phase_params, ZmqContextPhaseParams)
+    assert dec_gf_res.context_phase_params.prompt_embeds is None
+
+    # Lazy _get_or_init_stream_state fallback (e.g. non-proto request submission) also omits field 23.
+    gf_lazy_req = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(
+            request_type="context_only",
+            schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        ),
+        prompt_embeds=embeds,
+    ).set_id(1217)
+    worker._results[1217] = GenerationResult(
+        gf_lazy_req, disaggregated_params=gf_lazy_req.disaggregated_params
+    )
+    lane.sent.clear()
+    gf_lazy_res = _context_result()
+    gf_lazy_res.context_phase_params.prompt_embeds = identity
+    assert (
+        worker_publish_responses(
+            worker,
+            [ZmqStepResponse(1217, 1217, result=gf_lazy_res)],
+            mode="strict",
+        )
+        is True
+    )
+    lazy_tag, _lazy_sub, lazy_smsg_payload = unpack_raw_frame(lane.sent[0], key)
+    assert lazy_tag == ChannelTag.SERVER_MESSAGE
+    lazy_smsg = pb.session_pb2.ServerMessage()
+    lazy_smsg.ParseFromString(lazy_smsg_payload)
+    lazy_kv = pb.disagg_pb2.KvHandoff()
+    lazy_kv.ParseFromString(lazy_smsg.frame.extras[0].handoff.handoff_bytes)
+    assert lazy_kv.schedule_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED
+    assert not lazy_kv.HasField("prompt_embeds")
+    (dec_gf_lazy,) = proxy_decode_raw_frame(lane.sent[0], key)
+    assert require_step_result(dec_gf_lazy).context_phase_params.prompt_embeds is None
+
+    # Explicit CONTEXT_FIRST control keeps field 23 intact.
+    cf_encoded = disagg_codec.encode_result_handoff(
+        gf_ctx_res,
+        handle=1218,
+        prompt_embeds=identity,
+        schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+    )
+    cf_encoded_kv = pb.disagg_pb2.KvHandoff()
+    cf_encoded_kv.ParseFromString(cf_encoded.handoff_bytes)
+    assert cf_encoded_kv.HasField("prompt_embeds")
+
+    # Pre-existing GENERATION_FIRST SignedHandoff carrying field 23 is rejected even when
+    # prompt_embeds and schedule_style are omitted.
+    with pytest.raises(ValueError, match="GENERATION_FIRST"):
+        disagg_codec.encode_result_handoff(
+            types.SimpleNamespace(signed_handoff=bad_gf_signed),
+            handle=1218,
+        )
+
+    # Pre-built FrameRow with field 23 in RowExtra.handoff is rejected for generation-first.
+    from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+
+    prebuilt_gf_row = wc.FrameRow(
+        handle=1218,
+        tokens=[],
+        finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+        row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE | wc.ROW_FLAG_HAS_EXTRA,
+        extra=pb.output_pb2.RowExtra(handoff=attached),
+    )
+    prebuilt_self_gf_row = wc.FrameRow(
+        handle=1218,
+        tokens=[],
+        finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+        row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE | wc.ROW_FLAG_HAS_EXTRA,
+        extra=pb.output_pb2.RowExtra(handoff=bad_gf_signed),
+    )
+    for bad_row, style_map in (
+        (prebuilt_gf_row, {1218: DisaggScheduleStyle.GENERATION_FIRST}),
+        (prebuilt_self_gf_row, None),
+        (prebuilt_self_gf_row, {1218: DisaggScheduleStyle.CONTEXT_FIRST}),
+    ):
+        with pytest.raises(ValueError, match="GENERATION_FIRST"):
+            encode_step_responses([bad_row], frame_seq=3, schedule_style_by_client=style_map)
+        with pytest.raises(ValueError, match="GENERATION_FIRST"):
+            encode_step_responses_bytes([bad_row], frame_seq=4, schedule_style_by_client=style_map)
+
+    # Mixed strict-mode batch isolates corrupt SignedHandoff (DecodeError) and invalid
+    # schedule_style (ValueError / OverflowError) without aborting healthy sibling responses.
+    from tensorrt_llm.executor.utils import ErrorResponse
+
+    for bad_cid, bad_dp, bad_res in (
+        (
+            1219,
+            DisaggregatedParams(
+                request_type="context_only",
+                schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+            ),
+            types.SimpleNamespace(
+                is_final=True,
+                is_request_done=True,
+                output_token_ids=[[]],
+                finish_reasons=[0],
+                signed_handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=b"\xff\xff\xff\xff"),
+            ),
+        ),
+        (
+            1220,
+            types.SimpleNamespace(request_type="context_only", schedule_style="bogus_style"),
+            _context_result(),
+        ),
+        (
+            1221,
+            types.SimpleNamespace(request_type="context_only", schedule_style=float("inf")),
+            _context_result(),
+        ),
+    ):
+        ok_cid = bad_cid + 100
+        bad_req = GenerationRequest(
+            token_ids,
+            SamplingParams(max_tokens=1),
+            disaggregated_params=bad_dp,
+            prompt_embeds=embeds,
+        ).set_id(bad_cid)
+        ok_req = GenerationRequest(
+            token_ids,
+            SamplingParams(max_tokens=1),
+            disaggregated_params=DisaggregatedParams(
+                request_type="context_only",
+                schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+            ),
+            prompt_embeds=embeds,
+        ).set_id(ok_cid)
+        worker._results[bad_cid] = GenerationResult(bad_req, disaggregated_params=bad_dp)
+        worker._results[ok_cid] = GenerationResult(
+            ok_req, disaggregated_params=ok_req.disaggregated_params
+        )
+        ok_res = _context_result()
+        ok_res.context_phase_params.prompt_embeds = identity
+        lane.sent.clear()
+        assert (
+            worker_publish_responses(
+                worker,
+                [
+                    ZmqStepResponse(bad_cid, bad_cid, result=bad_res),
+                    ZmqStepResponse(ok_cid, ok_cid, result=ok_res),
+                ],
+                mode="strict",
+            )
+            is True
+        )
+        assert len(lane.sent) == 1
+        dec_mixed = proxy_decode_raw_frame(lane.sent[0], key)
+        by_cid = {r.client_id: r for r in dec_mixed}
+        assert isinstance(by_cid[bad_cid], ErrorResponse)
+        assert not isinstance(by_cid[ok_cid], ErrorResponse)
+        assert require_step_result(by_cid[ok_cid]).context_phase_params.prompt_embeds is None

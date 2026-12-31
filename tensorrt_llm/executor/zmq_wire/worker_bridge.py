@@ -63,7 +63,11 @@ from .codec import (
     unlink_untracked_shm,
     unsupported_result_tensor_reason,
 )
-from .disagg_codec import DisaggNotSupportedError, unsupported_result_reason
+from .disagg_codec import (
+    DisaggNotSupportedError,
+    schedule_style_to_proto,
+    unsupported_result_reason,
+)
 from .tensor_handles import (
     VerifiedTensorHandle,
     is_external_tensor_handle,
@@ -109,6 +113,35 @@ class _ClientStreamState:
     max_tokens_emitted: bool = False
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
     prompt_embeds_identity: Optional[object] = None
+    ctx_schedule_style: Optional[object] = None
+
+
+def _extract_ctx_handoff_state(
+    disagg_params: object,
+    prompt_embeds: object,
+) -> tuple[Optional[object], Optional[object]]:
+    """Return ``(ctx_schedule_style, prompt_embeds_identity)`` for context-only requests."""
+    if (
+        disagg_params is None
+        or str(getattr(disagg_params, "request_type", "") or "").lower() != "context_only"
+    ):
+        return None, None
+    ctx_schedule_style = getattr(disagg_params, "schedule_style", None)
+    try:
+        is_generation_first = (
+            schedule_style_to_proto(ctx_schedule_style)
+            == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+        )
+    except (TypeError, ValueError, OverflowError):
+        return ctx_schedule_style, None
+    if prompt_embeds is None or is_generation_first:
+        return ctx_schedule_style, None
+    identity = (
+        prompt_embeds.identity_only()
+        if getattr(prompt_embeds, "embeds", None) is not None
+        else prompt_embeds
+    )
+    return ctx_schedule_style, identity
 
 
 _CLIENT_FIRST_GEN_TOKEN: dict[tuple[int, int], int] = {}
@@ -121,6 +154,7 @@ _SEND_DELIVERED = threading.local()
 _RECOVERABLE_ENCODE_ERRORS = (
     ValueError,
     TypeError,
+    DecodeError,
     DisaggNotSupportedError,
     StrictProtoWireError,
     OverflowError,
@@ -1170,17 +1204,9 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     if dreq.trace:
         gen_req.trace_headers = dict(dreq.trace)
     if worker is not None:
-        ctx_prompt_embeds_identity = None
-        if (
-            dreq.prompt_embeds is not None
-            and disagg_params is not None
-            and str(getattr(disagg_params, "request_type", "") or "").lower() == "context_only"
-        ):
-            ctx_prompt_embeds_identity = (
-                dreq.prompt_embeds.identity_only()
-                if getattr(dreq.prompt_embeds, "embeds", None) is not None
-                else dreq.prompt_embeds
-            )
+        ctx_schedule_style, ctx_prompt_embeds_identity = _extract_ctx_handoff_state(
+            disagg_params, dreq.prompt_embeds
+        )
         worker_key = _worker_state_key(worker)
         with _GLOBAL_LOCK:
             _CLIENT_STREAM_STATE[(worker_key, int(dreq.handle))] = _ClientStreamState(
@@ -1189,6 +1215,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                 prompt_len=gen_req.prompt_len,
                 requested_max_tokens=_requested_max_tokens(sp),
                 prompt_embeds_identity=ctx_prompt_embeds_identity,
+                ctx_schedule_style=ctx_schedule_style,
             )
     return gen_req
 
@@ -1831,6 +1858,7 @@ def _get_or_init_stream_state(
     effective_max_tokens = 0
     requested_max_tokens = 0
     prompt_embeds_identity = None
+    ctx_schedule_style = None
     gen_res = _lookup_worker_result(worker, cid)
     if gen_res is not _UNTRACKED and gen_res is not None:
         sp = getattr(gen_res, "sampling_params", None)
@@ -1842,16 +1870,7 @@ def _get_or_init_stream_state(
         if gen_req is not None:
             gen_pe = getattr(gen_req, "prompt_embeds", None)
             gen_dp = getattr(gen_req, "disaggregated_params", None)
-            if (
-                gen_pe is not None
-                and gen_dp is not None
-                and str(getattr(gen_dp, "request_type", "") or "").lower() == "context_only"
-            ):
-                prompt_embeds_identity = (
-                    gen_pe.identity_only()
-                    if getattr(gen_pe, "embeds", None) is not None
-                    else gen_pe
-                )
+            ctx_schedule_style, prompt_embeds_identity = _extract_ctx_handoff_state(gen_dp, gen_pe)
             eff_max = getattr(gen_req, "_wire_effective_max_tokens", None)
             if isinstance(eff_max, int) and not isinstance(eff_max, bool) and eff_max > 0:
                 effective_max_tokens = eff_max
@@ -1875,6 +1894,7 @@ def _get_or_init_stream_state(
         effective_max_tokens=effective_max_tokens,
         requested_max_tokens=requested_max_tokens,
         prompt_embeds_identity=prompt_embeds_identity,
+        ctx_schedule_style=ctx_schedule_style,
     )
     with _GLOBAL_LOCK:
         existing = _CLIENT_STREAM_STATE.get((worker_key, cid))
@@ -2001,6 +2021,7 @@ def _encode_lane_bytes(
     effective_max_tokens_by_client: Optional[Mapping[int, tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]],
     prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
+    schedule_style_by_client: Optional[Mapping[int, object]] = None,
     max_inline_bytes: Optional[int] = None,
 ) -> tuple[bytes, list[ProtoMessage]]:
     """Encode one lane into ServerMessage bytes, returning ``(bytes, written_shm_locs)``."""
@@ -2024,6 +2045,7 @@ def _encode_lane_bytes(
             effective_max_tokens_by_client=effective_max_tokens_by_client or None,
             prior_token_counts=prior_token_counts or None,
             prompt_embeds_by_client=prompt_embeds_by_client or None,
+            schedule_style_by_client=schedule_style_by_client or None,
             **extra_kwargs,
         )
         return smsg_bytes, list(captured_shm)
@@ -2272,6 +2294,7 @@ def worker_publish_responses(
     prompt_len_by_lane: dict[int, dict[int, int]] = {}
     effective_max_tokens_by_lane: dict[int, dict[int, tuple[int, bool]]] = {}
     prompt_embeds_by_lane: dict[int, dict[int, object]] = {}
+    schedule_style_by_lane: dict[int, dict[int, object]] = {}
     prior_tokens_by_lane: dict[int, dict[tuple[int, int], int]] = {}
     token_updates_by_lane: dict[int, list[tuple[int, int, int]]] = {}
     deferred_tok_cids_by_lane: dict[int, set[int]] = {}
@@ -2348,6 +2371,8 @@ def worker_publish_responses(
                 prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
             if stream_state.prompt_embeds_identity is not None:
                 prompt_embeds_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_embeds_identity
+            if stream_state.ctx_schedule_style is not None:
+                schedule_style_by_lane.setdefault(fid, {})[cid] = stream_state.ctx_schedule_style
             if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
                 # Admission can lower the recorded budget: the request's first response carries
                 # the limit it runs with. The limit is clamped when the caller asked for more.
@@ -2634,6 +2659,7 @@ def worker_publish_responses(
             lane_prompt_len = prompt_len_by_lane.get(fid)
             lane_eff_max = effective_max_tokens_by_lane.get(fid)
             lane_prompt_embeds = prompt_embeds_by_lane.get(fid)
+            lane_schedule_style = schedule_style_by_lane.get(fid)
             lane_prior = prior_tokens_by_lane.get(fid)
             try:
                 smsg_bytes, written_shm = _encode_lane_bytes(
@@ -2650,6 +2676,7 @@ def worker_publish_responses(
                     effective_max_tokens_by_client=lane_eff_max,
                     prior_token_counts=lane_prior,
                     prompt_embeds_by_client=lane_prompt_embeds,
+                    schedule_style_by_client=lane_schedule_style,
                 )
             except _RECOVERABLE_ENCODE_ERRORS as enc_exc:
                 if not strict:
@@ -2688,6 +2715,7 @@ def worker_publish_responses(
                             effective_max_tokens_by_client=lane_eff_max,
                             prior_token_counts=lane_prior,
                             prompt_embeds_by_client=lane_prompt_embeds,
+                            schedule_style_by_client=lane_schedule_style,
                             max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                         )
                         if len(retry_bytes) > _STRICT_INLINE_RETRY_MAX_BYTES:
@@ -2777,6 +2805,7 @@ def worker_publish_responses(
                                 effective_max_tokens_by_client=lane_eff_max,
                                 prior_token_counts=lane_prior,
                                 prompt_embeds_by_client=lane_prompt_embeds,
+                                schedule_style_by_client=lane_schedule_style,
                                 max_inline_bytes=probe_inline_cap,
                             )
                             if probe_shm:
@@ -2867,6 +2896,7 @@ def worker_publish_responses(
                                     effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                     prompt_embeds_by_client=lane_prompt_embeds,
+                                    schedule_style_by_client=lane_schedule_style,
                                     max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                                 )
                                 if len(retry_bytes) <= _STRICT_INLINE_RETRY_MAX_BYTES:
@@ -2910,6 +2940,7 @@ def worker_publish_responses(
                                     effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                     prompt_embeds_by_client=lane_prompt_embeds,
+                                    schedule_style_by_client=lane_schedule_style,
                                 )
                                 break
                             repaired_rsps[victim_idx] = _isolate_item(
@@ -2935,6 +2966,7 @@ def worker_publish_responses(
                                 effective_max_tokens_by_client=lane_eff_max,
                                 prior_token_counts=lane_prior,
                                 prompt_embeds_by_client=lane_prompt_embeds,
+                                schedule_style_by_client=lane_schedule_style,
                             )
                         except OSError as repaired_os_exc:
                             logger.warning(
@@ -2958,6 +2990,7 @@ def worker_publish_responses(
                                     effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                     prompt_embeds_by_client=lane_prompt_embeds,
+                                    schedule_style_by_client=lane_schedule_style,
                                     max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                                 )
                                 if len(retry_bytes) > _STRICT_INLINE_RETRY_MAX_BYTES:
@@ -2999,6 +3032,7 @@ def worker_publish_responses(
                                     effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                     prompt_embeds_by_client=lane_prompt_embeds,
+                                    schedule_style_by_client=lane_schedule_style,
                                 )
             current_written_shm = written_shm
             if smsg_bytes is None:

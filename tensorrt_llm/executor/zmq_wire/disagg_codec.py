@@ -999,25 +999,56 @@ def result_has_handoff(res: object) -> bool:
     )
 
 
+def validate_signed_handoff_schedule(
+    signed: pb.disagg_pb2.SignedHandoff,
+    *,
+    schedule_style: object = None,
+) -> None:
+    """Reject a KvHandoff that carries prompt_embeds under GENERATION_FIRST scheduling."""
+    is_generation_first = (
+        schedule_style_to_proto(schedule_style) == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    )
+    if is_generation_first:
+        handoff = _unpack_unsigned(signed)
+        if handoff.HasField("prompt_embeds"):
+            raise ValueError("GENERATION_FIRST KvHandoff must not carry prompt_embeds")
+        return
+    if not signed.mac and not signed.key_id:
+        handoff = _unpack_unsigned(signed)
+        if (
+            handoff.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+            and handoff.HasField("prompt_embeds")
+        ):
+            raise ValueError("GENERATION_FIRST KvHandoff must not carry prompt_embeds")
+
+
 def encode_result_handoff(
     res: object,
     handle: int,
     row_logprobs: Sequence[object] | None = None,
     *,
     prompt_embeds: object = None,
+    schedule_style: object = None,
 ) -> pb.disagg_pb2.SignedHandoff:
     """Encode the context phase's handoff state of an engine result as an unsigned SignedHandoff.
 
     ``row_logprobs`` is the row's per-token logprobs; its first entry becomes the first-token
-    logprob when the result carries no ``first_gen_log_probs``.
+    logprob when the result carries no ``first_gen_log_probs``. ``schedule_style`` is the
+    originating context request's native ``DisaggScheduleStyle`` (enum, int, or name); when it
+    is generation-first, ``KvHandoff.prompt_embeds`` is omitted even if the response handoff's
+    own ``schedule_style`` is unspecified.
     """
+    is_generation_first = (
+        schedule_style_to_proto(schedule_style) == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    )
     cpp = getattr(res, "context_phase_params", None)
-    pe = prompt_embeds
-    if pe is None:
+    pe = None if is_generation_first else prompt_embeds
+    if pe is None and not is_generation_first:
         pe = getattr(cpp, "prompt_embeds", None)
     signed = getattr(res, "signed_handoff", None)
     if isinstance(signed, pb.disagg_pb2.SignedHandoff):
         if pe is None:
+            validate_signed_handoff_schedule(signed, schedule_style=schedule_style)
             return signed
         handoff = _unpack_unsigned(signed)
         if handoff.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST:

@@ -4157,6 +4157,7 @@ def _build_frame_rows(
     effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
+    schedule_style_by_client: Optional[Mapping[int, object]] = None,
 ) -> list[wc.FrameRow]:
     from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError
 
@@ -4169,6 +4170,18 @@ def _build_frame_rows(
 
     for rsp in responses:
         if isinstance(rsp, wc.FrameRow):
+            row_style = (
+                schedule_style_by_client.get(int(rsp.handle))
+                if schedule_style_by_client is not None
+                else None
+            )
+            row_extra = rsp.parsed_extra()
+            if row_extra is not None and row_extra.HasField("handoff"):
+                disagg_codec.validate_signed_handoff_schedule(
+                    row_extra.handoff, schedule_style=row_style
+                )
+            elif row_style is not None:
+                disagg_codec.schedule_style_to_proto(row_style)
             frame_rows.append(rsp)
             continue
 
@@ -4682,6 +4695,11 @@ def _build_frame_rows(
                             if prompt_embeds_by_client is not None
                             else None
                         ),
+                        schedule_style=(
+                            schedule_style_by_client.get(handle)
+                            if schedule_style_by_client is not None
+                            else None
+                        ),
                     )
                 )
 
@@ -4934,6 +4952,7 @@ def encode_step_responses_bytes(
     effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
+    schedule_style_by_client: Optional[Mapping[int, object]] = None,
     backend: str | None = None,
 ) -> bytes:
     """Encode step responses directly into serialized ServerMessage{frame} bytes.
@@ -4950,6 +4969,7 @@ def encode_step_responses_bytes(
         and not beam_cids
         and not effective_max_tokens_by_client
         and not prompt_embeds_by_client
+        and not schedule_style_by_client
     ):
         native = _native.resolve(backend)
         encode_step_fast = getattr(native, "encode_step_fast", None) if native is not None else None
@@ -5003,6 +5023,7 @@ def encode_step_responses_bytes(
             effective_max_tokens_by_client=effective_max_tokens_by_client,
             prior_token_counts=prior_token_counts,
             prompt_embeds_by_client=prompt_embeds_by_client,
+            schedule_style_by_client=schedule_style_by_client,
         )
         out = wc.encode_frame_bytes(
             frame_rows,
@@ -5058,6 +5079,7 @@ def encode_step_responses(
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     prompt_embeds_by_client: Optional[Mapping[int, object]] = None,
+    schedule_style_by_client: Optional[Mapping[int, object]] = None,
 ) -> pb.session_pb2.ServerMessage:
     """Encode step responses (LlmResponse / ZmqStepResponse / dict) into ServerMessage(frame=...).
 
@@ -5088,6 +5110,7 @@ def encode_step_responses(
             prompt_len_by_client=prompt_len_by_client,
             prior_token_counts=prior_token_counts,
             prompt_embeds_by_client=prompt_embeds_by_client,
+            schedule_style_by_client=schedule_style_by_client,
         )
         frame = wc.encode_frame(
             frame_rows,
