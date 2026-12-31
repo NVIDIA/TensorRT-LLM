@@ -12,6 +12,7 @@ This guide covers the TRT-LLM PyTorch attention stack:
 - `tensorrt_llm/_torch/attention/qk_norm_attention.py`
 - `tensorrt_llm/_torch/attention/cross_attention.py`
 - `tensorrt_llm/_torch/attention/rotary_embedding.py`
+- `tensorrt_llm/_torch/attention/fp8_key_shift.py`
 - `tensorrt_llm/_torch/attention/kernels/`
 - `tensorrt_llm/_torch/attention/backends/`
 - `tensorrt_llm/_torch/attention/backends/sparse/`
@@ -93,9 +94,17 @@ hidden_states
 
 Important extension points in `Attention`:
 
+- `preprocess_qkv()`
 - `apply_rope()`
 - `apply_qk_norm()`
 - `convert_qkv()`
+
+`Fp8KeyShiftMixin` (`fp8_key_shift.py`) is an example for `preprocess_qkv()`. With an
+FP8 KV cache, the Qwen2 layers use it to subtract one constant vector per KV head from
+the rotated keys. Softmax ignores the constant, but the KV cache does not hold the
+original keys of the model. The
+[quantization guide](../../../docs/source/features/quantization.md#key-shift-for-qwen2-and-qwen25-models)
+describes the reason and the consequences for servers that exchange KV caches.
 
 If a source model needs extra Q/K processing, gating, scaling, or projection
 layout logic, the first question is whether it can stay at this module layer
@@ -1337,6 +1346,7 @@ Working rules:
 | `tensorrt_llm/_torch/attention/qk_norm_attention.py` | QK-norm attention module logic and fused QK-norm/RoPE/gate dispatch |
 | `tensorrt_llm/_torch/attention/cross_attention.py` | Encoder-decoder cross-attention module logic and cross-KV cache reuse |
 | `tensorrt_llm/_torch/attention/rotary_embedding.py` | Unfused RoPE and mRoPE modules shared across the attention stack |
+| `tensorrt_llm/_torch/attention/fp8_key_shift.py` | Shift of the keys that keeps the accuracy of an FP8 KV cache when the K projection has a large bias |
 | `tensorrt_llm/_torch/attention/kernels/` | Attention-owned fused kernels; callers own enablement checks and decide what to do when a kernel does not apply |
 | `tensorrt_llm/_torch/attention/backends/interface.py` | Backend contract, base metadata, capability hooks |
 | `tensorrt_llm/_torch/attention/backends/utils.py` | Backend and sparse-backend selection |

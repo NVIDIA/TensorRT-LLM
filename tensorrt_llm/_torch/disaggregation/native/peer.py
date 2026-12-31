@@ -217,6 +217,21 @@ class PeerRegistrar:
             f"local={local}, peer={peer}; set TRTLLM_CSA2_SWA_FP8_AMAX identically on every worker"
         )
 
+    def validate_key_transform_compatible(self, peer_ri: RankInfo) -> None:
+        """Require that both peers apply the same change to the keys in the KV cache.
+
+        The pages of both peers have the same size, so a transfer would succeed. The keys of the
+        context and of the generated tokens would then not match, and the output would be wrong.
+        """
+        local, peer = self._ri.key_transform, peer_ri.key_transform
+        if local == peer:
+            return
+        raise ValueError(
+            "PeerRegistrar: the keys in the KV cache differ "
+            f"(local key_transform={local}, peer={peer}); run the same TensorRT-LLM release on "
+            "every worker and set TRTLLM_FP8_KV_KEY_SHIFT identically"
+        )
+
     def validate_draft_layers_compatible(self, peer_ri: RankInfo) -> None:
         """Raise ValueError when the peers' shared draft KV layouts disagree.
 
@@ -280,6 +295,7 @@ class PeerRegistrar:
         self.validate_dkv_topology(peer_ri)
         self.validate_bounded_replay_compatible(peer_ri)
         self.validate_swa_scale_compatible(peer_ri)
+        self.validate_key_transform_compatible(peer_ri)
         if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
             return False
 

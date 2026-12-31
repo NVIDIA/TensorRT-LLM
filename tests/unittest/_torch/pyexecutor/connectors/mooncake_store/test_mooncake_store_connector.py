@@ -5624,6 +5624,18 @@ def test_codec_keys_separate_incompatible_kv_row_orders(store_config, fake_store
         m3_triton_reader.shutdown()
 
 
+def test_key_transform_separates_pages(store_config: Path, fake_store: FakeStore) -> None:
+    """Pages of shifted keys never match pages of unchanged keys, with or without a codec."""
+    block_hash = b"\x35" * 16
+    for layout in (make_layout(), codec_layout(FakeCodec({0: 24}))):
+        shifted = dataclasses.replace(layout, key_transform="key_shift")
+        with make_worker(fake_store, layout=layout) as writer:
+            fake_store.objects.add(writer._namespaces[0].key(block_hash))
+            assert writer.count_prefix_hit([block_hash]) == 1
+        with make_worker(fake_store, layout=shifted) as reader:
+            assert reader.count_prefix_hit([block_hash]) == 0
+
+
 def test_codec_transfers_use_host_base_for_store_and_device_base_for_codec(
     store_config, fake_store, monkeypatch
 ):

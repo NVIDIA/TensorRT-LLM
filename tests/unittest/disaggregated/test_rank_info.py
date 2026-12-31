@@ -103,6 +103,27 @@ def test_rank_info_carries_csa2_swa_fp8_scale_exponent(exponent) -> None:
     assert RankInfo.from_bytes(data).swa_fp8_scale_exponent == exponent
 
 
+@pytest.mark.parametrize("key_transform", [None, "key_shift"])
+def test_rank_info_carries_key_transform(key_transform: str | None) -> None:
+    """A peer learns the name of a key change. Unchanged keys keep the earlier wire shape."""
+    ri = RankInfo(
+        instance_name="ctx_0",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[4],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+        key_transform=key_transform,
+    )
+    data = ri.to_bytes()
+    assert ("key_transform" in msgpack.unpackb(data)) == (key_transform is not None)
+    assert RankInfo.from_bytes(data).key_transform == key_transform
+
+
 def test_rank_info_roundtrip_with_aux_meta():
     meta = AuxBufferMeta(
         ptrs=np.array([0x4000, 0x5000], dtype=np.int64),

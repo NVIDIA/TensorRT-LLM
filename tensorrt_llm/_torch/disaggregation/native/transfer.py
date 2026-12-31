@@ -5539,6 +5539,7 @@ class Receiver(ReceiverBase):
             self._registrar.validate_dkv_topology(sender_info)
             self._registrar.validate_bounded_replay_compatible(sender_info)
             self._registrar.validate_swa_scale_compatible(sender_info)
+            self._registrar.validate_key_transform_compatible(sender_info)
             self._registrar.validate_cache_layout(sender_info)
         except ValueError as e:
             raise _record_incompatible(e) from e

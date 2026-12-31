@@ -25,6 +25,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from ..attention.fp8_key_shift import Fp8KeyShiftMixin
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
@@ -124,7 +125,7 @@ class QwenMoE(nn.Module):
         return final_hidden_states.view(orig_shape)
 
 
-class QwenMoeAttention(Attention):
+class QwenMoeAttention(Fp8KeyShiftMixin, Attention):
 
     def __init__(
         self,
