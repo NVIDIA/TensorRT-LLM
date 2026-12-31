@@ -367,6 +367,10 @@ Qwen3-VL accepts RGB PIL frames and NumPy `uint8` frames in HWC order with a
 compatible processor. It checks the original `mm_processor_kwargs` for
 normalization eligibility before it sends pixels to the encoder.
 
+When the executor uses strict protobuf IPC, the frontend normalizes pixels on
+the CPU. The protocol cannot carry the data types in `VisionNormalization`.
+This also applies to a standalone `MultimodalEncoder` with a strict IPC proxy.
+
 Video sampling options preserve eligibility. Set `do_sample_frames`, `fps`,
 `num_frames`, `min_frames`, `max_frames`, or `video_metadata` directly in
 `mm_processor_kwargs` or in its `videos_kwargs` dictionary. Specify each key

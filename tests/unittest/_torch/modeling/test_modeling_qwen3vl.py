@@ -4603,6 +4603,42 @@ def test_normalization_video_frame_options() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("wire_mode", ["strict", "auto", "off"])
+def test_normalization_sampled_video_ipc(monkeypatch: pytest.MonkeyPatch, wire_mode: str) -> None:
+    from tensorrt_llm import MultimodalEncoder
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.llmapi import MultimodalConfig
+
+    processor = _make_qwen_media_processor("qwen3")
+    media = {"video": [VideoData(np.zeros((6, 64, 64, 3), dtype=np.uint8), {"fps": 30.0})]}
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    options = {"num_frames": 2}
+    reference = processor._preprocess(prompt, media, options)
+
+    def build_model(encoder: MultimodalEncoder) -> None:
+        processor._vision_gpu_normalize = encoder.args.multimodal_config.vision_gpu_normalize
+        encoder.input_processor = processor
+        encoder._executor = MagicMock(_serve_engine_wire_mode=wire_mode)
+
+    monkeypatch.setattr(MultimodalEncoder, "_build_model", build_model)
+    with MultimodalEncoder(
+        model="unused",
+        gpus_per_node=1,
+        multimodal_config=MultimodalConfig(vision_gpu_normalize=True),
+    ) as encoder:
+        result = processor._preprocess(prompt, media, options)
+        assert encoder.args.multimodal_config.vision_gpu_normalize
+    assert torch.equal(result["input_ids"], reference["input_ids"])
+    assert torch.equal(result["video_grid_thw"], reference["video_grid_thw"])
+    if wire_mode == "strict":
+        assert "vision_normalization" not in result
+        assert torch.equal(result["pixel_values_videos"], reference["pixel_values_videos"])
+    else:
+        assert "video" in result["vision_normalization"]
+        assert result["pixel_values_videos"].dtype == torch.uint8
+
+
+@pytest.mark.cpu_only
 def test_normalization_video_float_output_retries_with_nested_host_options() -> None:
     from transformers import BatchFeature, Qwen3VLProcessor
 
