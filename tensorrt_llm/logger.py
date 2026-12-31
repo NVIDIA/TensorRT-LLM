@@ -74,7 +74,6 @@ _MODULE_ABBREVIATIONS = {
     "deep_gemm": "deepgemm",
     "flash_mla": "flashmla",
     "quantization": "quantize",
-    "scaffolding": "scaffold",
     "visual_gen": "vis_gen",
     "__pycache__": "pycache",
     "tokenizer": "tokenizr",
