@@ -14,9 +14,13 @@
 # limitations under the License.
 """CPU-only unit tests for disk-reserve physical initializers and host headroom gating."""
 
+import ast
 import importlib.util
+import os
 import sys
+import types
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -55,6 +59,58 @@ compute_initial_disk_reserve_params = _calib.compute_initial_disk_reserve_params
 has_static_disk_onboard_override = _calib.has_static_disk_onboard_override
 is_disk_auto_calibrate_enabled = _calib.is_disk_auto_calibrate_enabled
 should_use_host_headroom_gate = _calib.should_use_host_headroom_gate
+
+
+def _load_manager_admission_cls():
+    try:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        return KVCacheManagerV2
+    except Exception:
+        manager_path = (
+            Path(__file__).resolve().parents[4]
+            / "tensorrt_llm"
+            / "_torch"
+            / "pyexecutor"
+            / "kv_cache"
+            / "kv_cache_manager_v2.py"
+        )
+        tree = ast.parse(manager_path.read_text(encoding="utf-8"), filename=str(manager_path))
+        target_methods = {
+            "_resolve_disk_onboard_share",
+            "_use_host_headroom_gate",
+            "can_fit_context_onboard_bytes",
+        }
+        method_nodes = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "KVCacheManagerV2":
+                method_nodes = [
+                    item
+                    for item in node.body
+                    if isinstance(item, ast.FunctionDef) and item.name in target_methods
+                ]
+                break
+        assert {m.name for m in method_nodes} == target_methods
+        cls_node = ast.ClassDef(
+            name="KVCacheManagerV2",
+            bases=[],
+            keywords=[],
+            body=method_nodes,
+            decorator_list=[],
+        )
+        mod = ast.fix_missing_locations(ast.Module(body=[cls_node], type_ignores=[]))
+        ns: dict[str, object] = {
+            "os": os,
+            "Optional": Optional,
+            "LlmRequest": object,
+            "check_host_headroom_gate": check_host_headroom_gate,
+            "should_use_host_headroom_gate": should_use_host_headroom_gate,
+        }
+        exec(compile(mod, str(manager_path), "exec"), ns)
+        return ns["KVCacheManagerV2"]
+
+
+_KVCacheManagerV2 = _load_manager_admission_cls()
 
 
 def test_env_toggle_defaults_disabled_and_parses_truthy_values(monkeypatch):
@@ -372,18 +428,24 @@ def test_disk_tier_config_forwarding_and_legacy_path(monkeypatch):
     assert "host_reserve_fraction" not in captured[-1]
     assert "max_pending_write_bytes" not in captured[-1]
 
-    # Enabled without overrides: forwards calibrated reserve_fraction and max_pending_write_bytes.
+    # Enabled without overrides: preserves base_kwargs and forwards calibrated fields without mutating base_kwargs.
+    base_snapshot = dict(base_kwargs)
     monkeypatch.setenv("TLLM_KV_DISK_AUTO_CALIBRATE", "1")
     _, params = _run()
     assert params is not None
-    assert captured[-1]["host_reserve_fraction"] == pytest.approx(params.reserve_fraction)
-    assert captured[-1]["max_pending_write_bytes"] == params.max_pending_write_bytes
+    assert captured[-1] == {
+        **base_snapshot,
+        "host_reserve_fraction": pytest.approx(params.reserve_fraction),
+        "max_pending_write_bytes": params.max_pending_write_bytes,
+    }
+    assert base_kwargs == base_snapshot
 
     # Lock-step, explicit reserve, or static env override all bypass calibration forwarding.
-    assert _run(lock_step=True) == (base_kwargs, None)
-    assert _run(explicit_reserve=0.15) == (base_kwargs, None)
+    assert _run(lock_step=True) == (base_snapshot, None)
+    assert _run(explicit_reserve=0.15) == (base_snapshot, None)
     monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.15")
-    assert _run() == (base_kwargs, None)
+    assert _run() == (base_snapshot, None)
+    assert base_kwargs == base_snapshot
 
 
 def test_env_disabled_preserves_legacy_behavior(monkeypatch):
@@ -402,8 +464,8 @@ def test_env_disabled_preserves_legacy_behavior(monkeypatch):
         clean_retained_bytes = 0
         min_group_free_fraction = 0.01
 
-    class _LightweightManager:
-        def __init__(self, calib_params, *, lock_step=False, explicit_budget=None):
+    class _ManagerFixture(_KVCacheManagerV2):
+        def __init__(self, calib_params, *, lock_step=False, explicit_budget=None, ready_count=1):
             self._disk_auto_calibrate_params = calib_params
             self._disk_evict_floor_bytes = calib_params.evict_floor_bytes if calib_params else 0
             self._disk_evict_floor_fraction = (
@@ -411,32 +473,28 @@ def test_env_disabled_preserves_legacy_behavior(monkeypatch):
             )
             self._lock_step_disk_io = lock_step
             self._context_onboard_byte_budget = explicit_budget
+            self._context_onboards = {}
+            self._ready_context_onboards = {i: object() for i in range(ready_count)}
             self.snapshot_calls = 0
+            self.impl = types.SimpleNamespace(host_headroom_snapshot=self._snapshot)
 
         def _snapshot(self):
             self.snapshot_calls += 1
             return _SnapshotStub()
 
-        def can_fit_second_onboard(self, est_bytes: int, byte_budget: int, held_bytes: int) -> bool:
-            if should_use_host_headroom_gate(
-                self._disk_auto_calibrate_params,
-                lock_step_disk_io=self._lock_step_disk_io,
-                explicit_byte_budget=self._context_onboard_byte_budget,
-            ):
-                snap = self._snapshot()
-                if not check_host_headroom_gate(
-                    immediate_free_bytes=snap.immediate_free_bytes,
-                    clean_retained_bytes=snap.clean_retained_bytes,
-                    min_group_free_fraction=snap.min_group_free_fraction,
-                    est_onboard_bytes=est_bytes,
-                    evict_floor_bytes=self._disk_evict_floor_bytes,
-                    evict_floor_fraction=self._disk_evict_floor_fraction,
-                    write_through=False,
-                    inflight_count=1,
-                    ready_count=0,
-                ):
-                    return False
-            return held_bytes + est_bytes <= byte_budget
+        @property
+        def context_onboard_byte_budget(self) -> int:
+            return 20 * _GIB
+
+        @property
+        def inflight_and_ready_onboard_bytes(self) -> int:
+            return 4 * _GIB
+
+        def _estimate_onboard_bytes(self, req) -> int:
+            return int(req)
+
+        def _is_disk_write_through_enabled(self) -> bool:
+            return False
 
     calib = compute_initial_disk_reserve_params(
         host_quota_bytes=250 * _GIB,
@@ -445,30 +503,36 @@ def test_env_disabled_preserves_legacy_behavior(monkeypatch):
         disk_prefetch_num_reqs=2,
         write_through=False,
     )
+    est_req_bytes = 4 * _GIB
 
-    # Disabled: bypasses real host headroom snapshot and falls back to legacy byte budget.
-    mgr_off = _LightweightManager(calib)
-    assert mgr_off.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    # Disabled: bypasses real host headroom snapshot and admits via legacy byte budget.
+    mgr_off = _ManagerFixture(calib)
+    assert mgr_off.can_fit_context_onboard_bytes(est_req_bytes) is True
     assert mgr_off.snapshot_calls == 0
 
-    # Enabled with calibrated params: enforces real host headroom gate and blocks low immediate free.
+    # Enabled with calibrated params and one ready onboard: enforces real headroom gate and rejects.
     monkeypatch.setenv("TLLM_KV_DISK_AUTO_CALIBRATE", "1")
-    mgr_on = _LightweightManager(calib)
-    assert mgr_on.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is False
+    mgr_on = _ManagerFixture(calib, ready_count=1)
+    assert mgr_on.can_fit_context_onboard_bytes(est_req_bytes) is False
     assert mgr_on.snapshot_calls == 1
 
+    # Enabled with zero inflight and zero ready onboards: deadlock-free admission skips snapshot.
+    mgr_first = _ManagerFixture(calib, ready_count=0)
+    assert mgr_first.can_fit_context_onboard_bytes(est_req_bytes) is True
+    assert mgr_first.snapshot_calls == 0
+
     # Enabled with explicit disk_host_reserve_fraction (calibration skipped -> params=None): legacy path.
-    mgr_explicit_reserve = _LightweightManager(None)
-    assert mgr_explicit_reserve.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    mgr_explicit_reserve = _ManagerFixture(None)
+    assert mgr_explicit_reserve.can_fit_context_onboard_bytes(est_req_bytes) is True
     assert mgr_explicit_reserve.snapshot_calls == 0
 
     # Enabled with lock-step disk I/O: legacy path.
-    mgr_lockstep = _LightweightManager(calib, lock_step=True)
-    assert mgr_lockstep.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    mgr_lockstep = _ManagerFixture(calib, lock_step=True)
+    assert mgr_lockstep.can_fit_context_onboard_bytes(est_req_bytes) is True
     assert mgr_lockstep.snapshot_calls == 0
 
     # Enabled with static env override: preserves legacy byte-budget path.
     monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.15")
-    mgr_override = _LightweightManager(calib)
-    assert mgr_override.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    mgr_override = _ManagerFixture(calib)
+    assert mgr_override.can_fit_context_onboard_bytes(est_req_bytes) is True
     assert mgr_override.snapshot_calls == 0
