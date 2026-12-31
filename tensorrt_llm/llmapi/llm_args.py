@@ -955,18 +955,17 @@ class MultimodalConfig(StrictBaseModel):
     preprocessor_cache_max_bytes: NonNegativeInt = Field(
         default=0,
         description=(
-            "Capacity in bytes of the multimodal preprocessor cache of each "
-            "LLM instance; 0, the default, disables it. With a capacity, an "
-            "input processor that supports the cache keeps the preprocessed "
-            "form of each image that TRT-LLM decodes and reuses it when a "
-            "later request with the same cache_salt sends the same image. Each "
-            "trtllm-serve frontend process is an LLM instance with a cache of "
-            "its own, so a server holds up to num_serve_frontends times this "
-            "capacity. Memory is taken only as images are stored: a "
-            "preprocessed 1080p image takes about 24 MiB in a 16-bit model "
-            "dtype, so size it as sessions x images kept per session x item "
-            "size. Requests in flight hold their items outside this capacity. "
-            "String values such as '512MB' and '1GiB' use binary units."),
+            "Capacity of the multimodal preprocessor cache in bytes per LLM "
+            "instance. The default (0) disables the cache. Processors that "
+            "declare a per-image step, such as those in the Qwen3-VL family, "
+            "can reuse preprocessed images within the same cache_salt. "
+            "TensorRT LLM must decode every image in the request. Each "
+            "trtllm-serve frontend process owns a separate cache. Together "
+            "the caches can hold up to num_serve_frontends times this capacity. "
+            "Requests in flight hold their own copies outside this capacity. "
+            "Size the cache by the number of sessions, images per session "
+            "and bytes per image. String values such as '512MB' and '1GiB' "
+            "use binary units."),
         status="prototype",
     )
 
@@ -1000,7 +999,7 @@ class MultimodalConfig(StrictBaseModel):
                      'preprocessor_cache_max_bytes',
                      mode='before')
     @classmethod
-    def parse_cache_max_bytes(cls, value):
+    def parse_cache_max_bytes(cls, value: object) -> object:
         return _parse_binary_byte_string(value)
 
     @field_validator('encoder_attention_backend', mode='before')
