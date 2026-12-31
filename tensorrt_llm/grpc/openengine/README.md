@@ -153,7 +153,27 @@ number of requests admitted before decoding (default: 4, per frontend process).
 Cancellation retains admission until outstanding worker threads finish. This
 does not bound encoded requests waiting for admission or engine KV-cache memory.
 
-For aggregated requests, `Inference.Generate` accepts the TensorRT LLM extension
+For aggregated requests, set `extra["mm_processor_kwargs"]` on
+`Inference.Generate` to a JSON object encoded as a string.
+JSON text preserves the distinction between `1` and `1.0` for processor
+validation and cache keys because protobuf Struct stores both as doubles.
+For example, this request disables image normalization on processors that support it.
+
+```python
+request.extra["mm_processor_kwargs"] = '{"images_kwargs": {"do_normalize": false}}'
+```
+
+Omit the key or send `""`, `"null"` or `"{}"` to use the defaults.
+OpenEngine returns `INVALID_ARGUMENT` for non-string values, malformed JSON
+or JSON values other than an object or null.
+With nonempty options, processor rejections also return `INVALID_ARGUMENT`.
+Worker failures still return `INTERNAL`.
+Text-only requests apply processor options without waiting for a media slot.
+
+For models with a frame selector, set a positive `fps` or a positive
+integer `num_frames` in `mm_processor_kwargs`, directly or in its
+`videos_kwargs` object. The processor selects frames within the loader limits.
+For loader settings, use the separate extension
 `extra["media_io_kwargs"]`, for example `{"video": {"num_frames": 8}}`.
 Use the same modality objects in the server's `--media_io_kwargs`.
 
@@ -179,6 +199,7 @@ not limit memory use by the model's processor.
 As on the HTTP route, a request can lift the server's `num_frames` and
 `fps` caps. Limit `extra["media_io_kwargs"]["video"]` on requests from
 untrusted clients before they reach the server.
+Also limit or remove `extra["mm_processor_kwargs"]` on these requests.
 
 With a byte limit or a memory reserver, the loader rejects selections
 above 32,768 frames or the applicable buffer limit.
@@ -195,6 +216,11 @@ Prefill (`context_only`) returns `UNIMPLEMENTED` if a request
 contains video and a nonempty `video` options object. Decode with
 `kv.session` ignores `extra["media_io_kwargs"]`. It reuses the prefill
 preparation when available or reloads the media with server defaults.
+
+Omit `mm_processor_kwargs` for separate prefill and decode workers and
+for encoder handoffs. Prefill with or without media and requests that consume
+`encoded_media` return `UNIMPLEMENTED` for nonempty processor options. Decode with
+`kv.session` ignores these options, including when it reloads media.
 
 Compatible token-ID processors reuse prompt-validation tokens. Other processors
 retain their text-prompt path. For Qwen vision models, context workers also attach

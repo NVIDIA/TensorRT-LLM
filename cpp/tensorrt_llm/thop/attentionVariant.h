@@ -519,10 +519,10 @@ private:
     void enqueueFusedContext(FmhaParams const& p, cudaStream_t stream,
         std::function<void(kernels::MHARunnerParams const&)> const& launch) const;
 
-    /// The FP8 output scale, which only FP8 context FMHA quantizes the output with.
+    /// The FP8 output scale for FP8-output or FP8-context attention.
     [[nodiscard]] float* getOutQuantScale(FmhaParams const& p) const
     {
-        return mFP8ContextFMHA ? p.getOutQuantScale() : nullptr;
+        return (is_fp8_out || mFP8ContextFMHA) ? p.getOutQuantScale() : nullptr;
     }
 
     std::unique_ptr<TrtllmGenFmha<MHA>> mTrtllmGen;

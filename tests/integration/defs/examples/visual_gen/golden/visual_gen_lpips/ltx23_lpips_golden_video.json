@@ -21,6 +21,7 @@
   "deterministic_algorithms": true,
   "lpips_net": "alex",
   "lpips_threshold": 0.05,
+  "measured_lpips_at_creation": 0.037215568125247955,
   "audio_metric": "multi_resolution_log_stft_l1",
   "audio_log_stft_threshold": 0.10,
   "torch_version": "2.14.0a0+b2c75dd062.nv26.09",

@@ -264,6 +264,7 @@ def _assert_matches_vanilla(
 
 
 # Convert parameterized tests to pytest parametrize
+@pytest.mark.post_merge
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.parametrize("scenario", scenarios, ids=lambda x: f"scenario: {x}")
@@ -304,6 +305,7 @@ def test_sparse_attention_mla(
     _assert_matches_vanilla(actual, golden, scenario.kv_cache_dtype, "TRTLLM")
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(
     not is_sm_100f(),
     reason="BF16 96-head sparse MLA decode requires SM100 family (SM100/103/107)",

@@ -209,6 +209,17 @@ class TestConfigAndFactory:
 
 
 class TestTriAttentionCompressionManager:
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("omega_width,scale_width", [(3, 4), (5, 4), (4, 3)])
+    def test_bind_rejects_bad_frequency_widths(self, omega_width: int, scale_width: int) -> None:
+        mgr = _make_triattention()
+        mgr._omega = torch.ones(omega_width)
+        mgr._freq_scale_sq = torch.ones(scale_width)
+        cache = _make_fake_v2()
+        with pytest.raises(ValueError, match="requires 4 omega values"):
+            mgr.bind_kv_cache_managers(cache)
+        assert not cache.kv_compression_manages_history
+
     def test_loads_flat_pt(self, flat_calibration_pt):
         mgr = _make_triattention()
         mgr.calibration_path = flat_calibration_pt
@@ -533,32 +544,62 @@ class TestEvictionLifecycle:
         cache.resize.assert_called_once_with(1024 + manager.budget, None)
 
     @pytest.mark.cpu_only
-    @pytest.mark.parametrize("appended", [0, 1, 2])
-    def test_shared_manager_scores_only_full_target_layers(self, appended):
+    @pytest.mark.parametrize("appended,tp_size", [(0, 1), (1, 1), (2, 1), (0, 2)])
+    def test_shared_manager_scores_only_full_target_layers(
+        self, appended: int, tp_size: int
+    ) -> None:
+        from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
         from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+        from tensorrt_llm._torch.kv_cache_compression.triattention import (
+            triattention_cute_score_fused as fused,
+        )
 
         target = _make_fake_v2(num_layers=2 + appended)
+        target.mapping = Mapping(world_size=tp_size, tp_size=tp_size)
         target._legacy_draft_layer_ids = set(target.pp_layers[2:])
         if appended:
             with pytest.raises(ValueError, match="eviction_mode='union'"):
                 _make_triattention(eviction_mode="per_head").bind_kv_cache_managers(target)
         method = _make_triattention()
+        previous = method.kv_cache_manager
         method._attention_windows = {0: 4, 1: None}
         method._calibration_q_real[1].fill_(1.0)
         with (
+            mock.patch.object(triattention.Distributed, "get") as group,
+            mock.patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(multi_processor_count=2),
+            ),
             mock.patch.object(triattention, "DenseKVCompaction") as copy,
+            mock.patch.object(
+                fused,
+                "_encode_tma_descriptors",
+                # The mocked CPU scorer consumes no GPU descriptors.
+                return_value=torch.empty(0, fused.TMA_DESCRIPTOR_QWORDS, dtype=torch.int64),
+            ) as descriptors,
             mock.patch.object(
                 triattention, "build_score_pipeline", return_value=(None, None)
             ) as score,
             mock.patch.object(method, "_warmup_eviction"),
         ):
-            method.bind_kv_cache_managers(target)
-        moved = copy.call_args.args[2]
+            group.return_value.allreduce.return_value = 0
+            bind_compression_manager(method, target.mapping, target, None)
+        assert not previous.kv_compression_manages_history
+        assert target.kv_compression_manages_history
+        ((cache, moved),) = copy.call_args.args[1]
+        assert descriptors.call_args.args[1] == [0]
+        assert cache is target
         assert moved.global_layer_ids == tuple(target.pp_layers)
         assert moved.sliding_layers == {4: (0,)}
         assert score.call_args.args[0].global_layer_ids == (1,)
         assert score.call_args.args[0].layer_pool_ids == (1,)
         assert score.call_args.kwargs["q_real"][0].eq(1.0).all()
+        configs = score.call_args.kwargs["score_configs"]
+        assert len(configs) == (1 if tp_size == 2 else target.max_batch_size)
+        assert configs[1][0] == 3
+        if tp_size == 1:
+            assert configs[2][0] == 2
 
     @pytest.mark.cpu_only
     def test_separate_draft_uses_its_own_window_for_overlapping_layer_ids(self):

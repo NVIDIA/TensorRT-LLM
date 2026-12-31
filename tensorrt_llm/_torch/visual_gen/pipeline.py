@@ -1628,18 +1628,23 @@ class BasePipeline(nn.Module):
         cfg = self.pipeline_config
 
         if cfg.cache_backend == "cache_dit":
-            # Pipelines that install their own forward-level runner (LTX-2) keep it.
-            if self._uses_blockwise_cuda_graphs() and not self._cuda_graph_runners:
+            blockwise = self._uses_blockwise_cuda_graphs()
+            whole_forward = (
+                cfg.cuda_graph.enable and not blockwise and bool(self._cuda_graph_runners)
+            )
+            cache = cfg.cache_dit
+            assert cache is not None
+            if blockwise and not self._cuda_graph_runners:
                 self._setup_blockwise_cuda_graphs()
-            acc = CacheDiTAccelerator(self, cfg.cache_dit)
+            acc = CacheDiTAccelerator(self, cache)
             acc.wrap()
             self.cache_accelerator = acc
-            if cfg.cuda_graph.enable and not self._uses_blockwise_cuda_graphs():
+            if whole_forward:
                 logger.warning(
                     f"{type(self).__name__} has no per-block CUDA graphs: with Cache-DiT, its "
-                    "whole-forward CUDA graph freezes one cache decision, so no block is "
-                    "cached, and max_warmup_steps <= 2 can fail graph capture. Disable "
-                    "cuda_graph_config.enable to use Cache-DiT with this pipeline."
+                    "whole-forward CUDA graph freezes the capture-time cache decision. "
+                    "Graph capture can fail when max_warmup_steps <= 2. "
+                    "Disable cuda_graph_config.enable to use Cache-DiT with this pipeline."
                 )
             return
 
