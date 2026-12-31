@@ -115,11 +115,21 @@ class K31LatentMoeTail(OpWrapper):
                 (6, ", one request at draft length 5, folded top-k sum", {}),
                 (8, ", folded top-k sum", {}),
                 (1, ", published routed experts", {"published": True}),
-                (6, ", one request at draft length 5, published routed experts", {"published": True}),
+                (
+                    6,
+                    ", one request at draft length 5, published routed experts",
+                    {"published": True},
+                ),
                 (8, ", published routed experts", {"published": True}),
             )
         ),
-        _cell(8, 9, "wave tail built: 9 rows keep the collective and the up projection", fold=True, wave=True),
+        _cell(
+            8,
+            9,
+            "wave tail built: 9 rows keep the collective and the up projection",
+            fold=True,
+            wave=True,
+        ),
         # Under CUDA-graph capture the shared expert's stream pushes the shared rows of two-shot calls ahead.
         _cell(
             4,

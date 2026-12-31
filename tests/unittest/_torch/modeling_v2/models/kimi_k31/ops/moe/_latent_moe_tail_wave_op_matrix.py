@@ -95,7 +95,10 @@ def _step(rows: int, seed: int) -> dict:
     x_sf = torch.randint(124, 130, (rows, LATENT // 32), generator=g, dtype=torch.uint8)
     gr = torch.Generator().manual_seed(seed * 131 + RANK)
     shared = (torch.randn(rows, HIDDEN, generator=gr) * 0.25).to(torch.bfloat16)
-    return {k: v.cuda().contiguous() for k, v in dict(ids=ids, w=w, x=x, x_sf=x_sf, shared=shared).items()}
+    return {
+        k: v.cuda().contiguous()
+        for k, v in dict(ids=ids, w=w, x=x, x_sf=x_sf, shared=shared).items()
+    }
 
 
 def _unfinalized(rows: int, seed: int):
@@ -161,12 +164,16 @@ class _Call:
 
 
 def _tail(eps: float = 1e-5):
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.moe_tail_latent import KimiK3LatentMoETail
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.moe_tail_latent import (
+        KimiK3LatentMoETail,
+    )
     from tensorrt_llm.mapping import Mapping
 
     mapping = Mapping(world_size=WORLD, rank=RANK, gpus_per_node=GPUS_PER_NODE, tp_size=WORLD)
     assert mapping.is_multi_node(), "these cells certify a group that spans trays"
-    return KimiK3LatentMoETail.get(mapping, hidden_size=HIDDEN, latent_size=LATENT, rms_eps=eps, wave=True)
+    return KimiK3LatentMoETail.get(
+        mapping, hidden_size=HIDDEN, latent_size=LATENT, rms_eps=eps, wave=True
+    )
 
 
 def check_the_wave_is_built() -> None:
@@ -181,16 +188,27 @@ def check_certified_cells() -> None:
     """Every world-8 cell of the tail, its mailbox form and the publishing experts, against the references."""
     tail = _tail()
     # The publishing experts' cells always publish: their spec has no ``published`` key.
-    cells = [(c, bool(c.spec.get("published"))) for c in tail_ops.k31_latent_moe_tail.CELLS if c.spec["world"] == WORLD]
-    cells += [(c, True) for c in experts_op.k31_published_routed_experts.CELLS if c.spec["world"] == WORLD]
+    cells = [
+        (c, bool(c.spec.get("published")))
+        for c in tail_ops.k31_latent_moe_tail.CELLS
+        if c.spec["world"] == WORLD
+    ]
+    cells += [
+        (c, True) for c in experts_op.k31_published_routed_experts.CELLS if c.spec["world"] == WORLD
+    ]
     for i, (cell, published) in enumerate(cells):
         spec = cell.spec
         call = _Call(tail, spec["rows"], 100 + i, published, bool(spec.get("prerouted")))
-        with validating(tail_ops.k31_latent_moe_tail), validating(experts_op.k31_published_routed_experts):
+        with (
+            validating(tail_ops.k31_latent_moe_tail),
+            validating(experts_op.k31_published_routed_experts),
+        ):
             with validating(tail_ops.k31_latent_moe_tail_push_shared):
                 out = call.run()
         _measure(cell.why, out, call.reference())
-    for i, cell in enumerate(c for c in tail_ops.k31_latent_moe_tail_to_mailbox.CELLS if c.spec["world"] == WORLD):
+    for i, cell in enumerate(
+        c for c in tail_ops.k31_latent_moe_tail_to_mailbox.CELLS if c.spec["world"] == WORLD
+    ):
         call = _Call(tail, cell.spec["rows"], 200 + i, bool(cell.spec.get("published")))
         rms, up = _norm_weights()
         routed = call.routed
@@ -207,10 +225,24 @@ def check_slot_reuse_over_alternating_rows() -> None:
     """More calls than the tail has Lamport buffers, alternating row counts, folded and published, with 9 rows
     (the collective) between them: every call matches its reference."""
     tail = _tail()
-    plan = [(1, False), (6, True), (8, False), (9, False), (6, False), (1, True), (8, True), (2, False), (6, True)]
+    plan = [
+        (1, False),
+        (6, True),
+        (8, False),
+        (9, False),
+        (6, False),
+        (1, True),
+        (8, True),
+        (2, False),
+        (6, True),
+    ]
     for i, (rows, published) in enumerate(plan):
         call = _Call(tail, rows, 400 + i, published, prerouted=published and i % 2 == 0)
-        _measure(f"sequence call {i}: {rows} rows{' published' if published else ''}", call.run(), call.reference())
+        _measure(
+            f"sequence call {i}: {rows} rows{' published' if published else ''}",
+            call.run(),
+            call.reference(),
+        )
     dist.barrier()
 
 
@@ -218,7 +250,11 @@ def check_cuda_graph_replay() -> None:
     """One captured step of a published 6-row call, a folded 1-row call and a published 8-row call, replayed
     with new inputs copied in place, matches the references on every replay."""
     tail = _tail()
-    calls = [_Call(tail, 6, 500, True, prerouted=True), _Call(tail, 1, 501, False), _Call(tail, 8, 502, True)]
+    calls = [
+        _Call(tail, 6, 500, True, prerouted=True),
+        _Call(tail, 1, 501, False),
+        _Call(tail, 8, 502, True),
+    ]
     for c in calls:  # The eager launches that a capture needs.
         c.run()
     torch.cuda.synchronize()
@@ -240,7 +276,11 @@ def check_cuda_graph_replay() -> None:
                 rows, weights, _slots = c.routed
                 g = torch.Generator(device="cuda").manual_seed(800 + 10 * replay + j + 1000 * RANK)
                 rows.copy_(torch.randn(rows.shape, generator=g, device="cuda").to(torch.bfloat16))
-                weights.copy_((torch.rand(weights.shape, generator=g, device="cuda") * 0.25).to(torch.bfloat16))
+                weights.copy_(
+                    (torch.rand(weights.shape, generator=g, device="cuda") * 0.25).to(
+                        torch.bfloat16
+                    )
+                )
         graph.replay()
         torch.cuda.synchronize()
         for j, c in enumerate(calls):
@@ -297,7 +337,9 @@ def _run_one_rank(device: int) -> int:
     from _validating import validating as _validating
 
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe import latent_moe_tail as _tail_ops
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe import published_routed_experts as _experts
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe import (
+        published_routed_experts as _experts,
+    )
 
     tail_ops, experts_op, bf16_deviation, validating = _tail_ops, _experts, _deviation, _validating
     for check in CHECKS:

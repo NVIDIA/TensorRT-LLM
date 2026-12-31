@@ -302,7 +302,9 @@ def test_fc12_publish_on_one_device(layout) -> None:
             # The non-publishing launch's y (bitwise the two-launch y, see test_fc12_matches_two_launch).
             ref = _buffers(max_tiles, inter)
             _fc12(w, x, x_sf, ref, tables, workspace, max_tiles)
-            state.fill_(launch)  # the tail's rotation: this step publishes into slot (state + 1) % 3
+            state.fill_(
+                launch
+            )  # the tail's rotation: this step publishes into slot (state + 1) % 3
             publish = dict(rank=rank, ranks=ranks, capacity=capacity, buffers=buffers,
                            latent_mc=mcast.mc, state=state, e2p=e2p, weights=topk_w, rows=ROWS)  # fmt: skip
             _fc12(w, x, x_sf, pub_out, tables, workspace, max_tiles, publish=publish)

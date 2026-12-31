@@ -149,7 +149,9 @@ def _rank_cell(spec: dict, seed: int, mailbox: bool) -> dict:
     return dict(rank=rank, shape=tuple(out.shape), element_ulp=element, rms_ulp=rms)
 
 
-CELLS = sample_cells([c for c in k31_latent_moe_tail.CELLS if c.spec["world"] == WORLD], size_key="rows")[:2]
+CELLS = sample_cells(
+    [c for c in k31_latent_moe_tail.CELLS if c.spec["world"] == WORLD], size_key="rows"
+)[:2]
 
 
 @pytest.mark.gpu4

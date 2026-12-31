@@ -128,7 +128,6 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    Union,
 )
 
 import numpy as np
@@ -3339,11 +3338,7 @@ class K31MoE(nn.Module):
         if w1 is None or w1.dim() != 3 or w1.shape[0] != local or w1.shape[1] % 256:
             return None
         inter = w1.shape[1] // 2
-        cap = max(
-            t.max_num_tokens
-            for t in (self._tail, self._tail_wide)
-            if t is not None
-        )
+        cap = max(t.max_num_tokens for t in (self._tail, self._tail_wide) if t is not None)
         key = (w1.device.index, inter, local, cap)
         ws = _K31_FRONT_FOLD_WORKSPACES.get(key)
         if ws is None:
@@ -3458,7 +3453,9 @@ class K31MoE(nn.Module):
                             if published_serves(fused_tail, m, prerouted is not None):
                                 # A published step's tail polls for this partial: send it here, behind the
                                 # shared expert, because this path does not call ``_shared_output``.
-                                k31_latent_moe_tail_push_shared(shared_partial, fused_tail, published=True)
+                                k31_latent_moe_tail_push_shared(
+                                    shared_partial, fused_tail, published=True
+                                )
                             self.moe_shared_event.record()
                 else:
                     self_sorted = self._front_fold is not None and not _k31_front.runner_sort_fits(

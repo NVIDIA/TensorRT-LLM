@@ -214,11 +214,16 @@ class K31PublishedRoutedExperts(OpWrapper):
     ) -> None:
         m = topk_weights.shape[0]
         assert 1 <= m <= WAVE_MAX_NUM_TOKENS, f"rows must be in [1, {WAVE_MAX_NUM_TOKENS}]"
-        assert tail.publish_dest(m) is not None, "the tail must be built with wave=True for these rows"
-        assert hidden_states.dtype == torch.float8_e4m3fn and tuple(hidden_states.shape) == (m, LATENT), (
-            "MXFP8 input [M, 3584]"
+        assert tail.publish_dest(m) is not None, (
+            "the tail must be built with wave=True for these rows"
         )
-        assert topk_ids.dtype == torch.int32 and tuple(topk_ids.shape) == (m, TOP_K), "int32 ids [M, 16]"
+        assert hidden_states.dtype == torch.float8_e4m3fn and tuple(hidden_states.shape) == (
+            m,
+            LATENT,
+        ), "MXFP8 input [M, 3584]"
+        assert topk_ids.dtype == torch.int32 and tuple(topk_ids.shape) == (m, TOP_K), (
+            "int32 ids [M, 16]"
+        )
         assert topk_weights.dtype == torch.bfloat16 and topk_weights.is_contiguous(), (
             "contiguous BF16 weights [M, 16]"
         )

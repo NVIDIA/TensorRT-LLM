@@ -753,7 +753,9 @@ class KimiK3LatentMoETail:
                 return self._mailbox
             return self._lamport_copy(self._mailbox, m=m).view(m, self.hidden_size)
         if published:
-            raise ValueError("a published routed output needs the one-kernel tail built for its rows")
+            raise ValueError(
+                "a published routed output needs the one-kernel tail built for its rows"
+            )
         if m <= self._oneshot_max:
             collective = self._collective_topk if unfinalized else self._collective
             if shared_pushed:
