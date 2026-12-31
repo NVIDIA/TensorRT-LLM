@@ -280,8 +280,7 @@ def test_latency_command_forwards_iteration_log(enabled: bool, tmp_path: Path) -
         iteration_log=iteration_log,
     )
     runtime_config.get_llm_args.return_value = {}
-    runtime_config.decoding_config.decoding_mode = low_latency.SpeculativeDecodingMode.NONE
-    llm = MagicMock(startup_metrics={})
+    llm = MagicMock(startup_metrics={}, args=SimpleNamespace(speculative_config=None))
     settings = {
         "settings_config": {
             "max_num_tokens": 128,

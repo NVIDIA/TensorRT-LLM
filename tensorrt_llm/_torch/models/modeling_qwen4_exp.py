@@ -23,6 +23,7 @@ from transformers import PretrainedConfig
 
 if TYPE_CHECKING:
     from ...models.modeling_utils import QuantConfig
+    from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
 from ..._errors import UnsupportedError
 from ...inputs import (
@@ -755,7 +756,7 @@ class Qwen4ExpModel(DecoderModel):
              the cache slot capacity exposed by ``attn_metadata`` (never
              ``int(state_indices.max().item())``, so no host-device sync).
         """
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        kv_cache_manager: "Qwen4ExpHybridCacheManager | None" = attn_metadata.kv_cache_manager
         if kv_cache_manager is not None:
             if not hasattr(kv_cache_manager, "ple_layer_cache"):
                 raise RuntimeError("Qwen4-Exp PLE requires cache-manager-owned recurrent pools")
@@ -1165,6 +1166,8 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
 
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
+    # The context path resets the GDN state for a fresh request.
+    resets_recurrent_state_in_context = True
 
     supports_prompt_embeds = True
 
@@ -1182,7 +1185,7 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
             mode = spec_config.spec_dec_mode
             if mode.is_mtp_one_model() and not spec_config.use_dynamic_tree:
                 # The checkpoint contains one trained layer, replayed for each draft token.
-                model_config.pretrained_config.num_nextn_predict_layers = 1
+                setattr(model_config.pretrained_config, "num_nextn_predict_layers", 1)
             elif mode.use_one_engine() or mode.has_spec_drafter():
                 if mode.is_mtp_vanilla():
                     reason = (

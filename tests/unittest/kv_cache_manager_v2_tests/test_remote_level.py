@@ -334,6 +334,7 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         wait_timeout_ms: int = 60_000,
         expected_donors: int = 0,
         gpu_quota: int = 32 << 20,
+        value_size: int | None = None,
     ):
         layers = []
         for lid in range(2):
@@ -342,7 +343,7 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
                     layer_id=LayerId(lid),
                     buffers=[
                         BufferConfig(role=DataRole("key"), size=self.buf_size),
-                        BufferConfig(role=DataRole("value"), size=self.buf_size),
+                        BufferConfig(role=DataRole("value"), size=value_size or self.buf_size),
                     ],
                 )
             )
@@ -428,8 +429,14 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         return levels
 
     def _round_trip(self, with_host: bool) -> None:
-        self.cfg = self._config(with_host)
+        # Unequal K/V sizes force separate pools. Decode the host codec's output from mapped memory.
+        self.cfg = self._config(with_host, value_size=self.buf_size // 2 if with_host else None)
         self.manager = KVCacheManager(self.cfg)
+        staging = _introspection.page_staging_bytes(self.manager)
+        self.assertEqual(staging == 0, self.transport == "fabric")
+        self._check_round_trip()
+
+    def _check_round_trip(self) -> None:
         self.engine = FakeEngine(self.cfg)
         stream_holder = base.CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
@@ -452,8 +459,40 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         self._round_trip(with_host=True)
 
     def test_round_trip_without_host(self) -> None:
-        """GPU -> remote and back directly (encode into staging + WRITE, READ + decode)."""
+        """GPU -> remote and back without an intermediate host tier."""
         self._round_trip(with_host=False)
+
+    def test_round_trip_with_custom_codec(self) -> None:
+        """A padded cold page must pass through the codec even on mapped memory."""
+        layer = AttentionLayerConfig(
+            layer_id=LayerId(0), buffers=[BufferConfig(role=DataRole("key"), size=self.buf_size)]
+        )
+        self.cfg = replace(self._config(False), layers=[layer])
+        codec = _introspection.create_test_padding_cold_page_codec({0: 2 * self.buf_size})
+        self.manager = KVCacheManager(self.cfg, cold_page_codec=codec)
+        self.assertGreater(_introspection.page_staging_bytes(self.manager), 0)
+        self._check_round_trip()
+
+    def test_round_trip_across_fabric_clients(self) -> None:
+        """Separate clients need staging to distinguish read failures from write failures."""
+        if self.transport != "fabric":
+            self.skipTest("requires two mapped clients")
+        with tempfile.TemporaryDirectory(prefix="kvcm2_second_") as directory:
+            donor = _Donor(directory, 64 << 20, self.transport)
+            try:
+                cfg = self._config(False)
+                gpu, remote = cfg.cache_tiers
+                self.cfg = replace(
+                    cfg, cache_tiers=[gpu, self.remote_tier(16 << 20, directory), remote]
+                )
+                self.manager = KVCacheManager(self.cfg)
+                self.assertGreater(_introspection.page_staging_bytes(self.manager), 0)
+                self._check_round_trip()
+            finally:
+                if hasattr(self, "manager"):
+                    self.manager.shutdown()
+                    del self.manager
+                donor.stop()
 
     def test_rebase_onto_remote_copies_keeps_the_fresh_pages(self) -> None:
         """Rebasing onto remote copies installs the request's own GPU pages, and reuse reads them correctly.

@@ -11,13 +11,15 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import wait as futures_wait
 from queue import SimpleQueue
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
 
 import zmq
+from mpi4py import MPI
+from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm._bootstrap import (_UNIFIED_CACHE_ENV_VARS,
                                      _clear_inherited_flashinfer_ccache)
@@ -28,17 +30,15 @@ from .. import _utils
 from .._utils import global_mpi_rank, mpi_rank
 from ..llmapi.utils import logger_debug, print_colored
 
+# Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info
+# keys to values.
+_MpiSpawnInfo = MPI.Info | Mapping[str, str]
+
 if ENABLE_MULTI_DEVICE:
     import mpi4py
-    from mpi4py.futures import MPICommExecutor, MPIPoolExecutor
+    from mpi4py.futures import MPICommExecutor
 
     from tensorrt_llm._utils import global_mpi_size, mpi_world_size
-
-    # Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info
-    # keys to values.
-    _MpiSpawnInfo = mpi4py.MPI.Info | Mapping[str, str]
-else:
-    _MpiSpawnInfo = Mapping[str, str]
 
 T = TypeVar("T")
 
@@ -202,6 +202,105 @@ finally:
                 file=sys.stderr,
             )
 """
+
+
+def _mpi_pool_worker_options(
+    env_overrides: Optional[Mapping[str, str]] = None,
+    mpi_info: Optional[_MpiSpawnInfo] = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    overrides = env_overrides or {}
+    env = {
+        key: value
+        for key, value in os.environ.items() if _is_forwarded_env(key)
+    }
+    # Drop parent-managed per-worker local cache paths so each spawned MPI
+    # worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping
+    # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
+    from tensorrt_llm._local_cache import strip_managed_env
+    strip_managed_env(env)
+    workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
+    # Apply explicit worker overrides after removing the parent's generated settings.
+    _clear_inherited_flashinfer_ccache(env)
+    # Worker bootstrap clears these variables even when Open MPI supplied
+    # them explicitly. Restore only hints for the current spawn.
+    if mpi_info:
+        for key in ("env", "PMIX_ENVAR"):
+            for entry in (mpi_info.get(key) or "").split("\n"):
+                name, sep, value = entry.partition("=")
+                if sep and (name.startswith("CCACHE_")
+                            or name in _NVCC_ENV_NAMES):
+                    env[name] = value
+    env.update(overrides)
+    explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV in overrides)
+    workspace_root = _FLASHINFER_WORKSPACE_ROOT
+    if cache_root := env.get("TRTLLM_CACHE_DIR"):
+        workspace_root = os.path.join(os.path.expanduser(cache_root),
+                                      "flashinfer")
+        workspace_managed |= env.get(
+            _FLASHINFER_WORKSPACE_ENV) == workspace_root
+    # Every pool is isolated, a single-worker one included, so concurrent
+    # instances on one node never share a FlashInfer workspace.
+    isolate_workspace = (
+        env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
+        and (_FLASHINFER_WORKSPACE_ENV not in env or
+             (workspace_managed and not explicit_workspace_override)))
+    python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
+    if isolate_workspace:
+        env.pop(_FLASHINFER_WORKSPACE_ENV, None)
+        if cache_root:
+            logger.warning_once(
+                "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
+                "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "
+                "cache reuse at the risk of concurrent writes.",
+                key="flashinfer_unified_cache_isolation")
+        python_args = [
+            "-c", _WORKER_ENV_BOOTSTRAP + _FLASHINFER_WORKER_BOOTSTRAP,
+            workspace_root
+        ]
+    elif explicit_workspace_override:
+        # The override is user-owned, including in any further nested pool.
+        env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
+    return env, python_args
+
+
+def create_mpi_pool_executor(
+        max_workers: Optional[int] = None,
+        initializer: Optional[Callable[..., object]] = None,
+        initargs: Iterable[object] = (),
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        mpi_info: Optional[_MpiSpawnInfo] = None,
+        path: Iterable[str] = (),
+) -> MPIPoolExecutor:
+    """Create an MPIPoolExecutor with MpiPoolSession worker options.
+
+    Args:
+        max_workers: Maximum number of MPI workers to spawn. ``None`` uses
+            mpi4py's default.
+        initializer: Optional callable that runs at worker startup.
+        initargs: Positional arguments passed to ``initializer``.
+        env: Extra environment variables applied over forwarded ``TRTLLM*``,
+            ``TLLM*``, ``CCACHE_*``, and unified-cache parent variables and
+            over ``mpi_info`` hints. Passing ``FLASHINFER_WORKSPACE_BASE``
+            keeps a caller-owned workspace and disables per-rank isolation.
+            Setting ``TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`` also disables
+            isolation.
+        mpi_info: MPI spawn info as an ``MPI.Info`` or string mapping.
+            ``None`` uses mpi4py's default.
+        path: Extra ``sys.path`` entries prepended in each worker.
+
+    Returns:
+        An ``MPIPoolExecutor`` configured with the resolved worker environment
+        and managed bootstrap ``python_args``.
+    """
+    worker_env, python_args = _mpi_pool_worker_options(env, mpi_info)
+    return MPIPoolExecutor(max_workers=max_workers,
+                           initializer=initializer,
+                           initargs=initargs,
+                           env=worker_env,
+                           python_args=python_args,
+                           mpi_info=mpi_info,
+                           path=path)
 
 
 class MPINodeState:
@@ -766,6 +865,7 @@ class MpiPoolSession(MpiSession):
                 Open MPI cache and NVCC environment hints override forwarded
                 parent settings. ``env_overrides`` takes precedence over both.
         """
+        self.comm = MPI.COMM_WORLD
         self.n_workers = n_workers
         self._wait_shutdown = wait_shutdown
         self._env_overrides = dict(env_overrides) if env_overrides else {}
@@ -786,8 +886,6 @@ class MpiPoolSession(MpiSession):
         self._start_mpi_pool()
         if wait_shutdown:
             self._worker_identities = self._collect_worker_identities()
-        if ENABLE_MULTI_DEVICE:
-            self.comm = mpi4py.MPI.COMM_WORLD
 
     def _get_submit_lock(self) -> threading.Lock:
         lock = getattr(self, '_submit_lock', None)
@@ -1055,8 +1153,11 @@ class MpiPoolSession(MpiSession):
         mpi4py leaves the futures pending forever in that case.
         """
         pool = self.mpi_pool
+        if pool is None:
+            return None
         thread = getattr(getattr(pool, '_pool', None), 'thread', None)
-        if thread is None or thread.is_alive() or pool._shutdown:
+        if thread is None or thread.is_alive() or getattr(
+                pool, '_shutdown', False):
             return None
         return RuntimeError(
             "MPI pool manager thread died (worker spawn failed?)")
@@ -1087,58 +1188,10 @@ class MpiPoolSession(MpiSession):
     def _start_mpi_pool(self):
         assert not self.mpi_pool, 'MPI session already started'
 
-        env = {
-            key: value
-            for key, value in os.environ.items() if _is_forwarded_env(key)
-        }
-        workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
-        # Apply explicit worker overrides after removing the parent's generated settings.
-        _clear_inherited_flashinfer_ccache(env)
-        # Worker bootstrap clears these variables even when Open MPI supplied
-        # them explicitly. Restore only hints for the current spawn.
-        if self._mpi_info:
-            for key in ("env", "PMIX_ENVAR"):
-                for entry in self._mpi_info.get(key, "").split("\n"):
-                    name, sep, value = entry.partition("=")
-                    if sep and (name.startswith("CCACHE_")
-                                or name in _NVCC_ENV_NAMES):
-                        env[name] = value
-        env.update(self._env_overrides)
-        explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
-                                       in self._env_overrides)
-        workspace_root = _FLASHINFER_WORKSPACE_ROOT
-        if cache_root := env.get("TRTLLM_CACHE_DIR"):
-            workspace_root = os.path.join(os.path.expanduser(cache_root),
-                                          "flashinfer")
-            workspace_managed |= env.get(
-                _FLASHINFER_WORKSPACE_ENV) == workspace_root
-        # Every pool is isolated, a single-worker one included, so concurrent
-        # instances on one node never share a FlashInfer workspace.
-        isolate_workspace = (
-            env.get("TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS", "1") != "0"
-            and (_FLASHINFER_WORKSPACE_ENV not in env or
-                 (workspace_managed and not explicit_workspace_override)))
-        python_args = ["-c", _WORKER_ENV_BOOTSTRAP + _WORKER_SERVER_MAIN]
-        if isolate_workspace:
-            env.pop(_FLASHINFER_WORKSPACE_ENV, None)
-            if cache_root:
-                logger.warning_once(
-                    "TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "
-                    "set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "
-                    "cache reuse at the risk of concurrent writes.",
-                    key="flashinfer_unified_cache_isolation")
-            python_args = [
-                "-c", _WORKER_ENV_BOOTSTRAP + _FLASHINFER_WORKER_BOOTSTRAP,
-                workspace_root
-            ]
-        elif explicit_workspace_override:
-            # The override is user-owned, including in any further nested pool.
-            env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
-        self.mpi_pool = MPIPoolExecutor(max_workers=self.n_workers,
-                                        path=sys.path,
-                                        env=env,
-                                        python_args=python_args,
-                                        mpi_info=self._mpi_info)
+        self.mpi_pool = create_mpi_pool_executor(max_workers=self.n_workers,
+                                                 path=sys.path,
+                                                 env=self._env_overrides,
+                                                 mpi_info=self._mpi_info)
 
     def __del__(self):
         if (getattr(self, '_shutdown_wait_error', None) is not None
@@ -1600,12 +1653,29 @@ class RemoteMpiCommSessionClient(MpiSession):
             self._worker_death = None
             self._worker_death_unreported = False
             self._io_lock = threading.Lock()
+            self._sync_request_lock = threading.Lock()
             self._initialized = True
+
+    def _get_sync_request_lock(self) -> threading.Lock:
+        lock = getattr(self, '_sync_request_lock', None)
+        if lock is None:
+            with _SESSION_SYNC_INIT_LOCK:
+                lock = getattr(self, '_sync_request_lock', None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._sync_request_lock = lock
+        return lock
 
     def _record_worker_death_locked(self, death: RemoteWorkerDeath) -> None:
         if self._worker_death is None:
             self._worker_death = death
             self._worker_death_unreported = True
+
+    def _transfer_queue_ownership_locked(self) -> None:
+        """Migrate ZeroMqQueue debug thread-ownership across callers serialized by ``_io_lock``."""
+        transfer = getattr(self.queue, "transfer_thread_ownership", None)
+        if callable(transfer):
+            transfer()
 
     def submit(self,
                task: Callable[..., T],
@@ -1646,6 +1716,7 @@ class RemoteMpiCommSessionClient(MpiSession):
         with self._io_lock:
             if self._worker_death is not None:
                 raise self._worker_death.to_exception()
+            self._transfer_queue_ownership_locked()
             self.queue.send_raw(frame)
         return []
 
@@ -1655,20 +1726,21 @@ class RemoteMpiCommSessionClient(MpiSession):
         Returns:
             One result per rank of the server's session, in arbitrary order.
         """
-        self.submit(task, *args, sync=True, **kwargs)
+        with self._get_sync_request_lock():
+            self.submit(task, *args, sync=True, **kwargs)
 
-        # poll() blocks on the response socket and wakes when a result arrives.
-        while not ((res := self.poll()) or self._is_shutdown):
-            logger_debug(f"Waiting for task completion... {res}\n", "grey")
+            # poll() blocks on the response socket and wakes when a result arrives.
+            while not ((res := self.poll()) or self._is_shutdown):
+                logger_debug(f"Waiting for task completion... {res}\n", "grey")
 
-        logger_debug(
-            f"rank{global_mpi_rank()} RemoteMpiCommSessionClient.send_sync received results: {res}\n",
-            "green")
+            logger_debug(
+                f"rank{global_mpi_rank()} RemoteMpiCommSessionClient.send_sync received results: {res}\n",
+                "green")
 
-        if not res:
-            raise RuntimeError(
-                "RemoteMpiCommSessionClient received unexpected response")
-        return res
+            if not res:
+                raise RuntimeError(
+                    "RemoteMpiCommSessionClient received unexpected response")
+            return res
 
     def poll(self) -> Any:
         """Poll the queue for a response.
@@ -1684,6 +1756,7 @@ class RemoteMpiCommSessionClient(MpiSession):
                 return self._pending_responses.pop(0)
             if self._worker_death is not None:
                 raise self._worker_death.to_exception()
+            self._transfer_queue_ownership_locked()
             if not self.queue.poll(0.1):
                 return False
             msg = self.queue.get()
@@ -1692,26 +1765,68 @@ class RemoteMpiCommSessionClient(MpiSession):
                 raise self._worker_death.to_exception()
             return msg
 
-    def check_worker_error(self) -> Optional[BaseException]:
+    def _scan_worker_death_locked(self) -> None:
+        """Non-blockingly scan the control socket for RemoteWorkerDeath while holding ``_io_lock``."""
+        if self._worker_death is None:
+            self._transfer_queue_ownership_locked()
+            while self.queue.poll(0):
+                msg = self.queue.get()
+                if isinstance(msg, RemoteWorkerDeath):
+                    self._record_worker_death_locked(msg)
+                    break
+                self._pending_responses.append(msg)
+
+    def has_worker_death(self) -> bool:
+        """Non-consumingly report whether a worker death has been observed on this session.
+
+        Unlike ``check_worker_error()``, this leaves ``_worker_death_unreported``
+        intact so an active proxy sharing this singleton client still receives the
+        worker-death notification.
+        """
+        if getattr(self, "_worker_death", None) is not None:
+            return True
+        if getattr(self, "_is_shutdown", False):
+            return False
+        io_lock = getattr(self, "_io_lock", None)
+        if io_lock is None or getattr(self, "queue", None) is None:
+            return False
+        if not io_lock.acquire(blocking=False):
+            return getattr(self, "_worker_death", None) is not None
+        try:
+            self._scan_worker_death_locked()
+            return self._worker_death is not None
+        except Exception as e:
+            logger_debug(f"has_worker_death poll failed: {e}\n", "grey")
+            return getattr(self, "_worker_death", None) is not None
+        finally:
+            io_lock.release()
+
+    def check_worker_error(self,
+                           *,
+                           lock_timeout: float = 0.0
+                           ) -> Optional[BaseException]:
         """Non-blockingly fetch a worker-death notification, if any.
 
         RemoteMpiCommSessionServer forwards a RemoteWorkerDeath when an async
         (fire-and-forget) worker future fails -- the only error channel in
         this mode, since submit() returns no futures for the client to watch.
         Non-error messages encountered while scanning are buffered for poll().
+
+        Parameters:
+            lock_timeout: Optional bounded wait (in seconds) for ``_io_lock``.
+                Defaults to ``0.0`` (non-blocking) for background monitors; pass
+                a small positive timeout during final shutdown checks so brief
+                lock contention with a background reaper does not miss a recorded
+                worker death.
         """
         if self._is_shutdown:
             return None
-        if not self._io_lock.acquire(blocking=False):
+        acquired = (self._io_lock.acquire(timeout=lock_timeout) if lock_timeout
+                    > 0 else self._io_lock.acquire(blocking=False))
+        if not acquired:
             return None
         try:
-            if self._worker_death is None:
-                while self.queue.poll(0):
-                    msg = self.queue.get()
-                    if isinstance(msg, RemoteWorkerDeath):
-                        self._record_worker_death_locked(msg)
-                        break
-                    self._pending_responses.append(msg)
+            self._scan_worker_death_locked()
             if self._worker_death_unreported:
                 self._worker_death_unreported = False
                 return self._worker_death.to_exception()

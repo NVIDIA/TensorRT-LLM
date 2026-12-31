@@ -25,10 +25,11 @@ class Allgather(OpWrapper):
 
     # deepseek-r1 at dep4 and the gpt-oss default target under attention DP
     # pass `sizes=None`: each pads every rank to a common height first. The
-    # ergo default target passes the ranks' row counts when they differ; its
-    # cells are in the op matrix. Row counts span what an attention-DP rank
-    # feeds its expert-parallel MoE call, from one decode token to a full
-    # prefill chunk.
+    # ergo default target and mistral-large-4 sm_107 dep also pass explicit
+    # per-rank `sizes` when row counts differ (the latter over a c10d process
+    # group when MPI is disabled); those cells are in the op matrix. Row
+    # counts span what an attention-DP rank feeds its expert-parallel MoE
+    # call, from one decode token to a full prefill chunk.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode: one row per rank, hidden 7168",

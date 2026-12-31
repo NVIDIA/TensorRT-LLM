@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Coder agent supervisor and factory functions for the Scaffolding framework.
 
 This module implements a coding agent that can read, write, and modify code
@@ -8,7 +10,7 @@ the final result is post-processed.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from tensorrt_llm.scaffolding.controller import (
     ChatWithMCPController,
@@ -16,7 +18,7 @@ from tensorrt_llm.scaffolding.controller import (
     NativeGenerationController,
 )
 from tensorrt_llm.scaffolding.scaffolding_llm import ScaffoldingLlm
-from tensorrt_llm.scaffolding.task import ChatTask, MCPCallTask, SystemMessage, Task
+from tensorrt_llm.scaffolding.task import ChatTask, GenerationTask, MCPCallTask, SystemMessage, Task
 from tensorrt_llm.scaffolding.task_collection import (
     DropKVCacheWorkerTag,
     TaskMetricsCollector,
@@ -38,6 +40,10 @@ from .tools import ALL_CODER_TOOLS
 class CoderTask(Task):
     """Task for the Coder agent."""
 
+    if TYPE_CHECKING:
+        input_str: str = field(init=False)
+        output_str: str = field(init=False)
+
     user_prompt: str = field(default=None)
     final_response: str = field(default=None)
 
@@ -50,7 +56,10 @@ class CoderTask(Task):
         return task
 
 
-class _BaseCoderController(Controller):
+_TaskT = TypeVar("_TaskT", bound=GenerationTask | CoderTask)
+
+
+class _BaseCoderController(Controller, Generic[_TaskT]):
     """Shared logic for the Coder controllers.
 
     Subclasses set :attr:`SYSTEM_PROMPT` and may override :meth:`_user_prompt`
@@ -84,7 +93,7 @@ class _BaseCoderController(Controller):
         cloned_ctrl = self.chat_with_tools_controller.clone()
         return type(self)(chat_with_tools_controller=cloned_ctrl)
 
-    def process(self, tasks: List[Task], **kwargs):
+    def process(self, tasks: list[_TaskT], **kwargs):
         """Run the tool-calling loop for a single task."""
         task = tasks[0]
 
@@ -101,17 +110,17 @@ class _BaseCoderController(Controller):
         self._finalize(task, chat_task)
         return
 
-    def _user_prompt(self, task: Task) -> str:
+    def _user_prompt(self, task: _TaskT) -> str:
         """Read the user prompt from the task (override as needed)."""
         return task.input_str
 
-    def _finalize(self, task: Task, chat_task: ChatTask) -> None:
+    def _finalize(self, task: _TaskT, chat_task: ChatTask) -> None:
         """Hook to post-process the finished chat (override as needed)."""
 
 
 @sub_request_node("agent_coder", is_top_level=True)
 @drop_kv_cache_scope()
-class Coder(_BaseCoderController):
+class Coder(_BaseCoderController[GenerationTask | CoderTask]):
     """Coding agent controller that handles tool calling and code modifications.
 
     Receives a user prompt, runs the tool-calling loop via
@@ -120,19 +129,19 @@ class Coder(_BaseCoderController):
 
     SYSTEM_PROMPT = CODER_SYSTEM_PROMPT
 
-    def _user_prompt(self, task: Task) -> str:
+    def _user_prompt(self, task: GenerationTask | CoderTask) -> str:
         if isinstance(task, CoderTask):
             return task.user_prompt
         return task.input_str
 
-    def _finalize(self, task: Task, chat_task: ChatTask) -> None:
+    def _finalize(self, task: GenerationTask | CoderTask, chat_task: ChatTask) -> None:
         if isinstance(task, CoderTask):
             task.final_response = task.output_str
 
 
 @sub_request_node("agent_swebench_coder", is_top_level=True)
 # @drop_kv_cache_scope()
-class SWEBenchCoder(_BaseCoderController):
+class SWEBenchCoder(_BaseCoderController[GenerationTask]):
     """SWE-bench variant of the Coder controller.
 
     Uses :data:`SWEBENCH_SYSTEM_PROMPT` instead of the generic Coder prompt and
@@ -142,7 +151,7 @@ class SWEBenchCoder(_BaseCoderController):
 
     SYSTEM_PROMPT = SWEBENCH_SYSTEM_PROMPT
 
-    def _finalize(self, task: Task, chat_task: ChatTask) -> None:
+    def _finalize(self, task: GenerationTask, chat_task: ChatTask) -> None:
         complete_task_result = extract_swebench_complete_task_for_preds(chat_task)
         task.customized_result_fields["swebench_model_patch"] = complete_task_result["model_patch"]
         task.customized_result_fields["swebench_summary"] = complete_task_result["summary"]

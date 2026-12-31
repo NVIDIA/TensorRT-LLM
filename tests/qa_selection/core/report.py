@@ -62,10 +62,16 @@ class SelectionReport:
     ladder: Ladder
     source_revision: Optional[str]
     outcomes: Tuple[Outcome, ...]
+    topology: dict[str, int] | None = None
 
     @classmethod
     def of(
-        cls, profile: MachineProfile, ladder: Ladder, outcomes: Tuple[Outcome, ...], rootdir: Path
+        cls,
+        profile: MachineProfile,
+        ladder: Ladder,
+        outcomes: Tuple[Outcome, ...],
+        rootdir: Path,
+        topology: dict[str, int] | None = None,
     ) -> SelectionReport:
         """The record of `outcomes`, decided for `profile` on `ladder`."""
         return cls(
@@ -74,6 +80,7 @@ class SelectionReport:
             ladder=ladder,
             source_revision=SourceRevision.of(rootdir),
             outcomes=outcomes,
+            topology=topology,
         )
 
     @property
@@ -126,6 +133,8 @@ class SelectionReport:
             "rungs": {str(rung): len(outcomes) for rung, outcomes in self.rungs.items()},
             "unclassified": {"route_to_rung": self.unclassified_rung, "nodeids": []},
         }
+        if self.topology is not None:
+            record["topology"] = self.topology
         # Omitted when nothing was deselected.
         deselected = self.deselected_by_reason
         if deselected:
@@ -143,9 +152,10 @@ class Outcome:
 
     nodeid: str
     blockers: Tuple[str, ...]
-    required_gpus: int
+    required_gpus: int | None
     required_gpus_from: Tuple[str, ...]
     rung: Optional[int]
+    requirements: dict[str, int | None] | None = None
 
     @property
     def selected(self) -> bool:
@@ -154,7 +164,7 @@ class Outcome:
 
     def to_mapping(self) -> Dict[str, object]:
         """This outcome as the record's JSON object."""
-        return {
+        outcome: Dict[str, object] = {
             "nodeid": self.nodeid,
             "selected": self.selected,
             "blockers": list(self.blockers),
@@ -162,6 +172,9 @@ class Outcome:
             "required_gpus_from": list(self.required_gpus_from),
             "rung": self.rung,
         }
+        if self.requirements is not None:
+            outcome["requirements"] = self.requirements
+        return outcome
 
 
 class Artifacts:

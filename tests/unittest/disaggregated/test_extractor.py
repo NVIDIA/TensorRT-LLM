@@ -352,6 +352,7 @@ def _make_fake_v2_manager(
         num_locality_domains=num_locality_domains,
         get_disagg_role_mapper_kinds=lambda: role_mapper_kinds,
         get_disagg_role_layouts=lambda: {},
+        get_disagg_draft_layout=lambda: None,
     )
 
 
@@ -1406,6 +1407,7 @@ def test_mixed_page_table_serialization():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 @pytest.mark.cuda
 def test_get_memory_pool_block_indices_vswa():
     """VSWA / multi-window dispatch boundary check.
@@ -1500,6 +1502,7 @@ def test_get_memory_pool_block_indices_vswa():
         manager.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.cuda
 def test_get_memory_pool_block_indices_with_offload_onboard():
     """Offload -> onboard -> transfer cycle.

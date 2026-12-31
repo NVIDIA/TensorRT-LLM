@@ -15,6 +15,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm.bindings import DataType
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_fp8_mla_scales_remain_tensors() -> None:
     """FP8 scales reach the kernel as the same device tensors, never as host floats."""

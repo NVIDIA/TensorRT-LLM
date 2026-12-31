@@ -1,0 +1,243 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Fuse the draft head post update, collapse and RMSNorm on SM103."""
+
+import functools
+from collections.abc import Callable
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+import torch
+from cutlass import BFloat16, Float32, Int32, Int64, const_expr
+from cutlass.utils import SmemAllocator
+
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_boundary import (
+    bf16x2_hi,
+    bf16x2_lo,
+    ldg_cg_v4_f32,
+    ldg_v4_u32,
+    pack_bf16x2,
+    stg_v4_u32,
+)
+from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_split_boundary import (
+    _add,
+    _fma,
+    _ldg_v4_u32_ordered,
+    _mul,
+)
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
+
+HC = 4
+VEC = 8
+
+
+class DSparkHeadPostNormKernel:
+    """Fuse the last post update, collapse and RMSNorm without storing the four residual streams."""
+
+    def __init__(self, hidden: int, threads_per_row: int, use_pdl: bool) -> None:
+        if hidden % (VEC * threads_per_row) != 0:
+            raise ValueError(
+                f"DSparkHeadPostNormKernel requires hidden ({hidden}) divisible by "
+                f"{VEC * threads_per_row}"
+            )
+        self.H = hidden
+        self.tpr = threads_per_row
+        self.wpr = max(threads_per_row // 32, 1)
+        self.nvb = hidden // (VEC * threads_per_row)
+        self.use_pdl = use_pdl
+
+    @cute.jit
+    def __call__(
+        self,
+        mX: cute.Tensor,
+        mRes: cute.Tensor,
+        mPost: cute.Tensor,
+        mComb: cute.Tensor,
+        mPre: cute.Tensor,
+        mW: cute.Tensor,
+        mOut: cute.Tensor,
+        M: Int64,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(mX, mRes, mPost, mComb, mPre, mW, mOut, eps).launch(
+            grid=[Int32(M), 1, 1],
+            block=[self.tpr, 1, 1],
+            smem=(self.wpr + 4) * 4,
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mX: cute.Tensor,
+        mRes: cute.Tensor,
+        mPost: cute.Tensor,
+        mComb: cute.Tensor,
+        mPre: cute.Tensor,
+        mW: cute.Tensor,
+        mOut: cute.Tensor,
+        eps: Float32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        tok, _, _ = cute.arch.block_idx()
+
+        H: cutlass.Constexpr = self.H
+        TPR: cutlass.Constexpr = self.tpr
+        WPR: cutlass.Constexpr = self.wpr
+        NVB: cutlass.Constexpr = self.nvb
+
+        w_all = []
+        for b in cutlass.range_constexpr(NVB):
+            col_bytes = Int64(b * TPR + tidx) * (VEC * 2)
+            w_all.append(ldg_v4_u32(mW.iterator.toint() + col_bytes))
+
+        if const_expr(self.use_pdl):
+            griddepcontrol_wait()
+
+        tok64 = Int64(tok)
+        post = ldg_cg_v4_f32(mPost.iterator.toint() + tok64 * 16)
+        comb = [ldg_cg_v4_f32(mComb.iterator.toint() + tok64 * 64 + k * 16) for k in range(HC)]
+        pre = ldg_cg_v4_f32(mPre.iterator.toint() + tok64 * 16)
+
+        frag = cute.make_rmem_tensor(cute.make_layout((VEC, NVB), stride=(1, VEC)), BFloat16)
+        res_row = mRes.iterator.toint() + tok64 * (HC * H) * 2
+        x_row = mX.iterator.toint() + tok64 * H * 2
+
+        for b in cutlass.range_constexpr(NVB):
+            col_bytes = Int64(b * TPR + tidx) * (VEC * 2)
+            r_k = [_ldg_v4_u32_ordered(res_row + k * H * 2 + col_bytes) for k in range(HC)]
+            x_w = _ldg_v4_u32_ordered(x_row + col_bytes)
+
+            rf = [[bf16x2_lo(r_k[k][p]) for p in range(VEC // 2)] for k in range(HC)]
+            rh = [[bf16x2_hi(r_k[k][p]) for p in range(VEC // 2)] for k in range(HC)]
+            acc_lo = [Float32(0.0)] * (VEC // 2)
+            acc_hi = [Float32(0.0)] * (VEC // 2)
+            for j in cutlass.range_constexpr(HC):
+                for p in cutlass.range_constexpr(VEC // 2):
+                    a_lo = _mul(post[j], bf16x2_lo(x_w[p]))
+                    a_hi = _mul(post[j], bf16x2_hi(x_w[p]))
+                    for k in cutlass.range_constexpr(HC):
+                        a_lo = _fma(comb[k][j], rf[k][p], a_lo)
+                        a_hi = _fma(comb[k][j], rh[k][p], a_hi)
+                    w_j = pack_bf16x2(a_lo, a_hi)
+                    t_lo = _mul(bf16x2_lo(w_j), pre[j])
+                    t_hi = _mul(bf16x2_hi(w_j), pre[j])
+                    if const_expr(j == 0):
+                        acc_lo[p] = t_lo
+                        acc_hi[p] = t_hi
+                    else:
+                        acc_lo[p] = _add(acc_lo[p], t_lo)
+                        acc_hi[p] = _add(acc_hi[p], t_hi)
+            for p in cutlass.range_constexpr(VEC // 2):
+                cw = pack_bf16x2(acc_lo[p], acc_hi[p])
+                frag[2 * p, b] = bf16x2_lo(cw).to(BFloat16)
+                frag[2 * p + 1, b] = bf16x2_hi(cw).to(BFloat16)
+
+        xf = frag.load().to(Float32)
+        lane_sq = (xf * xf).reduce(cute.ReductionOp.ADD, Float32(0.0), 0)
+        for step in cutlass.range_constexpr(5):
+            lane_sq = lane_sq + cute.arch.shuffle_sync_bfly(lane_sq, offset=1 << step)
+
+        smem = SmemAllocator()
+        warp_buf = smem.allocate_tensor(Float32, cute.make_layout((WPR,)), byte_alignment=16)
+        if tidx % 32 == 0:
+            warp_buf[tidx // 32] = lane_sq
+        cute.arch.sync_threads()
+
+        total_sq = Float32(0.0)
+        for w in cutlass.range_constexpr(WPR):
+            total_sq = total_sq + warp_buf[w]
+        rstd = cute.math.rsqrt(total_sq / Float32(H) + eps, fastmath=True)
+
+        out_row = mOut.iterator.toint() + tok64 * H * 2
+        for b in cutlass.range_constexpr(NVB):
+            col_bytes = Int64(b * TPR + tidx) * (VEC * 2)
+            out_words = []
+            for p in cutlass.range_constexpr(VEC // 2):
+                y_lo = Float32(frag[2 * p, b]) * rstd * bf16x2_lo(w_all[b][p])
+                y_hi = Float32(frag[2 * p + 1, b]) * rstd * bf16x2_hi(w_all[b][p])
+                out_words.append(pack_bf16x2(y_lo, y_hi))
+            stg_v4_u32(out_row + col_bytes, out_words)
+
+        if const_expr(self.use_pdl):
+            griddepcontrol_launch_dependents()
+
+
+DSparkHeadPostNormKernel.kernel.set_name_prefix(
+    DSparkHeadPostNormKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
+@functools.cache
+def _compile_head_post_norm(hidden: int, use_pdl: bool) -> Callable[..., None]:
+    m_sym = cute.sym_int()
+    k = DSparkHeadPostNormKernel(hidden, 64, use_pdl)
+
+    def matrix(dtype: type, cols: int) -> cute.Tensor:
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (m_sym, cols), stride_order=(1, 0), assumed_align=16
+        )
+
+    return cute.compile(
+        k,
+        matrix(BFloat16, hidden),
+        matrix(BFloat16, HC * hidden),
+        matrix(Float32, HC),
+        matrix(Float32, HC * HC),
+        matrix(Float32, HC),
+        cute.runtime.make_fake_compact_tensor(
+            BFloat16, (1, hidden), stride_order=(1, 0), assumed_align=16
+        ),
+        matrix(BFloat16, hidden),
+        Int64(0),
+        Float32(1e-6),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
+
+
+def dspark_head_post_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+) -> torch.Tensor:
+    """Return BF16 normalized rows [M, H] with H divisible by 512.
+
+    Args:
+        x: Dense BF16 MoE output [M, H].
+        residual: BF16 residual streams [M, 4, H].
+        post_mix: Post-update gates reshaped to [M, 4].
+        comb_mix: Mixing coefficients reshaped to [M, 4, 4].
+        pre_mix: Collapse gates reshaped to [M, 4].
+        norm_weight: BF16 RMSNorm weight [H].
+        norm_eps: RMSNorm epsilon.
+    """
+    m, mult, hidden = residual.shape
+    assert mult == HC and residual.dtype == x.dtype == norm_weight.dtype == torch.bfloat16
+    out = torch.empty_like(x.reshape(m, hidden), memory_format=torch.contiguous_format)
+    if m == 0:
+        return out
+    fn = _compile_head_post_norm(hidden, get_env_enable_pdl())
+    fn(
+        x.reshape(m, hidden).contiguous(),
+        residual.reshape(m, HC * hidden).contiguous(),
+        post_mix.reshape(m, HC).to(torch.float32).contiguous(),
+        comb_mix.reshape(m, HC * HC).to(torch.float32).contiguous(),
+        pre_mix.reshape(m, HC).to(torch.float32).contiguous(),
+        norm_weight.contiguous().view(1, hidden),
+        out,
+        Int64(m),
+        Float32(norm_eps),
+    )
+    return out

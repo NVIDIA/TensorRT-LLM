@@ -13,8 +13,9 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-
-_COMBINE_FORMATS = ("bf16", "32e4m3xe8m0", "16e2m1xbf16")
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
+    SUPPORTED_COMBINE_FORMATS as _COMBINE_FORMATS,
+)
 
 
 def _swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
@@ -96,8 +97,8 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
     which the owning target feeds by keeping one workspace per bucket for its lifetime.
 
     Wire formats: `combine_format` `bf16` (default), `32e4m3xe8m0` (relative RMS 0.027 against 0.0023 for
-    bf16), `16e2m1xbf16` (0.094). The fused shared expert is certified with `bf16` only. The engine's
-    `use_low_precision_moe_combine` does not select these: MegaMoE reads the env var `MEGAMOE_COMBINE_FORMAT`.
+    bf16), `16e2m1xbf16` (0.094). The fused shared expert is certified with `bf16` only. The target
+    selects the wire format at load time and sizes the symmetric workspace for that format.
     """
 
     ARCHS = frozenset({Arch.SM_103})

@@ -59,6 +59,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -76,7 +77,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
+from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL, CacheTier, ReusePolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -633,6 +634,7 @@ def _make_creator(
     c._max_beam_width = max_beam_width
     c._net_max_seq_len = 2048
     c._speculative_config = None
+    c._is_disagg = False
     c._dummy_reqs = dummy_reqs
 
     c._mapping = Mapping(
@@ -699,6 +701,78 @@ def _no_gpu():
 # ---------------------------------------------------------------------------
 
 
+def test_sparse_decode_profile_sizes_from_warmup_before_releasing_cache(monkeypatch):
+    sparse = DeepSeekSparseAttentionConfig(
+        index_n_heads=64, index_head_dim=128, index_topk=2048, enable_kv_cache_offload=True
+    )
+    model = _TextModel(0)
+    model.model_config.pretrained_config = PretrainedConfig(vocab_size=128, num_hidden_layers=2)
+    model.model_config.attn_backend = "TRTLLM"
+    engine = SimpleNamespace(
+        model=model,
+        batch_size=8,
+        max_seq_len=128,
+        max_cuda_graph_batch_size=8,
+        mm_encoder_output_budget_bytes=None,
+        mm_encoder_cache=None,
+    )
+    config = KvCacheConfig(free_gpu_memory_fraction=0.9, use_kv_cache_manager_v2=True)
+    monkeypatch.setattr(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", lambda _: KVCacheManagerV2
+    )
+    creator = KvCacheCreator(
+        model_engine=engine,
+        mapping=Mapping(),
+        net_max_seq_len=128,
+        kv_connector_manager=None,
+        max_num_tokens=32,
+        max_beam_width=1,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=8,
+        kv_cache_config=config,
+        llm_args=TorchLlmArgs(model="dummy", checkpoint_format="HF"),
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        sparse_attention_config=sparse,
+        profiling_stage_data={},
+        is_disagg=True,
+        profile_sparse_decode=True,
+    )
+    prefill = Mock(side_effect=AssertionError("Prefill on decode-only worker"))
+    monkeypatch.setattr(creator, "_create_dummy_context_requests", prefill)
+    assert creator.try_prepare_estimation()
+    assert config.max_tokens >= 8 * 32
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager.impl = Mock()
+    manager.impl.get_num_bytes.return_value = 32
+    manager.max_batch_size = 8
+    manager.kv_cache_manager_py_config = Mock()
+    manager._sparse_batch_buffer_bytes = 48
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.sparse_arena_bytes",
+        lambda config, leases: leases * 10,
+    )
+    executor = Mock(kv_cache_manager=manager, sampler=None)
+    creator._decode_profile_start_bytes = 128
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (512, 1024))
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: {"allocated_bytes.all.current": 256})
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 384)
+    reset = Mock()
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+
+    creator.configure_kv_cache_capacity(executor)
+    # Peak torch 384, other live device bytes 256, replaceable device KV 160.
+    assert config.max_gpu_total_bytes == int((1024 - 384 - 256 + 160) * 0.9)
+    assert config.max_tokens is None
+    assert creator._profiling_stage_data["activation_bytes"] == 384 - 128
+    manager.impl.get_num_bytes.assert_called_once_with(GPU_LEVEL, CacheTier.GPU_MEM)
+    executor.enqueue_requests.assert_not_called()
+    executor.release_resources.assert_called_once_with()
+    reset.assert_not_called()
+
+
 def test_adp_reduces_blocks_to_per_rank_share():
     """With ADP + tp_size duplicated requests the result must equal a single
     rank's share, not the sum across all duplicates."""
@@ -728,6 +802,7 @@ def test_without_adp_all_blocks_counted():
     assert c._get_token_num_for_estimation() == n_reqs * 3 * tpb
 
 
+@pytest.mark.post_merge
 def test_max_beam_width_scales_estimation_blocks():
     """Warm-up capacity uses the same configured beam width as dummy requests."""
     tpb = 64
@@ -739,7 +814,7 @@ def test_max_beam_width_scales_estimation_blocks():
         tp_size=1,
         max_beam_width=beam_width,
     )
-    # Beam search falls back to V1; exercise the V1 memory-cap path.
+    # Exercise the V1 memory cap with a multi-beam request.
     c._is_kv_cache_manager_v2 = False
 
     assert c._get_token_num_for_estimation() == 3 * beam_width * tpb
@@ -2323,9 +2398,12 @@ def test_manager_estimation_clamps_only_temporary_avg_seq_len(
     assert kv_cache_config.avg_seq_len == 2055
 
 
-def _one_model_draft_creator(target_pool_ratio, mapping, draft_config) -> KvCacheCreator:
+def _one_model_draft_creator(
+    target_pool_ratio, mapping, draft_config, *, hooks: RuntimeHooks | None = None
+) -> KvCacheCreator:
     creator = object.__new__(KvCacheCreator)
     creator._model_engine = Mock(max_cuda_graph_batch_size=4)
+    creator._model_engine.model.runtime_hooks = hooks
     # The drafter declares no KV pool dtype (a bare Mock attribute is not a torch.dtype).
     creator._model_engine.model.draft_model.draft_kv_dtype = None
     creator._kv_cache_config = KvCacheConfig(
@@ -2385,6 +2463,30 @@ def _create_one_model_draft_manager(creator: KvCacheCreator, **kwargs) -> Mock:
     ):
         creator._create_one_model_draft_kv_cache_manager(creator._max_seq_len, **kwargs)
     return create_manager
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_target_and_separate_draft_share_the_numa_hook(enabled: bool) -> None:
+    creator = _one_model_draft_creator(
+        None, Mapping(), None, hooks=RuntimeHooks(numa_local_pinned_buffers=enabled)
+    )
+    creator._model_engine.model.model_config.pretrained_config.num_hidden_layers = 1
+    creator._sparse_attention_config = None
+    with (
+        patch.object(creator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManagerV2),
+        patch.object(creator, "_should_create_separate_draft_kv_cache", return_value=True),
+        patch.object(creator, "_should_unify_dflash_kv_cache", return_value=False),
+        patch.object(creator, "_enable_kv_cache_stats", return_value=False),
+        patch(
+            "tensorrt_llm._torch.pyexecutor._util._create_kv_cache_manager", return_value=None
+        ) as target,
+    ):
+        creator._create_kv_cache_manager(estimating_kv_cache=True)
+    draft = _create_one_model_draft_manager(creator, estimating_kv_cache=True)
+
+    assert target.call_args.kwargs["numa_local_pinned_buffers"] is enabled
+    assert draft.call_args.kwargs["model_engine"] is None
+    assert draft.call_args.kwargs["numa_local_pinned_buffers"] is enabled
 
 
 def test_separate_one_model_draft_normalizes_target_pool_ratio() -> None:
@@ -2488,6 +2590,10 @@ def _create_manager_and_capture_config(
             assert kwargs.get("shared_draft_block_width") == factory_overrides.get(
                 "shared_draft_block_width"
             )
+            if factory_overrides.get("numa_local_pinned_buffers"):
+                assert kwargs["numa_local_pinned_buffers"] is True
+            else:
+                assert "numa_local_pinned_buffers" not in kwargs
 
     model_config = Mock()
     model_config.pretrained_config = pretrained
@@ -2539,6 +2645,16 @@ def _mixed_schedule_pretrained(layer_types: list[str], **overrides: object) -> S
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_v2_factory_forwards_numa_only_when_enabled(enabled: bool) -> None:
+    _create_manager_and_capture_config(
+        _mixed_schedule_pretrained([_FULL]),
+        KvCacheConfig(),
+        max_seq_len=128,
+        numa_local_pinned_buffers=enabled,
+    )
 
 
 @pytest.mark.parametrize("publish_model_geometry", [False, True])
@@ -3000,6 +3116,7 @@ def _make_v2_field_creator(
     [
         {"remote_cache_config": {"directory": "/shared/dir", "donor": {"size": 1 << 30}}},
         {"defer_generation_only_release": True},
+        {"disagg_gen_prealloc_tokens": 96},
     ],
 )
 def test_v2_only_kv_cache_fields_reject_a_v1_manager(field) -> None:

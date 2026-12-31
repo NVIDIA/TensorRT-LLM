@@ -1251,14 +1251,14 @@ class LTX2Pipeline(BasePipeline):
 
     def _load_and_preprocess_image(
         self,
-        image: Union[str, torch.Tensor],
+        image: Union[bytes, torch.Tensor],
         height: int,
         width: int,
     ) -> torch.Tensor:
         """Load and preprocess an image for VAE encoding.
 
         Args:
-            image: File path (str) or tensor. Tensor should be ``(3, H, W)``
+            image: Encoded image bytes or tensor. Tensor should be ``(3, H, W)``
                 or ``(B, 3, H, W)`` in ``[0, 1]`` range.
             height: Target height in pixels.
             width: Target width in pixels.
@@ -1270,7 +1270,7 @@ class LTX2Pipeline(BasePipeline):
             from PIL import Image
 
             pil_img = Image.open(BytesIO(image)).convert("RGB")
-            pil_img = pil_img.resize((width, height), Image.LANCZOS)
+            pil_img = pil_img.resize((width, height), Image.Resampling.LANCZOS)
             import numpy as np
 
             img_np = np.array(pil_img).astype(np.float32) / 255.0
@@ -1502,7 +1502,7 @@ class LTX2Pipeline(BasePipeline):
         guidance_rescale: float = 0.0,
         output_type: str = "pt",
         max_sequence_length: int = 1024,
-        image: Optional[Union[str, torch.Tensor]] = None,
+        image: Optional[Union[bytes, torch.Tensor]] = None,
         image_cond_strength: float = 1.0,
         stg_scale: float = 0.0,
         stg_blocks: Optional[List[int]] = None,
@@ -1519,7 +1519,7 @@ class LTX2Pipeline(BasePipeline):
         denoised normally (LTX-2 image-to-video conditioning).
 
         Args:
-            image: Optional conditioning image. Either a file path (str) or a
+            image: Optional conditioning image. Either encoded image bytes or a
                 tensor ``(3, H, W)`` / ``(1, 3, H, W)`` in ``[0, 1]``.
             image_cond_strength: Conditioning strength for the image
                 (``1.0`` = fully conditioned first frame).

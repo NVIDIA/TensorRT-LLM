@@ -230,6 +230,11 @@ def CBTS_COVERAGE = "cbts_coverage"
 def DISABLE_CBTS = "disable_cbts"
 @Field
 def INFRA_DRY_RUN = "infra_dry_run"
+// Dynamic split-count overrides for L0_Test.groovy's sharded stage families,
+// propagated downstream via the `testFilter` job parameter.
+// See computeDynamicSplitCounts.
+@Field
+def DYNAMIC_SPLIT_COUNTS = "dynamic_split_counts"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
@@ -287,6 +292,7 @@ def testFilter = [
     (CBTS_COVERAGE): false,
     (DISABLE_CBTS): gitlabParamsFromBot.get((DISABLE_CBTS), false),
     (INFRA_DRY_RUN): (params.InfraDryRun?.toString()?.toBoolean() ?: false),
+    (DYNAMIC_SPLIT_COUNTS): null,
 ]
 
 String reuseBuild = gitlabParamsFromBot.get('reuse_build', null)
@@ -384,7 +390,7 @@ def globalVars = [
     (TRTLLM_VERSION_OVERRIDE): null,
     (RUN_MODE): runMode,
     (CHANGED_FILE_LIST_FETCH_FAILED): false,
-    (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
+    (MAINTENANCE_ENTRIES): [rules: []],
     (RELEASE_TARGET): runMode == "nightly_release" ?
         normalizeReleaseTargets(gitlabParamsFromBot.get(RELEASE_TARGET, null)) : [],
     (BOLT_PROFILE_REF): "",
@@ -463,11 +469,11 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
+                        cpu: '1'
                         memory: 5Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
@@ -482,11 +488,11 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     resources:
                       requests:
                         cpu: '2'
-                        memory: 20Gi
+                        memory: 8Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 20Gi
+                        memory: 8Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -529,12 +535,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 5Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed
                 volumes:
@@ -614,6 +620,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(MULTI_GPU_FILE_CHANGED)] = getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
+        testFilter[(DYNAMIC_SPLIT_COUNTS)] = computeDynamicSplitCounts(pipeline)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
@@ -674,15 +681,18 @@ def checkoutTargetBranchFile(String targetBranch, String targetCommit, String so
     return ""
 }
 
-def mergeWaiveList(pipeline, globalVars)
-{
-    // Get current waive list
-    sh "git config --global --add safe.directory \"*\""
-    sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
-    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
+def getMaintenancePipeline(Map testFilter, Map globalVars) {
+    if (testFilter[INFRA_DRY_RUN]) {
+        return "dryrun"
+    }
+    if (globalVars[RUN_MODE] == "nightly_release") {
+        return "nightly_release"
+    }
+    return testFilter[IS_POST_MERGE] ? "post_merge" : "pre_merge"
+}
 
-    // Get TOT waive list
-    def LLM_TOT_ROOT = "llm-tot"
+def getTargetBranchInfo(globalVars) {
+    // Maintenance uses the target snapshot even when the release pins its waives.
     // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
     def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
@@ -703,6 +713,27 @@ def mergeWaiveList(pipeline, globalVars)
         throw e
     } catch (Exception e) {
         echo "Failed to resolve the target branch TOT commit from public GitHub. Error: ${e.toString()}"
+    }
+
+    return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
+}
+
+def mergeWaiveList(pipeline, globalVars, Map targetBranchInfo)
+{
+    // Get current waive list
+    sh "git config --global --add safe.directory \"*\""
+    sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
+    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
+
+    def targetBranch = targetBranchInfo.targetBranch
+    def targetBranchTOTCommit = targetBranchInfo.targetCommit
+    if (runMode == "nightly_release") {
+        echo "Using test waives from release commit ${env.gitlabCommit}."
+        sh "cp waives_CUR_${env.gitlabCommit}.txt waives.txt"
+        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false) {
+            trtllm_utils.uploadArtifacts("waives.txt", testResultsDirTarget("waive_list"), "aws")
+        }
+        return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
 
     def waiveTot = checkoutTargetBranchFile(
@@ -752,8 +783,9 @@ def mergeWaiveList(pipeline, globalVars)
     return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
 }
 
-def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
+def getMaintenanceStageList(pipeline, testFilter, globalVars, Map targetBranchInfo)
 {
+    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
     def maintenanceConfigPath = "jenkins/config/maintenance_stages.txt"
     def targetBranch = targetBranchInfo.targetBranch
     def targetBranchTOTCommit = targetBranchInfo.targetCommit
@@ -766,7 +798,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
             stageResult: 'UNSTABLE') {
             error "Failed to get target maintenance config. No maintenance stages will be skipped."
         }
-        globalVars[MAINTENANCE_ENTRIES] = [reason: "", patterns: []]
+        globalVars[MAINTENANCE_ENTRIES] = [rules: []]
     } else {
         if (!fileExists(maintenanceSource)) {
             def changedFileList = getMRChangedFile(pipeline, globalVars, "getChangedFileList")
@@ -777,7 +809,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
         def maintenanceDiff = ""
         try {
             def fetchedMaintenanceDiff = getMergeRequestOneFileChanges(
-                pipeline, globalVars, maintenanceConfigPath)
+                pipeline, globalVars, maintenanceConfigPath, true)
             if (fetchedMaintenanceDiff == null) {
                 echo "WARNING: Maintenance config diff is unavailable. Using target TOT entries."
             } else {
@@ -801,7 +833,12 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
         globalVars[MAINTENANCE_ENTRIES] = readJSON(
             file: 'maintenance_entries.json', returnPojo: true)
     }
-    echo "Effective maintenance entries: ${globalVars[MAINTENANCE_ENTRIES]}"
+    def maintenancePipeline = getMaintenancePipeline(testFilter, globalVars)
+    def config = globalVars[MAINTENANCE_ENTRIES]
+    config.rules = (config.rules ?: []).findAll { rule ->
+        !rule.pipelines || maintenancePipeline in rule.pipelines
+    }
+    echo "Maintenance pipeline: ${maintenancePipeline}. Effective entries: ${config}"
 }
 
 def preparation(pipeline, testFilter, globalVars)
@@ -853,19 +890,18 @@ def preparation(pipeline, testFilter, globalVars)
                 pipeline.echo "Upload Build Info failed: ${e.toString()}"
             }
         }
+        stage("Get Target Branch Snapshot") {
+            targetBranchInfo = getTargetBranchInfo(globalVars)
+        }
         stage("Merge Test Waive List") {
             if (testFilter[INFRA_DRY_RUN]) {
                 echo "Skipping Merge Test Waive List for the infrastructure dry run."
             } else {
-                targetBranchInfo = mergeWaiveList(pipeline, globalVars)
+                mergeWaiveList(pipeline, globalVars, targetBranchInfo)
             }
         }
         stage("Get Maintenance Stage List") {
-            if (testFilter[INFRA_DRY_RUN]) {
-                echo "Skipping Get Maintenance Stage List for the infrastructure dry run."
-            } else {
-                getMaintenanceStageList(pipeline, globalVars, targetBranchInfo)
-            }
+            getMaintenanceStageList(pipeline, testFilter, globalVars, targetBranchInfo)
         }
     })
 }
@@ -1331,11 +1367,11 @@ def getMergeRequestChangedFileList(pipeline, globalVars) {
     }
 }
 
-def getMergeRequestOneFileChanges(pipeline, globalVars, filePath) {
+def getMergeRequestOneFileChanges(pipeline, globalVars, filePath, boolean includeDryRun = false) {
     // Note: This function intentionally propagates exceptions to the caller.
     // If there is an error to get the changed file diff, skip merging the waive list.
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
-    if ((params.InfraDryRun?.toString()?.toBoolean() ?: false) ||
+    if ((!includeDryRun && (params.InfraDryRun?.toString()?.toBoolean() ?: false)) ||
         isOfficialPostMergeJob ||
         runMode == "nightly_release") {
         pipeline.echo("Force set changed file diff to empty string.")
@@ -1462,6 +1498,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         def inputJson = groovy.json.JsonOutput.toJson([
             changed_files: changedFiles,
             diffs: diffs,
+            dynamic_split_counts: testFilter[(DYNAMIC_SPLIT_COUNTS)] ?: [:],
         ])
         def inputPath = "${LLM_ROOT}/cbts_input.json"
         writeFile file: inputPath, text: inputJson
@@ -1530,6 +1567,36 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         throw e
     } catch (Exception e) {
         pipeline.echo("CBTS failed, falling back to command-selected stages: ${e}")
+        return null
+    }
+}
+
+// Computes dynamic split counts for L0_Test.groovy's sharded stage families by
+// shelling out to scripts/test_to_stage_mapping.py --emit-splits, which sizes
+// every stage family from its actual (mako-filtered) test set using
+// block_matches_stage()/derive_mako_from_stage() from blocks.py -- the same
+// matching trt-test-db performs at runtime via L0_Test.groovy's
+// getMakoArgsFromStageName(). Delegating keeps that matching logic in exactly
+// one place instead of a second Groovy port that could drift out of sync.
+def computeDynamicSplitCounts(pipeline)
+{
+    try {
+        // pyyaml is needed by jenkins/scripts/cbts/blocks.py (used by test_to_stage_mapping.py)
+        // to parse test-db YAMLs. Retry so that a transient apt failure does not drop the
+        // dynamic split sizing.
+        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update -qq && apt-get install -y -qq python3-yaml")
+        def output = sh(
+            label: "Compute dynamic split counts",
+            script: "cd ${LLM_ROOT} && python3 -B scripts/test_to_stage_mapping.py --emit-splits",
+            returnStdout: true,
+        ).trim()
+        return output ? readJSON(text: output, returnPojo: true) : [:]
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("computeDynamicSplitCounts: failed to size splits via test_to_stage_mapping.py " +
+                      "(${e.class.simpleName}: ${e.message}); L0_Test.groovy will keep hardcoded splits " +
+                      "from test_stage_configs.json")
         return null
     }
 }
@@ -1902,8 +1969,15 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
+        "jenkins/scripts/slurm_env_setup.sh",
+        "jenkins/scripts/slurm_install.sh",
+        "jenkins/scripts/slurm_run.sh",
+        "jenkins/scripts/test_stage_configs.json",
+        "pyproject.toml",
         "requirements.txt",
+        "scripts/build_wheel.py",
         "security_scanning/pyproject.toml",
+        "setup.py",
         "tensorrt_llm/_ipc_utils.py",
         "tensorrt_llm/_torch/compilation/patterns/ar_residual_norm.py",
         "tensorrt_llm/_torch/compilation/patterns/ub_allreduce.py",
@@ -1958,10 +2032,15 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/parameter.py",
         "tensorrt_llm/serve/__init__.py",
         "tensorrt_llm/serve/_base/",
+        // The disaggregated /v1/messages runs through the Anthropic serving class.
+        "tensorrt_llm/serve/api/anthropic/api_router.py",
+        "tensorrt_llm/serve/api/anthropic/serving.py",
         "tensorrt_llm/serve/api/ops/",
         "tensorrt_llm/serve/cluster_storage.py",
         "tensorrt_llm/serve/disagg_auto_scaling.py",
         "tensorrt_llm/serve/envs.py",
+        // The error renderers both apps install; the disaggregated frontend runs them.
+        "tensorrt_llm/serve/exception_handling/",
         "tensorrt_llm/serve/extensions/",
         "tensorrt_llm/serve/metadata_server.py",
         "tensorrt_llm/serve/middleware/",
@@ -1996,17 +2075,20 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/integration/test_lists/test-db/l0_gb300_multi_nodes_node4_gpu16.yml",
         "tests/integration/test_lists/test-db/l0_model_express.yml",
         "tests/integration/test_lists/test-db/l0_rtx_pro_6000.yml",
+        "tests/integration/test_lists/test-db/l0_sanity_check.yml",
+        "tests/unittest/check_pip_install.py",
         "tests/unittest/_torch/attention/multi_gpu/",
         "tests/unittest/_torch/distributed/test_nccl_profiler.py",
         "tests/unittest/_torch/multi_gpu/",
         "tests/unittest/_torch/moe/features/halo_r_reference.py",
         "tests/unittest/_torch/moe/features/test_halo_r_breakable_graph.py",
         "tests/unittest/_torch/moe/features/test_halo_r_relay.py",
-        "tests/unittest/_torch/moe/multi_gpu/",
+        "tests/unittest/_torch/moe/communication/test_moe_a2a_workspace.py",
+        "tests/unittest/_torch/moe/communication/test_nvlink_one_sided.py",
         "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
         "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
         "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
-        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_megamoe_live_rows_helpers.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",

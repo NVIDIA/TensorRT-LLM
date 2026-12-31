@@ -298,7 +298,8 @@ def test_context_only_loading_keeps_unused_checkpoint_tensors_lazy(
     else:
         assert loader.load_weights("/checkpoint", **options) is lazy_weights
 
-    lazy_load.assert_called_once_with("/checkpoint", True)
+    # The remapper keeps whole tensors, so the slices must be views of the file mapping.
+    lazy_load.assert_called_once_with("/checkpoint", True, file_backed=True)
     eager_load.assert_not_called()
     reader_session.assert_not_called()
     status = weight_loader.last_checkpoint_io_status
@@ -661,6 +662,8 @@ def test_rank_zero_hosts_the_rendezvous_store(
 
     monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
     monkeypatch.setenv("MASTER_PORT", "1")
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME", raising=False)
     monkeypatch.setattr(_utils, "mpi_rank", lambda: 0)
     monkeypatch.setattr(_utils, "mpi_world_size", lambda: 2)
     monkeypatch.setattr(socket, "gethostname", lambda: "node0")

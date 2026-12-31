@@ -305,14 +305,22 @@ def test_shared_expert_race_candidates_launch(inter, m=128):
         _assert_close(down(down_inputs, tactic=tactic), stock_out)
 
 
-@pytest.mark.parametrize("tp16,n,pad", [(False, 1, False), (True, 4, False), (False, 2, True)])
-def test_gdn_conv_epilogue_bitwise(tp16, n, pad):
+@pytest.mark.parametrize(
+    "tp16,n,pad,t,capacity",
+    [
+        (False, 1, False, 7, 7),
+        (True, 4, False, 7, 7),
+        (False, 2, True, 7, 7),
+        (True, 2, False, 3, 8),
+    ],
+)
+def test_gdn_conv_epilogue_bitwise(tp16: bool, n: int, pad: bool, t: int, capacity: int) -> None:
     """The conv epilogue equals the plain launch + Triton causal_conv1d_update bitwise (conv outputs, raw z / ba
     columns, windows, states). A padded request (slot -1) touches no window or state; a perturbed conv weight is
     detected."""
     from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
 
-    t, k = 7, 4096
+    k = 4096
     h, hv = (1, 4) if tp16 else (2, 8)  # per-rank key / value heads of Qwen3.5-397B
     cd = 2 * h * 128 + hv * 128
     proj = cd + hv * 128
@@ -343,7 +351,7 @@ def test_gdn_conv_epilogue_bitwise(tp16, n, pad):
     )
     raw, ba = L.low_m_mma_gemm(**kw)
     st_ref = state0.clone()
-    win_ref = torch.zeros(n, t, cd, 3, dtype=torch.bfloat16, device="cuda")
+    win_ref = torch.zeros(n, capacity, cd, 3, dtype=torch.bfloat16, device="cuda")
     ref = causal_conv1d_update(
         raw[:, :cd].reshape(n, t, cd).transpose(1, 2),
         st_ref,
@@ -360,7 +368,7 @@ def test_gdn_conv_epilogue_bitwise(tp16, n, pad):
     def epilogue(weight):
         st, win = state0.clone(), torch.zeros_like(win_ref)
         out, out_ba = L.low_m_mma_gemm(
-            **kw, conv=dict(weight=weight, state=st, slots=slots, windows=win, tokens=t)
+            **kw, conv=dict(weight=weight, state=st, slots=slots, windows=win[:, :t], tokens=t)
         )
         return out, out_ba, st, win
 
@@ -454,3 +462,166 @@ def test_dispatcher_declines_inside_torch_compile():
     out = torch.compile(projection, backend="eager", fullgraph=True)(x)
     torch.testing.assert_close(out, x @ w.t())
     assert not dispatcher._prepared
+
+
+@pytest.mark.parametrize("rows", [2, 6])
+@torch.inference_mode()
+def test_sm103_router_oa_exact(rows, monkeypatch):
+    """Compare the two decode projections to their existing kernels, including graph replay."""
+    from tensorrt_llm._torch.modules.low_m_gemm import (
+        bf16_lowm_linear,
+        fp8_grouped_lowm,
+        sm103_mhc_build_available,
+    )
+
+    if not sm103_mhc_build_available(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires an SM103 build and device")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+
+    gen = torch.Generator(device="cuda").manual_seed(704 + rows)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", generator=gen)
+
+    x = rand(rows, 5120).bfloat16()
+    router = rand(384, 5120).bfloat16()
+    att = rand(rows, 4096).bfloat16()
+    wo_a = rand(1024, 4096).to(torch.float8_e4m3fn)
+    blocks = torch.exp2(torch.randint(-6, 1, (8, 32), device="cuda", generator=gen).float())
+    rope = (torch.arange(rows, dtype=torch.int32, device="cuda"), rand(rows, 2, 32), 512)
+
+    def run(native):
+        if native:
+            logits = torch.ops.trtllm.low_m_router_sm103(x, router)
+        else:
+            logits = bf16_lowm_linear(x, router)
+        if rows != 6:
+            return (logits,)
+        latent = fp8_grouped_lowm(
+            att, wo_a, blocks, 1024, inverse_rope=rope, n_tiles=2 if native else 1
+        )
+        return logits, latent
+
+    for a, b in zip(run(True), run(False)):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run(True)
+    for _ in range(3):
+        x.normal_(generator=gen)
+        att.normal_(generator=gen)
+        graph.replay()
+        for a, b in zip(output, run(False)):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    # The first two warp totals cancel to a subnormal before the third restores a normal sum.
+    scale = 2.0**-127
+    x.fill_(1)
+    router.zero_()
+    router[:, 0] = 4 * scale
+    router[:, 320] = -3 * scale
+    router[:, 640] = 3 * scale
+    graph.replay()
+    expected = torch.full_like(output[0], 4 * scale)
+    assert torch.equal(output[0], expected)
+    assert torch.equal(bf16_lowm_linear(x, router), expected)
+
+
+def test_sm103_low_m_dispatch(monkeypatch):
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import Sm103RouterGemmRunner
+    from tensorrt_llm._torch.modules.low_m_gemm import (
+        sm103_mhc_build_available,
+        sm103_o_a_tiles_tunable,
+        sm103_router_supported,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not sm103_mhc_build_available(device):
+        pytest.skip("requires an SM103 build and device")
+
+    x = _act(6, 5120, 27)
+    weight = _bf16_weight(384, 5120, 31)
+    wo_a = torch.empty((1, 1024, 4096), device=device, dtype=torch.float8_e4m3fn)
+    runner = Sm103RouterGemmRunner()
+    bucket = runner.tuning_config.dynamic_tensor_specs[0].map_to_tuning_buckets
+    assert [bucket(m) for m in range(5, 9)] == [5, 6, 8, 8]
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    for rows in range(1, 7):
+        assert (1 in runner.get_valid_tactics([x[:rows], weight], OptimizationProfile())) == (
+            rows in (2, 6)
+        )
+        assert sm103_o_a_tiles_tunable(rows, wo_a) == (rows == 6)
+    assert not sm103_o_a_tiles_tunable(6, wo_a.expand(2, -1, -1))
+    assert not sm103_router_supported(x[:, :-1], weight)
+    misaligned = x.new_empty((6 * 5120 + 8,))[8:].view_as(x)
+    assert not sm103_router_supported(misaligned, weight)
+    with pytest.raises(RuntimeError, match="32-byte aligned"):
+        torch.ops.trtllm.low_m_router_sm103(misaligned, weight)
+    torch.testing.assert_close(
+        runner([x, weight], tactic=1),
+        (x.double() @ weight.double().t()).float(),
+        atol=1e-2,
+        rtol=1e-3,
+    )
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    assert not sm103_o_a_tiles_tunable(6, wo_a)
+    assert 1 not in runner.get_valid_tactics([x, weight], OptimizationProfile())
+    # A cached native winner must fall back when PDL is disabled.
+    monkeypatch.setattr(
+        torch.ops.trtllm, "low_m_router_sm103", lambda *_: pytest.fail("unexpected native launch")
+    )
+    assert torch.equal(runner([x, weight], tactic=1), runner([x, weight], tactic=0))
+
+
+def test_sm103_router_cache_dispatch(monkeypatch):
+    from _torch.helpers import isolate_autotuner_cache
+
+    from tensorrt_llm._torch.autotuner import autotune
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops as ops
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_router_logits import (
+        dsv4_router_logits,
+    )
+    from tensorrt_llm._torch.modules.low_m_gemm import sm103_mhc_build_available
+
+    if not sm103_mhc_build_available(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires an SM103 build and device")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    x = _act(7, 5120, 27)
+    w = _bf16_weight(384, 5120, 31)
+    tuner = isolate_autotuner_cache(monkeypatch)
+
+    def route(a):
+        return ops.router_gemm_autotuned(a, w, use_sm103_low_m=True)
+
+    # Prime only the fallback kernel, then capture with an empty tuning cache.
+    ref = route(x[:6])
+    graph = torch.cuda.CUDAGraph()
+    with autotune(), torch.cuda.graph(graph):
+        out = route(x[:6])
+    graph.replay()
+    assert torch.equal(out, ref)
+
+    keys = []
+    launches = []
+    native = torch.ops.trtllm.low_m_router_sm103
+
+    def track_native(a, b):
+        launches.append(a.shape[0])
+        return native(a, b)
+
+    def cache_hit(custom_op, runners, tuning_config, inputs, **kwargs):
+        keys.append(custom_op)
+        return runners[0], 1 if isinstance(runners[0], ops.Sm103RouterGemmRunner) else 0
+
+    monkeypatch.setattr(tuner, "choose_one", cache_hit)
+    monkeypatch.setattr(torch.ops.trtllm, "low_m_router_sm103", track_native)
+    for m in (2, 5, 6, 7):
+        route(x[:m])
+        dsv4_router_logits(x[:m], w)
+    assert len(set(keys)) == 1
+    assert launches == [2, 2, 6, 6]
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    route(x[:6])
+    assert keys[-1] != keys[0]
+    assert launches == [2, 2, 6, 6]

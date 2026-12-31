@@ -5,7 +5,7 @@ import functools
 import os
 import threading
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, overload
 
 import torch
 
@@ -1058,6 +1058,45 @@ def lowm_mma_options() -> Tuple[bool, bool]:
     return is_blackwell_datacenter(), is_blackwell_datacenter()
 
 
+@functools.lru_cache(maxsize=None)
+def sm103_mhc_build_available(device: torch.device) -> bool:
+    """Check the device and the SM103 build target shared with mHC."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (10, 3):
+        return False
+    with torch.cuda.device(device):
+        return bool(torch.ops.trtllm.mhc_sm103_supported())
+
+
+def sm103_router_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Validate router inputs before selecting the vectorized kernel."""
+    return (
+        x.ndim == 2
+        and x.shape[0] in (2, 6)
+        and x.shape[1] == 5120
+        and x.dtype == torch.bfloat16
+        and x.device == weight.device
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and sm103_mhc_build_available(x.device)
+        and get_env_enable_pdl()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 16 == 0
+    )
+
+
+def sm103_o_a_tiles_tunable(rows: int, weight: torch.Tensor) -> bool:
+    """Offer two N tiles only for the six-row TP8 O-A projection."""
+    return (
+        rows == 6
+        and weight.shape == (1, 1024, 4096)
+        and weight.dtype == torch.float8_e4m3fn
+        and not torch.compiler.is_compiling()
+        and sm103_mhc_build_available(weight.device)
+        and get_env_enable_pdl()
+    )
+
+
 def lowm_tiles(n: int, rows: int, group_n: int = 0) -> int:
     """8-column tiles per CTA that let the MMA kernel swap its operands at <= 8 rows, else 1."""
     if 0 < rows <= 8 and lowm_mma_options()[1] and n % 16 == 0 and group_n % 16 == 0:
@@ -1396,6 +1435,42 @@ def _rope_placeholders(m: int, device):
         torch.zeros((m,), dtype=torch.int32, device=device),
         torch.zeros((1, 2, 32), dtype=torch.float32, device=device),
     )
+
+
+@overload
+def mxfp8_lowm_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale_lin: torch.Tensor,
+    *,
+    split_n: Literal[0] = 0,
+    rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = ...,
+    scale_swizzled: bool = ...,
+    smem_carveout: int = ...,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = ...,
+    n_tiles: int = ...,
+    swiglu_out_limit: Optional[float] = ...,
+    release_after_wait: bool = ...,
+    mma_options: tuple[bool, bool] | None = ...,
+) -> torch.Tensor: ...
+
+
+@overload
+def mxfp8_lowm_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale_lin: torch.Tensor,
+    *,
+    split_n: int,
+    rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = ...,
+    scale_swizzled: bool = ...,
+    smem_carveout: int = ...,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = ...,
+    n_tiles: int = ...,
+    swiglu_out_limit: Optional[float] = ...,
+    release_after_wait: bool = ...,
+    mma_options: tuple[bool, bool] | None = ...,
+) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]: ...
 
 
 def mxfp8_lowm_linear(

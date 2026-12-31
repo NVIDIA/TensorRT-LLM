@@ -50,8 +50,21 @@ def test_the_block_forward_reads_the_step_attention_metadata():
     assert seen == {"attn_metadata": attn_metadata, "noise_embedding": 1}
 
 
-def test_the_fused_paged_latent_preparation_is_not_used():
+def test_the_fused_paged_latent_preparation_gating():
     assert _worker()._uses_fused_paged_latent_prepare(SimpleNamespace(), 1) is False
+    drafter = SimpleNamespace(
+        embed_draft_block=lambda *a, **kw: None,
+        project_target_hidden=lambda *a, **kw: None,
+        precompute_context_kv=lambda *a, **kw: None,
+    )
+    assert _worker()._uses_fused_paged_latent_prepare(drafter, 1) is True
+    assert _worker()._uses_fused_paged_latent_prepare(drafter, 2) is False
+    assert (
+        _worker()._uses_fused_paged_latent_prepare(
+            SimpleNamespace(**vars(drafter), _uses_lilicorr=True), 1
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize("with_hidden_states", [False, True])
@@ -99,6 +112,21 @@ def test_the_recurrent_markov_head_refines_over_the_draft_hidden_states(
         assert seen["hidden_states"] is None
 
 
-def test_vocab_shard_drafting_keeps_the_gathered_block_logits():
-    # The shard chain computes the vanilla Markov head only.
-    assert _worker()._vocab_parallel_draft_tokens(SimpleNamespace(has_markov_head=True)) is None
+def test_vocab_shard_drafting_selection():
+    worker = _worker()
+    # Without a bound vocab-parallel head, falls back to gathered logits.
+    assert worker._vocab_parallel_draft_tokens(SimpleNamespace(has_markov_head=True)) is None
+    lm_head = object()
+    worker._vocab_parallel = SimpleNamespace(head=SimpleNamespace(lm_head=lm_head))
+    # Without vocab_parallel_markov_tokens hook, a Markov drafter keeps gathered logits.
+    assert (
+        worker._vocab_parallel_draft_tokens(SimpleNamespace(lm_head=lm_head, has_markov_head=True))
+        is None
+    )
+    # With vocab_parallel_markov_tokens hook, selects the sharded RNN-Markov drafter callback.
+    drafter = SimpleNamespace(
+        lm_head=lm_head,
+        has_markov_head=True,
+        vocab_parallel_markov_tokens=lambda *a, **kw: None,
+    )
+    assert worker._vocab_parallel_draft_tokens(drafter) == worker._rnn_markov_block_tokens

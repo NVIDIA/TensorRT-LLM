@@ -14,8 +14,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from queue import Empty, Queue
-from typing import (TYPE_CHECKING, AsyncIterable, Dict, Generator, List,
-                    Optional, Union)
+from typing import (TYPE_CHECKING, AsyncIterable, Callable, Dict, Generator,
+                    List, Optional, Union)
 
 import numpy as np
 import torch
@@ -77,6 +77,20 @@ class CppExecutorError(RuntimeError):
         return f"{self.message}\nStack trace:\n{self.stack_trace}"
 
 
+_EXECUTOR_ATEXIT_RUNNING: bool = False
+
+
+def _atexit_shutdown_executor(
+    ref: weakref.ReferenceType["GenerationExecutor"],
+    finalizer: Callable[["GenerationExecutor"], None],
+) -> None:
+    global _EXECUTOR_ATEXIT_RUNNING
+    _EXECUTOR_ATEXIT_RUNNING = True
+    obj = ref()
+    if obj is not None:
+        finalizer(obj)
+
+
 class GenerationExecutor(ABC):
     is_external_grpc_engine: bool = False
 
@@ -88,10 +102,8 @@ class GenerationExecutor(ABC):
             num_postprocess_workers=num_postprocess_workers,
             postprocess_tokenizer_dir=postprocess_tokenizer_dir)
 
-        atexit.register(
-            lambda ref, finalizer=type(self).shutdown: finalizer(obj)
-            if (obj := ref()) is not None else None,
-            weakref.ref(self))
+        atexit.register(_atexit_shutdown_executor, weakref.ref(self),
+                        type(self).shutdown)
 
         # This is used to capture the exceptions from the threads.
         self._error_queue = Queue()
@@ -104,6 +116,8 @@ class GenerationExecutor(ABC):
         self._fatal_error: Optional[BaseException] = None
 
         self._last_client_id: int = 1
+        # Workers store None when the proxy owns the result.
+        self._results: dict[int, GenerationResult | None] = {}
 
         # whether it's the executor instance of LLM API
         self._is_llm_executor = is_llm_executor
@@ -139,9 +153,16 @@ class GenerationExecutor(ABC):
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        keep_prompt_int32: bool = False,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
+
+        ``keep_prompt_int32`` is internal. trtllm-serve sets it for a
+        context-only base64 relay. The request then holds its prompt as int32
+        bytes, 4 bytes per token, from submission until it is freed. Like any
+        request, it keeps the caller's list too, which must not be edited in
+        place once submitted.
 
         ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
         omit this argument or pass None.
@@ -176,7 +197,8 @@ class GenerationExecutor(ABC):
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
             kv_hints=kv_hints,
-            prompt_embeds=prompt_embeds)
+            prompt_embeds=prompt_embeds,
+            keep_prompt_int32=keep_prompt_int32)
         result = self.submit(request)
         # release memory in time
         if hasattr(request, "multimodal_params"):
@@ -311,7 +333,8 @@ class GenerationExecutor(ABC):
         # Called once per streamed response: skip the get_nowait() raise/catch
         # of Empty in the common no-error case. An error enqueued concurrently
         # is picked up on the next call.
-        if self._error_queue.empty():
+        error_queue = getattr(self, "_error_queue", None)
+        if error_queue is None or error_queue.empty():
             return
 
         # Drain the first error from the queue using get_nowait() to
@@ -351,6 +374,16 @@ class GenerationExecutor(ABC):
     def is_shutdown(self) -> bool:
         """Return True if the executor is shutting down or fatally errored."""
         return self.doing_shutdown or self._fatal_error is not None
+
+    @property
+    def shutdown_complete(self) -> bool:
+        """Whether ``shutdown()`` has finished all local and remote cleanup.
+
+        Executors that defer cleanup on bounded-wait overrun or transient
+        failure override this property to return ``False`` until a retry
+        ``shutdown()`` completes all pending teardown.
+        """
+        return True
 
     @property
     def fatal_error(self) -> Optional[BaseException]:
@@ -401,7 +434,17 @@ class GenerationExecutor(ABC):
 
     @abstractmethod
     def shutdown(self):
-        pass
+        """Release worker, thread, and transport resources for this executor.
+
+        Local helper threads and transports are torn down with bounded waits:
+        if a helper thread overruns its join bound, ``shutdown()`` logs a
+        warning, keeps any still-owned ZMQ socket open (marking it with
+        ``abandon_on_del()`` so GC does not touch it across threads), and
+        continues with the remaining cleanup steps. Calling ``shutdown()``
+        again retries unfinished local teardown. Distributed worker-shutdown
+        failures (such as Ray or RPC collective errors) may still be raised
+        so callers can observe or retry them.
+        """
 
     def start_profile(self,
                       output_dir: Optional[str] = None,
@@ -669,10 +712,6 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor)
 
         if engine_endpoint is not None:
-            if postproc_worker_config.enabled:
-                raise ValueError(
-                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
-                    "not support num_postprocess_workers > 0")
             from .grpc_proxy import (GenerationExecutorGrpcProxy,
                                      validate_engine_endpoint)
 
@@ -729,6 +768,18 @@ class GenerationExecutor(ABC):
                     f"TLLM_EXECUTOR_FRONTEND_ID must be an integer, got {raw_fe_id!r}"
                 ) from exc
 
+            effective_postproc_config = postproc_worker_config
+            if (postproc_worker_config.enabled
+                    and postproc_worker_config.postprocess_tokenizer_dir is None
+                    and resolved_tok_dir is not None):
+                effective_postproc_config = PostprocWorkerConfig(
+                    num_postprocess_workers=postproc_worker_config.
+                    num_postprocess_workers,
+                    postprocess_tokenizer_dir=str(resolved_tok_dir),
+                    post_processor_hook=postproc_worker_config.
+                    post_processor_hook,
+                )
+
             logger.info(
                 f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
             )
@@ -743,7 +794,7 @@ class GenerationExecutor(ABC):
                                                   ()),
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
-                postproc_worker_config=postproc_worker_config,
+                postproc_worker_config=effective_postproc_config,
                 is_llm_executor=is_llm_executor,
                 server_role=resolved_role,
                 frontend_id=frontend_id)
@@ -883,7 +934,9 @@ class GenerationExecutor(ABC):
         # wait remaining active requests
         while len(wait_set) > 0:
             fut = wait_set.pop()
-            if fut.request_id not in self._results:
+            published = getattr(fut, "_postproc_terminal_published", None)
+            if fut.request_id not in self._results and (published is None
+                                                        or published.is_set()):
                 yield fut
             else:
                 wait_set.add(fut)

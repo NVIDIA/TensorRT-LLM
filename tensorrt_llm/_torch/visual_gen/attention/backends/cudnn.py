@@ -35,6 +35,7 @@ import contextlib
 import math
 import os
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Dict, Iterator, Optional, Tuple
 
@@ -49,6 +50,7 @@ from ....attention.backends.interface import PredefinedAttentionMask
 from ...cache import ForwardPlan, PagedKVTables
 from .interface import AttentionBackend, AttentionTensorLayout, as_fused_qkv, is_fused_qkv
 from .paged_rollout import forward_over_paged_rollout, validate_paged_query
+from .utils import evict_lru_unpinned
 
 # cuDNN Frontend offers its opt-in FROST engines only when this variable is truthy
 # (``cudnn/engines/manifest.py: opt_in_engines_enabled``). The SM120 FP8 SDPA engine is one.
@@ -268,7 +270,10 @@ class CuDNNAttention(AttentionBackend):
 
     _cudnn_lib_version = None
     _cudnn_handles: ClassVar[Dict[int, Any]] = {}
-    _graph_cache: ClassVar[Dict[Tuple, _CuDNNGraphBundle]] = {}
+    # Maximum unpinned (non-captured) compiled cuDNN graphs retained per process.
+    _MAX_GRAPH_CACHE_ENTRIES: ClassVar[int] = 128
+    _graph_cache: ClassVar[OrderedDict[Tuple, _CuDNNGraphBundle]] = OrderedDict()
+    _captured_graph_keys: ClassVar[set[Tuple]] = set()
     _scales_cache: ClassVar[Dict[Tuple[int, str | None], Any]] = {}
     _cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -382,6 +387,7 @@ class CuDNNAttention(AttentionBackend):
         """Drop every compiled cuDNN graph (used by tests)."""
         with cls._cache_lock:
             cls._graph_cache.clear()
+            cls._captured_graph_keys.clear()
             cls._scales_cache.clear()
 
     @classmethod
@@ -398,27 +404,37 @@ class CuDNNAttention(AttentionBackend):
     ) -> _CuDNNGraphBundle:
         device_index = device.index if device.index is not None else torch.cuda.current_device()
         key = (device_index, quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse)
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         with cls._cache_lock:
             bundle = cls._graph_cache.get(key)
-            if bundle is None:
-                cls.check_hardware_compatibility(device, quant_dtype)
-                logger.debug(
-                    f"[CuDNNAttention] building graph on cuda:{device_index}: "
-                    f"quant_dtype={quant_dtype or ''} {shape} causal={is_causal}"
-                )
-                frost = (
-                    _frost_engines_offered()
-                    if _uses_frost_fp8(quant_dtype)
-                    else contextlib.nullcontext()
-                )
-                with torch.cuda.device(device_index), frost:
-                    if shape.num_pages > 0:
-                        bundle = cls._build_paged_graph(shape, sm_scale, out_dtype)
-                    else:
-                        bundle = cls._build_graph(
-                            quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse
-                        )
-                cls._graph_cache[key] = bundle
+            if bundle is not None:
+                cls._graph_cache.move_to_end(key)
+                if capturing:
+                    cls._captured_graph_keys.add(key)
+                return bundle
+            cls.check_hardware_compatibility(device, quant_dtype)
+            logger.debug(
+                f"[CuDNNAttention] building graph on cuda:{device_index}: "
+                f"quant_dtype={quant_dtype or ''} {shape} causal={is_causal}"
+            )
+            frost = (
+                _frost_engines_offered()
+                if _uses_frost_fp8(quant_dtype)
+                else contextlib.nullcontext()
+            )
+            with torch.cuda.device(device_index), frost:
+                if shape.num_pages > 0:
+                    bundle = cls._build_paged_graph(shape, sm_scale, out_dtype)
+                else:
+                    bundle = cls._build_graph(
+                        quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse
+                    )
+            cls._graph_cache[key] = bundle
+            if capturing:
+                cls._captured_graph_keys.add(key)
+            evict_lru_unpinned(
+                cls._graph_cache, cls._MAX_GRAPH_CACHE_ENTRIES, cls._captured_graph_keys
+            )
             return bundle
 
     @classmethod

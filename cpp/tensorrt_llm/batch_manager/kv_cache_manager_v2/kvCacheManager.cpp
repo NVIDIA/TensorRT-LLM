@@ -156,6 +156,18 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     cuCheck(cuCtxGetDevice(&device));
     mSmCount = sparseCopyMultiprocessors(device);
 
+    // A resolve block carves its probe index and a request's resident set out of shared
+    // memory, so a cache, a selection or an in-flight span too wide for this device is
+    // refused here, before any request is admitted.
+    for (LifeCycleId lcId{0}; lcId < numLifeCycles(); ++lcId)
+    {
+        if (hasSparseFetchPath(lcId))
+        {
+            (void) checkedSparseResolveSharedBytes(_sparseCacheSubSlotsPerBuffer(lcId) * sparseCacheUnitsPerPage(lcId),
+                _sparseCacheSelectionWidth(lcId), sparseCacheMaxInFlightUnits(lcId), _sparseCacheShape(lcId).wideProbe);
+        }
+    }
+
     mTargetRatioListHot = _currentHotRatio();
     mTargetRatioListCold = _currentColdRatios();
     _resetIterationPeakNumBlocks();
@@ -258,13 +270,15 @@ void KvCacheManager::_computeSparseCacheShape()
         if (shape.layers > 0)
         {
             TLLM_CHECK_WITH_INFO(shape.maxUnits == cache.maxCachedUnits && shape.selection == cache.numSelectedBlocks
-                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits,
+                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits
+                    && shape.wideProbe == cache.wideProbe,
                 "Layers sharing a life cycle must declare the same sparse_cache; they share one arena");
         }
         shape.maxUnits = cache.maxCachedUnits;
         shape.selection = cache.numSelectedBlocks;
         shape.unitsPerPage = unitsPerPage;
         shape.includePartialUnits = cache.includePartialUnits;
+        shape.wideProbe = cache.wideProbe;
 
         bool layerCounted = false;
         for (auto const& buf : attn->buffers)
@@ -336,17 +350,21 @@ int KvCacheManager::_sparseCacheSubSlotsPerBuffer(LifeCycleId lifeCycle) const n
     return divUp(maxUnits, sparseCacheUnitsPerPage(lifeCycle));
 }
 
-int KvCacheManager::_sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept
+int KvCacheManager::sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept
 {
-    int const cells = _sparseCacheSubSlotsPerBuffer(lifeCycle) * sparseCacheUnitsPerPage(lifeCycle);
+    int const unitsPerPage = sparseCacheUnitsPerPage(lifeCycle);
+    int const cells = _sparseCacheSubSlotsPerBuffer(lifeCycle) * unitsPerPage;
     if (cells <= 0)
     {
         return 0;
     }
-    // A step advances capacity one token past history, and one token straddles at most one
-    // unit boundary, so at most one unit is ever in flight. That is the whole of the
-    // headroom: everything else the reservation holds is available to the selection.
-    return 1;
+    // Capacity leads history by at most sparseMaxInFlightTokens, and both round down to
+    // units, so this is the most units that gap can span. A cache with partial units rounds
+    // capacity up instead, and its config allows only one token in flight, which spans one
+    // unit. That is the whole of the headroom: everything else the reservation holds is
+    // available to the selection.
+    int const unitTokens = mConfig.tokensPerBlock / unitsPerPage;
+    return SparseCacheConfig::maxInFlightUnits(mConfig.sparseMaxInFlightTokens, unitTokens);
 }
 
 std::vector<SparseBufferPlan> KvCacheManager::_sparseBufferPlan(LifeCycleId lifeCycle) const
@@ -1441,19 +1459,57 @@ TypedVec<CacheGroupId, std::vector<BufferId>> KvCacheManager::bufferGrouping() c
 
 // ---- Resize ---------------------------------------------------------------
 
-bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
+bool KvCacheManager::resize(
+    CacheLevel level, size_t quota, bool bestEfforts, std::vector<BatchDesc> const& minBatchConstraints)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for pool resize");
+    if (bestEfforts)
+    {
+        TLLM_CHECK_WITH_INFO(minBatchConstraints.empty() || level == kHotLevel,
+            "min_batch_constraints applies only to best-effort resizes of the GPU level");
+        for (auto const& batch : minBatchConstraints)
+        {
+            batch.validate();
+        }
+        try
+        {
+            // Per locality domain, split that domain's share by the current pool-group ratio
+            // (with floors taken off the top) without cross-group rebalancing or page relocation.
+            auto const ratioList = mStorage->getRatioList(level);
+            TypedVec<PoolGroupIndex, SlotCount> extraMinSlots;
+            if (!minBatchConstraints.empty())
+            {
+                extraMinSlots = mStorage->computePoolGroupMinSlotsFromConstraints(
+                    minBatchConstraints, mConfig.tokensPerBlock, mConfig.swaScratchReuse, mConfig.maxUtilForResume);
+            }
+            return mStorage->adjustCacheLevelBestEfforts(level, quota, ratioList, extraMinSlots);
+        }
+        catch (OutOfMemoryError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+        catch (OutOfPagesError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+        catch (RemoteMemError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+    }
+    TLLM_CHECK_WITH_INFO(
+        minBatchConstraints.empty(), "min_batch_constraints applies only to best-effort resizes of the GPU level");
     // Same precondition as adjust(): _adjustLevel may defragment, invalidating any page index an
     // ACTIVE cache holds.
     for (KvCache* kvc : mLivingKvCaches)
         TLLM_CHECK_WITH_INFO(kvc->status() == KvCache::Status::SUSPENDED,
             "level adjustment requires every KvCache to be SUSPENDED: _adjustLevel may "
             "defragment, which relocates pages and invalidates indices an ACTIVE cache holds");
-    if (bestEfforts)
-        throw std::runtime_error("best_efforts resize not implemented");
     try
     {
         _adjustLevel(level, quota);

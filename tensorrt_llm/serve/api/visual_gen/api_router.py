@@ -12,11 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The VisualGen router: the image and video endpoints of the VISUAL_GEN role.
+"""The VisualGen router: the image and video endpoints of ``VisualGenServer``.
 
-The handlers live on :class:`ImageServing` and :class:`VideoServing`. The
-composition root builds both with :func:`init_serving_state` inside its
-VISUAL_GEN branch before attaching this router.
+The handlers live on :class:`ImageServing` and :class:`VideoServing`.
+:class:`VisualGenServer` builds both with :func:`init_serving_state` before
+attaching this router.
 """
 
 from __future__ import annotations
@@ -25,10 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
-from fastapi import FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Request, Response
 
-from tensorrt_llm.serve._base.routing import make_router
-from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.api.visual_gen.media import _resolve_media_dir
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest
 from tensorrt_llm.serve.api.visual_gen.serving_images import ImageServing
@@ -44,12 +42,10 @@ __all__ = [
     "APP_STATE_KEYS",
     "attach_router",
     "init_serving_state",
-    "render_visual_gen_validation_error",
     "router",
 ]
 
-# Route class _MsgspecRoute: every route decodes msgpack request bodies.
-router = make_router()
+router = APIRouter()
 
 # The serving objects init_serving_state puts on app.state; attach_router checks them.
 APP_STATE_KEYS = ("visual_gen_serving_images", "visual_gen_serving_videos")
@@ -149,9 +145,9 @@ def attach_router(app: FastAPI) -> None:
     for key in APP_STATE_KEYS:
         if not hasattr(app.state, key):
             raise RuntimeError(
-                f"app.state.{key} is not set: call init_serving_state(app.state, ...) for the "
-                "VISUAL_GEN role before attaching tensorrt_llm.serve.api.visual_gen.api_router "
-                "(the composition root sets up the serving state first)."
+                f"app.state.{key} is not set: call init_serving_state(app.state, ...) before "
+                "attaching tensorrt_llm.serve.api.visual_gen.api_router; VisualGenServer.__init__ "
+                "does both."
             )
     app.include_router(router)
 

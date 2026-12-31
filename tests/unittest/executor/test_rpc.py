@@ -1,13 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
 import concurrent.futures
+import logging
 import threading
 import time
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextvars import Context
 
 import pytest
 
+from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.executor.rpc import (RPCCancelled, RPCClient, RPCError,
                                        RPCServer, RPCStreamingError, RPCTimeout)
-from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
+from tensorrt_llm.executor.rpc.rpc_common import RPCRequest, get_unique_ipc_addr
+from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
+from tensorrt_llm.llmapi import utils as llmapi_utils
+from tensorrt_llm.logger import logger
 
 pytestmark = pytest.mark.cpu_only
 
@@ -26,6 +36,285 @@ class RpcServerWrapper(RPCServer):
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.shutdown()
+
+
+class _LoggedPayload:
+    repr_called = False
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __repr__(self) -> str:
+        type(self).repr_called = True
+        return f"LoggedPayload({self.value})"
+
+
+class _PayloadRpcApp:
+
+    def read_payload(self, payload: _LoggedPayload) -> int:
+        return payload.value
+
+    def return_payload(self) -> _LoggedPayload:
+        return _LoggedPayload(7)
+
+    def fail(self) -> None:
+        raise ValueError("request rejected")
+
+    async def stream_payload(self) -> AsyncIterator[_LoggedPayload]:
+        yield _LoggedPayload(7)
+
+    async def wait_for_cancellation(self) -> AsyncIterator[int]:
+        yield 7
+        await asyncio.Event().wait()
+
+
+class _BatchRpcWorker(RpcWorkerMixin):
+
+    def __init__(self) -> None:
+        self.rank = 0
+        self.shutdown_event = threading.Event()
+
+    def fetch_responses(self,
+                        timeout: float | None = None) -> list[_LoggedPayload]:
+        self.shutdown_event.set()
+        return [_LoggedPayload(7)]
+
+
+class _BlockingRpcApp(_PayloadRpcApp):
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def hold(self) -> None:
+        self.entered.set()
+        if not self.release.wait(timeout=10):
+            raise TimeoutError("RPC test did not release the worker")
+
+
+@pytest.fixture
+def payload_debug_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    previous_level = logger.level
+    previous_python_level = logger.python_logger.level
+    monkeypatch.setenv("TLLM_LLMAPI_ENABLE_DEBUG", "0")
+    monkeypatch.setattr(llmapi_utils, "_enable_llmapi_debug_", None)
+    monkeypatch.setattr(_LoggedPayload, "repr_called", False)
+    monkeypatch.setattr(logger, "_set_from_env", False)
+    monkeypatch.setattr(logger, "_module_levels", {})
+    logger.set_level("info")
+    try:
+        yield
+    finally:
+        logger.set_level(previous_level)
+        logger.python_logger.setLevel(previous_python_level)
+
+
+@pytest.fixture
+def rpc_debug_capture(
+        caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    logger.python_logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        logger.python_logger.removeHandler(caplog.handler)
+
+
+def test_disabled_debug_does_not_format_rpc_request(
+        payload_debug_logging: None) -> None:
+    with RpcServerWrapper(_PayloadRpcApp()) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            assert client.read_payload(_LoggedPayload(7)).remote(timeout=2) == 7
+    assert not _LoggedPayload.repr_called
+
+
+@pytest.mark.parametrize("mode", ["sync", "stream"])
+def test_disabled_debug_does_not_format_rpc_response(
+        payload_debug_logging: None, mode: str) -> None:
+    with RpcServerWrapper(_PayloadRpcApp()) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            if mode == "sync":
+                assert client.return_payload().remote(timeout=2).value == 7
+            else:
+
+                async def collect() -> list[_LoggedPayload]:
+                    return [
+                        item async for item in
+                        client.stream_payload().remote_streaming()
+                    ]
+
+                results = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+                assert [item.value for item in results] == [7]
+    assert not _LoggedPayload.repr_called
+
+
+@pytest.fixture(scope="class")
+def payload_rpc_client() -> Iterator[RPCClient]:
+    with RpcServerWrapper(_PayloadRpcApp()) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            yield client
+
+
+class TestRpcDebugFilters:
+
+    @pytest.mark.parametrize("debug_mode", ["llmapi", "verbose", "module"])
+    def test_enabled_debug_formats_rpc_payload(self,
+                                               payload_debug_logging: None,
+                                               payload_rpc_client: RPCClient,
+                                               monkeypatch: pytest.MonkeyPatch,
+                                               debug_mode: str) -> None:
+        if debug_mode == "llmapi":
+            monkeypatch.setenv("TLLM_LLMAPI_ENABLE_DEBUG", "1")
+            monkeypatch.setattr(llmapi_utils, "_enable_llmapi_debug_", None)
+        elif debug_mode == "module":
+            monkeypatch.setattr(logger, "_module_levels", {"llmapi": 10})
+            logger.python_logger.setLevel(logging.DEBUG)
+        else:
+            logger.set_level("verbose")
+        assert payload_rpc_client.return_payload().remote(timeout=2).value == 7
+        assert _LoggedPayload.repr_called
+
+    def test_module_filter_does_not_format_rpc_payload(
+            self, payload_debug_logging: None, payload_rpc_client: RPCClient,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        logger.set_level("debug")
+        monkeypatch.setattr(logger, "_module_levels", {"llmapi": 20})
+        assert payload_rpc_client.return_payload().remote(timeout=2).value == 7
+        assert not _LoggedPayload.repr_called
+
+    def test_python_log_filter_does_not_format_rpc_payload(
+            self, payload_debug_logging: None, payload_rpc_client: RPCClient,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(logger, "_module_levels", {"llmapi": 10})
+        logger.python_logger.setLevel(logging.INFO)
+        assert logger.is_severity_enabled(logger.VERBOSE, "llmapi")
+        assert not logger.python_logger.isEnabledFor(logging.DEBUG)
+        assert payload_rpc_client.return_payload().remote(timeout=2).value == 7
+        assert not _LoggedPayload.repr_called
+
+
+def test_disabled_debug_does_not_format_worker_response_batch(
+        payload_debug_logging: None) -> None:
+    worker = _BatchRpcWorker()
+    with RpcServerWrapper(worker) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+
+            async def collect() -> list[_LoggedPayload]:
+                return [
+                    item async for batch in client.fetch_responses_loop_async().
+                    remote_streaming(timeout=2) for item in batch
+                ]
+
+            results = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+            assert [item.value for item in results] == [7]
+    assert not _LoggedPayload.repr_called
+
+
+def test_enabled_debug_does_not_format_delivered_rpc_error(
+        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
+        rpc_debug_capture: pytest.LogCaptureFixture) -> None:
+    logger.set_level("verbose")
+    str_called = False
+    original_str = RPCError.__str__
+
+    def record_str(self: RPCError) -> str:
+        nonlocal str_called
+        str_called = True
+        return original_str(self)
+
+    monkeypatch.setattr(RPCError, "__str__", record_str)
+    with RpcServerWrapper(_PayloadRpcApp()) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            with pytest.raises(RPCError) as error:
+                client.fail().remote(timeout=2)
+            assert error.value.args == ("request rejected", )
+    assert not str_called
+    assert any(record.levelno == logging.DEBUG
+               and "Setting exception for request_id:" in record.getMessage()
+               for record in rpc_debug_capture.records)
+
+
+@pytest.mark.asyncio
+async def test_enabled_debug_delivers_stream_cancellation_after_notify_error(
+        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
+        rpc_debug_capture: pytest.LogCaptureFixture) -> None:
+    logger.set_level("verbose")
+
+    class NotificationError(RuntimeError):
+
+        def __str__(self) -> str:
+            raise ValueError("notification message is unavailable")
+
+    loop = asyncio.get_running_loop()
+    schedule = loop.call_soon_threadsafe
+    notification_failed = False
+
+    def fail_one_notification(callback: Callable[..., object],
+                              *args: object,
+                              context: Context | None = None) -> asyncio.Handle:
+        nonlocal notification_failed
+        if not notification_failed:
+            notification_failed = True
+            raise NotificationError()
+        return schedule(callback, *args, context=context)
+
+    with RpcServerWrapper(_PayloadRpcApp(), num_workers=2,
+                          async_run_task=True) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            first = client.wait_for_cancellation().remote_streaming()
+            second = client.wait_for_cancellation().remote_streaming()
+            try:
+                assert await asyncio.wait_for(anext(first), timeout=5) == 7
+                assert await asyncio.wait_for(anext(second), timeout=5) == 7
+                with monkeypatch.context() as patch:
+                    patch.setattr(loop, "call_soon_threadsafe",
+                                  fail_one_notification)
+                    client.close()
+                with pytest.raises(RPCCancelled):
+                    await asyncio.wait_for(anext(second), timeout=5)
+            finally:
+                await first.aclose()
+                await second.aclose()
+    assert notification_failed
+    assert any(
+        record.levelno == logging.DEBUG
+        and "Failed to broadcast streaming error for " in record.getMessage()
+        for record in rpc_debug_capture.records
+    ), "Verbose broadcast diagnostic was not emitted"
+
+
+def test_disabled_debug_does_not_format_queued_rpc_request_on_shutdown(
+        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _BlockingRpcApp()
+    queued = threading.Event()
+    send = ZeroMqQueue.put_async
+
+    async def observe_send(
+        queue: ZeroMqQueue,
+        obj: object,
+        routing_id: bytes | None = None,
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> None:
+        await send(queue, obj, routing_id=routing_id, before_send=before_send)
+        if isinstance(obj, RPCRequest) and obj.method_name == "read_payload":
+            queued.set()
+
+    monkeypatch.setattr(ZeroMqQueue, "put_async", observe_send)
+    with RpcServerWrapper(app, num_workers=1, async_run_task=True) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            active = client.hold().remote_future(timeout=10)
+            try:
+                assert app.entered.wait(timeout=5), "RPC worker did not start"
+                pending = client.read_payload(
+                    _LoggedPayload(7)).remote_future(timeout=10)
+                assert queued.wait(timeout=5), "RPC request was not sent"
+                server.shutdown()
+                with pytest.raises(RPCCancelled):
+                    pending.result(timeout=5)
+            finally:
+                app.release.set()
+        active.exception(timeout=5)
+    assert not _LoggedPayload.repr_called
 
 
 class TestRpcBasics:

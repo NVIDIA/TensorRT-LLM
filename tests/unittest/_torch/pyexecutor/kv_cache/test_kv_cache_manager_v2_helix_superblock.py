@@ -234,6 +234,9 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         _retained_generation_allocations={},
         _allocated_draft_lens={},
         _inflight_draft_lens={},
+        _can_defer_decode_resize=lambda: False,
+        _disagg_prealloc_credit={},
+        _disagg_prealloc_inflight_used={},
         kv_cache_map={7: kv},
         kv_compression_manages_history=False,
         _has_cp_helix=True,
@@ -242,6 +245,9 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         try_commit_generation_blocks=lambda request: None,
         # No lender attached, so a resize has no one to tell.
         _sharing=None,
+    )
+    mgr._generation_step_rewind = lambda request, slots: KVCacheManagerV2._generation_step_rewind(
+        mgr, request, slots
     )
     mgr._generation_history_length = lambda request: KVCacheManagerV2._generation_history_length(
         mgr, request
@@ -475,7 +481,7 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
     "cp_type, backend, use_v2, estimates, skip_est",
     [
         ("HELIX", "TRTLLM", True, False, True),
-        ("HELIX", "TRTLLM", False, False, False),
+        pytest.param("HELIX", "TRTLLM", False, False, False, marks=pytest.mark.post_merge),
         ("RING", "TRTLLM", True, False, False),
         ("ULYSSES", "TRTLLM", True, True, False),
         ("ULYSSES", "VANILLA", True, False, True),
@@ -557,7 +563,9 @@ def _failing_gen_scheduler(
         _single_beam=False,
         _guarantees_completion=False,
         kv_cache_manager=SimpleNamespace(
+            defers_generation_resume=lambda req: False,
             try_allocate_generation=lambda req: False,
+            _last_gen_alloc_was_active=True,
             is_request_active=lambda request_id: True,
             has_cache_tier_below_gpu=has_cache_tier_below_gpu,
             flush_deferred_closes=lambda: False,
