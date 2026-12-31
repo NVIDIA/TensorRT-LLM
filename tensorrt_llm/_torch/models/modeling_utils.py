@@ -1889,8 +1889,13 @@ def resolve_num_mtp_layers(
     model_cls: Optional[type] = None,
 ) -> Optional[int]:
     """Return the model-declared physical MTP layer count, or ``None``."""
-    return _declared_by_model('get_num_mtp_layers', pretrained_config,
-                              model_cls)
+    from ..modeling_v2._router_index import modeling_v2_num_mtp_layers
+
+    declared = _declared_by_model('get_num_mtp_layers', pretrained_config,
+                                  model_cls)
+    if declared is not None:
+        return declared
+    return modeling_v2_num_mtp_layers(pretrained_config)
 
 
 def resolve_mtp_hidden_size(

@@ -47,6 +47,7 @@ import random
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
@@ -54,7 +55,6 @@ import torch
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import DisaggregatedParams
-from tensorrt_llm._torch.attention.backends.sparse.step5 import INDEX_KZ, Step5CacheManager
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.resource.page import (
     AttentionLayerGroup,
@@ -62,6 +62,14 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PhysicalPool,
 )
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_manager import (
+    INDEX_KZ,
+    Step5CacheManager,
+)
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.modeling import (
+    ModelingV2Step5PreviewNvfp4Sm103Unified,
+)
 from tensorrt_llm._torch.pyexecutor import _util, config_utils
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -73,7 +81,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.bindings import DataType
-from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -205,11 +213,19 @@ def _cache_config() -> KvCacheConfig:
 
 
 def _build(pretrained, layout: Layout, rank: int) -> Step5CacheManager:
-    """One rank's manager, selected and built through the engine's own two functions."""
+    """One rank's manager, selected and built through the engine's model-declared hook."""
     model_config = _model_config(pretrained, layout.mapping(rank))
     kv_cache_config = _cache_config()
-    cls = _util.get_kv_cache_manager_cls(
-        model_config, kv_cache_config, is_disagg=True, cache_transceiver_config=TRANSCEIVER
+    base_cls = _util.get_kv_cache_manager_cls(
+        model_config,
+        kv_cache_config,
+        is_disagg=True,
+        cache_transceiver_config=TRANSCEIVER,
+        model_declares_manager=True,
+    )
+    cls = _util.model_declared_kv_cache_manager_cls(
+        SimpleNamespace(runtime_hooks=ModelingV2Step5PreviewNvfp4Sm103Unified.runtime_hooks),
+        base_cls,
     )
     assert cls is Step5CacheManager
     return _util._create_kv_cache_manager(
@@ -443,14 +459,23 @@ def test_page_table_names_every_pool(pretrained, layout: str) -> None:
     ],
     ids=["ucx", "cpp"],
 )
-def test_other_transceiver_routes_are_refused(pretrained, transceiver) -> None:
+def test_other_transceiver_routes_are_refused(pretrained, transceiver, monkeypatch) -> None:
     """Only the Python NIXL transceiver moves V2 pools, so a disaggregated Step-5
-    engine on any other route is refused before its pools are allocated."""
+    engine on any other route is refused at routing before its pools are allocated."""
+    from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
     model_config = _model_config(pretrained, DEP2.mapping(0))
+    llm_args = TorchLlmArgs(
+        model="unused",
+        modeling_v2="require",
+        kv_cache_config=_cache_config(),
+        cache_transceiver_config=transceiver,
+    )
     with pytest.raises(ValueError, match="Step-5 disaggregated serving requires"):
-        _util.get_kv_cache_manager_cls(
-            model_config, _cache_config(), is_disagg=True, cache_transceiver_config=transceiver
-        )
+        modeling_v2_resolve(model_config, llm_args)
 
 
 # ----------------------------------------------------------------------------

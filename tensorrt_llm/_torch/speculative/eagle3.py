@@ -599,26 +599,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 and type(draft_model.logits_processor) is LogitsProcessor
                 and is_vocab_sharded_lm_head(draft_model.lm_head))
 
-    @staticmethod
-    def _mtp_layer_for_step(draft_model, step_idx: int):
-        """Return the MTP draft layer for `step_idx`: single-layer checkpoints
-        replay `mtp_layers[0]` at every step; multi-head checkpoints sharing one
-        KV layer (e.g., Step-5 L92..L94) advance `mtp_layers[step_idx]`."""
-        mtp_layers = draft_model.mtp_layers
-        if step_idx < len(mtp_layers):
-            return mtp_layers[step_idx]
-        return mtp_layers[0]
-
     def _fused_draft_lm_head(self, draft_model):
         # MTP Eagle projects with its MTP layer's shared head; only a plain
         # one makes the draft logits the LM head's shard of the layer output.
-        # Multi-head MTP models with untied per-step heads must run each step's
-        # own `shared_head`. Eagle3 projects with its own (possibly reduced-vocab) head.
+        # Eagle3 projects with its own (possibly reduced-vocab) head.
         if self.is_mtp_eagle:
             mtp_layers = getattr(draft_model, "mtp_layers", None)
-            if not mtp_layers or any(
-                    not is_plain_mtp_shared_head(layer.shared_head)
-                    for layer in mtp_layers):
+            if not mtp_layers or not is_plain_mtp_shared_head(
+                    mtp_layers[0].shared_head):
                 return None
         elif type(getattr(draft_model, "logits_processor",
                           None)) is not LogitsProcessor:
@@ -1246,10 +1234,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                 "Eagle3OneModelWorker (MTP Eagle mode): "
                                 "token_count > max_num_requests, which is not supported"
                             )
-                        step_layer = self._mtp_layer_for_step(draft_model, i)
-                        logits = step_layer.shared_head(padded_hidden_states,
-                                                        draft_model.lm_head,
-                                                        attn_metadata, True)
+                        logits = draft_model.mtp_layers[0].shared_head(
+                            padded_hidden_states, draft_model.lm_head,
+                            attn_metadata, True)
                     elif lm_head_tp_in_adp_configured:
                         # Advanced-sampling bypass: the model's shared_head
                         # would re-apply the LM-head-TP stacked/sharded path
@@ -1257,8 +1244,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         # is replicated, so project this rank's own rows to the
                         # full vocabulary. Model-specific shared heads may need
                         # preprocessing before that local projection.
-                        shared_head = self._mtp_layer_for_step(draft_model,
-                                                               i).shared_head
+                        shared_head = draft_model.mtp_layers[0].shared_head
                         local_full_vocab_forward = getattr(
                             shared_head, "forward_local_full_vocab", None)
                         if local_full_vocab_forward is None:
@@ -1271,10 +1257,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                 True,
                             )
                     else:
-                        step_layer = self._mtp_layer_for_step(draft_model, i)
-                        logits = step_layer.shared_head(request_hidden_states,
-                                                        draft_model.lm_head,
-                                                        attn_metadata, True)
+                        logits = draft_model.mtp_layers[0].shared_head(
+                            request_hidden_states, draft_model.lm_head,
+                            attn_metadata, True)
                 elif self._draft_head_shards(draft_model,
                                              advanced_draft_sampling):
                     # This rank's vocab shard of the draft logits; the greedy
@@ -1311,8 +1296,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         # The MTP head built this per-forward mapping when producing
                         # the vocab-sharded logits; the sampler needs it to gather.
                         mapping_lm_head_tp = getattr(
-                            self._mtp_layer_for_step(draft_model,
-                                                     i).shared_head,
+                            draft_model.mtp_layers[0].shared_head,
                             "mapping_lm_head_tp", None)
                     # Fast paths: the sampler writes the tokens straight into
                     # the step's token buffer row.
@@ -1499,10 +1483,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             spec_metadata, step_idx, picks_rows="pick_rows" in inputs)
 
         if self.is_mtp_eagle:
-            mtp_layer = self._mtp_layer_for_step(draft_model, step_idx)
-            hidden_states = mtp_layer(embed_tokens=draft_model.embed_tokens,
-                                      all_rank_num_tokens=all_rank_num_tokens,
-                                      **inputs)
+            hidden_states = draft_model.mtp_layers[0](
+                embed_tokens=draft_model.embed_tokens,
+                all_rank_num_tokens=all_rank_num_tokens,
+                **inputs)
             return hidden_states, None
 
         inputs["all_rank_num_tokens"] = all_rank_num_tokens

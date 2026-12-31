@@ -423,3 +423,23 @@ def test_profiling_gets_the_largest_tile_set_in_budget(processor):
         processor.get_dummy_mm_data(max_num_encoder_tokens=8192, mm_counts={"image": 4})
     with pytest.raises(ValueError, match="image input only"):
         processor.get_dummy_mm_data(max_num_encoder_tokens=8192, mm_counts={"video": 1})
+
+
+@needs_checkpoint
+def test_adjacent_asymmetric_crops_place_both_images(processor):
+    """Adjacent ``<im_patch><im_patch>`` with asymmetric crop presence must place both items."""
+    bare = Image.new("RGB", (512, 512), (10, 20, 30))
+    cropped = Image.new("RGB", (1024, 512), (40, 50, 60))
+    wrapped = create_input_processor_with_hash(processor)
+    for pair in ([bare, cropped], [cropped, bare]):
+        ids, extra = wrapped(
+            {"prompt": "<im_patch><im_patch>", "multi_modal_data": {"image": pair}},
+            SamplingParams(),
+        )
+        expected_lengths = [processor.get_num_tokens_per_image(image=img) for img in pair]
+        mm_input = extra["multimodal_input"]
+        assert mm_input.multimodal_lengths == expected_lengths
+        assert mm_input.multimodal_positions[1] == (
+            mm_input.multimodal_positions[0] + expected_lengths[0]
+        )
+        assert len(ids) >= sum(expected_lengths)

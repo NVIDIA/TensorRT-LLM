@@ -40,18 +40,25 @@ from __future__ import annotations
 import os
 import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from utils.llm_data import llm_models_root
 
-from tensorrt_llm._torch.attention.backends.sparse.step5 import Step5CacheManager, step5_text_config
-from tensorrt_llm._torch.attention.backends.sparse.step5.params import (
-    step5_sliding_pool_blocks,
-    step5_window_blocks,
-)
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_manager import (
+    Step5CacheManager,
+)
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_params import (
+    step5_sliding_pool_blocks,
+    step5_text_config,
+    step5_window_blocks,
+)
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.modeling import (
+    ModelingV2Step5PreviewNvfp4Sm103Unified,
+)
 from tensorrt_llm._torch.pyexecutor import _util, config_utils
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
@@ -146,8 +153,14 @@ def _model_config(pretrained, layout: str) -> ModelConfig:
 def _build(
     model_config: ModelConfig, kv_cache_config: KvCacheConfig, *, estimating: bool = False
 ) -> Step5CacheManager:
-    """Select and build the manager through the engine's own two functions."""
-    cls = _util.get_kv_cache_manager_cls(model_config, kv_cache_config)
+    """Select and build the manager through the engine's own model-declared hook."""
+    base_cls = _util.get_kv_cache_manager_cls(
+        model_config, kv_cache_config, model_declares_manager=True
+    )
+    cls = _util.model_declared_kv_cache_manager_cls(
+        SimpleNamespace(runtime_hooks=ModelingV2Step5PreviewNvfp4Sm103Unified.runtime_hooks),
+        base_cls,
+    )
     assert cls is Step5CacheManager
     return _util._create_kv_cache_manager(
         None,
@@ -881,3 +894,50 @@ def test_configured_split_wins(pretrained, layout: str) -> None:
         assert abs(sliding_bytes - quota // 2) <= _gpu_alloc_granularity(quota) + sum(sliding_slot)
     finally:
         cm.shutdown()
+
+
+@pytest.mark.parametrize(("tp_size", "attention_dp", "kv_heads"), [(4, False, 1), (4, True, 4)])
+@pytest.mark.parametrize("width", [192, 256])
+def test_static_cost_charges_kv_and_indexer(
+    pretrained, tp_size, attention_dp, kv_heads, width, monkeypatch
+) -> None:
+    """Charge the physical key and value plus the BF16 indexer on full layers."""
+    monkeypatch.setenv("TRTLLM_STEP5_NATIVE_SPARSE_KV", "1" if width == 192 else "0")
+    mapping = Mapping(world_size=tp_size, rank=0, tp_size=tp_size, enable_attention_dp=attention_dp)
+    model_config = ModelConfig(pretrained_config=pretrained, mapping=mapping)
+    windows = _util._derive_v2_layer_type_attention_windows(
+        KvCacheConfig(), Step5CacheManager, model_config, MAX_SEQ_LEN
+    )
+    slope, fixed = Step5CacheManager.get_cache_size_per_token(
+        model_config,
+        mapping,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        kv_cache_config=KvCacheConfig(max_attention_window=windows),
+        max_seq_len=MAX_SEQ_LEN,
+        max_batch_size=MAX_BATCH_SIZE,
+        max_num_tokens=MAX_NUM_TOKENS,
+        compact_kz=False,
+    )
+    bf16_kv_per_token = 2 * kv_heads * width * 2
+    indexer_per_token = 2 * PROXY_DIM * 2 + PROXY_DIM * 2 // REGION
+    assert slope == len(FULL_LAYERS) * (bf16_kv_per_token + indexer_per_token)
+    assert fixed > 0
+
+
+def test_swa_protects_bounded_decode_without_raising_rewind_priority() -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _swa_endpoint_priority
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
+
+    window = AttnLifeCycle(SLIDING_WINDOW, 0)
+    priority = _swa_endpoint_priority(
+        2048,
+        32,
+        1024,
+        rewind_priority=50,
+        decode_tokens=Step5CacheManager._swa_protected_decode_tokens,
+    )
+    assert priority(16, window) == 50  # First rewind block.
+    assert priority(48, window) == 70  # First block in the committed window.
+    assert priority(64, window) == 70  # First decode block.
+    assert priority(191, window) == 70
+    assert priority(192, window) == 0  # Beyond 4096 generated tokens.

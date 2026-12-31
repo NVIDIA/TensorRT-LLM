@@ -942,13 +942,6 @@ def update_spec_config_from_model_config(spec_config,
     if not resolve_allows_separate_draft_kv_cache(model_config,
                                                   target_model_cls):
         spec_config._allow_separate_draft_kv_cache = False
-    is_step5 = bool(architectures
-                    and architectures[0] == "Step5ForConditionalGeneration")
-    if is_step5:
-        # Step-5 MTP uses `stateless_3head_share_l92kv`: L92..L94 share a single
-        # SWA-512 KV layer (Layer 92) inside Step5CacheManager's unified SWA pool,
-        # preserving Step5CacheManager's unified NIXL PageTableSpec.
-        spec_config._allow_separate_draft_kv_cache = False
 
     # The target implementation owns the contract for its MTP drafter. Some one-model MTP
     # implementations construct `MTPForCausalLM` from the target config, and optionally load a
@@ -985,12 +978,6 @@ def update_spec_config_from_model_config(spec_config,
     # neither field is present.
     if draft_nextn is not None:
         num_nextn_predict_layers = draft_nextn
-    elif is_step5 and not spec_config.use_mtp_vanilla:
-        # Step-5 routes exclusively to Modeling V2 (`has_builtin=False`), so
-        # pre-load callers with `target_model_cls=None` cannot query the V2 class
-        # hook. Declare the 1 shared KV-owning MTP layer here so `spec_dec_mode`
-        # resolves to `MTP_EAGLE_ONE_MODEL` while the model loads L92..L94.
-        num_nextn_predict_layers = 1
     else:
         num_nextn_predict_layers = resolve_num_mtp_layers(
             model_config, target_model_cls)

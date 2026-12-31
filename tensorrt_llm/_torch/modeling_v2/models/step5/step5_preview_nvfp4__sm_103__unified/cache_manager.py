@@ -90,7 +90,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ReusePolicy,
 )
 
-from .params import (
+from .cache_params import (
     STEP5_DEFAULT_KZ_SLIDING_WINDOW,
     STEP5_INDEX_KZ_DTYPE,
     STEP5_INDEX_KZ_PLANES,
@@ -117,6 +117,9 @@ def _cache_head_dims(
 ) -> list[int]:
     """Keep the native width only on layers served exclusively by sparse attention."""
     padded = step5_kv_head_dim(head_dim)
+    # Default off (0): use uniform 256-wide pages everywhere; set
+    # TRTLLM_STEP5_NATIVE_SPARSE_KV=1 at manager construction to store native
+    # 192-column pages on sparse layers and save 25% full-attention KV bytes.
     native = os.environ.get("TRTLLM_STEP5_NATIVE_SPARSE_KV") == "1"
     return [
         head_dim if native and geometry.is_sparse_layer(layer) else padded

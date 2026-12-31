@@ -14,6 +14,8 @@ from ..._router_index import (
     NoTarget,
     engine_kv_cache_quant_algo,
     input_processor_for,
+    register_num_mtp_layers,
+    register_shared_mtp_kv_cache,
     routes,
     tp_reaches_across_nodes,
 )
@@ -103,6 +105,10 @@ def _check_decoder(text: Step5TextConfig) -> None:
         raise NoTarget("Step-5 requires sparse attention on the full_attention layers only")
 
 
+register_shared_mtp_kv_cache("step5_vl", "step5")
+register_num_mtp_layers("step5_vl", "step5", count=1)
+
+
 @routes("Step5ForConditionalGeneration", has_builtin=False)
 def route(
     model_config: ModelConfig,
@@ -186,6 +192,16 @@ def route(
         raise NoTarget("Step-5 requires the checkpoint's native BF16 KV cache")
     if llm_args.kv_cache_config.use_kv_cache_manager_v2 is False:
         raise NoTarget("Step-5 requires KV cache manager V2 for the sparse indexer")
+    transceiver = getattr(llm_args, "cache_transceiver_config", None)
+    if transceiver is not None and transceiver.backend is not None:
+        backend, _ = transceiver._resolve_default_backend()
+        runtime = transceiver.transceiver_runtime
+        if backend != "NIXL" or runtime not in ("PYTHON", "auto"):
+            raise NoTarget(
+                "Step-5 disaggregated serving requires cache_transceiver_config "
+                "backend='NIXL' with transceiver_runtime='PYTHON' or 'auto' "
+                f"(got backend={backend!r}, transceiver_runtime={runtime!r})"
+            )
     if llm_args.sparse_attention_config is not None:
         raise NoTarget("Step-5 reads sparse attention settings from the checkpoint only")
 

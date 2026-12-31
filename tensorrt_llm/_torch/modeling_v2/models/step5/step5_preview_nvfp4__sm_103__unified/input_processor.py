@@ -364,6 +364,17 @@ class Step5PreviewInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDum
         """The framing tokens: inside an image span, but text embeddings."""
         return torch.tensor(list(self._ids.values()), dtype=torch.int32)
 
+    def get_mm_framing_token_ids(
+        self,
+    ) -> Dict[str, Tuple[Tuple[Sequence[int], ...], Tuple[Sequence[int], ...]]]:
+        """Per-image framing sequences: ``<im_start>`` or ``<patch_start>`` .. ``<im_end>``."""
+        return {
+            "image": (
+                ((self._ids["im_start"],), (self._ids["patch_start"],)),
+                ((self._ids["im_end"],),),
+            )
+        }
+
     def get_num_tokens_per_image(self, *, image: ImageInput, **kwargs) -> int:
         """The prompt span of one image, framing included."""
         width, height = _image_size(image)

@@ -62,8 +62,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.configs import Step5VisionConfig
-from tensorrt_llm._torch.pyexecutor.config_utils import get_step5_nvfp4_expert_layers
 
+from ..config_helpers import get_step5_nvfp4_expert_layers
 from .input_processor import CROP_SIDE
 
 #: An index into a checkpoint tensor: a tuple of slices, one per leading axis.

@@ -30,13 +30,13 @@ from tensorrt_llm._torch.configs import Step5Config, Step5TextConfig
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, modeling_v2_resolve
-from tensorrt_llm._torch.pyexecutor.config_utils import (
+from tensorrt_llm._torch.modeling_v2.models.step5.config_helpers import (
     get_step5_nvfp4_expert_layers,
     get_step5_text_config,
     is_step5,
-    load_pretrained_config,
     step5_routed_experts_module,
 )
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.llmapi.llm_args import (
     ColdPageQuantizationCompressionConfig,
     KvCacheConfig,
@@ -476,7 +476,9 @@ def test_offloaded_pages_require_native_cache():
 
 
 def test_cache_manager_refuses_a_cold_page_codec():
-    from tensorrt_llm._torch.attention.backends.sparse.step5 import Step5CacheManager
+    from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_manager import (
+        Step5CacheManager,
+    )
 
     with pytest.raises(ValueError, match="BF16 KV cache"):
         Step5CacheManager(pretrained_config=_step5_config(), cold_page_codec_provider=object())
@@ -555,6 +557,21 @@ def test_mtp_needs_clamps_for_the_active_draft_layers():
     spec = MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=False)
     pretrained = _step5_config(swiglu_limits=[7.0] * (_DECODER_LAYERS + 1))
     _declined(_model_config(pretrained, spec_config=spec, **_MEMBERS["tep4"]), "SwiGLU limits")
+
+
+def test_update_spec_config_resolves_shared_kv_and_one_physical_layer():
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+
+    spec = MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=False)
+    update_spec_config_from_model_config(spec, _step5_config())
+    assert spec._allow_separate_draft_kv_cache is False
+    assert spec.num_nextn_predict_layers == 1
+    assert spec.spec_dec_mode.is_mtp_eagle_one_model()
+    assert spec.max_draft_len == 3
+
+    vanilla = MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True)
+    update_spec_config_from_model_config(vanilla, _step5_config())
+    assert vanilla.spec_dec_mode.is_mtp_vanilla()
 
 
 # --- the routed target -------------------------------------------------------------------

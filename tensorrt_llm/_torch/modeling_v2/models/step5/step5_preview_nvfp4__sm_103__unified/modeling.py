@@ -98,12 +98,12 @@ from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._torch.speculative.utils import get_spec_worker
 from tensorrt_llm._torch.speculative.vocab_parallel import vocab_parallel_argmax_enabled
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 
 from . import weights as _weights
+from .cache_manager import Step5CacheManager
 from .kernels.nvlink5_collectives import MAX_DECODE_ROWS as _NVLINK_MAX_DECODE_ROWS
 from .kernels.nvlink5_collectives import MAX_TP4_BF16_ROWS as _NVLINK_MAX_TP4_BF16_ROWS
 from .kernels.nvlink5_collectives import Step5Nvlink5Collectives, build_step5_nvlink5_collectives
@@ -146,6 +146,7 @@ from .ops.mtp import (
     mtp_init_res_norm,
 )
 from .ops.norm.cuda_tile_rms_norm import cuda_tile_rms_norm
+from .speculative import Step5MtpEagleWorker
 from .vision import VisionTower
 
 _AR_NONE = int(AllReduceFusionOp.NONE)
@@ -256,6 +257,7 @@ _STEP5_RUNTIME_HOOKS = RuntimeHooks(
     merge_tuned_tactics_across_ranks=True,
     iteration_timing_one_event=True,
     perf_metrics_timing_side_stream=True,
+    kv_cache_manager_cls=Step5CacheManager,
 )
 
 
@@ -3024,18 +3026,15 @@ class ModelingV2Step5PreviewNvfp4Sm103Unified(
                 and mapping.tp_size == mapping.world_size
             )
             self.draft_model = Step5MTPDraftModel(self.model, self.lm_head, self.logits_processor)
-            self.spec_worker = get_spec_worker(
+            self.spec_worker = Step5MtpEagleWorker(
                 spec,
                 model_config,
-                mapping,
                 use_separate_draft_kv_cache=False,
+                mapping=mapping,
                 spec_decode_fast_paths=full_tp_rejection,
-            )
-            assert self.spec_worker is not None, (
-                f"no spec worker resolved for {spec.spec_dec_mode!r}"
+                vectorized_rejection_rows=linear_rejection,
             )
             self.spec_worker.set_draft_model(self.draft_model)
-            self.spec_worker.vectorized_rejection_rows = linear_rejection
             # Off by default. Enable for captured full-TP MTP3 decode to scatter sampler
             # outputs at the graph tail and overlap their host readback on a side stream.
             if full_tp_rejection and os.environ.get("TRTLLM_STEP5_FOLD_STORE", "0") == "1":
@@ -3166,6 +3165,10 @@ class Step5PreviewNvfp4Sm103UnifiedForConditionalGenerationV2(MultimodalModelFor
     @classmethod
     def get_num_mtp_layers(cls, pretrained_config=None) -> int:
         return cls.llm_class.get_num_mtp_layers(pretrained_config)
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config=None) -> bool:
+        return cls.llm_class.requires_kv_cache_manager_v2(pretrained_config)
 
     def get_language_model_extra_forward_kwargs(
         self,

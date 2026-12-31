@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass
 class AttentionInfo:
     kv_heads_per_rank: int
     tokens_per_block: int
-    dims_per_head: int | list[int]
+    dims_per_head: int
     element_bytes: int | float
     enable_attention_dp: bool
     is_mla: bool
@@ -29,17 +29,6 @@ class AttentionInfo:
     @property
     def kv_factor(self) -> int:
         return 2 if not self.is_mla else 1
-
-    @property
-    def byte_aligned_heads(self) -> bool:
-        """A TP split must land on a byte boundary in every layer."""
-        widths = self.dims_per_head
-        if isinstance(widths, int):
-            widths = [widths]
-        return all(
-            float(self.tokens_per_block * width * self.element_bytes).is_integer()
-            for width in widths
-        )
 
     def to_dict(self) -> dict:
         return asdict(self)

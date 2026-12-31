@@ -39,6 +39,9 @@ STEP5_INDEX_Z_PLANE: Final = 1
 # under a dedicated coalescing group so they never coalesce with K/V.
 STEP5_DEFAULT_KZ_SLIDING_WINDOW: Final = 32
 STEP5_SUMMARY_COALESCING_GROUP: Final = 3
+# Keep the packed 2-pool indexer cache layout off by default (0) for exact
+# backward compatibility; set TRTLLM_STEP5_COMPACT_KZ=1 for the 3-pool compact
+# sliding [k|z] + summary layout that saves ~19 GiB/GPU on long contexts.
 STEP5_COMPACT_KZ_ENV_VAR: Final = "TRTLLM_STEP5_COMPACT_KZ"
 
 # Target retained SWA prefix-cache endpoints as a multiple of generation capacity

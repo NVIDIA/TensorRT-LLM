@@ -53,6 +53,7 @@ class Step5TextConfig(PretrainedConfig):
 
     model_type = "step5"
     keys_to_ignore_at_inference = ["past_key_values"]
+    include_config_eos_in_stop_ids = True
 
     def __init__(
         self,
@@ -299,6 +300,7 @@ class Step5Config(PretrainedConfig):
         "vision_config": Step5VisionConfig,
     }
     keys_to_ignore_at_inference = ["past_key_values"]
+    include_config_eos_in_stop_ids = True
 
     def __init__(
         self,

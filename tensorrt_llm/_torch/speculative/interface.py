@@ -69,7 +69,7 @@ from ..pyexecutor.sampler.seed_manager import \
     DEFAULT_SAMPLING_SEED as DEFAULT_SAMPLING_SEED
 from ..pyexecutor.sampler.seed_manager import _SeedManager
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
-from . import logit_edits, rejection_rows
+from . import logit_edits
 from .block_verification import block_verify, counter_uniforms
 from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
@@ -2000,15 +2000,9 @@ class SpecMetadata:
             # None) route to the scratch row captured at allocation time (the
             # buffer's real last row), not max_num_requests, which a graph copy
             # shrinks to the bucket size and would alias a real request's slot.
-            slot = request.py_seq_slot
-            if slot is None:
-                slot = self.dummy_slot_row
-            elif (self.dummy_slot_row > 0 and self.use_rejection_sampling
-                  and not 0 <= slot < self.dummy_slot_row):
-                raise ValueError(
-                    f"Invalid request slot {slot} for {self.dummy_slot_row} "
-                    "rejection sampling slots")
-            per_request_slot_ids.append(slot)
+            per_request_slot_ids.append(
+                request.py_seq_slot if request.
+                py_seq_slot is not None else self.dummy_slot_row)
 
         # Used in the CUDA graph key to pick the argmax / advanced variant.
         # All-greedy iff EVERY request is greedy and none asks for logprobs -- note a non-greedy request
@@ -2580,8 +2574,6 @@ class SpecWorkerBase(nn.Module, ABC):
     # four-draws Gumbel noise bumps the seed, samples and accepts in one launch
     # (fused_accept.sample_and_strict_accept; same outputs).
     fused_sample_accept: bool = False
-    # Opt in per worker to contiguous row copies for rejection sampling.
-    vectorized_rejection_rows: bool = False
     # A worker that drafts during prefill declares this capability at load.
     supports_context_draft: bool = False
     # A verifier can decline a step by returning None.
@@ -3751,11 +3743,6 @@ class SpecWorkerBase(nn.Module, ABC):
                     draft_probs = None
                     slot_rows = (spec_metadata.draft_probs, gen_slot_ids,
                                  draft_len, stored_vocab)
-                elif self.vectorized_rejection_rows:
-                    draft_probs = rejection_rows.gather_proposals(
-                        spec_metadata.draft_probs, gen_slot_ids, draft_len,
-                        stored_vocab)
-                    slot_rows = None
                 else:
                     draft_probs = spec_metadata.draft_probs[
                         gen_slot_ids, :draft_len, :stored_vocab]
@@ -4001,33 +3988,6 @@ class SpecWorkerBase(nn.Module, ABC):
             is_padding = is_padding.repeat_interleave(rows_per_request)
         return is_padding
 
-    def _rejection_logits(self,
-                          logits: torch.Tensor,
-                          spec_metadata,
-                          num_contexts: int,
-                          batch_size: int,
-                          rows_per_request: int,
-                          *,
-                          packed_verify: bool = False) -> torch.Tensor:
-        """Preserve raw logits and skip the intermediate per-row padding mask."""
-        if (self.vectorized_rejection_rows and not _CHEAP_PADDING_ROWS
-                and _PADDING_FILL_OVERRIDE is None
-                and not (packed_verify and spec_metadata.is_ragged_verify)):
-            slots = getattr(spec_metadata, "batch_slot_ids", None)
-            dummy = getattr(spec_metadata, "dummy_slot_row", 0)
-            if slots is not None and dummy > 0:
-                out = rejection_rows.mask_logits(logits,
-                                                 slots[num_contexts:batch_size],
-                                                 dummy, rows_per_request)
-                if out is not None:
-                    return out
-        return self._zero_padding_rows(logits,
-                                       spec_metadata,
-                                       num_contexts,
-                                       batch_size,
-                                       rows_per_request,
-                                       packed_verify=packed_verify)
-
     @staticmethod
     def _zero_padding_rows(logits: torch.Tensor,
                            spec_metadata,
@@ -4181,8 +4141,8 @@ class SpecWorkerBase(nn.Module, ABC):
         if spec_metadata.use_rejection_sampling and draft_step is not None:
             # The proposal stored below is read back by next iteration's
             # rejection kernel, so a padding row must not poison it either.
-            logits = self._rejection_logits(logits, spec_metadata, 0,
-                                            batch_size, 1)
+            logits = self._zero_padding_rows(logits, spec_metadata, 0,
+                                             batch_size, 1)
             draft_tokens, probs = self._sample_from_logits_with_probs(
                 spec_metadata.advanced_sampling_mode,
                 logits,
@@ -4202,12 +4162,7 @@ class SpecWorkerBase(nn.Module, ABC):
                 "storage")
             batch_slots = spec_metadata.batch_slot_ids[:batch_size]
             vocab = probs.shape[-1]
-            if self.vectorized_rejection_rows:
-                rejection_rows.scatter_proposals(spec_metadata.draft_probs,
-                                                 batch_slots, draft_step, probs)
-            else:
-                spec_metadata.draft_probs[batch_slots,
-                                          draft_step, :vocab] = probs
+            spec_metadata.draft_probs[batch_slots, draft_step, :vocab] = probs
             spec_metadata.draft_probs_last_dim = vocab
             if (_watermark_active(spec_metadata)
                     and spec_metadata.watermark.keys_drafts):
@@ -4405,12 +4360,12 @@ class SpecWorkerBase(nn.Module, ABC):
             gen_end = num_contexts + num_gen_logits
 
             temperatures = spec_metadata.temperatures[gen_start:gen_end]
-            gen_logits = self._rejection_logits(gen_logits,
-                                                spec_metadata,
-                                                num_contexts,
-                                                batch_size,
-                                                runtime_draft_len + 1,
-                                                packed_verify=True)
+            gen_logits = self._zero_padding_rows(gen_logits,
+                                                 spec_metadata,
+                                                 num_contexts,
+                                                 batch_size,
+                                                 runtime_draft_len + 1,
+                                                 packed_verify=True)
             # The target distribution of the acceptance ratio p / q: the
             # request's own filters, computed by the same backend selection on
             # the same mode as the stored draft probs q (see

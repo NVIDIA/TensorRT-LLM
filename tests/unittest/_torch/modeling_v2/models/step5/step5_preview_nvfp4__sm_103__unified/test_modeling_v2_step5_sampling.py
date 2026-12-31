@@ -64,8 +64,10 @@ def small_tokenizer_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 def _step5_config(eos_ids=(1, 2), *, composite: bool = True):
-    text = SimpleNamespace(model_type="step5", eos_token_id=eos_ids)
-    return SimpleNamespace(model_type="step5_vl", text_config=text) if composite else text
+    from tensorrt_llm._torch.configs import Step5Config, Step5TextConfig
+
+    text = Step5TextConfig(eos_token_id=eos_ids)
+    return Step5Config(text_config=text) if composite else text
 
 
 class _SamplingLLM(BaseLLM):
@@ -274,7 +276,11 @@ def test_eos_absence_and_dictionary_text_config(small_tokenizer_dir: Path) -> No
         small_tokenizer_dir, local_files_only=True, trust_remote_code=False
     )
     tokenizer.tokenizer.eos_token = None
-    config = SimpleNamespace(model_type="step5_vl", text_config={"eos_token_id": [1, 2]})
+    config = SimpleNamespace(
+        model_type="step5_vl",
+        include_config_eos_in_stop_ids=True,
+        text_config={"eos_token_id": [1, 2]},
+    )
     params = _SamplingLLM(tokenizer, config)._prepare_sampling_params()
     assert params.end_id == 1 and params.stop_token_ids == [2]
     with pytest.raises(ValueError, match="generation has no EOS token ids"):

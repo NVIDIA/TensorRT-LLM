@@ -240,6 +240,24 @@ def requires_shared_mtp_kv_cache(pretrained_config: Any) -> bool:
     return model_type in _SHARED_MTP_KV_CACHE_MODEL_TYPES
 
 
+_MTP_LAYER_COUNTS: dict[str, int] = {}
+
+
+def register_num_mtp_layers(*model_types: str, count: int) -> None:
+    """Register the physical MTP layer count for ``model_type`` values without a zoo class."""
+    for model_type in model_types:
+        _MTP_LAYER_COUNTS[model_type] = int(count)
+
+
+def modeling_v2_num_mtp_layers(pretrained_config: Any) -> Optional[int]:
+    """Return the family-declared physical MTP layer count for ``model_type``, or ``None``."""
+    model_type = getattr(pretrained_config, "model_type", None)
+    if not model_type:
+        return None
+    registered_routes()
+    return _MTP_LAYER_COUNTS.get(model_type)
+
+
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}
 
 

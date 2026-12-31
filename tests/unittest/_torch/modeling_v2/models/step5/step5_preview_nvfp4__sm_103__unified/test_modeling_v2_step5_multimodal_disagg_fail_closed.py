@@ -19,17 +19,23 @@ from __future__ import annotations
 import gc
 import hashlib
 import struct
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
 import torch
 import transformers
 
-from tensorrt_llm._torch.attention.backends.sparse.step5 import (
-    STEP5_COMPACT_KZ_ENV_VAR,
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_manager import (
     Step5CacheManager,
 )
-from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_params import (
+    STEP5_COMPACT_KZ_ENV_VAR,
+)
+from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.modeling import (
+    ModelingV2Step5PreviewNvfp4Sm103Unified,
+)
 from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -93,7 +99,11 @@ def _build_cm(monkeypatch: pytest.MonkeyPatch, compact_kz: bool) -> Step5CacheMa
         host_cache_size=0,
         block_reuse_config=BlockReuseConfig(swa_endpoint_rewind_tokens=1024),
     )
-    cls = _util.get_kv_cache_manager_cls(model_config, kv_cfg)
+    base_cls = _util.get_kv_cache_manager_cls(model_config, kv_cfg, model_declares_manager=True)
+    cls = _util.model_declared_kv_cache_manager_cls(
+        SimpleNamespace(runtime_hooks=ModelingV2Step5PreviewNvfp4Sm103Unified.runtime_hooks),
+        base_cls,
+    )
     assert cls is Step5CacheManager
     cm = _util._create_kv_cache_manager(
         None,

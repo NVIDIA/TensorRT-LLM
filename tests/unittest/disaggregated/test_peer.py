@@ -2465,8 +2465,7 @@ def test_peer_registrar_allows_byte_aligned_subbyte_head_mismatch():
     assert isinstance(mapper, HNDHeadMismatchMapper)
 
 
-@pytest.mark.parametrize("widths", [1, [8, 1]])
-def test_peer_registrar_rejects_misaligned_subbyte_head_mismatch(widths):
+def test_peer_registrar_rejects_misaligned_subbyte_head_mismatch():
     """Head slicing that lands mid-byte must fail at registration.
 
     tpb=1 x dims=1 x 0.5B = 0.5B per head is not byte-aligned.
@@ -2475,7 +2474,7 @@ def test_peer_registrar_rejects_misaligned_subbyte_head_mismatch(widths):
         element_bytes=0.5,
         kv_heads_per_rank=2,
         tokens_per_block=1,
-        dims_per_head=widths,
+        dims_per_head=1,
         tp_size=2,
         page_table=make_page_table(),
     )
@@ -2484,7 +2483,7 @@ def test_peer_registrar_rejects_misaligned_subbyte_head_mismatch(widths):
         element_bytes=0.5,
         kv_heads_per_rank=4,
         tokens_per_block=1,
-        dims_per_head=widths,
+        dims_per_head=1,
         tp_size=1,
         page_table=make_page_table(block_bytes=[2048], mamba_tp=1, kv_heads=4),
     )
