@@ -6119,7 +6119,7 @@ def _dep_cd_exec_tables(
         ],
         tactic=_fc1_tac,
     )
-    if out is not None and m >= 8192 and _CD_FC2_FIN:
+    if out is not None and m >= 8192 and core._cd_fc2_fin:
         out.zero_()
         fc2_fin.forward(
             [
@@ -6480,6 +6480,10 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.cutedsl_rubin_layout = (
             self.trunk_moe_backend == "CUTEDSL" and capability == archs.SM_107
         )
+        assert not (self.cutedsl_rubin_layout and model_config.moe_disable_finalize_fusion), (
+            "moe_config.backend=CUTEDSL on SM107 requires fused MoE finalize "
+            "(moe_disable_finalize_fusion / FORCE_DETERMINISTIC is not supported)"
+        )
         assert self.trunk_moe_backend != "CUTEDSL" or cute_dsl_moe, (
             "moe_config.backend=CUTEDSL: the CuTe DSL MoE does not run on "
             f"sm_{''.join(map(str, capability))}; "
@@ -6490,9 +6494,14 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         prefill_copy = _moe_prefill_copy(
             self.one_rank, self.trunk_moe_backend, model_config.max_num_tokens
         )
-        # Keep the second expert copy on SM103 only. On Rubin, the explicit
-        # CUTEDSL backend uses a single copy in the Rubin layout.
-        self.moe_prefill_copy = capability == archs.SM_103 and prefill_copy
+        # Keep the second expert copy on SM103 only, and disable it when finalize fusion is off.
+        # On Rubin, the explicit CUTEDSL backend uses a single copy in the Rubin layout.
+        self.moe_prefill_copy = (
+            capability == archs.SM_103
+            and prefill_copy
+            and not model_config.moe_disable_finalize_fusion
+        )
+        self._cd_fc2_fin = _CD_FC2_FIN and not model_config.moe_disable_finalize_fusion
         # Cached native NVFP4 operands or the one-rank FP8 conversion, built once because
         # the shell's post-load walk reaches `post_load_weights` again.
         self._mtp_moe_nvfp4 = None

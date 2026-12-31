@@ -112,6 +112,8 @@ def on_sm103(monkeypatch):
         M.ROWTILE_SCRATCH_GROUPS_ENV,
         W.MOE_TPB_ENV,
         ple_host_table.PLE_HOST_TABLE_ENV,
+        "FORCE_DETERMINISTIC",
+        "FORCE_MOE_KERNEL_DETERMINISTIC",
     ):
         monkeypatch.delenv(env, raising=False)
 
@@ -581,3 +583,21 @@ def test_breakable_prefill_cuda_graph_resolves_without_warnings(on_sm103, monkey
     )
     with pytest.raises(ValueError, match="piecewise"):
         modeling_v2_resolve(config, _llm_args("require", prefill_cuda_graph_backend="piecewise"))
+
+
+@pytest.mark.cpu_only
+def test_deterministic_and_disable_finalize_fusion_decline(on_sm103, monkeypatch):
+    """Routing declines deployments that disable MoE finalize fusion or force determinism."""
+    config = _routed_config("tp1")
+    _admitted(config)
+
+    disabled = replace(config, moe_disable_finalize_fusion=True)
+    assert modeling_v2_resolve(disabled, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="moe_disable_finalize_fusion / FORCE_DETERMINISTIC"):
+        modeling_v2_resolve(disabled, _llm_args("require"))
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    det_config = _routed_config("tp1")
+    assert modeling_v2_resolve(det_config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="moe_disable_finalize_fusion / FORCE_DETERMINISTIC"):
+        modeling_v2_resolve(det_config, _llm_args("require"))

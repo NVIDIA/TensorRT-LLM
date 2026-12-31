@@ -92,6 +92,8 @@ def _on_sm103(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
     monkeypatch.delenv("TRTLLM_USE_GDN_REPLAY", raising=False)
     monkeypatch.delenv(ple_host_table.PLE_HOST_TABLE_ENV, raising=False)
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.delenv("FORCE_MOE_KERNEL_DETERMINISTIC", raising=False)
 
 
 def _llm_args(mode="auto", **kwargs) -> TorchLlmArgs:
@@ -801,3 +803,47 @@ def test_side_stream_prefetch_requires_tower_device_paths(monkeypatch: pytest.Mo
     target = modeling_v2_resolve(config, _llm_args("require", multimodal_config=mm))
     monkeypatch.setattr(target.mm_encoder_specs["vision"].cls, "multimodal_data_device_paths", None)
     _declined(config, match="without multimodal_data_device_paths", multimodal_config=mm)
+
+
+@pytest.mark.parametrize(
+    "gpu, backend",
+    [
+        pytest.param(archs.SM_103, "AUTO", id="sm103-auto"),
+        pytest.param(archs.SM_107, "CUTEDSL", id="sm107-cutedsl"),
+    ],
+)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "model_config",
+        "llm_args",
+        "FORCE_DETERMINISTIC",
+        "FORCE_MOE_KERNEL_DETERMINISTIC",
+        "env_overrides",
+    ],
+)
+def test_deterministic_and_disable_finalize_fusion_decline(
+    monkeypatch: pytest.MonkeyPatch,
+    gpu: tuple[int, int],
+    backend: str,
+    source: str,
+) -> None:
+    """Routing declines deployments that disable MoE finalize fusion or force determinism."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: gpu)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+    base = replace(_model_config(), moe_backend_requested=backend)
+    _claimed(base, moe_config=MoeConfig(backend=backend))
+
+    config = base
+    llm_kwargs: dict = dict(moe_config=MoeConfig(backend=backend))
+    if source == "model_config":
+        config = replace(base, moe_disable_finalize_fusion=True)
+    elif source == "llm_args":
+        llm_kwargs["moe_config"] = MoeConfig(backend=backend, disable_finalize_fusion=True)
+    elif source in ("FORCE_DETERMINISTIC", "FORCE_MOE_KERNEL_DETERMINISTIC"):
+        monkeypatch.setenv(source, "1")
+        config = replace(_model_config(), moe_backend_requested=backend)
+    elif source == "env_overrides":
+        llm_kwargs["env_overrides"] = {"FORCE_DETERMINISTIC": "1"}
+
+    _declined(config, match="moe_disable_finalize_fusion / FORCE_DETERMINISTIC", **llm_kwargs)
