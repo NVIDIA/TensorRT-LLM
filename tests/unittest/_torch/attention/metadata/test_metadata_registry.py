@@ -856,8 +856,8 @@ def _qsa_setup(monkeypatch: pytest.MonkeyPatch):
     from tensorrt_llm._torch.attention.backends.sparse.qsa import (
         QSASparseMetadataParams,
         QSATrtllmAttention,
+        kernels,
     )
-    from tensorrt_llm._torch.attention.backends.sparse.qsa import metadata as qsa
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
     _patch_cpu_core_allocations(monkeypatch)
@@ -876,7 +876,7 @@ def _qsa_setup(monkeypatch: pytest.MonkeyPatch):
     ) -> None:
         block_table.copy_(scaled_block_table // page_index_scale)
 
-    monkeypatch.setattr(qsa, "triton_qsa_unscale_block_table", unscale)
+    monkeypatch.setattr(kernels, "triton_qsa_unscale_block_table", unscale)
     return QSATrtllmAttention, manager, QSASparseMetadataParams(token_topk=8, compress_ratio=4)
 
 
@@ -986,6 +986,9 @@ def test_sparse_mtp_eagle_draft_steps(monkeypatch: pytest.MonkeyPatch, algorithm
     else:
         assert draft.qsa_in_mtp_draft_loop and not draft.qsa_indexer_skip_topk
         assert draft.qsa_mtp_num_accepted is accepted
+        assert draft.qsa_block_table is not target.qsa_block_table
+        assert draft.qsa_logical_positions is not target.qsa_logical_positions
+        assert draft.qsa_needs_speculative_snapshot
         assert draft.qsa_block_table[:, 0].tolist() == [4, 6]
         assert draft.qsa_logical_positions[:6].tolist() == [14, 15, 5, 6, 7, 8]
         assert draft.qsa_shared_topk_indices.shape[0] == 2

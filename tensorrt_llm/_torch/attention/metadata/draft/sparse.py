@@ -67,19 +67,19 @@ class QSADraftMetadata(DraftMetadata):
 
     def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:
         qsa = self.draft_metadata.get_metadata(QSAMetadata)
-        qsa.set_in_mtp_draft_loop(True)
-        qsa.set_mtp_num_accepted(num_accepted)
+        qsa.qsa_in_mtp_draft_loop = True
+        qsa.qsa_mtp_num_accepted = num_accepted
+        qsa.qsa_shared_topk_captured_slots.clear()
 
     def begin_draft_step(self, step: int) -> None:
         qsa = self.draft_metadata.get_metadata(QSAMetadata)
-        qsa.set_skip_topk(step > 0)
-        if qsa.qsa_has_local_layers:
-            if step == 0:
-                qsa._refresh_qsa_block_table()
-            qsa._refresh_qsa_token_mapping()
+        qsa.qsa_indexer_skip_topk = step > 0
+        # The draft steps share pages. Only the packed rows and lengths change.
+        qsa.refresh_qsa_mappings(refresh_pages=step == 0)
 
     def end_draft_loop(self) -> None:
         qsa = self.draft_metadata.get_metadata(QSAMetadata)
-        qsa.set_skip_topk(False)
-        qsa.set_in_mtp_draft_loop(False)
-        qsa.set_mtp_num_accepted(None)
+        qsa.qsa_indexer_skip_topk = False
+        qsa.qsa_in_mtp_draft_loop = False
+        qsa.qsa_mtp_num_accepted = None
+        qsa.qsa_shared_topk_captured_slots.clear()

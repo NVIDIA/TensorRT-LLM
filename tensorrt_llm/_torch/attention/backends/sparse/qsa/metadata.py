@@ -98,13 +98,48 @@ class _ChangedRowRing:
         self.slot = (self.slot + 1) % self._SLOTS
 
 
-class QSAMetadataMixin:
-    """Allocate QSA buffers and map packed tokens to cache pages for both metadata versions."""
+# Keep inherited dataclass fields while intercepting one QSA-only constructor arg.
+@dataclass(init=False)
+class QSAAttentionMetadata(TrtllmAttentionMetadata):
+    """Extend TRTLLM metadata with graph-stable QSA page and row mappings."""
 
-    def _init_qsa_buffers(self, *, separate_draft_table: bool, prefix: str = "") -> None:
+    if TYPE_CHECKING:
+        kv_cache_manager: Qwen4ExpHybridCacheManager
+
+    sparse_metadata_params: Optional[QSASparseMetadataParams] = None
+    qsa_needs_speculative_snapshot: bool = field(
+        init=False,
+        default=False,
+        repr=False,
+    )
+    qsa_has_local_layers: bool = field(
+        init=False,
+        default=False,
+        repr=False,
+    )
+    # The model's RuntimeHooks.qsa, set by the decoder metadata (CUDA-graph copies inherit it).
+    qsa_policy: QsaRuntimePolicy = field(
+        init=False,
+        default=QsaRuntimePolicy(),
+        repr=False,
+    )
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        # Forwards the parent dataclass's full field set, so the signature
+        # stays open rather than restating it.
+        """Allocate the fixed-shape QSA buffers updated before each graph replay."""
+        sparse_attention_config = kwargs.pop("sparse_attention_config", None)
+        if kwargs.get("sparse_metadata_params") is None and sparse_attention_config is not None:
+            kwargs["sparse_metadata_params"] = sparse_attention_config.to_sparse_metadata_params()
+        # The generated parent initializer dispatches to this class's
+        # ``__post_init__``; keep QSA validation there so both constructor forms
+        # (lowered params or the legacy user config) enforce the same contract.
+        super().__init__(*args, **kwargs)
+
+    def __post_init__(self) -> None:
         from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
-        self.qsa_needs_speculative_snapshot = False
+        super().__post_init__()
         # Draft-loop state; set by the speculative driver, read by the indexer.
         self.qsa_in_mtp_draft_loop = False
         self.qsa_indexer_skip_topk = False
@@ -133,42 +168,41 @@ class QSAMetadataMixin:
                 self.max_num_sequences,
                 self.kv_cache_manager.max_blocks_per_seq,
             ),
-            cache_name=prefix + "qsa_block_table",
+            cache_name="qsa_block_table",
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
         self._qsa_attention_pool_id, self._qsa_page_index_scale = (
             self.kv_cache_manager.get_qsa_attention_pool_layout()
         )
-        if separate_draft_table:
-            self._init_qsa_draft_block_table()
+        self._init_qsa_draft_block_table()
 
         # Packed-row mapping shared by compression, selection, and sparse GQA.
         self.qsa_req_idx_per_token = self.get_empty(
             buffers,
             (self.max_num_tokens,),
-            cache_name=prefix + "qsa_req_idx_per_token",
+            cache_name="qsa_req_idx_per_token",
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
         self.qsa_logical_positions = self.get_empty(
             buffers,
             (self.max_num_tokens,),
-            cache_name=prefix + "qsa_logical_positions",
+            cache_name="qsa_logical_positions",
             dtype=torch.int64,
             capture_graph=capture_graph,
         )
         self.qsa_sequence_lengths = self.get_empty(
             buffers,
             (self.max_num_tokens,),
-            cache_name=prefix + "qsa_sequence_lengths",
+            cache_name="qsa_sequence_lengths",
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
         self.qsa_visible_blocks = self.get_empty(
             buffers,
             (self.max_num_tokens,),
-            cache_name=prefix + "qsa_visible_blocks",
+            cache_name="qsa_visible_blocks",
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
@@ -177,7 +211,7 @@ class QSAMetadataMixin:
         self._qsa_token_arange = self.get_empty(
             buffers,
             (self.max_num_tokens,),
-            cache_name=prefix + "qsa_token_arange",
+            cache_name="qsa_token_arange",
             dtype=torch.int64,
             capture_graph=capture_graph,
         )
@@ -192,7 +226,7 @@ class QSAMetadataMixin:
         self._qsa_cu_seq_lens = self.get_empty(
             buffers,
             (self.max_num_sequences + 1,),
-            cache_name=prefix + "qsa_cu_seq_lens",
+            cache_name="qsa_cu_seq_lens",
             dtype=torch.int64,
             capture_graph=capture_graph,
         )
@@ -205,7 +239,7 @@ class QSAMetadataMixin:
                 self.max_num_tokens,
                 self.sparse_metadata_params.block_topk,
             ),
-            cache_name=prefix + "qsa_topk_indices",
+            cache_name="qsa_topk_indices",
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
@@ -213,7 +247,7 @@ class QSAMetadataMixin:
         self.qsa_topk_row_starts = self.get_empty(
             buffers,
             (self.max_num_tokens,),
-            cache_name=prefix + "qsa_topk_row_starts",
+            cache_name="qsa_topk_row_starts",
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
@@ -239,14 +273,14 @@ class QSAMetadataMixin:
                     self.max_num_sequences,
                     self.sparse_metadata_params.block_topk,
                 ),
-                cache_name=prefix + "qsa_shared_topk_indices",
+                cache_name="qsa_shared_topk_indices",
                 dtype=torch.int32,
                 capture_graph=capture_graph,
             )
             self.qsa_shared_topk_visible_blocks = self.get_empty(
                 buffers,
                 (num_slots, self.max_num_sequences),
-                cache_name=prefix + "qsa_shared_topk_visible_blocks",
+                cache_name="qsa_shared_topk_visible_blocks",
                 dtype=torch.int32,
                 capture_graph=capture_graph,
             )
@@ -409,49 +443,6 @@ class QSAMetadataMixin:
         self._refresh_qsa_block_table()
         self._refresh_qsa_draft_block_table()
         self._refresh_qsa_token_mapping()
-
-
-# Keep inherited dataclass fields while intercepting one QSA-only constructor arg.
-@dataclass(init=False)
-class QSAAttentionMetadata(QSAMetadataMixin, TrtllmAttentionMetadata):
-    """Extend TRTLLM metadata with graph-stable QSA page and row mappings."""
-
-    if TYPE_CHECKING:
-        kv_cache_manager: Qwen4ExpHybridCacheManager
-
-    sparse_metadata_params: Optional[QSASparseMetadataParams] = None
-    qsa_needs_speculative_snapshot: bool = field(
-        init=False,
-        default=False,
-        repr=False,
-    )
-    qsa_has_local_layers: bool = field(
-        init=False,
-        default=False,
-        repr=False,
-    )
-    # The model's RuntimeHooks.qsa, set by the decoder metadata (CUDA-graph copies inherit it).
-    qsa_policy: QsaRuntimePolicy = field(
-        init=False,
-        default=QsaRuntimePolicy(),
-        repr=False,
-    )
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        # Forwards the parent dataclass's full field set, so the signature
-        # stays open rather than restating it.
-        """Allocate the fixed-shape QSA buffers updated before each graph replay."""
-        sparse_attention_config = kwargs.pop("sparse_attention_config", None)
-        if kwargs.get("sparse_metadata_params") is None and sparse_attention_config is not None:
-            kwargs["sparse_metadata_params"] = sparse_attention_config.to_sparse_metadata_params()
-        # The generated parent initializer dispatches to this class's
-        # ``__post_init__``; keep QSA validation there so both constructor forms
-        # (lowered params or the legacy user config) enforce the same contract.
-        super().__init__(*args, **kwargs)
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        self._init_qsa_buffers(separate_draft_table=True)
 
     def prepare_for_draft_forward(self) -> None:
         """Point the QSA page table at the separate draft manager's pages.
