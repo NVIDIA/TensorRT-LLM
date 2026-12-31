@@ -24,7 +24,10 @@ from tensorrt_llm.logger import logger
 from ..utils import maybe_compile
 
 if TYPE_CHECKING:
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
     from .backends import AttentionMetadata
+    from .backends.interface import PositionalEmbeddingParams
 
 FP8_KEY_SHIFT_ENV = "TRTLLM_FP8_KV_KEY_SHIFT"
 
@@ -140,6 +143,14 @@ class Fp8KeyShiftMixin:
     ``(i, i + head_dim / 2)``.
     """
 
+    # Attributes of ``Attention``.
+    quant_config: Optional["QuantConfig"]
+    pos_embd_params: "PositionalEmbeddingParams"
+    qkv_proj: torch.nn.Module
+    num_key_value_heads: int
+    head_dim: int
+    kv_size: int
+
     # None in a layer that keeps its keys.
     _key_shift: Optional[KeyShift] = None
 
@@ -224,6 +235,7 @@ class Fp8KeyShiftMixin:
     def _derive_key_shift(self) -> Optional[KeyShift]:
         """Return the shift, or None if the RoPE has no constant inverse frequencies."""
         rope = self.pos_embd_params.rope
+        assert rope is not None, "The key shift needs a RoPE."
         # The inverse frequencies do not depend on the number of positions. One position keeps the
         # table that comes with them small.
         inv_freq, _ = dataclasses.replace(rope, max_positions=1).create_rope_const_params()
