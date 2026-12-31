@@ -287,7 +287,7 @@ template <typename TMpiFunc, typename TBase, typename... TArgs,
 size_t invokeChunked(TMpiFunc func, TBase* buffer, size_t size, MPI_Datatype dtype, TArgs... args)
 {
     constexpr auto maxP1 = static_cast<size_t>(std::numeric_limits<int>::max()) + 1;
-    if (TLLM_LIKELY(size < maxP1))
+    if (size < maxP1) [[likely]]
     {
         MPICHECK(func(buffer, size, dtype, args...));
         return 1;

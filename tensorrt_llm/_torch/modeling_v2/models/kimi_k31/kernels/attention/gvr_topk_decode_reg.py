@@ -1604,11 +1604,7 @@ class GvrTopkRegKernel:
                                 mm = s_res[RES_M]
                                 b_lv = s_res[RES_B]
                                 nlo = rlo + (cutlass.Uint32(b_lv) << cutlass.Uint32(sh2))
-                                if b_lv != cutlass.Int32(self.nbh - 1):
-                                    rhi = nlo + (
-                                        (cutlass.Uint32(1) << cutlass.Uint32(sh2))
-                                        - cutlass.Uint32(1)
-                                    )
+                                rhi = C._radix_bin_hi(nlo, rhi, cutlass.Uint32(sh2))
                                 rlo = nlo
                                 lev = lev + cutlass.Int32(1)
                         if tid == cutlass.Int32(0):
@@ -1775,6 +1771,11 @@ class GvrTopkRegKernel:
             smem=smem_bytes,
             min_blocks_per_mp=self.minb,
         )
+
+
+GvrTopkRegKernel.kern.set_name_prefix(
+    GvrTopkRegKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------

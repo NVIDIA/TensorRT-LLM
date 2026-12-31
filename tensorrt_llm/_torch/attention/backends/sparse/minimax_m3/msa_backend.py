@@ -32,7 +32,7 @@ load this module, so trtllm's import chain does not come back here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -48,8 +48,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..offload import (
+    SparseOffloadCacheMixin,
     SparseOffloadState,
-    allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
     validate_sparse_offload_batch,
 )
@@ -74,6 +74,9 @@ from .kernels.trtllm_gen_dense_decode import (
     write_subpage_block_table,
 )
 from .msa_indexer import MsaIndexer, cutedsl_score_runner, segmented_proxy_plan
+
+if TYPE_CHECKING:
+    from .cache_manager import MiniMaxM3KVCacheManagerV2
 
 
 def _cache_device(meta) -> torch.device:
@@ -298,6 +301,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         self.sparse_offload_state = None
         if not getattr(manager, "_enable_kv_cache_offload", False):
             return
+        assert isinstance(manager, SparseOffloadCacheMixin)
         if self._msa_params is None:
             raise ValueError("MiniMax-M3 offload requires sparse metadata geometry")
         _, local_kv_heads = self._msa_params.sharded_head_counts(self.mapping)
@@ -314,12 +318,10 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
                 capture_graph=self.is_cuda_graph,
             )
 
-        self.sparse_offload_state = allocate_sparse_offload_state(
+        self.sparse_offload_state = manager.allocate_sparse_offload_state(
             allocate,
             layers,
-            max_batch_size=batch,
-            topk=width,
-            unit_masks=True,
+            width,
         )
         self.msa_sparse_write_slots = allocate("write_slots", (batch,), torch.int32)
         self.msa_sparse_selected = allocate("selected", (batch, width), torch.int32)
@@ -362,7 +364,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         # Each KV head reads only its own slice of a unit's cell, so the fetch fills a unit for
         # just the heads that selected it. Every head that reads a unit this step is named in
         # its mask, which is what lets the block table below point all of them at one cell.
-        self.kv_cache_manager.fetch_sparse_indices(
+        manager: "MiniMaxM3KVCacheManagerV2" = self.kv_cache_manager
+        manager.fetch_sparse_indices(
             state,
             layer_idx,
             selected,
@@ -505,6 +508,9 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             write_subpage_block_table(
                 self.msa_block_table[:rows], self._msa_subpages_per_slot, table[:rows]
             )
+            from ...fmha.utils import pdl_wait_barrier
+
+            pdl_wait_barrier(table)
             self._msa_subpage_expanded = True
         return table[row_first:row_last], self._msa_subpages_per_slot
 
@@ -569,7 +575,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         max_num_tokens for cache slots, max_num_sequences * max_blocks_per_seq
         for the page table, and worst-case max_k_tiles for proxy scratch.
         """
-        kv_cache_manager = self.kv_cache_manager
+        kv_cache_manager: "MiniMaxM3KVCacheManagerV2 | None" = self.kv_cache_manager
         self._msa_buffers_ready = False
         if kv_cache_manager is None or not hasattr(kv_cache_manager, "get_index_k_buffer"):
             return
@@ -856,7 +862,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         if self.sparse_offload_state is not None:
             self.sparse_offload_state.prepared = False
             validate_sparse_offload_batch(self.num_contexts, self.seq_lens, self.seq_lens_kv)
-            self.kv_cache_manager.prepare_sparse_batch(self.request_ids)
+            manager: "MiniMaxM3KVCacheManagerV2" = self.kv_cache_manager
+            manager.prepare_sparse_batch(self.request_ids)
         super().prepare()
         self._check_beam_width()
         # Everything below reads these.
@@ -868,7 +875,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         self._check_capture_is_pure_decode()
         self._build_step_plans()
         if self.sparse_offload_state is not None:
-            self.kv_cache_manager.prepare_sparse_offload(
+            manager = self.kv_cache_manager
+            manager.prepare_sparse_offload(
                 self.sparse_offload_state,
                 self.request_ids,
                 beam_width=self.beam_width,
@@ -1037,6 +1045,18 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             )
             buf[start:].fill_(-1)
 
+    def _kv_update_with_tail(self):
+        """The policy's kv_update_tail when this step's update is sure to call it with a tail to fill past the live
+        rows (total_q <= start < len(msa_out_cache_loc)); None otherwise, and the tail is filled on its own first."""
+        tail_update = self.msa_policy.kv_update_tail
+        if tail_update is None or not self._msa_fields_ready or not self._msa_kv_lens_dynamic:
+            return None
+        total_q = int(self.num_tokens)
+        start, buf = self._msa_tail_start, self.msa_out_cache_loc
+        if int(self.num_seqs) <= 0 or total_q <= 0 or start is None or buf is None:
+            return None
+        return tail_update if total_q <= start < buf.shape[0] else None
+
     def on_update_kv_lens(self) -> None:
         """Re-derive lengths, slots and valid-block counts from the corrected kv_lens_cuda.
 
@@ -1058,7 +1078,10 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
         """
         # A new forward: the first dense layer that reads the sub-page table expands it again (msa_subpage_rows).
         self._msa_subpage_expanded = False
-        self._fill_tail_in_forward()
+        # MsaRuntimePolicy.kv_update_tail fills the tail in the update's own launch below.
+        tail_update = self._kv_update_with_tail()
+        if tail_update is None:
+            self._fill_tail_in_forward()
         super().on_update_kv_lens()
         if not self._msa_fields_ready or not self._msa_kv_lens_dynamic:
             return
@@ -1072,8 +1095,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             if self._msa_prefill_n_valid_blocks is not None
             else self.msa_n_valid_blocks
         )
-        kv_update = self.msa_policy.kv_update
-        if kv_update is not None and kv_update(
+        update_args = (
             self.kv_lens_cuda,
             self.msa_kv_lens_staged,
             self.seq_lens_cuda,
@@ -1087,7 +1109,13 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             None if self.msa_cu_kv_lens is None else self.msa_cu_kv_lens[: batch + 1],
             self.msa_out_cache_loc,
             None if n_valid_buf is None else n_valid_buf[:total_q],
-        ):
+        )
+        if tail_update is not None:
+            if tail_update(*update_args, self._msa_tail_start):
+                return
+            self._fill_tail_in_forward()
+        kv_update = self.msa_policy.kv_update
+        if kv_update is not None and kv_update(*update_args):
             return
         # kv_lens_cuda is the attended length (no num_extra_kv_tokens), the same
         # domain as the staged bound and msa_seq_lens_cuda.
@@ -1511,7 +1539,8 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
 
     def msa_idx_k_cache(self, layer_idx: int) -> torch.Tensor:
         """Return the paged index-K cache in the HND layout MSA consumes."""
-        return self.kv_cache_manager.get_index_k_buffer(layer_idx)
+        manager: "MiniMaxM3KVCacheManagerV2" = self.kv_cache_manager
+        return manager.get_index_k_buffer(layer_idx)
 
     def msa_write_idx_k(self, layer_idx: int, idx_k: torch.Tensor) -> None:
         """Write the new-token index-K into the side cache at out_cache_loc."""
@@ -1562,6 +1591,8 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
     """MSA-backed MiniMax-M3 sparse attention."""
 
     Metadata = MiniMaxM3MsaSparseAttentionMetadata
+    _msa_nvfp4_dequant_scales: torch.Tensor
+    _msa_nvfp4_dequant_scale_source_ptr: int
 
     def __init__(
         self,

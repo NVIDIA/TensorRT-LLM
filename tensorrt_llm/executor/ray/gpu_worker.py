@@ -19,35 +19,37 @@ import traceback
 from functools import wraps
 from pathlib import Path
 from queue import Queue
-from typing import TYPE_CHECKING, Any, List, Optional, Type
+from typing import TYPE_CHECKING, Any, List, Optional, TypeVar
 
 import ray
 import torch
 
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm._torch.virtual_memory import (materialize_with_tag,
+from tensorrt_llm._torch.virtual_memory import (MemoryReleaseAbortedError,
+                                                materialize_with_tag,
                                                 release_with_tag)
 from tensorrt_llm.executor.ray.utils import (_configure_deep_gemm_cache,
                                              control_action_decorator)
 
 from ... import TorchLlmArgs
-from ...llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
-                                         configure_moe_launch_queues,
-                                         uses_collective_shutdown)
+from ...llmapi.engine_client.result import GenerationResult
 from ...llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
 from ...llmapi.tokenizer import TokenizerBase
 from ...llmapi.utils import configure_cpu_affinity
+from .._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                 uses_collective_shutdown)
 from ..base_worker import BaseWorker
-from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
-from ..result import GenerationResult
 from ..rpc_worker_mixin import RpcWorkerMixin
+from ..utils import PostprocWorkerConfig
 
 if TYPE_CHECKING:
     from tensorrt_llm.logger import Logger
 
 # Bound lazily in __init__ because Ray cannot pickle the logger; declared for type checkers.
 logger: "Logger"
+
+_WorkerT = TypeVar("_WorkerT", bound=BaseWorker)
 
 __all__ = [
     "RayGPUWorker",
@@ -65,7 +67,8 @@ def resolve_obj_by_qualname(qualname: str) -> Any:
 @ray.remote
 class RayWorkerWrapper:
 
-    def __init__(self, worker_cls, worker_kwargs, world_size, rank):
+    def __init__(self, worker_cls: type["RayGPUWorker"], worker_kwargs,
+                 world_size, rank):
         llm_args = worker_kwargs.get("llm_args")
         launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
         if llm_args is not None and llm_args.env_overrides:
@@ -192,6 +195,9 @@ class RayWorkerWrapper:
             raise AttributeError(
                 f"The RayGPUWorker has no method called '{method_name}'.")
 
+    def wait_for_pending_calls(self) -> None:
+        """Complete after earlier calls on this serial actor have returned."""
+
     def shutdown(self):
         if hasattr(self, 'worker'):
             self.worker.shutdown()
@@ -216,12 +222,13 @@ class RayWorkerWrapper:
         return id_mapping.index(phys_id)
 
     # Methods that a user-supplied WorkerExtension is explicitly allowed
-    # to override on the worker class. These are designated extension
-    # points: their BaseWorker implementations forward to the engine and
-    # the extension's override is expected to win for Ray deployments
-    # (e.g. RL workflows using torch.cuda.profiler directly). When one of
-    # these names collides, the extension's method is copied into the
-    # derived class dict so MRO resolves to it regardless of base order.
+    # to override on the worker class for ``collective_rpc`` workflows
+    # (e.g. RL workflows using torch.cuda.profiler directly). Engine-level
+    # profiling from ``LLM.start_profile`` / ``/start_profile`` routes through
+    # ``start_engine_profile`` / ``stop_engine_profile``, which extensions
+    # cannot override. When one of these names collides, the extension's method
+    # is copied into the derived class dict so MRO resolves to it regardless of
+    # base order.
     _EXTENSION_OVERRIDABLE_METHODS = frozenset({
         "start_profile",
         "stop_profile",
@@ -229,8 +236,8 @@ class RayWorkerWrapper:
 
     @staticmethod
     def _inject_worker_extension(
-            worker_class: Type[BaseWorker],
-            extension_cls_name: Optional[str]) -> Type[BaseWorker]:
+            worker_class: type[_WorkerT],
+            extension_cls_name: Optional[str]) -> type[_WorkerT]:
         """Inject worker extension into the worker class if specified."""
         if not extension_cls_name:
             return worker_class
@@ -326,6 +333,51 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
                         result_wait_queue: Queue | None = None) -> int:
         return self._enqueue_request(request, result_wait_queue)
 
+    def validate_sleep(self, sleep_tags: List[str]) -> None:
+        """Validate configuration before dispatch; page-capacity checks require draining.
+
+        Args:
+            sleep_tags: Runtime memory tags selected for release.
+
+        Raises:
+            AssertionError: The worker does not use TorchLLM.
+            ValueError: Sleep is disabled, a tag is invalid, or configuration is unsupported.
+            RuntimeError: Admission state does not allow a new release.
+            NotImplementedError: An external KV owner has no release lifecycle.
+        """
+        assert isinstance(self.llm_args,
+                          TorchLlmArgs), "sleep() only available for TorchLLM"
+        if self.llm_args.sleep_config is None:
+            raise ValueError(
+                "Sleep feature is not enabled, please set sleep_config in the LLM arguments."
+            )
+        tags = self._prepare_sleep_tags(
+            [ExecutorMemoryType(tag) for tag in sleep_tags])
+        if tags:
+            self._validate_sleep_tags(tags)
+            self._validate_sleep_config(tags)
+
+    def validate_wakeup(self, wakeup_tags: List[str]) -> None:
+        """Check wakeup inputs and state without changing admission or memory.
+
+        Args:
+            wakeup_tags: Runtime memory tags to restore.
+
+        Raises:
+            AssertionError: The worker does not use TorchLLM.
+            ValueError: Sleep is disabled or a tag is invalid.
+            TypeError: The argument cannot be iterated as memory tags.
+            RuntimeError: The worker is not running or parked.
+        """
+        assert isinstance(self.llm_args,
+                          TorchLlmArgs), "wakeup() only available for TorchLLM"
+        if self.llm_args.sleep_config is None:
+            raise ValueError(
+                "Sleep feature is not enabled, please set sleep_config in the LLM arguments."
+            )
+        self._prepare_wakeup_tags(
+            [ExecutorMemoryType(tag) for tag in wakeup_tags])
+
     def sleep(self, sleep_tags: List[str]) -> None:
         assert isinstance(self.llm_args,
                           TorchLlmArgs), "sleep() only available for TorchLLM"
@@ -346,14 +398,19 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         try:
             with self.engine.control_action():
                 torch.cuda.synchronize()
+                self._validate_sleep_config(tags)
+                self._validate_memory_release(tags)
                 mutation_started = True
                 self._invalidate_v1_prefix_cache_for_sleep(tags)
-                release_with_tag(*tags)
+                release_with_tag(*tags, resource=self.engine)
                 torch.cuda.synchronize()
                 gc.collect()
                 torch.cuda.empty_cache()
-        except Exception:
-            if mutation_started:
+        except Exception as error:
+            distributed = self.llm_args.parallel_config.world_size > 1
+            recovered = isinstance(error, MemoryReleaseAbortedError)
+            # Other actors may have committed while this actor was validating.
+            if distributed or (mutation_started and not recovered):
                 self.engine.fail_sleep_wakeup_transition()
             self.engine.abort_sleep_transition()
             logger.error("Encountered an error in sleep:\n"
@@ -365,7 +422,6 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
             self.engine.fail_sleep_wakeup_transition()
             raise
 
-    @control_action_decorator
     def wakeup(self, wakeup_tags: List[str]):
         assert isinstance(self.llm_args,
                           TorchLlmArgs), "wakeup() only available for TorchLLM"
@@ -379,13 +435,18 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         if not tags:
             return
 
+        self._wakeup(tags)
+
+    @control_action_decorator
+    def _wakeup(self, tags: list[ExecutorMemoryType]) -> None:
+        """Restore parked tags after draining the control barrier."""
         logger.info(f"Wakeup: {tags}")
         self.engine.begin_wakeup_transition(tags)
         mutation_started = False
         try:
             torch.cuda.synchronize()
             mutation_started = True
-            materialize_with_tag(*tags)
+            materialize_with_tag(*tags, resource=self.engine)
             torch.cuda.synchronize()
         except Exception:
             if mutation_started:

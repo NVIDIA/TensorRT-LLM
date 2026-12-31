@@ -113,6 +113,51 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(m=16, k=256, n=7168, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
     ),
+    # Hidden 8192, no bias. One rank's projections at attention TP4 (16 q / 2 kv heads of 128),
+    # at attention TP8 (8 / 1) and whole under attention DP (64 / 8). A step of at most 16 rows
+    # captured into a CUDA graph projects with another kernel, so the few-row cells are eager
+    # steps. The router runs here from 16 rows up. One cell a row count, the layouts and the
+    # projections taken in turn: every shape is a multiple of 256 without a bias.
+    "ergo/ergo_mxfp4__sm_103__default": (
+        Cell(
+            why="ergo tp4 qkv, one eager decode row: hidden 8192 -> (16 + 2 + 2) heads x 128",
+            spec=dict(m=1, k=8192, n=2560, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp8 qkv, a DSpark verify step of one request run eager: hidden 8192 -> "
+            "(8 + 1 + 1) heads x 128, 9 rows",
+            spec=dict(m=9, k=8192, n=1280, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp4 attention output and shared expert down, a DSpark verify step of 8 "
+            "requests: 2048 -> hidden 8192, 72 rows",
+            spec=dict(m=72, k=2048, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo attention DP qkv, a 2048-row prefill chunk: hidden 8192 -> "
+            "(64 + 8 + 8) heads x 128",
+            spec=dict(m=2048, k=8192, n=10240, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo attention DP dense block down, a max_num_tokens prefill chunk: 32768 "
+            "units -> hidden 8192, 16384 rows",
+            spec=dict(m=16384, k=32768, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo router, a DSpark verify step of 8 requests: bf16 in, fp32 logits out, "
+            "256 experts, 72 rows",
+            spec=dict(
+                m=72, k=8192, n=256, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="ergo router under attention DP, the chunks of four ranks gathered: fp32 "
+            "logits, 65536 rows",
+            spec=dict(
+                m=65536, k=8192, n=256, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+    ),
     "gpt_oss/gpt_oss_120b__sm_10x__default": (
         Cell(
             why="gpt-oss qkv with fused bias: hidden 2880 -> (64 + 8 + 8) * 64",
@@ -156,6 +201,30 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
         Cell(
             why="qwen fp8 vision qkv 1152 -> 3456 with bias, 5580 patches",
             spec=dict(m=5580, k=1152, n=3456, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+    ),
+    "mistral_large4/mistral_large_4_nvfp4__sm_103__tep": (
+        Cell(
+            why="ML4 router: bf16 in, fp32 logits out, 128 experts",
+            spec=dict(
+                m=16, k=6144, n=128, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="ML4 wkv_a: hidden 6144 -> kv_lora 512 + rope 64",
+            spec=dict(m=16, k=6144, n=576, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+    ),
+    # qwen3_5 (Qwen3.8-27B) runs its Gated-DeltaNet in_proj_ba here above the
+    # small-N GEMV's 16 rows: hidden 5120 -> [b | a], 2 x 48 value heads.
+    "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1": (
+        Cell(
+            why="qwen3.8-27b in_proj_ba, 17 rows: hidden 5120 -> 96",
+            spec=dict(m=17, k=5120, n=96, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="qwen3.8-27b in_proj_ba, a prefill step of 8192 rows: hidden 5120 -> 96",
+            spec=dict(m=8192, k=5120, n=96, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
     ),
 }

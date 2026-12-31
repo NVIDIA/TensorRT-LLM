@@ -10,8 +10,8 @@ import torch
 
 from tensorrt_llm._errors import ResourceError
 from tensorrt_llm._startup_errors import classify_startup_error
+from tensorrt_llm.executor import startup_checks
 from tensorrt_llm.executor.base_worker import BaseWorker
-from tensorrt_llm.llmapi import startup_checks
 from tensorrt_llm.llmapi.llm_args import Nvfp4GemmConfig, _ParallelConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -252,6 +252,31 @@ def test_architecture_check_passes_or_is_skipped(args, architectures):
 
 def test_architecture_check_skipped_without_config():
     startup_checks.check_architecture_registered(_arch_args(), None)
+
+
+@pytest.mark.parametrize("modeling_v2", ["auto", "require"])
+def test_modeling_v2_routed_architecture_passes(monkeypatch, modeling_v2):
+    # An architecture only a Modeling V2 route implements has no model-zoo class.
+    from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
+
+    monkeypatch.setitem(registered_routes(), "FooBarForCausalLM", lambda *args: None)
+    startup_checks.check_architecture_registered(
+        _arch_args(modeling_v2=modeling_v2), SimpleNamespace(architectures=["FooBarForCausalLM"])
+    )
+
+
+def test_modeling_v2_routed_architecture_with_modeling_v2_off_is_unsupported(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
+
+    monkeypatch.setitem(registered_routes(), "FooBarForCausalLM", lambda *args: None)
+    with pytest.raises(ValueError, match="only a Modeling V2 implementation") as e:
+        startup_checks.check_architecture_registered(
+            _arch_args(modeling_v2="off"), SimpleNamespace(architectures=["FooBarForCausalLM"])
+        )
+
+    info = classify_startup_error(e.value)
+    assert info.category == "unsupported"
+    assert "modeling_v2" in info.hint
 
 
 def test_externally_declared_architecture_passes(monkeypatch):

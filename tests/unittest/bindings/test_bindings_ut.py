@@ -268,7 +268,8 @@ def test_llm_request():
     assert llm_request.draft_tokens == [1, 2, 3]
 
     logits = torch.tensor([-5, -6 - 7], dtype=torch.float)
-    llm_request.draft_logits = logits
+    llm_request.draft_logits = logits  # pyrefly: ignore [missing-attribute]
+    # pyrefly: ignore [missing-attribute]
     assert torch.equal(llm_request.draft_logits, logits)
 
 
@@ -396,6 +397,7 @@ def test_SamplingConfig_is_executor_alias():
     assert unpickled.seed == 7
 
 
+@pytest.mark.post_merge
 def test_KvCache_events_binding():
     stream = torch.cuda.Stream()
     max_sequence_length = 10

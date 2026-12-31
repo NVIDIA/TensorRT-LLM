@@ -17,6 +17,7 @@
 Records rejected candidates; falls back when the requested backend cannot serve.
 """
 
+import dataclasses
 import itertools
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Collection, Dict, FrozenSet, List, Optional, Tuple, Union
@@ -60,7 +61,13 @@ from .impl_contract import (
     normalize_quant,
 )
 from .impl_environment import collect_moe_environment
-from .impl_identity import MOE_IMPL_REGISTRY, MoEImplDescriptor, MoEImplId, MoEImplQuery
+from .impl_identity import (
+    MOE_IMPL_REGISTRY,
+    MoEImplDescriptor,
+    MoEImplId,
+    MoEImplQuery,
+    descriptor_of,
+)
 from .interface import MoE
 from .marlin import MarlinCudaNvfp4Impl, MarlinCudaW4a16Nvfp4Impl
 from .mega_moe import DeepgemmCudaW4a8Mxfp4Mxfp8Impl, TrtllmCutedslMegaMoeNvfp4Impl
@@ -131,6 +138,9 @@ IMPL_PRIORITY: Tuple[MoEImplClass, ...] = (
     VanillaMoE,  # reference implementation, never preferred
 )
 
+# The leaves this package ranks itself; ``register_impl_ahead_of`` ranks the rest at run time.
+BUILTIN_IMPLS: FrozenSet[MoEImplClass] = frozenset(IMPL_PRIORITY)
+
 # Family membership only; IMPL_PRIORITY decides try order. The coarse
 # ``moe_backend`` literal and a pinned identity reach the same class for the
 # DeepGEMM families, so a run reports one name either way.
@@ -181,6 +191,51 @@ if _UNRANKED:
         f"MoE impls named by BACKEND_FAMILY but absent from IMPL_PRIORITY: "
         f"{sorted(cls.__name__ for cls in _UNRANKED)}"
     )
+
+
+# MV2-EXCEPTION(op): register_impl_ahead_of - the family MegaMoE impl registers ahead of the stock MEGAMOE_CUTEDSL leaf
+# because the DEP target's MoE layers are built-in modules resolved by the shared MoE resolution.
+def register_impl_ahead_of(impl_cls: MoEImplClass, *, ahead_of: MoEImplClass, family: str) -> None:
+    """Make a leaf defined outside this package selectable: register its identity, rank it
+    immediately ahead of ``ahead_of`` in ``IMPL_PRIORITY`` and add it to ``BACKEND_FAMILY[family]``.
+
+    For a model-specific variant of a stock leaf (Modeling V2 targets keep such leaves in their
+    family). The variant's ``can_implement`` declines whatever it cannot serve, so the stock leaf
+    behind it keeps every other layer. Repeating the same registration is a no-op; raises when
+    ``ahead_of`` is not a ranked member of ``family``, or when ``impl_cls`` is already ranked
+    elsewhere.
+
+    ``IMPL_PRIORITY`` is rebound, not mutated, so read it as ``moe_resolution.IMPL_PRIORITY`` at
+    call time; a name imported from this module keeps the tuple of the import.
+    """
+    global IMPL_PRIORITY
+    members = BACKEND_FAMILY.get(family)
+    if members is None or ahead_of not in members or ahead_of not in IMPL_PRIORITY:
+        raise ValueError(
+            f"{ahead_of.__name__} is not a ranked member of the {family!r} MoE backend family"
+        )
+    if impl_cls in IMPL_PRIORITY:
+        # Only the same registration repeats as a no-op.
+        if impl_cls not in members or IMPL_PRIORITY.index(impl_cls) + 1 != IMPL_PRIORITY.index(
+            ahead_of
+        ):
+            raise ValueError(
+                f"{impl_cls.__name__} is already ranked, but not immediately ahead of "
+                f"{ahead_of.__name__} in the {family!r} MoE backend family"
+            )
+        return
+    identity = descriptor_of(impl_cls).identity
+    existing = MOE_IMPL_REGISTRY.lookup(identity)
+    if existing is None:
+        MOE_IMPL_REGISTRY.register(impl_cls)
+    elif existing is not impl_cls:
+        raise ValueError(
+            f"duplicate MoEImplId {identity.canonical()}: "
+            f"{existing.__name__} vs {impl_cls.__name__}"
+        )
+    index = IMPL_PRIORITY.index(ahead_of)
+    IMPL_PRIORITY = IMPL_PRIORITY[:index] + (impl_cls,) + IMPL_PRIORITY[index:]
+    BACKEND_FAMILY[family] = members | {impl_cls}
 
 
 def backend_family_of(impl_cls: MoEImplClass) -> Optional[str]:
@@ -425,8 +480,11 @@ def _published_quant(impl_cls: MoEImplClass) -> Optional[str]:
 
 def _implementations_of(quant: str) -> Tuple[str, ...]:
     """The ids of the registered implementations of ``quant``, in priority order."""
-    matched = {impl_cls for _, impl_cls in MOE_IMPL_REGISTRY.find(MoEImplQuery(quant=quant))}
-    return tuple(impl_cls.descriptor.impl_id for impl_cls in IMPL_PRIORITY if impl_cls in matched)
+    matched = {
+        impl_cls: identity
+        for identity, impl_cls in MOE_IMPL_REGISTRY.find(MoEImplQuery(quant=quant))
+    }
+    return tuple(matched[impl_cls].canonical() for impl_cls in IMPL_PRIORITY if impl_cls in matched)
 
 
 def _covering_tactics(query: MoEImplQuery, quants: Collection[str]) -> Tuple[str, ...]:
@@ -499,7 +557,7 @@ def _family_tactics_serving(
                 serving[quant] = impl_cls
         if set(serving) != set(variants):
             continue
-        identities = [impl_cls.descriptor.identity for impl_cls in serving.values()]
+        identities = [descriptor_of(impl_cls).identity for impl_cls in serving.values()]
         shared = [
             name
             for name in ("technique", "kernel_name", "provider")
@@ -536,7 +594,7 @@ def _one_family_tactics(
     such as the native TRTLLM-Gen leaf next to its FlashInfer twin. A family no
     literal reaches is left out, since a tactic naming only it cannot load.
     """
-    identities = {impl_cls: impl_cls.descriptor.identity for impl_cls in impls}
+    identities = {impl_cls: descriptor_of(impl_cls).identity for impl_cls in impls}
     open_fields = [
         name
         for name in ("technique", "kernel_name", "provider", "quant")
@@ -606,6 +664,10 @@ class MoEImplRequest:
     def candidates(self) -> Tuple[MoEImplClass, ...]:
         """What resolution asks, in order: the request, then its fallback."""
         return self.impls + self.fallback
+
+    def impl_ids(self) -> list[str]:
+        """Return the registered IDs of the implementations that match a tactic."""
+        return [descriptor_of(impl_cls).impl_id for impl_cls in self.impls]
 
     def identity_quants(self) -> FrozenSet[str]:
         """The formats the candidates publish, spelled as identities spell them."""
@@ -856,6 +918,16 @@ def _reject_unsupported_activation(
     )
 
 
+def moe_reduction_group_error(moe_group_size: int, tp_size: int) -> str | None:
+    """Check that the TP reduction includes all ranks that compute expert outputs."""
+    if moe_group_size > tp_size:
+        return (
+            f"MoE spans {moe_group_size} ranks but the TP group covers only {tp_size}. "
+            "Use a mapping with all expert ranks in the same TP group."
+        )
+    return None
+
+
 def resolve_moe_impl(
     model_config: ModelConfig,
     *,
@@ -983,7 +1055,19 @@ def resolve_moe_impl(
     # Ask all candidates so the report lists alternatives.
     rejected = []
     eligible: List[MoEImplClass] = []
+    group_error = moe_reduction_group_error(
+        deployment.tp_size * deployment.ep_size * deployment.cluster_size, deployment.parallel_size
+    )
     for candidate in request.candidates:
+        if group_error is not None:
+            rejected.append(
+                MoERejection(
+                    _legacy_backend_name(candidate),
+                    MoERejectReason.TOPOLOGY_UNSUPPORTED,
+                    group_error,
+                )
+            )
+            continue
         if (
             deployment.eplb_mode == "per_layer_dynamic"
             and not candidate.capabilities.supports_per_layer_dynamic_eplb
@@ -993,6 +1077,15 @@ def resolve_moe_impl(
                     _legacy_backend_name(candidate),
                     MoERejectReason.EPLB_UNSUPPORTED,
                     f"{candidate.__name__} does not consume per-layer dynamic EPLB plans",
+                )
+            )
+            continue
+        if deployment.eplb_mode == "adaptive" and not candidate.capabilities.supports_adaptive_eplb:
+            rejected.append(
+                MoERejection(
+                    _legacy_backend_name(candidate),
+                    MoERejectReason.EPLB_UNSUPPORTED,
+                    f"{candidate.__name__} does not support adaptive EPLB",
                 )
             )
             continue
@@ -1053,6 +1146,35 @@ def resolve_moe_impl(
         env_fingerprint=deployment.env.fingerprint(),
         requested_impls=frozenset(_legacy_backend_name(impl_cls) for impl_cls in requested_impls),
     )
+
+    if winner_cls is None and deployment.eplb_mode == "adaptive":
+        # No implementation that serves this layer supports adaptive EPLB:
+        # the layer runs as plain EP outside the balancer instead, the
+        # balancer covering the other layers (``create_moe`` builds it so).
+        plain = resolve_moe_impl(
+            model_config,
+            problem=problem,
+            deployment=dataclasses.replace(
+                deployment,
+                eplb_enabled=False,
+                eplb_mode="disabled",
+                # As build_moe_deployment: 0 when the expert count is unknown, never None.
+                num_slots=problem.num_experts if problem.num_experts is not None else 0,
+            ),
+            layer_idx=layer_idx,
+            allow_degradation=allow_degradation,
+            impl_id=impl_id,
+        )
+        if plain.winner is not None:
+            reason = (
+                "no implementation that serves it supports adaptive EPLB "
+                f"({report.describe_rejections()})"
+            )
+            logger.info(
+                f"MoE layer{location} runs {plain.winner} as plain EP, outside the "
+                f"adaptive EPLB balancer: {reason}"
+            )
+            return dataclasses.replace(plain, load_balancer_off=reason)
 
     if report.degraded and not allow_degradation:
         raise UnsupportedError(

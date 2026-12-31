@@ -56,7 +56,7 @@ EXPORT_DIR = FMHA_DIR / "trtllmGen_fmha_export"
 # What the cubins are built against and the runner sets their parameters with: the kernel parameter block and its
 # host-side setup (KernelParams.h takes FmhaOptions and KernelTraits), and the device headers the generated source
 # compiles with (trtllm/). Their hash is recorded per block in META_HEADER and checked by
-# tests/unittest/_torch/attention/test_fmha_paged_context_fp8.py, so a change to any of them forces a regeneration.
+# tests/unittest/scripts/test_gen_stage_kv_cubins.py, so a change to any of them forces a regeneration.
 KERNEL_INPUT_HEADERS = (
     "KernelParams.h",
     "KernelParamsDecl.h",

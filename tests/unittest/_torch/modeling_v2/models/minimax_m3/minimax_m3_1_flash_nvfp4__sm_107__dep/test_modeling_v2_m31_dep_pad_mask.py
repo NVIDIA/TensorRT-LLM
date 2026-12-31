@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""PAD_MASK on the MiniMax-M3.1 DEP target: a generation step's padding-request rows reach the MoE backend's
-``set_pad_mask`` as a uint8 row mask, only for a launch of exactly those rows and only on layers whose backend takes
-the mask; with the MoE mask installed, the LC2 decode reads the padding requests' KV lengths as 0. CPU only."""
+"""A single forward mask controls routed rows and the LC2 KV length view."""
 
 from types import SimpleNamespace
 
@@ -18,43 +16,27 @@ try:
     )
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
-
 pytestmark = pytest.mark.cpu_only
 
 ROWS = 8
 DUMMY = 9
 
 
-class _Backend:
-    def __init__(self, decline=None):
-        self.masks = []
-        self._decline = decline
-
-    def set_pad_mask(self, mask):
-        self.masks.append(mask)
-
-    def pad_mask_decline_reason(self):
-        return self._decline
+def _layer(moe_max_num_tokens: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        block_sparse_moe=SimpleNamespace(
+            local=True, moe_max_num_tokens=moe_max_num_tokens, padding=None
+        )
+    )
 
 
-class _Experts(torch.nn.Module):
-    def __init__(self, backend):
-        super().__init__()
-        self.backend = backend
-
-    def forward(self, hidden_states, router_logits, **kwargs):
-        return hidden_states
-
-
-def _layer(backend):
-    return SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=_Experts(backend)))
-
-
-def _metadata(slots, dummy=DUMMY, num_contexts=0):
+def _metadata(slots, dummy=DUMMY, num_contexts=0, counts=None):
     spec = SimpleNamespace(
         batch_slot_ids=torch.tensor(slots), dummy_slot_row=dummy, is_ragged_verify=False
     )
-    return SimpleNamespace(num_contexts=num_contexts, num_seqs=len(slots)), spec
+    return SimpleNamespace(
+        num_contexts=num_contexts, num_seqs=len(slots), all_rank_num_tokens=counts
+    ), spec
 
 
 def test_the_mask_marks_the_padding_requests_rows():
@@ -68,37 +50,69 @@ def test_the_mask_marks_the_padding_requests_rows():
     assert state.mask is None
 
 
-@pytest.mark.parametrize("case", ["context", "uneven", "unpublished", "no_spec", "no_attn"])
-def test_no_mask_outside_a_uniform_generation_step(case):
+@pytest.mark.parametrize(
+    "case", ["context", "uneven", "empty", "unpublished", "no_spec", "no_attn"]
+)
+def test_no_mask_outside_a_uniform_generation_step(case: str) -> None:
     attn, spec = _metadata(
         [3, DUMMY, DUMMY, 1],
         dummy=0 if case == "unpublished" else DUMMY,
         num_contexts=1 if case == "context" else 0,
     )
+    # A context must disqualify the step even when the generation rows divide evenly.
+    num_tokens = (attn.num_seqs - attn.num_contexts) * ROWS
+    if case == "empty":
+        num_tokens = 0
+    elif case == "uneven":
+        num_tokens += 1
     state = pad_mask.PadMask()
     state.begin(
         None if case == "no_attn" else attn,
         None if case == "no_spec" else spec,
-        4 * ROWS + (1 if case == "uneven" else 0),
+        num_tokens,
     )
     assert state.mask is None
+    assert state.requests is None
 
 
-def test_a_launch_of_the_mask_rows_takes_it_and_others_take_none():
-    backend = _Backend()
-    layer = _layer(backend)
-    state = pad_mask.PadMask()
+@pytest.mark.parametrize("counts", [[16], [8, 16, 8, 16]])
+def test_a_launch_of_the_mask_rows_takes_it_and_others_take_none(counts):
+    layer = _layer(moe_max_num_tokens=16)
+    state = pad_mask.PadMask(rank=1)
     assert pad_mask.install([layer], state) == (1, None)
-    attn, spec = _metadata([DUMMY, 2])
+    state.lc2_layers = 1
+    attn, spec = _metadata([DUMMY, 2], counts=counts)
     state.begin(attn, spec, 2 * ROWS)
-    mask = state.mask
-    experts = layer.block_sparse_moe.experts
-    experts(torch.zeros(2 * ROWS, 4), None)
-    experts(torch.zeros(2 * ROWS + 1, 4), None)
+    assert state.lc2_seq_lens(torch.tensor([8, 300])).tolist() == [0, 300]
+    assert state.mask is not None
+    padding = layer.block_sparse_moe.padding
+    assert padding.for_rows(2 * ROWS) is state.mask
+    assert padding.for_rows(2 * ROWS + 1) is None
     state.end()
-    experts(torch.zeros(2 * ROWS, 4), None)
-    assert backend.masks[0] is mask
-    assert backend.masks[1:] == [None, None]
+    assert padding.for_rows(2 * ROWS) is None
+
+
+@pytest.mark.parametrize(
+    "num_tokens,counts",
+    [
+        pytest.param(32, [32, 32, 64, 32], id="peer-chunking"),
+        pytest.param(32, [32, 24, 32, 32], id="adp-padding"),
+        pytest.param(32, [32, 0, 32, 32], id="idle-rank"),
+        pytest.param(64, None, id="chunking-without-counts"),
+    ],
+)
+def test_partial_launch_disables_both_moe_mask_and_lc2_skip(
+    num_tokens: int, counts: list[int] | None
+) -> None:
+    state = pad_mask.PadMask(rank=1)
+    assert pad_mask.install([_layer(64), _layer(32), _layer(64)], state) == (3, None)
+    state.lc2_layers = 1
+    attn, spec = _metadata([DUMMY, *range(1, num_tokens // ROWS)], counts=counts)
+    seq_lens = torch.full((attn.num_seqs,), 8, dtype=torch.int32)
+    state.begin(attn, spec, num_tokens)
+
+    assert state.mask is None
+    assert state.lc2_seq_lens(seq_lens) is seq_lens
 
 
 def _armed(slots, lc2_layers=2):

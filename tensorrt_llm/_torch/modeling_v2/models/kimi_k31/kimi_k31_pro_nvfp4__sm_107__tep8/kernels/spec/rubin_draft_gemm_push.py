@@ -38,6 +38,7 @@ import torch as _torch
 from cutlass import Int32, Int64
 from cutlass.cute import experimental as cute_ext
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
     _AB_BUFFER_ALIGN_BYTES,
     _MAILBOX_ALIGN_BYTES,
@@ -124,6 +125,23 @@ def _lds_v4(addr, *, loc=None, ip=None):
         ip=ip,
     )
     return _unpack(res, T.i32(), Int32, 4, loc=loc, ip=ip)
+
+
+@cute.experimental.jit
+def _mbar_wait_cluster_acquire(mbar_ptr: cute.Pointer, phase: Int32):
+    """Wait for ``phase`` of this CTA's mbarrier at ``mbar_ptr``, acquiring at cluster scope.
+
+    ``cute.arch.mbarrier_wait`` acquires at CTA scope. The peers' ``st.async ...
+    mbarrier::complete_tx`` that completes this barrier releases at cluster scope, and only a
+    cluster-scope acquire orders their payload before the reads that follow the wait: a relaxed
+    cluster-scope try_wait loop and an acquire fence restricted to shared::cluster (the ISA's
+    acquire pattern for it; unlike ``.acquire.cluster`` on the wait it adds no L1 invalidate).
+    """
+    while not prims.mbarrier_try_wait_parity(
+        mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
+    ):
+        pass
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
 
 
 class SplitKArPushGemmKernel(SplitKDenseGemmKernel):
@@ -480,7 +498,8 @@ class SplitKArPushGemmKernel(SplitKDenseGemmKernel):
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         bar_reduce, self.expected_transaction_bytes
                     )
-                cute.arch.mbarrier_wait(bar_reduce, 0)
+                # The peers' st.async complete-tx releases at cluster scope.
+                _mbar_wait_cluster_acquire(bar_reduce, Int32(0))
                 for peer in cutlass.range_constexpr(self.split_k - 1):
                     for value_idx in cutlass.range_constexpr(values_per_thread):
                         rAcc[value_idx] = (

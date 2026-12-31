@@ -53,13 +53,14 @@ def remove_copy_for_mutates_args(graph: Graph):
                         kwargs[arg.name] = None
                         continue
 
-                    kwargs[arg.name] = []
+                    bases: list[Node | None] = []
+                    kwargs[arg.name] = bases
                     for index in range(length):
                         base_index = node.kwargs[
                             f"_{arg.name}_{index}_base_index"]
                         base = (None if base_index is None else
                                 all_bases[base_index])
-                        kwargs[arg.name].append(base)
+                        bases.append(base)
                         if base_index is not None:
                             tensor_list_replacements[first_mutated_output +
                                                      base_index] = (arg.name,

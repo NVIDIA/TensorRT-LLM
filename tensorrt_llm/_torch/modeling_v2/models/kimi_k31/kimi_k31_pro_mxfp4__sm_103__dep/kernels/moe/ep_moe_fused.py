@@ -70,7 +70,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe.w4a8_moe_gemm2 
     max_pair_ctas,
 )
 
-from ..comm.moe_a2a import (
+from ....kernels.comm.moe_a2a import (
     DCOUNT,
     DEPOCH,
     DFLAGS,

@@ -31,6 +31,7 @@ import torch
 from tensorrt_llm.logger import logger
 
 from ..autotuner import AutoTuner
+from ..configs.deepseek_v41 import decoder_pass_buckets
 from ..custom_ops.torch_custom_ops import MXFP8GemmRunner
 from ..modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 from ..modules.mhc.hyper_connection import HCState
@@ -45,6 +46,7 @@ from ..utils import make_weak_ref
 
 if TYPE_CHECKING:
     from ..attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from ..speculative.dspark import DSparkSpecMetadata
 
 # Token buckets of the encoder pass. A replay pads every rank to its bucket, and padding rows cost
 # MoE work or EP traffic, so a step with more padding on a rank than ENCODER_MAX_PAD runs eagerly
@@ -68,11 +70,13 @@ class PassRows:
     engram: Optional[dict] = None
     engram_events: Optional[dict] = None
     launch_engram: Optional[Callable[[int], None]] = None
+    spec_metadata: Optional["DSparkSpecMetadata"] = None
 
     def clear(self) -> None:
         """Nothing is live between replays."""
         self.rows, self.attn_metadata, self.all_rank_num_tokens = 0, None, None
         self.engram = self.engram_events = self.launch_engram = None
+        self.spec_metadata = None
 
     @contextmanager
     def live_counts(self) -> Iterator[None]:
@@ -87,15 +91,6 @@ class PassRows:
             metadata.all_rank_num_tokens = saved
 
 
-def decoder_pass_buckets(window: int, max_rows: int) -> tuple[int, ...]:
-    """Multiples of the replay window at most 1.5x apart, up to ``max_rows``."""
-    buckets, units = [], 1
-    while units * window < max_rows:
-        buckets.append(units * window)
-        units = units + 1 if units < 4 else units * 3 // 2
-    return (*buckets, max_rows)
-
-
 class PassGraphPool:
     """The CUDA graph memory pool, and the capture stream its blocks are reused on, that a model's
     pass graphs share. The passes never replay at once, and a pass copies its inputs out of the
@@ -104,6 +99,7 @@ class PassGraphPool:
     def __init__(self):
         self._handle = None
         self._holders = 0
+        self._abandoned = False
         self._stream: Optional[torch.cuda.Stream] = None
 
     def acquire(self):
@@ -111,11 +107,40 @@ class PassGraphPool:
         if not self._holders:
             # A pool whose graphs are all gone cannot be shared again.
             self._handle = torch.cuda.graph_pool_handle()
+            self._abandoned = False
         self._holders += 1
         return self._handle
 
-    def release(self) -> None:
+    def release(
+        self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
+    ) -> None:
+        """Release one pass holder and finalize NCCL window ownership on the last release.
+
+        Args:
+            release_nccl_window_owners: Release shared NCCL window ownership on
+                the final holder release unless the pool was abandoned.
+            abandon_nccl_window_owners: Mark the pool abandoned so the final
+                holder release drops ownership without collective release.
+        """
+        if abandon_nccl_window_owners:
+            self._abandoned = True
         self._holders -= 1
+        if self._holders <= 0:
+            self._holders = 0
+            pool = self._handle
+            self._handle = None
+            abandoned = self._abandoned
+            self._abandoned = False
+            if pool is not None:
+                from tensorrt_llm._torch.nccl_window_graph import (
+                    abandon_nccl_window_graph_owner,
+                    release_nccl_window_graph_owner,
+                )
+
+                if abandoned:
+                    abandon_nccl_window_graph_owner(pool)
+                elif release_nccl_window_owners:
+                    release_nccl_window_graph_owner(pool)
 
     def stream(self, device: torch.device) -> torch.cuda.Stream:
         if self._stream is None:
@@ -158,14 +183,25 @@ class _PassGraph:
         self._pool = None
         self._stream: Optional[torch.cuda.Stream] = None
 
-    def reset(self) -> None:
+    def reset(
+        self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
+    ) -> None:
+        """Reset captured graphs and release this pass's hold on the shared pool.
+
+        Args:
+            release_nccl_window_owners: Forwarded to ``PassGraphPool.release``.
+            abandon_nccl_window_owners: Forwarded to ``PassGraphPool.release``.
+        """
         for captured in self._graphs.values():
             captured.graph.reset()
         self._graphs.clear()
         self._inputs = None
         self._row_ids = self._live_rows = None
         if self._pool is not None:
-            self._pool_source.release()
+            self._pool_source.release(
+                release_nccl_window_owners=release_nccl_window_owners,
+                abandon_nccl_window_owners=abandon_nccl_window_owners,
+            )
         self._pool = None
 
     def _tuning(self) -> bool:
@@ -187,6 +223,7 @@ class _PassGraph:
         engram: Optional[dict] = None,
         engram_events: Optional[dict] = None,
         launch_engram: Optional[Callable[[int], None]] = None,
+        spec_metadata: Optional["DSparkSpecMetadata"] = None,
     ) -> HCState:
         """Copy the live inputs into the bucket's static inputs and replay its graph.
 
@@ -213,6 +250,7 @@ class _PassGraph:
         live.rows, live.attn_metadata = attn_metadata.num_tokens, attn_metadata
         live.all_rank_num_tokens = attn_metadata.all_rank_num_tokens
         live.engram, live.engram_events, live.launch_engram = engram, engram_events, launch_engram
+        live.spec_metadata = spec_metadata
         try:
             if image_mask is not None:
                 padded_mask = image_mask.new_zeros(bucket)
@@ -265,8 +303,9 @@ class _PassGraph:
                         self._graphs[bucket] = _Captured(
                             graph, make_weak_ref(output.residual), make_weak_ref(output.pre_mix)
                         )
-        except Exception:
-            self.reset()
+        except BaseException:
+            # Capture failure can be rank-local; abandon NCCL window ownership rather than collective release.
+            self.reset(release_nccl_window_owners=False, abandon_nccl_window_owners=True)
             raise
         finally:
             current.wait_stream(self._stream)
@@ -342,6 +381,7 @@ class DecoderPassGraph(_PassGraph):
         position_ids: torch.Tensor,
         input_ids: Optional[torch.Tensor],
         image_mask: Optional[torch.Tensor] = None,
+        spec_metadata: Optional["DSparkSpecMetadata"] = None,
     ) -> HCState:
         """Run the layers for the resolved ``hc_state`` at the shape of ``bucket``."""
         return self._replay(
@@ -349,6 +389,7 @@ class DecoderPassGraph(_PassGraph):
             attn_metadata,
             (hc_state.residual, hc_state.pre_mix, position_ids, input_ids),
             image_mask,
+            spec_metadata=spec_metadata,
         )
 
     def _static_inputs(self, largest, live_inputs):

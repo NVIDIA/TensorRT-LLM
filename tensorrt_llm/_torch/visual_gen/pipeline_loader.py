@@ -53,6 +53,8 @@ from .models.ltx23.checkpoint import resolve_ltx23_checkpoint
 from .pipeline_registry import PIPELINE_REGISTRY, PipelineComponent
 
 if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.sparse_attention import VideoSparseAttentionConfig
+
     from .models import BasePipeline
     from .sleep import SleepRestoreMode
 
@@ -199,6 +201,15 @@ class PipelineLoader:
                 f"Unknown pipeline_config keys for {class_name} ({checkpoint_dir}): "
                 f"{sorted(unknown)}. Valid keys: {sorted(entry.defaults)}"
             )
+        wrong_type = sorted(
+            key
+            for key, value in user_pipeline_config.items()
+            if isinstance(entry.defaults[key], bool) and not isinstance(value, bool)
+        )
+        if wrong_type:
+            raise ValueError(
+                f"pipeline_config keys for {class_name} must be true or false: {wrong_type}"
+            )
         return {**entry.defaults, **user_pipeline_config}
 
     def _setup_visual_gen_mapping(self, config: DiffusionPipelineConfig) -> None:
@@ -333,6 +344,7 @@ class PipelineLoader:
             and _sa_cfg is not None
             and getattr(_sa_cfg, "algorithm", None) == "vsa"
         ):
+            vsa_config: "VideoSparseAttentionConfig" = _sa_cfg
             if _attn_backend == "CUTEDSL":
                 kernel_path = (
                     "CuTe DSL block-sparse when supported; dense SDPA fallback otherwise"
@@ -345,7 +357,7 @@ class PipelineLoader:
                 )
             logger.info(
                 f"Attention backend: {_attn_backend} (algorithm=vsa, "
-                f"sparsity={_sa_cfg.vsa_sparsity}, fine-stage={kernel_path})"
+                f"sparsity={vsa_config.vsa_sparsity}, fine-stage={kernel_path})"
             )
         else:
             logger.info(f"Attention backend: {_attn_backend}")
@@ -423,6 +435,7 @@ class PipelineLoader:
         if hasattr(pipeline, "post_load_weights"):
             pipeline.post_load_weights()
         pipeline._setup_runtime_lora()
+        pipeline.prepare_fused_gemm_allreduce(self.device)
         pipeline.initialize_offload_pipeline()
 
         if config.torch_compile.enable:

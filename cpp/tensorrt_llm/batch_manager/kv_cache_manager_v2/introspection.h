@@ -58,6 +58,27 @@ public:
 
     static ActivePageStats activePageStats(KvCache const& kvCache);
 
+    //! Native pool backing after discard sleep, excluding metadata and Torch backups.
+    struct DiscardBackingBytes
+    {
+        size_t gpuPhysical = 0;
+        size_t hostCommitted = 0;
+        size_t hostRegistered = 0;
+    };
+
+    //! Only valid after completed discard release, when host fill workers have joined.
+    static DiscardBackingBytes discardBackingBytes(KvCacheManager& manager);
+
+    //! Return the NUMA backing configuration of a host-backed slot pool.
+    [[nodiscard]] static HostMemBackingConfig hostPoolBackingConfig(
+        KvCacheManager& manager, CacheLevel level, PoolGroupIndex pgIdx, PoolIndex poolIdx);
+
+    //! Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).
+    static size_t gpuPhysicalBytes(KvCacheManager& manager);
+
+    //! Sizes of the cache and Batch observer registries, without inspecting the registered objects.
+    static std::pair<size_t, size_t> livingCacheAndBatchCounts(KvCacheManager const& manager);
+
     // Whether the sequence's page at (ordinal, lcId) still points at a tree block;
     // nullopt when the slot is empty or holds an uncommitted page. Test hook for the
     // back-pointer invariant Block::replacePage() maintains.
@@ -151,7 +172,8 @@ public:
         std::vector<int32_t> const& entryAge, int numLayers, int entriesPerLayer, std::vector<int32_t> const& selected,
         int selectionWidth, std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits,
         int maxInFlightUnits, std::vector<int32_t> const& inactiveRows, int unitChunks = 1,
-        std::vector<int32_t> const& residentValid = {}, std::vector<int32_t> const& unitMask = {});
+        std::vector<int32_t> const& residentValid = {}, std::vector<int32_t> const& unitMask = {},
+        bool wideProbe = false);
 
     // Run the sparse unit copy over caller-supplied pools, so the address
     // arithmetic can be checked against a known byte pattern. Returns the destination pool

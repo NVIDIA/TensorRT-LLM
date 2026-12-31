@@ -3,7 +3,8 @@
 
 import copy
 import dataclasses
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence,
+                    Tuple)
 
 import numpy as np
 import torch
@@ -55,10 +56,21 @@ from tensorrt_llm.inputs import (BaseMultimodalDummyInputsBuilder,
 from tensorrt_llm.inputs.media_io import convert_image_mode
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams)
+    MultimodalItemPartition, MultimodalParams, _call_hf_processor)
+from tensorrt_llm.inputs.multimodal_data import ImageData
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+from tensorrt_llm.inputs.tokenization import _token_id_array
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from mistral_common.tokens.tokenizers.instruct import InstructTokenizerBase
+    from transformers.models.pixtral.image_processing_pixtral import \
+        PixtralImageProcessor
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessor
+
+    class _PixtralProcessor(PixtralProcessor):
+        image_processor: PixtralImageProcessor
 
 
 class MistralAttention(Attention):
@@ -252,6 +264,8 @@ class MistralModel(DecoderModel):
 @register_auto_model("MistralForCausalLM")
 class MistralForCausalLM(DecoderModelForCausalLM[MistralModel, MistralConfig]):
 
+    supports_prompt_embeds = True
+
     def __init__(
         self,
         model_config: ModelConfig[MistralConfig],
@@ -285,7 +299,8 @@ class MistralCommonImageProcessor:
 
     @property
     def image_processor(self) -> ImageEncoder:
-        image_encoder = self.tokenizer.instruct.mm_encoder
+        instruct: InstructTokenizerBase = self.tokenizer.instruct
+        image_encoder = instruct.mm_encoder
         assert isinstance(image_encoder, ImageEncoder)
         return image_encoder
 
@@ -317,18 +332,6 @@ class MistralCommonImageProcessor:
     def patch_size(self) -> int:
         return self.image_processor.mm_config.image_patch_size
 
-    def _get_num_multimodal_tokens(self, image_sizes):
-        return {
-            "num_image_tokens":
-            [self.get_num_tokens_per_image(size) for size in image_sizes]
-        }
-
-    def get_num_tokens_per_image(self, image_size):
-        h, w = image_size
-        ncols, nrows = self.image_processor._image_to_num_tokens(
-            Image.new("RGB", (w, h)))
-        return ncols * nrows + nrows
-
     @staticmethod
     def to_pil_image(image) -> Image.Image:
         """An image as the media loaders hand it over -- a PIL image, a ``(C, H, W)``
@@ -357,7 +360,10 @@ class MistralCommonImageProcessor:
 
     @staticmethod
     def pil_image_size(image: Any) -> Tuple[int, int]:
-        """The ``(width, height)`` of an image in any form ``to_pil_image`` takes."""
+        """The ``(width, height)`` of an image in any form ``to_pil_image`` takes,
+        or of one that the chat loader handed over with the digest of its bytes."""
+        if isinstance(image, ImageData):
+            image = image.image
         if isinstance(image, Image.Image):
             return image.size
         if isinstance(image, torch.Tensor) and image.ndim == 3:
@@ -412,7 +418,9 @@ class MistralCommonImageProcessor:
             content = [TextChunk(text=text), *image_chunks]
         encoded = self.tokenizer.mistral.encode_chat_completion(
             ChatCompletionRequest(messages=[UserMessage(content=content)]))
-        processed = {"input_ids": torch.tensor([encoded.tokens])}
+        processed = {
+            "input_ids": torch.tensor(_token_id_array([encoded.tokens]))
+        }
         if encoded.images:
             pixel_values, image_sizes = Mistral3VLM.batch_pixel_values([
                 torch.as_tensor(image, dtype=self.dtype).unsqueeze(0)
@@ -450,6 +458,11 @@ class MistralPixtralEncoderContract:
     when the config carries no `vision_config`.
     """
 
+    if TYPE_CHECKING:
+        config: PretrainedConfig
+        processor: _PixtralProcessor | MistralCommonImageProcessor
+        dtype: torch.dtype
+
     def _has_vision_encoder(self) -> bool:
         """Whether this checkpoint carries a Pixtral vision encoder.
 
@@ -460,16 +473,7 @@ class MistralPixtralEncoderContract:
         return getattr(self.config, "vision_config", None) is not None
 
     # ------------------------------------------------------------------
-    # Deterministic dummy sizing for KV-cache encoder profiling.
-    #
-    # These power the modality-agnostic dummy contract
-    # (``get_mm_max_tokens_per_item`` / ``get_dummy_mm_data``) and
-    # are deliberately kept separate from the hashing path: the hashing path
-    # (``get_num_tokens_per_image``) keeps using the processor's LLM-side
-    # token count (Pixtral grid + ``[IMG_BREAK]``/``[IMG_END]`` framing), while
-    # encoder profiling needs the ViT attention-sequence length (pre-merge patch
-    # count). Different units, so the dummy path uses the private ``_vit_*``
-    # helpers below.
+    # Encoder profiling sizes the ViT attention sequence in pre-merge patches.
     # ------------------------------------------------------------------
     def _vision_geometry(self) -> Tuple[int, int, int, int]:
         """``(patch_size, spatial_merge_size, num_channels, max_image_size)``,
@@ -710,7 +714,7 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_PixtralProcessor":
         return self._processor
 
     @property
@@ -730,9 +734,9 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
             do_rescale = False
 
         prompt = inputs["prompt"]
-        processed = self.processor(text=prompt,
-                                   images=images,
-                                   do_rescale=do_rescale)
+        processed = _call_hf_processor(
+            self.processor,
+            dict(text=prompt, images=images, do_rescale=do_rescale))
         input_ids = processed.pop("input_ids").tolist()[0]
         # Remaining in `processed`:
         # * "attention_mask": [B, num_input_tokens]
@@ -783,6 +787,12 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
             self.processor.image_end_token_id,
         ])
 
+    def get_mm_framing_token_ids(self):
+        # An image has no opening token: it starts at its first `[IMG]` and
+        # closes with `[IMG_END]`.
+        processor: Any = self.processor  # The class comes from the checkpoint.
+        return {"image": ([[]], [[processor.image_end_token_id]])}
+
 
 class MistralNativeInputProcessor(MistralPixtralEncoderContract,
                                   BaseMultimodalInputProcessor,
@@ -829,7 +839,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> MistralTokenizer:
         return self._tokenizer
 
     @property
@@ -837,7 +847,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> MistralCommonImageProcessor:
         return self._processor
 
     @property
@@ -894,7 +904,8 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         """No caller-side check: this processor checks the images against the prompt.
 
         Text places the images at its ``[IMG]`` markers, or after itself without
-        markers; token ids carry a whole image grid per image.
+        markers; token ids carry a whole image grid per image, or one ``[IMG]``
+        per image that expands to its grid.
         """
         return False
 
@@ -916,6 +927,23 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         if len(expected) != len(images):
             raise ValueError(
                 "Native tokenizer image grid count does not match images")
+        delimiters = (self.processor.image_break_id,
+                      self.processor.image_end_id)
+        if not any(token in delimiters for token in token_ids):
+            # Every grid ends with [IMG_END], so ids without delimiters hold one
+            # [IMG] per image, as a renderer that leaves the grids to the server
+            # writes them: each expands to its image's grid.
+            if token_ids.count(self.processor.image_token_id) != len(images):
+                raise ValueError(
+                    "Image placeholder count does not match images")
+            grids = iter(expected)
+            expanded = []
+            for token in token_ids:
+                if token == self.processor.image_token_id:
+                    expanded.extend(next(grids))
+                else:
+                    expanded.append(token)
+            return expanded, self._image_payload(processed)
         actual = [token_ids[a:b] for a, b in self._image_blocks(token_ids)]
         if actual != expected:
             raise ValueError(
@@ -948,6 +976,14 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
 # place (OPENAI content), not from text with placeholders.
 MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
     "mistral_common",
+    MultimodalPlaceholderMetadata(
+        placeholder_map={"image": "[IMG]"},
+        placeholder_placement=MultimodalPlaceholderPlacement.BEFORE_TEXT,
+        content_format=ContentFormat.OPENAI,
+    ),
+    registrant_module=__name__)
+MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
+    "mistral_large_4",
     MultimodalPlaceholderMetadata(
         placeholder_map={"image": "[IMG]"},
         placeholder_placement=MultimodalPlaceholderPlacement.BEFORE_TEXT,

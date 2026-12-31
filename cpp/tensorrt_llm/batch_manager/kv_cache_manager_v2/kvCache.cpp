@@ -28,6 +28,7 @@
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#include "kv_cache_manager_v2/utils/prefetch.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
@@ -78,6 +79,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     , mNumReusableTokensBeforeHybridPruning(
           reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeHybridPruning : 0)
     , mNumReusableTokensBeforePruning(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforePruning : 0)
+    , mNumReusableTokensBeforeAlignment(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeAlignment : 0)
     , mEnableRequestStats(enableRequestStats)
     , mNumCommittedBlocks(0)
     , mTokensPerBlock(manager.tokensPerBlock())
@@ -144,25 +146,27 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 
 KvCache::~KvCache()
 {
+    // A sleep transition may already be visiting this cache, even if another manager has poisoned KVCM2.
+    OptionalGilRelease const gilRelease;
+    auto const apiLock = mManager->lockExclusive();
     KVCM2_POISON_ON_EXCEPT(
         [this]()
         {
-            // close() takes the exclusive API lock. When Python drops the last reference nanobind
-            // runs this from tp_dealloc with the GIL held, which deadlocks against a lock holder
-            // waiting on the GIL to run a Python callback. Drop the GIL first if we happen to
-            // hold it.
-            OptionalGilRelease const gilRelease;
             // Before close(), so a Batch never holds a row pointing at a half-torn cache.
             if (mBatch != nullptr)
             {
                 mBatch->_detach(*this);
             }
             // close() records the finish event that fences the page release. With no context to
-            // push, close() fails and poisons KVCM2. It is still attempted: the poison is what
-            // keeps the manager from walking this cache's registry entry once the cache is freed.
+            // push, close() fails and poisons KVCM2.
             CudaContextScope const context(mManager->cudaContext());
             close();
         });
+    if (Poison::poisoned())
+    {
+        // close() skipped or failed its cleanup. Forget the observer without touching pages.
+        mManager->unregisterKvCache(this);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -557,12 +561,10 @@ SharedPtr<Page> KvCache::_page(BlockOrdinal ordinal, BeamIndex beamIdx, LifeCycl
 
 std::optional<int> KvCache::maxInputLength() const
 {
-    // One token, not the reservation's spare width. A sparse request contributes exactly one
-    // query token per step, because the fetch resolves one selection per request while an
-    // attention kernel indexes its selection per query token; the two agree only at one
-    // token each. Prefill and speculative decoding break that and are out of scope, so the
-    // bound is a property of the supported shape rather than of how wide a cache is.
-    return mManager->hasSparseCache() ? std::optional<int>{1} : std::nullopt;
+    // The configured bound, not the reservation's spare width. Every sparse cache is checked
+    // at configuration to hold a full selection beside the units this many tokens span, so a
+    // gap within it always finds a cell for each unit in flight, however wide a cache is.
+    return mManager->hasSparseCache() ? std::optional<int>{mManager->config().sparseMaxInFlightTokens} : std::nullopt;
 }
 
 void KvCache::activate()
@@ -571,6 +573,7 @@ void KvCache::activate()
     TLLM_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "cuda_stream must be set before activate()");
 
     mFinishEvent.reset();
+    mFinishEventStream.reset();
 
     // Residency is a property of the life cycle: every page of a sparse buffer locks at the
     // host tier, written or not, and reaches the kernels through the per-request cache.
@@ -578,18 +581,65 @@ void KvCache::activate()
     std::vector<BatchedLockTarget> targets;
     targets.reserve(activePages.size());
 
-    for (auto const& ap : activePages)
+    size_t const numActive = activePages.size();
+    auto const* const blocksData = mBlocks.raw().data();
+    auto const* const ssmData = mSsmBlocks.raw().data();
+    auto pagesRow = [&](size_t i) -> LifeCycleBlockPages const&
     {
-        BlockPage* bp = nullptr;
-        if (ap.ordinal == kBadBlockOrdinal)
+        auto const& ap = activePages[i];
+        return ap.ordinal == kBadBlockOrdinal ? ssmData[toSizeT(ap.beamIdx)]
+                                              : blocksData[toSizeT(ap.ordinal)].pages.raw().data()[toSizeT(ap.beamIdx)];
+    };
+    auto pageSlot
+        = [&](size_t i) -> BlockPage const& { return pagesRow(i).raw().data()[toSizeT(activePages[i].lcId)]; };
+    auto prefetchHolder = [&](size_t idx, bool prefetchPage)
+    {
+        if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&pageSlot(idx)))
         {
-            bp = &mSsmBlocks[ap.beamIdx][ap.lcId];
+            if (prefetchPage)
+            {
+                if (*holder)
+                {
+                    prefetchObject((*holder)->page.get(), sizeof(CommittedPage));
+                }
+            }
+            else
+            {
+                prefetchObject(holder->get());
+            }
         }
-        else
+    };
+    bool const usePrefetch = numActive > 4;
+    if (usePrefetch)
+    {
+        for (size_t k = 0; k < std::min<size_t>(numActive, 16); ++k)
         {
-            bp = &mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
+            prefetchObject(&pagesRow(k));
         }
-        auto& holder = std::get<SharedPtr<PageHolder>>(*bp);
+    }
+    for (size_t i = 0; i < numActive; ++i)
+    {
+        auto const& ap = activePages[i];
+        if (usePrefetch)
+        {
+            if (i + 16 < numActive)
+            {
+                prefetchObject(&pagesRow(i + 16));
+            }
+            if (i + 12 < numActive)
+            {
+                prefetchObject(&pageSlot(i + 12));
+            }
+            if (i + 8 < numActive)
+            {
+                prefetchHolder(i + 8, /*prefetchPage=*/false);
+            }
+            if (i + 4 < numActive)
+            {
+                prefetchHolder(i + 4, /*prefetchPage=*/true);
+            }
+        }
+        auto const& holder = std::get<SharedPtr<PageHolder>>(pageSlot(i));
         TLLM_CHECK_DEBUG(holder);
         targets.push_back({holder->page, ap.beamIdx, ap.ordinal, ap.lcId});
     }
@@ -656,7 +706,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     // Check utilization against threshold.
     auto const utilizations = mManager->storage().getUtilization(kHotLevel);
     float const utilization = utilizations.empty() ? 0.f : *std::max_element(utilizations.begin(), utilizations.end());
-    if (utilization > mManager->config().maxUtilForResume)
+    if (!mResumeAfterSleep && utilization > mManager->config().maxUtilForResume)
     {
         return false;
     }
@@ -1052,6 +1102,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     bool const firstActivation = mNeverResumed;
     mNeverResumed = false;
     mStatus = Status::ACTIVE;
+    mResumeAfterSleep = false;
     if (!firstActivation && _shouldRecordStats())
     {
         mManager->recordRequestResumed();
@@ -1063,6 +1114,10 @@ bool KvCache::prefetch(CacheLevel target)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
+    if (mStatus == Status::UNMATERIALIZED)
+    {
+        throw LogicError("Cannot prefetch while cache memory is released");
+    }
     TLLM_CHECK_DEBUG(mStatus == Status::SUSPENDED);
     auto& storageMgr = mManager->storage();
     CacheLevel const numTiers = storageMgr.numCacheLevels();
@@ -1157,6 +1212,120 @@ void KvCache::suspend()
     if (_shouldRecordStats())
     {
         mManager->recordRequestSuspended();
+    }
+}
+
+void KvCache::releaseMemory()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = mManager->lockExclusive();
+    TLLM_CHECK_WITH_INFO(mStatus == Status::SUSPENDED && numCommittedTokens() == 0,
+        "Releasing cache pages requires a suspended cache with no committed tokens");
+    stopCommitting();
+    mOptionalCandidates.clear();
+    for (auto const& ap : _activePages())
+    {
+        auto& bp = ap.ordinal == kBadBlockOrdinal ? mSsmBlocks[ap.beamIdx][ap.lcId]
+                                                  : mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
+        auto const page = blockPageGetPage(bp);
+        TLLM_CHECK_DEBUG(page && !page->isCommitted());
+        bp = UnmaterializedPage{page->cacheLevel};
+    }
+    mStatus = Status::UNMATERIALIZED;
+    TLLM_CHECK_DEBUG(_checkSanity());
+}
+
+void KvCache::materializeMemory(std::vector<KvCache*> const& caches)
+{
+    KVCM2_API_GUARD();
+    if (caches.empty())
+    {
+        return;
+    }
+    auto const apiLock = caches.front()->mManager->lockExclusive();
+    auto& storage = caches.front()->mManager->storage();
+    TypedVec<CacheLevel, TypedVec<LifeCycleId, SlotCount>> counts(
+        storage.numCacheLevels(), TypedVec<LifeCycleId, SlotCount>(storage.numLifeCycles(), 0));
+
+    struct ReleasedPage
+    {
+        KvCache* cache;
+        ActivePage descriptor;
+        BlockPage* target;
+    };
+
+    std::vector<ReleasedPage> released;
+    for (auto* cache : caches)
+    {
+        TLLM_CHECK_WITH_INFO(cache->mStatus == Status::UNMATERIALIZED, "Cache pages have not been released");
+        for (auto const& ap : cache->_activePages())
+        {
+            auto& bp = ap.ordinal == kBadBlockOrdinal ? cache->mSsmBlocks[ap.beamIdx][ap.lcId]
+                                                      : cache->mBlocks[ap.ordinal].pages[ap.beamIdx][ap.lcId];
+            ++counts[std::get<UnmaterializedPage>(bp).level][ap.lcId];
+            released.push_back({cache, ap, &bp});
+        }
+    }
+
+    struct PendingPage
+    {
+        BlockPage* target;
+        SharedPtr<PageHolder> holder;
+    };
+
+    std::vector<PendingPage> pending;
+    pending.reserve(released.size());
+    // Cold initialization borrows a hot slot, so finish it for every cache before allocating hot pages.
+    for (CacheLevel level{storage.numCacheLevels()}; level > kHotLevel;)
+    {
+        --level;
+        auto slots = storage.newSlots(level, counts[level]);
+        auto releaseSlots = FuncGuard(
+            [&]()
+            {
+                for (LifeCycleId lc{0}; lc < slots.size(); ++lc)
+                {
+                    for (auto& slot : slots[lc])
+                    {
+                        if (slot.hasValidSlot())
+                        {
+                            storage.releaseSlot(lc, level, std::move(slot));
+                        }
+                    }
+                }
+            });
+        for (auto const& entry : released)
+        {
+            if (std::get<UnmaterializedPage>(*entry.target).level != level)
+            {
+                continue;
+            }
+            auto const& ap = entry.descriptor;
+            auto& slot = slots[ap.lcId].back();
+            if (level != kHotLevel)
+            {
+                storage.initializeColdSlot(ap.lcId, level, slot);
+            }
+            auto page = makeShared<UncommittedPage>(*entry.cache, ap.ordinal, ap.lcId, level, ap.beamIdx);
+            page->setSlot(slot);
+            pending.push_back({entry.target, page->hold()});
+            slots[ap.lcId].pop_back();
+        }
+    }
+    // Publish only after allocation and eviction registration succeed. Temporary holders remove
+    // their eviction entries and release their slots on failure, leaving every placeholder intact.
+    for (auto const& entry : pending)
+    {
+        storage.scheduleForEviction(*entry.holder->page);
+    }
+    for (auto& entry : pending)
+    {
+        *entry.target = std::move(entry.holder);
+    }
+    for (auto* cache : caches)
+    {
+        cache->mStatus = Status::SUSPENDED;
+        TLLM_CHECK_DEBUG(cache->_checkSanity());
     }
 }
 
@@ -1456,32 +1625,97 @@ bool KvCache::_hasReuseSource(BlockPage const& page)
 // _clearBlocks
 // ---------------------------------------------------------------------------
 
+void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
+{
+    // Uncommitted blocks release straight back to the pool without touching the radix tree or eviction controller,
+    // so only prefetch committed blocks.
+    size_t const committedEnd = mNumCommittedBlocks > 0 ? static_cast<size_t>(mNumCommittedBlocks) : 0;
+    end = std::min(end, committedEnd);
+    if (end <= beg + 2)
+    {
+        return;
+    }
+    auto const& blocks = mBlocks.raw();
+    for (size_t i = beg; i < end; ++i)
+    {
+        prefetchObject(&blocks[i], sizeof(SeqBlock));
+        if (isExternalStorage(blocks[i].pages.raw()))
+        {
+            prefetchObject(blocks[i].pages.raw().data(), blocks[i].pages.stdSize() * sizeof(LifeCycleBlockPages));
+        }
+    }
+    for (size_t i = beg; i < end; ++i)
+    {
+        for (auto const& row : blocks[i].pages)
+        {
+            if (isExternalStorage(row.raw()))
+            {
+                prefetchObject(row.raw().data(), row.stdSize() * sizeof(BlockPage));
+            }
+        }
+    }
+    for (int stage = 0; stage < SharedPageLock::kReleasePrefetchStages; ++stage)
+    {
+        for (size_t i = beg; i < end; ++i)
+        {
+            for (auto const& row : blocks[i].pages)
+            {
+                for (auto const& bp : row)
+                {
+                    if (auto const* lock = std::get_if<SharedPageLock>(&bp))
+                    {
+                        lock->prefetchForRelease(stage);
+                    }
+                    else if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&bp))
+                    {
+                        if (stage == 0)
+                        {
+                            prefetchObject(holder->get());
+                        }
+                        else if (stage == 1 && *holder)
+                        {
+                            prefetchObject((*holder)->page.get(), sizeof(CommittedPage));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void KvCache::_clearBlocks(bool keepPageIndices)
 {
     mPendingSsmSnapshot.reset();
     mPartialCopyRetentionHolds.clear();
     mOptionalPartialCopyRetentionHolds.clear();
+    constexpr size_t kReleaseGroup = 32;
     // Drop last block first (mirrors Python: while self._blocks: self._blocks.pop()).
     while (!mBlocks.empty())
     {
-        if (keepPageIndices)
+        size_t const end = mBlocks.stdSize();
+        size_t const beg = end > kReleaseGroup ? end - kReleaseGroup : 0;
+        _prefetchBlocksForRelease(beg, end);
+        while (mBlocks.stdSize() > beg)
         {
-            // The block's own destruction order (tree block, then pages), minus the index updates.
-            auto& block = mBlocks.back();
-            block.treeBlock.reset();
-            for (auto& beamPages : block.pages)
+            if (keepPageIndices)
             {
-                for (auto& bp : beamPages)
+                // The block's own destruction order (tree block, then pages), minus the index updates.
+                auto& block = mBlocks.back();
+                block.treeBlock.reset();
+                for (auto& beamPages : block.pages)
                 {
-                    if (auto* lock = std::get_if<SharedPageLock>(&bp))
+                    for (auto& bp : beamPages)
                     {
-                        KVCM2_POISON_ON_EXCEPT([lock]() { lock->unlock(/*keepPageIndex=*/true); });
+                        if (auto* lock = std::get_if<SharedPageLock>(&bp))
+                        {
+                            KVCM2_POISON_ON_EXCEPT([lock]() { lock->unlock(/*keepPageIndex=*/true); });
+                        }
+                        bp = std::monostate{};
                     }
-                    bp = std::monostate{};
                 }
             }
+            mBlocks.pop_back();
         }
-        mBlocks.pop_back();
     }
     _freeReservedGpuSlots();
     // Clear SSM blocks.
@@ -1697,6 +1931,7 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
     int const numTokens = static_cast<int>(tokens.size());
     TLLM_CHECK_DEBUG(0 < numTokens && numTokens < mTokensPerBlock);
 
+    TLLM_CHECK_DEBUG(!mReuseStateInvalidated);
     NodeBase* prevNode = nullptr;
     RootBlock& root = mManager->radixTree().addOrGetExisting(mReuseScope);
     if (ordinal == BlockOrdinal{0})
@@ -1774,6 +2009,10 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
 {
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
+    if (mStatus == Status::UNMATERIALIZED)
+    {
+        throw LogicError("Cannot resize while cache memory is released");
+    }
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
     TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
 
@@ -1814,7 +2053,10 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 crosses = std::min(newHist, mCapacity) > mHistoryLength;
             }
         }
-        if (crosses)
+        // A row the device advances has had its units written back by each advance, with a
+        // count the host reads only afterwards. Raising the history here is the host taking
+        // that count up, and the Batch holds no record to check it against.
+        if (crosses && !mBatch->historyOnDevice(*mBatchRow))
         {
             // Not equality: a step may resize a row more than once, and a row whose growth
             // failed rolls back to a history below the one flushed for it.
@@ -2019,25 +2261,47 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             newSlots.resize(numLc);
         }
 
-        // Wait on newly allocated slots.
+        // Wait on newly allocated slots once here; excess scratch slots detached below
+        // are waited on separately so we never re-scan or re-wait new slot events.
         {
-            std::vector<CUevent> readyEvents;
+            std::vector<CUevent> newSlotEvents;
             for (auto const& lcSlots : newSlots)
+            {
                 for (auto const& slot : lcSlots)
-                    readyEvents.push_back(slot.readyEvent.handle());
-            if (!readyEvents.empty())
-                streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(readyEvents));
+                {
+                    if (CUevent const h = slot.readyEvent.handle())
+                    {
+                        newSlotEvents.push_back(h);
+                    }
+                }
+            }
+            if (!newSlotEvents.empty())
+            {
+                streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(newSlotEvents));
+            }
         }
 
         // Combine: new slots + excess scratch detached slots.
         TypedVec<LifeCycleId, std::vector<Slot>> slots(numLc);
+        std::vector<CUevent> excessScratchEvents;
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
             auto& combined = slots[lc];
             combined = std::move(newSlots[lc]);
             for (auto& lock : excessScratchSlots[lc])
-                combined.push_back(lock.detachSlot());
+            {
+                auto slot = lock.detachSlot();
+                if (CUevent const h = slot.readyEvent.handle())
+                {
+                    excessScratchEvents.push_back(h);
+                }
+                combined.push_back(std::move(slot));
+            }
             excessScratchSlots[lc].clear();
+        }
+        if (!excessScratchEvents.empty())
+        {
+            streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(excessScratchEvents));
         }
 
         // Release excess if net is negative.
@@ -2057,7 +2321,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
         }
 
         // Assert correct combined slot count.
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             for (LifeCycleId lc{0}; lc < numLc; ++lc)
             {
@@ -2076,17 +2340,6 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 slots[lc].pop_back();
                 mScratchSlots[lc].emplaceBack(std::move(slot), *this, lc, /*skipWait=*/true);
             }
-        }
-
-        // Wait for all slots that will back new pages. This includes detached excess scratch slots,
-        // which are not covered by the earlier wait on newly allocated slots.
-        {
-            std::vector<CUevent> readyEvents;
-            for (auto const& lcSlots : slots)
-                for (auto const& slot : lcSlots)
-                    readyEvents.push_back(slot.readyEvent.handle());
-            if (!readyEvents.empty())
-                streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(readyEvents));
         }
 
         // Scratch and stale blocks do not consume per-request KV pages, so exclude them from allocation stats.
@@ -2254,6 +2507,10 @@ void KvCache::setBeamWidth(BeamIndex beamWidth)
         return;
     if (mStatus == Status::CLOSED)
         throw LogicError("Cannot change beam_width after close()");
+    if (mStatus == Status::UNMATERIALIZED)
+    {
+        throw LogicError("Cannot change beam_width while cache memory is released");
+    }
     auto const apiLock = mManager->lockExclusive();
     if (mManager->enablePartialCommit())
         throw AssertionError("beam_width changes are not supported with partial commit");
@@ -2550,6 +2807,19 @@ TypedVec<LifeCycleId, KvCache::TakenPage> KvCache::_takeUncommittedPage(SeqBlock
     return result;
 }
 
+SharedPageLock KvCache::_lockCommittedPage(
+    SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc)
+{
+    CUevent const readyHandle = committed->readyEvent.handle();
+    bool const ownEvent = mFinishEvent.has_value() && readyHandle == mFinishEvent->handle();
+    bool const sameStream
+        = mCudaStream.has_value() && mFinishEventStream.has_value() && *mFinishEventStream == *mCudaStream;
+    TLLM_CHECK_DEBUG_WITH_INFO(
+        !mFinishEvent.has_value() || ownEvent, "a page committed in this scope must carry the scope's finish event");
+    bool const skipWait = (readyHandle == nullptr) || (ownEvent && sameStream);
+    return committed->lock(*this, kDefaultBeamIndex, ordinal, lc, skipWait);
+}
+
 // ---------------------------------------------------------------------------
 // _commitBlock — shared logic for committing a single block.
 // Mirrors Python's _commit_block(ordinal, is_last).
@@ -2579,6 +2849,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
         throw LogicError("Cannot commit block that is not full except last block");
 
     // Prev node lookup (root or previous committed block).
+    TLLM_CHECK_DEBUG(!mReuseStateInvalidated);
     RootBlock& root = mManager->radixTree().addOrGetExisting(mReuseScope);
     LifeCycleId numLc = mManager->storage().numLifeCycles();
 
@@ -2615,10 +2886,13 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                 continue;
             auto committed = up->convertToCommitted(newBlock, finishEvent(), numTokens);
             if (locked)
-                sb.pages[kDefaultBeamIndex][lc]
-                    = committed->lock(*this, kDefaultBeamIndex, static_cast<BlockOrdinal>(ord), lc);
+            {
+                sb.pages[kDefaultBeamIndex][lc] = _lockCommittedPage(committed, static_cast<BlockOrdinal>(ord), lc);
+            }
             else
+            {
                 sb.pages[kDefaultBeamIndex][lc] = committed->hold();
+            }
         }
         sb.treeBlock = newBlock;
         ++mNumCommittedBlocks;
@@ -2681,7 +2955,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                         {
                             newBlock->eventSink->addCacheLevelUpdated(newBlock->key, coldLevel, kHotLevel, lc);
                         }
-                        bp = BlockPage{committed->lock(*this, kDefaultBeamIndex, static_cast<BlockOrdinal>(ord), lc)};
+                        bp = BlockPage{_lockCommittedPage(committed, static_cast<BlockOrdinal>(ord), lc)};
                         continue;
                     }
                 }
@@ -2707,9 +2981,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                         {
                             newBlock->eventSink->addStoredLifeCycle(*newBlock, lc);
                         }
-                        bp = isLocked
-                            ? BlockPage{committed->lock(*this, kDefaultBeamIndex, static_cast<BlockOrdinal>(ord), lc)}
-                            : BlockPage{committed->hold()};
+                        bp = _lockCommittedPage(committed, static_cast<BlockOrdinal>(ord), lc);
                     }
                 }
                 else if (auto* holder = std::get_if<SharedPtr<PageHolder>>(&bp))
@@ -2870,8 +3142,9 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     }
 
     // Update history before mutating the committed-token state so an invalid growth leaves commit() retryable.
-    if (mCommitState != CommitState::VIRTUAL_STOP
-        && (mHistoryLength < numCommitted || (mHistoryLength == numCommitted && !mGroupHistoryLengths.empty())))
+    // Committed tokens are history under VIRTUAL_STOP as well: only the tree publication is suppressed, and the
+    // num_committed_tokens <= history_length invariant that suspend() / close() check still has to hold.
+    if (mHistoryLength < numCommitted || (mHistoryLength == numCommitted && !mGroupHistoryLengths.empty()))
     {
         if (!resize(std::nullopt, numCommitted, /*completeOptionalRecovery=*/true))
             throw OutOfPagesError("Not enough pages to advance history");
@@ -2924,6 +3197,18 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
 
     if (isEnd && mCommitState != CommitState::USER_STOP)
         stopCommitting();
+}
+
+void KvCache::markReuseStateStale()
+{
+    mReuseStateInvalidated = true;
+    if (mCommitState != CommitState::ALLOWED)
+        return;
+    mCommitState = CommitState::VIRTUAL_STOP;
+    // Same bookkeeping as the commit path's own VIRTUAL_STOP transition (_commitBlock): with commit_min_snapshot off,
+    // the out-of-window SWA pages of uncommitted blocks were held only for the commit that would publish them. No
+    // commit follows, so release them now. Unlike stopCommitting() this takes no partial-block snapshot.
+    _onStopCommitting();
 }
 
 void KvCache::stopCommitting()
@@ -3130,6 +3415,24 @@ std::optional<BlockKey> KvCache::committedPrefixKey(int numTokens) const
 {
     KVCM2_REJECT_IF_POISONED();
     auto const apiLock = mManager->lockShared();
+    return _committedPrefixKey(numTokens);
+}
+
+std::vector<std::optional<BlockKey>> KvCache::committedPrefixKeys(std::vector<int> const& tokenCounts) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    std::vector<std::optional<BlockKey>> keys;
+    keys.reserve(tokenCounts.size());
+    auto const apiLock = mManager->lockShared();
+    for (auto const numTokens : tokenCounts)
+    {
+        keys.push_back(_committedPrefixKey(numTokens));
+    }
+    return keys;
+}
+
+std::optional<BlockKey> KvCache::_committedPrefixKey(int numTokens) const
+{
     if (mStatus == Status::CLOSED || numTokens <= 0 || numTokens % mTokensPerBlock != 0
         || numTokens > numCommittedTokens())
     {
@@ -3146,6 +3449,11 @@ std::unique_ptr<PlannedDropHandle> KvCache::planCommittedBlockDrop()
     auto const apiLock = mManager->lockExclusive();
     if (mCommitState != CommitState::USER_STOP)
         throw LogicError("plan_committed_block_drop() requires stop_committing()");
+
+    // A cache surviving clearReusableBlocks() belongs to the discarded tree and must not
+    // match or drop pages published into the new tree.
+    if (mReuseStateInvalidated)
+        return nullptr;
 
     // A cache with no committed tokens has no preceding turn to drop.
     if (numCommittedTokens() == 0)
@@ -3332,7 +3640,9 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
 
     BlockOrdinal const numMatchedBlocks = matched.size();
     _resizePageIndexBuffers(numMatchedBlocks);
-    mBlocks.reserve(numMatchedBlocks);
+    BlockOrdinal const expectedBlocks{
+        mExpectedPromptLength.has_value() ? static_cast<int>(divUp(*mExpectedPromptLength, mTokensPerBlock)) : 0};
+    mBlocks.reserve(std::max(numMatchedBlocks, expectedBlocks));
 
     for (BlockOrdinal i{0}; i < numMatchedBlocks; ++i)
     {
@@ -3540,7 +3850,7 @@ SharedPtr<Block> const& KvCache::_getTreeBlock(BlockOrdinal ordinal) const
     TLLM_CHECK_DEBUG(mBlocks[ordinal].isCommitted());
     auto const& ret = mBlocks[ordinal].treeBlock;
     TLLM_CHECK_DEBUG(ret);
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
 
         auto const& beamBlock = mBlocks[ordinal].pages[kDefaultBeamIndex];
@@ -3664,6 +3974,10 @@ bool KvCache::_checkSanity() const
                 {
                     TLLM_CHECK_DEBUG(scratchRange.contains(ordinal));
                 }
+                else if (mStatus == Status::UNMATERIALIZED)
+                {
+                    TLLM_CHECK_DEBUG(std::holds_alternative<UnmaterializedPage>(bp));
+                }
                 else
                 {
                     // A prior speculative reservation can retain a normal page
@@ -3674,7 +3988,7 @@ bool KvCache::_checkSanity() const
                         && ((mStatus == Status::ACTIVE) == std::holds_alternative<SharedPageLock>(bp)));
                 }
 
-                if (!blockPageIsNull(bp))
+                if (!blockPageIsNull(bp) && mStatus != Status::UNMATERIALIZED)
                 {
                     auto page = blockPageGetPage(bp);
                     auto const* attention = std::get_if<AttnLifeCycle>(&lcs[lc]);
@@ -3699,6 +4013,11 @@ bool KvCache::_checkSanity() const
         for (BeamIndex bi{0}; bi < mBeamWidth; ++bi)
         {
             auto const& bp = mSsmBlocks[bi][lcId];
+            if (mStatus == Status::UNMATERIALIZED)
+            {
+                TLLM_CHECK_DEBUG(mNeverResumed ? blockPageIsNull(bp) : std::holds_alternative<UnmaterializedPage>(bp));
+                continue;
+            }
             if (!blockPageIsNull(bp))
             {
                 if (mNeverResumed)
@@ -3811,7 +4130,7 @@ int KvCache::updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc,
     //
     // Gated on the package's cached gDebug rather than TLLM_CHECK_DEBUG_WITH_INFO, whose
     // gate is an out-of-line call into another TU. This runs once per page per life cycle.
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         TLLM_CHECK_WITH_INFO(mBatch == nullptr || !mBatch->_publishInFlight(),
             "A publish is still reading the staged page indices of Batch row %d; call Batch::waitPublished() before "
@@ -3855,7 +4174,7 @@ Span<int const> KvCache::getBasePageIndices(LayerGroupId lgId, BeamIndex beamIdx
         },
         buf);
     // Cross-validate cached indices against freshly computed reference (mirrors Python lines ~350-354).
-    if (TLLM_UNLIKELY(gDebug) && isActive())
+    if (gDebug && isActive()) [[unlikely]]
     {
         auto ref = getAggregatedPageIndices(lgId, beamIdx);
         auto len = static_cast<size_t>(std::min(result.len, static_cast<int32_t>(ref.size())));
@@ -4119,7 +4438,7 @@ Span<int const> ScratchSlots::indices() const
             return {buf.data(), static_cast<int32_t>(mSlots.size())};
         },
         mIndices);
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         for (size_t i = 0; i < mSlots.size(); ++i)
         {

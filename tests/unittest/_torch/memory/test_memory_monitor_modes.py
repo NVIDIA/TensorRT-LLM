@@ -67,13 +67,11 @@ class TestDefaultReportsOnlyOutOfMemory:
         monkeypatch.setenv(triggers.PERIODIC_INTERVAL_VAR, "1")
         seen = []
         monkeypatch.setenv("TLLM_MEM_MONITOR_OOM_INTERVAL", "0")
-        monkeypatch.setattr(
-            triggers, "report_now", lambda tag, **kw: seen.append((tag, kw.get("force"))) or "r"
-        )
+        monkeypatch.setattr(triggers, "_save", lambda text, tag, rank: seen.append((tag, text)))
         assert triggers.install_oom_reporter(rank=0) is True
         triggers.notify_error("CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0")
-        # The full monitor is off, so the report has to be forced.
-        assert seen == [("out_of_memory", True)]
+        assert len(seen) == 1 and seen[0][0] == "out_of_memory"
+        assert "No matching fault-time memory snapshot" in seen[0][1]
 
         # No periodic thread even though an interval is set ...
         assert not any(t.name == "memory-monitor-periodic" for t in threading.enumerate())
@@ -292,6 +290,12 @@ def test_only_overriding_a_field_the_configuration_set_is_reported(monkeypatch):
     monkeypatch.setenv(mon.STACKS_ENV_VAR, "1")  # a field the configuration left unset
     resolved = settings.resolve_environment(config)
     assert resolved.mode == "full" and resolved.record_stacks
+    assert settings.oom_snapshot_enabled()
+    for raw, expected in (("off", False), ("yes", True), (" ", True)):
+        monkeypatch.setenv("TLLM_MEM_MONITOR_OOM_SNAPSHOT", raw)
+        assert settings.oom_snapshot_enabled() is expected
+    monkeypatch.delenv("TLLM_MEM_MONITOR_OOM_SNAPSHOT")
+
     assert warnings == [], "agreeing with the configuration, or filling a field it left unset"
 
     monkeypatch.setenv(mon.ENV_VAR, "0")

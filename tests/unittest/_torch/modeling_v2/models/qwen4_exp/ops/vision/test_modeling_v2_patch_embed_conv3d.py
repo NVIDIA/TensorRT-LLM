@@ -17,11 +17,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_conv3d import (  # noqa: E501
     patch_embed_conv3d as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "patch_embed_conv3d requires a CUDA device"
@@ -101,7 +103,26 @@ def _is_close(out, ref) -> bool:
     return True
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The Qwen4 vision tower's patch embedding (16-pixel patches over 2 frames into 1152, the
+#: entry's own geometry; the same at every layout, shared by the FP8 and the BF16 ModelCore).
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 every layout, vision patch embedding: {n} patches bf16",
+        spec=dict(num_patches=n, dtype=torch.bfloat16),
+    )
+    for n in (4, 16)
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     spec = cell.spec

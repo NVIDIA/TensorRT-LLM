@@ -80,9 +80,68 @@ _COLD_PAGE_FORMAT_CASES = [
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"rank0_io_gate_ms": 12}}, True),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "executor_runtime_config": {
+                        "stagger_stream_interval": True,
+                        "stage_responses": True,
+                        "rank0_io_gate_ms": 12,
+                        "packed_postproc": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"rank0_io_gate_ms": 31}}, False),
+        (generator.SERVE_SCHEMA, {"executor_runtime_config": {"packed_postproc": "on"}}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {"kv_cache_config": {"mamba_state_config": {"kda_2fp4_replay": True}}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"kv_cache_config": {"mamba_state_config": {"kda_2fp4_replai": True}}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "kv_cache_config": {
+                    "use_kv_cache_manager_v2": False,
+                    "mamba_state_config": {"kda_2fp4_replay": True},
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "kv_cache_config": {
+                    "enable_kv_pool_rebalance": True,
+                    "mamba_state_config": {"kda_2fp4_replay": True},
+                }
+            },
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "kv_cache_config": {
+                        "use_kv_cache_manager_v2": False,
+                        "mamba_state_config": {"kda_2fp4_replay": True},
+                    }
+                }
+            },
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_io_threads": -1}}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_io_threads": 257}}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_write_through": "yes"}}, False),
@@ -100,6 +159,21 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "CUTLASS"}}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": True}},
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": False}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": "yes"}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend_typo": "CUTLASS"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "not-a-backend"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"load_balancer": "eplb.yaml"}}, True),
@@ -239,6 +313,7 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"checkpoint_loader": {}}, False),
         (generator.SERVE_SCHEMA, {"tokenizer": 42}, False),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "rank_striped_read_ahead"}, True),
+        (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "model_streamer"}, True),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "unknown"}, False),
         (
             generator.SERVE_SCHEMA,
@@ -295,7 +370,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2), True),
         # model_dump() writes the float field as 4.0.
         (generator.DISAGG_SCHEMA, _turboquant_cold_pages(turboquant_bits=4.0), True),
-        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), False),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=2.5), True),
+        (generator.SERVE_SCHEMA, _turboquant_cold_pages(turboquant_bits=3.75), False),
         (
             generator.DISAGG_SCHEMA,
             _turboquant_cold_pages(turboquant_bits=3, turboquant_seed=7),
@@ -313,6 +389,70 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": None,
+                    "nixl_num_workers": None,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "cache_transceiver_config": {
+                    "nixl_progress_thread_delay_us": 0,
+                    "nixl_num_workers": 2,
+                    "enable_nixl_numa_affinity": False,
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": -1}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": 2_147_483_648}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 0}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_num_workers": 257}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "cache_transceiver_config": {
+                        "nixl_progress_thread_delay_us": 2000,
+                        "nixl_num_workers": 4,
+                        "enable_nixl_numa_affinity": True,
+                    }
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "cache_transceiver_config": {"nixl_num_workers": 0},
+                }
+            },
+            False,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"urls": ["ctx:8001"]}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"num_instnces": 1}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"router": {"type": 42}}}, False),
@@ -345,6 +485,11 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.DISAGG_SCHEMA, {"schedule_style": "invalid"}, False),
         (generator.DISAGG_SCHEMA, {"num_workers": 2, "server_keep_alive_timeout": 20}, True),
         (generator.DISAGG_SCHEMA, {"checkpoint_io_policy": "native"}, True),
+        (
+            generator.DISAGG_SCHEMA,
+            {"context_servers": {"checkpoint_io_policy": "model_streamer"}},
+            True,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"checkpoint_io_policy": "unknown"}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 2**64 - 1}}, True),
         (
@@ -365,6 +510,26 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 1, "algorithm": "synthid"}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": 7}}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": -1}}}, False),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "1, rest"}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "rest"}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "0, rest"}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "rest,rest"}},
+            False,
+        ),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"cfg_size": 1}}, True),
         (
             generator.VISUAL_GEN_SCHEMA,
@@ -391,6 +556,184 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 2}}, True),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"text_encoder_tp_size": 0}}, False),
         (generator.VISUAL_GEN_SCHEMA, {"attention_config": {"backend": "not-a-backend"}}, False),
+        # quant_attention_config: `algorithm` selects the config of that algorithm; a mapping
+        # without it is a QuantAttentionConfig and takes none of the algorithm fields.
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {"qk_dtype": "nvfp4", "v_dtype": "fp8"},
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
+                        "algorithm": "default",
+                        "qk_dtype": "mxfp8",
+                        "v_scale_granularity": "per_channel",
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"v_block_size": 0}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
+                        "algorithm": "deco_attention",
+                        "v_dtype": "nvfp4",
+                        "q_channels": 48,
+                        "k_channels": 16,
+                        "q_sample_rate": 0.01,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "deco_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {
+                        "algorithm": "vc_attention",
+                        "qk_dtype": "fp8",
+                        "repair_budget": 0.005,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "vc_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "v_block_size": 1}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "deco_attention", "qk_dtype": "fp8"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "v_dtype": "nvfp4"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "vc_attention", "repair_budget": 1.0}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"repair_budget": 0.005}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "backend": "TRTLLM",
+                    "quant_attention_config": {
+                        "algorithm": "sage_attention",
+                        "qk_dtype": "int8",
+                        "q_block_size": 1,
+                        "k_block_size": 16,
+                        "smooth_k": True,
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "sage_attention"}}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "sage_attention", "qk_dtype": "bf16"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "sage_attention", "q_block_size": 0}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {
+                        "qk_dtype": "int8",
+                        "q_block_size": 1,
+                        "k_block_size": 16,
+                    }
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"qk_dtype": "bf16", "smooth_v": True}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "mxfp8_attention"}}},
+            False,
+        ),
         (
             generator.VISUAL_GEN_SCHEMA,
             {
@@ -563,6 +906,126 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("parallel_config", "valid"),
+    [
+        ({}, True),
+        ({"ulysses_head_plan": "auto"}, False),
+        ({"ulysses_size": 2, "ulysses_head_plan": "auto"}, True),
+        ({"ulysses_size": 2, "async_ulysses": True}, True),
+        ({"async_ulysses": True}, False),
+        ({"ulysses_size": 2, "async_ulysses": True, "ulysses_head_plan": "whole"}, False),
+        ({"ulysses_size": 2, "async_ulysses": True, "ring_size": 2}, False),
+    ],
+)
+def test_visual_gen_ulysses_mode_schema_matches_runtime(
+    schemas: dict[str, dict], parallel_config: dict, valid: bool
+) -> None:
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"parallel_config": parallel_config}
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValueError):
+            VisualGenArgs.model_validate(config)
+
+
+_DECO_FIELD_CASES = [
+    ({"basis": "shared"}, True),
+    ({"basis": "separate"}, True),
+    ({"visual_weight": 0.7}, False),
+    ({"min_sample_rows": 64}, False),
+    ({"v_dtype": None}, False),
+    ({"v_dtype": "fp8"}, True),
+    ({"v_dtype": "auto"}, False),
+    ({"q_sample_rate": True}, False),
+    ({"k_channels": "16"}, False),
+    ({"q_channels": 16, "k_channels": 112}, True),
+    ({"q_channels": 40}, False),
+    ({"q_channels": None, "k_channels": 64}, True),
+    ({"qk_dtype": "mxfp8"}, True),
+    ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
+    ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
+    ({"qk_smoothing": True}, False),
+    ({"qk_smoothing": False}, False),
+    ({"basis": "unknown"}, False),
+    ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
+]
+
+
+@pytest.mark.parametrize(
+    ("attention_config", "valid", "yaml_text"),
+    [
+        (
+            {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {"algorithm": "deco_attention", **fields},
+            },
+            valid,
+            None,
+        )
+        for fields, valid in _DECO_FIELD_CASES
+    ]
+    + [
+        pytest.param(
+            {"quant_attention_config": {"q_channels": 32}},
+            False,
+            None,
+            id="channels_without_algorithm",
+        ),
+        pytest.param(
+            {"quant_attention_config": {"deco_attention": True}},
+            False,
+            None,
+            id="deco_flag_without_algorithm",
+        ),
+        # PyYAML reads an exponent without a dot as a string. safe_dump never writes such a literal.
+        pytest.param(
+            {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {
+                    "algorithm": "deco_attention",
+                    "q_sample_rate": 5e-3,
+                    "k_sample_rate": 1e-2,
+                },
+            },
+            True,
+            "attention_config:\n"
+            "  backend: CUTEDSL\n"
+            "  quant_attention_config:\n"
+            "    algorithm: deco_attention\n"
+            "    q_sample_rate: 5e-3\n"
+            "    k_sample_rate: 1e-2\n",
+            id="exponent_literals",
+        ),
+    ],
+)
+def test_visual_gen_deco_schema_matches_runtime(
+    schemas: dict[str, dict],
+    attention_config: dict,
+    valid: bool,
+    yaml_text: str | None,
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"attention_config": attention_config}
+    yaml_file = tmp_path / "config.yml"
+    yaml_file.write_text(yaml_text or yaml.safe_dump(config))
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        assert VisualGenArgs.from_yaml(yaml_file) == VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValidationError):
+            VisualGenArgs.from_yaml(yaml_file)
+        with pytest.raises(ValidationError):
+            VisualGenArgs.model_validate(config)
 
 
 @pytest.mark.parametrize(
@@ -854,6 +1317,7 @@ def test_memory_monitor_config_matches_runtime(schemas: dict[str, dict], filenam
         ({"mode": "full", "ranks": [0, 3], "periodic_report_interval_s": 30}, True),
         ({"mode": "full", "record_stacks": True, "report_dir": "/tmp/reports"}, True),
         ({"oom_report_interval_s": 0}, True),
+        ({"oom_snapshot": False}, False),
         ({"oom_report_interval_s": 7 * 24 * 3600}, True),
         ({"mode": "on"}, False),
         ({"mode": 2}, False),
@@ -1017,6 +1481,8 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
     [
         ({"num_slots": 288}, True),
         ({"mode": "standard", "num_slots": 288, "layer_updates_per_iter": 1}, True),
+        # A negative count is neither static nor online EPLB.
+        ({"num_slots": 288, "layer_updates_per_iter": -1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 4}, True),
         (
             {"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "shared_banks"},
@@ -1028,6 +1494,68 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ({"mode": "per_layer_dynamic", "num_slots": 320, "layer_updates_per_iter": 1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 9}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "private"}, False),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 1,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            False,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 16,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "auxiliary_sms": 17,
+                "helper_slot_mode": "shared_banks",
+                "planner": "halo_r",
+            },
+            False,
+        ),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "planner": "halo_q",
+                "auxiliary_sms": 9,
+            },
+            False,
+        ),
+        # HALO-R keeps per-layer helper slots resident too, which is the default.
+        ({"mode": "per_layer_dynamic", "num_slots": 320, "planner": "halo_r"}, True),
+        (
+            {
+                "mode": "per_layer_dynamic",
+                "num_slots": 320,
+                "helper_slot_mode": "per_layer_resident",
+                "planner": "halo_r",
+            },
+            True,
+        ),
+        ({"mode": "per_layer_dynamic", "num_slots": 320, "planner": "halo_m"}, False),
+        # The planner is a per-layer dynamic field; standard EPLB rejects it.
+        ({"num_slots": 320, "planner": "halo_r"}, False),
         ({"mode": "dynamic", "num_slots": 320}, False),
         ({"num_slots": 288, "warmup_placement": _WARMUP_PLACEMENT}, True),
         (
@@ -1040,16 +1568,46 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                     "min_rows": 1 << 20,
                     "min_pos": 2,
                     "planner": "cost",
+                    "cost_min_batch_size_per_rank": 512,
                     "decay": 0.5,
                     "min_round_gain": 0.5,
                     "count_every_steps": 4,
+                    "step_ema": 0.5,
+                    "drift_alpha": 0.4,
                 },
             },
             True,
         ),
         ({"num_slots": 288, "warmup_placement": {"interval_steps": 4000}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "interval_steps": 0}}, False),
+        *[
+            (
+                {
+                    "num_slots": 288,
+                    "warmup_placement": {**_WARMUP_PLACEMENT, **options},
+                },
+                valid,
+            )
+            for options, valid in [
+                ({"cost_min_batch_size_per_rank": None}, True),
+                ({"cost_min_batch_size_per_rank": 512}, False),
+                ({"planner": "lpt", "cost_min_batch_size_per_rank": 512}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": True}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": False}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": "512"}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 512.5}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": -1}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 1}, True),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 0}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 2**31 - 1}, True),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 2**31}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 10**400}, False),
+            ]
+        ],
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": -0.1}}, False),
+        ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "drift_alpha": -0.1}}, False),
         (
             {
                 "num_slots": 288,
@@ -1062,6 +1620,18 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
             {"mode": "per_layer_dynamic", "num_slots": 320, "warmup_placement": _WARMUP_PLACEMENT},
             False,
         ),
+        ({"mode": "adaptive", "num_slots": 512}, True),
+        ({"mode": "adaptive"}, False),
+        ({"mode": "adaptive", "num_slots": 512, "auxiliary_sms": 4}, False),
+        ({"mode": "adaptive", "num_slots": 0}, False),
+        # The calibration's settings are internal, not fields.
+        ({"mode": "adaptive", "num_slots": 512, "calibration_designs": 128}, False),
+        # The switches as yaml.safe_load reads them unquoted: ``balance: on``/``off`` -> True/False,
+        # ``time_model: off`` -> False; ``time_model: on`` (True) names no time model.
+        ({"mode": "adaptive", "num_slots": 512, "balance": True}, True),
+        ({"mode": "adaptive", "num_slots": 512, "balance": False}, True),
+        ({"mode": "adaptive", "num_slots": 512, "time_model": False}, True),
+        ({"mode": "adaptive", "num_slots": 512, "time_model": True}, False),
     ],
 )
 def test_load_balancer_schema_matches_runtime(
@@ -1069,14 +1639,77 @@ def test_load_balancer_schema_matches_runtime(
 ) -> None:
     from tensorrt_llm.llmapi.llm_args import MoeConfig
 
-    config = {"moe_config": {"load_balancer": load_balancer}}
-    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
-    assert (not errors) == valid, [error.message for error in errors]
+    moe = {"moe_config": {"load_balancer": load_balancer}}
+    # The serving schema, and the disaggregated one, whose server sections take the same options.
+    for schema, config in (
+        (generator.SERVE_SCHEMA, moe),
+        (generator.DISAGG_SCHEMA, {"generation_servers": moe}),
+    ):
+        errors = list(Draft202012Validator(schemas[schema]).iter_errors(config))
+        assert (not errors) == valid, (schema, [error.message for error in errors])
     if valid:
         MoeConfig(load_balancer=load_balancer)
     else:
         with pytest.raises(ValueError):
             MoeConfig(load_balancer=load_balancer)
+
+
+def test_warmup_cost_minimum_rejects_integral_float() -> None:
+    from tensorrt_llm.llmapi.llm_args import MoeWarmupPlacementConfig
+
+    # JSON Schema treats 512.0 as an integer. The runtime requires an integer input.
+    with pytest.raises(ValueError, match="cost_min_batch_size_per_rank"):
+        MoeWarmupPlacementConfig.model_validate(
+            {**_WARMUP_PLACEMENT, "planner": "cost", "cost_min_batch_size_per_rank": 512.0}
+        )
+
+
+@pytest.mark.parametrize(
+    ("moe_config", "valid"),
+    [
+        (
+            {"backend": "MEGAMOE_CUTEDSL", "load_balancer": {"mode": "adaptive", "num_slots": 512}},
+            True,
+        ),
+        ({"backend": "AUTO", "load_balancer": {"mode": "adaptive", "num_slots": 512}}, True),
+        ({"load_balancer": {"mode": "adaptive", "num_slots": 512}}, True),
+        ({"backend": "CUTLASS", "load_balancer": {"mode": "adaptive", "num_slots": 512}}, False),
+        ({"backend": "TRTLLM", "load_balancer": {"mode": "adaptive", "num_slots": 512}}, False),
+        ({"backend": "CUTLASS"}, True),
+    ],
+)
+def test_adaptive_load_balancer_backend_schema_matches_runtime(
+    schemas: dict[str, dict], moe_config: dict, valid: bool
+) -> None:
+    """An inline adaptive balancer needs MEGAMOE_CUTEDSL, or AUTO, which selects it."""
+    from tensorrt_llm.llmapi.llm_args import MoeConfig
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        errors = list(validator.iter_errors({"moe_config": moe_config}))
+        assert (not errors) == valid, (filename, [error.message for error in errors])
+    if valid:
+        MoeConfig(**moe_config)
+    else:
+        with pytest.raises(ValueError, match="MEGAMOE_CUTEDSL"):
+            MoeConfig(**moe_config)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize("planner", ["halo_q", "halo_r"])
+def test_load_balancer_schema_defaults_match_runtime(
+    schemas: dict[str, dict], filename: str, planner: str
+) -> None:
+    """An editor completes the defaults that the runtime resolves for each planner."""
+    from tensorrt_llm.llmapi.llm_args import MoePerLayerDynamicLoadBalancerConfig
+
+    definition = schemas[filename]["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__]
+    runtime = MoePerLayerDynamicLoadBalancerConfig(num_slots=320, planner=planner)
+    for field in ("auxiliary_sms", "helper_slot_mode"):
+        default = definition["properties"][field]["default"]
+        if planner == "halo_r":
+            default = definition["then"]["properties"][field]["default"]
+        assert default == getattr(runtime, field), field
 
 
 @pytest.mark.parametrize(
@@ -1090,6 +1723,33 @@ def test_load_balancer_schema_matches_runtime(
         ({"output_length_prediction": {"predictor": "ema"}}, False),
         ({"output_length_prediction": {"unknown": 1}}, False),
         ({"output_length_prediction": {}, "schedule_style": "generation_first"}, False),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "queue_order": "priority",
+                    }
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "max_queue_wait_s": 30,
+                        "queue_order": "shortest_previous_turn",
+                    }
+                },
+            },
+            False,
+        ),
     ],
 )
 def test_output_length_prediction_schema_matches_runtime(
@@ -1224,6 +1884,12 @@ _GIB = 1 << 30
             for remote, valid in (
                 ({"level": {"size": _GIB}}, True),
                 ({"donor": {"size": _GIB}}, True),
+                ({"donor": {"size": _GIB, "ranks": None}}, True),
+                ({"donor": {"size": _GIB, "ranks": [0, 2, 4, 6]}}, True),
+                ({"donor": {"size": _GIB, "ranks": []}}, False),
+                ({"donor": {"size": _GIB, "ranks": [1, 1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [-1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [True]}}, False),
                 ({}, False),
                 ({"donor": {"size": 1}}, False),
                 ({"level": {"size": 0}}, False),
@@ -1334,6 +2000,15 @@ _GIB = 1 << 30
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
             False,
         ),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 0}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 96}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": -1}, False),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": True}, False),
+        (
+            "kv_cache_config",
+            {"disagg_gen_prealloc_tokens": 96, "use_kv_cache_manager_v2": False},
+            False,
+        ),
         # BlockReuseConfig
         (
             "kv_cache_config",
@@ -1357,6 +2032,19 @@ _GIB = 1 << 30
             "attention_dp_config",
             {
                 "kv_cache_routing_conversation_affinity": True,
+                "kv_cache_routing_new_conv_placement": "least_prefill",
+                "kv_cache_routing_cached_token_weight": 0.01,
+                "kv_cache_routing_cached_token_threshold": 24576,
+            },
+            True,
+        ),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_weight": -0.1}, False),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_weight": 1.01}, False),
+        ("attention_dp_config", {"kv_cache_routing_cached_token_threshold": -1}, False),
+        (
+            "attention_dp_config",
+            {
+                "kv_cache_routing_conversation_affinity": True,
                 "kv_cache_routing_home_wait_rounds": 4,
             },
             True,
@@ -1371,7 +2059,39 @@ _GIB = 1 << 30
             },
             False,
         ),
+        ("attention_dp_config", {"enable_work_aware_routing": True}, True),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": True, "enable_kv_cache_aware_routing": False},
+            True,
+        ),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": False, "kv_cache_routing_conversation_affinity": True},
+            True,
+        ),
+        *(
+            ("attention_dp_config", {"enable_work_aware_routing": True, other: True}, False)
+            for other in (
+                "enable_kv_cache_aware_routing",
+                "kv_cache_routing_conversation_affinity",
+                "enable_kv_balanced_admission",
+            )
+        ),
         # SchedulerConfig
+        ("scheduler_config", {"context_demote_uncached_tokens": None}, True),
+        (
+            "scheduler_config",
+            {"context_demote_uncached_tokens": 0, "context_demote_max_iters": 0},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_demote_uncached_tokens": 24576, "context_demote_max_iters": 24},
+            True,
+        ),
+        ("scheduler_config", {"context_demote_uncached_tokens": -1}, False),
+        ("scheduler_config", {"context_demote_max_iters": -1}, False),
         (
             "scheduler_config",
             {"waiting_queue_policy": "priority", "waiting_queue_max_wait_s": 30},
@@ -1389,12 +2109,58 @@ _GIB = 1 << 30
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
             False,
         ),
+        ("scheduler_config", {"context_chunk_cap": None}, True),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 16384}},
+            True,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": 0,
+                }
+            },
+            True,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"max_tokens_per_request": 0}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "min_waiting_requests": -1,
+                }
+            },
+            False,
+        ),
+        (
+            "scheduler_config",
+            {"context_chunk_cap": {"min_waiting_requests": 12}},
+            False,
+        ),
+        (
+            "scheduler_config",
+            {
+                "context_chunk_cap": {
+                    "max_tokens_per_request": 16384,
+                    "unknown_field": 1,
+                }
+            },
+            False,
+        ),
     ],
 )
 def test_cross_field_rules_match_runtime(
     schemas: dict[str, dict], section: str, config: dict, valid: bool
 ) -> None:
-    """Both schemas accept the remote cache, home-wait and waiting-queue options exactly when the models do."""
+    """Both schemas accept remote cache, attention-DP routing and waiting-queue options exactly when the models do."""
     from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig, SchedulerConfig
 
     model = {
@@ -1413,6 +2179,97 @@ def test_cross_field_rules_match_runtime(
         assert validator.is_valid({section: config}) == valid, filename
         if filename == generator.DISAGG_SCHEMA:
             assert validator.is_valid({"generation_servers": {section: config}}) == valid
+
+
+@pytest.mark.parametrize(
+    "fields, valid",
+    [
+        ({"host_tier_chain": True, "exclusive_pool": True}, True),
+        ({"exclusive_pool": False}, True),
+        ({"exclusive_pool": True}, False),
+        ({"host_tier_chain": False, "exclusive_pool": True}, False),
+    ],
+)
+def test_mooncake_chain_options_need_the_chain(
+    schemas: dict[str, dict], fields: dict, valid: bool
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig
+
+    block = {"pool": "127.0.0.1:50051", "model_key": "model", **fields}
+    if valid:
+        MooncakeStoreConfig(**block)
+    else:
+        with pytest.raises(ValueError):
+            MooncakeStoreConfig(**block)
+
+    config = {"kv_connector_config": {"connector": "mooncake-store", "mooncake_store": block}}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid({"generation_servers": config}) == valid
+
+
+_DONOR_LATE_AUTO = {
+    "host_budget_per_gpu": "256GiB",
+    "store_per_gpu": "192GiB",
+    "process_peak_per_gpu": "24GiB",
+    "head_process_peak_per_gpu": "61GiB",
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "valid"),
+    [
+        ({"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO}, True),
+        ({"late_size_per_node": "64GiB"}, True),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 1]}, True),
+        ({"late_size_per_node": "auto"}, False),
+        ({"late_size_per_node": "64GiB", "late_auto": _DONOR_LATE_AUTO}, False),
+        ({"late_auto": _DONOR_LATE_AUTO}, False),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": []}, False),
+        ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 0]}, False),
+        ({"startup_size_per_node": "64GiB", "protocol": "tcp"}, False),
+        ({"startup_size_per_node": "64GiB", "master_timeout": 0.5}, True),
+        ({"startup_size_per_node": "64GiB", "master_timeout": 0}, False),
+        ({"startup_size_per_node": "64GiB", "master_timeout": -1}, False),
+        ({"startup_size_per_node": "64GiB", "local_buffer_size": 0}, False),
+        ({"startup_size_per_node": -1}, False),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": []}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": [" "]}},
+            False,
+        ),
+        (
+            {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": ["h"]}},
+            True,
+        ),
+    ],
+)
+def test_store_host_donor_rules_match_runtime(
+    schemas: dict[str, dict], config: dict, valid: bool
+) -> None:
+    """Both schemas accept a store_host_donor section exactly when the model does."""
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
+
+    if valid:
+        StoreHostDonorConfig(**config)
+    else:
+        with pytest.raises(ValueError):
+            StoreHostDonorConfig(**config)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid({"store_host_donor": config}) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid({"generation_servers": {"store_host_donor": config}}) == valid
 
 
 @pytest.mark.parametrize(
@@ -1716,10 +2573,90 @@ def test_encoder_attention_backend_schema(
     assert (not errors) == valid, [error.message for error in errors]
 
 
+@pytest.mark.parametrize(
+    ("options", "helper_slot_mode", "valid"),
+    [
+        ({"enable_attention_dp": True}, "per_layer_resident", True),
+        ({}, "per_layer_resident", True),  # --enable_attention_dp may come from the CLI.
+        ({"prefill_cuda_graph_backend": "disabled"}, "shared_banks", True),
+        ({"prefill_cuda_graph_backend": "piecewise"}, "per_layer_resident", False),
+        (
+            {
+                "prefill_cuda_graph_backend": None,
+                "torch_compile_config": {"enable_piecewise_cuda_graph": True},
+            },
+            "per_layer_resident",
+            False,
+        ),
+        # --set prefill_capture_num_tokens=[8192] may supply the bucket.
+        ({"prefill_capture_num_tokens": None}, "per_layer_resident", True),
+        ({"prefill_capture_num_tokens": [4096, 8192]}, "per_layer_resident", False),
+        ({"enable_attention_dp": False}, "per_layer_resident", False),
+        ({"enable_attention_dp": True}, "shared_banks", True),
+    ],
+)
+def test_per_layer_dynamic_eplb_prefill_schema(
+    schemas: dict[str, dict], options: dict, helper_slot_mode: str, valid: bool
+) -> None:
+    load_balancer = {
+        "mode": "per_layer_dynamic",
+        "num_slots": 320,
+        "helper_slot_mode": helper_slot_mode,
+    }
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [8192],
+        **options,
+    }
+    config = {name: value for name, value in config.items() if value is not None}
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(("planner", "valid"), [("halo_r", True), ("halo_q", False), (None, False)])
+def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planners(
+    schemas: dict[str, dict], planner: str | None, valid: bool
+) -> None:
+    """Only a planner that joins the parent MoE graph needs the 8192 bucket and attention DP."""
+    load_balancer = {"mode": "per_layer_dynamic", "num_slots": 320}
+    if planner is not None:
+        load_balancer["planner"] = planner
+    config = {
+        "moe_config": {"load_balancer": load_balancer},
+        "prefill_cuda_graph_backend": "breakable",
+        "prefill_capture_num_tokens": [4096],
+        "enable_attention_dp": False,
+    }
+    errors = list(Draft202012Validator(schemas[generator.SERVE_SCHEMA]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
 def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:
     config = {"speculative_config": {"decoding_type": "DFlash", "spec_dec_variant": value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("context_kv_only", False, True),
+        ("context_kv_only", True, True),
+        ("context_kv_only", "invalid", False),
+        ("context_kv_dtype", "auto", True),
+        ("context_kv_dtype", "fp8", False),
+    ],
+)
+def test_dspark_context_kv_schema(
+    schemas: dict[str, dict], filename: str, field: str, value: bool | str, valid: bool
+) -> None:
+    config = {"speculative_config": {"decoding_type": "DSpark", "max_draft_len": 7, field: value}}
     if filename == generator.DISAGG_SCHEMA:
         config = {"context_servers": config}
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
@@ -1957,10 +2894,91 @@ def test_minimax_m3_offload_schema_matches_validation(
 
 @pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
 @pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"max_draft_len": 3}, None),
+        ({"num_nextn_predict_layers": 3}, None),
+        ({"max_draft_len": 3, "num_nextn_predict_layers": 0}, None),
+        ({"max_draft_len": 0}, "max_draft_len must be > 0"),
+        ({"num_nextn_predict_layers": 0}, "max_draft_len must be > 0"),
+        ({"max_draft_len": 3, "use_mtp_vanilla": True}, "Sparse KV cache offload"),
+        ({"max_draft_len": 3, "draft_len_schedule": {1: 3, 2: 1}}, "Sparse KV cache offload"),
+    ],
+)
+def test_sparse_offload_linear_mtp_launch(schemas, filename, options, error):
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    launch = {
+        "sparse_attention_config": {"algorithm": "dsa", "enable_kv_cache_offload": True},
+        "speculative_config": {"decoding_type": "MTP", **options},
+    }
+    # The YAML mapping uses strings for keys in JSON Schema.
+    schema_input = json.loads(json.dumps(launch))
+    validator = Draft202012Validator(schemas[filename])
+    assert validator.is_valid(schema_input) == (error is None)
+    if filename == generator.DISAGG_SCHEMA:
+        assert validator.is_valid({"generation_servers": schema_input}) == (error is None)
+    if error is None:
+        args = TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+        assert args.speculative_config.max_draft_len == 3
+    else:
+        with pytest.raises(ValueError, match=error):
+            TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    ("factor", "draft", "valid"),
+    [(0.8, 1, True), (0.1, 6, True), (0.8, None, False), (1.0, None, True), (0.0, 1, False)],
+)
+def test_sparse_offload_fractional_factor(schemas, filename, factor, draft, valid):
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    launch = {
+        "sparse_attention_config": {
+            "algorithm": "dsa",
+            "enable_kv_cache_offload": True,
+            "kv_cache_offload_config": {"gpu_cache_factor": factor},
+        },
+    }
+    launch["speculative_config"] = (
+        {"decoding_type": "MTP", "max_draft_len": draft} if draft is not None else None
+    )
+    validator = Draft202012Validator(schemas[filename])
+    assert validator.is_valid(launch) == valid
+    if filename == generator.DISAGG_SCHEMA:
+        assert validator.is_valid({"generation_servers": launch}) == valid
+        if valid and draft is not None:
+            assert validator.is_valid(
+                {
+                    "speculative_config": launch["speculative_config"],
+                    "generation_servers": {
+                        "sparse_attention_config": launch["sparse_attention_config"]
+                    },
+                }
+            )
+    if valid:
+        TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+    else:
+        with pytest.raises(ValueError, match="gpu_cache_factor"):
+            TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
     "config_name", ["DeepSeekSparseAttentionConfig", "DeepSeekV4SparseAttentionConfig"]
 )
 @pytest.mark.parametrize("enabled", [None, False, True])
-@pytest.mark.parametrize("sizing", [{}, {"gpu_cache_factor": 3.0}, {"host_history_size": 1 << 30}])
+@pytest.mark.parametrize(
+    "sizing",
+    [
+        {},
+        {"gpu_cache_factor": None},
+        {"gpu_cache_factor": 2.0},
+        {"gpu_cache_factor": 3.0},
+        {"host_history_size": 1 << 30},
+    ],
+)
 def test_shared_sparse_offload_sizing_rule(
     schemas: dict[str, dict],
     filename: str,
@@ -1974,7 +2992,7 @@ def test_shared_sparse_offload_sizing_rule(
     values = {"kv_cache_offload_config": sizing}
     if enabled is not None:
         values["enable_kv_cache_offload"] = enabled
-    valid = not sizing or enabled is True
+    valid = sizing in ({}, {"gpu_cache_factor": None}, {"gpu_cache_factor": 2.0}) or enabled is True
     schema = {"$ref": f"#/$defs/{config_name}", "$defs": schemas[filename]["$defs"]}
     assert Draft202012Validator(schema).is_valid(values) == valid
     if valid:
@@ -2318,12 +3336,123 @@ _LB = "load_balancing"
         ("context_servers", {"type": _LB, "max_requests_per_server": None}, True),
         ("context_servers", {"type": _LB, "max_requests_per_server": 64}, False),
         ("context_servers", {"type": _LB, "max_queue_wait_s": 30}, False),
+        (
+            "context_servers",
+            {"type": "conversation", "active_kv_ttl_s": 30.5, "active_kv_inflight_weight": 0},
+            True,
+        ),
+        ("generation_servers", {"type": "Conversation", "active_kv_inflight_weight": 0}, True),
+        ("context_servers", {"active_kv_ttl_s": 10}, False),
+        ("generation_servers", {"type": "round_robin", "active_kv_ttl_s": 0}, False),
+        ("generation_servers", {"type": _LB, "active_kv_inflight_weight": 0.25}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_ttl_s": -1}, False),
+        ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
+        ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "priority"},
+            True,
+        ),
+        ("generation_servers", {"type": "round_robin", "queue_order": None}, True),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "fifo"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "SHORTEST_PREVIOUS_TURN"},
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": 30,
+                "queue_order": "Shortest_Previous_Turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": True,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "PRIORITY"}, True),
+        ("generation_servers", {"type": "round_robin", "queue_order": "priority"}, True),
+        (
+            "generation_servers",
+            {
+                "type": "round_robin",
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": 5},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ""},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ["priority"]},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "priority\n"},
+            False,
+        ),
+        ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
+        ("context_servers", {"type": _LB, "queue_order": None}, True),
+        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        # A null option is unset, also for a router that takes neither option.
+        (
+            "context_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": "conversation", "queue_order": None, "max_queue_wait_s": None},
+            True,
+        ),
     ],
 )
 def test_pooled_router_keys_match_runtime(
     schemas: dict[str, dict], section: str, router: dict, valid: bool
 ) -> None:
-    """The disagg schema accepts the pooled generation dispatch keys exactly when startup does."""
+    """The disaggregated schema and router startup accept the same router options."""
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
     from tensorrt_llm.serve.router import create_router
 
@@ -2341,15 +3470,38 @@ def test_pooled_router_keys_match_runtime(
     assert validator.is_valid({section: {"router": router}}) == valid
 
 
+@pytest.mark.parametrize("section", ["context_servers", "generation_servers"])
+def test_a_router_plugin_keeps_its_queue_options(schemas: dict[str, dict], section: str) -> None:
+    """A custom router plugin gets queue_order and a null option as written, and the schema accepts them."""
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    router = {"type": "my_pkg.mod:MyRouter", "queue_order": "fifo", "max_queue_wait_s": None}
+    config = extract_disagg_cfg(**{section: {"router": copy.deepcopy(router)}})
+    role = config.ctx_router_config if section == "context_servers" else config.gen_router_config
+    assert role.args == {"queue_order": "fifo", "max_queue_wait_s": None}
+    assert Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(
+        {section: {"router": router}}
+    )
+
+
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
 
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     maximum = (1 << DISAGG_NODE_ID_BITS) - 1
     for value in (None, 0, maximum):
         validator.validate({"node_id": value})
+        config = extract_disagg_cfg(node_id=value)
+        if value is None:
+            assert isinstance(config.node_id, int) and not isinstance(config.node_id, bool)
+            assert 0 <= config.node_id <= maximum
+        else:
+            assert config.node_id == value
     for value in (-1, maximum + 1):
         assert not validator.is_valid({"node_id": value})
+        with pytest.raises(ValueError, match="node_id must be in range"):
+            extract_disagg_cfg(node_id=value)
 
 
 @pytest.mark.parametrize(
@@ -2424,7 +3576,7 @@ def test_runtime_only_fields_are_preserved(nullable: bool, union: bool) -> None:
         hook=(annotation, Field(alias="external_hook")),
     )
     value = None if nullable else RuntimeObject()
-    assert config_model(external_hook=value).hook is value
+    assert vars(config_model(external_hook=value))["hook"] is value
     schema = generator._schema_for(config_model)
     Draft202012Validator.check_schema(schema)
     _assert_model_fields_in_schema(config_model, schema["properties"])
@@ -2483,8 +3635,10 @@ def test_nested_validation_alias(schemas: dict[str, dict]) -> None:
     ("filename", "directory", "pattern"),
     [
         (generator.SERVE_SCHEMA, "examples/configs/curated", "*.yaml"),
+        (generator.SERVE_SCHEMA, "examples/serve/checkpoint", "resident-tp1.yaml"),
         (generator.SERVE_SCHEMA, "examples/configs/database", "**/*.yaml"),
         (generator.DISAGG_SCHEMA, "examples/disaggregated", "**/disagg_config.yaml"),
+        (generator.VISUAL_GEN_SCHEMA, "examples/visual_gen/configs", "*.yaml"),
     ],
 )
 def test_existing_configs(
@@ -2696,6 +3850,14 @@ _STANDALONE_LAUNCH = {
     "tensor_parallel_size": 4,
     "enable_attention_dp": True,
 }
+_ULYSSES_STANDALONE_LAUNCH = {
+    "dwdp_config": _DENSE_ONLY,
+    "cuda_graph_config": None,
+    "tensor_parallel_size": 1,
+    "context_parallel_size": 8,
+    "cp_config": {"cp_type": "ULYSSES"},
+    "enable_attention_dp": False,
+}
 
 
 @pytest.mark.parametrize(
@@ -2720,6 +3882,84 @@ _STANDALONE_LAUNCH = {
         ({**_STANDALONE_LAUNCH, "cuda_graph_config": {}}, "cuda_graph_config=None"),
         ({**_STANDALONE_LAUNCH, "lora_config": {}}, "lora_config=None"),
         ({**_STANDALONE_LAUNCH, "pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
+        (_ULYSSES_STANDALONE_LAUNCH, None),
+        ({**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {}}, None),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
+            "enable_attention_dp=False with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
+            "tensor_parallel_size=1 with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
+            "cp_config.cp_type=ULYSSES",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
+            "cp_config.cp_type",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": True,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": False,
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DFlash",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "MTP",
+                    "num_nextn_predict_layers": 1,
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {**_STANDALONE_LAUNCH, "context_parallel_size": 0},
+            "context_parallel_size >= 1",
+        ),
     ],
 )
 def test_dwdp_launch_rules_match_runtime(
@@ -2768,3 +4008,79 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
         TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         assert Draft202012Validator(schemas[filename]).is_valid(launch), filename
+
+
+def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict]) -> None:
+    """A disagg worker inheriting top-level Ulysses CP is not rejected by the attention-DP rule."""
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    disagg_ulysses = {
+        "context_parallel_size": 8,
+        "cp_config": {"cp_type": "ULYSSES"},
+        "context_servers": {
+            "dwdp_config": _DENSE_ONLY,
+            "cuda_graph_config": None,
+            "tensor_parallel_size": 1,
+            "enable_attention_dp": False,
+        },
+    }
+    assert validator.is_valid(disagg_ulysses)
+    assert not validator.is_valid(
+        {
+            **disagg_ulysses,
+            "context_servers": {
+                **disagg_ulysses["context_servers"],
+                "context_parallel_size": 1,
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig
+
+    validator = Draft202012Validator(schemas[filename])
+    base = {"directory": "/shared/run"}
+    assert not validator.is_valid({"engram_config": base})
+    with pytest.raises(ValidationError):
+        EngramRuntimeConfig.model_validate(base)
+    for overrides, valid in [
+        ({"role": "gen_export"}, True),
+        ({}, True),
+        ({"discovery_timeout_s": 0}, True),
+        ({"role": "ctx_import"}, True),
+        ({"role": "both"}, False),
+        ({"directory": "relative"}, False),
+        ({"directory": "/shared/../run"}, False),
+        ({"directory": "/shared//run"}, False),
+        ({"directory": "/shared/$USER"}, False),
+        ({"directory": "/shared/.private/run-42/"}, True),
+        ({"discovery_timeout_s": -1}, False),
+        ({"discovery_timeout_s": float("inf")}, False),
+        ({"discovery_timeout_s": 3600}, True),
+        ({"discovery_timeout_s": 3601}, False),
+        ({"replicas": 0}, False),
+        ({"num_export_shards": 4}, True),
+        ({"export_tp": 2}, False),
+        ({"num_export_shards": False}, False),
+        ({"num_export_shards": 0}, False),
+        ({"typo": True}, False),
+    ]:
+        value = {**base, **overrides}
+        settings = {"fabric_sharing": value}
+        config = {"engram_config": settings}
+        if filename == generator.DISAGG_SCHEMA:
+            section = (
+                "generation_servers" if value.get("role") == "gen_export" else "context_servers"
+            )
+            config = {section: config}
+        assert validator.is_valid(config) == valid, value
+        if valid:
+            runtime = EngramRuntimeConfig.model_validate(settings)
+            assert runtime.fabric_sharing is not None
+            assert runtime.fabric_sharing.role == value.get("role")
+        else:
+            with pytest.raises(ValidationError):
+                EngramRuntimeConfig.model_validate(settings)

@@ -85,6 +85,50 @@ def capture_worker_process_identity(rank: int, pid: Optional[int] = None) -> Wor
     )
 
 
+def is_worker_process_monitorable(identity: WorkerProcessIdentity) -> bool:
+    """Return whether ``identity`` can be verified against local ``/proc``."""
+    local_pid_namespace = _read_pid_namespace(os.getpid())
+    return (
+        identity.hostname == socket.gethostname()
+        and identity.pid_namespace is not None
+        and local_pid_namespace is not None
+        and identity.pid_namespace == local_pid_namespace
+        and identity.start_time is not None
+    )
+
+
+def is_worker_process_deferrable(identity: WorkerProcessIdentity) -> bool:
+    """Return whether ``identity`` is eligible for local deferred SHM tracking.
+
+    Unlike ``is_worker_process_monitorable``, a transient failure to read local
+    ``/proc/self/ns/pid`` does not reject an otherwise same-host identity so
+    deferred cleanup records are retained and retried once procfs recovers.
+    """
+    if (
+        identity.hostname != socket.gethostname()
+        or identity.pid_namespace is None
+        or identity.start_time is None
+    ):
+        return False
+    local_pid_namespace = _read_pid_namespace(os.getpid())
+    if local_pid_namespace is not None and identity.pid_namespace != local_pid_namespace:
+        return False
+    return True
+
+
+def is_worker_process_dead(identity: WorkerProcessIdentity) -> bool:
+    """Return True only when ``identity`` is confirmed exited on this host."""
+    if not is_worker_process_monitorable(identity):
+        return False
+    try:
+        process_state = _read_process_state(identity.pid)
+    except (OSError, ValueError):
+        return False
+    return (
+        process_state is None or process_state[0] == "Z" or process_state[1] != identity.start_time
+    )
+
+
 class WorkerProcessMonitor:
     """Monitor locally spawned workers without relying on MPI futures.
 
@@ -98,10 +142,16 @@ class WorkerProcessMonitor:
         self._pidfd_to_identity: Dict[int, WorkerProcessIdentity] = {}
         self._procfs_identities: List[WorkerProcessIdentity] = []
         self._dead_identity: Optional[WorkerProcessIdentity] = None
+        self._dead_identities: Dict[int, WorkerProcessIdentity] = {}
         self._poller = select.poll() if hasattr(select, "poll") else None
         self._lock = threading.Lock()
         self._local_hostname = socket.gethostname()
         self._local_pid_namespace = _read_pid_namespace(os.getpid())
+
+    def _record_dead_unlocked(self, identity: WorkerProcessIdentity) -> None:
+        if self._dead_identity is None:
+            self._dead_identity = identity
+        self._dead_identities[identity.rank] = identity
 
     def register(self, identities: List[WorkerProcessIdentity]) -> None:
         """Register locally spawned worker identities for liveness checks."""
@@ -117,7 +167,7 @@ class WorkerProcessMonitor:
                     try:
                         pidfd = pidfd_open(identity.pid)
                     except ProcessLookupError:
-                        self._dead_identity = identity
+                        self._record_dead_unlocked(identity)
                         continue
                     except OSError as error:
                         logger.debug("pidfd_open(%d) failed: %s", identity.pid, error)
@@ -138,7 +188,7 @@ class WorkerProcessMonitor:
                                     or process_state[1] != identity.start_time
                                 ):
                                     os.close(pidfd)
-                                    self._dead_identity = identity
+                                    self._record_dead_unlocked(identity)
                                     continue
                         self._pidfd_to_identity[pidfd] = identity
                         self._poller.register(
@@ -149,20 +199,29 @@ class WorkerProcessMonitor:
                 if identity.start_time is not None:
                     self._procfs_identities.append(identity)
 
-    def find_dead_worker(self) -> Optional[WorkerProcessIdentity]:
-        """Return the first worker known to have exited, if any."""
+    def find_dead_worker(self, rank: Optional[int] = None) -> Optional[WorkerProcessIdentity]:
+        """Return the first worker known to have exited, or a specific dead rank."""
         with self._lock:
-            if self._dead_identity is not None:
+            if rank is None and self._dead_identity is not None:
                 return self._dead_identity
+            if rank is not None and rank in self._dead_identities:
+                return self._dead_identities[rank]
 
             if self._poller is not None:
                 for pidfd, _ in self._poller.poll(0):
                     identity = self._pidfd_to_identity.get(pidfd)
                     if identity is not None:
-                        self._dead_identity = identity
-                        return identity
+                        self._record_dead_unlocked(identity)
+                if rank is None and self._dead_identity is not None:
+                    return self._dead_identity
+                if rank is not None and rank in self._dead_identities:
+                    return self._dead_identities[rank]
 
             for identity in self._procfs_identities:
+                if identity.rank in self._dead_identities:
+                    continue
+                if rank is not None and identity.rank != rank:
+                    continue
                 try:
                     process_state = _read_process_state(identity.pid)
                 except (OSError, ValueError) as error:
@@ -175,9 +234,26 @@ class WorkerProcessMonitor:
                     or process_state[0] == "Z"
                     or process_state[1] != identity.start_time
                 ):
-                    self._dead_identity = identity
-                    return identity
+                    self._record_dead_unlocked(identity)
+                    if rank is None or identity.rank == rank:
+                        return identity
             return None
+
+    def is_monitoring_rank(self, rank: int) -> bool:
+        """Return True if ``rank`` is tracked as a dead or external process."""
+        self_pid = os.getpid()
+        with self._lock:
+            return (
+                rank in self._dead_identities
+                or any(
+                    identity.rank == rank and identity.pid != self_pid
+                    for identity in self._pidfd_to_identity.values()
+                )
+                or any(
+                    identity.rank == rank and identity.pid != self_pid
+                    for identity in self._procfs_identities
+                )
+            )
 
     def close(self) -> None:
         """Close all process handles and reset the monitor."""
@@ -198,3 +274,4 @@ class WorkerProcessMonitor:
         self._pidfd_to_identity.clear()
         self._procfs_identities.clear()
         self._dead_identity = None
+        self._dead_identities.clear()

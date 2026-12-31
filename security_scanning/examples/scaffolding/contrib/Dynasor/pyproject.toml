@@ -7,7 +7,7 @@ authors = [
 ]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "latex2sympy2 (>=1.9.1,<2.0.0)",
+    "latex2sympy2 (>=2.0.0,<3.0.0)",
     "word2number (>=1.1,<2.0)"
 ]
 

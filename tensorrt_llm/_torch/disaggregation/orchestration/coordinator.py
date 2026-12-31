@@ -11,12 +11,14 @@ reached through the ``interfaces`` Protocols.
 import os
 import time
 import traceback
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from itertools import chain
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
-from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
+from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid, logical_request_id
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     is_disagg_inflight_cancel_enabled,
+    is_gen_only_no_context_benchmark,
 )
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
@@ -26,6 +28,12 @@ from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.logger import logger
 
 from .admission import DisaggTransferAdmissionController
+from .cancellation import (
+    ReceiveCancellation,
+    has_observed_transfer_timeout,
+    retired_receive_failed,
+    transfer_failure_cause,
+)
 from .interfaces import ActiveRequestRegistry, ExecutorEffects
 
 if TYPE_CHECKING:
@@ -49,10 +57,11 @@ _RECEIVE_STATES = (
     LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
 )
 
-
-def is_gen_only_no_context_benchmark() -> bool:
-    """Whether the ``gen_only_no_context`` benchmark skips KV transfer."""
-    return os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
+_MODEL_IDLE_GEN_STATES = (
+    *_RECEIVE_STATES,
+    LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+    LlmRequestState.DISAGG_TRANS_ERROR,
+)
 
 
 def uses_async_gen_transfer() -> bool:
@@ -61,6 +70,32 @@ def uses_async_gen_transfer() -> bool:
         not is_gen_only_no_context_benchmark()
         and os.getenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP") != "1"
     )
+
+
+# A context server can also accept generation-only requests. Only dedicated
+# context workers can omit generation collectives and reject those requests.
+CTX_ONLY_SKIP_GEN_SYNC_ENV = "TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC"
+
+
+def ctx_only_skip_gen_sync_enabled(role: str | None) -> bool:
+    """All ranks of a worker must use the same role and switch value."""
+    if os.environ.get(CTX_ONLY_SKIP_GEN_SYNC_ENV, "0") != "1":
+        return False
+    if role == "context":
+        logger.info_once(
+            f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context worker. "
+            "Skipping generation collectives and rejecting generation-only requests.",
+            key="context_only_skip_gen_sync",
+        )
+        return True
+    if role is None:
+        logger.warning_once(
+            f"Ignoring {CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 because TRTLLM_DISAGG_ROLE is unset "
+            "or unrecognized. For dedicated context workers, set TRTLLM_DISAGG_ROLE=context "
+            f"and {CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 in context_servers.env_overrides.",
+            key="context_only_skip_gen_sync_unknown_role",
+        )
+    return False
 
 
 def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -> bool:
@@ -94,10 +129,15 @@ class DisaggTransferCoordinator:
     # Class-level default, so a coordinator assembled without ``__init__``
     # keeps the blocking receive fence.
     _defer_unready_gen_receives = False
+    # Class-level default: generation-receive collectives run unless explicitly skipped.
+    _skip_gen_sync = False
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
     _transfer_outcomes: Optional[list[int]] = None
+    # Run the local status sweep at least once per 128 idle steps.
+    _MAX_SKIPPED_GEN_POLLS = 127
+    _skipped_gen_polls = 0
 
     def __init__(
         self,
@@ -114,6 +154,7 @@ class DisaggTransferCoordinator:
         is_kv_manager_v2: bool = False,
         defer_unready_gen_receives: bool = False,
         enable_transfer_metrics: bool = False,
+        skip_gen_sync: bool = False,
     ) -> None:
         self._transfer_outcomes = [0, 0, 0] if enable_transfer_metrics else None
         self._settled_transfer_ids: set[int] = set()
@@ -154,11 +195,17 @@ class DisaggTransferCoordinator:
         # has not completed is published by a later poll instead of blocking
         # the executor thread on that event.
         self._defer_unready_gen_receives = defer_unready_gen_receives
+        self._skip_gen_sync = bool(skip_gen_sync)
         # Prepared generation requests awaiting publication, in admission
         # order, each with the readiness event its cache admission recorded.
         self._unpublished_gen_receives: Dict[
             int, Tuple[LlmRequest, Optional["torch.cuda.Event"]]
         ] = {}
+        # Intent contains no resources. Existing receive tables remain the sole
+        # owners while an unpublished cancellation handoff must be retried.
+        self._pending_gen_cancellation_intents: Dict[int, bool] = {}
+        self._any_rank_requested_cancel = False
+        self._peer_failed_gen_cancellations: Set[int] = set()
         self._retiring_gen_receives: Dict[int, LlmRequest] = {}
         self._gen_termination_requested: Set[int] = set()
         self._fleet_has_retiring_gen_receives = False
@@ -178,14 +225,6 @@ class DisaggTransferCoordinator:
         """Cumulative whole-request success/error/timeout counts on this rank."""
         counts = self._transfer_outcomes
         return (counts[0], counts[1], counts[2]) if counts is not None else None
-
-    @staticmethod
-    def _has_observed_transfer_timeout(request: LlmRequest) -> bool:
-        return (
-            getattr(request, "py_kv_transfer_timed_out", False) is True
-            or getattr(request, "kv_cache_transfer_timed_out", False) is True
-            or getattr(request, "py_kv_transfer_committed_cause", None) == "timeout"
-        )
 
     def _record_transfer_outcome(
         self, request: LlmRequest, outcome: str, *, backend_failure: bool = False
@@ -207,9 +246,22 @@ class DisaggTransferCoordinator:
             if getattr(request, "is_child", False) is True
             else request.py_request_id
         )
-        if self._has_observed_transfer_timeout(request):
+        if has_observed_transfer_timeout(request):
             outcome = "timeout"
+        elif (
+            outcome == "error"
+            and not backend_failure
+            and getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+            and getattr(request, "py_kv_transfer_committed_cause", None) is None
+        ):
+            # A model failure can retire a never-admitted GEN on every rank.
+            # Neither retirement nor the later error sweep proves a transfer failed.
+            return
         elif rid in canceled_ids and outcome == "error" and not backend_failure:
+            if retired_receive_failed(request):
+                # This retired peer cancellation stays uncharged after the
+                # executor consumes the client abort and delivers the error.
+                self._settled_transfer_ids.add(transfer_id)
             return
         self._settled_transfer_ids.add(transfer_id)
         counts[("success", "error", "timeout").index(outcome)] += 1
@@ -316,18 +368,34 @@ class DisaggTransferCoordinator:
         self._transceiver.prepare_context_requests(gen_first_ctx_requests)
 
     @nvtx_range("poll_gen_transfers")
-    def poll_gen_transfers(self) -> None:
+    def poll_gen_transfers(self, batch_full: Optional[Callable[[], bool]] = None) -> None:
         """Poll receive-side transfers and their timeouts; rank-synchronized."""
         if getattr(self._transceiver, "can_admit_ctx_requests", True) is False:
             # Continue the existing send outcome exchange after the last failed
             # request retires, so recovery can reopen context admission while idle.
             self.reap_context_sends(0)
+        if self._skip_gen_sync:
+            self._check_no_gen_receives()
+            return
         if not uses_async_gen_transfer():
             if self._transceiver.reap_sync_receives():
                 self._check_transfer_errors("generation requests")
             return
+        self._progress_gen_cancellation_intents()
         if self._defer_unready_gen_receives:
             self._publish_ready_gen_receives()
+        # A full batch can still need admission, cancellation or recovery collectives.
+        # Only defer a poll after the transceiver has established group-wide idleness.
+        if (
+            batch_full is not None
+            and not self._enable_attention_dp
+            and self._skipped_gen_polls < self._MAX_SKIPPED_GEN_POLLS
+            and self._transceiver.gen_poll_idle() is True
+            and batch_full()
+        ):
+            self._skipped_gen_polls += 1
+            return
+        self._skipped_gen_polls = 0
         # Gen-transfer status performs cross-rank consensus internally. Enter
         # it symmetrically; ranks with no ready local future contribute an
         # empty ready set.
@@ -355,17 +423,26 @@ class DisaggTransferCoordinator:
         for request in list(self._registry.active_requests()):
             if not request.is_generation_only_request or self._vote_id(request) in canceled_ids:
                 continue
-            if request.is_disagg_generation_transmission_in_progress:
+            if request.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                continue
+            group_failed = (
+                getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
+                and self.supports_group_receive_cancellation
+            )
+            if not group_failed and request.is_disagg_generation_transmission_in_progress:
                 self._flag_transfer_timeout(request, "generation", timeout_ms)
             if (
-                not request.py_kv_transfer_timed_out
-                or request.state == LlmRequestState.DISAGG_TRANS_ERROR
+                not group_failed
+                and not request.py_kv_transfer_timed_out
+                and request.py_request_id not in self._peer_failed_gen_cancellations
             ):
                 continue
             request_id = request.py_request_id
-            if poll_index < self._legacy_retire_retry.get(request_id, 0):
+            # A retired group outcome is already shared by every rank; do
+            # not delay its error delivery with rank-local legacy retry pacing.
+            if not group_failed and poll_index < self._legacy_retire_retry.get(request_id, 0):
                 continue
-            if self.request_cancellation(request):
+            if self.request_cancellation(request, failed=True):
                 # The cancel contract proves no transfer still owns these KV
                 # pages. Clear the in-progress state before the error handler
                 # checks ownership, so it can terminate instead of parking.
@@ -441,6 +518,14 @@ class DisaggTransferCoordinator:
                     )
             request.py_kv_transfer_timed_out = True
             self._record_transfer_outcome(request, "timeout")
+            if (
+                request.is_generation_only_request
+                and self.supports_group_receive_cancellation
+                and self._transceiver.supports_idle_request_cancellation(request) is True
+            ):
+                # Preserve the recorded outcome before the next receive poll
+                # can expose a late completion to first-token close-out.
+                self._pending_gen_cancellation_intents[request.py_request_id] = True
 
     @nvtx_range("check_transfer_timeouts")
     def check_transfer_timeouts(self, only_with_context_sends: bool = False) -> None:
@@ -583,6 +668,18 @@ class DisaggTransferCoordinator:
             common_ids.intersection_update(peer_ids)
         return [request for request in requests if request.py_request_id in common_ids]
 
+    @property
+    def skips_gen_sync(self) -> bool:
+        """Whether this worker rejects generation-only requests before scheduling."""
+        return self._skip_gen_sync
+
+    def _check_gen_admission(self, admitted: list[LlmRequest]) -> None:
+        if self._skip_gen_sync and admitted:
+            raise RuntimeError(
+                f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server "
+                f"with generation-init requests {[req.py_request_id for req in admitted]}"
+            )
+
     @nvtx_range("align_gen_admission_across_cp")
     def align_gen_admission_across_cp(self, admitted: List[LlmRequest]) -> List[LlmRequest]:
         """Align GEN admission over CP and, without attention DP, TP as well.
@@ -592,6 +689,9 @@ class DisaggTransferCoordinator:
         Cancellation or unequal KV capacity can leave local candidates different.
         Deferred V2 candidates return their speculative KV allocation.
         """
+        if self._skip_gen_sync:
+            self._check_gen_admission(admitted)
+            return admitted
         aligned = self._align_gen_requests(admitted)
         reason = (
             "tp_reconciliation"
@@ -601,6 +701,19 @@ class DisaggTransferCoordinator:
         self.revert_deferred_gen_init(admitted, aligned, reason=reason)
         return aligned
 
+    def _check_no_gen_receives(self) -> None:
+        """Fail closed if a context-only server skipping gen consensus has a receive."""
+        if self._unpublished_gen_receives:
+            raise RuntimeError(
+                f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server with "
+                f"{len(self._unpublished_gen_receives)} unpublished generation receive(s)"
+            )
+        if self._transceiver.has_pending_gen_receives():
+            raise RuntimeError(
+                f"{CTX_ONLY_SKIP_GEN_SYNC_ENV}=1 on a context-only server with "
+                "pending generation receives"
+            )
+
     @property
     def requires_gen_cancellation_consensus(self) -> bool:
         """Whether legacy async GEN cancellation must retire a replicated batch together.
@@ -609,7 +722,8 @@ class DisaggTransferCoordinator:
         shells); they never run a replicated batch, so no consensus is required.
         """
         return (
-            not self._enable_attention_dp
+            not self._skip_gen_sync
+            and not self._enable_attention_dp
             and self._dist is not None
             and self._dist.pp_size == 1
             and self._dist.world_size > 1
@@ -661,7 +775,7 @@ class DisaggTransferCoordinator:
         for request in ready if self._transfer_outcomes is not None else ():
             if not request.is_generation_only_request:
                 continue
-            timed_out = self._has_observed_transfer_timeout(request)
+            timed_out = has_observed_transfer_timeout(request)
             failed = getattr(request, "py_kv_transfer_committed_cause", None) == "error"
             if not (timed_out or failed):
                 continue
@@ -670,11 +784,27 @@ class DisaggTransferCoordinator:
             causes[client] = (seen_timed_out or timed_out, seen_failed or failed)
         payload = (list(cancel_ids), gen_active, list(gen_ready), active_clients, causes)
         gather = self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
-        peers = gather(payload, small_payload=True)
+        group_cancel = self.supports_group_receive_cancellation
+        peer_retiring = False
+        if group_cancel:
+            # A fatal failure can retain a replica without any client abort.
+            # Tell every rank to poll, without manufacturing a cancellation ID.
+            votes = gather(
+                (payload, self._transceiver.has_pending_gen_cancellation_vote()), small_payload=True
+            )
+            peers = [vote for vote, _ in votes]
+            peer_retiring = any(retiring for _, retiring in votes)
+        else:
+            peers = gather(payload, small_payload=True)
         all_cancel_ids = set().union(*(set(peer[0]) for peer in peers))
+        self._any_rank_requested_cancel = bool(all_cancel_ids)
         requests = {
             rid: client for _, active_ids, _, _, _ in peers for rid, client in active_ids.items()
         }
+        if group_cancel and (peer_retiring or not all_cancel_ids.isdisjoint(requests.values())):
+            # One rank may see the abort first. All peers must re-enter the
+            # receive vote, even if they previously agreed to skip idle polls.
+            self._transceiver.wake_gen_cancellation_poll()
         all_active_clients = set(requests.values()) | set().union(*(set(peer[3]) for peer in peers))
         complete = {
             client
@@ -710,6 +840,18 @@ class DisaggTransferCoordinator:
         propagated = set(cancel_ids) | (all_cancel_ids & set(requests.values()))
         return aligned, propagated, complete
 
+    @property
+    def needs_post_poll_gen_cancellation(self) -> bool:
+        """Decide whether the executor must apply outcomes after the receive poll.
+
+        Returns:
+            True for group-capable receives with no replicated vote, or when
+            this iteration's first vote saw a cancel ID on any participant.
+        """
+        return self.supports_group_receive_cancellation and (
+            not self.requires_gen_cancellation_consensus or self._any_rank_requested_cancel
+        )
+
     def _transfer_window_is_active(self) -> bool:
         """Whether the executor-level transfer window bounds admission."""
         controller = self._admission_controller
@@ -736,6 +878,7 @@ class DisaggTransferCoordinator:
         """
         if not admitted:
             return
+        self._check_gen_admission(admitted)
         if defer and self._is_kv_manager_v2 and uses_async_gen_transfer():
             self._effects.prepare_gen_resources(admitted)
             self._emit_admission_diagnostics(admitted)
@@ -767,7 +910,7 @@ class DisaggTransferCoordinator:
             # prepared request is left in DISAGG_GENERATION_INIT.
             for req in admitted:
                 self._transceiver.request_and_receive_sync(req)
-            self._align_sync_receive_failures_across_cp(admitted)
+            self._align_sync_receive_failures(admitted)
             for req in admitted:
                 if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE:
                     self._record_transfer_outcome(req, "success")
@@ -852,25 +995,13 @@ class DisaggTransferCoordinator:
         self._stamp_gen_transfer_start(admitted)
         self.reap_gen_receives(0)
 
-    def _align_sync_receive_failures_across_cp(self, admitted: List[LlmRequest]) -> None:
-        """Fail on this CP rank every request whose blocking receive failed on any CP rank.
+    def _align_sync_receive_failures(self, admitted: List[LlmRequest]) -> None:
+        """Share blocking receive failures across the ranks of a CP generation batch.
 
-        This is a CP collective. A blocking receive settles each request on its
-        own rank, with no cross-rank consensus like the one ``reap_gen_receives``
-        runs on the asynchronous path. If one CP rank fails a request and its
-        peer receives it, the peer decodes it alone and the helix all-to-all sees
-        different batches. TP ranks are not aligned here: without attention DP a
-        request can still fail on one TP rank and survive on another, as it can
-        without CP.
-
-        Every CP rank reaches the gather with the same ``admitted`` requests: the
-        pp=1 loops align them with ``align_gen_admission_across_cp``, and the PP
-        loop broadcasts CP rank 0's schedule to its peers. The exception is the PP
-        loop under attention DP with tp_size > 1, where each first-stage rank
-        schedules on its own (``PyExecutor._pp_schedule_and_propagate``), so the
-        gather is skipped there. KvCacheTransceiverV2 and KVCacheManagerV2 reject
-        that layout under helix. The C++ transceiver with KV cache manager V1
-        accepts it, so there a sync failure can still split the CP ranks.
+        Without attention DP, every TP and CP rank must agree before decode.
+        Attention DP groups schedule independently, so each group gathers only across CP.
+        Skip the gather if independent first-stage schedulers can admit different requests
+        across CP ranks in the pipeline loop.
         """
         if self._dist.cp_size == 1 or (
             self._enable_attention_dp and self._dist.tp_size > 1 and self._dist.pp_size > 1
@@ -888,7 +1019,12 @@ class DisaggTransferCoordinator:
                 or getattr(req, "kv_cache_transfer_timed_out", False) is True
             )
         ]
-        outcomes = self._dist.cp_allgather((local_failed_ids, local_timeouts), small_payload=True)
+        gather = (
+            self._dist.tp_cp_allgather
+            if not self._enable_attention_dp and self._dist.tp_size > 1
+            else self._dist.cp_allgather
+        )
+        outcomes = gather((local_failed_ids, local_timeouts), small_payload=True)
         failed_ids = {rid for peer_failed, _ in outcomes for rid in peer_failed}
         timed_out_ids = {rid for _, peer_timed_out in outcomes for rid in peer_timed_out}
         for req in admitted:
@@ -901,7 +1037,7 @@ class DisaggTransferCoordinator:
         ]
         if failed_on_a_peer_only:
             logger.warning(
-                "Failing generation requests whose KV receive failed on a peer CP rank: "
+                "Failing generation requests whose KV receive failed on a peer rank: "
                 f"{[req.py_request_id for req in failed_on_a_peer_only]}"
             )
         for req in failed_on_a_peer_only:
@@ -928,6 +1064,8 @@ class DisaggTransferCoordinator:
         """
         published = []
         for request_id, (req, ready) in list(self._unpublished_gen_receives.items()):
+            if request_id in self._pending_gen_cancellation_intents:
+                continue
             if req.state not in (
                 LlmRequestState.DISAGG_GENERATION_INIT,
                 LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
@@ -1155,10 +1293,19 @@ class DisaggTransferCoordinator:
         cancelled_ids = set(getattr(ctx_status, "cancelled_request_ids", ()))
         backend_failed_ids = set(getattr(ctx_status, "backend_failed_request_ids", ()))
         completed_req_ids = succeeded_ids | failed_req_ids | cancelled_ids
-        failed_req_ids -= self._context_cancellation_drains
-
         requests_in_transfer = self._transfers.requests_in_transfer()
-        untracked_cancelled = cancelled_ids - requests_in_transfer.keys()
+        # A direct request can carry disagg_request_id=0 while the queue
+        # assigns a nonzero executor ID. Resolve the status to its local
+        # claim without changing the ID published to the generation peer.
+        missing = completed_req_ids - requests_in_transfer.keys()
+        aliases = {}
+        if missing:
+            for local_id, req in requests_in_transfer.items():
+                if req.is_context_only_request and local_id not in self._released_ctx_send_ids:
+                    status_id = self._transceiver.status_request_id(req)
+                    if status_id in missing:
+                        aliases[status_id] = local_id
+        untracked_cancelled = cancelled_ids.intersection(missing) - aliases.keys()
         if self._transfer_outcomes is not None and untracked_cancelled:
             # A send cancelled before the transfer manager holds its request,
             # for example by the generation peer, may never reach a local
@@ -1166,25 +1313,26 @@ class DisaggTransferCoordinator:
             for request in self._registry.active_requests():
                 if get_unique_rid(request) in untracked_cancelled:
                     self.record_cancelled_transfer_outcome(request)
-        for request_id in completed_req_ids:
+        for status_id in completed_req_ids:
+            request_id = aliases.get(status_id, status_id)
             if request_id not in requests_in_transfer:
-                if request_id in failed_req_ids and request_id not in cancelled_ids:
-                    self._pending_ctx_transfer_failures.add(request_id)
-                elif request_id not in cancelled_ids:
-                    logger.warning(f"Request {request_id} not found in transfer manager")
+                if status_id in failed_req_ids and status_id not in cancelled_ids:
+                    self._pending_ctx_transfer_failures.add(status_id)
+                elif status_id not in cancelled_ids:
+                    logger.warning(f"Request {status_id} not found in transfer manager")
                 continue
             request = requests_in_transfer[request_id]
-            if self._has_observed_transfer_timeout(request):
+            if has_observed_transfer_timeout(request):
                 self._record_transfer_outcome(request, "timeout")
-            elif request_id in backend_failed_ids:
+            elif status_id in backend_failed_ids:
                 self._record_transfer_outcome(request, "error", backend_failure=True)
-            if request_id in cancelled_ids and not request.py_kv_transfer_timed_out:
+            if status_id in cancelled_ids and not request.py_kv_transfer_timed_out:
                 # Preserve the terminal cancellation across the later error
                 # sweep, which also visits owned sends retired as errors.
                 if self._transfer_outcomes is not None:
-                    self._settled_transfer_ids.add(request_id)
+                    self._settled_transfer_ids.add(status_id)
                 request.py_kv_transfer_start_time = None
-            if request_id in failed_req_ids:
+            if status_id in failed_req_ids and request_id not in self._context_cancellation_drains:
                 self._record_transfer_outcome(
                     request,
                     "error",
@@ -1193,7 +1341,7 @@ class DisaggTransferCoordinator:
                 )
                 # Past the context phase: writing the error state here is safe.
                 request.state = LlmRequestState.DISAGG_TRANS_ERROR
-            elif request_id in succeeded_ids:
+            elif status_id in succeeded_ids:
                 self._record_transfer_outcome(request, "success")
             self._released_ctx_send_ids.add(request_id)
             self.release_transfer(request)
@@ -1207,7 +1355,6 @@ class DisaggTransferCoordinator:
                 not request.py_kv_transfer_timed_out
                 # A KV connector save can hold a request without a context send.
                 or getattr(request, "is_context_only_request", True) is False
-                or request_id in completed_req_ids
                 or request_id in self._timed_out_ctx_cancelled_ids
                 # Only the send's own claim is released here; another owner
                 # releases its claim when its work completes.
@@ -1236,6 +1383,7 @@ class DisaggTransferCoordinator:
     @nvtx_range("reap_gen_receives")
     def reap_gen_receives(self, at_least: int = 0) -> None:
         """Poll receive-side transfers; rank-synchronized inside the transceiver."""
+        self._progress_gen_cancellation_intents()
         gen_status = self._transceiver.check_gen_transfer_status(at_least)
         backend_failed_ids = set(getattr(gen_status, "backend_failed_request_ids", ()))
         if self._transfer_outcomes is not None and self._started_gen_receives:
@@ -1247,18 +1395,25 @@ class DisaggTransferCoordinator:
                 rid = get_unique_rid(req)
                 if rid in self._settled_transfer_ids:
                     continue
-                if self._has_observed_transfer_timeout(req):
+                if has_observed_transfer_timeout(req):
                     self._record_transfer_outcome(req, "timeout")
                 elif rid in failed_ids or getattr(req, "kv_cache_transfer_failed", False) is True:
-                    self._record_transfer_outcome(req, "error", backend_failure=True)
+                    backend_failure = (
+                        rid in backend_failed_ids
+                        or getattr(req, "kv_cache_transfer_failed", False) is True
+                        or getattr(req, "py_kv_receive_cancel_outcome", None)
+                        is not ReceiveCancellation.FAILED
+                    )
+                    self._record_transfer_outcome(req, "error", backend_failure=backend_failure)
                 elif rid in completed_ids or (
                     not benchmark and req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
                 ):
                     self._record_transfer_outcome(req, "success")
+        self._progress_gen_cancellation_intents()
         if gen_status.cancelled_requests:
             user_canceled_ids = set(self._registry.canceled_request_ids())
             for req in gen_status.cancelled_requests:
-                if self._has_observed_transfer_timeout(req):
+                if has_observed_transfer_timeout(req):
                     self._record_transfer_outcome(req, "timeout")
                 elif get_unique_rid(req) in backend_failed_ids:
                     self._record_transfer_outcome(req, "error", backend_failure=True)
@@ -1273,6 +1428,53 @@ class DisaggTransferCoordinator:
         if not self.inflight_cancel_active():
             self._check_transfer_errors("generation requests")
 
+    def _progress_gen_cancellation_intents(self) -> None:
+        """Close local admission for peer intent without treating absence as safety.
+
+        The shared receive poll only carries facts. The coordinator still owns
+        unpublished fences and hands each one to the normal cancellation owner.
+        No collective or resource owner is introduced here.
+        """
+        wire_intents = (
+            self._transceiver.take_receive_cancellation_intents()
+            if self.supports_group_receive_cancellation
+            else {}
+        )
+        if not wire_intents and not self._pending_gen_cancellation_intents:
+            return
+        candidates = {req.py_request_id: req for req in self._registry.active_requests()}
+        candidates.update((req.py_request_id, req) for req in self._deferred_gen_receives)
+        candidates.update((rid, req) for rid, (req, _) in self._unpublished_gen_receives.items())
+        candidates.update(self._retiring_gen_receives)
+        # One wire ID can name several sampling candidates. Hand off every
+        # local admission, including candidates that have not published KV.
+        for request_id, request in candidates.items():
+            if not request.is_generation_only_request or request.py_disaggregated_params is None:
+                continue
+            rid = request.py_disaggregated_params.disagg_request_id
+            if type(rid) is not int or rid < 0 or rid not in wire_intents:
+                continue
+            if request.py_kv_receive_cancel_outcome is not None or (
+                request.state not in _MODEL_IDLE_GEN_STATES
+                and request_id not in self._retiring_gen_receives
+                and request_id not in self._unpublished_gen_receives
+            ):
+                continue
+            failed = wire_intents[rid]
+            self._pending_gen_cancellation_intents[request_id] = (
+                self._pending_gen_cancellation_intents.get(request_id, False) or failed
+            )
+            if failed:
+                # A peer's prior failure does not start or reset this rank's
+                # transfer clock. The normal error retirement path retries it.
+                self._peer_failed_gen_cancellations.add(request_id)
+        for request_id, failed in list(self._pending_gen_cancellation_intents.items()):
+            request = candidates.get(request_id)
+            if request is None:
+                self._pending_gen_cancellation_intents.pop(request_id, None)
+                continue
+            self.request_cancellation(request, failed=failed)
+
     def release_transfer(self, request: LlmRequest) -> None:
         """Release one transfer claim and terminate once the last owner releases.
 
@@ -1280,8 +1482,10 @@ class DisaggTransferCoordinator:
         request; ``AsyncTransferManager`` counts them. A request that is still
         active gets its response created here (the transfer completed before
         the response pass could run) and staged for the rank-synchronized
-        flush. An active failed request stays on the synchronized error path;
-        a departed request is reclaimed when its final owner releases it.
+        flush. Staging the response retires the logical request while any
+        remaining transfer claims keep its resources alive. An active failed
+        request stays on the synchronized error path; a departed request is
+        reclaimed when its final owner releases it.
         """
         if request.py_request_id in self._context_cancellation_drains:
             # The logical response is owned by the executor, or was already
@@ -1301,7 +1505,7 @@ class DisaggTransferCoordinator:
             # (required by C++ createResult).
             response = prepare_response(request, publish_metadata=True)
             released = self._transfers.end_transfer(request)
-            if released:
+            if response or released:
                 self._registry.remove(request)
             if response:
                 self._effects.stage_transfer_response(
@@ -1379,42 +1583,126 @@ class DisaggTransferCoordinator:
         """Whether cancelled receives still retain resources on this rank."""
         return bool(self._retiring_gen_receives)
 
-    def cancel_gen_logically(self, request: LlmRequest) -> bool:
+    @property
+    def supports_group_receive_cancellation(self) -> bool:
+        """Whether receive progress agrees logical outcomes across owned participants."""
+        return self._transceiver.supports_group_receive_cancellation() is True
+
+    def _take_deferred_admission_for_cancel(self, request: LlmRequest) -> None:
+        """Transfer a prepared candidate's fence without leaving a second publication path."""
+        if not self._deferred_gen_receives or not self.supports_group_receive_cancellation:
+            return
+        if self._transceiver.supports_idle_request_cancellation(request) is not True:
+            return
+        for index, candidate in enumerate(self._deferred_gen_receives):
+            if candidate is request:
+                rid = request.py_request_id
+                if rid not in self._unpublished_gen_receives:
+                    self._unpublished_gen_receives[rid] = (
+                        request,
+                        self._take_receive_fences([request]).get(rid),
+                    )
+                del self._deferred_gen_receives[index]
+                return
+
+    def cancel_gen_logically(
+        self, request: LlmRequest, *, prior_failure: bool = False
+    ) -> ReceiveCancellation:
         """Detach a qualified model-idle GEN result from physical retirement.
 
         Args:
             request: Generation request selected at an executor cancellation boundary.
+            prior_failure: An executor-held error that must win over cancellation.
 
         Returns:
-            Whether the executor may report cancellation. Retained destinations
-            must still pass defer_gen_termination before resource release.
+            The logical disposition. CANCELLED permits a cancellation response;
+            retained destinations still pass defer_gen_termination before release.
         """
-        if not request.is_generation_only_request or request.state not in (
-            LlmRequestState.DISAGG_GENERATION_INIT,
-            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
-            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
-            LlmRequestState.DISAGG_TRANS_ERROR,
-        ):
-            return False
-        cancel = getattr(self._transceiver, "cancel_gen_logically", None)
-        if not callable(cancel):
-            return False
+        if not request.is_generation_only_request or request.state not in _MODEL_IDLE_GEN_STATES:
+            return ReceiveCancellation.NOT_HANDLED
+        self._take_deferred_admission_for_cancel(request)
         pending = self._unpublished_gen_receives.get(request.py_request_id)
+        prior_failure = prior_failure or request.py_kv_transfer_timed_out
+        if (
+            pending is not None
+            and self._transceiver.supports_idle_request_cancellation(request) is True
+        ):
+            self._pending_gen_cancellation_intents[request.py_request_id] = (
+                self._pending_gen_cancellation_intents.get(request.py_request_id, False)
+                or prior_failure
+                or request.state == LlmRequestState.DISAGG_TRANS_ERROR
+            )
         try:
-            if cancel(request, pending[1] if pending else None) is not True:
-                return False
+            outcome = self._transceiver.cancel_gen_logically(
+                request,
+                pending[1] if pending else None,
+                prior_failure=prior_failure or request.state == LlmRequestState.DISAGG_TRANS_ERROR,
+            )
         except RuntimeError as error:
             logger.error(
                 f"Logical GEN cancellation failed for request {request.py_request_id}; "
-                f"falling back to transfer cancellation: {error}\n{traceback.format_exc()}"
+                f"retaining resources and retrying: {error}\n{traceback.format_exc()}"
             )
-            return False
+            return ReceiveCancellation.PENDING
+        if outcome is ReceiveCancellation.NOT_HANDLED:
+            return outcome
         # The transceiver now owns any unpublished fence. Remove the only
         # publication path before the executor makes the result terminal.
         self._unpublished_gen_receives.pop(request.py_request_id, None)
+        self._pending_gen_cancellation_intents.pop(request.py_request_id, None)
+        if outcome is not ReceiveCancellation.CANCELLED:
+            # PENDING waits for agreement; FAILED keeps the normal error path.
+            # Neither permits cancellation to replace the request's outcome.
+            return outcome
+        # The committed outcome is the same on every rank this pass, so the
+        # GUARANTEED_NO_EVICT ledger can drop the bound here in step.
+        release_bound = getattr(self._kv_cache_manager, "release_cancelled_completion_bound", None)
+        if release_bound is not None:
+            release_bound(request)
         if not self.request_cancellation(request):
             self._retiring_gen_receives[request.py_request_id] = request
-        return True
+        return outcome
+
+    def retain_fatal_gen_receive(self, request: LlmRequest) -> None:
+        """Keep a model-idle GEN destination rooted after fatal error delivery."""
+        if not (
+            getattr(request, "is_generation_only_request", False)
+            and request.state in _MODEL_IDLE_GEN_STATES
+            and self._transceiver.supports_idle_request_cancellation(request) is True
+        ):
+            return
+        request_id = request.py_request_id
+        if not uses_async_gen_transfer():
+            # The no-context benchmark never publishes a receive or drives a
+            # receive vote. Do not create one solely because its model failed.
+            if (
+                request_id in self._unpublished_gen_receives
+                or self._transceiver.has_inflight_transfer(request)
+            ):
+                self._retiring_gen_receives[request_id] = request
+            return
+        if not self.supports_group_receive_cancellation:
+            # The FP4 bridge latches the local outcome before a published writer
+            # or CUDA fence necessarily settles. Do not notify or vote on a
+            # rank-local ADP fatal; its existing crash containment owns shutdown.
+            if (
+                request.py_kv_receive_cancel_disposition is not None
+                and self._transceiver.has_inflight_transfer(request)
+            ):
+                self._retiring_gen_receives[request_id] = request
+            return
+        if (
+            request.state == LlmRequestState.DISAGG_GENERATION_INIT
+            and request_id not in self._unpublished_gen_receives
+        ):
+            # A deferred admission may still have its CUDA fence in the cache manager.
+            ready = self._take_receive_fences([request]).get(request_id)
+            if ready is not None:
+                self._unpublished_gen_receives[request_id] = (request, ready)
+        # A locally empty replica still owes a vote until all accessors on its
+        # peers settle. A refused fence handoff needs the same retry owner.
+        if not self.request_cancellation(request, failed=True):
+            self._retiring_gen_receives[request_id] = request
 
     def defer_gen_termination(self, request: LlmRequest) -> bool:
         """Retain a cancelled destination after its terminal response is published.
@@ -1448,32 +1736,71 @@ class DisaggTransferCoordinator:
         outcome that an earlier poll or cancellation vote already counted from
         being counted again.
         """
-        if self._has_observed_transfer_timeout(request):
-            self._record_transfer_outcome(request, "timeout")
-        elif getattr(request, "py_kv_transfer_committed_cause", None) == "error":
-            self._record_transfer_outcome(request, "error", backend_failure=True)
+        cause = transfer_failure_cause(request, include_native_error=False)
+        if cause is not None:
+            self._record_transfer_outcome(request, cause, backend_failure=cause == "error")
 
-    def request_cancellation(self, request: LlmRequest) -> bool:
+    def request_cancellation(self, request: LlmRequest, *, failed: bool = False) -> bool:
         """Cancel transfers, retaining unpublished fences and resources until safe.
 
         Transfer a qualified unpublished CUDA fence to the transceiver before
         cancelling. False retains ownership for later progress; True permits
         retirement. An earlier failure remains the request's logical outcome.
+
+        Args:
+            request: The exact request whose transfer admission must close.
+            failed: Whether the executor already holds an earlier failure.
+
+        Returns:
+            Whether physical retirement permits ordinary request termination.
         """
+        failed = failed or request.py_kv_transfer_timed_out
         try:
+            self._take_deferred_admission_for_cancel(request)
             pending = self._unpublished_gen_receives.get(request.py_request_id)
+            if self._transceiver.supports_no_context_gen_cancellation(request) is True:
+                # A no-context request never publishes a receive. Do not
+                # infer safety from INIT alone: an admission or native owner
+                # must not lose its destination as a result of cancellation.
+                if pending is not None and pending[1] is not None and not pending[1].query():
+                    return False
+                if self._is_kv_manager_v2 and not self._kv_cache_manager.disagg_receive_ready_done(
+                    request
+                ):
+                    return False
+                if not self._transceiver.cancel_request(request):
+                    return False
+                self._unpublished_gen_receives.pop(request.py_request_id, None)
+                self._pending_gen_cancellation_intents.pop(request.py_request_id, None)
+                return True
             if (
                 pending is not None
-                and pending[1] is not None
                 and self._transceiver.supports_idle_request_cancellation(request) is True
             ):
-                cancel = getattr(self._transceiver, "cancel_gen_logically", None)
-                if callable(cancel) and cancel(request, pending[1]) is True:
+                self._pending_gen_cancellation_intents[request.py_request_id] = (
+                    self._pending_gen_cancellation_intents.get(request.py_request_id, False)
+                    or failed
+                    or request.state == LlmRequestState.DISAGG_TRANS_ERROR
+                )
+            if request.is_generation_only_request and (
+                self.supports_group_receive_cancellation
+                or (
+                    pending is not None
+                    and self._transceiver.supports_idle_request_cancellation(request) is True
+                )
+            ):
+                outcome = self._transceiver.cancel_gen_logically(
+                    request,
+                    pending[1] if pending else None,
+                    prior_failure=failed or request.state == LlmRequestState.DISAGG_TRANS_ERROR,
+                )
+                if outcome is not ReceiveCancellation.NOT_HANDLED:
                     # A parked failure still owns its result. Transfer only the
                     # unpublished fence so cancellation closes admission and
                     # starts bounded retirement without replacing that result.
                     self._unpublished_gen_receives.pop(request.py_request_id, None)
-                elif not pending[1].query():
+                    self._pending_gen_cancellation_intents.pop(request.py_request_id, None)
+                elif pending is not None and pending[1] is not None and not pending[1].query():
                     return False
         except RuntimeError as error:
             logger.error(
@@ -1482,13 +1809,21 @@ class DisaggTransferCoordinator:
             )
             return False
         try:
-            return self._transceiver.cancel_request(request)
+            retired = self._transceiver.cancel_request(request)
         except Exception as error:
             logger.error(
                 f"KV transfer cancellation failed for request "
                 f"{request.py_request_id}; will retry: {error}"
             )
             return False
+
+        if retired and self._transfer_outcomes is not None and retired_receive_failed(request):
+            self._record_transfer_outcome(
+                request,
+                "error",
+                backend_failure=getattr(request, "py_kv_transfer_committed_cause", None) == "error",
+            )
+        return retired
 
     def fail_timed_out(self, requests: List[LlmRequest]) -> None:
         """Fail generation requests whose transfer timed out.
@@ -1567,11 +1902,7 @@ class DisaggTransferCoordinator:
         loop-head all-gather and, on a positive vote, runs
         ``handle_errors_synced`` itself on every rank.
         """
-        pending_ids = self.take_pending_context_failures()
-        if pending_ids:
-            for req in self._registry.active_requests():
-                if get_unique_rid(req) in pending_ids:
-                    req.state = LlmRequestState.DISAGG_TRANS_ERROR
+        self._mark_pending_context_failures()
         local_error_requests = [
             req
             for req in self._registry.active_requests()
@@ -1592,6 +1923,31 @@ class DisaggTransferCoordinator:
         self._pending_ctx_transfer_failures = set()
         return pending
 
+    def _mark_pending_context_failures(self) -> List[LlmRequest]:
+        """Mark active requests whose pipelined context send failed as ``DISAGG_TRANS_ERROR``."""
+        pending_ids = self.take_pending_context_failures()
+        if not pending_ids:
+            return []
+        pending_requests = [
+            req for req in self._registry.active_requests() if get_unique_rid(req) in pending_ids
+        ]
+        for request in pending_requests:
+            request.state = LlmRequestState.DISAGG_TRANS_ERROR
+        return pending_requests
+
+    def apply_pending_context_failures(self) -> None:
+        """Fail active requests whose pipelined context send failed before response publication.
+
+        Under multi-rank attention DP, leaves pending failures for ``handle_errors_synced``
+        so the TP group votes on them together.
+        """
+        if not self._pending_ctx_transfer_failures:
+            return
+        if self._enable_attention_dp and self._dist.world_size != 1:
+            return
+        if self._mark_pending_context_failures():
+            self._check_transfer_errors("context requests")
+
     def forget_request(self, request: LlmRequest) -> None:
         """Drop request bookkeeping; retain shared outcome latches until the last alias is freed."""
         request_id = request.py_request_id
@@ -1602,7 +1958,9 @@ class DisaggTransferCoordinator:
                 not has_candidates
                 or not any(
                     req.py_request_id != request_id and get_unique_rid(req) == transfer_id
-                    for req in self._registry.active_requests()
+                    for req in chain(
+                        self._registry.active_requests(), self._retiring_gen_receives.values()
+                    )
                 )
             ):
                 self._settled_transfer_ids.discard(transfer_id)
@@ -1612,6 +1970,8 @@ class DisaggTransferCoordinator:
         self._legacy_retire_retry.pop(request_id, None)
         self._context_cancellation_drains.discard(request_id)
         self._unpublished_gen_receives.pop(request_id, None)
+        self._pending_gen_cancellation_intents.pop(request_id, None)
+        self._peer_failed_gen_cancellations.discard(request_id)
         self._started_gen_receives.pop(request_id, None)
 
     @nvtx_range("cancel_timed_out_gen_transfers")
@@ -1670,7 +2030,7 @@ class DisaggTransferCoordinator:
             request.py_kv_transfer_timed_out = True
             if request_id in self._timed_out_gen_cancelled_ids:
                 continue
-            if self.request_cancellation(request):
+            if self.request_cancellation(request, failed=True):
                 self._timed_out_gen_cancelled_ids.add(request_id)
                 logger.warning(
                     f"Cancelled timed-out generation KV transfer for request "
@@ -1744,7 +2104,7 @@ class DisaggTransferCoordinator:
 
     @staticmethod
     def _vote_id(request: LlmRequest) -> int:
-        return request.parent_request_id if request.is_child else request.py_request_id
+        return logical_request_id(request)
 
     # -- loop tail -----------------------------------------------------------
 
@@ -1765,6 +2125,11 @@ class DisaggTransferCoordinator:
             or any(
                 req.is_disagg_generation_init_state
                 or req.is_disagg_generation_transmission_in_progress
+                or (
+                    req.state == LlmRequestState.DISAGG_TRANS_ERROR
+                    and req.is_generation_only_request
+                    and self._transceiver.has_inflight_transfer(req)
+                )
                 for req in self._registry.active_requests()
             )
         )
@@ -1799,7 +2164,10 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return fitting_gen_init, False
 
     def revert_deferred_gen_init(
-        self, candidates: List[LlmRequest], admitted: List[LlmRequest]
+        self,
+        candidates: List[LlmRequest],
+        admitted: List[LlmRequest],
+        reason: str = "pp_reconciliation",
     ) -> None:
         return None
 
@@ -1835,7 +2203,7 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def prepare_context_schedulable(self, new_requests: List[LlmRequest]) -> None:
         return None
 
-    def poll_gen_transfers(self) -> None:
+    def poll_gen_transfers(self, batch_full: Optional[Callable[[], bool]] = None) -> None:
         return None
 
     def poll_progress_when_idle(self, batch_is_empty: bool = False) -> None:
@@ -1873,13 +2241,22 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def inflight_cancel_active(self) -> bool:
         return False
 
-    def cancel_gen_logically(self, request: LlmRequest) -> bool:
+    @property
+    def supports_group_receive_cancellation(self) -> bool:
         return False
+
+    def cancel_gen_logically(
+        self, request: LlmRequest, *, prior_failure: bool = False
+    ) -> ReceiveCancellation:
+        return ReceiveCancellation.NOT_HANDLED
+
+    def retain_fatal_gen_receive(self, request: LlmRequest) -> None:
+        return None
 
     def defer_gen_termination(self, request: LlmRequest) -> bool:
         return False
 
-    def request_cancellation(self, request: LlmRequest) -> bool:
+    def request_cancellation(self, request: LlmRequest, *, failed: bool = False) -> bool:
         return True
 
     def fail_timed_out(self, requests: List[LlmRequest]) -> None:
@@ -1900,6 +2277,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def take_pending_context_failures(self) -> Set[int]:
         return set()
+
+    def apply_pending_context_failures(self) -> None:
+        return None
 
     def forget_request(self, request: LlmRequest) -> None:
         return None

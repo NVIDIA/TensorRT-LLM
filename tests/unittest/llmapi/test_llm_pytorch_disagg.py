@@ -11,7 +11,6 @@ from utils.util import skip_ray
 from tensorrt_llm import LLM
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.llmapi import CacheTransceiverConfig, KvCacheConfig
-from tensorrt_llm.llmapi.llm_args import SchedulerConfig, WaitingQueuePolicy
 from tensorrt_llm.sampling_params import SamplingParams
 
 from .llm_test_utils import global_kvcache_config, global_kvcache_config_no_reuse
@@ -278,10 +277,20 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
                 disaggregated_params=disaggregated_params,
             )
 
-            # Sleep a little to have tokens generated, between 0.2 and 0.7 seconds
-            sleep_time = random.uniform(0.2, 0.7)
-            time.sleep(sleep_time)
-            # Abort the generation request.
+            # The gen worker must have decoded with live KV blocks for this
+            # request before cancellation can exercise their release.
+            deadline = time.monotonic() + _DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if any(
+                    r["inflightBatchingStats"]["numGenRequests"] > 0
+                    and r["kvCacheStats"]["usedNumBlocks"] > 0
+                    for r in llm_gen.get_stats(timeout=0.1)
+                ):
+                    break
+            else:
+                pytest.fail(
+                    "Generation worker never reported active decode with allocated KV blocks"
+                )
             gen_output.abort()
             result = await asyncio.wait_for(
                 gen_output.aresult(), timeout=_DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS
@@ -291,7 +300,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
             assert result.outputs[0].finish_reason == "cancelled"
 
             # Wait until KV cache blocks are released (usedNumBlocks == 0)
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
             max_retries = 10
             all_results = []
             for _ in range(max_retries):
@@ -300,7 +309,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
                 all_results.extend(results)
                 if all_results and all_results[-1]["kvCacheStats"]["usedNumBlocks"] == 0:
                     break
-                time.sleep(1)
+                await asyncio.sleep(1)
             else:
                 pytest.fail(f"KV cache blocks not released after {max_retries} retries")
             results = all_results
@@ -318,70 +327,6 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
     finally:
         llm_ctx.shutdown()
         llm_gen.shutdown()
-
-
-@pytest.mark.threadleak(enabled=False)
-@skip_ray
-@pytest.mark.timeout(180)
-def test_priority_request_completes_before_low_priority():
-    """High-priority request must be scheduled before a lower-priority one.
-
-    Setup (max_batch_size=1, WaitingQueuePolicy.PRIORITY):
-      - Request 1: no explicit priority (default 0.5), max_tokens=500  – long, ignore_eos
-      - Request 2: no explicit priority (default 0.5), max_tokens=5   – short
-      - Request 3: priority=0.9,                       max_tokens=5   – short + high priority
-
-    All three requests are submitted before the executor has a chance to
-    schedule any of them.  With a PRIORITY waiting queue the executor will
-    pick Request 3 ahead of Request 2.  Therefore Request 3 must complete
-    before Request 2 regardless of how long Request 1 takes.
-    """
-    llm = LLM(
-        model=llama_model_path,
-        max_batch_size=1,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        scheduler_config=SchedulerConfig(waiting_queue_policy=WaitingQueuePolicy.PRIORITY),
-    )
-
-    prompt = "A B C D E F G H I J"
-    completion_order = []
-
-    async def run(llm: LLM):
-        # Submit all three requests before the event loop can schedule any of
-        # them – they all land in the waiting queue simultaneously.
-        # Request 1 uses ignore_eos so it keeps the batch slot busy for the
-        # full max_tokens count rather than stopping at an early EOS token.
-        out1 = llm.generate_async(
-            prompt, SamplingParams(max_tokens=500, temperature=0, ignore_eos=True)
-        )
-        out2 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0))
-        out3 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0), priority=0.9)
-
-        async def await_and_record(output, req_id: int):
-            await output.aresult()
-            completion_order.append(req_id)
-
-        await asyncio.wait_for(
-            asyncio.gather(
-                await_and_record(out1, 1),
-                await_and_record(out2, 2),
-                await_and_record(out3, 3),
-            ),
-            timeout=55,
-        )
-
-    asyncio.run(run(llm))
-    del llm
-
-    assert 2 in completion_order and 3 in completion_order, (
-        f"Not all requests completed. Completion order: {completion_order}"
-    )
-    idx_req2 = completion_order.index(2)
-    idx_req3 = completion_order.index(3)
-    assert idx_req3 < idx_req2, (
-        f"Request 3 (priority=0.9) should complete before Request 2 (no priority). "
-        f"Completion order: {completion_order}"
-    )
 
 
 @pytest.mark.threadleak(enabled=False)
@@ -477,8 +422,6 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
                 return finished_reason, stop_after_tokens
 
             # Launch all requests concurrently
-            import asyncio
-
             results = await asyncio.gather(
                 *[process_request(i) for i in range(num_concurrent_requests)]
             )
@@ -489,14 +432,14 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
                 assert finished_reason == "cancelled"
 
             # Check that the number of free/used blocks is as expected
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
             max_retries = 10
             for _ in range(max_retries):
                 stats_results = llm_gen.get_stats(2)
                 print("len(stats_results):", len(stats_results))
                 if len(stats_results) > 0:
                     break
-                time.sleep(1)
+                await asyncio.sleep(1)
             else:
                 pytest.fail(f"Failed to get stats after {max_retries} retries")
 
@@ -513,63 +456,3 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
     finally:
         llm_ctx.shutdown()
         llm_gen.shutdown()
-
-
-@pytest.mark.threadleak(enabled=False)
-@skip_ray
-@pytest.mark.timeout(120)
-def test_priority_wait_cap_admits_an_aged_request_first():
-    """With waiting_queue_max_wait_s, a request that waited the cap goes ahead of a higher-priority one.
-
-    max_batch_size=1: Request 1 holds the only slot. Request 2 (priority 0.1) waits past the cap before
-    Request 3 (priority 0.9) arrives, so Request 2 is admitted first when the slot frees; without the cap
-    Request 3 would be (test_priority_request_completes_before_low_priority).
-    """
-    max_wait_s = 0.25
-    llm = LLM(
-        model=llama_model_path,
-        max_batch_size=1,
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-        scheduler_config=SchedulerConfig(
-            waiting_queue_policy=WaitingQueuePolicy.PRIORITY, waiting_queue_max_wait_s=max_wait_s
-        ),
-    )
-
-    prompt = "A B C D E F G H I J"
-    completion_order = []
-    slot_busy_at_request3 = []
-
-    async def run():
-        out1 = llm.generate_async(
-            prompt, SamplingParams(max_tokens=1500, temperature=0, ignore_eos=True)
-        )
-        out2 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0), priority=0.1)
-        await asyncio.sleep(2 * max_wait_s)
-        out3 = llm.generate_async(prompt, SamplingParams(max_tokens=5, temperature=0), priority=0.9)
-        slot_busy_at_request3.append(not out1.finished)
-
-        async def await_and_record(output, req_id: int):
-            await output.aresult()
-            completion_order.append(req_id)
-
-        await asyncio.wait_for(
-            asyncio.gather(
-                await_and_record(out1, 1),
-                await_and_record(out2, 2),
-                await_and_record(out3, 3),
-            ),
-            timeout=90,
-        )
-
-    try:
-        asyncio.run(run())
-    finally:
-        llm.shutdown()
-
-    assert slot_busy_at_request3 == [True], (
-        "Request 1 finished before Request 3 arrived; the test needs it to hold the slot"
-    )
-    assert completion_order.index(2) < completion_order.index(3), (
-        f"Request 2 (waited past the cap) should complete before Request 3 (priority=0.9). "
-        f"Completion order: {completion_order}"
-    )

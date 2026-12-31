@@ -2450,6 +2450,13 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         return True
 
 
+Sm107BlockScaledPersistentDenseGemmKernel.kernel.set_name_prefix(
+    Sm107BlockScaledPersistentDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # Helper function for ceil division
 def ceil_div(a, b):
     return (a + b - 1) // b

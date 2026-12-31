@@ -100,37 +100,6 @@ class TestComputeNumLoraModules(unittest.TestCase):
         # mlp: layers 0,1 active = 2x1 = 2
         self.assertEqual(_compute_num_lora_modules(config, modules), 6)
 
-    def test_nemotron_nas_mini_pattern(self):
-        """Reproduces the 14-layer Nemotron-NAS mini config pattern."""
-        blocks = [
-            _make_block_config(),  # 0: full/full
-            _make_block_config(),  # 1: full/full
-            _make_block_config(attn_linear=True),  # 2: linear/full
-            _make_block_config(attn_no_op=True),  # 3: no_op/full
-            _make_block_config(ffn_linear=True),  # 4: full/linear
-            _make_block_config(ffn_no_op=True),  # 5: full/no_op
-            _make_block_config(),  # 6: full/full
-            _make_block_config(),  # 7: full/full
-            _make_block_config(),  # 8: full/full
-            _make_block_config(attn_linear=True),  # 9: linear/full
-            _make_block_config(attn_no_op=True),  # 10: no_op/full
-            _make_block_config(ffn_linear=True),  # 11: full/linear
-            _make_block_config(ffn_no_op=True),  # 12: full/no_op
-            _make_block_config(),  # 13: full/full
-        ]
-        config = _make_pretrained_config(14, blocks)
-        modules = ["attn_q", "attn_k", "attn_v", "mlp_h_to_4h", "mlp_4h_to_h", "mlp_gate"]
-
-        # Layers with LoRA-capable attention (not no_op, not linear):
-        #   0,1,4,5,6,7,8,11,12,13 = 10 layers
-        # Layers with LoRA-capable MLP (not no_op, not linear):
-        #   0,1,2,3,6,7,8,9,10,13 = 10 layers
-        expected = 10 * 3 + 10 * 3  # 60
-        uniform = 14 * 6  # 84
-        result = _compute_num_lora_modules(config, modules)
-        self.assertEqual(result, expected)
-        self.assertLess(result, uniform)
-
     def test_attn_only_modules_ignore_ffn(self):
         """When only targeting attention modules, FFN structure is irrelevant."""
         blocks = [

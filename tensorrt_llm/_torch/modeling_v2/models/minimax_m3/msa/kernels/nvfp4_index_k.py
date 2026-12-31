@@ -7,8 +7,7 @@ A page is the Q8KV4 decode indexer's packed layout: 8192 bytes of E2M1 codes (to
 token instead of FP8's 128. The kernels are the family's native ops for sm_107 (C++ / CUDA, ``torch.ops.m31idxk``):
 
 * ``write``: the unit-scale NVFP4 quantization of vLLM's fused index-K writer, from E4M3 or bf16 rows, into the
-  token's slot; slots < 0 are skipped. The horizontal producers' NVFP4 index-K mode (``set_index_k_producer_nvfp4``
-  in modeling_minimaxm3) shares its recipe and writes the same bytes from its bf16-rounded index-K.
+  token's slot; slots < 0 are skipped.
 * ``gather_fp8``: each page's elements as ``E4M3_RN_satfinite(e2m1 * scale)`` into contiguous FP8 pages, so the
   FP8 index scorers (the fmha_sm100 proxy pass and the CuTe DSL scorer) run unchanged on the gathered copy, as
   vLLM's NVFP4 prefill indexer does.
@@ -66,17 +65,17 @@ def _load() -> None:
     ):
         raise RuntimeError(
             "MiniMax-M3 indexer_kv_dtype='nvfp4' needs the family's m31idxk_nvfp4_idxk_* kernels, which this build "
-            "does not have; set TRTLLM_M31_DISABLE_AGG_NVFP4_INDEXK=1 to fall back to FP8 index-K"
+            "does not have; set sparse_attention_config.indexer_kv_dtype='fp8' to use FP8 index-K"
         )
     _STATE["loaded"] = True
-    logger.info("[M3.1] AGG_NVFP4_INDEXK kernels loaded")
+    logger.info("[M3.1] NVFP4 index-K kernels loaded")
 
 
 def _count(kind: str) -> None:
     counts = _STATE["counts"]
     counts[kind] = n = counts.get(kind, 0) + 1
     if n & (n - 1) == 0:
-        logger.info(f"[M3.1] AGG_NVFP4_INDEXK {kind} taken n={n}")
+        logger.info(f"[M3.1] NVFP4 index-K {kind} taken n={n}")
 
 
 def is_nvfp4_index_cache(cache: Optional[torch.Tensor]) -> bool:

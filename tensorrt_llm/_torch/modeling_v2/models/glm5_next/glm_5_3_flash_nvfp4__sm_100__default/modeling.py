@@ -23,9 +23,8 @@ serves linear one-model MTP-Eagle with the step fused into its forward.
 (tensor-parallel or expert-parallel MoE, attention DP), without pipeline or context parallelism.
 
 **Text only.** The checkpoint is the vision-language wrapper. This target builds and loads no vision tower: the
-weight mapper's audit allowlists the ``model.visual.*`` namespace. A request that carries multimodal input is
-refused at admission (``validate_multimodal_request_data``), so a deployment that keeps the multimodal encoder
-serves text requests and fails each request that carries media alone.
+weight mapper's audit allowlists the ``model.visual.*`` namespace. The executor rejects requests carrying multimodal
+input at admission and continues serving text requests.
 """
 
 from __future__ import annotations
@@ -83,9 +82,6 @@ from . import weights as _weights
 # The GPU architecture this target IS. Routing will not send another one here, but a direct instantiation could,
 # and the certification is per arch.
 _SM = (10, 0)
-
-#: ``multimodal_data`` entries that carry media for an encoder, or encoder output in place of it.
-_MEDIA_KEYS = frozenset({"audio", "image", "video", "multimodal_embedding"})
 
 #: Stock code the generic path runs outside the catalog, declared so it is not consumed silently: every
 #: tensorrt_llm import of this module that computes (this target's unit tests check the list both ways, with
@@ -184,14 +180,17 @@ def resolve_glm5_next_schedule(config: PretrainedConfig) -> Glm5NextSchedule:
 
     schedule = Glm5NextSchedule(attention=attention, mlp=mlp)
 
-    # Optional redundant schedule fields must agree with the explicit lists.
+    # Optional redundant schedule fields must agree with the explicit lists. They index the
+    # checkpoint's layers, so only the built ones (below num_hidden_layers) are compared.
     linear_attn_config = getattr(text, "linear_attn_config", None) or {}
     kda_layers = linear_attn_config.get("kda_layers")
     full_attn_layers = linear_attn_config.get("full_attn_layers")
     if kda_layers is not None:
+        kda_layers = [i for i in kda_layers if i < num_layers]
         if tuple(kda_layers) != schedule.attention_indices(LINEAR_ATTENTION):
             raise ValueError("glm5_next linear_attn_config.kda_layers disagrees with layer_types")
     if full_attn_layers is not None:
+        full_attn_layers = [i for i in full_attn_layers if i < num_layers]
         if tuple(full_attn_layers) != schedule.attention_indices(SPARSE_ATTENTION):
             raise ValueError(
                 "glm5_next linear_attn_config.full_attn_layers disagrees with layer_types"
@@ -2082,19 +2081,8 @@ class ModelingV2Glm53FlashNvfp4Sm100Default(Glm5NextForCausalLM):
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         _check_construction(model_config)
         super().__init__(model_config)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Any, weight_mapper: BaseWeightMapper | None = None) -> None:
         _weights.load(self, weights, weight_mapper)
-
-    def validate_multimodal_request_data(self, mm_data: dict) -> None:
-        """Refuse, at admission, a request whose multimodal payload carries media: this target runs no encoder.
-
-        Refusing here fails that request alone; the forward would otherwise serve its text without the media.
-        A payload without media is accepted.
-        """
-        media = sorted(key for key in _MEDIA_KEYS if mm_data.get(key) is not None)
-        if media:
-            raise ValueError(
-                f"{type(self).__name__} serves this checkpoint's language model only and does not accept "
-                f"multimodal input; the request carries {', '.join(media)}"
-            )

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Negative controls for the offload CI gate; no model weights or GPU required."""
 
+import contextlib
 import copy
 import runpy
 import sys
@@ -20,7 +21,9 @@ _HELPERS = runpy.run_path(
 assert_token_parity = _HELPERS["assert_token_parity"]
 assert_host_fetches = _HELPERS["assert_host_fetches"]
 assert_concurrent_decode = _HELPERS["assert_concurrent_decode"]
+expected_gated_schedule = _HELPERS["expected_gated_schedule"]
 make_boundary_prompts = _HELPERS["make_boundary_prompts"]
+wait_for_generation_stats = _HELPERS["wait_for_generation_stats"]
 DecodeBatchGate = _HELPERS["DecodeBatchGate"]
 
 
@@ -102,6 +105,18 @@ def test_concurrency_gate_rejects_insufficient_overlap(counts: list[int]) -> Non
         assert_concurrent_decode(stats, min_batched_steps=128)
 
 
+def test_concurrency_gate_reports_the_tokens_it_counted() -> None:
+    # 85 batched steps of two requests sharing one accepted draft: 1.5 tokens a request.
+    stats = [
+        {
+            "inflightBatchingStats": {"numGenRequests": 2},
+            "specDecodingStats": {"numAcceptedTokens": 1},
+        }
+    ] * 85
+    with pytest.raises(AssertionError, match=r"Only 127\.5 tokens.*need 128"):
+        assert_concurrent_decode(stats, min_batched_steps=1, min_batched_tokens=128)
+
+
 def test_concurrency_gate_requires_retirement_after_overlap() -> None:
     stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in [1] * 10 + [2] * 128]
     assert_concurrent_decode(stats, min_batched_steps=128)
@@ -115,6 +130,74 @@ def test_concurrency_gate_rejects_an_incomplete_first_batch() -> None:
     stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in [0, 1] + [2] * 128]
     with pytest.raises(AssertionError, match="Parity wave started with 1 of 2 requests"):
         assert_concurrent_decode(stats, min_batched_steps=128, expected_initial_batch_size=2)
+
+
+@pytest.mark.parametrize(
+    ("output_lengths", "counts"),
+    [([256, 256], [2] * 255), ([512, 256], [2] * 255 + [1] * 256)],
+    ids=["equal", "mixed"],
+)
+def test_concurrency_gate_requires_the_full_decode_schedule(
+    output_lengths: list[int], counts: list[int]
+) -> None:
+    stats = [{"inflightBatchingStats": {"numGenRequests": count}} for count in counts]
+    expected = expected_gated_schedule(output_lengths)
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+    stats.insert(12, {"inflightBatchingStats": {"numGenRequests": 1}})
+    with pytest.raises(AssertionError, match="Expected decode batch sizes"):
+        assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+
+@pytest.mark.parametrize("output_lengths", [[256, 256], [256, 512]], ids=["equal", "mixed"])
+def test_generation_stats_include_late_final_decode_step(
+    monkeypatch: pytest.MonkeyPatch, output_lengths: list[int]
+) -> None:
+    expected = expected_gated_schedule(output_lengths)
+    steps = [
+        {
+            "inflightBatchingStats": {"numGenRequests": count},
+            "numCompletedRequests": output_lengths.count(generated),
+        }
+        for generated, count in enumerate(expected, start=2)
+    ]
+    batches = iter([steps[:-1], [], steps[-1:]])
+    monkeypatch.setattr(_HELPERS["time"], "sleep", lambda _: None)
+
+    stats = wait_for_generation_stats(lambda: next(batches), expected_requests=2)
+
+    assert_concurrent_decode(stats, min_batched_steps=128, expected_batch_sizes=expected)
+
+
+@pytest.mark.parametrize("read_late_step", [False, True])
+def test_generation_stats_end_at_the_last_completion(read_late_step: bool) -> None:
+    steps = [
+        {"inflightBatchingStats": {"numGenRequests": count}, "numCompletedRequests": completed}
+        for count, completed in ((2, 0), (2, 1), (2, 0), (1, 1))
+    ]
+    late_step = {"inflightBatchingStats": {"numGenRequests": 1}, "numCompletedRequests": 0}
+    records = steps + [late_step] * read_late_step
+
+    assert wait_for_generation_stats(lambda: records, expected_requests=2) == steps
+
+
+def test_generation_stats_reject_extra_completions() -> None:
+    records = [{"numCompletedRequests": 1}] * 3
+    with pytest.raises(AssertionError, match="Generation stats cover 3/2 requests"):
+        wait_for_generation_stats(lambda: records, expected_requests=2)
+
+
+def test_generation_stats_reject_incomplete_wave(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def read_stats() -> list[dict]:
+        nonlocal now
+        now += 11
+        return [{"numCompletedRequests": 1}]
+
+    monkeypatch.setattr(_HELPERS["time"], "monotonic", lambda: now)
+    with pytest.raises(AssertionError, match="Generation stats cover 1/2 requests"):
+        wait_for_generation_stats(read_stats, expected_requests=2)
 
 
 def test_decode_gate_waits_orders_and_allows_retirement() -> None:
@@ -273,3 +356,22 @@ def test_activation_gate_accepts_real_fetches_on_every_rank() -> None:
     assert_host_fetches(
         _events(), prompt_lengths=[8192], world_size=2, index_topk=512, unit_tokens=4
     )
+
+
+@pytest.mark.parametrize(
+    ("units", "accepted"),
+    [
+        pytest.param(78, False, id="missing-block"),
+        pytest.param(79, True, id="whole-blocks"),
+        pytest.param(80, True, id="partial-block"),
+        pytest.param(81, False, id="extra-block"),
+    ],
+)
+def test_activation_gate_bounds_the_partly_filled_block(units: int, accepted: bool) -> None:
+    # 10120 tokens fill 79 blocks of 128 and part of the next.
+    event = {**_events()[0], "history_tokens": 10120, "selectable_units": [units]}
+    event.update(unit_tokens=128, index_topk=16)
+    with contextlib.nullcontext() if accepted else pytest.raises(AssertionError, match="history"):
+        assert_host_fetches(
+            [event], prompt_lengths=[10120], world_size=1, index_topk=16, unit_tokens=128
+        )

@@ -20,6 +20,7 @@ from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_nvfp4__sm_10
     _check_speculation,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
+from tensorrt_llm._torch.speculative.interface import NONFINITE_REQUEST_FLAGS_KEY
 from tensorrt_llm._torch.speculative.utils import get_spec_worker
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, MTPDecodingConfig
 from tensorrt_llm.mapping import Mapping
@@ -52,6 +53,7 @@ class _Metadata:
     def __init__(self, ctx_lens, num_gens, draft_len, kv_lens, device):
         seq_lens = list(ctx_lens) + [draft_len + 1] * num_gens
         self.num_seqs = len(seq_lens)
+        self.num_tokens = sum(seq_lens)
         self.num_contexts = len(ctx_lens)
         self._seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
         self._seq_lens_cuda = self._seq_lens.to(device)
@@ -189,6 +191,7 @@ def _batch(seed, ctx_lens, num_gens, draft_len, accept_depths, greedy=True):
         use_rejection_sampling=False,
         enable_penalty=False,
         is_cuda_graph=False,
+        request_logprob_divisors=None,
         sharded_target_logits=False,
         context_prompt_lookahead_tokens=torch.full(
             (len(ctx_lens),), -1, dtype=torch.int32, device=device
@@ -248,9 +251,18 @@ def _copy(batch):
 def test_step_matches_stock_worker(ctx_lens, accept_depths, draft_len, greedy):
     accept_depths = tuple(min(d, draft_len) for d in accept_depths)
     batch = _batch(7, ctx_lens, len(accept_depths), draft_len, accept_depths, greedy=greedy)
+    # A NaN in the decoder output's last verify row, after the logits: both paths fail only the last request.
+    batch["hidden_states"][batch["spec_metadata"].gather_ids[-1], 0] = float("nan")
     stock_in, fused_in = _copy(batch), _copy(batch)
     stock = _run_stock(stock_in, draft_len)
     fused = _run_fused(fused_in)
+    num_requests = len(ctx_lens) + len(accept_depths)
+    flagged = [False] * (num_requests - 1) + [True]
+    assert (
+        stock[NONFINITE_REQUEST_FLAGS_KEY].tolist()
+        == fused[NONFINITE_REQUEST_FLAGS_KEY].tolist()
+        == flagged
+    )
 
     for key in ("new_tokens_lens", "next_draft_tokens", "next_new_tokens"):
         assert torch.equal(stock[key], fused[key]), key
@@ -305,15 +317,23 @@ def test_failed_metadata_save_leaves_no_saved_state():
 
 def test_no_drafts_step_matches_stock_worker():
     batch = _batch(3, (4,), 3, 1, (1, 0, 1))
+    batch["hidden_states"][8, 0] = float(
+        "nan"
+    )  # the last generation request's verified row (gather_ids 8)
     stock_in, fused_in = _copy(batch), _copy(batch)
     stock_in["spec_metadata"].runtime_draft_len = fused_in["spec_metadata"].runtime_draft_len = 0
     # With no drafts every generation request verifies one row.
     for b in (stock_in, fused_in):
-        b["logits"] = b["logits"][:4]
+        # The context's row, then the first row of each generation request's window of 2.
+        verified = [0, 1, 3, 5]
+        b["logits"] = b["logits"][verified]
+        b["spec_metadata"].gather_ids = b["spec_metadata"].gather_ids[verified]
     stock = _run_stock(stock_in, 1)
     fused = _run_fused(fused_in)
     for key in ("new_tokens", "new_tokens_lens", "next_draft_tokens", "next_new_tokens"):
         assert torch.equal(stock[key].to(torch.int32), fused[key].to(torch.int32)), key
+    assert stock[NONFINITE_REQUEST_FLAGS_KEY].tolist() == [False, False, False, True]
+    assert torch.equal(stock[NONFINITE_REQUEST_FLAGS_KEY], fused[NONFINITE_REQUEST_FLAGS_KEY])
 
 
 @pytest.mark.parametrize(

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMoE CuteDSL NVFP4 launch of the K3.1 Rubin targets: bucket buffers, staging, launch.
 
-A copy of the engine backend's launch path (``TrtllmCutedslMegaMoeNvfp4Impl`` in
-``moe/fused_moe/mega_moe/mega_moe_cute_dsl.py``: the bucket ladder, the build-time symmetric
-buffers, ``_acquire_buffers``, ``_stage_inputs``, ``_launch_megamoe_kernel``, ``_prime_ladder`` and
-``_run_moe``), with nothing kept per call and nothing read from the environment:
+Stateless counterpart to the engine backend's launch path (``TrtllmCutedslMegaMoeNvfp4Impl`` in
+``moe/fused_moe/mega_moe/mega_moe_cute_dsl.py``: the bucket ladder, build-time symmetric buffers,
+staging, kernel launch, and ``_prime``), with nothing kept per call and nothing read from the
+environment:
 
 * :func:`build_workspace` allocates every bucket's buffers once (collective, in ladder order) and
   every call takes them as an argument;
@@ -31,7 +31,7 @@ MegaMoE quant method builds); the block scales are viewed flat per expert.
 from __future__ import annotations
 
 import time
-from typing import Any, NamedTuple, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 import torch
 
@@ -42,7 +42,7 @@ SM107_RUNGS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 #: The SM107 kernel's expert-id dtype.
 TOPK_DTYPE = torch.int32
 
-# Buckets already primed in this process, by the workspace's first symmetric buffer.
+# Workspace variant sets already primed in this process (see ``_prime``).
 _PRIMED: set = set()
 
 
@@ -58,6 +58,13 @@ class MegaMoeBucket(NamedTuple):
     peer_offsets: list  # every rank's buffer minus this rank's; [0] on one rank
     topk_idx: torch.Tensor  # [max_tokens, top_k] int32, local memory: ids, -1 past the rows
     direct_inputs: bool  # the kernel reads its inputs where they are when the bucket is full
+    precomputed_tactic: str | None = None  # explicit tactic used to size this bucket
+    # The bucket kernel's dispatch router maps an adaptive EPLB balancer's expert ids to slots and counts them
+    # (``MegaMoeKernelProperties.routes_adaptive``); its top-k reduce drops routes staged as -1
+    # (``masks_invalid_routes``).
+    routes_adaptive: bool = False
+    masks_invalid_routes: bool = False
+    resolved_tactic: tuple | None = None
 
 
 class MegaMoeWorkspace(NamedTuple):
@@ -72,6 +79,20 @@ class MegaMoeWorkspace(NamedTuple):
     top_k: int
     chunk_tokens: int  # rows per rank one chunk of a step may hold
     situ: tuple  # (activation_situ_beta, activation_situ_linear_beta)
+    # The experts an adaptive EPLB route maps (the symmetric buffers are the adaptive route's); 0 without one.
+    adaptive_route_experts: int = 0
+
+
+class MegaMoeRouteStaging(NamedTuple):
+    """A bucket's routing buffers handed to a route op that fills them in place of :func:`stage` (the
+    adaptive EPLB calibration's ``route_staging``). The balancer reads the fields by name, as it reads
+    the engine backend's staging of the same shape."""
+
+    topk_idx: torch.Tensor  # [max_tokens, top_k] int32: slot ids, -1 past the live rows
+    topk_weights: torch.Tensor  # [max_tokens, top_k] FP32: gate weights, 0 past the live rows
+    bucket: int  # the bucket's max_tokens
+    # The forward's live-row word, or None: every row of the bucket is staged.
+    live_row_word: Optional[torch.Tensor]
 
 
 def ladder(top: int, rungs: Sequence[int] = SM107_RUNGS) -> tuple[int, ...]:
@@ -159,6 +180,8 @@ def build_workspace(
     situ: tuple,
     rungs: Sequence[int] = SM107_RUNGS,
     pusher_ctas: int | None = None,
+    tactics: Mapping[int, tuple] | None = None,
+    adaptive_route_experts: int = 0,
 ) -> MegaMoeWorkspace:
     """Allocate every bucket's buffers; collective over ``group`` when ``ep_size`` > 1.
 
@@ -170,6 +193,9 @@ def build_workspace(
     after FC2.
     ``pusher_ctas`` (None: the kernel's default) binds the generation kernel's token-exchange
     pusher CTAs for the process before the first query (``_bind_pusher_ctas``).
+    ``tactics`` overrides workspace sizing and launch for the named bucket capacities.
+    ``adaptive_route_experts`` (0: none): the experts of an adaptive EPLB balancer whose routes the dispatch
+    routers map; ``num_local_experts`` is then the slots per rank, replicas included.
     """
     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
         get_megamoe_symm_provider,
@@ -180,7 +206,9 @@ def build_workspace(
     _bind_pusher_ctas(pusher_ctas)
     buckets = []
     for max_t in ladder(min(chunk_tokens, max_num_tokens), rungs):
-        shared_bytes, direct = query_megamoe_kernel_properties(
+        tactic = tactics.get(max_t) if tactics is not None else None
+        precomputed_tactic = repr(tactic) if tactic is not None else None
+        properties = query_megamoe_kernel_properties(
             world_size=ep_size,
             num_topk=top_k,
             num_experts_per_rank=num_local_experts,
@@ -188,6 +216,7 @@ def build_workspace(
             intermediate_size_per_partition=intermediate,
             expand_intermediate_size_per_partition=2 * intermediate,
             max_tokens_per_rank=max_t,
+            tactic=tactic,
             apply_topk_in_fc1=False,
             gate_up_clamp=None,
             situ_beta=situ[0],
@@ -206,10 +235,14 @@ def build_workspace(
                 torch.zeros(max_t, top_k, dtype=torch.float32, device=device),
                 torch.empty(max_t, 1, hidden, dtype=torch.bfloat16, device=device),
                 # Zeroed: its leading counters are atomic-add targets the first launch reads.
-                torch.zeros(shared_bytes, **u8),
+                torch.zeros(properties.shared_workspace_bytes, **u8),
                 [0],
                 topk_idx,
                 False,
+                precomputed_tactic,
+                bool(properties.routes_adaptive),
+                bool(properties.masks_invalid_routes),
+                properties.resolved_tactic,
             )
         else:
             regions = get_megamoe_symm_provider(
@@ -221,7 +254,8 @@ def build_workspace(
                 num_topk=top_k,
                 output_dtype=torch.bfloat16,
                 combine_format="bf16",
-                shared_workspace_bytes=shared_bytes,
+                shared_workspace_bytes=properties.shared_workspace_bytes,
+                adaptive_route=bool(adaptive_route_experts),
             ).get_regions()
             bucket = MegaMoeBucket(
                 max_t,
@@ -232,7 +266,11 @@ def build_workspace(
                 regions.shared_workspace,
                 list(regions.peer_offsets),
                 topk_idx,
-                bool(direct),
+                properties.supports_direct_inputs,
+                precomputed_tactic,
+                bool(properties.routes_adaptive),
+                bool(properties.masks_invalid_routes),
+                properties.resolved_tactic,
             )
         buckets.append(bucket)
     if ep_rank == 0:
@@ -247,6 +285,7 @@ def build_workspace(
         top_k,
         int(chunk_tokens),
         tuple(situ),
+        int(adaptive_route_experts),
     )
 
 
@@ -288,10 +327,13 @@ def _launch(
     topk_weights: torch.Tensor,
     experts: tuple,
     num_tokens: int,
+    adaptive_kwargs: Optional[dict] = None,
 ) -> torch.Tensor:
     """Launch the kernel once over ``bucket``; return ``[num_tokens, hidden]`` BF16.
 
     The result is a view of the bucket's output, valid until the next launch on the bucket.
+    ``adaptive_kwargs``: the op's ``adaptive_route_*`` tail (``adaptive_eplb.router_kwargs``), with which the
+    dispatch router maps the staged expert ids to slots and counts them; None: the ids are slots.
     """
     fc1_w, fc1_s, fc2_w, fc2_s, fc31_alpha, fc2_alpha, fc1_norm_const = experts
     num_local = fc1_w.shape[0]
@@ -328,39 +370,100 @@ def _launch(
         combine_format="bf16",
         tactic_autotune=False,
         num_tokens=num_tokens,
+        precomputed_tactic=bucket.precomputed_tactic,
+        **(adaptive_kwargs or {}),
     )
     return bucket.combine_output[:num_tokens].squeeze(1)
 
 
-def _prime(ws: MegaMoeWorkspace, live: MegaMoeBucket, experts: tuple) -> None:
-    """Warm-up: launch every other bucket once with no rows, so no bucket compiles in serving.
+def _prime_adaptive_kwargs(
+    ws: MegaMoeWorkspace, device: torch.device, adaptive_kwargs: Optional[dict]
+) -> dict:
+    if adaptive_kwargs:
+        return dict(
+            adaptive_kwargs, adaptive_route_stats_tokens=0, adaptive_route_stats_first=False
+        )
+    experts = int(ws.adaptive_route_experts)
+    slots = int(ws.ep_size * ws.num_local_experts)
+    return dict(
+        adaptive_route_experts=experts,
+        adaptive_route_tables=torch.zeros(2 * (experts + slots), dtype=torch.int32, device=device),
+        adaptive_route_stats=torch.zeros(experts, dtype=torch.float32, device=device),
+        adaptive_route_forwards=torch.zeros(1, dtype=torch.int64, device=device),
+        adaptive_route_stats_enabled=torch.zeros(1, dtype=torch.int32, device=device),
+        adaptive_route_live_word=torch.zeros(1, dtype=torch.int32, device=device),
+        adaptive_route_stats_tokens=0,
+        adaptive_route_stats_first=False,
+    )
 
-    Runs in the first tuning pass, once per process and workspace (the bucket that pass runs live
-    is left out); the buckets and their order are the same on every rank.
+
+def _prime(
+    ws: MegaMoeWorkspace,
+    live: MegaMoeBucket,
+    experts: tuple,
+    adaptive_kwargs: Optional[dict] = None,
+) -> None:
+    """Warm-up: launch the reachable bucket variants with no rows (and precompile the routing
+    variants), so serving compiles nothing.
+
+    Runs in the first tuning pass, once per process and workspace variant set; the buckets and
+    variants run in the same order on every rank. Under adaptive EPLB pure-decode launches map
+    slots in the routing kernel and launch MegaMoE without ``adaptive_route_*``, while mixed and
+    staged steps launch the router-mapped MegaMoE variant: every ``routes_adaptive`` bucket builds
+    both MegaMoE variants (derived from ``ws``, leaving ``live``'s staged buffers intact).
     """
-    key = int(ws.buckets[0].shared_workspace.data_ptr())
+    has_adaptive = int(ws.adaptive_route_experts) > 0
+    num_slots = int(ws.ep_size * ws.num_local_experts) if has_adaptive else 0
+    primed_adaptive = tuple(
+        bucket.max_tokens for bucket in ws.buckets if has_adaptive and bucket.routes_adaptive
+    )
+    key = (
+        int(ws.buckets[0].shared_workspace.data_ptr()),
+        tuple(bucket.max_tokens for bucket in ws.buckets),
+        int(ws.adaptive_route_experts),
+        num_slots,
+        primed_adaptive,
+    )
     if key in _PRIMED:
         return
     t0 = time.perf_counter()
+    device = ws.buckets[0].combine_output.device
+    if has_adaptive and device.type == "cuda":
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from ....kernels.moe.rubin_route_tail import precompile_k3_route_slot_map
+
+            precompile_k3_route_slot_map(num_slots)
+    route_kwargs = _prime_adaptive_kwargs(ws, device, adaptive_kwargs) if primed_adaptive else None
+    launched = 0
     for bucket in ws.buckets:
-        if bucket.max_tokens == live.max_tokens:
+        if not has_adaptive and bucket.max_tokens == live.max_tokens:
             continue
-        stage(bucket, None, None, None, None, 0, ws.top_k, False)
-        _launch(
-            ws,
-            bucket,
-            bucket.activation,
-            bucket.activation_sf,
-            bucket.topk_idx,
-            bucket.topk_weights[:, : ws.top_k],
-            experts,
-            0,
-        )
+        if bucket.max_tokens == live.max_tokens:
+            empty_ids = torch.full_like(bucket.topk_idx, -1)
+        else:
+            stage(bucket, None, None, None, None, 0, ws.top_k, False)
+            empty_ids = bucket.topk_idx
+        variants = (None, route_kwargs) if route_kwargs and bucket.routes_adaptive else (None,)
+        for variant in variants:
+            _launch(
+                ws,
+                bucket,
+                bucket.activation,
+                bucket.activation_sf,
+                empty_ids,
+                bucket.topk_weights[:, : ws.top_k],
+                experts,
+                0,
+                variant,
+            )
+            launched += 1
+    if route_kwargs is not None and not adaptive_kwargs and device.type == "cuda":
+        torch.cuda.synchronize(device)
     _PRIMED.add(key)
     if ws.ep_rank == 0:
-        logger.info(
-            f"MegaMoE primed {len(ws.buckets) - 1} buckets in {time.perf_counter() - t0:.1f}s"
-        )
+        logger.info(f"MegaMoE primed {launched} bucket variants in {time.perf_counter() - t0:.1f}s")
 
 
 def bucket_for(ws: MegaMoeWorkspace, chunk_max_tokens: int, num_tokens: int) -> MegaMoeBucket:
@@ -377,16 +480,25 @@ def bucket_for(ws: MegaMoeWorkspace, chunk_max_tokens: int, num_tokens: int) -> 
     return bucket
 
 
-def _prime_once(ws: MegaMoeWorkspace, live: MegaMoeBucket, experts: tuple) -> None:
+def _prime_once(
+    ws: MegaMoeWorkspace,
+    live: MegaMoeBucket,
+    experts: tuple,
+    adaptive_kwargs: Optional[dict] = None,
+) -> None:
     """:func:`_prime` in the tuning pass, where the workspace primes (both ways in alike)."""
     from tensorrt_llm._torch.autotuner import AutoTuner
 
     if ws.ep_size > 1 and AutoTuner.get().is_tuning_mode:
-        _prime(ws, live, experts)
+        _prime(ws, live, experts, adaptive_kwargs)
 
 
 def run_in_bucket(
-    ws: MegaMoeWorkspace, bucket: MegaMoeBucket, experts: tuple, num_tokens: int
+    ws: MegaMoeWorkspace,
+    bucket: MegaMoeBucket,
+    experts: tuple,
+    num_tokens: int,
+    adaptive_kwargs: Optional[dict] = None,
 ) -> torch.Tensor:
     """This rank's rows of one chunk through MegaMoE, read from the bucket's own buffers.
 
@@ -398,7 +510,7 @@ def run_in_bucket(
     """
     if num_tokens == 0 and ws.ep_size == 1:
         return torch.empty(0, ws.hidden, dtype=torch.bfloat16, device=bucket.topk_idx.device)
-    _prime_once(ws, bucket, experts)
+    _prime_once(ws, bucket, experts, adaptive_kwargs)
     return _launch(
         ws,
         bucket,
@@ -408,6 +520,7 @@ def run_in_bucket(
         bucket.topk_weights[:, : ws.top_k],
         experts,
         num_tokens,
+        adaptive_kwargs,
     )
 
 
@@ -420,6 +533,7 @@ def run(
     experts: tuple,
     chunk_max_tokens: int,
     num_tokens: int,
+    adaptive_kwargs: Optional[dict] = None,
 ) -> torch.Tensor:
     """This rank's rows of one chunk through MegaMoE: ``[num_tokens, hidden]`` BF16, complete.
 
@@ -432,7 +546,7 @@ def run(
     bucket = bucket_for(ws, chunk_max_tokens, num_tokens)
     if num_tokens == 0 and ws.ep_size == 1:
         return torch.empty(0, ws.hidden, dtype=torch.bfloat16, device=bucket.topk_idx.device)
-    _prime_once(ws, bucket, experts)
+    _prime_once(ws, bucket, experts, adaptive_kwargs)
     # A full bucket on the generation kernel reads the rows where they are.
     direct = (
         bucket.direct_inputs
@@ -463,4 +577,5 @@ def run(
         weights if direct_routing else bucket.topk_weights[:, : ws.top_k],
         experts,
         num_tokens,
+        adaptive_kwargs,
     )

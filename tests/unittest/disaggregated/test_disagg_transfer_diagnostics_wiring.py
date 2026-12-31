@@ -74,6 +74,7 @@ def _disagg_request(
 
 def _diagnostic_transceiver() -> KvCacheTransceiverV2:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._mapping = SimpleNamespace(rank=4, tp_rank=1, pp_rank=0, cp_rank=0, cp_size=1)
     transceiver._instance_name = "diagnostic-test"
     transceiver._dp_rank = 2
@@ -109,7 +110,9 @@ def _coordinator(
 ) -> DisaggTransferCoordinator:
     return DisaggTransferCoordinator(
         transceiver=SimpleNamespace(
-            consumes_transfer_buffer=consumes_transfer_buffer, set_gen_deferred_receives=Mock()
+            consumes_transfer_buffer=consumes_transfer_buffer,
+            set_gen_deferred_receives=Mock(),
+            supports_group_receive_cancellation=lambda: False,
         ),
         transfer_manager=None,
         kv_cache_manager=None,
@@ -413,7 +416,9 @@ def test_gen_admission_precedes_readiness_wait_and_receive_publication(
     ] == [1, 1, 0]
 
 
-@pytest.mark.parametrize("is_kv_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "is_kv_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+)
 @pytest.mark.parametrize("diagnostic_mode", ["disabled", "enabled", "failing"])
 def test_gen_admission_diagnostics_preserve_preparation_and_receive_behavior(
     monkeypatch: pytest.MonkeyPatch, is_kv_manager_v2: bool, diagnostic_mode: str
@@ -464,6 +469,8 @@ def test_gen_timeout_start_and_observation_share_request_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _disagg_request(21, 2021)
+    request.is_generation_only_request = True
+    request.is_context_only_request = False
     request.state = LlmRequestState.DISAGG_GENERATION_INIT
     request.py_kv_transfer_start_time = None
     request.py_kv_transfer_timed_out = False
@@ -1279,6 +1286,7 @@ def test_ctx_settlement_continues_when_diagnostic_emission_fails(
 ) -> None:
     request_id = 41
     session = SimpleNamespace(
+        close=Mock(return_value=True),
         wait_complete=Mock(return_value=WaitResult.COMPLETED),
         status=SessionStatus.READY,
         has_transferring_tasks=Mock(return_value=False),
@@ -1297,12 +1305,7 @@ def test_ctx_settlement_continues_when_diagnostic_emission_fails(
         return_value=([], [], [request_id], [request_id], set())
     )
 
-    def retire_send_session(rid: int, **_kwargs) -> None:
-        transceiver._send_sessions.pop(rid, None)
-        transceiver._send_reqs.pop(rid, None)
-
-    transceiver._retire_send_session = Mock(side_effect=retire_send_session)
-    transceiver._close_failed_sessions = Mock()
+    transceiver._retire_send_session = Mock(wraps=transceiver._retire_send_session)
     transceiver._transfer_worker = SimpleNamespace(sweep_stale_req_infos=Mock())
     transceiver._mapping = SimpleNamespace(rank=1, tp_rank=0, pp_rank=0, cp_rank=0)
     transceiver._instance_name = "ctx"
@@ -1360,10 +1363,7 @@ def test_ctx_settlement_continues_when_diagnostic_session_snapshot_is_stale(
         return [], [], [request_id], [request_id], set()
 
     transceiver._ctx_consensus_outcome = Mock(side_effect=retire_before_diagnostic_snapshot)
-    transceiver._retire_send_session = Mock(
-        side_effect=lambda rid, **_kwargs: transceiver._send_reqs.pop(rid, None)
-    )
-    transceiver._close_failed_sessions = Mock()
+    transceiver._retire_send_session = Mock(wraps=transceiver._retire_send_session)
     transceiver._transfer_worker = SimpleNamespace(sweep_stale_req_infos=Mock())
     transceiver._mapping = SimpleNamespace(rank=1, tp_rank=0, pp_rank=0, cp_rank=0)
     transceiver._instance_name = "ctx"
@@ -1400,6 +1400,7 @@ def test_gen_settlement_continues_when_diagnostic_emission_fails(
     request.set_kv_cache_size = Mock()
     request.set_kv_cache_transfer_local_size = Mock()
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = True
     transceiver._gen_idle_agreed = False
     transceiver._gen_need_sync = False
@@ -1496,11 +1497,16 @@ def test_request_cleanup_continues_when_diagnostic_emission_fails(
         is_context_only_request=True,
         py_request_id=51,
         request_id=51,
+        py_request_termination_requested=False,
+        py_request_terminated=False,
+        py_request_resources_released=False,
+        py_request_pp_termination_agreed=False,
         py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
         prompt_len=128,
         state=SimpleNamespace(name="DISAGG_CONTEXT_COMPLETE"),
     )
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
     executor.sampler = SimpleNamespace(release_request=Mock())
     executor.enable_attention_dp = False
     executor.resource_manager = SimpleNamespace(free_resources=Mock())
@@ -1616,6 +1622,7 @@ def test_native_writer_result_precedes_local_destination_completion(
         request_id=31,
         params=DisaggregatedParams(disagg_request_id=request_id),
         receiver=receiver,
+        prompt_embeds_digest=None,
     )
 
     report_token = b"report-token-123"
@@ -1708,6 +1715,7 @@ def test_native_deadline_diagnostics_preserve_fixed_nonterminal_timeout(
         sender=sender,
         timeout_s=0.1,
         overall_timeout_s=1.0,
+        prompt_embeds_digest=None,
     )
     session.send(_extent(7).local)
     session.send(_extent(7).local)

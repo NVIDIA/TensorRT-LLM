@@ -14,10 +14,26 @@ from PIL import Image
 import tensorrt_llm.inputs.media_io as media_io_module
 from tensorrt_llm.inputs import MultimodalDataTracker
 from tensorrt_llm.inputs.media_io import AudioMediaIO, BaseMediaIO, ImageMediaIO, VideoMediaIO
+from tensorrt_llm.inputs.multimodal_data import ImageData
+from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    "media, error",
+    [
+        (ImageMediaIO(format="pil"), "Invalid image data"),
+        (AudioMediaIO(), "Invalid audio data"),
+    ],
+)
+def test_invalid_uploaded_media_has_sanitized_error(
+    media: ImageMediaIO | AudioMediaIO, error: str
+) -> None:
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        media.load_bytes(b"not valid media")
 
 
 @pytest.mark.asyncio
@@ -98,6 +114,7 @@ async def test_media_process_pool_keeps_decode_picklable():
             with patch.object(BaseMediaIO, "_executor", pool):
                 image = await ImageMediaIO(format="pil").async_load(url)
         assert image.size == (2, 3)
+        assert isinstance(image, Image.Image)
         assert image.getpixel((0, 0)) == (255, 0, 0)
         observer.assert_not_called()
     finally:
@@ -146,7 +163,7 @@ class TestMultimodalLoadErrorPropagation:
         """Exceptions from image embed decoding must propagate."""
         part = {"type": "image_embeds", "image_embeds": {"data": "notbase64"}}
         with patch(
-            "tensorrt_llm.serve.chat_utils.load_base64_image_embeds",
+            "tensorrt_llm.serve.chat_utils.async_load_base64_tensor_sized",
             side_effect=CustomError,
         ):
             result = parse_chat_message_content_part(part, mm_tracker)
@@ -157,6 +174,13 @@ class TestMultimodalLoadErrorPropagation:
 
 class TestVideoMediaIOMergeInteraction:
     """`VideoMediaIO.merge_kwargs` couples `fps` and `num_frames`."""
+
+    def test_request_can_only_lower_the_frame_buffer_limit(self) -> None:
+        key = "max_decoded_frame_bytes"
+        server = {key: 64 << 20}
+        assert VideoMediaIO.merge_kwargs(server, {key: 1 << 30}) == server
+        assert VideoMediaIO.merge_kwargs(server, {key: 1 << 20}) == {key: 1 << 20}
+        assert VideoMediaIO.merge_kwargs(None, {key: 1 << 30}) == {key: 1 << 30}
 
     @pytest.mark.parametrize(
         "runtime, expected",
@@ -241,7 +265,7 @@ class TestAudioDecodedSizeLimit:
             loader.load_file(path.as_uri()),
         ):
             assert rate == expected_rate
-            np.testing.assert_array_equal(data, expected, strict=True)
+            np.testing.assert_array_equal(data, expected.astype(np.float32), strict=True)
 
     def test_audio_over_limit_is_rejected(self, tmp_path):
         # Two channels, so LIMIT // 2 + 1 frames is just over the sample limit.
@@ -270,7 +294,7 @@ class TestAudioDecodedSizeLimit:
         data, rate = loader.load_base64("audio/flac", base64.b64encode(encoded).decode())
         assert data.shape == (self.LIMIT // 2, 2)
         assert rate == 16000
-        reserver.assert_called_once_with(self.LIMIT * 8, self.LIMIT * 8)
+        reserver.assert_called_once_with(data.nbytes, data.nbytes)
         reservation.commit.assert_called_once_with(data.nbytes)
         reservation.release.assert_called_once()
         assert audio_reads == [self.LIMIT // 2]
@@ -300,7 +324,7 @@ class TestAudioDecodedSizeLimit:
         data, rate = AudioMediaIO(decoded_memory_reserver=reserver).load_bytes(encoded)
 
         assert rate == expected_rate
-        np.testing.assert_array_equal(data, expected, strict=True)
+        np.testing.assert_array_equal(data, expected.astype(np.float32), strict=True)
         assert audio_reads == [self.LIMIT // 2 + 1]
         assert reserver.call_count == 2  # Bounded read and final concatenation.
         reservation.shrink.assert_called_once_with(data.nbytes)
@@ -308,7 +332,7 @@ class TestAudioDecodedSizeLimit:
 
         unreserved, unreserved_rate = AudioMediaIO().load_bytes(encoded)
         assert unreserved_rate == expected_rate
-        np.testing.assert_array_equal(unreserved, expected, strict=True)
+        np.testing.assert_array_equal(unreserved, data, strict=True)
 
     def test_unknown_length_audio_over_limit_with_reservation(self, audio_reads):
         encoded = _without_frame_count(_flac_bytes(frames=self.LIMIT, channels=2))
@@ -338,3 +362,100 @@ class TestAudioDecodedSizeLimit:
         result = parse_chat_message_content_part(part, MultimodalDataTracker(model_type="dummy"))
         with pytest.raises(ValueError, match="more than 4000 samples"):
             await result["data"]
+
+
+class TestImageBase64SizeLimit:
+    """Request-supplied image base64 decoding enforces `_MAX_RESPONSE_BYTES`."""
+
+    @staticmethod
+    def _png_bytes() -> bytes:
+        buffer = BytesIO()
+        Image.new("RGB", (4, 3)).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    @pytest.mark.asyncio
+    async def test_chat_image_data_uri_at_limit_succeeds(self, monkeypatch):
+        png = self._png_bytes()
+        monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", len(png))
+        url = "data:image/png;base64," + base64.b64encode(png).decode()
+        part = {"type": "image_url", "image_url": {"url": url}}
+
+        result = parse_chat_message_content_part(part, MultimodalDataTracker(model_type="dummy"))
+        assert isinstance(result, dict)
+        loaded = await result["data"]
+        assert isinstance(loaded, ImageData)
+        assert isinstance(loaded.image, Image.Image)
+        assert loaded.image.size == (4, 3)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("uri_prefix", ["data:image/png;base64,", "DATA:;base64,"])
+    async def test_chat_image_data_uri_over_encoded_limit_is_rejected_before_decode(
+        self, monkeypatch, uri_prefix
+    ):
+        png = self._png_bytes()
+        url = uri_prefix + base64.b64encode(png).decode()
+        part = {"type": "image_url", "image_url": {"url": url}}
+        monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", 8)
+        decode_spy = Mock(wraps=base64.b64decode)
+        monkeypatch.setattr(media_io_module.base64, "b64decode", decode_spy)
+
+        result = parse_chat_message_content_part(part, MultimodalDataTracker(model_type="dummy"))
+        assert isinstance(result, dict)
+        with pytest.raises(
+            ValueError,
+            match="Base64 media input exceeds maximum allowed size of 8 decoded bytes.",
+        ):
+            await result["data"]
+        decode_spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_chat_image_data_uri_over_byte_limit_is_rejected_before_image_decode(
+        self, monkeypatch
+    ):
+        # 8 bytes and 9 bytes both encode to 12 base64 characters.
+        payload = base64.b64encode(b"x" * 9).decode()
+        assert len(payload) == 12
+        part = {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{payload}"},
+        }
+        monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", 8)
+        image_decode_spy = Mock(wraps=media_io_module._load_and_convert_image)
+        monkeypatch.setattr(media_io_module, "_load_and_convert_image", image_decode_spy)
+
+        result = parse_chat_message_content_part(part, MultimodalDataTracker(model_type="dummy"))
+        assert isinstance(result, dict)
+        with pytest.raises(
+            ValueError, match="Media input exceeds maximum allowed size of 8 bytes."
+        ):
+            await result["data"]
+        image_decode_spy.assert_not_called()
+
+
+def test_offline_media_has_no_encoded_size_limit(monkeypatch, tmp_path):
+    # The limit applies to downloads and video, not to the caller's own image or audio.
+    buffer = BytesIO()
+    Image.new("RGB", (4, 3)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    path = tmp_path / "image.png"
+    path.write_bytes(png)
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    flac = _flac_bytes(frames=8, channels=1)
+    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", 4)
+    assert media_io_module.read_media_bytes(png) == png
+    assert media_io_module.read_media_bytes(path) == png
+    assert media_io_module.read_media_bytes(data_uri) == png
+    loader = ImageMediaIO()
+    image = loader.load_bytes(png)
+    assert isinstance(image, Image.Image)
+    assert image.size == (4, 3)
+    assert loader.load_file(str(path)).size == (4, 3)
+    assert loader.load_base64("image/png", base64.b64encode(png).decode()).size == (4, 3)
+    assert len(AudioMediaIO().load_bytes(flac)[0]) == 8
+    # A video locator is refused before it is read or decoded.
+    for locator in (png, path, str(path), data_uri):
+        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+            media_io_module.read_media_bytes(locator, limited=True)
+    # The offline image loader reports a missing file as PIL does.
+    with pytest.raises(FileNotFoundError):
+        load_image(str(tmp_path / "missing.png"))

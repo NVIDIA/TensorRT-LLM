@@ -14,29 +14,35 @@
 # limitations under the License.
 import json
 import time
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, List, Literal, Optional, Tuple, Union
+from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
+                    Tuple, Union)
 
+from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
+                                           ReasoningParserFactory,
+                                           ReasoningParserResult)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.responses_utils import ResponsesStreamingProcessor
 from tensorrt_llm.serve.responses_utils import \
     create_response_non_store as responses_api_create_response_non_store
 
 from .._utils import nvtx_range_debug
+from ..disaggregated_params import DisaggregatedParams as LlmDisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationResult,
                         GenerationResultBase)
-from ..executor.postproc_worker import PostprocArgs
-from ..executor.result import Logprob, TokenLogprobs
+from ..executor.request import PostprocArgs, PostprocParams
 from ..llmapi import SamplingParams
 from ..llmapi.disagg_utils import (get_usage_tokens_from_ctx,
                                    rewrite_usage_info_from_ctx,
                                    rewrite_usage_response_from_ctx)
-from ..llmapi.reasoning_parser import (BaseReasoningParser,
-                                       ReasoningParserFactory,
-                                       ReasoningParserResult)
+from ..llmapi.engine_client.result import (CompletionOutput, Logprob,
+                                           TokenLogprobs)
 from ..llmapi.tokenizer import TransformersTokenizer
 # yapf: disable
 from .chat_utils import make_tool_call_id
+from .disagg_auth import (is_context_only_disagg_params,
+                          redact_response_opaque_state)
 from .harmony_adapter import (handle_non_streaming_response,
                               handle_streaming_response)
 from .openai_protocol import (ChatCompletionLogProbs,
@@ -51,17 +57,29 @@ from .openai_protocol import (ChatCompletionLogProbs,
                               CompletionResponse, CompletionResponseChoice,
                               CompletionResponseStreamChoice,
                               CompletionStreamResponse, DeltaFunctionCall,
-                              DeltaMessage, DeltaToolCall, FunctionCall,
-                              PromptTokensDetails, ResponsesRequest,
-                              ResponsesResponse, SpeculativeDecodingStats,
-                              StreamOptions, ToolCall, UsageInfo,
-                              to_disaggregated_params)
-from .tool_parser.base_tool_parser import (BaseToolParser,
-                                           warn_if_tool_call_unparsed)
-from .tool_parser.core_types import StreamingParseResult, ToolCallItem
-from .tool_parser.tool_parser_factory import ToolParserFactory
+                              DeltaMessage, DeltaToolCall, DisaggregatedParams,
+                              FunctionCall, PromptTokensDetails,
+                              ResponsesRequest, ResponsesResponse,
+                              SpeculativeDecodingStats, StreamOptions, ToolCall,
+                              UsageInfo, to_disaggregated_params)
+from .parsers.tool.base_tool_parser import (BaseToolParser,
+                                            warn_if_tool_call_unparsed)
+from .parsers.tool.core_types import StreamingParseResult, ToolCallItem
+from .parsers.tool.tool_parser_factory import ToolParserFactory
 
 # yapf: enable
+
+
+def _response_disaggregated_params(
+    tllm_disagg_params: LlmDisaggregatedParams | None,
+) -> DisaggregatedParams | None:
+    """Convert response handoff params, keeping opaque state only for context_only."""
+    if tllm_disagg_params is None:
+        return None
+    disaggregated_params = to_disaggregated_params(tllm_disagg_params)
+    if not is_context_only_disagg_params(disaggregated_params):
+        disaggregated_params.encoded_opaque_state = None
+    return disaggregated_params
 
 
 def _ctx_usage_from_outputs(outputs: List[Any]) -> Optional[UsageInfo]:
@@ -116,6 +134,18 @@ class ChatPostprocArgs(PostprocArgs):
     reasoning_parser: Optional[str] = None
     tool_parser: Optional[str] = None
     tool_parser_grammar_constrained: bool = False
+    # Tools whose calls the tool parser's own grammar constrains (strict
+    # tools, or the tool of a named tool_choice). Calls to other tools keep
+    # the parser's recovery of malformed markup.
+    tool_parser_constrained_tools: frozenset[str] = frozenset()
+    # The call opening the server wrote into the prompt for a named
+    # tool_choice whose grammar is the parser's own markup (see
+    # ``BaseToolParser.build_forced_structural_tag``). The output continues
+    # that call, so the tool parser reads the prefix before the output.
+    forced_call_prefix: Optional[str] = None
+    # Outputs whose parser has read ``forced_call_prefix``. The prefix waits
+    # for the first output text, so an empty output reports no call.
+    forced_call_prefix_sent: dict[int, bool] = field(default_factory=dict)
     # Stops the server added to end generation after the first tool call
     # (parallel_tool_calls=false). The client did not ask for them, so a
     # generation they end reports no stop_reason.
@@ -326,14 +356,24 @@ def apply_tool_parser(args: ChatPostprocArgs,
                       streaming: bool,
                       finished: bool = False) -> Tuple[str, List[ToolCallItem]]:
     tool_parser = None
+    prefixed = False
     tools = args.tools
     if args.tool_parser is not None and tools is not None:
         if output_index not in args.tool_parser_dict:
             args.tool_parser_dict[
                 output_index] = ToolParserFactory.create_tool_parser(
                     args.tool_parser,
-                    grammar_constrained=args.tool_parser_grammar_constrained)
+                    grammar_constrained=args.tool_parser_grammar_constrained,
+                    grammar_constrained_tools=args.tool_parser_constrained_tools
+                )
         tool_parser = args.tool_parser_dict[output_index]
+        if (args.forced_call_prefix is not None and text
+                and not args.forced_call_prefix_sent.get(output_index, False)):
+            # The first text this parser reads continues the call that the
+            # prompt opened.
+            args.forced_call_prefix_sent[output_index] = True
+            prefixed = True
+            text = args.forced_call_prefix + text
 
     if tool_parser is not None and tools is not None:
         if not streaming:
@@ -351,6 +391,11 @@ def apply_tool_parser(args: ChatPostprocArgs,
             # never surface tool calls.
             return result.normal_text, []
         normal_text, calls = result.normal_text, result.calls
+        if (prefixed and not streaming
+                and normal_text.startswith(args.forced_call_prefix)):
+            # The call did not close (truncated output). The prefix is the
+            # server's text, not the model's, so keep it out of the content.
+            normal_text = normal_text[len(args.forced_call_prefix):]
         if result.calls:
             args.has_tool_call[output_index] = True
         if not streaming:
@@ -380,6 +425,8 @@ def _forced_choice_uses_tool_parser(args: ChatPostprocArgs) -> bool:
     """
     if args.tool_parser is None or args.tools is None:
         return False
+    if args.forced_call_prefix is not None:
+        return True
     parser_cls = ToolParserFactory.parsers.get(args.tool_parser.lower())
     return bool(parser_cls
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
@@ -505,7 +552,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
                 )
         args.first_iteration = False
 
-    if not ranks_stable and not rsp._done:
+    if not ranks_stable and not rsp.finished:
         return res
 
     for output in rsp.outputs:
@@ -514,8 +561,8 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         if finish_reason_sent.get(i, False):
             continue
 
-        emit_finish = (ranks_stable or rsp._done) and (output.finish_reason
-                                                       is not None)
+        emit_finish = (ranks_stable or rsp.finished) and (output.finish_reason
+                                                          is not None)
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
         has_token_delta = bool(token_ids)
@@ -526,7 +573,8 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         # A constrained forced call skips the reasoning parser: the prompt ends
         # inside the tool call and guided decoding allows only the arguments
         # value, so none of the output is reasoning.
-        if not constrained_forced_call:
+        reasoning_delta_text = None
+        if not constrained_forced_call and args.forced_call_prefix is None:
             delta_text, reasoning_delta_text = apply_reasoning_parser(
                 args, i, delta_text, True, finished=emit_finish)
 
@@ -591,15 +639,19 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
                                                   True,
                                                   finished=emit_finish)
             if forced_tool and calls:
-                forced_name = _forced_call_name(calls,
-                                                forced_tool.function.name)
-                calls = calls[:1]
-                if calls[0].name:
-                    calls[0].name = forced_name
+                # One chunk can contain several argument deltas for the first
+                # call. Keep those together while dropping subsequent calls.
+                calls = [call for call in calls if call.tool_index == 0]
+                for call in calls:
+                    if call.name is not None:
+                        call.name = _forced_call_name([call],
+                                                      forced_tool.function.name)
             tool_calls = []
             for call_item in calls:
-                # Tool call ID should be generated only once per tool call
-                if call_item.name:
+                # Tool call ID should be generated only once per tool call. A
+                # call may be named "" (mistral_large_4 keeps unnamed calls), so
+                # only an absent name marks an argument delta.
+                if call_item.name is not None:
                     # First chunk: include ID and function name
                     tool_call_id = make_tool_call_id(
                         id_type=args.tool_call_id_type,
@@ -687,7 +739,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
             data = chunk.model_dump_json(exclude_none=True)
             res.append(f"data: {data}\n\n")
 
-    if include_usage and rsp._done:
+    if include_usage and rsp.finished:
         completion_tokens = sum(output.length for output in rsp.outputs)
         final_usage = UsageInfo(
             prompt_tokens=prompt_tokens,
@@ -718,9 +770,9 @@ def chat_response_post_processor(
         forced_tool = _forced_tool_choice(args)
         constrained_forced_call = (forced_tool is not None and
                                    not _forced_choice_uses_tool_parser(args))
-        if constrained_forced_call:
+        if constrained_forced_call or args.forced_call_prefix is not None:
             # The prompt ends inside the tool call and guided decoding allows
-            # only the arguments value, so none of the output is reasoning.
+            # only the rest of that call, so none of the output is reasoning.
             text, reasoning_text = output.text, ""
         else:
             text, reasoning_text = apply_reasoning_parser(
@@ -780,8 +832,13 @@ def chat_response_post_processor(
                     content=text,
                     reasoning_content=reasoning_text,
                     tool_calls=[
-                        ToolCall(function=FunctionCall(
-                            name=forced_name, arguments=calls[0].parameters))
+                        ToolCall(id=make_tool_call_id(
+                            id_type=args.tool_call_id_type,
+                            func_name=forced_name,
+                            idx=0),
+                                 function=FunctionCall(
+                                     name=forced_name,
+                                     arguments=calls[0].parameters))
                     ])
             else:
                 # No tool markup despite the forced choice (nothing
@@ -798,7 +855,10 @@ def chat_response_post_processor(
         else:
             text, calls = apply_tool_parser(args, output.index, text, False)
             tool_calls = [
-                ToolCall(function=FunctionCall(name=call.name or "",
+                ToolCall(id=make_tool_call_id(id_type=args.tool_call_id_type,
+                                              func_name=call.name,
+                                              idx=call.tool_index),
+                         function=FunctionCall(name=call.name or "",
                                                arguments=call.parameters))
                 for call in calls
             ]
@@ -809,7 +869,7 @@ def chat_response_post_processor(
                                   content=text,
                                   reasoning_content=reasoning_text,
                                   tool_calls=tool_calls)
-        disaggregated_params = to_disaggregated_params(
+        disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         if (disaggregated_params is not None and args.chat_template_kwargs
                 and args.reasoning_parser
@@ -879,6 +939,16 @@ class CompletionPostprocArgs(PostprocArgs):
     detokenize: bool = True
     prompt: Optional[str] = None
     return_logprobs: bool = False
+    # The prompt's token ids, set when an echoed prompt reports logprobs: the
+    # echoed logprobs start with one entry per prompt token.
+    prompt_token_ids: Optional[List[int]] = None
+    # Per choice, the text offset of its next streamed logprob token: the
+    # running length of the token strings it has reported, the echoed prompt's
+    # included, so that streamed offsets match the non-streamed response.
+    logprob_text_offsets: dict[int, int] = field(default_factory=dict)
+    # Indices of the choices whose streamed logprobs already start with the
+    # echoed prompt's entries.
+    echoed_prompt_logprobs: Set[int] = field(default_factory=set)
     stream_options: Optional[StreamOptions] = None
     ctx_usage: Optional[UsageInfo] = None
     # Cache per-request stream metadata so every chunk reuses the same response
@@ -911,6 +981,8 @@ def create_completion_logprobs(token_ids: List[int],
     token_logprobs = []
     top_logprobs_list = []
     tokens = []
+    # A token's offset is where it starts: the length of the text before it.
+    offset = initial_offset
     for token_id, logprob in zip(token_ids, logprobs):
         if isinstance(logprob, dict):
             token_logprobs.append(max(logprob[token_id].logprob, -9999.0))
@@ -923,15 +995,87 @@ def create_completion_logprobs(token_ids: List[int],
             token_logprobs.append(max(logprob, -9999.0))
 
         token = tokenizer.decode(token_id)
-        if len(text_offset) == 0:
-            text_offset.append(initial_offset)
-        else:
-            text_offset.append(text_offset[-1] + len(token))
+        text_offset.append(offset)
+        offset += len(token)
         tokens.append(token)
     return CompletionLogProbs(text_offset=text_offset,
                               token_logprobs=token_logprobs,
                               tokens=tokens,
                               top_logprobs=top_logprobs_list)
+
+
+def create_echo_prompt_logprobs(
+        prompt_token_ids: List[int], tokenizer: TransformersTokenizer,
+        prompt_logprobs: List[float] | TokenLogprobs) -> CompletionLogProbs:
+    """Logprobs of an echoed prompt, one entry per prompt token.
+
+    The first prompt token has no context, so its logprob is None, as in the
+    OpenAI completions API. Entry ``t`` of ``prompt_logprobs`` scores prompt
+    token ``t + 1``; an entry past the prompt scores the first generated token,
+    which the generated logprobs report.
+    """
+    if not prompt_token_ids:
+        raise ValueError("prompt_token_ids must be non-empty")
+    first_token = tokenizer.decode(prompt_token_ids[0])
+    scored_ids = prompt_token_ids[1:]
+    if len(prompt_logprobs) < len(scored_ids):
+        raise ValueError(
+            f"prompt_logprobs length ({len(prompt_logprobs)}) is shorter than "
+            f"scored prompt tokens ({len(scored_ids)})")
+    scored = create_completion_logprobs(scored_ids,
+                                        tokenizer,
+                                        prompt_logprobs[:len(scored_ids)],
+                                        initial_offset=len(first_token))
+    top_logprobs = ([None] + scored.top_logprobs if prompt_logprobs
+                    and isinstance(prompt_logprobs[0], dict) else [])
+    return CompletionLogProbs(text_offset=[0] + scored.text_offset,
+                              token_logprobs=[None] + scored.token_logprobs,
+                              tokens=[first_token] + scored.tokens,
+                              top_logprobs=top_logprobs)
+
+
+def _echo_prompt_logprobs(
+        args: CompletionPostprocArgs, output: CompletionOutput,
+        outputs: List[CompletionOutput]) -> Optional[CompletionLogProbs]:
+    """Logprobs of the echoed prompt, or None if there are none to report.
+
+    Every choice shares the prompt. With n > 1 each choice is its own
+    sequence, and its output gets the prompt logprobs only with its own
+    first response, which can come after another choice's; until then the
+    choice takes them from another output.
+    """
+    if not (args.echo and args.prompt_token_ids):
+        return None
+    prompt_logprobs = output.prompt_logprobs or next(
+        (other.prompt_logprobs
+         for other in outputs if other.prompt_logprobs), None)
+    if not prompt_logprobs:
+        return None
+    return create_echo_prompt_logprobs(args.prompt_token_ids, args.tokenizer,
+                                       prompt_logprobs)
+
+
+def _token_text_length(logprobs: CompletionLogProbs) -> int:
+    """Characters taken by the token strings of ``logprobs``."""
+    return sum(len(token) for token in logprobs.tokens)
+
+
+def _echoed_text_length(args: CompletionPostprocArgs) -> int:
+    """Where generated tokens start when the echoed prompt reports no logprobs.
+
+    The response text still starts with the prompt text (on the TensorRT
+    backend, for example), so generated offsets start after it.
+    """
+    return len(args.prompt) if args.echo and isinstance(args.prompt, str) else 0
+
+
+def _join_completion_logprobs(first: CompletionLogProbs,
+                              second: CompletionLogProbs) -> CompletionLogProbs:
+    return CompletionLogProbs(
+        text_offset=first.text_offset + second.text_offset,
+        token_logprobs=first.token_logprobs + second.token_logprobs,
+        tokens=first.tokens + second.tokens,
+        top_logprobs=first.top_logprobs + second.top_logprobs)
 
 
 @nvtx_range_debug("completion_stream_post_processor")
@@ -951,19 +1095,18 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         include_usage = False
         include_continuous_usage = False
 
-    if not ranks_stable and not rsp._done:
+    if not ranks_stable and not rsp.finished:
         return res
 
     for output in rsp.outputs:
         i = output.index
         if finish_reason_sent.get(i, False):
             continue
-        emit_finish = (ranks_stable or rsp._done) and (output.finish_reason
-                                                       is not None)
+        emit_finish = (ranks_stable or rsp.finished) and (output.finish_reason
+                                                          is not None)
         delta_text = output.text_diff if ranks_stable else output.text
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
-        text_offset = output._last_text_len if ranks_stable else 0
         if args.echo and args.first_iteration:
             delta_text = args.prompt + delta_text
         choice = CompletionResponseStreamChoice(
@@ -982,8 +1125,29 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         if emit_finish:
             finish_reason_sent[i] = True
         if args.return_logprobs:
+            # Each choice's logprobs start with the prompt's entries once, in
+            # its first chunk that has them.
+            prompt_logprobs = None
+            if output.index not in args.echoed_prompt_logprobs:
+                prompt_logprobs = _echo_prompt_logprobs(args, output,
+                                                        rsp.outputs)
+            if prompt_logprobs is not None:
+                args.echoed_prompt_logprobs.add(output.index)
+                offset = _token_text_length(prompt_logprobs)
+            else:
+                # Offsets run on over the token strings already reported, as
+                # in the non-streamed response. The detokenized text can be
+                # shorter: it leaves out skipped special tokens and the bytes
+                # of an unfinished character.
+                offset = args.logprob_text_offsets.get(
+                    i, _echoed_text_length(args))
             choice.logprobs = create_completion_logprobs(
-                token_ids, args.tokenizer, logprobs, text_offset)
+                token_ids, args.tokenizer, logprobs, offset)
+            args.logprob_text_offsets[i] = offset + _token_text_length(
+                choice.logprobs)
+            if prompt_logprobs is not None:
+                choice.logprobs = _join_completion_logprobs(
+                    prompt_logprobs, choice.logprobs)
 
         chunk = CompletionStreamResponse(model=args.model,
                                          choices=[choice],
@@ -999,7 +1163,7 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         data = chunk.model_dump_json(exclude_unset=False)
         res.append(f"data: {data}\n\n")
 
-    if include_usage and rsp._done:
+    if include_usage and rsp.finished:
         completion_tokens = sum(output.length for output in rsp.outputs)
         final_usage = UsageInfo(
             prompt_tokens=prompt_tokens,
@@ -1032,7 +1196,7 @@ def completion_response_post_processor(
         text = output.text
         if args.echo:
             text = args.prompt + text
-        disaggregated_params = to_disaggregated_params(
+        disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         choice = CompletionResponseChoice(
             text=text if args.detokenize else "",
@@ -1053,8 +1217,15 @@ def completion_response_post_processor(
         if args.return_logprobs:
             logprobs = output.logprobs
             token_ids = output.token_ids
+            prompt_logprobs = _echo_prompt_logprobs(args, output, rsp.outputs)
+            generated_offset = (_echoed_text_length(args)
+                                if prompt_logprobs is None else
+                                _token_text_length(prompt_logprobs))
             choice.logprobs = create_completion_logprobs(
-                token_ids, args.tokenizer, logprobs)
+                token_ids, args.tokenizer, logprobs, generated_offset)
+            if prompt_logprobs is not None:
+                choice.logprobs = _join_completion_logprobs(
+                    prompt_logprobs, choice.logprobs)
 
         completion_tokens += output.length
         choices.append(choice)
@@ -1112,7 +1283,7 @@ def chat_harmony_post_processor(
     )
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
     rewrite_usage_response_from_ctx(response, ctx_usage)
-    return response
+    return redact_response_opaque_state(response, preserve_context_only=True)
 
 
 @nvtx_range_debug("chat_harmony_streaming_post_processor")
@@ -1138,7 +1309,7 @@ def chat_harmony_streaming_post_processor(
         result=rsp,
         model=args.model,
         request_id=str(rsp.id),
-        done=rsp._done,
+        done=rsp.finished,
         num_prompt_tokens=prompt_tokens,
         first_iteration=args.first_iteration,
         stream_options=args.stream_options,
@@ -1175,7 +1346,7 @@ class ResponsesAPIPostprocArgs(PostprocArgs):
 def responses_api_post_processor(
         rsp: GenerationResult,
         args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
-    return responses_api_create_response_non_store(
+    response = responses_api_create_response_non_store(
         generation_result=rsp,
         request=args.request,
         sampling_params=args.sampling_params,
@@ -1186,6 +1357,9 @@ def responses_api_post_processor(
         num_prompt_tokens=args.usage_num_prompt_tokens(),
         tokenizer=args.tokenizer,
     )
+    if not is_context_only_disagg_params(args.request.disaggregated_params):
+        response = redact_response_opaque_state(response)
+    return response
 
 
 @nvtx_range_debug("responses_api_streaming_post_processor")
@@ -1195,8 +1369,58 @@ def responses_api_streaming_post_processor(
         raise ValueError(
             "streaming_processor is required for streaming post-processing")
     outputs = args.streaming_processor.process_single_output(rsp)
-    if rsp._done:
+    if rsp.finished:
         outputs.append(
             args.streaming_processor.get_final_response_non_store(
                 rsp, args.usage_num_prompt_tokens(), tokenizer=args.tokenizer))
     return outputs
+
+
+class PostprocStrategy(ABC):
+    """How a handler gets the post-processed result of one engine response.
+
+    A server chooses one strategy at construction from
+    num_postprocess_workers. WorkerPostprocStrategy: a postproc worker
+    already ran the post-processor and the frontend stored its return value
+    on outputs[0]. InlinePostprocStrategy: run the post-processor in the
+    server process.
+
+    With n > 1 the two are not equivalent in what the frontend records: in
+    worker mode only outputs[0] carries the result and the metrics arrive
+    merged, while inline mode records metrics per candidate. That difference
+    is known and deliberately not changed here.
+    """
+
+    @abstractmethod
+    def apply(self, result: GenerationResultBase,
+              postproc_params: Optional[PostprocParams]) -> Any:
+        """Return the post-processed value for one engine response."""
+
+    @abstractmethod
+    async def apply_async(self, result: GenerationResultBase,
+                          inline: Callable[[], Awaitable[Any]]) -> Any:
+        """Like apply, for in-server post-processing that is a coroutine."""
+
+
+class WorkerPostprocStrategy(PostprocStrategy):
+
+    def apply(self, result, postproc_params):
+        return result.outputs[0].postprocess_result
+
+    async def apply_async(self, result, inline):
+        return result.outputs[0].postprocess_result
+
+
+class InlinePostprocStrategy(PostprocStrategy):
+
+    def apply(self, result, postproc_params):
+        return postproc_params.post_processor(result,
+                                              postproc_params.postproc_args)
+
+    async def apply_async(self, result, inline):
+        return await inline()
+
+
+def select_postproc_strategy(postproc_worker_enabled: bool) -> PostprocStrategy:
+    return (WorkerPostprocStrategy()
+            if postproc_worker_enabled else InlinePostprocStrategy())

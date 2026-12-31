@@ -23,7 +23,7 @@ Covers the three P0 guarantees:
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, sentinel
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -69,6 +69,7 @@ def _model_config(lb_config=None, num_hidden_layers=NUM_HIDDEN_LAYERS):
         mapping=Mapping(),
         max_num_tokens=8192,
         moe_max_num_tokens=8192,
+        cuda_graph_batch_sizes=(),
         use_cute_dsl_blockscaling_mm=False,
         # Forwarded to the drafter so its position table is sized by what the
         # runtime serves rather than max_position_embeddings. A real
@@ -108,6 +109,18 @@ def test_dspark_draft_config_inherits_load_balancer():
     # The very same object, so MoeLoadBalancerConfig.setup() done on the target
     # side is already visible to the draft.
     assert kwargs["moe_load_balancer"] is lb_config
+
+
+@pytest.mark.parametrize("backend", [None, "CUTLASS"])
+def test_dspark_marks_draft_without_changing_other_backends(backend):
+    target = _model_config()
+    target.moe_backend = "MEGAMOE_CUTEDSL"
+    target.use_low_precision_moe_combine = True
+    spec = _spec_config(SpeculativeDecodingMode.DSPARK)
+    spec.moe_backend = backend
+    kwargs = external_drafter_config_kwargs(target, spec)
+    assert kwargs["moe_backend"] == (backend or target.moe_backend)
+    assert kwargs["is_speculative_draft"] and kwargs["use_low_precision_moe_combine"]
 
 
 def test_dspark_draft_config_does_not_recurse_into_spec_dec():
@@ -252,7 +265,8 @@ def test_standalone_dspark_drafter_loads_its_own_checkpoint_with_the_draft_tacti
     assert (kwargs["moe_backend"], kwargs["moe_tactic"]) == ("AUTO", "grouped_gemm")
 
 
-def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch):
+@pytest.mark.parametrize("batch_sizes", [(), (2, 4), (1, 4)])
+def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch, batch_sizes):
     model_config = _per_layer_dynamic_model_config("trtllm.cutedsl.mega_moe.nvfp4")
     model_config.spec_config = SimpleNamespace(
         spec_dec_mode=SpeculativeDecodingMode.DSPARK,
@@ -262,15 +276,18 @@ def test_embedded_dspark_builder_selects_under_the_targets_eplb(monkeypatch):
         moe_backend=None,
         moe_tactic=None,
     )
+    model_config.cuda_graph_batch_sizes = batch_sizes
     draft_config = SimpleNamespace(pretrained_config=SimpleNamespace(model_type="deepseek_v4"))
-    draft_cls = Mock(return_value=sentinel.draft)
+    built = SimpleNamespace(dspark_model=SimpleNamespace())
+    draft_cls = Mock(return_value=built)
     monkeypatch.setattr(modeling_dspark, "count_dspark_stages", lambda checkpoint_dir: NUM_STAGES)
     monkeypatch.setattr(modeling_dspark, "validate_dspark_eplb_layer_base", lambda *args: None)
     monkeypatch.setattr(modeling_dspark, "DSv4DSparkForCausalLM", draft_cls)
 
     draft = modeling_dspark._build_dspark_draft(model_config, draft_config, None, SimpleNamespace())
 
-    assert draft is sentinel.draft
+    assert draft is built
+    assert draft.dspark_model.captures_batch_one_graph is (1 in batch_sizes)
     assert draft_cls.call_args.kwargs["draft_moe_selection"] == MoESelection(
         backend="MEGAMOE_CUTEDSL"
     )

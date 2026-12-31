@@ -265,7 +265,7 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
 
     advice = {Group.TORCH_UNATTRIBUTED: "reduce max_num_tokens"}
 
-    def summary(unattributed, activation, headline=""):
+    def summary(unattributed, activation, headline="", sites=None, baseline_sites=None):
         frame = _typical(
             process=20 * GIB + unattributed,
             reserved=2 * GIB + unattributed,
@@ -276,9 +276,11 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
                 frame,
                 group_totals(frame),
                 baseline=_baseline(),
+                baseline_sites=baseline_sites,
                 advice=advice,
                 headline=headline,
                 startup_report=StartupReport(MemoryPlan(8 * GIB, activation), None, None),
+                unattributed_sites=sites,
             )
         )
 
@@ -290,6 +292,47 @@ def test_activations_of_the_failing_step_are_not_called_held_memory():
     text = summary(10 * GIB, activation=4 * GIB, headline="OUT OF MEMORY")
     assert "6.00 GiB more than the profiled forward pass allocated (4.00 GiB)" in text, "excess"
     assert "TLLM_MEM_MONITOR_STACKS=1" in text
+
+    # A startup site unchanged since baseline must not be blamed for post-warmup growth.
+    text = summary(
+        10 * GIB,
+        activation=4 * GIB,
+        headline="OUT OF MEMORY",
+        sites={"startup.py:init": 2 * GIB},
+        baseline_sites={"startup.py:init": 2 * GIB},
+    )
+    assert "startup.py:init" not in text.split("Suggestion:")[1]
+    assert "TLLM_MEM_MONITOR_STACKS=1" in text
+
+    text = summary(
+        10 * GIB,
+        activation=4 * GIB,
+        headline="OUT OF MEMORY",
+        sites={"startup.py:init": 2 * GIB, "serving.py:leak": 7 * GIB},
+        baseline_sites={"startup.py:init": 2 * GIB},
+    )
+    assert "serving.py:leak" in text.split("Suggestion:")[1]
+    assert "TLLM_MEM_MONITOR_STACKS=1" not in text
+
+    # Rank sites by delta above baseline, not absolute current size: site A grew
+    # by 1 GiB (8 -> 9 GiB) while site B grew by 3 GiB (0 -> 3 GiB).
+    frame = _typical(process=32 * GIB, reserved=14 * GIB, live=13 * GIB)
+    baseline = {**_baseline(), Group.TORCH_UNATTRIBUTED: 8 * GIB}
+    text = "\n".join(
+        render_summary(
+            frame,
+            group_totals(frame),
+            baseline=baseline,
+            baseline_sites={"site_a.py:grow": 8 * GIB},
+            advice=advice,
+            headline="OUT OF MEMORY",
+            startup_report=StartupReport(MemoryPlan(8 * GIB, 1 * GIB), None, None),
+            unattributed_sites={"site_a.py:grow": 9 * GIB, "site_b.py:new": 3 * GIB},
+        )
+    )
+    suggestion = text.split("Suggestion:")[1]
+    assert "site_b.py:new" in suggestion and "3.00 GiB" in suggestion
+    assert "site_a.py:grow" not in suggestion
 
     # Without a failure, growth is named only when the part beyond the
     # activations is large.

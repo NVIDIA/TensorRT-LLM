@@ -52,6 +52,7 @@ def _head() -> lili.LiLiCorrHead:
     return head
 
 
+@pytest.mark.cpu_only
 def test_head_matches_reference_scores() -> None:
     """Compare all start/transition potentials with a frozen Model Optimizer reference."""
     head = _head()
@@ -82,6 +83,7 @@ def test_head_matches_reference_scores() -> None:
     torch.testing.assert_close(pairs, expected_pairs, atol=2e-5, rtol=2e-5)
 
 
+@pytest.mark.cpu_only
 def test_candidate_walk_follows_the_selected_predecessor() -> None:
     start = torch.tensor([[1.0, 4.0], [5.0, 1.0]])
     pairs = torch.tensor(
@@ -97,6 +99,7 @@ def test_candidate_walk_follows_the_selected_predecessor() -> None:
     torch.testing.assert_close(lili.lilicorr_proposal_logits(start, pairs[:, :0]), start[:, None])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tp_size", [1, 4])
 def test_worker_normalizes_full_vocabulary(tp_size: int) -> None:
     torch.manual_seed(21)
@@ -145,12 +148,14 @@ def test_worker_normalizes_full_vocabulary(tp_size: int) -> None:
         assert (actual > -torch.inf).sum() == expected_ids.numel()
 
 
+@pytest.mark.cpu_only
 def test_projection_cache_uses_activation_dtype() -> None:
     packed = SimpleNamespace(weight=torch.zeros(8, 8, dtype=torch.uint8), dtype=torch.bfloat16)
     assert dflash_context_dtype(SimpleNamespace(fc=packed)) == torch.bfloat16
     assert dflash_context_dtype(SimpleNamespace(fc=nn.Linear(8, 8))) == torch.float32
 
 
+@pytest.mark.cpu_only
 def test_partial_acceptance_selects_normalized_target_row() -> None:
     model = lili.LiLiCorrForCausalLM.__new__(lili.LiLiCorrForCausalLM)
     nn.Module.__init__(model)
@@ -171,6 +176,7 @@ def test_partial_acceptance_selects_normalized_target_row() -> None:
     assert not torch.allclose(actual, raw)
 
 
+@pytest.mark.cpu_only
 def test_worker_rejects_unsupported_layout_before_collectives() -> None:
     worker = DFlashWorker.__new__(DFlashWorker)
     worker.mapping = SimpleNamespace(tp_size=2, tp_rank=0, enable_attention_dp=False)
@@ -240,6 +246,7 @@ def _startup_worker(
     return worker
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 def test_worker_rejects_oversized_draft_at_setup() -> None:
     model = lili.LiLiCorrForCausalLM(_draft_config(), dflash_attention_backend="VANILLA")
@@ -248,6 +255,7 @@ def test_worker_rejects_oversized_draft_at_setup() -> None:
         worker.set_draft_model(model)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 def test_worker_requires_resolved_capture_layers_at_setup() -> None:
     config = _draft_config()
@@ -258,6 +266,7 @@ def test_worker_requires_resolved_capture_layers_at_setup() -> None:
         worker.set_draft_model(model)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("marker", ["architecture", "projector_type", "lilicorr_enabled", "plain"])
 def test_checkpoint_markers_route_to_the_correct_drafter(marker: str) -> None:
@@ -391,6 +400,7 @@ def test_lilicorr_real_backbone_forward_matches_reference() -> None:
     assert not torch.allclose(hidden, bypassed, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.cpu_only
 def test_laguna_lilicorr_is_rejected() -> None:
     config = _draft_config()
     config.pretrained_config.architectures = ["LagunaForCausalLM", "LiLiCorrDraftModel"]
@@ -489,6 +499,7 @@ def test_laguna_for_causal_lm_forward() -> None:
     torch.testing.assert_close(actual_logits, reference_logits.float(), atol=1e-2, rtol=2e-3)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("settings", [None, {}])
 def test_plain_dflash_accepts_empty_checkpoint_settings(settings: dict | None) -> None:
@@ -507,6 +518,7 @@ def test_plain_dflash_accepts_empty_checkpoint_settings(settings: dict | None) -
     assert model.block_size == 4 and model.mask_token_id == 15
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("missing", ["dflash_config", "null_dflash_config", "block_size"])
 def test_missing_checkpoint_settings_have_clear_errors(missing: str) -> None:
@@ -524,6 +536,7 @@ def test_missing_checkpoint_settings_have_clear_errors(missing: str) -> None:
         lili.LiLiCorrForCausalLM(config, dflash_attention_backend="VANILLA")
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize(
     "settings, message",
@@ -541,6 +554,7 @@ def test_invalid_convolution_and_causal_settings(settings: dict, message: str) -
         lili.LiLiCorrForCausalLM(config, dflash_attention_backend="VANILLA")
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("is_causal", [None, False, True])
 def test_lilicorr_attention_is_noncausal_with_symmetric_windows(is_causal: bool | None) -> None:
@@ -558,6 +572,7 @@ def test_lilicorr_attention_is_noncausal_with_symmetric_windows(is_causal: bool 
     assert model._get_attention_mask_args(1) == (False, (-1, -1))
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 @pytest.mark.parametrize("algo", [None, QuantAlgo.NVFP4, QuantAlgo.W4A16_NVFP4])
 def test_projection_width_comes_from_checkpoint(algo: QuantAlgo | None) -> None:
@@ -584,6 +599,7 @@ def test_projection_width_comes_from_checkpoint(algo: QuantAlgo | None) -> None:
     assert not weights
 
 
+@pytest.mark.cpu_only
 @pytest.mark.usefixtures("lightweight_backbone")
 def test_dense_projection_rejects_scale_keys_with_checkpoint_context() -> None:
     config = _draft_config()
@@ -602,6 +618,7 @@ def test_dense_projection_rejects_scale_keys_with_checkpoint_context() -> None:
         model._load_target_projection(weights)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize("reduce_output", [False, True])
 @pytest.mark.parametrize(
@@ -674,6 +691,7 @@ def test_mlp_rebuild_preserves_parallel_layout(
     assert not config.skip_create_weights_in_init
 
 
+@pytest.mark.cpu_only
 def test_checkpoint_loading_preserves_metadata_scales_and_own_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

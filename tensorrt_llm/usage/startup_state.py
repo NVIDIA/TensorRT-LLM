@@ -162,7 +162,7 @@ def _read(path: Path, now: float) -> tuple[int, str]:
             and type(last_failure) in (int, float)
         )
     except (TypeError, ValueError, KeyError):
-        valid = False
+        return 0, "new"
     if not valid:
         return 0, "new"
     if now - last_failure > _STREAK_EXPIRY_SECONDS:

@@ -280,11 +280,16 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
                 events.append("runtime_lora")
                 self._lora_ready = True
 
+        def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
+            assert device == torch.device("cpu")
+            events.append("prepare_gemm_allreduce")
+
         def initialize_offload_pipeline(self):
+            events.append("offload")
             self.offloader.initialize()
 
         def torch_compile(self):
-            pass
+            events.append("compile")
 
         def _setup_cache_acceleration(self):
             events.append("cache_acceleration")
@@ -294,6 +299,7 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
         runtime_lora_config=RuntimeLoRAConfig(path="/tmp/lora.safetensors"),
     )
     config = DiffusionPipelineConfig(runtime_lora=args.runtime_lora_config)
+    config.torch_compile.enable = True
 
     monkeypatch.setattr(PipelineLoader, "_resolve_checkpoint_dir", lambda self, path: path)
     monkeypatch.setattr(PipelineLoader, "_resolve_pipeline_config", lambda self, path: {})
@@ -314,6 +320,12 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
 
     PipelineLoader(args, device="cpu").load(skip_warmup=True)
 
+    assert events.count("prepare_gemm_allreduce") == 1
+    preparation = events.index("prepare_gemm_allreduce")
+    assert events.index("post_load_weights") < preparation < events.index("offload")
+    assert events.index("runtime_lora") < preparation
+    assert events.count("compile") == 1
+    assert preparation < events.index("compile")
     assert events.count("runtime_lora") == 1
     if step_quant:
         assert events.index("load_weights") < events.index("runtime_lora")

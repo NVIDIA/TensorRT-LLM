@@ -681,6 +681,9 @@ class _StubAdapter(CacheReuseAdapter):
 
 
 class _FakeReq:
+    py_request_id: int
+    py_beam_width: int
+
     def __init__(self, prompt_len: int):
         self.prompt_len = prompt_len
 
@@ -773,6 +776,7 @@ class TestTransceiverContextManager:
     def _tc():
         # Bypass the heavy __init__ (cuda device, TransferWorker, dist broadcasts).
         tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
         tc._send_sessions = {}
         tc._recv_sessions = {}
         tc._send_reqs = {}

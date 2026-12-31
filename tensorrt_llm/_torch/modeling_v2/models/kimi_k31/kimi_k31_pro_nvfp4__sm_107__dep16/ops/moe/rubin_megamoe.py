@@ -19,11 +19,13 @@ bucket primed in the tuning pass. Also here, for the targets' construction (not 
 
 from __future__ import annotations
 
+import os
 from typing import Any, Sequence
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm.logger import logger
 
 from ....ops.moe._rubin_moe_common import SF_VEC, dequantize_nvfp4, quantize_nvfp4
 from ...kernels.moe.rubin_megamoe import (
@@ -41,6 +43,21 @@ from ...kernels.moe.rubin_megamoe import run as _launch
 #: Kimi K3.1: experts per token, the SiTU soft caps.
 TOP_K = 16
 SITU = (4.0, 25.0)
+
+_LARGE_TACTIC_ENV = "TRTLLM_K31_MEGAMOE_LARGE_TACTIC"
+_LARGE_BUCKET_TACTIC = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 3),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+)
+_LARGE_BUCKET_TACTICS = dict.fromkeys((4096, 8192), _LARGE_BUCKET_TACTIC)
 
 
 def megamoe_ep_group(mapping: Any) -> Any:
@@ -85,6 +102,7 @@ def rubin_megamoe_workspace(
     *,
     rungs: Sequence[int] = SM107_RUNGS,
     pusher_ctas: int | None = None,
+    adaptive_route_experts: int = 0,
 ) -> MegaMoeWorkspace:
     """MegaMoE's buffers for every bucket of the ladder, rendezvoused over ``group``.
 
@@ -93,8 +111,24 @@ def rubin_megamoe_workspace(
     ``rungs``: the ladder below the top (the engine's SM107 rungs). ``pusher_ctas``: the
     generation kernel's token-exchange pusher CTAs, None for its default (``build_workspace``).
     Collective over ``group`` when ``ep_size`` > 1, bucket by bucket in ladder order.
+    Set ``TRTLLM_K31_MEGAMOE_LARGE_TACTIC=stages2`` on every EP rank before
+    construction to opt in to the 4096- and 8192-row tactics on this DEP16 target.
+    For serving, set the variable through ``env_overrides``.
     """
-    return build_workspace(
+    choice = os.environ.get(_LARGE_TACTIC_ENV, "")
+    if ep_size == 16:
+        # Exchange even invalid values so every rank can fail before workspace rendezvous.
+        choices = [""] * ep_size
+        torch.distributed.all_gather_object(choices, choice, group=group)
+        if len(set(choices)) > 1:
+            raise ValueError(
+                f"{_LARGE_TACTIC_ENV} must match on all EP ranks, "
+                f"got {choices!r} in EP group rank order"
+            )
+    if choice not in ("", "stages2"):
+        raise ValueError(f"{_LARGE_TACTIC_ENV} must be unset or 'stages2', got {choice!r}")
+    tactics = _LARGE_BUCKET_TACTICS if choice == "stages2" and ep_size == 16 else None
+    workspace = build_workspace(
         group,
         ep_rank,
         ep_size,
@@ -108,7 +142,15 @@ def rubin_megamoe_workspace(
         situ=SITU,
         rungs=rungs,
         pusher_ctas=pusher_ctas,
+        tactics=tactics,
+        adaptive_route_experts=adaptive_route_experts,
     )
+    if ep_rank == 0 and choice:
+        overridden = [
+            bucket.max_tokens for bucket in workspace.buckets if bucket.precomputed_tactic
+        ]
+        logger.info(f"Kimi K3.1 MegaMoE {choice} tactic buckets (rows per rank): {overridden}")
+    return workspace
 
 
 def megamoe_bucket(ws: MegaMoeWorkspace, chunk_max_tokens: int, num_tokens: int) -> MegaMoeBucket:
@@ -204,6 +246,7 @@ class RubinMegamoe(OpWrapper):
         ws: MegaMoeWorkspace,
         chunk_max_tokens: int,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> torch.Tensor:
         return _launch(
             ws,
@@ -214,6 +257,7 @@ class RubinMegamoe(OpWrapper):
             (fc1_w, fc1_s, fc2_w, fc2_s, fc31_alpha, fc2_alpha, fc1_norm_const),
             chunk_max_tokens,
             num_tokens,
+            adaptive_kwargs,
         )
 
     def reference(
@@ -232,17 +276,30 @@ class RubinMegamoe(OpWrapper):
         ws: MegaMoeWorkspace,
         chunk_max_tokens: int,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> torch.Tensor:
         """This rank's rows, FP32, from every rank's arguments in rank order (a collective).
 
-        Rank ``r`` holds experts ``[r E, (r + 1) E)``. Per expert: FC1 of the dequantized input with
-        the expert scaled by ``fc31_alpha``, SiTU, NVFP4 quantize-dequantize under
-        ``fc1_norm_const``, FC2 with the expert scaled by ``fc2_alpha * fc1_norm_const``, times the
-        routing weight, summed into the row. ``ws`` gives this rank; ``chunk_max_tokens`` is not
-        read.
+        Without ``adaptive_kwargs`` the ids are slot ids: rank ``r`` holds slots ``[r S, (r + 1) S)``
+        of its ``S`` local slots. With them (adaptive EPLB: the dispatch router maps the ids through
+        the route table) the ids are expert ids, ``adaptive_route_experts`` of them: rank ``r``
+        homes experts ``[r E, (r + 1) E)`` in its first ``E`` slots, and every replica of an expert
+        holds its home weights, so the reference reads the home slot; it needs every rank's weights.
+        Per expert: FC1 of the dequantized input with the expert scaled by ``fc31_alpha``, SiTU,
+        NVFP4 quantize-dequantize under ``fc1_norm_const``, FC2 with the expert scaled by
+        ``fc2_alpha * fc1_norm_const``, times the routing weight, summed into the row. Ids below 0
+        route nowhere. ``ws`` gives this rank; ``chunk_max_tokens`` and the route table, statistics
+        and live-row operands of ``adaptive_kwargs`` are not read.
         """
         rank = ws.ep_rank
-        local = fc1_w[0].shape[0]
+        ranks = len(fc1_w)
+        if adaptive_kwargs:
+            experts = int(adaptive_kwargs["adaptive_route_experts"])
+            assert experts > 0 and experts % ranks == 0, (experts, ranks)
+            local = experts // ranks
+            assert local <= fc1_w[0].shape[0], (local, fc1_w[0].shape[0])
+        else:
+            local = fc1_w[0].shape[0]
         rows = x4[rank][:num_tokens].view(torch.uint8)
         x = dequantize_nvfp4(rows, sf[rank][:num_tokens].view(torch.uint8))
         ids_r = ids[rank][:num_tokens].long()
@@ -251,6 +308,7 @@ class RubinMegamoe(OpWrapper):
             for e in ids_r.unique().tolist():
                 if e < 0:
                     continue
+                assert e < local * ranks, f"id {e} past the {local * ranks} ids of {ranks} ranks"
                 owner, j = divmod(e, local)
                 tok, slot = (ids_r == e).nonzero(as_tuple=True)
                 gate, up, down = _expert_weights(
@@ -283,8 +341,10 @@ class RubinMegamoe(OpWrapper):
         ws: MegaMoeWorkspace,
         chunk_max_tokens: int,
         num_tokens: int,
+        adaptive_kwargs: dict | None = None,
     ) -> None:
-        """The kernel reads raw buffers: shapes, dtypes and the bucket are not checked there."""
+        """The kernel reads raw buffers: shapes, dtypes and the bucket are not checked there.
+        ``adaptive_kwargs`` is not checked here."""
         n, h = num_tokens, ws.hidden
         assert tuple(x4.shape) == (n, h // 2) and x4.dtype == torch.uint8, tuple(x4.shape)
         assert tuple(sf.shape) == (n, h // SF_VEC), f"linear scales [{n}, {h // SF_VEC}]"

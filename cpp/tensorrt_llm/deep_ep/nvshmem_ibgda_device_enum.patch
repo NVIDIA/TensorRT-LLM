@@ -1,0 +1,335 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+--- a/src/modules/transport/common/transport_ib_common.h
++++ b/src/modules/transport/common/transport_ib_common.h
+@@ -74,6 +74,7 @@
+     int (*destroy_cq)(struct ibv_cq *cq);
+     int (*destroy_srq)(struct ibv_srq *srq);
+     int (*destroy_ah)(struct ibv_ah *ah);
++    void (*free_device_list)(struct ibv_device **list);
+ };
+ 
+ int nvshmemt_ibv_ftable_init(void **ibv_handle, struct nvshmemt_ibv_function_table *ftable,
+--- a/src/modules/transport/common/transport_ib_common.cpp
++++ b/src/modules/transport/common/transport_ib_common.cpp
+@@ -177,6 +177,7 @@
+     LOAD_SYM(*ibv_handle, "ibv_destroy_cq", ftable->destroy_cq);
+     LOAD_SYM(*ibv_handle, "ibv_destroy_srq", ftable->destroy_srq);
+     LOAD_SYM(*ibv_handle, "ibv_destroy_ah", ftable->destroy_ah);
++    LOAD_SYM(*ibv_handle, "ibv_free_device_list", ftable->free_device_list);
+ 
+     return 0;
+ }
+@@ -184,8 +185,9 @@
+ void nvshmemt_ibv_ftable_fini(void **ibv_handle) {
+     int status;
+ 
+-    if (ibv_handle) {
++    if (ibv_handle && *ibv_handle) {
+         status = dlclose(*ibv_handle);
++        *ibv_handle = NULL;
+         if (status) {
+             NVSHMEMI_ERROR_PRINT("Unable to close libibverbs handle.");
+         }
+--- a/src/modules/transport/ibgda/ibgda.cpp
++++ b/src/modules/transport/ibgda/ibgda.cpp
+@@ -10,6 +10,7 @@
+ #include <driver_types.h>                                // for cudaSuccess, cudaMemcpyHost...
+ #include <endian.h>                                      // for htobe32, htobe64
+ #include <errno.h>                                       // for ENOMEM
++#include <limits.h>                                      // for INT_MAX
+ #include <linux/types.h>                                 // for __be32
+ #include <math.h>                                        // for ceil, log2
+ #include <stddef.h>                                      // for NULL, size_t, offsetof
+@@ -290,10 +291,12 @@
+ 
+ typedef struct {
+     struct nvshmemi_options_s *options;
++    struct ibv_device **dev_list;
+     void *devices;
+     int *dev_ids;
+     int *port_ids;
+     int *selected_dev_ids;
++    int n_devices;
+     int n_dev_ids;
+     int n_devs_selected;
+     int log_level;
+@@ -3174,6 +3177,48 @@
+     return status;
+ }
+ 
++static int ibgda_cleanup_state_resources(nvshmemt_ibgda_state_t *state) {
++    int first_err = 0;
++
++    if (state->devices) {
++        for (int i = 0; i < state->n_devices; i++) {
++            struct ibgda_device *dev = (struct ibgda_device *)state->devices + i;
++            if (dev->pd) {
++                if (ftable.dealloc_pd(dev->pd)) {
++                    NVSHMEMI_ERROR_PRINT("ibv_dealloc_pd failed \n");
++                    if (!first_err) first_err = NVSHMEMX_ERROR_INTERNAL;
++                } else {
++                    dev->pd = NULL;
++                }
++            }
++            if (dev->context && !dev->pd) {
++                if (ftable.close_device(dev->context)) {
++                    NVSHMEMI_ERROR_PRINT("ibv_close_device failed \n");
++                    if (!first_err) first_err = NVSHMEMX_ERROR_INTERNAL;
++                } else {
++                    dev->context = NULL;
++                }
++            }
++        }
++        free(state->devices);
++        state->devices = NULL;
++    }
++
++    if (state->dev_list && ftable.free_device_list) {
++        ftable.free_device_list(state->dev_list);
++        state->dev_list = NULL;
++    }
++
++    free(state->selected_dev_ids);
++    state->selected_dev_ids = NULL;
++    free(state->dev_ids);
++    state->dev_ids = NULL;
++    free(state->port_ids);
++    state->port_ids = NULL;
++
++    return first_err;
++}
++
+ int nvshmemt_ibgda_finalize(nvshmem_transport_t transport) {
+     struct ibgda_device *device = NULL;
+     assert(transport != NULL);
+@@ -3243,46 +3288,35 @@
+         ibgda_destroy_cq_shared_objects(ibgda_state, device);
+     }
+ 
+-    /* Free all devices, not just ones we used. */
+-    for (int i = 0; i < ibgda_state->n_dev_ids; i++) {
+-        device = (struct ibgda_device *)ibgda_state->devices + ibgda_state->dev_ids[i];
+-        if (device->pd) {
+-            status = ftable.dealloc_pd(device->pd);
+-            NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out, "ibv_dealloc_pd failed \n");
+-        }
+-
+-        if (device->context) {
+-            status = ftable.close_device(device->context);
+-            NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+-                                  "ibv_close_device failed \n");
++out:
++    if (transport && transport->state) {
++        int cleanup_status =
++            ibgda_cleanup_state_resources((nvshmemt_ibgda_state_t *)transport->state);
++        if (!status) {
++            status = cleanup_status;
+         }
+-    }
++        free(transport->state);
++        transport->state = NULL;
+ 
+ #ifdef NVSHMEM_USE_GDRCOPY
+-    if (use_gdrcopy) {
+-        nvshmemt_gdrcopy_ftable_fini(&gdrcopy_ftable, &gdr_desc, &gdrcopy_handle);
+-    }
++        if (use_gdrcopy) {
++            nvshmemt_gdrcopy_ftable_fini(&gdrcopy_ftable, &gdr_desc, &gdrcopy_handle);
++        }
+ #endif
+ 
+-    nvshmemt_ibv_ftable_fini(&ibv_handle);
+-
+-    if (transport->state) {
+-        if (ibgda_state->selected_dev_ids) {
+-            free(ibgda_state->selected_dev_ids);
+-            ibgda_state->selected_dev_ids = NULL;
+-        }
+-        free(transport->state);
++        nvshmemt_ibv_ftable_fini(&ibv_handle);
+     }
+ 
+-    if (transport->device_pci_paths) {
+-        for (int i = 0; i < transport->n_devices; i++) {
+-            free(transport->device_pci_paths[i]);
++    if (transport) {
++        if (transport->device_pci_paths) {
++            for (int i = 0; i < transport->n_devices; i++) {
++                free(transport->device_pci_paths[i]);
++            }
++            free(transport->device_pci_paths);
++            transport->device_pci_paths = NULL;
+         }
+-        free(transport->device_pci_paths);
++        free(transport);
+     }
+-
+-out:
+-    free(transport);
+     return status;
+ }
+ 
+@@ -3488,7 +3522,9 @@
+     int pe_hca_map_count = 0;
+     int user_selection = 0;
+     int offset = 0;
++    int dev_ids_cap = MAX_NUM_PES_PER_NODE;
+     int num_devices = 0;
++    bool ibv_initialized = false;
+     int lowest_stream_priority;
+     int highest_stream_priority;
+     int flag;
+@@ -3595,6 +3631,7 @@
+         NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+                            "Unable to dlopen libibverbs. Skipping IBGDA transport.\n");
+     }
++    ibv_initialized = true;
+ 
+ #ifdef NVSHMEM_USE_GDRCOPY
+     if (options->DISABLE_GDRCOPY) {
+@@ -3639,16 +3676,19 @@
+     dev_list = ftable.get_device_list(&num_devices);
+     NVSHMEMI_NULL_ERROR_JMP(dev_list, status, NVSHMEMX_ERROR_INTERNAL, out,
+                             "get_device_list failed \n");
++    ibgda_state->dev_list = dev_list;
+ 
+-    ibgda_state->devices = calloc(MAX_NUM_HCAS, sizeof(struct ibgda_device));
++    ibgda_state->devices =
++        calloc(num_devices > 0 ? (size_t)num_devices : 1, sizeof(struct ibgda_device));
+     NVSHMEMI_NULL_ERROR_JMP(ibgda_state->devices, status, NVSHMEMX_ERROR_OUT_OF_MEMORY, out,
+                             "get_device_list failed \n");
++    ibgda_state->n_devices = num_devices > 0 ? num_devices : 0;
+ 
+-    ibgda_state->dev_ids = (int *)malloc(MAX_NUM_PES_PER_NODE * sizeof(int));
++    ibgda_state->dev_ids = (int *)malloc((size_t)dev_ids_cap * sizeof(int));
+     NVSHMEMI_NULL_ERROR_JMP(ibgda_state->dev_ids, status, NVSHMEMX_ERROR_OUT_OF_MEMORY, out,
+                             "malloc failed \n");
+ 
+-    ibgda_state->port_ids = (int *)malloc(MAX_NUM_PES_PER_NODE * sizeof(int));
++    ibgda_state->port_ids = (int *)malloc((size_t)dev_ids_cap * sizeof(int));
+     NVSHMEMI_NULL_ERROR_JMP(ibgda_state->port_ids, status, NVSHMEMX_ERROR_OUT_OF_MEMORY, out,
+                             "malloc failed \n");
+     if (options->HCA_LIST_provided) {
+@@ -3776,7 +3816,15 @@
+              "Enumerated IB devices in the system - device id=%d (of %d), name=%s, num_ports=%d\n",
+              i, num_devices, name, device->device_attr.phys_port_cnt);
+         int device_used = 0;
+-        for (int p = 1; p <= device->device_attr.phys_port_cnt; p++) {
++        int num_ports = device->device_attr.phys_port_cnt;
++        if (num_ports > MAX_NUM_PORTS) {
++            NVSHMEMI_WARN_PRINT(
++                "device %s reports %d ports, which exceeds MAX_NUM_PORTS (%d); "
++                "only checking the first %d ports.\n",
++                name, num_ports, MAX_NUM_PORTS, MAX_NUM_PORTS);
++            num_ports = MAX_NUM_PORTS;
++        }
++        for (int p = 1; p <= num_ports; p++) {
+             int allowed_device = 1;
+             int replicate_count = 1;
+             if (hca_list_count) {
+@@ -3832,32 +3880,52 @@
+                 NVSHMEMI_NULL_ERROR_JMP(dev_list, status, NVSHMEMX_ERROR_INTERNAL, out,
+                                         "query_gid failed \n");
+ 
+-                if (!device->pd) {
+-                    device->pd = ftable.alloc_pd(device->context);
+-                    NVSHMEMI_NULL_ERROR_JMP(device->pd, status, NVSHMEMX_ERROR_INTERNAL, out,
+-                                            "ibv_alloc_pd failed \n");
+-                }
++                if (replicate_count > 0) {
++                    if (replicate_count > INT_MAX - offset) {
++                        NVSHMEMI_ERROR_JMP(status, NVSHMEMX_ERROR_OUT_OF_MEMORY, out,
++                                           "device mapping count overflow\n");
++                    }
++                    int required_cap = offset + replicate_count;
++                    if (required_cap > dev_ids_cap) {
++                        int new_cap = dev_ids_cap;
++                        while (new_cap < required_cap) {
++                            new_cap = (new_cap > INT_MAX / 2) ? required_cap : new_cap * 2;
++                        }
++                        int *new_dev_ids =
++                            (int *)realloc(ibgda_state->dev_ids, (size_t)new_cap * sizeof(int));
++                        NVSHMEMI_NULL_ERROR_JMP(new_dev_ids, status, NVSHMEMX_ERROR_OUT_OF_MEMORY,
++                                                out, "realloc failed \n");
++                        ibgda_state->dev_ids = new_dev_ids;
++                        int *new_port_ids =
++                            (int *)realloc(ibgda_state->port_ids, (size_t)new_cap * sizeof(int));
++                        NVSHMEMI_NULL_ERROR_JMP(new_port_ids, status, NVSHMEMX_ERROR_OUT_OF_MEMORY,
++                                                out, "realloc failed \n");
++                        ibgda_state->port_ids = new_port_ids;
++                        dev_ids_cap = new_cap;
++                    }
+ 
+-                for (int k = 0; k < replicate_count; k++) {
+-                    ibgda_state->dev_ids[offset] = i;
+-                    ibgda_state->port_ids[offset] = p;
+-                    offset++;
+-                }
++                    if (!device->pd) {
++                        device->pd = ftable.alloc_pd(device->context);
++                        NVSHMEMI_NULL_ERROR_JMP(device->pd, status, NVSHMEMX_ERROR_INTERNAL, out,
++                                                "ibv_alloc_pd failed \n");
++                    }
+ 
+-                device_used = 1;
++                    for (int k = 0; k < replicate_count; k++) {
++                        ibgda_state->dev_ids[offset] = i;
++                        ibgda_state->port_ids[offset] = p;
++                        offset++;
++                    }
++
++                    device_used = 1;
++                }
+             }
+         }
+ 
+         if (!device_used) {
+             status = ftable.close_device(device->context);
+-            if (device->pd) {
+-                status = ftable.dealloc_pd(device->pd);
+-            }
+-
+             device->context = NULL;
+-            device->pd = NULL;
+             NVSHMEMI_NZ_ERROR_JMP(status, NVSHMEMX_ERROR_INTERNAL, out,
+-                                  "ibv_close_device or ibv_dealloc_pd failed \n");
++                                  "ibv_close_device failed \n");
+             continue;
+         }
+ 
+@@ -3985,11 +4053,21 @@
+         }
+         if (transport) {
+             if (transport->device_pci_paths) {
++                for (int i = 0; i < transport->n_devices; i++) {
++                    free(transport->device_pci_paths[i]);
++                }
+                 free(transport->device_pci_paths);
+             }
++            if (transport->state) {
++                ibgda_cleanup_state_resources((nvshmemt_ibgda_state_t *)transport->state);
++                free(transport->state);
++                transport->state = NULL;
++            }
+             free(transport);
+         }
++        if (ibv_initialized) {
++            nvshmemt_ibv_ftable_fini(&ibv_handle);
++        }
+     }
+-    // TODO: Implement cleanup
+     return status;
+ }

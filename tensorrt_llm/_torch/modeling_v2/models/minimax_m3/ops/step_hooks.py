@@ -13,7 +13,9 @@ compiled into TensorRT-LLM (no Triton) and writes exactly what the engine's own 
 * ``msa_kv_update``: ``MsaRuntimePolicy.kv_update``, the MSA KV-length correction in one launch instead of the
   metadata's ~23 one-CTA torch kernels;
 * ``M3DSparkStepFold``: ``RuntimeHooks.spec_step_fold`` for the in-tree DSpark worker, the engine's previous-batch
-  input gathers in one ``step_gather`` launch (the sampler keeps its own slot stores).
+  input gathers in one ``step_gather`` launch (the sampler keeps its own slot stores);
+* ``cpp_step_pack``: ``RuntimeHooks.step_input_pack_factory``, the engine's step-input pack with the target's options
+  that launches no Triton kernel (``StepInputPack`` ``cpp_scatter``).
 
 Each callable returns False, having written nothing, for an operand outside what its kernel covers; the caller then
 runs its own lines. A target installs them only when ``ops_available()``. ``M3DSparkStepFold`` keeps the TP8 class's
@@ -22,12 +24,14 @@ name and gather but none of its forward-tail staging (the DSpark forward does no
 
 from __future__ import annotations
 
-from typing import Optional
+import functools
+from typing import Callable, Optional
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
+from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
 from tensorrt_llm.logger import logger
 
 _ENGAGED: set = set()
@@ -65,6 +69,28 @@ def _op(hook: str):
     if hook not in _OPS:
         _OPS[hook] = _LOOKUPS[hook]()
     return _OPS[hook]
+
+
+def cpp_step_pack(
+    *,
+    parallel_scatter: bool,
+    in_graph: bool,
+    early_copy: bool,
+    step_epoch: bool,
+    prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]],
+) -> Callable[[torch.device], StepInputPack]:
+    """``RuntimeHooks.step_input_pack_factory``: ``device -> StepInputPack`` with these options (the target's
+    ``pack_*`` hooks) and ``cpp_scatter``, so every eager flush takes the native serial scatter and the in-graph
+    prologue runs only as ``prologue_op``."""
+    return functools.partial(
+        StepInputPack,
+        parallel_scatter=parallel_scatter,
+        in_graph=in_graph,
+        early_copy=early_copy,
+        step_epoch=step_epoch,
+        prologue_op=prologue_op,
+        cpp_scatter=True,
+    )
 
 
 def ops_available() -> bool:

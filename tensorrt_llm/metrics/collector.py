@@ -62,6 +62,30 @@ _PROCESSING_TIME_BUCKETS = (
 )
 
 
+def speculative_config_info(args: "BaseLlmArgs") -> Optional[Dict[str, str]]:
+    """Summarize the speculative-decoding config of ``args`` as string labels.
+
+    Returns None when speculative decoding is not configured. The summary is
+    shared by the Prometheus config-info gauge and the ``/v1/models`` metadata
+    that benchmark clients read to choose their EOS handling.
+    """
+    spec_config_obj = getattr(args, "speculative_config", None) or getattr(
+        args, "decoding_config", None)
+    if spec_config_obj is None:
+        return None
+    speculative_config = {"spec_enabled": "true"}
+    decoding_type = getattr(spec_config_obj, "decoding_type", None)
+    if decoding_type is not None:
+        speculative_config["spec_method"] = str(decoding_type)
+    max_draft_len = getattr(spec_config_obj, "max_draft_len", None)
+    if max_draft_len is not None:
+        speculative_config["spec_num_tokens"] = str(max_draft_len)
+    draft_model = getattr(spec_config_obj, "speculative_model", None)
+    if draft_model is not None:
+        speculative_config["spec_draft_model"] = str(draft_model)
+    return speculative_config
+
+
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.10.0rc1/vllm/engine/metrics.py#L30
 class PrometheusExposure:
     """Collects and logs metrics from TensorRT-LLM engine stats to Prometheus.
@@ -385,6 +409,26 @@ class PrometheusExposure:
                 "to host by the prefetch mechanism. "
                 "Resets only when the serving process restarts."),
             labelnames=iteration_labelnames)
+        self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_alignment_forfeited_connector_tokens_total",
+            documentation=(
+                "Process-lifetime total locally reusable prompt tokens that a "
+                "whole-block KV connector's alignment gave up, and that the "
+                "connector then served. Reported only when a connector requires "
+                "block-aligned reuse. Resets only when the serving process "
+                "restarts."),
+            labelnames=iteration_labelnames)
+        self.kv_cache_alignment_forfeited_recomputed_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_alignment_forfeited_recomputed_tokens_total",
+            documentation=
+            ("Process-lifetime total locally reusable prompt tokens that a "
+             "whole-block KV connector's alignment gave up, and that were "
+             "recomputed because the connector did not serve them. Reported "
+             "only when a connector requires block-aligned reuse. Resets only "
+             "when the serving process restarts."),
+            labelnames=iteration_labelnames)
         self.kv_cache_intra_device_copy_bytes_total = Counter(
             name=self.metric_prefix + "kv_cache_intra_device_copy_bytes_total",
             documentation=
@@ -677,6 +721,13 @@ class PrometheusExposure:
             documentation=
             "Total number of accepted tokens in speculative decoding",
             labelnames=self.labels.keys())
+        self.counter_spec_decode_num_drafts = Counter(
+            name=self.metric_prefix + "spec_decode_num_drafts_total",
+            documentation=(
+                "Total request verification rounds with draft tokens. "
+                "Use with spec_decode_num_accepted_tokens_total to compute "
+                "mean acceptance length: 1 + accepted / rounds."),
+            labelnames=self.labels.keys())
         self.spec_decode_acceptance_length = Gauge(
             name=self.metric_prefix + "spec_decode_acceptance_length",
             documentation="Acceptance length in speculative decoding",
@@ -804,6 +855,43 @@ class PrometheusExposure:
              "lookups and warmup. Batched work is not per-request latency."),
             buckets=_PROCESSING_TIME_BUCKETS,
             labelnames=self.labels.keys())
+        # Rank 0's multimodal encoder cache, by the
+        # multimodalEncoderStats.cache field that feeds each metric.
+        encoder_cache_prefix = self.metric_prefix + "multimodal_encoder_cache_"
+        self._multimodal_encoder_cache_counters = {
+            field:
+            Counter(name=encoder_cache_prefix + name,
+                    documentation=description,
+                    labelnames=self.labels.keys())
+            for field, name, description in (
+                ("hits", "hits_total",
+                 "Rank-0 multimodal encoder cache lookups, one per media "
+                 "item, that found a stored encoder output."),
+                ("misses", "misses_total",
+                 "Rank-0 multimodal encoder cache lookups, one per media "
+                 "item, that found no stored encoder output."),
+                ("evictions", "evictions_total",
+                 "Encoder outputs the rank-0 multimodal encoder cache "
+                 "removed to make room."),
+            )
+        }
+        self._multimodal_encoder_cache_gauges = {
+            field:
+            Gauge(name=encoder_cache_prefix + name,
+                  documentation=description,
+                  labelnames=self.labels.keys())
+            for field, name, description in (
+                ("currentBytes", "bytes",
+                 "Bytes of encoder outputs in the rank-0 multimodal "
+                 "encoder cache."),
+                ("itemCount", "items",
+                 "Entries in the rank-0 multimodal encoder cache, "
+                 "including outputs being encoded."),
+                ("maxBytes", "max_bytes",
+                 "Capacity of the rank-0 multimodal encoder cache in bytes."),
+            )
+        }
+        self._prev_multimodal_encoder_cache_totals: dict[str, int] = {}
 
         # HTTP error counter
         self.labelname_http_code = "http_code"
@@ -885,21 +973,7 @@ class PrometheusExposure:
         if ep_size is not None and ep_size > 0:
             parallel_config["expert_parallel_size"] = str(ep_size)
 
-        # Speculative decoding config
-        spec_config_obj = getattr(args, "speculative_config", None) or getattr(
-            args, "decoding_config", None)
-        speculative_config = None
-        if spec_config_obj is not None:
-            speculative_config = {"spec_enabled": "true"}
-            decoding_type = getattr(spec_config_obj, "decoding_type", None)
-            if decoding_type is not None:
-                speculative_config["spec_method"] = str(decoding_type)
-            max_draft_len = getattr(spec_config_obj, "max_draft_len", None)
-            if max_draft_len is not None:
-                speculative_config["spec_num_tokens"] = str(max_draft_len)
-            draft_model = getattr(spec_config_obj, "speculative_model", None)
-            if draft_model is not None:
-                speculative_config["spec_draft_model"] = str(draft_model)
+        speculative_config = speculative_config_info(args)
 
         # KV cache config
         kv_cache_config_obj = getattr(args, "kv_cache_config", None)
@@ -1420,10 +1494,12 @@ class PrometheusExposure:
         Args:
             iteration_stats: Serialized iteration measurements from rank 0.
         """
-        for elapsed_ms in (iteration_stats.get("multimodalEncoderStats")
-                           or {}).get("gpuTimesMS", ()):
+        encoder_stats = iteration_stats.get("multimodalEncoderStats") or {}
+        for elapsed_ms in encoder_stats.get("gpuTimesMS", ()):
             self._log_histogram(self.histogram_multimodal_encoder_gpu_time,
                                 elapsed_ms / 1000.0)
+        if encoder_cache := encoder_stats.get("cache"):
+            self._log_multimodal_encoder_cache(encoder_cache)
 
         # Top-level queue & load metrics
         if "numActiveRequests" in iteration_stats:
@@ -1475,8 +1551,17 @@ class PrometheusExposure:
                 self._log_gauge(self.avg_decoded_tokens_per_iter,
                                 ifb_stats["avgNumDecodedTokensPerIter"])
 
-        # Speculative decoding stats are copied from rank 0 by ADP fanout.
-        if spec_stats := iteration_stats.get("specDecodingStats"):
+        # Export speculative decoding counters from the rank-0 report.
+        spec_stats = iteration_stats.get("specDecodingStats")
+        if spec_stats is not None:
+            # Expose zero counters even when the report contains only rejected drafts.
+            self.counter_spec_decode_num_draft_tokens.labels(**self.labels)
+            self.counter_spec_decode_num_accepted_tokens.labels(**self.labels)
+            self.counter_spec_decode_num_drafts.labels(**self.labels)
+            rounds = spec_stats.get("numRequestsWithDraftTokens", 0)
+            if rounds > 0:
+                self._log_counter(self.counter_spec_decode_num_drafts, {},
+                                  rounds)
             if "numDraftTokens" in spec_stats:
                 draft_tokens = spec_stats["numDraftTokens"]
                 if draft_tokens > 0:
@@ -1494,6 +1579,35 @@ class PrometheusExposure:
             if "draftOverhead" in spec_stats:
                 self._log_gauge(self.spec_decode_draft_overhead,
                                 spec_stats["draftOverhead"])
+
+    def _log_multimodal_encoder_cache(self, cache: dict) -> None:
+        """Export one snapshot of rank 0's multimodal encoder cache.
+
+        The counts are totals since the cache was created. Each counter
+        advances by the change since the previous snapshot, so a skipped row
+        loses nothing and a repeated one adds nothing. A cache never lowers
+        its totals, so a total that went down means a new cache reports: all
+        three counters then count it from zero.
+
+        Args:
+            cache: The ``multimodalEncoderStats.cache`` field of a rank-0 row.
+        """
+        totals = {
+            field: value
+            for field in self._multimodal_encoder_cache_counters
+            if isinstance(value := cache.get(field), int) and value >= 0
+        }
+        previous = self._prev_multimodal_encoder_cache_totals
+        if any(value < previous.get(field, 0)
+               for field, value in totals.items()):
+            previous.clear()
+        for field, value in totals.items():
+            self._log_counter(self._multimodal_encoder_cache_counters[field],
+                              {}, self._snapshot_delta(previous, field, value))
+        for field, gauge in self._multimodal_encoder_cache_gauges.items():
+            value = cache.get(field)
+            if isinstance(value, int) and value >= 0:
+                self._log_gauge(gauge, value)
 
     def _log_iteration_timing(self, iteration_stats: dict) -> None:
         """Export rank-0 timing samples without treating lagged GPU time as CPU overhead."""
@@ -1773,6 +1887,15 @@ class PrometheusExposure:
             iteration_stats.get("kvCacheLevelTiers"), rank)
         self._log_connector_cached_tokens(
             iteration_stats.get("iterConnectorCachedTokens"), rank)
+        for key, counter in (
+            ("iterAlignmentForfeitedConnectorTokens",
+             self.kv_cache_alignment_forfeited_connector_tokens_total),
+            ("iterAlignmentForfeitedRecomputedTokens",
+             self.kv_cache_alignment_forfeited_recomputed_tokens_total),
+        ):
+            count = iteration_stats.get(key)
+            if count:
+                self._log_counter(counter, rank_labels, count)
 
         kv_iter = iteration_stats.get("kvCacheIterationStats")
         kv_iter_by_lifecycle = iteration_stats.get(

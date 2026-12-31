@@ -30,6 +30,7 @@ from tensorrt_llm.inputs import (
     add_multimodal_placeholders,
 )
 from tensorrt_llm.inputs.content_format import ContentFormat
+from tensorrt_llm.inputs.media_io import _AUDIO_DTYPE
 from tensorrt_llm.inputs.utils import _resolve_content_format, load_audio, resolve_hf_chat_template
 from tensorrt_llm.inputs.utils import apply_chat_template as trtllm_apply_chat_template
 from tensorrt_llm.llmapi import RequestOutput
@@ -346,7 +347,7 @@ def _get_audio_data(audio_value: Any, dataset_path: str) -> Any:
             if Path(resolved_path).exists():
                 return resolved_path
         if audio_value.get("bytes") is not None:
-            return soundfile.read(BytesIO(audio_value["bytes"]))
+            return soundfile.read(BytesIO(audio_value["bytes"]), dtype=_AUDIO_DTYPE.name)
         if "array" in audio_value and "sampling_rate" in audio_value:
             return audio_value["array"], audio_value["sampling_rate"]
         if path:
@@ -397,10 +398,9 @@ def _normalize_asr_text(text: str) -> str:
     """Lightweight ASR text normalizer.
 
     Casefolds, strips chat/special-token markers (`<|...|>`, `<...>`, `[...]`, parenthesized asides
-    ), removes a small set of common English fillers, and drops combining / symbol / punctuation
-    Unicode categories so that WER reflects word-level differences. This is intentionally simpler
-    than the whisper-normalizer; it is meant as a deliberately conservative in-house normalizer that
-    does not depend on third-party packages.
+    ), removes a small set of common English fillers, drops Unicode combining marks, and treats
+    symbols and punctuation as word separators. This is intentionally simpler than the
+    whisper-normalizer and does not depend on third-party packages.
     """
     text = text.casefold()
     text = re.sub(r"<\|.*?\|>", " ", text)
@@ -408,13 +408,13 @@ def _normalize_asr_text(text: str) -> str:
     text = re.sub(r"\(([^)]+?)\)", " ", text)
     text = re.sub(r"\b(hmm|mm|mhm|mmm|uh|um)\b", " ", text)
     text = unicodedata.normalize("NFKD", text)
-    text = "".join(
-        char
-        if unicodedata.category(char)[0] not in "MSP" and unicodedata.category(char) != "Mn"
-        else " "
-        for char in text
-    )
-    return re.sub(r"\s+", " ", text).strip()
+    normalized = []
+    for char in text:
+        category = unicodedata.category(char)[0]
+        if category == "M":
+            continue
+        normalized.append(" " if category in "SP" else char)
+    return re.sub(r"\s+", " ", "".join(normalized)).strip()
 
 
 def _levenshtein_distance(reference: list[str], hypothesis: list[str]) -> int:

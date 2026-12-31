@@ -45,6 +45,11 @@ _MODEL_OPT_LANGUAGE_KV_SCALE_KEY = re.compile(
     r"^model(?:\.language_model)?\.layers\.(?P<layer_id>\d+)\.self_attn\."
     r"(?P<kind>[kv])_proj\.(?P=kind)_scale$"
 )
+#: Version of the encoded page layout this codec writes, its
+#: `cold_page_format_version`. Bump it with any change that makes a page encoded
+#: before it decode differently, so a store that outlives a server never mixes
+#: the two.
+_COLD_PAGE_FORMAT_VERSION = 1
 _COLD_PAGE_ALIGNMENT = 16
 _ELEMENTS_PER_BYTE = 2
 _ELEMENTS_PER_SCALE = 16
@@ -162,6 +167,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
     _FORMAT_NAME = "NVFP4"
     _RANGE_ALIGNMENT = _ELEMENTS_PER_SCALE
     _RANGE_ALIGNMENT_UNIT = "NVFP4 scale groups"
+    cold_page_format_version = _COLD_PAGE_FORMAT_VERSION
 
     def __init__(
         self,
@@ -172,6 +178,29 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         super().__init__(config, pretrained_config=pretrained_config)
         self._model_scales = _load_modelopt_nvfp4_scales(config.scale_checkpoint_path)
         self._nvfp4_residual_dim = config.nvfp4_residual_dim
+
+    def cold_page_fingerprint_settings(self) -> dict:
+        """The config, adjusted to what the encoded bytes actually depend on.
+
+        The scales are the loaded values rather than the checkpoint path: the
+        same path can hold different calibrations, and `TRTLLM_LOAD_KV_SCALES`
+        or a non-NVFP4 checkpoint leaves them unloaded. Every rank loads the
+        whole model's scales, so the result is the same on each. Settings a
+        model ignores are left out, so servers writing the same bytes share
+        pages: `nvfp4_residual_dim` shapes only the DeepSeek-V4 layout.
+        """
+        settings = super().cold_page_fingerprint_settings()
+        settings.pop("scale_checkpoint_path", None)
+        if settings["model_type"] != "deepseek_v4":
+            settings.pop("nvfp4_residual_dim", None)
+        settings.update(
+            kv_scales=[
+                [layer_id, role, list(pair)]
+                for layer_id, layer_scales in sorted(self._model_scales.items())
+                for role, pair in sorted(layer_scales.items())
+            ],
+        )
+        return settings
 
     def _build_deepseek_v4_layer_layouts(
         self,
@@ -370,7 +399,8 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
         for layer_id, hot_buffers in lifecycle.layers.items():
             layout = codec_state.layer_layouts[int(layer_id)]
-            expected_roles = {buffer.role for buffer in layout.buffers}
+            buffers: tuple[_Nvfp4BufferLayout, ...] = layout.buffers
+            expected_roles = {buffer.role for buffer in buffers}
             if set(hot_buffers) != expected_roles:
                 raise ValueError(f"Cold-page layer {layer_id} roles do not match its KVCM layout")
             element_bytes = 1 if codec_state.runtime_type == 2 else 2
@@ -380,7 +410,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
             # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
             # per compressed buffer][buffers copied whole][16-byte padding].
-            compressed = [buffer for buffer in layout.buffers if buffer.scales is not None]
+            compressed = [buffer for buffer in buffers if buffer.scales is not None]
             packed_bytes = {
                 buffer.role: rows
                 * (buffer.quantized_range_elements + buffer.rope_residual_elements)
@@ -399,7 +429,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
             scale_cursor = layer_start + sum(packed_bytes.values())
             cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
 
-            for buffer in layout.buffers:
+            for buffer in buffers:
                 is_compressed = buffer.scales is not None
                 hot = hot_buffers[buffer.role]
                 raw_base = int(hot.raw_base)
@@ -453,7 +483,9 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                         buffer.quantized_range_start if is_compressed else 0,
                     ]
                 )
-                buffer_scales = buffer.scales if is_compressed else _Nvfp4Scales(1.0, 1.0)
+                buffer_scales = (
+                    buffer.scales if buffer.scales is not None else _Nvfp4Scales(1.0, 1.0)
+                )
                 scale_rows.append(
                     [
                         buffer_scales.nvfp4_orig_quant,

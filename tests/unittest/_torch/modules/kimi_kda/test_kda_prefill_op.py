@@ -137,6 +137,10 @@ def _run_production_prefill(
         state_indices=slot_indices.to(torch.int32),
         # causal_conv1d wants int32 offsets, unlike the int64 cu_seqlens above.
         query_start_loc=cu_seqlens.to(torch.int32),
+        kda_max_seqlen=0,
+        kda_cu_seqlens_cpu=None,
+        kda_seq_order=None,
+        kda_cu_chunks=None,
     )
     core = attention.forward_prefill(
         hidden_states.reshape(-1, HIDDEN_SIZE),
@@ -412,12 +416,12 @@ def test_optimized_prefill_matches_fla_reference(num_heads: int, use_full_rank_g
             * 0.05
         )
         actual = _run_production_prefill(optimized, hidden_states)
-        expected = reference.forward_prefill(hidden_states)
+        expected = reference.forward_prefill(hidden_states, use_recurrent_kda=True)
         _assert_close(actual, expected)
 
     hidden_states = torch.randn(1, 300, HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda") * 0.05
     actual = _run_production_prefill(optimized, hidden_states)
-    expected = reference.forward_prefill(hidden_states)
+    expected = reference.forward_prefill(hidden_states, use_recurrent_kda=True)
     _assert_close(actual, expected)
 
     sequence_lengths = [128, 256, 192]
@@ -437,7 +441,9 @@ def test_optimized_prefill_matches_fla_reference(num_heads: int, use_full_rank_g
         * 0.05
     )
     actual = _run_production_prefill(optimized, hidden_states, cumulative_lengths)
-    expected = reference.forward_prefill(hidden_states, cu_seqlens=cumulative_lengths)
+    expected = reference.forward_prefill(
+        hidden_states, cu_seqlens=cumulative_lengths, use_recurrent_kda=True
+    )
     _assert_close(actual, expected)
 
 

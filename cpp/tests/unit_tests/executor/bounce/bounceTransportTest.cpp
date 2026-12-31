@@ -28,6 +28,7 @@
 
 #include <cuda.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -61,9 +62,10 @@ void runTransfer(std::string const& tag, std::uint32_t nDescs, std::uint32_t des
     {
         GTEST_SKIP() << "NIXL agent/backend unavailable";
     }
-    bounce_test::wirePair(*A, *B);
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
 
     auto bufs = bounce_test::makeXferBufs(nDescs, descBytes, seed);
+    bounce_test::registerDst(*B->agent, bufs);
     auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, B->name);
     ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "transfer hung";
     EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
@@ -136,11 +138,13 @@ TEST(BounceTransport, ConcurrentRequestsToSameReceiver)
     {
         GTEST_SKIP() << "NIXL agent/backend unavailable";
     }
-    bounce_test::wirePair(*A, *B);
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
 
     // Seed-distinct payloads so any cross-talk between the two in-flight flows fails verification.
     auto bufs1 = bounce_test::makeXferBufs(/*nDescs=*/8, /*descBytes=*/1024, /*seed=*/1);
     auto bufs2 = bounce_test::makeXferBufs(/*nDescs=*/8, /*descBytes=*/1024, /*seed=*/2);
+    bounce_test::registerDst(*B->agent, bufs1);
+    bounce_test::registerDst(*B->agent, bufs2);
     auto fut1 = A->tx->submit(bufs1.srcDescs, bufs1.dstDescs, B->name);
     auto fut2 = A->tx->submit(bufs2.srcDescs, bufs2.dstDescs, B->name);
     ASSERT_EQ(fut1.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "first transfer hung";
@@ -213,6 +217,76 @@ TEST(BounceTransport, ReplacementHandshakeClearsStaleCompatibility)
     node->tx->shutdown();
 }
 
+// A submit to a peer that was never registered, or was forgotten, resolves kPeerDropped at once: no
+// WANT is sent, so nothing waits for requestTimeoutMs.
+TEST(BounceTransport, SubmitToAnUnregisteredPeerFailsAtOnce)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 1ULL << 20;
+    cfg.maxChunkSizeBytes = 4096;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.requestTimeoutMs = 30000;
+    auto A = bounce_test::makeNode("btUnregA", cfg, /*maxDescs=*/1024);
+    auto B = bounce_test::makeNode("btUnregB", cfg, /*maxDescs=*/1024);
+    if (!A || !B)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable";
+    }
+    auto bufs = bounce_test::makeXferBufs(/*nDescs=*/4, /*descBytes=*/256, /*seed=*/3);
+    auto expectDroppedAtOnce = [&](std::string const& peer)
+    {
+        auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, peer);
+        ASSERT_EQ(fut.wait_for(std::chrono::milliseconds(0)), std::future_status::ready) << peer;
+        EXPECT_EQ(fut.get().state, kvc::TransferState::kFAILURE) << peer;
+        EXPECT_EQ(fut.get().reason, b::BounceFailReason::kPeerDropped) << peer;
+    };
+    expectDroppedAtOnce("btNeverRegistered");
+
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
+    A->tx->forgetPeer(B->name);
+    expectDroppedAtOnce(B->name);
+
+    A->tx->shutdown();
+    B->tx->shutdown();
+    bounce_test::freeXferBufs(bufs);
+}
+
+// A real sender writing to a destination the receiver did not register gets a NACK and fails with
+// kPeerNack long before its request timeout.
+TEST(BounceTransport, UnregisteredDestinationFailsWithPeerNack)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 1ULL << 20;
+    cfg.maxChunkSizeBytes = 4096;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.requestTimeoutMs = 30000;
+    auto A = bounce_test::makeNode("btNackA", cfg, /*maxDescs=*/1024);
+    auto B = bounce_test::makeNode("btNackB", cfg, /*maxDescs=*/1024);
+    if (!A || !B)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable";
+    }
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
+    auto bufs = bounce_test::makeXferBufs(/*nDescs=*/8, /*descBytes=*/256, /*seed=*/4);
+    auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, B->name);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready) << "no NACK";
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kFAILURE);
+    EXPECT_EQ(fut.get().reason, b::BounceFailReason::kPeerNack);
+    EXPECT_TRUE(bounce_test::dstUntouched(bufs)) << "a NACKed scatter wrote part of its destination";
+
+    A->tx->shutdown();
+    B->tx->shutdown();
+    bounce_test::freeXferBufs(bufs);
+}
+
 // Regression: maxChunkSizeBytes can be no larger than the buddy allocator's usable capacity, which
 // may be smaller than arenaSizeBytes. A 96 KiB arena with 256-byte granularity has only one 64 KiB
 // top-level buddy block. The effective chunk cap must therefore become 64 KiB.
@@ -248,6 +322,143 @@ TEST(BounceTransport, SenderArenaBackpressureParksCredits)
     // 32 x 4KiB = 128KiB in ~8 chunks of 16KiB: double the sender's usable arena, so at least half
     // the granted credits must park and retry.
     runTransfer("btPark", /*nDescs=*/32, /*descBytes=*/4096, small, big, /*seed=*/11);
+}
+
+namespace
+{
+// Two nodes (A sends, B receives) sized like the many-small-descriptor KV pattern, plus a
+// non-blocking stream standing in for the receiver's forward stream.
+struct OrderFixture
+{
+    std::unique_ptr<bounce_test::Node> A;
+    std::unique_ptr<bounce_test::Node> B;
+    cudaStream_t stream{nullptr};
+
+    ~OrderFixture()
+    {
+        if (A)
+        {
+            A->tx->shutdown();
+        }
+        if (B)
+        {
+            B->tx->shutdown();
+        }
+        if (stream != nullptr)
+        {
+            cudaStreamDestroy(stream);
+        }
+    }
+};
+
+constexpr std::uint32_t kOrderDescs = 1200; // above the default min_descriptor_count admission gate
+constexpr std::uint32_t kOrderDescBytes = 256;
+
+b::BounceConfig orderTestConfig()
+{
+    b::BounceConfig cfg;
+    cfg.maxChunkSizeBytes = 64 << 10;
+    cfg.maxInflightChunksPerRequest = 4;
+    cfg.scatterWorkerCount = 2;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.arenaSizeBytes = 4ULL << 20;
+    cfg.scatterOnOrderStream = true;
+    return cfg;
+}
+
+// Builds the fixture's nodes; false when CUDA or NIXL is unavailable.
+bool makeOrderNodes(OrderFixture& f, std::string const& tag)
+{
+    if (!bounce_test::hasCuda())
+    {
+        return false;
+    }
+    auto const cfg = orderTestConfig();
+    std::size_t const maxDescs = std::max<std::size_t>(1024ULL, cfg.maxChunkSizeBytes / 256ULL);
+    f.A = bounce_test::makeNode(tag + "A", cfg, maxDescs);
+    f.B = bounce_test::makeNode(tag + "B", cfg, maxDescs);
+    return f.A && f.B;
+}
+
+// Runs one transfer between the wired nodes, so lazy transport setup (connections, registration caches)
+// is done, then creates the order stream; false on any failure.
+bool warmUpOrderFixture(OrderFixture& f)
+{
+    auto warm = bounce_test::makeXferBufs(64, kOrderDescBytes, /*seed=*/3);
+    bounce_test::registerDst(*f.B->agent, warm);
+    auto warmFut = f.A->tx->submit(warm.srcDescs, warm.dstDescs, f.B->name);
+    bool const warmOk = warmFut.wait_for(std::chrono::seconds(30)) == std::future_status::ready
+        && warmFut.get().state == kvc::TransferState::kSUCCESS;
+    if (!warmOk)
+    {
+        // Drain the warm-up transfer still in flight before its buffers are freed.
+        f.A->tx->shutdown();
+        f.B->tx->shutdown();
+    }
+    bounce_test::freeXferBufs(warm);
+    return warmOk && cudaStreamCreateWithFlags(&f.stream, cudaStreamNonBlocking) == cudaSuccess;
+}
+
+// Submits one transfer of kOrderDescs descriptors and checks it completes byte-exact.
+void transferExact(OrderFixture& f, std::uint32_t seed)
+{
+    auto bufs = bounce_test::makeXferBufs(kOrderDescs, kOrderDescBytes, seed);
+    bounce_test::registerDst(*f.B->agent, bufs);
+    auto fut = f.A->tx->submit(bufs.srcDescs, bufs.dstDescs, f.B->name);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "transfer hung";
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(bufs)) << "byte mismatch";
+    bounce_test::freeXferBufs(bufs);
+}
+
+// Submits one transfer while the order stream is being captured and checks that the captured graph
+// holds only the test's own node and the data is exact.
+void transferExactWhileCapturing(OrderFixture& f, std::uint32_t seed)
+{
+    auto bufs = bounce_test::makeXferBufs(kOrderDescs, kOrderDescBytes, seed);
+    bounce_test::registerDst(*f.B->agent, bufs);
+    void* scratch = nullptr;
+    ASSERT_EQ(cudaMalloc(&scratch, 256), cudaSuccess);
+    ASSERT_EQ(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(scratch, 0, 256, f.stream), cudaSuccess); // the test's one captured node
+    auto fut = f.A->tx->submit(bufs.srcDescs, bufs.dstDescs, f.B->name);
+    auto const status = fut.wait_for(std::chrono::seconds(30));
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(f.stream, &graph), cudaSuccess);
+    ASSERT_EQ(status, std::future_status::ready) << "transfer hung";
+    std::size_t numNodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &numNodes), cudaSuccess);
+    EXPECT_EQ(numNodes, 1u) << "a scatter was captured into the graph";
+    cudaGraphDestroy(graph);
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(bufs)) << "byte mismatch";
+    cudaFree(scratch);
+    bounce_test::freeXferBufs(bufs);
+}
+
+} // namespace
+
+// With an order stream registered, the receive scatter is enqueued on it (behind the receiver's forward) and the
+// transfer completes byte-exact. While that stream is being captured, scatters fall back to the private copy streams:
+// nothing is captured into the graph, and the transfer neither hangs nor corrupts the destination.
+TEST(BounceTransport, ScatterOnRegisteredOrderStream)
+{
+    OrderFixture f;
+    if (!makeOrderNodes(f, "btOrd"))
+    {
+        GTEST_SKIP() << "CUDA or NIXL agent/backend unavailable";
+    }
+    ASSERT_TRUE(bounce_test::wirePair(*f.A, *f.B));
+    ASSERT_TRUE(warmUpOrderFixture(f)) << "the warm-up transfer or the order stream creation failed";
+    ASSERT_TRUE(f.B->tx->setScatterOrderStream(f.stream));
+    transferExact(f, /*seed=*/11);
+    auto const ordered = f.B->tx->orderedScatterCount();
+    EXPECT_GT(ordered, 0u);
+    transferExactWhileCapturing(f, /*seed=*/14);
+    EXPECT_EQ(f.B->tx->orderedScatterCount(), ordered);
+    ASSERT_TRUE(f.B->tx->setScatterOrderStream(nullptr));
+    transferExact(f, /*seed=*/17);
+    EXPECT_EQ(f.B->tx->orderedScatterCount(), ordered);
 }
 
 namespace
@@ -375,7 +586,9 @@ TEST_P(BounceStreamDependencies, RoundTripSettlesWhileUnrelatedLegacyWorkIsPendi
     // The H100 executor_bounce CI group requires the real NIXL tier; losing its backend must fail.
     ASSERT_NE(sender, nullptr) << "NIXL agent/backend unavailable";
     ASSERT_NE(receiver, nullptr) << "NIXL agent/backend unavailable";
-    bounce_test::wirePair(*sender, *receiver);
+    ASSERT_TRUE(bounce_test::wirePair(*sender, *receiver));
+    bounce_test::ScopedRegistration warmupDst(*receiver->agent, warmup->dst, warmup->total);
+    bounce_test::ScopedRegistration payloadDst(*receiver->agent, payload->dst, payload->total);
 
     auto warmupDone = sender->tx->submit(warmup->srcDescs, warmup->dstDescs, receiver->name);
     ASSERT_EQ(warmupDone.wait_for(std::chrono::seconds(30)), std::future_status::ready);

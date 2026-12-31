@@ -100,9 +100,11 @@ struct SparseCacheShape
     int unitsPerPage = 1;
     //! Whether a partially written unit is resident and written back each step.
     bool includePartialUnits = false;
+    //! Whether the resolve needs the long-ordinal probe for this life cycle.
+    bool wideProbe = false;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
-    //! Units a step selects per buffer.
+    //! Units one query selects per buffer.
     int selection = 0;
     //! Layers of this life cycle that carry a sparse cache.
     int layers = 0;
@@ -165,8 +167,26 @@ public:
         return mCudaContext;
     }
 
-    // Clear all reusable (committed) blocks from the radix tree.
+    //! Clear reusable blocks. Reject living caches except private, noncommitting graph padding.
     void clearReusableBlocks();
+
+    //! Monotonic reuse epoch. Advances on tree reset and before preserve-mode sleep eviction.
+    [[nodiscard]] uint64_t getReuseStateVersion() const;
+
+    //! Suspend living caches and release GPU backing while retaining their logical state.
+    //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
+    //! place.
+    void releaseGpuMemory(bool discard = false);
+
+    //! Check capacity after the specified internal caches retire, without changing cache state.
+    void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;
+
+    //! Whether native backing, caches and Batch bindings are usable. Not serving readiness.
+    [[nodiscard]] bool isMemoryReady() const;
+
+    //! Restore backing and discarded pages. Previously active caches resume, and Batch
+    //! members republish their indices. Unbatched consumers must refresh their own indices.
+    void materializeGpuMemory(bool zero = false);
 
     // ---- KvCache creation -------------------------------------------------
 
@@ -255,6 +275,16 @@ public:
     std::vector<AggregatedPageDesc> getAggregatedPages(std::vector<BufferId> const& buffers) const;
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
+
+    // ---- Cold-page codec for external storage --------------------------------
+    //
+    // The codec the cold tiers use, so a KV connector's store can hold pages in the same encoded representation as
+    // this manager's host, disk and remote levels by running it against caller-owned memory. Its per-layer-group
+    // properties are fixed at construction, and calling it takes no API lock: the codec may call into Python, and
+    // holding the lock across that would order it against the GIL. A codec is not required to be reentrant, so
+    // callers serialize their own calls, and use it only while this manager has no cold tier of its own running the
+    // codec, and not after shutdown(), which frees the pools the codec reads and writes.
+    IKvCacheColdPageCodec& coldPageCodec() noexcept;
 
     // ---- Query / info ------------------------------------------------------
 
@@ -347,7 +377,48 @@ public:
 
     // ---- Resize -----------------------------------------------------------
 
-    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false);
+    //! Resize \p level toward \p quota bytes.
+    //!
+    //! When \p bestEfforts is false, every living KvCache must be SUSPENDED because shrinking may
+    //! defragment and relocate pages. The requested \p quota is quantized to the level's
+    //! allocation granularity (rounded up for a single locality domain, or divided across domains
+    //! and rounded down per domain), so a successful call may apply a quota that differs from the
+    //! exact byte count requested; call getQuota(level) for the applied quota.
+    //!
+    //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
+    //! relocated. The requested \p quota is quantized downward to the level's allocation
+    //! granularity (per domain when localized); rounding down keeps the target at or below the
+    //! request and gives repeated unaligned calls the same target, but does not make the shrink
+    //! reach that target or make a repeat a no-op. Per locality domain, each call splits that
+    //! domain's equal share of the request by the domain's current pool-group ratio, with floors
+    //! (min-slot constraints and any optional hot-level \p minBatchConstraints) taken off the top.
+    //! Shrinking reclaims only tail free slots and DROPPABLE pages above the highest immovable
+    //! slot, discarding those tail DROPPABLE pages by slot position regardless of retention
+    //! priority, without offloading them to colder tiers, and erasing any retained disk copies for
+    //! destroyed pages. A group that cannot shrink to its share (a HELD or LOCKED tail slot, a
+    //! live host registration, or a committed chain that spans another level, pool group, or
+    //! locality domain or has descendants below the cut) keeps the excess for that call, and no
+    //! other group or domain takes it over; a repeated call re-splits by the new ratio and cuts
+    //! again (the other groups down to their floors, and the held group once it is free). Host-
+    //! backed pools shrink only at existing CUDA registration chunk boundaries.
+    //!
+    //! Expanding grows tail backing without relocating pages, stepping down on allocation failure
+    //! and zeroing newly exposed GPU slots before publishing them. A partial restore scales saved
+    //! pre-shrink targets proportionally to the requested budget, falling back to pool-group order
+    //! if an allocation failure stops the restore or a group stayed above its share due to a pinned
+    //! tail.
+    //!
+    //! \p minBatchConstraints applies only when \p bestEfforts is true on the GPU (hot) level; it
+    //! computes a per-pool-group slot floor identically to KVCacheManagerConfig::constraints (scaled
+    //! by 1 / maxUtilForResume) before splitting the shrink budget across pool groups.
+    //!
+    //! Do not invoke live shrink while pool memory is exported or registered for external transfers
+    //! (unmapping tail chunks invalidates registered addresses). Because tail reclamation depends on
+    //! rank-local slot layout, lockstep TP ranks must reconcile results externally. Returns true if
+    //! the level reached \p quota or made progress toward it (inspect getQuota(level) for the
+    //! resulting quota).
+    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
+        std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------
@@ -444,8 +515,8 @@ public:
     //! populations: the history it caches and everything still in flight. Zero when the life
     //! cycle is not sparse or its fetch path is unconfigured.
     //!
-    //! The reservation follows from this alone, so it is a property of the manager. What it
-    //! leaves above the selection width is the headroom KvCache::maxInputLength() reports.
+    //! The reservation follows from this alone, so it is a property of the manager. It
+    //! covers a full selection beside sparseCacheMaxInFlightUnits() units in flight.
     [[nodiscard]] int sparseCacheMaxUnits(LifeCycleId lifeCycle) const noexcept
     {
         return _sparseCacheShape(lifeCycle).maxUnits;
@@ -473,6 +544,12 @@ public:
     {
         return _sparseCacheShape(lifeCycle).unitsPerPage;
     }
+
+    //! Bound on how far capacity can lead history, in units: what the configured
+    //! sparseMaxInFlightTokens can span. One definition, because the resolve's in-flight
+    //! array, the write indices and the write-back's flush list are bounded by the same
+    //! headroom. Zero when the life cycle has no fetch path.
+    [[nodiscard]] int sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept;
 
     //! Tokens in one selection unit of this life cycle's sparse cache: tokens_per_block
     //! divided by sparseCacheUnitsPerPage.
@@ -530,6 +607,18 @@ public:
     // Called by KvCache constructor/destructor.
     void registerKvCache(KvCache* kvc);
     void unregisterKvCache(KvCache* kvc);
+
+    //! Batched KvCache::resize(): one API lock and one Python GIL hand-off per iteration instead
+    //! of one per active request (the executor's update_resources / scheduler loops call resize()
+    //! once per generation request per step). Per-cache semantics are exactly KvCache::resize();
+    //! entry i of the result is that cache's return value. Sizes must match.
+    std::vector<bool> resizeMany(std::vector<std::shared_ptr<KvCache>> const& caches,
+        std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths);
+
+    //! Batched KvCache::getSsmBlockBaseIndex() for ACTIVE caches; writes caches.size() values to out.
+    //! Lock-free like the scalar version (an ACTIVE cache holds its SSM page locked).
+    void getSsmBlockBaseIndices(
+        std::vector<std::shared_ptr<KvCache>> const& caches, LayerGroupId lgId, BeamIndex beamIdx, int* out) const;
 
     // Moving-average updates from closed KvCaches.
     void updateAvgReusedLength(double v)
@@ -590,6 +679,25 @@ public:
         return mApiMutex.lockShared();
     }
 
+    //! Exclusive lock if it is free now, without waiting (see ReentrantSharedMutex::TryExclusiveGuard).
+    //! For bindings that keep the GIL across a short call when nothing contends for the lock.
+    [[nodiscard]] ReentrantSharedMutex::TryExclusiveGuard tryLockExclusive() const
+    {
+        return mApiMutex.tryLockExclusive();
+    }
+
+    //! Whether bindings may run short calls with the GIL held when the API lock is free (off by
+    //! default; a model opts its managers in).
+    [[nodiscard]] bool gilFastPath() const
+    {
+        return mGilFastPath.load(std::memory_order_relaxed);
+    }
+
+    void setGilFastPath(bool enabled)
+    {
+        mGilFastPath.store(enabled, std::memory_order_relaxed);
+    }
+
     // White-box introspection (incl. test-only auto-tuner state mutation) reaches
     // private members directly rather than widening the public API.
     friend class KvCacheIntrospection;
@@ -604,12 +712,26 @@ private:
     //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
     void _unlinkPagesIfARemoteLevelFailed();
 
-    //! Units a step selects per buffer of this life cycle. The cache must hold a whole
-    //! selection on top of everything in flight, so this is what the in-flight headroom is
-    //! measured against.
+    enum class MemoryState
+    {
+        kActive,    //!< Backing and bindings are usable.
+        kReleasing, //!< Suspension or backing release is in progress.
+        kReleased,  //!< Backing is released; logical caches remain.
+        kRestoring, //!< Restoration is incomplete; only eligible retries may proceed.
+        kFailed,    //!< Recovery cannot establish validity; shut down the manager.
+    };
+
+    void _validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring = {}) const;
+    void _restoreGpuMemory(bool zero);
+    void _recoverMemoryRelease();
+
+    //! Positions of a request's selection row for this life cycle: one selection for each
+    //! query the request may feed a step. A fetch is handed a row of this width and the
+    //! resolve is sized by it. The cache is not: it must hold one query's selection on top
+    //! of everything in flight, so a row can be wider than the cache has cells.
     [[nodiscard]] int _sparseCacheSelectionWidth(LifeCycleId lifeCycle) const noexcept
     {
-        return _sparseCacheShape(lifeCycle).selection;
+        return _sparseCacheShape(lifeCycle).selection * mConfig.sparseQueriesPerRequest;
     }
 
     //! Layers this life cycle has that carry a sparse cache.
@@ -647,11 +769,6 @@ private:
     //! request, which is what lets a batch size its fetch scratch before any member exists.
     [[nodiscard]] int _sparseCacheSubSlotsPerBuffer(LifeCycleId lifeCycle) const noexcept;
 
-    //! Bound on how far capacity can lead history, in units: whatever the cache holds
-    //! beyond a full selection. One definition, because the resolve's in-flight array and
-    //! the write-back's flush list are bounded by the same headroom.
-    [[nodiscard]] int _sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept;
-
     //! This life cycle's sparse buffers, in the order the cache numbers them.
     [[nodiscard]] std::vector<SparseBufferPlan> _sparseBufferPlan(LifeCycleId lifeCycle) const;
 
@@ -687,6 +804,7 @@ private:
 
     //! Guards all mutable state reachable from this manager. See the scope note above.
     mutable ReentrantSharedMutex mApiMutex;
+    std::atomic<bool> mGilFastPath{false};
 
     //! One layer's run within its life cycle's sparse buffer list, as the sparse entry
     //! points name it: they take a layer's buffers and address them as a range.
@@ -763,6 +881,14 @@ private:
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;
+    //! Batches outlive neither their manager nor its storage.
+    std::set<Batch*> mLivingBatches;
+    //! Fix the zeroing policy from the first restore attempt until every binding is restored.
+    std::optional<bool> mMaterializingGpuMemory;
+
+    MemoryState mMemoryState = MemoryState::kActive;
+    bool mSleepDiscard = false;
+    uint64_t mReuseStateVersion = 0;
 
     // Moving averages used for ratio rebalancing.
     MovingAverage mAvgReusedLength;

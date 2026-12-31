@@ -28,7 +28,7 @@ def test_cute_fmha(cell):
     kwargs = dict(
         sm_scale=0.078125,
         qk_dtype=spec["qk_dtype"],
-        v_block_size=spec.get("v_block_size"),
+        v_scale_granularity=spec.get("v_scale_granularity"),
     )
     cute_fmha.is_valid(q, k, v, **kwargs)
     out, lse = cute_fmha(q, k, v, **kwargs)

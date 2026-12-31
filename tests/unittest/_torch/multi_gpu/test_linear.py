@@ -420,6 +420,10 @@ def fp4_row_linear_allreduce(tp_size,
         # Guarantee that this regression exercises the routing guard even when
         # fused GEMM-allreduce is unavailable in a particular test environment.
         l0.use_fused_gemm_allreduce = True
+    elif l0.use_fused_gemm_allreduce:
+        l0.prepare_fused_gemm_allreduce(x_fp4.device)
+        assert l0.use_fused_gemm_allreduce
+        assert l0._fp4_gemm_allreduce_runner._prepared_token is not None
 
     # TODO: parameters['weight']' size mismatch at index 0
     # l0 = torch.compile(l0)
@@ -432,6 +436,24 @@ def fp4_row_linear_allreduce(tp_size,
             output = l0.forward((x_fp4, x_sf_block))
         # Accuracy checks consume a snapshot after the window lease is released.
         output = output.clone()
+        if not use_locality_domain and l0.use_fused_gemm_allreduce:
+            torch.testing.assert_close(l0.forward((x_fp4, x_sf_block)),
+                                       output,
+                                       rtol=0,
+                                       atol=0)
+            # Piecewise capture warms on the caller stream, then uses
+            # PyTorch's implicit capture stream.
+            caller_stream = torch.cuda.current_stream()
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph):
+                    capture_stream = torch.cuda.current_stream()
+                    captured = l0.forward((x_fp4, x_sf_block))
+                assert capture_stream != caller_stream
+                graph.replay()
+                torch.testing.assert_close(captured, output, rtol=0, atol=0)
+            finally:
+                graph.reset()
 
     torch.cuda.synchronize()
     atol = 0.15 if use_locality_domain else 0.05
@@ -456,9 +478,11 @@ def fp4_row_linear_allreduce_run_single_rank(func,
     torch.cuda.set_device(local_rank)
 
     try:
-        func(tp_size, local_rank, seq_len, output_size, hidden_size, dtype,
-             output_ref, x_sf_global, w_sf_global, x_fp4s, w_fp4, x_sf_blocks,
-             w_sf_block_unswizzled, use_locality_domain)
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
+            func(tp_size, local_rank, seq_len, output_size, hidden_size, dtype,
+                 output_ref, x_sf_global, w_sf_global, x_fp4s, w_fp4,
+                 x_sf_blocks, w_sf_block_unswizzled, use_locality_domain)
     except Exception as e:
         print(f"Error: {e}")
         raise

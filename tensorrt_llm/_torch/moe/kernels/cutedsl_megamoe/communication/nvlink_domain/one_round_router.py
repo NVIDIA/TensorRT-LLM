@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""One-round push dispatch for small buckets of the pull-dispatch MegaMoE (SM100 / SM103).
+"""One-round routing for small MegaMoE buckets on SM100 and SM103.
 
 ``_MetadataPushRouter`` pays three cross-rank round trips before FC1 can read a token: a size broadcast, a
 metadata push, and the activation pull that ``token_in`` issues once the metadata has landed. At a few tokens per
-rank every one of them is latency, not bytes. This component replaces all three with one:
+rank every one of them is latency, not bytes. Push mode combines all three:
 
   push       every source CTA walks a slice of this rank's tokens. For each (token, top-k slot) whose expert is
              valid it writes one record into the owning rank's inbox, and for each distinct owning rank it writes
@@ -16,9 +16,8 @@ rank every one of them is latency, not bytes. This component replaces all three 
              publishes: local expert sizes, padded pool bases, ``TokenSrcMetadata`` and FC1 top-k scores per pool
              row, then the sizes-ready and metadata-ready flags.
 
-``token_in`` keeps its loop and its pool / scale-factor layout and only reads each row from the local plane instead
-of the peer's staged activation, so FC1 sees the same bytes and every result is unchanged. The scheduler, FC1 / FC2,
-token-back and the tail are untouched.
+In SM103 pull mode, each source sends only the inbox records. After the sort, ``token_in`` fetches activation
+and scale rows from the source staging buffers. Both modes populate the same FC1 pools.
 
 The inbox counts need no reset between calls: one producer per word, tagged with the per-workspace call epoch every
 rank advances once per call, in two banks by epoch parity, so a word belongs to call N exactly when its epoch field
@@ -39,11 +38,21 @@ from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
 from ...api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc
 from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.dsl_helpers import smem_exclusive_prefix
-from ...helpers.ptx_helpers import nanosleep, stg_b64, stg_f32
+from ...helpers.ptx_helpers import (
+    ld_acquire_sys_s32,
+    ld_relaxed_sys_s32,
+    nanosleep,
+    st_relaxed_sys_s32,
+    st_release_gpu_s32,
+    stg_b64,
+    stg_f32,
+)
 from ...helpers.smem_workspace import SmemWorkspace
-from ...helpers.utils import ceil_div, round_up
+from ...helpers.utils import ceil_div, round_up, padded_expert_rows
+from ...kernel_src.schedulers.fc12_mapping import _warp_inclusive_sum
 from ...quant_def import QuantKind
 from ..token_protocol import TokenSrcMetadata
+from .adaptive_route import AdaptiveRouteMixin
 from .symmetric_buffer import SymmetricBufferDevice
 
 
@@ -94,22 +103,6 @@ def _ld_b64(address: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
-def _ld_acquire_sys_s32(address: Int64, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [address.ir_value()],
-            "ld.acquire.sys.global.b32 $0, [$1];",
-            "=r,l",
-            has_side_effects=True,
-            asm_dialect=0,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def _f32_as_s32(value: cutlass.Float32, *, loc=None, ip=None) -> Int32:
     return Int32(
         llvm.inline_asm(
@@ -141,8 +134,8 @@ def _st_release_sys_s32(address: Int64, value: Int32, *, loc=None, ip=None) -> N
     )
 
 
-class _OneRoundRouter(KernelComponent):
-    """One-round push dispatch with the ``_MetadataPushRouter`` output contract (see the module docstring)."""
+class _OneRoundRouter(AdaptiveRouteMixin, KernelComponent):
+    """One-round dispatch with the ``_MetadataPushRouter`` output contract (see the module docstring)."""
 
     threads_per_cta: ClassVar[int] = 512
     warps_per_cta: ClassVar[int] = 16
@@ -151,7 +144,8 @@ class _OneRoundRouter(KernelComponent):
     record_slot_bits: ClassVar[int] = 6
     record_expert_bits: ClassVar[int] = 10
     max_world_size: ClassVar[int] = 64
-    wait_sleep_cycles: ClassVar[int] = 64
+    max_topk: ClassVar[int] = 32
+    max_local_experts: ClassVar[int] = 1 << record_expert_bits
     # Records per chunk the sorter keeps in registers between its two passes (the rest re-read with a scratch slot).
     sort_keep: ClassVar[int] = 8
 
@@ -181,6 +175,7 @@ class _OneRoundRouter(KernelComponent):
     smem_padded_region: ClassVar[str] = "nvlink.one_round.smem.padded"
     smem_prefix_region: ClassVar[str] = "nvlink.one_round.smem.prefix"
     smem_warp_totals_region: ClassVar[str] = "nvlink.one_round.smem.warp_totals"
+    smem_adaptive_table_region: ClassVar[str] = "nvlink.one_round.smem.adaptive_table"
 
     @classmethod
     def problem_desc_require(cls) -> dict[str, type]:
@@ -199,6 +194,9 @@ class _OneRoundRouter(KernelComponent):
         return {
             "token_padding_block": int,
             "one_round_cta_count": OptionalRequirement(int),
+            # > 0: the staged ids are this many experts' ids, which the router maps to slots through an adaptive
+            # load balancer's route tables and counts into its statistics (adaptive_route.py).
+            "adaptive_route_experts": OptionalRequirement(int),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -212,10 +210,20 @@ class _OneRoundRouter(KernelComponent):
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
         self.token_padding_block = impl_desc["token_padding_block"]
         self.one_round_cta_count = int(impl_desc.get("one_round_cta_count", 2))
+        self.push_rows = not impl_desc.get("one_round_pull", False)
+        self.sm103_mid_router = bool(impl_desc.get("sm103_mid_router", False))
+        self.mid_packed_sort = (
+            self.sm103_mid_router and not self.push_rows and self.max_tokens_per_rank * self.world_size < 65536
+        )
+        self.sort_keep_count = 16 if self.mid_packed_sort else self.sort_keep
+        self.wait_sleep_cycles = 8 if self.sm103_mid_router else 64
+        self.inbox_count_stride_bytes = 32 if self.world_size <= 32 else 4
+        self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
         self._validate_configuration()
 
         self.experts_per_rank = self.expert_count // self.world_size
         self.local_expert_count_padded = round_up(self.experts_per_rank, 4)
+        self.mid_fast_prefix = self.sm103_mid_router and self.local_expert_count_padded <= 32
         self.world_size_padded = round_up(self.world_size, 4)
         self.chunk_count = self.world_size * self.one_round_cta_count
         self.global_warp_count = self.warps_per_cta * self.one_round_cta_count
@@ -245,12 +253,14 @@ class _OneRoundRouter(KernelComponent):
             )
         if self.max_tokens_per_rank > (1 << self.record_token_bits):
             raise NotImplementedError("One-round dispatch packs the token index into 16 bits.")
-        if self.topk > 32:
+        if self.topk > self.max_topk:
             raise NotImplementedError("One-round dispatch reads one top-k slot per lane of a warp.")
-        if self.expert_count // self.world_size > (1 << self.record_expert_bits):
+        if self.expert_count // self.world_size > self.max_local_experts:
             raise NotImplementedError("One-round dispatch packs the local expert into 10 bits.")
         if (self.hidden_size * int(self.quant_kind.activation_dtype.width) // 8) % 16 != 0:
             raise ValueError("One-round dispatch moves activation rows in 16-byte vectors.")
+        if not 0 <= self.adaptive_route_experts <= self.expert_count:
+            raise ValueError("An adaptive route maps at most as many experts as there are slots.")
 
     def worst_case_padded_tokens(self, block: int) -> int:
         """Same pool bound as ``_MetadataPushRouter.worst_case_padded_tokens``."""
@@ -296,10 +306,17 @@ class _OneRoundRouter(KernelComponent):
         workspace.register_tensor(
             self.smem_warp_totals_region, cutlass.Int32, (self.warps_per_cta,), byte_alignment=16
         )
+        if self.adaptive_route_experts > 0:
+            workspace.register_tensor(
+                self.smem_adaptive_table_region,
+                cutlass.Int32,
+                (self.adaptive_table_entries,),
+                byte_alignment=16,
+            )
         workspace.finalize(max_bytes=48 * 1024)
         return workspace
 
-    def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
+    def _register_shared_workspace(self, workspace: DeviceWorkspace) -> None:
         workspace.register(
             self.inbox_records_region,
             cutlass.Int64,
@@ -310,8 +327,9 @@ class _OneRoundRouter(KernelComponent):
         workspace.register(
             self.inbox_count_region,
             cutlass.Int32,
-            (2 * self.chunk_count,),
+            (2 * self.chunk_count * (self.inbox_count_stride_bytes // 4),),
             buffer_space="shared",
+            byte_alignment=128 if self.inbox_count_stride_bytes >= 32 else 16,
             reset="zero_on_first_allocate",
         )
         # In the symmetric buffer (written by this rank only) so it lives and dies with the inbox it tags.
@@ -322,6 +340,8 @@ class _OneRoundRouter(KernelComponent):
             buffer_space="shared",
             reset="zero_on_first_allocate",
         )
+        if not self.push_rows:
+            return
         workspace.register(
             self.plane_activation_region,
             cutlass.Int32,
@@ -336,6 +356,9 @@ class _OneRoundRouter(KernelComponent):
             buffer_space="shared",
             byte_alignment=128,
         )
+
+    def register_device_workspace(self, workspace: DeviceWorkspace) -> None:
+        self._register_shared_workspace(workspace)
         workspace.register(
             self.sizes_region,
             cutlass.Int32,
@@ -428,8 +451,11 @@ class _OneRoundRouter(KernelComponent):
     def _wait_flag(self, pointer: cute.Pointer, sleep_cycles: int) -> None:
         thread_idx, _, _ = cute.arch.thread_idx()
         if thread_idx % Int32(32) == Int32(0):
-            while cute.arch.load(pointer, Int32, sem="acquire", scope="gpu") == Int32(0):
-                nanosleep(sleep_cycles)
+            if cute.arch.load(pointer, Int32, sem="acquire", scope="gpu") == Int32(0):
+                while cute.arch.load(pointer, Int32, sem="relaxed", scope="gpu") == Int32(0):
+                    if cutlass.const_expr(sleep_cycles > 0):
+                        nanosleep(sleep_cycles)
+                _ = cute.arch.load(pointer, Int32, sem="acquire", scope="gpu")
         cute.arch.sync_warp()
 
     @cute.jit
@@ -463,9 +489,19 @@ class _OneRoundRouter(KernelComponent):
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
         tmp_buffer: Optional[cute.Pointer] = None,  # caller-owned tmp buffer; every kernel with this router passes one
+        adaptive_route: Optional[tuple] = None,
+        router_pdl: cutlass.Constexpr = False,
     ) -> None:
-        """Launch the push + sort grid. Not PDL: it starts after its predecessor completed, so it may read the
-        staged top-k and activation at entry; it releases the MoE kernel at entry like the metadata-push router."""
+        """Release the main grid after the producer wait and before dispatch.
+
+        ``adaptive_route`` (iff ``adaptive_route_experts`` > 0): the device addresses of the layer's packed route
+        table row, its statistics row (float32 per expert) and forward count (int64), the recording flag (int32)
+        and the forward's live-row word (int32), then the forward's token rows and whether it is the forward's
+        first call (Int32 each); adaptive_route.py."""
+        if cutlass.const_expr((adaptive_route is not None) != (self.adaptive_route_experts > 0)):
+            raise ValueError("adaptive_route is passed iff the router is built with adaptive_route_experts")
+        if cutlass.const_expr(adaptive_route is None):
+            adaptive_route = (None,) * 7
         kernel = self._kernel(
             topk_indices,
             topk_scores,
@@ -477,11 +513,14 @@ class _OneRoundRouter(KernelComponent):
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
             tmp_buffer,
+            *adaptive_route,
+            router_pdl and self.sm103_mid_router,
         )
         kernel.launch(
             grid=[self.one_round_cta_count, 1, 1],
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=1,
+            use_pdl=router_pdl and self.sm103_mid_router,
             stream=stream,
         )
 
@@ -498,8 +537,15 @@ class _OneRoundRouter(KernelComponent):
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
         tmp_buffer: Optional[cute.Pointer],
+        adaptive_tables: Optional[Int64],
+        adaptive_stats: Optional[Int64],
+        adaptive_forwards: Optional[Int64],
+        adaptive_stats_enabled: Optional[Int64],
+        adaptive_live_word: Optional[Int64],
+        adaptive_stats_tokens: Optional[Int32],
+        adaptive_stats_first: Optional[Int32],
+        use_pdl: cutlass.Constexpr,
     ) -> None:
-        cute.arch.griddepcontrol_launch_dependents()
         thread_idx, _, _ = cute.arch.thread_idx()
         cta_idx, _, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
@@ -507,6 +553,10 @@ class _OneRoundRouter(KernelComponent):
 
         storage = cutlass.utils.SmemAllocator().allocate(self._smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
+        # Both grids read the epoch. SharedLinear1 also needs the producer's MXFP8 rows.
+        if cutlass.const_expr(use_pdl):
+            cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
         device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
 
         self._push(
@@ -522,6 +572,15 @@ class _OneRoundRouter(KernelComponent):
             thread_idx,
             warp_idx,
             lane_idx,
+            (
+                adaptive_tables,
+                adaptive_stats,
+                adaptive_forwards,
+                adaptive_stats_enabled,
+                adaptive_live_word,
+                adaptive_stats_tokens,
+                adaptive_stats_first,
+            ),
         )
         if cta_idx == Int32(0):
             self._sort(device_workspace, smem_base, thread_idx, warp_idx, lane_idx)
@@ -542,10 +601,27 @@ class _OneRoundRouter(KernelComponent):
         thread_idx: Int32,
         warp_idx: Int32,
         lane_idx: Int32,
+        adaptive: tuple,
     ) -> None:
         destination_count = self._smem_workspace.tensor(
             self.smem_destination_count_region, smem_base
         )
+        # Adaptive route: every load a pick depends on is issued here, ahead of the barrier below, so their
+        # latencies overlap instead of chaining after it: each lane's picks, the route table row (to shared
+        # memory, once per CTA), the recording flag and the live-row word (the rows this launch counts, none
+        # while the flag is clear; the forward count once per forward from one thread of the grid).
+        if cutlass.const_expr(self.adaptive_route_experts > 0):
+            adaptive_warp = warp_idx * Int32(self.one_round_cta_count) + cta_idx
+            picks = cute.make_rmem_tensor((self.token_rounds,), topk_indices.dtype)
+            for token_round in cutlass.range_constexpr(self.token_rounds):
+                token = adaptive_warp + Int32(token_round * self.global_warp_count)
+                if token < Int32(self.max_tokens_per_rank):
+                    if lane_idx < Int32(self.topk):
+                        picks[token_round] = topk_indices[token, lane_idx]
+            table_entries = self._adaptive_table_load(adaptive[0], thread_idx, self.threads_per_cta)
+            counted_rows = self._adaptive_counted_rows(adaptive, cta_idx, thread_idx)
+            staged_table = self._smem_workspace.tensor(self.smem_adaptive_table_region, smem_base)
+            self._adaptive_table_store(table_entries, staged_table, thread_idx, self.threads_per_cta)
         for zero_round in cutlass.range_constexpr(
             ceil_div(self.world_size_padded, self.threads_per_cta)
         ):
@@ -558,9 +634,10 @@ class _OneRoundRouter(KernelComponent):
         records_address = device_workspace.ptr(self.inbox_records_region).toint() + Int64(
             chunk
         ) * Int64(self.records_per_chunk * 8)
-        plane_activation_address = device_workspace.ptr(self.plane_activation_region).toint()
-        plane_sf_address = device_workspace.ptr(self.plane_activation_sf_region).toint()
-        activation_address = activation.iterator.toint()
+        if cutlass.const_expr(self.push_rows):
+            plane_activation_address = device_workspace.ptr(self.plane_activation_region).toint()
+            plane_sf_address = device_workspace.ptr(self.plane_activation_sf_region).toint()
+            activation_address = activation.iterator.toint()
         # Tokens interleave over the CTAs first, so a few live tokens still spread their pushes over every SM of
         # the grid (one SM's remote-store rate, ~50-60 GB/s, is what bounds a push).
         global_warp_idx = warp_idx * Int32(self.one_round_cta_count) + cta_idx
@@ -572,10 +649,28 @@ class _OneRoundRouter(KernelComponent):
                 expert = Int32(0)
                 score_bits = Int32(0)
                 if lane_idx < Int32(self.topk):
-                    raw_index = topk_indices[token, lane_idx]
-                    # Int64 ids; a negative one compares as a large unsigned value.
-                    lane_valid = cutlass.Uint64(raw_index) < cutlass.Uint64(self.expert_count)
-                    expert = Int32(raw_index)
+                    if cutlass.const_expr(self.adaptive_route_experts > 0):
+                        # Expert ids: count the live rows' picks, then route each through the staged table.
+                        raw_index = picks[token_round]
+                        lane_valid = cutlass.Uint64(raw_index) < cutlass.Uint64(self.adaptive_route_experts)
+                        expert = Int32(raw_index)
+                        if lane_valid:
+                            expert = self._adaptive_pick(
+                                adaptive, counted_rows, expert, token, local_rank, staged_table
+                            )
+                            # A malformed table entry gives -1 or a slot outside the slots: either drops the
+                            # pick, and its combine cell, which no producer writes, is zeroed for the reduce.
+                            lane_valid = cutlass.Uint32(expert) < cutlass.Uint32(self.expert_count)
+                            if cutlass.const_expr(self.dropped_pick_cells is not None):
+                                if not lane_valid:
+                                    self._zero_dropped_pick_cells(
+                                        device_workspace, token * Int32(self.topk) + lane_idx
+                                    )
+                    else:
+                        raw_index = topk_indices[token, lane_idx]
+                        # Int64 ids; a negative one compares as a large unsigned value.
+                        lane_valid = cutlass.Uint64(raw_index) < cutlass.Uint64(self.expert_count)
+                        expert = Int32(raw_index)
                     if cutlass.const_expr(self.apply_topk_at_fc1):
                         score_bits = _f32_as_s32(cutlass.Float32(topk_scores[token, lane_idx]))
                 destination = expert // Int32(self.experts_per_rank)
@@ -587,10 +682,11 @@ class _OneRoundRouter(KernelComponent):
                         low_bit = Int32(1) << destination
                     else:
                         high_bit = Int32(1) << (destination - Int32(32))
-                low_mask = Int32(cute.arch.warp_redux_sync(low_bit, "or"))
-                high_mask = Int32(0)
-                if cutlass.const_expr(self.world_size > 32):
-                    high_mask = Int32(cute.arch.warp_redux_sync(high_bit, "or"))
+                if cutlass.const_expr(self.push_rows):
+                    low_mask = Int32(cute.arch.warp_redux_sync(low_bit, "or"))
+                    high_mask = Int32(0)
+                    if cutlass.const_expr(self.world_size > 32):
+                        high_mask = Int32(cute.arch.warp_redux_sync(high_bit, "or"))
 
                 if lane_valid:
                     position = Int32(
@@ -616,41 +712,59 @@ class _OneRoundRouter(KernelComponent):
                         record,
                     )
 
-                if (low_mask | high_mask) != Int32(0):
-                    self._push_row(
-                        activation_address + Int64(token) * Int64(self.bytes_per_token),
-                        activation_sf[Int64(token), None].iterator.toint(),
-                        plane_activation_address
-                        + (Int64(local_rank) * Int64(self.max_tokens_per_rank) + Int64(token))
-                        * Int64(self.bytes_per_token),
-                        plane_sf_address
-                        + (Int64(local_rank) * Int64(self.max_tokens_per_rank) + Int64(token))
-                        * Int64(self.sf_row_bytes),
-                        low_mask,
-                        high_mask,
-                        peer_rank_ptr_mapper,
-                        lane_idx,
-                    )
+                if cutlass.const_expr(self.push_rows):
+                    if (low_mask | high_mask) != Int32(0):
+                        self._push_row(
+                            activation_address + Int64(token) * Int64(self.bytes_per_token),
+                            activation_sf[Int64(token), None].iterator.toint(),
+                            plane_activation_address
+                            + (Int64(local_rank) * Int64(self.max_tokens_per_rank) + Int64(token))
+                            * Int64(self.bytes_per_token),
+                            plane_sf_address
+                            + (Int64(local_rank) * Int64(self.max_tokens_per_rank) + Int64(token))
+                            * Int64(self.sf_row_bytes),
+                            low_mask,
+                            high_mask,
+                            peer_rank_ptr_mapper,
+                            lane_idx,
+                        )
 
-        # Every payload and record of this CTA is issued. The CTA barrier carries the other threads' stores into the
-        # publishing warp, whose release store (one MEMBAR.SYS per warp) orders them before each count word; a
-        # separate fence in thread 0 would add a second system fence on the same warp.
+        # Every payload and record of this CTA is issued. The CTA barrier carries the other threads' stores into
+        # warp 0, whose lockstep fence.acq_rel.sys (world_size <= 32) or per-lane release store (> 32) orders
+        # them before each peer count word.
         cute.arch.sync_warp()
         cute.arch.sync_threads()
-        epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
-        epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
-        count_address = device_workspace.ptr(self.inbox_count_region).toint() + (
-            Int64(epoch & Int32(1)) * Int64(self.chunk_count) + Int64(chunk)
-        ) * Int64(4)
-        for publish_round in cutlass.range_constexpr(
-            ceil_div(self.world_size, self.threads_per_cta)
-        ):
-            destination = Int32(publish_round * self.threads_per_cta) + thread_idx
-            if destination < Int32(self.world_size):
-                _st_release_sys_s32(
-                    peer_rank_ptr_mapper.map(count_address, destination, Int64(0)),
-                    epoch_tag | (destination_count[destination] + Int32(1)),
-                )
+        if cutlass.const_expr(self.world_size <= 32):
+            if thread_idx < Int32(32):
+                epoch = Int32(0)
+                if thread_idx == Int32(0):
+                    epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
+                epoch = Int32(cute.arch.shuffle_sync(epoch, Int32(0)))
+                cute.arch.fence_acq_rel_sys()
+                epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
+                count_address = device_workspace.ptr(self.inbox_count_region).toint() + (
+                    Int64(epoch & Int32(1)) * Int64(self.chunk_count) + Int64(chunk)
+                ) * Int64(self.inbox_count_stride_bytes)
+                if thread_idx < Int32(self.world_size):
+                    st_relaxed_sys_s32(
+                        peer_rank_ptr_mapper.map(count_address, thread_idx, Int64(0)),
+                        epoch_tag | (destination_count[thread_idx] + Int32(1)),
+                    )
+        else:
+            epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
+            epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
+            count_address = device_workspace.ptr(self.inbox_count_region).toint() + (
+                Int64(epoch & Int32(1)) * Int64(self.chunk_count) + Int64(chunk)
+            ) * Int64(self.inbox_count_stride_bytes)
+            for publish_round in cutlass.range_constexpr(
+                ceil_div(self.world_size, self.threads_per_cta)
+            ):
+                destination = Int32(publish_round * self.threads_per_cta) + thread_idx
+                if destination < Int32(self.world_size):
+                    _st_release_sys_s32(
+                        peer_rank_ptr_mapper.map(count_address, destination, Int64(0)),
+                        epoch_tag | (destination_count[destination] + Int32(1)),
+                    )
 
     @cute.jit
     def _push_row(
@@ -723,7 +837,7 @@ class _OneRoundRouter(KernelComponent):
         """One thread per (source rank, source CTA) chunk: it waits for that chunk's count word, loads the chunk's
         records as soon as they are there and takes each record's slot inside its expert from the histogram atomic
         (no second counting pass); after the expert prefix it writes the pool rows from the records it kept in
-        registers (sort_keep of them; the rest re-read with their slot from a scratch row)."""
+        registers (sort_keep_count of them, the rest re-read with their slot from a scratch row)."""
         histogram = self._smem_workspace.tensor(self.smem_histogram_region, smem_base)
         padded = self._smem_workspace.tensor(self.smem_padded_region, smem_base)
         prefix = self._smem_workspace.tensor(self.smem_prefix_region, smem_base)
@@ -740,7 +854,7 @@ class _OneRoundRouter(KernelComponent):
         epoch = cute.arch.load(device_workspace.ptr(self.epoch_region), Int32)
         count_address = device_workspace.ptr(self.inbox_count_region).toint() + Int64(
             epoch & Int32(1)
-        ) * Int64(self.chunk_count * 4)
+        ) * Int64(self.chunk_count * self.inbox_count_stride_bytes)
         epoch_tag = (epoch & Int32(0xFFF)) << Int32(self.count_bits)
         count_mask = Int32((1 << self.count_bits) - 1)
         epoch_mask = Int32(-(1 << self.count_bits))
@@ -748,19 +862,25 @@ class _OneRoundRouter(KernelComponent):
         scratch_address = device_workspace.ptr(self.sort_slot_scratch_region).toint()
         expert_shift = Int32(self.record_token_bits + self.record_slot_bits)
         expert_mask = Int32((1 << self.record_expert_bits) - 1)
-        keep = self.sort_keep
+        keep = self.sort_keep_count
         kept_records = cute.make_rmem_tensor((keep,), cutlass.Int64)
-        kept_slots = cute.make_rmem_tensor((keep,), cutlass.Int32)
+        # A token can route to each expert at most once. Two 16-bit in-expert
+        # offsets therefore fit in one register when the global row bound fits.
+        slot_count = keep // 2 if cutlass.const_expr(self.mid_packed_sort) else keep
+        kept_slots = cute.make_rmem_tensor((slot_count,), cutlass.Int32)
         record_count = Int32(0)
         chunk_address = records_address + Int64(thread_idx) * Int64(self.records_per_chunk * 8)
         chunk_scratch = scratch_address + Int64(thread_idx) * Int64(self.records_per_chunk * 4)
 
         # Pass 1: counts, record loads and in-expert slots, chunk by chunk as they arrive.
         if thread_idx < Int32(self.chunk_count):
-            published = _ld_acquire_sys_s32(count_address + Int64(thread_idx) * Int64(4))
-            while ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
-                nanosleep(self.wait_sleep_cycles)
-                published = _ld_acquire_sys_s32(count_address + Int64(thread_idx) * Int64(4))
+            my_count_addr = count_address + Int64(thread_idx) * Int64(self.inbox_count_stride_bytes)
+            published = ld_acquire_sys_s32(my_count_addr)
+            if ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
+                while ((published & epoch_mask) != epoch_tag) | ((published & count_mask) == Int32(0)):
+                    nanosleep(self.wait_sleep_cycles)
+                    published = ld_relaxed_sys_s32(my_count_addr)
+                published = ld_acquire_sys_s32(my_count_addr)
             record_count = (published & count_mask) - Int32(1)
             for slot in cutlass.range_constexpr(keep):
                 if Int32(slot) < record_count:
@@ -768,7 +888,7 @@ class _OneRoundRouter(KernelComponent):
             for slot in cutlass.range_constexpr(keep):
                 if Int32(slot) < record_count:
                     low = Int32(kept_records[slot] & Int64(0xFFFFFFFF))
-                    kept_slots[slot] = Int32(
+                    offset = Int32(
                         cute.arch.atomic_add(
                             histogram.iterator + ((low >> expert_shift) & expert_mask),
                             Int32(1),
@@ -776,6 +896,13 @@ class _OneRoundRouter(KernelComponent):
                             scope="cta",
                         )
                     )
+                    if cutlass.const_expr(self.mid_packed_sort):
+                        if cutlass.const_expr(slot % 2 == 0):
+                            kept_slots[slot // 2] = offset
+                        else:
+                            kept_slots[slot // 2] = kept_slots[slot // 2] | (offset << Int32(16))
+                    else:
+                        kept_slots[slot] = offset
             for extra in cutlass.range(record_count - Int32(keep), unroll=1):
                 record = _ld_b64(chunk_address + Int64(Int32(keep) + extra) * Int64(8))
                 low = Int32(record & Int64(0xFFFFFFFF))
@@ -799,19 +926,26 @@ class _OneRoundRouter(KernelComponent):
         cute.arch.sync_warp()
         cute.arch.sync_threads()
 
-        for expert_round in cutlass.range_constexpr(
-            ceil_div(self.local_expert_count_padded, self.threads_per_cta)
-        ):
-            expert = Int32(expert_round * self.threads_per_cta) + thread_idx
-            if expert < Int32(self.local_expert_count_padded):
-                padded[expert] = (
-                    (histogram[expert] + Int32(self.token_padding_block - 1))
-                    // Int32(self.token_padding_block)
-                ) * Int32(self.token_padding_block)
-        cute.arch.sync_threads()
-        smem_exclusive_prefix(
-            padded, prefix, warp_totals, self.threads_per_cta, thread_idx, lane_idx, warp_idx
-        )
+        if cutlass.const_expr(self.mid_fast_prefix):
+            if warp_idx == Int32(0):
+                count = Int32(0)
+                if lane_idx < Int32(self.local_expert_count_padded):
+                    count = histogram[lane_idx]
+                rows = padded_expert_rows(count, self.token_padding_block)
+                total = _warp_inclusive_sum(rows, lane_idx)
+                if lane_idx < Int32(self.local_expert_count_padded):
+                    prefix[lane_idx] = total - rows
+        else:
+            for expert_round in cutlass.range_constexpr(
+                ceil_div(self.local_expert_count_padded, self.threads_per_cta)
+            ):
+                expert = Int32(expert_round * self.threads_per_cta) + thread_idx
+                if expert < Int32(self.local_expert_count_padded):
+                    padded[expert] = padded_expert_rows(histogram[expert], self.token_padding_block)
+            cute.arch.sync_threads()
+            smem_exclusive_prefix(
+                padded, prefix, warp_totals, self.threads_per_cta, thread_idx, lane_idx, warp_idx
+            )
 
         sizes = device_workspace.tensor(self.sizes_region)
         pool_expert_base = device_workspace.tensor(self.pool_expert_base_region)
@@ -824,9 +958,7 @@ class _OneRoundRouter(KernelComponent):
                 pool_expert_base[expert] = prefix[expert]
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
-            cute.arch.atomic_add(
-                device_workspace.ptr(self.sizes_ready_region), Int32(1), sem="release", scope="gpu"
-            )
+            st_release_gpu_s32(device_workspace.ptr(self.sizes_ready_region).toint(), Int32(1))
 
         # Pass 2: pool rows of this thread's chunk.
         metadata_address = device_workspace.ptr(self.token_src_metadata_region).toint()
@@ -838,7 +970,9 @@ class _OneRoundRouter(KernelComponent):
                 if Int32(slot) < record_count:
                     self._write_pool_row(
                         kept_records[slot],
-                        kept_slots[slot],
+                        (kept_slots[slot // 2] >> Int32(16 * (slot % 2))) & Int32(0xFFFF)
+                        if cutlass.const_expr(self.mid_packed_sort)
+                        else kept_slots[slot],
                         source_rank,
                         prefix,
                         metadata_address,
@@ -864,12 +998,7 @@ class _OneRoundRouter(KernelComponent):
         cute.arch.sync_warp()
         cute.arch.sync_threads()
         if thread_idx == Int32(0):
-            cute.arch.atomic_add(
-                device_workspace.ptr(self.metadata_ready_region),
-                Int32(1),
-                sem="release",
-                scope="gpu",
-            )
+            st_release_gpu_s32(device_workspace.ptr(self.metadata_ready_region).toint(), Int32(1))
             # Every CTA of this grid read the epoch before it published (the sorter counted all of them).
             cute.arch.store(device_workspace.ptr(self.epoch_region), epoch + Int32(1))
 
@@ -901,6 +1030,13 @@ class _OneRoundRouter(KernelComponent):
             stg_f32(
                 score_address + Int64(pool_row) * Int64(4), _s32_as_f32(Int32(record >> Int64(32)))
             )
+
+
+_OneRoundRouter._kernel.set_name_prefix(
+    _OneRoundRouter.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 __all__ = ["_OneRoundRouter"]

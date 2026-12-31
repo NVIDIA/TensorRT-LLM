@@ -95,7 +95,6 @@ import torch.nn.functional as F
 import triton
 from torch import nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed.ops import (
     get_or_scale_allreduce_mnnvl_workspace,
@@ -106,12 +105,14 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAReplayState,
     KimiK3HybridCacheManager,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.resource_manager import BaseResourceManager
 from tensorrt_llm._torch.speculative import DFlashSpecMetadata
 from tensorrt_llm._torch.speculative.accept_stats import maybe_create_recorder
+from tensorrt_llm._torch.speculative.dflash import DFlashCopySite
 from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
@@ -1222,6 +1223,16 @@ class K3DFlashWorker(SpecWorkerBase):
     def target_vocab_parallel_head(self) -> Optional[K3VocabParallelHead]:
         return None if self._vocab_parallel is None else self._vocab_parallel.head
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Once the target head is bound for vocab-parallel selection the worker is handed this rank's shard in a
+        ``K3VocabShardedLogits``, which the target-logprob scorer does not read."""
+        if self.target_vocab_parallel_head is not None:
+            return (
+                "Target logprobs are not supported while this model's vocabulary-parallel target head is bound "
+                "(its target logits stay sharded in a K3VocabShardedLogits)."
+            )
+        return None
+
     def target_head_rows(self, hidden_states: torch.Tensor, attn_metadata, spec_metadata):
         """On the ``tail_v2`` path a generation-only batch gathers every token in order (gather
         ids 0..num_tokens-1), so the head reads ``hidden_states`` itself instead of an index copy
@@ -1844,6 +1855,7 @@ class K3DFlashWorker(SpecWorkerBase):
         self._ctx_len_host = [0] * num_slots
         self._batch_to_slot_buffer = DeviceCopyBuffer(
             torch.zeros(num_req_slots, dtype=torch.long, device="cuda"),
+            site=DFlashCopySite.BATCH_TO_SLOT,
             pin_memory=prefer_pinned(),
         )
         self._free_slots = deque(range(num_req_slots))
@@ -2212,6 +2224,37 @@ class K3DFlashWorker(SpecWorkerBase):
         so ``bases`` is left untouched.
         """
         updates[slot] = min(position, self._max_ctx) if self._ctx_unified_cache else 0
+
+    def _reseed_warmup_generation_slots(self, spec_metadata: DFlashSpecMetadata) -> None:
+        """Seed the slot of every generation row from this batch's positions (the engine's
+        ``DFlashSpecMetadata.prepare()`` calls this for a CUDA-graph warmup batch on the unified
+        cache).
+
+        The warmup's dummy requests reuse ids across graph batches, so a slot keeps the previous
+        batch's length -- which the replay after each capture advances for good -- while this
+        batch may give the same id far fewer pages. Seeded as a newly assigned slot is
+        (``_seed_generation_slot``), the slot covers only this batch's positions in its eager
+        forwards, its capture and the replay after it.
+        """
+        request_ids = spec_metadata.request_ids or []
+        num_contexts = max(0, len(request_ids) - spec_metadata.num_generations)
+        if num_contexts == len(request_ids):
+            return
+        seq_lens = spec_metadata.seq_lens
+        positions = spec_metadata.host_position_ids
+        if seq_lens is None or positions is None:
+            raise RuntimeError(
+                "DFlash: no host positions to seed the generation slots of a CUDA-graph warmup batch"
+            )
+        first_token = sum(int(seq_len) for seq_len in seq_lens[:num_contexts])
+        updates: dict[int, int] = {}
+        bases: dict[int, int] = {}
+        for row, rid in enumerate(request_ids[num_contexts:], start=num_contexts):
+            slot = self._req_to_slot.get(rid)
+            if slot is not None and rid != ATTENTION_DP_DUMMY_REQUEST_ID:
+                self._seed_generation_slot(slot, int(positions[first_token]), updates, bases)
+            first_token += int(seq_lens[row])
+        self._write_ctx_len(updates, bases)
 
     def _write_ctx_len(
         self, updates: dict[int, int], base_updates: Optional[dict[int, int]] = None

@@ -19,20 +19,24 @@ Covers the pure logic most likely to regress silently:
   profiled (explicit list) rather than the full suite declaration.
 - apply_bolt.profile_for: ELF-basename -> profile-file mapping (.yaml preferred,
   .fdata fallback, multi-dot names like the python bindings, empty/missing).
-- apply_bolt.repack_wheel: member permission bits survive the unzip/rezip round
-  trip, which zipfile does NOT give us for free.
+- apply_bolt.repack_wheel: member permission bits and compression survive the
+  unzip/rezip round trip, which zipfile does NOT give us for free.
+- apply_bolt._apply: a bolted tarball is repacked as gzip, with pigz or without.
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 import pytest
@@ -43,8 +47,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 BOLT_DIR = REPO_ROOT / "scripts" / "bolt"
 
 
-def _load(name: str):
+def _load(name: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, BOLT_DIR / f"{name}.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with patch.object(sys, "path", sys.path.copy()):
         spec.loader.exec_module(module)
@@ -246,6 +251,31 @@ def test_repack_wheel_regression_plain_write_loses_exec_bit(apply_bolt, tmp_path
     assert not _mode_of(naive, "pkg/runner.sh") & stat.S_IXUSR
 
 
+def test_repack_wheel_preserves_member_compression(apply_bolt: ModuleType, tmp_path: Path) -> None:
+    """A wheel built without compression is not deflated by the repack."""
+    src = tmp_path / "src.whl"
+    with zipfile.ZipFile(src, "w") as zf:
+        for name, compress_type in (
+            ("pkg/lib.so", zipfile.ZIP_STORED),
+            ("pkg/meta.txt", zipfile.ZIP_DEFLATED),
+        ):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            info.compress_type = compress_type
+            zf.writestr(info, "x" * 4096)
+    with zipfile.ZipFile(src) as zf:
+        infos = {i.filename: i for i in zf.infolist()}
+        zf.extractall(tmp_path / "work")
+    (tmp_path / "work" / "pkg" / "lib.so").write_text("bolted payload")
+
+    out = tmp_path / "out.whl"
+    apply_bolt.repack_wheel(tmp_path / "work", out, infos)
+    with zipfile.ZipFile(out) as zf:
+        assert zf.getinfo("pkg/lib.so").compress_type == zipfile.ZIP_STORED
+        assert zf.getinfo("pkg/meta.txt").compress_type == zipfile.ZIP_DEFLATED
+        assert zf.read("pkg/lib.so") == b"bolted payload"
+
+
 def test_repack_wheel_falls_back_for_new_members(apply_bolt, tmp_path):
     src = tmp_path / "src.whl"
     infos = _build_wheel(src, {"pkg/lib.so": ("x", 0o644)})
@@ -258,6 +288,352 @@ def test_repack_wheel_falls_back_for_new_members(apply_bolt, tmp_path):
     apply_bolt.repack_wheel(work, out, infos)
     with zipfile.ZipFile(out) as zf:
         assert sorted(zf.namelist()) == ["pkg/GENERATED", "pkg/lib.so"]
+
+
+# ----------------------------- apply_bolt._apply (tarball) -----------------------
+@pytest.mark.parametrize("pigz", [True, False], ids=["pigz", "no-pigz"])
+def test_apply_repacks_tarball_as_gzip(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pigz: bool
+) -> None:
+    """The bolted tarball is a gzip tarball of the same tree, whichever program compressed it."""
+    if pigz and shutil.which("pigz") is None:
+        pytest.skip("pigz is not installed")
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "libfoo.yaml").write_text("---\n")
+    tree = tmp_path / "src" / "TensorRT-LLM"
+    (tree / "lib").mkdir(parents=True)
+    (tree / "lib" / "libfoo.so").write_bytes(b"\x7fELF payload")
+    (tree / "README").write_text("unchanged\n")
+    tarball = tmp_path / "in.tar.gz"
+    subprocess.run(
+        ["tar", "-C", str(tree.parent), "-czf", str(tarball), tree.name], check=True, timeout=60
+    )
+
+    bolted = []
+
+    def fake_bolt_elf(elf: Path, *_args: object) -> None:
+        bolted.append(elf.name)
+        elf.write_bytes(b"\x7fELF bolted")
+
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", fake_bolt_elf)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        apply_bolt.shutil,
+        "which",
+        lambda name, *a, **k: None if name == "pigz" and not pigz else real_which(name, *a, **k),
+    )
+    commands = []
+    real_run = apply_bolt.run
+
+    def recording_run(cmd: list[str]) -> tuple[int, str]:
+        commands.append(cmd)
+        return real_run(cmd)
+
+    monkeypatch.setattr(apply_bolt, "run", recording_run)
+
+    out = tmp_path / "out.tar.gz"
+    args = argparse.Namespace(
+        profiles=profiles,
+        wheel=None,
+        tarball=tarball,
+        output=out,
+        strip=False,
+        dry_run=False,
+        manifest=None,
+        strict=False,
+    )
+    assert apply_bolt._apply(args, tmp_path / "work") == 0
+
+    assert bolted == ["libfoo.so"]
+    repack = next(cmd for cmd in commands if str(out) in cmd)
+    assert any("pigz" in arg for arg in repack) == pigz
+    assert out.read_bytes()[:2] == b"\x1f\x8b"
+    with tarfile.open(out, "r:gz") as tf:
+        assert sorted(m.name for m in tf.getmembers() if m.isfile()) == [
+            "TensorRT-LLM/README",
+            "TensorRT-LLM/lib/libfoo.so",
+        ]
+        assert tf.extractfile("TensorRT-LLM/README").read() == b"unchanged\n"
+        assert tf.extractfile("TensorRT-LLM/lib/libfoo.so").read() == b"\x7fELF bolted"
+
+
+def _tar_apply_args(
+    tmp_path: Path,
+    wheel_count: int = 1,
+    loose: bool = False,
+    dry_run: bool = False,
+    version_prefix: str = "1.4.0rc",
+) -> argparse.Namespace:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "libfoo.yaml").write_text("profile")
+    (profiles / "libloose.yaml").write_text("profile")
+    tree = tmp_path / "source" / "TensorRT-LLM"
+    tree.mkdir(parents=True)
+    first_wheel_name = f"tensorrt_llm-{version_prefix}1-cp312-cp312-manylinux_2_39_aarch64.whl"
+    for index in range(wheel_count):
+        version = f"{version_prefix}{index + 1}"
+        wheel = tree / f"tensorrt_llm-{version}-cp312-cp312-manylinux_2_39_aarch64.whl"
+        _build_wheel(
+            wheel,
+            {
+                "tensorrt_llm/libs/libfoo.so": (b"\x7fELF original", 0o644),
+                f"tensorrt_llm-{version}.dist-info/RECORD": (
+                    "tensorrt_llm/libs/libfoo.so,,\n",
+                    0o644,
+                ),
+            },
+        )
+    if loose:
+        (tree / "libloose.so").write_bytes(b"\x7fELF loose")
+    input_tar = tmp_path / "input.tar.gz"
+    with tarfile.open(input_tar, "w:gz") as archive:
+        archive.add(tree, arcname=tree.name)
+    return argparse.Namespace(
+        profiles=profiles,
+        wheel=None,
+        tarball=input_tar,
+        output=tmp_path / "output.tar.gz",
+        output_wheel=tmp_path / "published-wheel" / first_wheel_name,
+        strip=False,
+        dry_run=dry_run,
+        manifest=None,
+        strict=False,
+    )
+
+
+def _fake_bolt(elf: Path, _profile: Path, _flags: list[str], _strip: bool, dry_run: bool) -> None:
+    if not dry_run:
+        elf.write_bytes(elf.read_bytes() + b" optimized")
+
+
+def test_tar_exports_the_already_processed_wheel(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _tar_apply_args(tmp_path / "run1", version_prefix="1.4.0rc")
+    second = _tar_apply_args(tmp_path / "run2", version_prefix="1.5.0rc")
+    original_tar = first.tarball.read_bytes()
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/usr/bin/llvm-bolt" if name == "llvm-bolt" else real_which(name),
+    )
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    original_process = apply_bolt.process_wheel
+    processed = []
+
+    def process_once(
+        wheel: Path, profiles: Path, flags: list[str], strip: bool, dry_run: bool
+    ) -> int:
+        processed.append(wheel.name)
+        return original_process(wheel, profiles, flags, strip, dry_run)
+
+    monkeypatch.setattr(apply_bolt, "process_wheel", process_once)
+    reused_workdir = tmp_path / "work"
+    for args in (first, second):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "apply_bolt.py",
+                "--tarball",
+                str(args.tarball),
+                "--profiles",
+                str(args.profiles),
+                "--output",
+                str(args.output),
+                "--output-wheel",
+                str(args.output_wheel),
+                "--workdir",
+                str(reused_workdir),
+            ],
+        )
+        assert apply_bolt.main() == 0
+    assert processed == [first.output_wheel.name, second.output_wheel.name]
+    assert first.tarball.read_bytes() == original_tar
+    assert list(reused_workdir.glob("extract-*")) == []
+    for args in (first, second):
+        with tarfile.open(args.output) as archive:
+            wheel_members = [m.name for m in archive.getmembers() if m.name.endswith(".whl")]
+            assert wheel_members == [f"TensorRT-LLM/{args.output_wheel.name}"]
+            member = archive.extractfile(wheel_members[0])
+            assert member is not None
+            assert member.read() == args.output_wheel.read_bytes()
+        with zipfile.ZipFile(args.output_wheel) as archive:
+            assert archive.read("tensorrt_llm/libs/libfoo.so") == b"\x7fELF original optimized"
+
+
+def test_tar_export_requires_the_wheel_itself_to_be_bolted(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path, loose=True)
+    (args.profiles / "libfoo.yaml").unlink()
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    args.output_wheel.parent.mkdir()
+    args.output_wheel.write_bytes(b"stale output")
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+    assert not args.output.exists()
+
+
+def test_tar_export_isolates_profile_bundles_across_reused_workdir(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _tar_apply_args(tmp_path / "run1", loose=True)
+    second = _tar_apply_args(tmp_path / "run2", loose=True)
+    (second.profiles / "libfoo.yaml").unlink()
+    bundles = []
+    for index, args in enumerate((first, second), start=1):
+        bundle = tmp_path / f"bundle{index}.tar.gz"
+        with tarfile.open(bundle, "w:gz") as archive:
+            archive.add(args.profiles, arcname="profiles")
+        bundles.append(bundle)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/usr/bin/llvm-bolt" if name == "llvm-bolt" else real_which(name),
+    )
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    reused_workdir = tmp_path / "work"
+    for args, bundle, expected_rc in (
+        (first, bundles[0], 0),
+        (second, bundles[1], 2),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "apply_bolt.py",
+                "--tarball",
+                str(args.tarball),
+                "--profiles",
+                str(bundle),
+                "--output",
+                str(args.output),
+                "--output-wheel",
+                str(args.output_wheel),
+                "--workdir",
+                str(reused_workdir),
+            ],
+        )
+        assert apply_bolt.main() == expected_rc
+    assert first.output_wheel.is_file()
+    assert not second.output_wheel.exists()
+    assert not second.output.exists()
+    assert list(reused_workdir.glob("profiles-*")) == []
+    assert list(reused_workdir.glob("extract-*")) == []
+
+
+@pytest.mark.parametrize("wheel_count", [0, 2])
+def test_tar_export_requires_one_release_wheel(
+    apply_bolt: ModuleType, tmp_path: Path, wheel_count: int
+) -> None:
+    args = _tar_apply_args(tmp_path, wheel_count=wheel_count, loose=True)
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+
+
+def test_tar_export_preserves_the_release_filename(apply_bolt: ModuleType, tmp_path: Path) -> None:
+    args = _tar_apply_args(tmp_path)
+    args.output_wheel = args.output_wheel.with_name("retagged.whl")
+    args.output_wheel.parent.mkdir(parents=True, exist_ok=True)
+    args.output_wheel.write_bytes(b"existing wheel")
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert args.output_wheel.read_bytes() == b"existing wheel"
+
+
+def test_tar_dry_run_does_not_export(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path, dry_run=True)
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    assert apply_bolt._apply(args, tmp_path / "work") == 0
+    assert not args.output_wheel.exists()
+    assert not args.output.exists()
+
+
+def test_tar_repack_failure_does_not_leave_an_export(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = _tar_apply_args(tmp_path)
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    original_run = apply_bolt.run
+
+    def fail_repack(command: list[str]) -> tuple[int, str]:
+        if "-cf" in command:
+            return 1, "repack failed"
+        return original_run(command)
+
+    monkeypatch.setattr(apply_bolt, "run", fail_repack)
+    assert apply_bolt._apply(args, tmp_path / "work") == 2
+    assert not args.output_wheel.exists()
+
+
+def test_standalone_mode_rejects_output_wheel_option(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "apply_bolt.py",
+            "--wheel",
+            str(tmp_path / "input.whl"),
+            "--profiles",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "output.whl"),
+            "--output-wheel",
+            str(tmp_path / "extra.whl"),
+        ],
+    )
+    with pytest.raises(SystemExit) as failure:
+        apply_bolt.main()
+    assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("export_wheel", [False, True])
+def test_apply_latest_optional_wheel_argument(tmp_path: Path, export_wheel: bool) -> None:
+    toolkit = tmp_path / "bolt"
+    internal = toolkit / "internal"
+    internal.mkdir(parents=True)
+    script = internal / "apply_latest.sh"
+    shutil.copy2(BOLT_DIR / "internal" / "apply_latest.sh", script)
+    (internal / "stage_llvm_bolt.sh").write_text(":\n")
+    (internal / "artifactory.sh").write_text("exit 0\n")
+    captured = tmp_path / "arguments.txt"
+    (toolkit / "apply_bolt.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"Path({str(captured)!r}).write_text('\\n'.join(sys.argv[1:]))\n"
+    )
+    input_tar = tmp_path / "input.tar.gz"
+    input_tar.touch()
+    command = ["bash", str(script), "main", "aarch64-linux-gnu", str(input_tar), "out.tar.gz"]
+    if export_wheel:
+        command.append("published wheels/original.whl")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"ARTIFACTORY_NETRC", "ARTIFACTORY_NETRC_REMOVE_AFTER_READ"}
+    }
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    arguments = captured.read_text().splitlines()
+    assert arguments[:2] == ["--tarball", str(input_tar)]
+    if export_wheel:
+        index = arguments.index("--output-wheel")
+        assert arguments[index + 1] == "published wheels/original.whl"
+    else:
+        assert "--output-wheel" not in arguments
 
 
 # --------------------------- check_a53_veneers.find_veneers ----------------------

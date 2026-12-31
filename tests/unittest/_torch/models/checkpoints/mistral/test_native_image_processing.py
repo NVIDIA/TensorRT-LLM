@@ -195,7 +195,10 @@ def test_a_served_chat_keeps_roles_image_order_and_control_tokens(native_process
     """
     from tensorrt_llm.inputs.content_format import ContentFormat
     from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+    from tensorrt_llm.inputs.registry import (
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        create_input_processor_with_hash,
+    )
     from tensorrt_llm.inputs.utils import async_apply_chat_template_with_mm
     from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 
@@ -233,8 +236,10 @@ def test_a_served_chat_keeps_roles_image_order_and_control_tokens(native_process
         )
     )
     assert ids == expected
-    assert all(isinstance(image, Image.Image) for image in mm_data["image"])
-    actual_ids, extra = native_processor(
+    # The chat loader hands over each image with the digest of its bytes. The
+    # engine's wrapper identifies the image by it and gives the processor the image.
+    assert all(isinstance(image.image, Image.Image) for image in mm_data["image"])
+    actual_ids, extra = create_input_processor_with_hash(native_processor)(
         {"prompt_token_ids": ids, "multi_modal_data": mm_data}, None
     )
     assert actual_ids == expected
@@ -277,9 +282,10 @@ def test_token_ids_carry_whole_image_grids_without_reencoding(native_processor):
     first, second = (encoded[a:b] for a, b in native_processor._image_blocks(encoded))
     actual = [1, 1000, *first, 2000, *second, 3000]
     assert process(actual)[0] == actual
-    # One [IMG] per image is not a grid: the ids are checked, never expanded.
+    # One [IMG] per image expands to the same grids as the rendered prompt.
     one_marker_each = [1, 1000, img, 2000, img, 3000]
-    for invalid in (one_marker_each, actual[:-2], actual + [img_end], [1, img], [1, img_break]):
+    assert process(one_marker_each)[0] == actual
+    for invalid in (actual[:-2], actual + [img_end], [1, img], [1, img_break]):
         with pytest.raises(ValueError, match="[Ii]mage"):
             process(invalid)
     with pytest.raises(ValueError, match="sizes and order"):

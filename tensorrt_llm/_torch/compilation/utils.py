@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+from collections import defaultdict
 from typing import Callable, List, Optional, Union
 
 import torch
-from torch.fx import Node
+from torch.fx import Graph, Node
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.utils._pytree import tree_leaves
 
 from ..cuda_tile_utils import IS_CUDA_TILE_AVAILABLE
+
+ADD_NORM_WRITEBACK = "trtllm_add_norm_writeback"
 
 
 def get_symint_val(i: Union[torch.SymInt | int]):
@@ -29,6 +33,74 @@ def get_arg(node, idx, arg_name):
     return node.args[idx] if len(node.args) > idx else node.kwargs[arg_name]
 
 
+def _example_value(node: Node):
+    # AOT uses val. Dynamo uses example_value.
+    return node.meta.get("val", node.meta.get("example_value"))
+
+
+def _storages(node: Node) -> set[torch.UntypedStorage | None]:
+    value = _example_value(node)
+    # A missing result can hide a view. Ignore control nodes without tensor inputs.
+    if value is None and any(
+            isinstance(_example_value(arg), torch.Tensor)
+            for arg in node.all_input_nodes):
+        return {None}
+    return {
+        t.untyped_storage() if t.layout == torch.strided else None
+        for t in tree_leaves(value) if isinstance(t, torch.Tensor)
+    }
+
+
+def add_norm_aliases(
+        graph: Graph,
+        writes: dict[Node, tuple[Node, Node]]) -> dict[Node, tuple[bool, bool]]:
+    """Find live aliases of the hidden and residual operands before any rewrite."""
+    if not writes:
+        return {}
+    live: dict[Node, set[torch.UntypedStorage | None]] = {}
+    readers: dict[torch.UntypedStorage | None, set[Node]] = defaultdict(set)
+    aliases = {}
+
+    def may_have_alias(operand: Node, write: Node) -> bool:
+        if operand.op == "get_attr":
+            return True
+        value = _example_value(operand)
+        if not isinstance(value, torch.Tensor):
+            return operand.op != "placeholder" or any(user < write
+                                                      for user in operand.users)
+        if value.layout != torch.strided or readers[None]:
+            return True
+        return any(other is not operand
+                   for other in readers[value.untyped_storage()])
+
+    def mark_live(node: Node) -> None:
+        if node not in live:
+            live[node] = _storages(node)
+            for storage in live[node]:
+                readers[storage].add(node)
+
+    # Callers can observe writes through views of inputs and module state
+    # even after the last FX use of the base tensor.
+    for node in graph.nodes:
+        if node.op in ("placeholder", "get_attr"):
+            mark_live(node)
+
+    # Walk backward from the last use of each value to its definition.
+    for node in reversed(graph.nodes):
+        for storage in live.pop(node, ()):
+            readers[storage].remove(node)
+        if node in writes:
+            hidden, residual = writes[node]
+            if hidden is residual or _storages(hidden) & _storages(residual):
+                aliases[node] = (True, True)
+            else:
+                aliases[node] = (may_have_alias(hidden, node),
+                                 may_have_alias(residual, node))
+        for arg in node.all_input_nodes:
+            mark_live(arg)
+    return aliases
+
+
 def is_call_function(node: Node, target: Union[List[Callable], Callable]):
     if isinstance(target, list):
         return node.op == "call_function" and node.target in target
@@ -37,10 +109,32 @@ def is_call_function(node: Node, target: Union[List[Callable], Callable]):
 
 
 def get_optional_trtllm_op(op_name: str) -> Optional[Callable]:
+    # A "<namespace>::<name>" op_name is looked up in that namespace instead of
+    # torch.ops.trtllm (a modeling_v2 target registers its ops in its own).
+    namespace, _, name = op_name.rpartition("::")
     try:
-        return getattr(torch.ops.trtllm, op_name).default
+        return getattr(getattr(torch.ops, namespace or "trtllm"), name).default
     except AttributeError:
         return None
+
+
+# The modeling_v2 MiniMax-M3.1 sm_107 targets that copy the MiniMax-M3
+# attention boundary op and fused sparse QKV producer into their own op
+# namespaces (``modeling_v2._native.namespace_of``).
+_MINIMAX_M31_TARGET_OPS = (
+    ("mv2_minimax_m3_minimax_m3_1_flash_nvfp4_sm_107_tp2ctx",
+     "m31_tp2ctx_sm107"),
+    ("mv2_minimax_m3_minimax_m3_1_flash_nvfp4_sm_107_dep2ctx",
+     "m31_dep2ctx_sm107"),
+)
+
+
+def minimax_m31_target_op_names(op_suffix: str) -> List[str]:
+    """The qualified names of every M3.1 target's copy of ``op_suffix``."""
+    return [
+        f"{namespace}::{prefix}_{op_suffix}"
+        for namespace, prefix in _MINIMAX_M31_TARGET_OPS
+    ]
 
 
 _enable_piecewise_cuda_graph_capture = False
@@ -207,6 +301,13 @@ def inplace_info():
         "mla_custom_op_inplace": {
             1: "output"
         },
+        # These return a placeholder (index 0) when given the output buffer.
+        "fp8_block_scale_moe_runner": {
+            1: "output"
+        },
+        "mxe4m3_mxe2m1_block_scale_moe_runner": {
+            1: "output"
+        },
         "mla_dsa_attn_inplace": {
             1: "output"
         },
@@ -240,6 +341,23 @@ def inplace_info():
             2: "kv_cache",
             3: "index_k_cache",
             4: "kv_scale_cache"
+        },
+        # The MiniMax-M3.1 targets' own copies of the two ops above (each
+        # registered only when its target is imported); without these entries
+        # the functionalization clones the whole paged caches.
+        **{
+            name: {
+                1: "output"
+            }
+            for name in minimax_m31_target_op_names("attn_custom_op_inplace")
+        },
+        **{
+            name: {
+                2: "kv_cache",
+                3: "index_k_cache",
+                4: "kv_scale_cache"
+            }
+            for name in minimax_m31_target_op_names("fused_sparse_qkv_producer")
         },
         "fused_sigmoid_mul_inplace": {
             1: "attention_output"

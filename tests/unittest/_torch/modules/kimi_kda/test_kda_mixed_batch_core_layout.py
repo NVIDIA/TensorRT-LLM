@@ -25,6 +25,7 @@ import torch
 pytest.importorskip("fla")
 
 from tensorrt_llm._torch.modules.kimi_kda import KimiKDALinearAttention  # noqa: E402
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode  # noqa: E402
 
 HIDDEN_SIZE = 512
 NUM_HEADS = 4
@@ -50,7 +51,7 @@ class _LayerCache:
         self.temporal = temporal
         self.kda_k_cache = None
         self.kda_g_cache = None
-        self.has_kda_replay_caches = False
+        self.kda_verify_mode = KDAVerifyMode.INTERMEDIATE
 
 
 class _KvCacheManager:
@@ -87,6 +88,14 @@ def _mixed_metadata(num_ctx_tokens: int, num_decodes: int) -> SimpleNamespace:
         query_start_loc=cu_seqlens.to(torch.int32),
         has_initial_states=torch.zeros(num_prefills, device=device, dtype=torch.bool),
         use_initial_states=False,
+        kda_cu_seqlens=None,
+        kda_cu_seqlens_cpu=None,
+        kda_max_seqlen=num_ctx_tokens,
+        kda_seq_order=None,
+        kda_cu_chunks=None,
+        generation_state_indices=None,
+        generation_replay_state_indices=None,
+        generation_slot_pairs=None,
         kda_chunk_indices=torch.tensor([[0, 0]], device=device, dtype=torch.long),
         kda_varlen_is_aligned=num_ctx_tokens % 64 == 0,
         kda_single_sequence_length=num_ctx_tokens,
@@ -140,6 +149,7 @@ def test_fla_mixed_batch_cores_share_prefill_layout():
 
     core = runtime._forward_impl(hidden, metadata)
 
+    assert isinstance(core, torch.Tensor)
     assert core.shape == (
         num_ctx_tokens + num_decodes,
         NUM_HEADS,
@@ -174,6 +184,7 @@ def test_fla_mixed_batch_fills_breakable_graph_output_buffer():
     )
     result = runtime._forward_impl(hidden, graph_metadata, output=buffer)
 
+    assert isinstance(result, torch.Tensor)
     assert result.data_ptr() == buffer.data_ptr()
     torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
     torch.testing.assert_close(graph_cache.conv, eager_cache.conv, rtol=0, atol=0)

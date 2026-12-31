@@ -28,13 +28,21 @@ from cutlass.cute.typing import (
     Float32,
     Int16,
     Int32,
+    Int64,
     Uint16,
     Uint32,
 )
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import target
-from ..constants import E4M3_MAX, SUBNORMAL_ULPS
+from ..constants import (
+    E4M3_MAX,
+    QK_SMOOTHING_EDGE_ROWS,
+    QK_SMOOTHING_EPS,
+    QK_SMOOTHING_MAX_FACTOR,
+    QK_SMOOTHING_SAMPLE_ROWS,
+    SUBNORMAL_ULPS,
+)
 from .dsl import (
     FPRoundingMode,
     SaturationMode,
@@ -91,6 +99,23 @@ def bf16x2(lo, hi):
     """Return one word of two BF16 (RNE) from two FP32; lo in the low half."""
     pair = cutlass.Vector.from_elements((hi, lo), Float32)
     return convert(pair, BFloat16, rnd=FPRoundingMode.RN).bitcast(Uint32)[0]
+
+
+def bf16_f32(w, j):
+    """Return BF16 half j (0: low, 1: high) of the word w as f32."""
+    return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
+
+
+def bf16_means(sums, fc):
+    """Return the f32 sums divided by fc (RNE), rounded to BF16 and given as f32."""
+    words = [
+        bf16x2(
+            cute.math.div(sums[2 * e], fc, rounding=RN),
+            cute.math.div(sums[2 * e + 1], fc, rounding=RN),
+        )
+        for e in range(len(sums) // 2)
+    ]
+    return [bf16_f32(w, j) for w in words for j in range(2)]
 
 
 def e4m3x4(a, b, c, d):
@@ -161,6 +186,171 @@ def scale_bf16x2(x, a):
     lo = u2f(Uint32(x) << Uint32(16))
     hi = u2f(Uint32(x) & Uint32(0xFFFF0000))
     return Int32(bf16x2(*cute.arch.mul_packed_f32x2((lo, hi), (a, a))))
+
+
+def ht512_token(sample: Int32, valid_count: Int32) -> Int32:
+    """Return the token in [0, max(valid_count - 1, 0)] for slot `sample` in [0, min(valid_count, 512)) of the
+    deterministic head-interior-tail stratified draw over `valid_count` valid prefix tokens."""
+    total = Int32(QK_SMOOTHING_SAMPLE_ROWS)
+    edge = Int32(QK_SMOOTHING_EDGE_ROWS)
+    mid_end = Int32(QK_SMOOTHING_SAMPLE_ROWS - QK_SMOOTHING_EDGE_ROWS)
+    denom = Int64(QK_SMOOTHING_SAMPLE_ROWS - 2 * QK_SMOOTHING_EDGE_ROWS - 1)
+    n = cutlass.max(valid_count, Int32(1))
+    mid_span = Int64(cutlass.max(n - Int32(2 * QK_SMOOTHING_EDGE_ROWS + 1), Int32(0)))
+    mid_idx = Int64(cutlass.max(sample - edge, Int32(0)))
+    mid_tok = edge + Int32((mid_idx * mid_span) // denom)
+    tail_tok = n - total + sample
+    strat = Int32(
+        cutlass.select_(
+            sample < edge,
+            sample,
+            Int32(cutlass.select_(sample >= mid_end, tail_tok, mid_tok)),
+        )
+    )
+    tok = Int32(cutlass.select_(n <= total, sample, strat))
+    return cutlass.max(cutlass.min(tok, n - Int32(1)), Int32(0))
+
+
+def safe_k_center(mu: Float32, hi: Float32, lo: Float32) -> Float32:
+    """Return m_safe for channel mean `mu` and sampled bounds [`lo`, `hi`]. Moves `mu` toward zero, at most to the
+    sampled midrange `(hi + lo) / 2`, and returns 0 when their signs differ."""
+    zero = Float32(0.0)
+    mid = Float32(0.5) * (hi + lo)
+    mag = cute.arch.fmin(cute.math.abs(mu), cute.math.abs(mid))
+    signed = Float32(cutlass.select_(mu >= zero, mag, -mag))
+    ok = (mu * mid > zero) & (signed - signed == zero)
+    return Float32(cutlass.select_(ok, signed, zero))
+
+
+def smoothing_factors(
+    s_q: Float32, s_k: Float32, live: Int32
+) -> tuple[Uint16, Float32, Uint16, Float32]:
+    """Return (d_bits, d_q, inv_bits, d_k) for one channel from its token-normalized peaks `s_q` and `s_k`
+    (constants.py); d_q and d_k are the exact FP32 values of the rounded BF16 bits d_bits and inv_bits."""
+    one = Float32(1.0)
+    zero = Float32(0.0)
+    eps = Float32(QK_SMOOTHING_EPS)
+    max_f = Float32(QK_SMOOTHING_MAX_FACTOR)
+    inv_max_f = Float32(1.0 / QK_SMOOTHING_MAX_FACTOR)
+    active = (live != 0) & ((s_q > eps) | (s_k > eps))
+    ratio = (s_k + eps) / (s_q + eps)
+    d_raw = cute.arch.fmin(cute.arch.fmax(cute.math.sqrt(ratio, fastmath=True), inv_max_f), max_f)
+    d = Float32(cutlass.select_(active & (d_raw - d_raw == zero), d_raw, one))
+    d_bits = d.to(BFloat16).bitcast(Uint16)
+    d_q = u2f(d_bits.to(Uint32) << Uint32(16))
+    inv_bits = (one / d_q).to(BFloat16).bitcast(Uint16)
+    d_k = u2f(inv_bits.to(Uint32) << Uint32(16))
+    return d_bits, d_q, inv_bits, d_k
+
+
+def halfwarp_sum(x: Float32) -> Float32:
+    """Return the sum of the f32 x over a 16-lane half-warp, by four butterfly shuffles."""
+    for o in (8, 4, 2, 1):
+        x = x + cute.arch.shuffle_sync_bfly(x, offset=Int32(o))
+    return x
+
+
+def _inv_row_smr(rsum: Float32) -> Float32:
+    """Return `1 / ((rsum_row / 128)^2 + QK_SMOOTHING_EPS)` across a 16-lane half-warp, using `rcp.approx` below the
+    subnormal reciprocal threshold and exact division near `FLT_MAX`."""
+    rmean = halfwarp_sum(rsum) * Float32(1.0 / 128.0)
+    denom = rmean * rmean + Float32(QK_SMOOTHING_EPS)
+    return Float32(
+        cutlass.select_(
+            rmean < Float32(1.0e18),
+            cute.arch.rcp_approx(denom),
+            Float32(1.0) / denom,
+        )
+    )
+
+
+@cute.jit
+def smooth_pass1_row(qw, kw, q_ok, k_ok, s_q, k_sum, k_hi, k_lo) -> None:
+    """Accumulate one sampled Q/K row chunk (8 channels per lane across a 16-lane half-warp): update token-normalized
+    Q peaks `s_q` and uncentered K `(k_sum, k_hi, k_lo)`."""
+    zero = Float32(0.0)
+    qa = cute.make_rmem_tensor((8,), Float32)
+    rsum = zero
+    for e in cutlass.range_constexpr(4):
+        q0 = u2f(qw[e] << Uint32(16))
+        q1 = u2f(qw[e] & Uint32(0xFFFF0000))
+        a0 = cute.math.abs(Float32(cutlass.select_(q_ok & (q0 - q0 == zero), q0, zero)))
+        a1 = cute.math.abs(Float32(cutlass.select_(q_ok & (q1 - q1 == zero), q1, zero)))
+        qa[2 * e] = a0
+        qa[2 * e + 1] = a1
+        rsum = rsum + cute.math.sqrt(a0, fastmath=True) + cute.math.sqrt(a1, fastmath=True)
+        k0 = u2f(kw[e] << Uint32(16))
+        k1 = u2f(kw[e] & Uint32(0xFFFF0000))
+        ok0 = k_ok & (k0 - k0 == zero)
+        ok1 = k_ok & (k1 - k1 == zero)
+        c0 = Float32(cutlass.select_(ok0, k0, zero))
+        c1 = Float32(cutlass.select_(ok1, k1, zero))
+        k_sum[2 * e] = k_sum[2 * e] + c0
+        k_sum[2 * e + 1] = k_sum[2 * e + 1] + c1
+        k_hi[2 * e] = Float32(cutlass.select_(ok0, cute.arch.fmax(k_hi[2 * e], c0), k_hi[2 * e]))
+        k_hi[2 * e + 1] = Float32(
+            cutlass.select_(ok1, cute.arch.fmax(k_hi[2 * e + 1], c1), k_hi[2 * e + 1])
+        )
+        k_lo[2 * e] = Float32(cutlass.select_(ok0, cute.arch.fmin(k_lo[2 * e], c0), k_lo[2 * e]))
+        k_lo[2 * e + 1] = Float32(
+            cutlass.select_(ok1, cute.arch.fmin(k_lo[2 * e + 1], c1), k_lo[2 * e + 1])
+        )
+    inv_rho = _inv_row_smr(rsum)
+    for e in cutlass.range_constexpr(8):
+        s_q[e] = Float32(cutlass.select_(q_ok, cute.arch.fmax(s_q[e], qa[e] * inv_rho), s_q[e]))
+
+
+@cute.jit
+def smooth_pass2_row(kw, k_ok, m_loc, s_k) -> None:
+    """Accumulate one sampled K row chunk centered by `m_loc` into token-normalized K peaks `s_k`."""
+    zero = Float32(0.0)
+    ka = cute.make_rmem_tensor((8,), Float32)
+    rsum = zero
+    for e in cutlass.range_constexpr(4):
+        k0 = u2f(kw[e] << Uint32(16))
+        k1 = u2f(kw[e] & Uint32(0xFFFF0000))
+        ok0 = k_ok & (k0 - k0 == zero)
+        ok1 = k_ok & (k1 - k1 == zero)
+        a0 = Float32(cutlass.select_(ok0, cute.math.abs(k0 - m_loc[2 * e]), zero))
+        a1 = Float32(cutlass.select_(ok1, cute.math.abs(k1 - m_loc[2 * e + 1]), zero))
+        ka[2 * e] = a0
+        ka[2 * e + 1] = a1
+        rsum = rsum + cute.math.sqrt(a0, fastmath=True) + cute.math.sqrt(a1, fastmath=True)
+    inv_rho = _inv_row_smr(rsum)
+    for e in cutlass.range_constexpr(8):
+        s_k[e] = Float32(cutlass.select_(k_ok, cute.arch.fmax(s_k[e], ka[e] * inv_rho), s_k[e]))
+
+
+def centered_k_gram_scale(
+    gk_diag: Float32, s: Float32, m: Float32, nk: Float32, d_k: Float32, has_k
+) -> tuple[Float32, Float32]:
+    """Return `(k_var, k_gram)` for centered K Gram diagonal `gk_diag - 2*s*m + nk*m^2`, zeroing `k_gram` when `has_k`
+    is false or centered variance collapses to FP32 cancellation noise."""
+    k_var = gk_diag - (s + s) * m + nk * m * m
+    k_gram = Float32(
+        cutlass.select_(has_k & (k_var > gk_diag * Float32(1.0e-6)), d_k, Float32(0.0))
+    )
+    return k_var, k_gram
+
+
+def quad_sum(*xs):
+    """Return the sums of the f32 values xs over the four lanes of the quad, by two butterfly shuffles each.
+
+    Return one value for one input, else a tuple.
+    """
+    for o in (1, 2):
+        xs = tuple(x + cute.arch.shuffle_sync_bfly(x, offset=o) for x in xs)
+    return xs[0] if len(xs) == 1 else xs
+
+
+def quad_max(*xs):
+    """Return the maxima of the f32 values xs over the four lanes of the quad, by two butterfly shuffles each.
+
+    Return one value for one input, else a tuple.
+    """
+    for o in (1, 2):
+        xs = tuple(cute.arch.fmax(x, cute.arch.shuffle_sync_bfly(x, offset=o)) for x in xs)
+    return xs[0] if len(xs) == 1 else xs
 
 
 def warp_sum(x):

@@ -17,3 +17,7 @@
 # defines th_common_attention.
 file(GLOB SRC_CPP CONFIGURE_DEPENDS *.cpp)
 target_sources(th_common_attention PRIVATE ${SRC_CPP})
+
+tllm_extend_th_common_family(
+  th_common_attention LINK_LIBRARIES tllm::kernel_minimax_m3 OBJECT_LIBRARIES
+  minimax_m3_attn_src minimax_m3_sm107_src)

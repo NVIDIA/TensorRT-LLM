@@ -54,10 +54,17 @@ class StorageManager;
 //   - nullptr             → no page (block not allocated for this lifecycle/beam)
 //   - SharedPageLock      → locked (ACTIVE inference)
 //   - shared_ptr<PageHolder> → held (suspended, waiting for activation)
+//   - UnmaterializedPage   → discarded storage, retaining its place in the request
 // ---------------------------------------------------------------------------
+struct UnmaterializedPage
+{
+    CacheLevel level;
+};
+
 using BlockPage = std::variant<std::monostate, // nullptr
     SharedPageLock,                            // locked
-    SharedPtr<PageHolder>                      // held
+    SharedPtr<PageHolder>,                     // held
+    UnmaterializedPage                         // storage released
     >;
 
 inline bool blockPageIsNull(BlockPage const& bp) noexcept
@@ -169,7 +176,7 @@ struct SeqBlock
     bool isCommitted() const noexcept
     {
         bool ret = treeBlock != nullptr;
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             // Committed blocks have one canonical beam; publication concerns reusable pages.
             // Request-private state stays uncommitted.
@@ -268,7 +275,8 @@ public:
     {
         ACTIVE,
         SUSPENDED,
-        CLOSED
+        CLOSED,
+        UNMATERIALIZED
     };
     enum class CommitState
     {
@@ -307,10 +315,8 @@ public:
     //
     // Refused while the cache belongs to a Batch, for the reason resume() is.
     //
-    // Returns the sparse cache arena lease, which **discards whatever the GPU cache held**.
-    // A lease comes back with every entry free, so a unit whose only copy was in a cell can
-    // no longer be addressed: call Batch::flushSparseUnits() first for anything worth
-    // keeping.
+    // Sparse arena leases belong to Batch rows. Flush history before removing the cache
+    // from its Batch; suspend itself neither owns nor returns an arena lease.
     void suspend();
 
     // Close: release all blocks back to KvCacheManager.
@@ -340,17 +346,24 @@ public:
     bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
         bool completeOptionalRecovery = false);
 
+    // Called by KvCacheManager::clearReusableBlocks() for caches still open across a
+    // reset of the reuse tree (weight refit with requests in flight): permanently marks
+    // reuse state invalidated (blocking future tree publishes and planCommittedBlockDrop()
+    // even after transitioning to USER_STOP or when already in USER_STOP). Leaving ALLOWED
+    // transitions to VIRTUAL_STOP and releases out-of-window SWA pages held only for a
+    // commit, as every other exit from ALLOWED does. Caller holds the manager API lock.
+    void markReuseStateStale();
+
     // ---- Sparse history cache ----------------------------------------------
 
     //! Bound on capacity - history_length: how far capacity may outrun the watermark.
     //!
-    //! Derived, not declared. The cache holds a whole selection plus every unit still in
-    //! flight, so whatever the reservation has above the selection width is the in-flight
-    //! headroom, and that headroom in tokens is this bound. Size it through
-    //! BufferConfig::maxCachedUnits.
+    //! KVCacheManagerConfig::sparseMaxInFlightTokens. Every sparse cache holds a whole
+    //! selection plus the units that many tokens span, which configuration validates, so a
+    //! gap within the bound always finds a cell for each unit in flight.
     //!
     //! nullopt when no sparse buffer has a cache, where a bound on in-flight blocks
-    //! describes nothing. The smallest bound across sparse life cycles when several differ.
+    //! describes nothing.
     [[nodiscard]] std::optional<int> maxInputLength() const;
 
     // Convenience: set only capacity.
@@ -520,6 +533,12 @@ public:
         return mNumReusableTokensBeforePruning;
     }
 
+    // Internal diagnostic (see BlockRadixTree::ReuseMatch::numReusableTokensBeforeAlignment).
+    int numReusableTokensBeforeAlignment() const noexcept
+    {
+        return mNumReusableTokensBeforeAlignment;
+    }
+
     std::vector<TokenIdExt> const& committedTokens() const noexcept
     {
         return mCommittedTokens;
@@ -527,6 +546,9 @@ public:
 
     // Return the existing key at a complete committed block boundary.
     std::optional<BlockKey> committedPrefixKey(int numTokens) const;
+
+    //! Look up committed block boundaries in input order under one shared API lock.
+    std::vector<std::optional<BlockKey>> committedPrefixKeys(std::vector<int> const& tokenCounts) const;
 
     ReuseScope const& reuseScope() const noexcept
     {
@@ -627,8 +649,14 @@ public:
         if (mCudaStream.has_value())
         {
             mFinishEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(*mCudaStream));
+            mFinishEventStream = *mCudaStream;
         }
-        return FuncGuard([this]() { mFinishEvent.reset(); });
+        return FuncGuard(
+            [this]()
+            {
+                mFinishEvent.reset();
+                mFinishEventStream.reset();
+            });
     }
 
     // Priority for (blockOrdinal, lifeCycleId) based on the callback.
@@ -702,16 +730,25 @@ public:
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
 private:
+    friend class KvCacheManager;
     friend class KvCacheIntrospection;
     friend class Batch;
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
+
+    //! Discard uncommitted storage while retaining the suspended cache's logical state and page layout.
+    void releaseMemory();
+
+    //! Allocate replacement pages for released caches atomically, leaving them suspended.
+    static void materializeMemory(std::vector<KvCache*> const& caches);
 
     // Activate: lock active pages at their required levels. mCudaStream must already be set.
     // Internal — called by resume(). Not public (mirrors Python where activate() doesn't exist).
     void activate();
 
     // Internal helpers.
+    // The caller holds the manager's API lock.
+    std::optional<BlockKey> _committedPrefixKey(int numTokens) const;
     // Turn the per-block cache levels observed while holding the matched pages into logical token
     // counts. Called at the end of _setupForReuse, which collects them in the same walk.
     void _finalizeCachedTokensByLevel(
@@ -723,6 +760,7 @@ private:
     std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match) const;
     // keepPageIndices leaves the released locks' page indices for the caller to invalidate.
     void _clearBlocks(bool keepPageIndices);
+    void _prefetchBlocksForRelease(size_t beg, size_t end) const noexcept;
     // Copy `srcPage` into a new committed page attached to `treeBlock` for lifecycle
     // `lcIdx`, recording `numTokensInBlock` as the page's token count. Returns the page
     // now in the slot, or nullptr on OOM in all levels. No-op (returning the existing
@@ -810,6 +848,10 @@ private:
     // Mirrors Python's _commit_block.
     void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
 
+    //! Lock a freshly committed page, skipping redundant same-stream event waits when its
+    //! readyEvent is the active recordEventScope()'s finish event on the same CUDA stream.
+    SharedPageLock _lockCommittedPage(SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc);
+
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
     // The caller holds the API lock.
     void _commit(TokenSpan tokens, bool isEnd, bool ssmFromPending);
@@ -894,6 +936,10 @@ private:
     std::optional<CUstream> mCudaStream;
     Status mStatus;
     CommitState mCommitState;
+    // Set when KvCacheManager::clearReusableBlocks() runs while this cache is open, and
+    // preserved across subsequent CommitState transitions (e.g. VIRTUAL_STOP -> USER_STOP),
+    // so this cache can neither publish into nor drop pages from the new radix tree.
+    bool mReuseStateInvalidated = false;
     BeamIndex mBeamWidth;
     int mCapacity;
     int mHistoryLength;
@@ -926,9 +972,12 @@ private:
     bool mTextOnly = false;
     int mNumReusableTokensBeforeHybridPruning;
     int mNumReusableTokensBeforePruning;
+    int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
+    //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.
+    std::optional<CUstream> mFinishEventStream;
     int mTokensPerBlock;
     Average mAvgHistoryLength;
     Average mAvgCapacity;
@@ -961,11 +1010,8 @@ private:
     // SWA scratch slot support.
     bool mEnableSwaScratchReuse = false;
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
-
-    // This request's slot in the sparse cache arenas, which addresses its cells and the
-    // device-resident residency, recency and write-back scratch describing them in every
-    // life cycle at once. Taken when the cache joins a Batch, returned on removal,
-    // suspend() and close(). Empty unless some life cycle has its fetch path configured.
+    // Previously active caches resume after sleep without new-request utilization gating.
+    bool mResumeAfterSleep = false;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

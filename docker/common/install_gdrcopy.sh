@@ -34,7 +34,7 @@ if ${have_headers} || ${have_library}; then
 fi
 
 . /etc/os-release
-# Match GDRCopy in the NGC PyTorch 26.09 base images.
+# Match GDRCopy in the NGC PyTorch base images.
 GDRCOPY_VERSION=2.5.1
 ARCH=$(uname -m)
 # TODO: Add an internal CI mirror after verifying the pinned 2.5.1 DEB/RPM packages.
@@ -58,6 +58,12 @@ case "${ID}:${VERSION_ID}:${ARCH}" in
     ubuntu:22.04:aarch64|ubuntu:24.04:aarch64)
         package="libgdrapi_${GDRCOPY_VERSION}-1_arm64.Ubuntu${VERSION_ID/./_}.deb"
         download "ubuntu${VERSION_ID/./_}/aarch64/${package}"
+        dpkg -i "${package}"
+        ;;
+    ubuntu:26.04:aarch64)
+        # GDRCopy ${GDRCOPY_VERSION} has no Ubuntu 26.04 package; install the Ubuntu 24.04 one.
+        package="libgdrapi_${GDRCOPY_VERSION}-1_arm64.Ubuntu24_04.deb"
+        download "ubuntu24_04/aarch64/${package}"
         dpkg -i "${package}"
         ;;
     rocky:8*:x86_64)

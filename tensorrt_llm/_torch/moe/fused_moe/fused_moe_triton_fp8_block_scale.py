@@ -447,7 +447,9 @@ def _gated_activation_kernel(
     pid_m = tl.program_id(0)
     pid_i = tl.program_id(1)
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    # int64 rows, as in the other kernels here: offs_m * 2 * INTER passes
+    # INT32_MAX once M * 2 * INTER does.
+    offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
     mask = (offs_m[:, None] < M) & (offs_i[None, :] < INTER)
 
@@ -607,8 +609,7 @@ def run_triton_fp8_block_scale_moe(
     # (token, expert) pair (not to be confused with the model's `top_k`).
     fuse_topk_reduce = top_k > 1
     if fuse_topk_reduce:
-        output = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=device)
-        gemm2_out = output
+        gemm2_out = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=device)
     else:
         # The unfused path uses the 3D C layout expected by the GEMM wrapper.
         gemm2_out = torch.empty((num_tokens, 1, hidden), dtype=torch.bfloat16, device=device)
@@ -628,8 +629,7 @@ def run_triton_fp8_block_scale_moe(
         reduce_topk=top_k,
     )
 
-    if not fuse_topk_reduce:
-        output = gemm2_out.squeeze(1)
+    output = gemm2_out if fuse_topk_reduce else gemm2_out.squeeze(1)
 
     if output_dtype is not None and output.dtype != output_dtype:
         output = output.to(output_dtype)

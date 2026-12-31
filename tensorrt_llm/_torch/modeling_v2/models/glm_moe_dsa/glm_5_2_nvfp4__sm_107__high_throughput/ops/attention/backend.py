@@ -12,6 +12,9 @@ import torch
 
 import tensorrt_llm
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.attention.backends.fmha.prims_ts_dsa_sparse_mla import (
+    prims_ts_reads_nvfp4_mla_records,
+)
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -246,8 +249,14 @@ class RubinDSATrtllmAttention(TrtllmAttention):
             forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
             return compact_indices, None
 
+        gather_nvfp4 = (
+            kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4
+            and not prims_ts_reads_nvfp4_mla_records(metadata, self)
+        )
+        if gather_nvfp4:
+            metadata.ensure_nvfp4_mla_generation_buffers()
         worklist = None
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and is_generation:
+        if gather_nvfp4 and metadata.kv_cache_manager.mla_kv_cache_residual_dim == 64:
             worklist = getattr(metadata, "_glm_rubin_owner_worklist", None)
             signature = (
                 id(metadata.kv_cache_manager),
@@ -266,7 +275,7 @@ class RubinDSATrtllmAttention(TrtllmAttention):
 
         topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
 
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4:
+        if gather_nvfp4:
             scratch = metadata.nvfp4_mla_fp8_scratch
             compact_indices = metadata.nvfp4_mla_compact_indices
             if scratch is None or compact_indices is None:
@@ -289,10 +298,11 @@ class RubinDSATrtllmAttention(TrtllmAttention):
                 )
             scratch = scratch[:num_rows]
             compact_indices = compact_indices[:num_rows]
-            owner_indices = worklist.try_gather(self, metadata, topk_indices_global, scratch)
-            if owner_indices is not None:
-                forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
-                return owner_indices, None
+            if worklist is not None:
+                owner_indices = worklist.try_gather(self, metadata, topk_indices_global, scratch)
+                if owner_indices is not None:
+                    forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
+                    return owner_indices, None
             torch.ops.trtllm.nvfp4_mla_kv_cache_gather(
                 metadata.host_kv_cache_pool_pointers,
                 metadata.host_kv_cache_pool_mapping,

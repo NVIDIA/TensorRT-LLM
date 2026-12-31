@@ -2,11 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+
+@lru_cache(maxsize=1)
+def text_causal_attention_available() -> bool:
+    """Return True when the FA2 ``flash_attn_varlen_func`` required by the native text encoder is importable."""
+    try:
+        from flash_attn.flash_attn_interface import flash_attn_varlen_func
+    except (ImportError, OSError):
+        return False
+    return callable(flash_attn_varlen_func)
 
 
 class TextCausalAttention(OpWrapper):

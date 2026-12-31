@@ -55,7 +55,12 @@ DecodedEventBlock decodeEventBlock(Block const& block, std::optional<int> mmToke
         if (token.isDigest())
         {
             result.tokenIds.emplace_back(std::in_place_index<1>, digestToHex(token.digest()));
-            if (mmTokenIdOffset.has_value())
+            if (token.mmItemContext().promptEmbed)
+            {
+                // A prompt-embedding row stands in for text: it ends a run but keeps the item.
+                inMmRun = false;
+            }
+            else if (mmTokenIdOffset.has_value())
             {
                 itemContext = &token.mmItemContext();
                 result.mmKeys.push_back(

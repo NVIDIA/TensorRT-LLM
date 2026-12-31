@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -56,6 +57,7 @@ class _Group:
 
 def _make_transceiver(rank: int, group: _Group, *, probe: bool) -> KvCacheTransceiverV2:
     transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
     transceiver._dist = _GroupDist(rank, group)
     transceiver._mapping = SimpleNamespace(
         enable_attention_dp=False, world_size=group.size, pp_size=1
@@ -160,10 +162,9 @@ def test_pending_rank_info_admission_is_polled_while_no_rank_has_a_session() -> 
 
 
 def _policy(**mapping) -> bool:
-    fields = dict(tp_size=1, cp_size=8, pp_size=1, world_size=8, enable_attention_dp=False)
-    fields.update(mapping)
+    fields = {"cp_size": 8, "world_size": 8, **mapping}
     transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._mapping = SimpleNamespace(**fields)
+    transceiver._mapping = Mapping(cp_config={"cp_type": CpType.HELIX}, **fields)
     transceiver._dist = SimpleNamespace(allgather=lambda obj: [obj])
     transceiver._init_sync_policy()
     return transceiver._gen_idle_probe

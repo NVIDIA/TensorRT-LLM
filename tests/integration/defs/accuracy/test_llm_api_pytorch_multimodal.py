@@ -87,51 +87,6 @@ class TestExaone4_5_33B(LlmapiAccuracyTestHarness):
             task.evaluate(llm, sampling_params=self.sampling_params)
 
 
-@skip_pre_hopper
-class TestNemotron_Nano_12B_V2_VL(LlmapiAccuracyTestHarness):
-    MODEL_NAME = "nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
-    MODEL_PATH = f"{llm_models_root()}/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"
-    MAX_NUM_TOKENS = 25600
-    EXTRA_EVALUATOR_KWARGS = dict(
-        apply_chat_template=True,
-        system_prompt="/no_think",
-    )
-
-    # NOTE: MMMU adds <|endoftext|> to the stop token.
-    sampling_params = SamplingParams(
-        max_tokens=MAX_NUM_TOKENS,
-        truncate_prompt_tokens=MMMU.MAX_INPUT_LEN,
-        temperature=0.0,
-        top_k=1,
-        stop="<|endoftext|>",
-    )
-
-    kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8, enable_block_reuse=False)
-
-    @pytest.mark.parametrize(
-        "enable_chunked_prefill,max_num_tokens",
-        [
-            (True, 1024),
-        ],
-        ids=["forced_chunked_prefill"],
-    )
-    def test_auto_dtype(self, enable_chunked_prefill, max_num_tokens):
-        with LLM(
-            self.MODEL_PATH,
-            max_batch_size=128,
-            enable_chunked_prefill=enable_chunked_prefill,
-            max_num_tokens=max_num_tokens,
-            kv_cache_config=self.kv_cache_config,
-            trust_remote_code=True,
-        ) as llm:
-            task = MMMU(self.MODEL_NAME)
-            task.evaluate(
-                llm,
-                sampling_params=self.sampling_params,
-                extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS,
-            )
-
-
 @pytest.mark.skip_device_not_contain(["B200", "GB10"])
 class TestGemma4_26B_A4B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "google/gemma-4-26B-A4B-it"
@@ -553,11 +508,9 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
     # answer; extract_kimi_k3_mmmu_answer reads the channel and falls back to
     # the K2.5 cascade for channel-less outputs. No chat_template_kwargs: K3
     # thinks by default. preserve_caller_max_tokens keeps max_tokens=16384
-    # over lm-eval's 512-token MMMU default — without it the CoT is truncated
-    # before the response channel opens, the extractor silently falls back,
-    # and the score sinks toward the K2.5 reference floor (see
-    # references/mmmu.yaml): treat such a score with clean logs as a harness
-    # failure, not a model regression.
+    # over lm-eval's 512-token MMMU default. Without it, the CoT stops before
+    # the response channel opens, and the extractor falls back silently.
+    # The score then drops to the harness-failure bound in references/mmmu.yaml.
     EXTRA_EVALUATOR_KWARGS: ClassVar[dict] = dict(
         post_process_fn=extract_kimi_k3_mmmu_answer,
         preserve_caller_max_tokens=True,

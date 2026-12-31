@@ -18,6 +18,9 @@ from tensorrt_llm import VisualGenArgs
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.text_encoder_tp import (
+    MiniMaxH3TensorParallelTextEncoder,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 
 
@@ -62,9 +65,27 @@ def test_minimax_h3_offload_memory_and_parity(tmp_path: Path) -> None:
             attention_config={"backend": "VANILLA"},
         )
         pipeline = None
+        encoder_hook = None
+        encoded_on_cuda = False
+
+        def check_encoder_device(module: torch.nn.Module, inputs: tuple[object, ...]) -> None:
+            nonlocal encoded_on_cuda
+            assert isinstance(inputs[0], torch.Tensor) and inputs[0].is_cuda
+            assert all(parameter.is_cuda for parameter in module.parameters())
+            encoded_on_cuda = True
+
         try:
             pipeline = PipelineLoader(args).load(skip_warmup=True)
             assert type(pipeline) is MiniMaxH3Pipeline
+            assert isinstance(pipeline.text_encoder, MiniMaxH3TensorParallelTextEncoder)
+            if offload:
+                assert all(
+                    parameter.device.type == "cpu"
+                    for parameter in pipeline.text_encoder.parameters()
+                )
+                encoder_hook = pipeline.text_encoder.layers[0].register_forward_pre_hook(
+                    check_encoder_device
+                )
             torch.cuda.synchronize()
             load_seconds = time.perf_counter() - start
             load_peak = max(sampled_peak[0], torch.cuda.max_memory_allocated())
@@ -72,6 +93,8 @@ def test_minimax_h3_offload_memory_and_parity(tmp_path: Path) -> None:
             start = time.perf_counter()
             output = pipeline.forward(**request)
             torch.cuda.synchronize()
+            if offload:
+                assert encoded_on_cuda
             name = "offload" if offload else "baseline"
             measurements[name] = {
                 "load_seconds": load_seconds,
@@ -79,6 +102,8 @@ def test_minimax_h3_offload_memory_and_parity(tmp_path: Path) -> None:
                 "load_sampled_peak_allocated_bytes": load_peak,
                 "inference_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                 "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+                "fused_text_encoder": True,
+                "text_encoding_cuda_observed": encoded_on_cuda,
             }
             video, audio = output.video.cpu(), output.audio.cpu()
             assert video.shape == (1, 124, 128, 128, 3)
@@ -94,6 +119,8 @@ def test_minimax_h3_offload_memory_and_parity(tmp_path: Path) -> None:
                 torch.testing.assert_close(repeated.audio.cpu(), audio, rtol=0, atol=0)
                 del repeated
         finally:
+            if encoder_hook is not None:
+                encoder_hook.remove()
             stop_sampling.set()
             sampler.join()
             if pipeline is not None:

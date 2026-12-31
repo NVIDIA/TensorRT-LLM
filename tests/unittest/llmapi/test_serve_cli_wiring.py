@@ -23,6 +23,7 @@ import inspect
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import click
 import pytest
 
 from tensorrt_llm.commands.serve import (
@@ -35,7 +36,7 @@ from tensorrt_llm.commands.serve import (
 )
 from tensorrt_llm.llmapi import SleepConfig
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
+from tensorrt_llm.serve.parsers.tool import ToolParserFactory
 
 pytestmark = pytest.mark.cpu_only
 
@@ -155,6 +156,7 @@ def test_serve_wires_every_server_option_into_launch_server(
             "--media_io_kwargs", '{"video": {"num_frames": 3}}',
             "--served_model_name", "served-x",
             "--allow_request_chat_template",
+            "--enable_prompt_embeds",
             "--num_input_processor_workers", "3",
             "--num_media_load_workers", "5",
             "--report_addr", report_addr,
@@ -179,6 +181,7 @@ def test_serve_wires_every_server_option_into_launch_server(
     )
     wiring.expect("served_model_name", "served-x")
     wiring.expect("allow_request_chat_template", True, same_object=True)
+    wiring.expect("enable_prompt_embeds", True, same_object=True)
     wiring.expect("num_input_processor_workers", 3)
     wiring.expect("num_media_load_workers", 5)
     wiring.expect("internal_disagg_auth_key", "key-x")
@@ -237,7 +240,6 @@ def test_serve_routes_visual_gen_to_its_launcher(
             "--port", "12345",
             "--enable_visual_gen",
             "--middleware", "m.mw_b",
-            "--metadata_server_config_file", cli.metadata_file,
         ],
         standalone_mode=False,
     )  # fmt: skip
@@ -251,8 +253,58 @@ def test_serve_routes_visual_gen_to_its_launcher(
     wiring.expect("port", 12345)
     wiring.expect("model", "org/model-x")
     wiring.expect("visual_gen_args", None, same_object=True)
-    wiring.expect("metadata_server_cfg", _METADATA_SERVER_CFG, same_object=True)
+    wiring.expect("metadata_server_cfg", None, same_object=True)
     wiring.expect("middleware", ("m.mw_b",))
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["enable_visual_gen", "diffusion_model"])
+def test_serve_refuses_metadata_server_config_with_visual_gen(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, explicit: bool
+) -> None:
+    module = _lookup_module("serve")
+    http_recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
+    visual_recorder = _record(
+        monkeypatch, "serve", "launch_visual_gen_server", launch_visual_gen_server
+    )
+    parse_calls: list[object] = []
+    monkeypatch.setattr(
+        module,
+        "parse_metadata_server_config_file",
+        lambda path: parse_calls.append(path),
+    )
+    if not explicit:
+        monkeypatch.setattr(module, "get_is_diffusion_only_model", lambda model: True)
+    args = ["serve", "org/model-x", "--metadata_server_config_file", cli.metadata_file]
+    if explicit:
+        args.append("--enable_visual_gen")
+
+    with pytest.raises(click.UsageError, match="--metadata_server_config_file"):
+        main(args=args, standalone_mode=False)
+
+    assert http_recorder.calls == [] and visual_recorder.calls == []
+    assert parse_calls == []
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["enable_visual_gen", "diffusion_model"])
+def test_serve_refuses_prompt_embeds_with_visual_gen(
+    monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace, explicit: bool
+) -> None:
+    http_recorder = _record(monkeypatch, "serve", "launch_server", launch_server)
+    visual_recorder = _record(
+        monkeypatch, "serve", "launch_visual_gen_server", launch_visual_gen_server
+    )
+    if not explicit:
+        monkeypatch.setattr(
+            _lookup_module("serve"), "get_is_diffusion_only_model", lambda model: True
+        )
+    args = ["serve", "org/model-x", "--enable_prompt_embeds"]
+    if explicit:
+        args.append("--enable_visual_gen")
+
+    with pytest.raises(click.UsageError, match="--enable_prompt_embeds"):
+        main(args=args, standalone_mode=False)
+
+    assert http_recorder.calls == [] and visual_recorder.calls == []
 
 
 def test_mm_embedding_serve_wiring(monkeypatch: pytest.MonkeyPatch, cli: SimpleNamespace) -> None:

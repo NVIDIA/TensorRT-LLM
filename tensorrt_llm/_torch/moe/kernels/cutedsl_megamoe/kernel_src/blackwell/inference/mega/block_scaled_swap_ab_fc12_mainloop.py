@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
 """Mainloop component for the block-scaled swap-AB FC12 kernel."""
 
 from typing import ClassVar, Optional, Tuple
@@ -84,6 +87,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
             "mainloop_smem_budget_bytes": int,
             "num_accumulator_consumer_warps_per_cta": int,
             "weight_evict_first": OptionalRequirement(bool),
+            "relaxed_poll": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -170,6 +174,9 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
         self.num_tma_load_bytes = self.ab_stage_tma_bytes * self.mma_cta_count
         # Evict-first L2 hint on the expert-weight and weight-scale TMA loads.
         self.weight_evict_first = bool(impl_desc.get("weight_evict_first", False))
+        self.spin_ns_override = int(impl_desc.get("mainloop_spin_ns", 500))
+        self.ultra96 = bool(impl_desc.get("ultra96", False))
+        self.relaxed_poll = bool(impl_desc.get("relaxed_poll", False))
         self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
         self.fuse_shared = self.shared_intermediate_size is not None
         if self.fuse_shared:
@@ -1324,7 +1331,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
             if is_fc1:
                 iket.range_push("tma_token_fc1")
                 iket.range_push("tma_token_fc1_wait")
-                kernel_extension.wait_for_input(work_tile)
+                kernel_extension.wait_for_input(work_tile, relaxed_poll=self.relaxed_poll)
                 iket.range_pop()
                 k_tile_count = self.fc1_k_tile_count
                 real_b, b_descriptor_ptr = kernel_extension.get_gmem_tensor("b", fc1_tma_b_tensor, work_tile)
@@ -1416,7 +1423,8 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
                         spin_wait(
                             shared_fc1_done_counter_pointer + work_tile.tile_n_idx,
                             lambda value: value >= Int32(shared_fc2_spin_threshold),
-                            sleep_cycles=500,
+                            sleep_cycles=cutlass.const_expr(self.spin_ns_override),
+                            relaxed_poll=self.relaxed_poll,
                         )
                         ab_pipeline_state = self._load_shared_token_tile(
                             work_tile,
@@ -1442,8 +1450,9 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
                 spin_wait(
                     counter_pointer,
                     lambda value: value >= fc2_spin_threshold,
-                    sleep_cycles=500,
+                    sleep_cycles=cutlass.const_expr(self.spin_ns_override),
                     peek_status=work_tile.peek_ready,
+                    relaxed_poll=self.relaxed_poll,
                 )
                 iket.range_pop()
 
@@ -1808,7 +1817,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
                             partitioned_tmem_sfb,
                         )
                         stage_coord = (None, None, None, ab_pipeline_state.index)
-                        dynamic_mainloop.issue_dynamic_block_scaled_mma_tile(
+                        mma_args = dict(
                             quant_kind=self.quant_kind,
                             acc_tensor=accumulator,
                             a_frag_tile=fragment_a[stage_coord],
@@ -1819,6 +1828,16 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
                             valid_tokens_in_tile=work_tile.valid_tokens_in_cta_tile,
                             mma_tiler_mnk=self.mma_tiler_mnk,
                         )
+                        if cutlass.const_expr(self.ultra96 and self.mma_tiler_mnk[1] == 128):
+                            dynamic_mainloop.issue_dynamic_block_scaled_mma_tile(**mma_args, use_ultra96=True)
+                        elif cutlass.const_expr(self.ultra96 and self.mma_tiler_mnk[1] == 256):
+                            # Short N256 tails use the K64 scale-factor layout.
+                            if work_tile.valid_tokens_in_cta_tile > Int32(128):
+                                dynamic_mainloop.issue_dynamic_block_scaled_mma_tile(**mma_args, use_ultra96=True)
+                            else:
+                                dynamic_mainloop.issue_dynamic_block_scaled_mma_tile(**mma_args)
+                        else:
+                            dynamic_mainloop.issue_dynamic_block_scaled_mma_tile(**mma_args)
                         ab_pipeline.consumer_release(ab_pipeline_state)
                         ab_pipeline_state.advance()
                         next_ab_pipeline_state.advance()
