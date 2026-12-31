@@ -3342,31 +3342,6 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
 
 
 @pytest.mark.cpu_only
-def test_dense_mask_int32_guard_applies_to_flashinfer_only() -> None:
-    from tensorrt_llm._torch.attention.backends import FlashInferAttentionMetadata
-    from tensorrt_llm._torch.models import modeling_gemma4
-    from tensorrt_llm._torch.models.modeling_gemma3 import (
-        check_dense_mask_fits_int32,
-        dense_mask_exceeds_int32,
-    )
-
-    # 46340**2 fits in int32. 46341**2 does not.
-    assert not dense_mask_exceeds_int32([46340], [0])
-    assert dense_mask_exceeds_int32([46341], [0])
-    # The limit covers the whole batch and the cached prefix.
-    assert dense_mask_exceeds_int32([40000, 40000], [0, 0])
-    assert dense_mask_exceeds_int32([4096], [1 << 30])
-
-    flashinfer_metadata = mock.Mock(spec=FlashInferAttentionMetadata)
-    with pytest.raises(ValueError, match="int32 offset range"):
-        check_dense_mask_fits_int32(flashinfer_metadata, [46341], [0])
-    check_dense_mask_fits_int32(flashinfer_metadata, [46340], [0])
-    # The TRTLLM Triton custom-mask kernel indexes the mask with int64.
-    trtllm_metadata = mock.Mock(spec=modeling_gemma4.TrtllmAttentionMetadata)
-    check_dense_mask_fits_int32(trtllm_metadata, [46341], [0])
-
-
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "context_lens, cached_lens, supported, expected",
     [
@@ -3431,6 +3406,29 @@ def test_gemma4_trtllm_backend_warning(backend, sm100f, head_dim, warns) -> None
     )
     with (
         mock.patch.object(modeling_gemma4, "is_sm_100f", return_value=sm100f),
+        mock.patch.object(modeling_gemma4.logger, "warning") as warning,
+    ):
+        Gemma4ForCausalLM._check_attn_backend(model_config)
+    assert warning.called is warns
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("head_dims, warns", [((256, 512), True), ((256, 256), False)])
+def test_gemma4_trtllm_backend_warning_reads_per_layer_head_dim(head_dims, warns) -> None:
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+    class PerLayerConfig:
+        num_hidden_layers = len(head_dims)
+        per_layer_config = [SimpleNamespace(head_dim=head_dim) for head_dim in head_dims]
+
+        @property
+        def head_dim(self):
+            raise RuntimeError("head_dim is ambiguous on the global config")
+
+    model_config = SimpleNamespace(attn_backend="TRTLLM", pretrained_config=PerLayerConfig())
+    with (
+        mock.patch.object(modeling_gemma4, "is_sm_100f", return_value=False),
         mock.patch.object(modeling_gemma4.logger, "warning") as warning,
     ):
         Gemma4ForCausalLM._check_attn_backend(model_config)

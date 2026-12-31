@@ -51,6 +51,7 @@ from ..attention.backends.interface import (
     RopeParams,
 )
 from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+from ..attention.backends.utils import MAX_PACKED_MASK_ELEMENTS
 from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import AllReduce
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
@@ -85,8 +86,6 @@ from .modeling_gemma3 import (
     _use_compact_image_mask_for_lengths,
     build_gemma_attention_mask,
     build_gemma_context_variable_window,
-    check_dense_mask_fits_int32,
-    dense_mask_exceeds_int32,
 )
 from .modeling_speculative import (
     _SPECULATIVE_POSITION_HEADROOM,
@@ -765,7 +764,8 @@ class Gemma4Attention(QKNormRoPEAttention):
             "Variable-window starts and ends must be provided together."
         )
         # Dense custom masks use the Triton fallback, which consumes BF16
-        # q/k/v. Variable-window masks run in TRTLLM-Gen and allow fused prep.
+        # q/k/v. Variable-window masks run in TRTLLM-Gen or in the FlashInfer
+        # Triton prefill, and allow fused prep.
         self._fused_prep_blocked = attention_mask_data is not None
         return super().forward(
             position_ids=position_ids,
@@ -1774,7 +1774,6 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         else:
             cached_token_lens = [0] * num_contexts
 
-        check_dense_mask_fits_int32(attn_metadata, context_lens, cached_token_lens)
         return build_gemma_attention_mask(
             mm_token_type_ids, context_lens, cached_token_lens, effective_sliding_window
         )
@@ -1919,9 +1918,10 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             context_lens, cached_lens = self._context_and_cached_lens(attn_metadata)
             # Use bounds when the dense mask is large. Require them when
             # FlashInfer cannot index the dense mask.
-            return dense_mask_exceeds_int32(
-                context_lens, cached_lens
-            ) or _use_compact_image_mask_for_lengths(context_lens)
+            mask_elements = sum(q * (p + q) for q, p in zip(context_lens, cached_lens, strict=True))
+            return mask_elements > MAX_PACKED_MASK_ELEMENTS or _use_compact_image_mask_for_lengths(
+                context_lens
+            )
         return False
 
     @torch.inference_mode()

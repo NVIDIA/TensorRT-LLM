@@ -33,6 +33,9 @@ if TYPE_CHECKING:
     from .fmha.gqa_decode import GqaDecodeSetup
     from .fmha.interface import Fmha
 
+# FlashInfer packs dense attention masks with int32 offsets.
+MAX_PACKED_MASK_ELEMENTS = 2**31 - 1
+
 
 def get_attention_backend(
     backend_name: str,

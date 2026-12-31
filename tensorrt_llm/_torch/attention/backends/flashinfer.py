@@ -48,7 +48,8 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMetadata,
                         CustomAttentionMask, MLAParams, PredefinedAttentionMask,
                         merge_attention_forward_args)
-from .utils import check_page_table, log_attention_failure_context
+from .utils import (MAX_PACKED_MASK_ELEMENTS, check_page_table,
+                    log_attention_failure_context)
 
 # Guard on a visible GPU: with CUDA_VISIBLE_DEVICES="" (pure client) the
 # check would force a CUDA context at import time.
@@ -2318,6 +2319,25 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         if self.cross is not None and self.cross is not self:
             self.cross.prepare()
 
+    def can_pack_dense_mask(self, attention_mask_data: torch.Tensor) -> bool:
+        """Whether FlashInfer can pack this flattened prefill mask.
+
+        The packing kernel reads the start of each request's mask as int32. It
+        gets the size of each mask from an int32 difference, which stays correct
+        when only the end offset wraps. Each start and each size must fit.
+        """
+        if attention_mask_data.numel() <= MAX_PACKED_MASK_ELEMENTS:
+            return True
+        query_lens = self.seq_lens[:self.num_contexts].tolist()
+        cached_lens = [0] * self.num_contexts
+        params = self.kv_cache_params
+        if (self.kv_cache_manager is not None and params is not None
+                and params.num_cached_tokens_per_seq is not None):
+            cached_lens = params.num_cached_tokens_per_seq[:self.num_contexts]
+        sizes = [q * (p + q) for q, p in zip(query_lens, cached_lens)]
+        return (max(sizes) <= MAX_PACKED_MASK_ELEMENTS
+                and sum(sizes[:-1]) <= MAX_PACKED_MASK_ELEMENTS)
+
     def plan(self,
              num_heads: int,
              num_kv_heads: int,
@@ -2329,6 +2349,16 @@ class FlashInferAttentionMetadata(AttentionMetadata):
              attention_window_size: Optional[int] = None,
              attention_mask_data: Optional[torch.Tensor] = None,
              flashinfer_backend: str = "fa2") -> PlanParams:
+
+        if (attention_mask_data is not None and self.num_contexts > 0
+                and not self.can_pack_dense_mask(attention_mask_data)):
+            raise ValueError(
+                f"The dense attention mask has {attention_mask_data.numel()} "
+                "elements. FlashInfer packs dense masks with int32 offsets and "
+                "cannot index this mask. The Triton prefill fallback cannot run "
+                "this batch. It requires a KV cache manager and key/value "
+                "inputs, and it does not support XQA generation rows. Reduce "
+                "max_num_tokens, and enable chunked prefill for long prompts.")
 
         sm_scale = None
         if q_scaling is not None:
@@ -2709,6 +2739,21 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 and not self.is_mla_enable and self.head_dim >= 16
                 and self.num_heads > 0 and self.num_kv_heads > 0
                 and self.num_heads % self.num_kv_heads == 0)
+
+    def _prefills_dense_mask_with_triton(self,
+                                         metadata: FlashInferAttentionMetadata,
+                                         attention_mask_data: torch.Tensor,
+                                         xqa_target_decode: bool) -> bool:
+        """Whether the Triton kernel runs prefill for this dense mask.
+
+        trtllm-gen has no custom-mask kernel for all head sizes. FA2 packs the
+        mask with int32 offsets, so it cannot index some large masks.
+        """
+        if self.flashinfer_backend == "trtllm-gen":
+            return True
+        return (not xqa_target_decode and self.head_dim >= 16
+                and self.num_heads % self.num_kv_heads == 0
+                and not metadata.can_pack_dense_mask(attention_mask_data))
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         self.quant_config = new_quant_config
@@ -3134,11 +3179,13 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
         # Triton prefill kernel for those layers during multimodal prefill,
         # while keeping FlashInfer for decode and all other cases.
         # Per-query variable windows also use Triton to avoid dense mask materialization.
+        # Dense masks that FA2 cannot index use Triton on every backend.
         # KV-shared layers (k is None) keep the causal fallback below.
-        use_triton_prefill = (has_variable_window
-                              or (self.flashinfer_backend == "trtllm-gen"
-                                  and attention_mask_data is not None
-                                  and num_contexts > 0 and k is not None))
+        use_triton_prefill = (
+            has_variable_window
+            or (attention_mask_data is not None and num_contexts > 0
+                and k is not None and self._prefills_dense_mask_with_triton(
+                    metadata, attention_mask_data, xqa_target_decode)))
         assert not (use_triton_prefill and xqa_target_decode)
 
         # For trtllm-gen + FP8 KV cache: cast Q to FP8 so context cubins

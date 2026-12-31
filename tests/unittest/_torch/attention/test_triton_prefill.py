@@ -1030,6 +1030,7 @@ def test_paged_cache_tile_cast(
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "extend_lens, expected_indptr",
     [
