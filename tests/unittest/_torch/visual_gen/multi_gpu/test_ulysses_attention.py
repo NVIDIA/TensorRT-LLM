@@ -807,6 +807,10 @@ def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
         attention_metadata_state=create_attention_metadata_state(),
     )
     context = _PreparedCEContext()
+    auto = UlyssesAttention(
+        inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+    )
+    assert auto._ce_exchange is None
     attention = UlyssesAttention(
         inner,
         dist.group.WORLD,

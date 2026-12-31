@@ -564,6 +564,12 @@ class UlyssesAttention(AttentionBackend):
                     process_group,
                     "dynamic per-tensor FP8 needs explicit ulysses_head_plan 'whole' for CE",
                 )
+            elif ulysses_head_plan == "auto" and type(inner_backend) is TrtllmAttention:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    "TRTLLM BF16 requires 'whole', 'per_head', or an explicit split for CE",
+                )
             elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
                 log_ulysses_ce_fallback(
                     ulysses_head_plan, process_group, "fewer than two legal head groups"
