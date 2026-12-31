@@ -17,7 +17,6 @@ from profiler_test_utils import (
     mock_profiler,
     select_kv,
 )
-from test_context_cancellation_executor import _prepare_fetch
 from test_context_cancellation_executor import _request as _native_request
 from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
 from test_request_lifecycle import _executor
@@ -39,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm.bindings import LlmRequestState
@@ -320,7 +320,17 @@ def _assert_transfer_only_progress(
     monkeypatch: pytest.MonkeyPatch,
     executor: PyExecutor | None = None,
 ) -> PyExecutor:
-    """Exercise real idle and shutdown predicates against each rank's lifecycle state."""
+    """Check that idle and shutdown paths keep the transfer progressing.
+
+    Args:
+        harness: Native transfer state for this rank.
+        dist: Rank that owns the request.
+        monkeypatch: Check that the idle queue read does not block.
+        executor: Existing executor to keep its response channel, or None for a new one.
+
+    Returns:
+        The executor with the transfer still active.
+    """
     if executor is None:
         executor = object.__new__(PyExecutor)
     executor.dist = dist
@@ -369,17 +379,16 @@ def test_tp_token_cancel_after_ctx_reply_without_gen(monkeypatch: pytest.MonkeyP
         request.state = LlmRequestState.GENERATION_IN_PROGRESS
         request.add_new_tokens([42])
         harness = _harness(_worker(), request, None, dist=group.rank(rank))
-        sender = harness.transceiver
-        sender._context_first_ownership_logged = True
-        sender._dp_rank = 0
-        sender._context_info_endpoint = "ctx-info"
+        harness.transceiver._context_first_ownership_logged = True
+        harness.transceiver._dp_rank = 0
+        harness.transceiver._context_info_endpoint = "ctx-info"
         extent = CacheExtent(name=401, local=_sole_piece(tokens=request.prompt_len))
-        sender._create_cache_extent = Mock(return_value=extent)
+        harness.transceiver._create_cache_extent = Mock(return_value=extent)
         harness.active.append(request)
         harness.coordinator.send_completed_context([request])
         executor, mocks = _executor()
         _assert_transfer_only_progress(harness, group.rank(rank), monkeypatch, executor)
-        _prepare_fetch(executor)
+        executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
         harness.coordinator._effects = PyExecutorEffects(executor)
         executor.perf_manager = Mock(enabled=False)
         executor.force_terminate_ctx_for_partial_reuse = False
@@ -387,7 +396,8 @@ def test_tp_token_cancel_after_ctx_reply_without_gen(monkeypatch: pytest.MonkeyP
         if rank == 0:
             mocks.enqueue_responses.side_effect = executor._response_channel.publish
         executor._handle_responses()
-        assert not executor.active_requests and not sender._transfer_worker._sender._peer_requests
+        assert not executor.active_requests
+        assert not harness.transceiver._transfer_worker._sender._peer_requests
         ranks.append((executor, request, harness, mocks))
 
     root = ranks[0][0]

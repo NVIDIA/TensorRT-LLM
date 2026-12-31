@@ -13733,6 +13733,8 @@ class PyExecutor:
                 self.active_requests)
 
         cancelled_model_ids = self._cancelled_disagg_model_request_ids()
+        if getattr(self, "canceled_req_ids", None):
+            cancelled_model_ids.update(self._context_first_harvest_ids())
         excluded_model_ids = cancelled_model_ids
         if (getattr(self, "kv_cache_transceiver", None) is not None
                 and self.disagg.supports_group_receive_cancellation is True):
@@ -16519,6 +16521,28 @@ class PyExecutor:
                 or get_unique_rid(req) in closed_wires)
         }
 
+    def _context_first_harvest_ids(self) -> set[int]:
+        """Identify cancelled CTX work that the previous batch still owns.
+
+        Returns:
+            Request IDs to exclude from scheduling, not to retire here.
+        """
+        previous = getattr(self, "previous_batch", None)
+        if (previous is None or self.kv_cache_transceiver is None
+                or self.dist.pp_size != 1
+                or getattr(self, "is_encoder_decoder", False)
+                or getattr(self, "_mm_encoder_item_scheduling_enabled", False)):
+            return set()
+        # The ordinary prefill scheduler handles both text and multimodal chunks.
+        cancelled = set(self.canceled_req_ids)
+        held = set()
+        for req in previous.scheduled_requests.context_requests:
+            cancel_id = req.parent_request_id if req.is_child else req.py_request_id
+            if (cancel_id in cancelled and req.is_context_only_request
+                    and self.supports_logical_context_cancellation(req)):
+                held.add(req.py_request_id)
+        return held
+
     def _cancelled_disagg_model_request_ids(self) -> set[int]:
         """Identify qualified model work whose next scheduling is cancelled.
 
@@ -16565,12 +16589,8 @@ class PyExecutor:
                             LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
                         )):
                     continue
-            # A previous batch still owns a cancelled context chunk until
-            # harvest. Do not admit its next chunk in the meantime.
             if (self.kv_cache_transceiver.supports_idle_request_cancellation(
-                    request) is True or replicated_gen or
-                (request.is_context_only_request
-                 and self.supports_logical_context_cancellation(request))):
+                    request) is True or replicated_gen):
                 model_ids.add(request.py_request_id)
         return model_ids
 

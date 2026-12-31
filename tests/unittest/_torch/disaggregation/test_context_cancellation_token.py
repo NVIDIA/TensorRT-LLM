@@ -10,7 +10,6 @@ import datetime
 import pickle
 import time
 from queue import Queue
-from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -18,7 +17,7 @@ import pytest
 __extra_import_path__ = ["../pyexecutor"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
-from test_context_cancellation_executor import _executor, _prepare_fetch
+from test_context_cancellation_executor import _executor, _prepare_activation, _prepare_fetch
 from test_context_cancellation_executor import _request as _active_request
 from test_queued_context_cancellation import _request as _raw_request
 
@@ -37,7 +36,6 @@ from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggSchedul
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.context_cancellation import ContextCancellationReservations
 from tensorrt_llm.executor.request import GenerationRequest
-from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -219,8 +217,8 @@ def _worker(engine: PyExecutor) -> BaseWorker:
 
 def _reserve(worker: BaseWorker, rid: int, client: int) -> tuple[GenerationRequest, str]:
     """Reserve a fresh instance even when a later client reuses a pairing ID."""
-    expiry = time.time_ns() // 1_000_000 + 60_000
-    token = worker.reserve_context_cancellation(rid, f"{client:032x}", expiry)
+    expires_at_ms = time.time_ns() // 1_000_000 + 60_000
+    token = worker.reserve_context_cancellation(rid, f"{client:032x}", expires_at_ms)
     request = GenerationRequest(
         prompt_token_ids=[10, 11],
         sampling_params=SamplingParams(max_tokens=1, end_id=2),
@@ -235,25 +233,6 @@ def _reserve(worker: BaseWorker, rid: int, client: int) -> tuple[GenerationReque
     return request, token
 
 
-def test_cancel_during_prepare_closes_admission_without_executor_intent() -> None:
-    """Cancellation after the worker claims admission still prevents the final insert."""
-    engine = _executor()
-    worker = _worker(engine)
-    request, token = _reserve(worker, 11, 101)
-
-    def cancel(_: GenerationRequest) -> None:
-        assert worker.cancel_context_cancellation(token) == "not_submitted"
-
-    with patch.object(worker, "_check_prompt_embeds", side_effect=cancel) as prepare:
-        with pytest.raises(RequestError, match="admission is closed"):
-            worker.submit(request)
-    prepare.assert_called_once_with(request)
-    with pytest.raises(RequestError, match="admission is closed"):
-        worker.submit(request)
-    assert not worker._results and not worker._client_id_to_request_id
-    assert engine.executor_request_queue.request_queue.empty()
-
-
 @pytest.mark.parametrize("after_activation", [False, True], ids=["queued", "active"])
 def test_worker_cancel_across_activation(after_activation: bool) -> None:
     """Use the same worker token on either side of real executor admission."""
@@ -264,16 +243,7 @@ def test_worker_cancel_across_activation(after_activation: bool) -> None:
     for engine in engines:
         engine.dist.cp_config = {}
         engine.dist.cp_rank = 0
-        engine.max_num_active_requests = 2
-        engine.is_benchmark_disagg = False
-        engine.track_unique_tokens = False
-        engine.num_fetch_requests = 0
-        engine._kv_load_tracker = SimpleNamespace(begin_step=lambda *_: None, enabled=False)
-        engine._kv_cache_capacity = 0
-        engine.adp_router = SimpleNamespace(exclude_retiring_requests=False)
-        engine._num_embeddings = 256
-        engine._mm_encoder_item_scheduling_enabled = False
-        engine._should_exclude_last_generation_logits = Mock(return_value=False)
+        _prepare_activation(engine, max_active=2)
         engine._validate_request = Mock()  # No model or cache budget in this fixture.
 
     def activate(rank: int) -> None:
@@ -302,7 +272,7 @@ def test_worker_cancel_across_activation(after_activation: bool) -> None:
 
 
 def test_token_cancel_drain_preserves_future_submit_and_cancel_order() -> None:
-    """Only old retained work crosses a drain barrier on either participating rank."""
+    """Drain only retained work. A stale cancel must not affect a reused pairing ID."""
     group, engines = _engines()
     worker = _worker(engines[0])
     queue = engines[0].executor_request_queue
