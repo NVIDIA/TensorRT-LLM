@@ -168,14 +168,18 @@ def _st_v4_b32_wt(addr: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, lo
 @dsl_user_op
 def _ld_i32_global(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(
-        _asm(T.i32(), [addr], "ld.global.nc.s32 $0, [$1];", "=r,l", loc, ip, side_effects=True)
+        _asm(
+            T.i32(), [addr], "ld.global.s32 $0, [$1];", "=r,l,~{memory}", loc, ip, side_effects=True
+        )
     )
 
 
 @dsl_user_op
 def _ld_f32_global(addr: Int64, *, loc=None, ip=None) -> Float32:
     return Float32(
-        _asm(T.f32(), [addr], "ld.global.nc.f32 $0, [$1];", "=f,l", loc, ip, side_effects=True)
+        _asm(
+            T.f32(), [addr], "ld.global.f32 $0, [$1];", "=f,l,~{memory}", loc, ip, side_effects=True
+        )
     )
 
 

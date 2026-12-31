@@ -4,7 +4,6 @@
 import copy
 import hashlib
 import json
-import os
 import threading
 from collections import OrderedDict
 from functools import cached_property
@@ -256,11 +255,9 @@ class MistralTokenizer(TransformersTokenizer):
         self._msg_token_cache_tokens: int = 0
         self._msg_token_cache_lock = threading.Lock()
         self._render_ids_only = (
-            self.is_tekken
-            and self.version == 15
-            and os.environ.get("TRTLLM_ML4_RENDER_IDS", "1") == "1"
-            and package_version("mistral-common") == "1.13.1"
+            self.is_tekken and self.version == 15 and package_version("mistral-common") == "1.13.1"
         )
+        self._fast_render_chat = True
         self.cache_chat_segments = False
 
     def __reduce__(self):
@@ -323,14 +320,10 @@ class MistralTokenizer(TransformersTokenizer):
             return grid
         instruct = copy.copy(grid.instruct_tokenizer)
         instruct.decode = _omit_prompt_text
-        if (
-            isinstance(self.tokenizer, Tekkenizer)
-            and os.environ.get("TRTLLM_ML4_TEKKEN_OFFSET", "1") == "1"
-        ):
+        if isinstance(self.tokenizer, Tekkenizer):
             instruct.tokenizer = _chat_tekken(
                 self.tokenizer,
-                cache_segments=self.cache_chat_segments
-                and os.environ.get("TRTLLM_ML4_TEKKEN_CACHE", "1") == "1",
+                cache_segments=self.cache_chat_segments,
             )
         return type(grid)(
             instruct, grid._chat_completion_request_validator, grid._instruct_request_normalizer
@@ -833,9 +826,7 @@ class MistralTokenizer(TransformersTokenizer):
             message.content = chunks
         if filled != len(image_sizes):
             raise ValueError(f"The chat has {filled} image slots for {len(image_sizes)} images.")
-        if num_slots == 0 and os.environ.get(
-            "TRTLLM_ML4_FAST_RENDER_CHAT", "1"
-        ).strip().lower() not in ("0", "false", "no", "off", ""):
+        if num_slots == 0 and self._fast_render_chat:
             fast_tokens = self._fast_encode_chat_v15(request)
             if fast_tokens is not None:
                 return fast_tokens

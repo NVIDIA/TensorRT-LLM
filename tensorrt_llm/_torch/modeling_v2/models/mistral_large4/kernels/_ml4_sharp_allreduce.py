@@ -75,8 +75,8 @@ def _ld_v4_b32(addr: Int64, *, loc=None, ip=None):
     st = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [addr],
-        "ld.global.nc.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
         loc,
         ip,
     )

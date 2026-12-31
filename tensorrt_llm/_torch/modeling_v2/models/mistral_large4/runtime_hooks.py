@@ -25,7 +25,6 @@ lifecycle boundaries (``py_executor.py``: ``after_warmup``, ``before_overlap_loo
 
 from __future__ import annotations
 
-import os
 import sys
 from typing import Optional
 
@@ -42,20 +41,8 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.ctx_ops im
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm.logger import logger
 
-# Opt-in toggle for Grace-Blackwell mimalloc host page retention after warmup.
-# Why it exists: prevents ATS TLB shootdowns during sparse KV decode gathers on sm_103.
-# Default on ("1"): raises purge_delay to 1000 ms on sm_103 CUDA ranks after warmup.
-# When to change: set TRTLLM_ML4_HOST_PAGE_RETENTION=0 to retain libc10 default purging.
-_HOST_PAGE_RETENTION_ENV = "TRTLLM_ML4_HOST_PAGE_RETENTION"
 GIL_SWITCH_US = 200.0
 _LOG = "modeling_v2 Mistral Large 4"
-
-
-def _env_flag(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
 
 
 class Ml4ExecutorEvents:
@@ -124,9 +111,7 @@ def _build_runtime_hooks(
         )
     return RuntimeHooks(
         kv_cache_manager_cls=MistralLarge4CacheManager,
-        executor_events=Ml4ExecutorEvents(
-            apply_host_page_retention=_env_flag(_HOST_PAGE_RETENTION_ENV, True)
-        ),
+        executor_events=Ml4ExecutorEvents(apply_host_page_retention=True),
         executor_thread_pin_cores=1,
         kv_lens_update_once=True,
         spec_offsets_op=fused_spec_offsets_op,

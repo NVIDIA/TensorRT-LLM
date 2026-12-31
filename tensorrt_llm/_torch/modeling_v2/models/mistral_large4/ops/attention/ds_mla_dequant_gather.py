@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -16,21 +14,6 @@ DIM_NOPE = 512
 DIM_ROPE = 64
 TILE = 128
 ROW_BYTES = 656
-
-# Load-time toggle for 4-row vectorized FP8->BF16 context workspace gather.
-# Why it exists: processes 4 complete 656-byte latent rows per CTA with coalesced loads,
-# hitting ~89% HBM bandwidth instead of launching 5 tiny CTAs per token.
-# Default on ("1"): enabled on contiguous uint8 pools aligned to 4 bytes.
-# When to change: set TRTLLM_ML4_FAST_DEQUANT_GATHER=0 to revert to the 1-token (N, 5) kernel.
-_FAST_DEQUANT_GATHER = os.environ.get(
-    "TRTLLM_ML4_FAST_DEQUANT_GATHER", "1"
-).strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-    "",
-)
 
 
 @triton.jit
@@ -226,12 +209,7 @@ class DsMlaDequantGather(OpWrapper):
     ) -> torch.Tensor:
         n = kv_req.shape[0]
         if n:
-            if (
-                _FAST_DEQUANT_GATHER
-                and pool.is_cuda
-                and pool.is_contiguous()
-                and (pool.data_ptr() % 4 == 0)
-            ):
+            if pool.is_cuda and pool.is_contiguous() and (pool.data_ptr() % 4 == 0):
                 rows_per_cta = 4
                 _fast_gather_kernel[(triton.cdiv(n, rows_per_cta),)](
                     pool, pool.view(torch.float32), pool.view(torch.bfloat16),

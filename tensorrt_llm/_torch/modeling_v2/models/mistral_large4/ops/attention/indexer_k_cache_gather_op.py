@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -14,18 +12,6 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _FAST_IX_GATHER_BLOCK_T = 64
-
-# Load-time toggle for 64-token vectorized Triton indexer K-cache gather.
-# Why it exists: gathers 64 x (128B FP8 + 4B FP32 scale) per CTA instead of 1 token/CTA.
-# Default on ("1"): used on CUDA head_dim==128 uint8 contiguous or 4D strided K-pools.
-# When to change: set TRTLLM_ML4_FAST_IX_GATHER=0 to revert to torch.ops.trtllm.indexer_k_cache_gather_op.
-_FAST_IX_GATHER = os.environ.get("TRTLLM_ML4_FAST_IX_GATHER", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-    "",
-)
 
 
 @triton.jit
@@ -330,8 +316,7 @@ class IndexerKCacheGatherOp(OpWrapper):
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            _FAST_IX_GATHER
-            and num_tokens > 0
+            num_tokens > 0
             and head_dim == 128
             and k_cache.is_cuda
             and k_cache.dim() == 4

@@ -21,7 +21,6 @@ back-to-back collective sequences and unlimited CUDA Graph replays.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -45,18 +44,6 @@ _PING_PONG = 3
 _MAX_CTAS = 128
 _THREADS = 256
 _STATE_LEN = 8  # [epoch, cta_done_0, cta_done_1, cta_done_2, ...]
-
-# Load-time toggle for single-launch NVLink-5 symmetric-memory attention collectives.
-# Why it exists: replaces NCCL allgather/A2A on SM103 TP4 co-sharded indexer and 64-head MLA.
-# Default on ("1"): builds symmetric workspace when world==4 and intra-node NVLink matches.
-# When to change: set TRTLLM_ML4_SYMM_ATTN_COMM=0 to fall back to standard TP collectives.
-_SYMM_ATTN_COMM = os.environ.get("TRTLLM_ML4_SYMM_ATTN_COMM", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-    "",
-)
 
 
 @_dsl_user_op
@@ -645,10 +632,10 @@ def build_symm_attn_comm_workspace(
 ) -> Optional[SymmAttnCommWorkspace]:
     """Build and compile the TP4 symmetric-memory attention collective workspace.
 
-    Returns `None` if disabled via `TRTLLM_ML4_SYMM_ATTN_COMM=0`, if `world != 4`,
-    or if PyTorch symmetric memory cannot be initialized on the current group.
+    Returns `None` if `world != 4`, non-SM103, or if PyTorch symmetric memory cannot be
+    initialized on the current group.
     """
-    if not _SYMM_ATTN_COMM or world != _WORLD or torch.cuda.get_device_capability() != (10, 3):
+    if world != _WORLD or torch.cuda.get_device_capability() != (10, 3):
         return None
     dev = torch.device("cuda", torch.cuda.current_device())
     try:

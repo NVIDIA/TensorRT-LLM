@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import math
-import os
 from typing import Optional, Protocol, Sequence
 
 import torch
@@ -27,62 +26,6 @@ class _SymmAttnCommLike(Protocol):
 _SM_COUNT = 152
 _TOP_K = 2048
 _DEFAULT_GRAPH_BATCHES = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 24, 28, 32)
-
-
-def _env_flag(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
-
-
-# Load-time toggle for single-pass Triton context index offsetting.
-# Why it exists: replaces torch.where+broadcast allocation with 1 Triton pass.
-# Default on ("1"): enabled on all CUDA prefill context steps.
-# When to change: set TRTLLM_ML4_FAST_CTX_IDX_OFFSET=0 to use torch.where reference indexing.
-FAST_CTX_IDX_OFFSET = _env_flag("TRTLLM_ML4_FAST_CTX_IDX_OFFSET", True)
-
-# Load-time toggle for zero-copy strided indexer K-cache update.
-# Why it exists: eliminates kw[:, :128].contiguous() D2D copy on every indexer layer.
-# Default on ("1"): enabled when kw has unit inner stride and k_cache is contiguous or 4D strided.
-# When to change: set TRTLLM_ML4_STRIDED_IX_K_UPDATE=0 to revert to contiguous slice + CuTe DSL.
-STRIDED_IX_K_UPDATE = _env_flag("TRTLLM_ML4_STRIDED_IX_K_UPDATE", True)
-
-# Load-time toggle for self-sampling varlen Top-K on decode/verify indexer logits.
-# Why it exists: eliminates the DSpark next_n=4 Top-K bottleneck and respects dynamic col_width.
-# Default on ("1"): enabled for top_k == 2048 on CUDA float32 logits.
-# When to change: set TRTLLM_ML4_VARLEN_DECODE_TOPK=0 to fall back to indexer_topk_decode.
-VARLEN_DECODE_TOPK = _env_flag("TRTLLM_ML4_VARLEN_DECODE_TOPK", True)
-
-# Load-time toggle for SM-wave-aligned prefill GVR Top-K tile sizing.
-# Why it exists: maximizes K-cache reuse without adding MQA passes.
-# Default on ("1"): enabled for GVR prefill tiling.
-# When to change: set TRTLLM_ML4_PREFILL_IDX_TUNED=0 for raw budget // n_kv tile sizing.
-PREFILL_IDX_TUNED = _env_flag("TRTLLM_ML4_PREFILL_IDX_TUNED", True)
-
-# Load-time toggle for Pareto-based BF16 context workspace bypass to FP8 paged decode.
-# Why it exists: avoids linear O(n_kv) BF16 dequantize-gather when paged sparse decode is faster.
-# Default on ("1"): enabled on TP4 and DEP4 prefill layers.
-# When to change: set TRTLLM_ML4_PAGED_DIRECT_BYPASS=0 to always materialize BF16 workspace.
-PAGED_DIRECT_BYPASS = _env_flag("TRTLLM_ML4_PAGED_DIRECT_BYPASS", True)
-
-# Load-time toggle for TP4 sequence-sharded decode indexing.
-# Why it exists: divides replicated KV indexer work by 4 across NVLink-5 symmetric memory.
-# Default on ("1"): enabled for batch_size >= 4 when SymmAttnCommWorkspace is built.
-# When to change: set TRTLLM_ML4_TP4_SEQ_SPLIT_DECODE=0 to run replicated indexing per rank.
-TP4_SEQ_SPLIT_DECODE = _env_flag("TRTLLM_ML4_TP4_SEQ_SPLIT_DECODE", True)
-
-# Load-time toggle for TP4 head<->sequence AllToAll 64-head native Sparse MLA.
-# Why it exists: eliminates 75% zero-head padding waste in FlashMLA SM100 64-head sparse kernels.
-# Default on ("1"): enabled on prefill rows >= 208 and decode rows >= 128 when SymmAttnComm is built.
-# When to change: set TRTLLM_ML4_TP4_A2A_64H=0 to keep local 16-head sparse MLA.
-TP4_A2A_64H = _env_flag("TRTLLM_ML4_TP4_A2A_64H", True)
-
-# Load-time toggle for 2-stream overlap of indexer vs Q/KV projections in decode.
-# Why it exists: hides Q/K-cache/SSMax latency behind indexer scoring within each layer.
-# Default on ("1"): enabled on DecodeTarget when side stream is built.
-# When to change: set TRTLLM_ML4_TWO_STREAM_OVERLAP=0 to run attention strictly sequentially.
-TWO_STREAM_OVERLAP = _env_flag("TRTLLM_ML4_TWO_STREAM_OVERLAP", True)
 
 
 def _ctx_idx_offset_ref(
@@ -168,7 +111,7 @@ class CtxIdxOffset(OpWrapper):
         *,
         inplace: bool = False,
     ) -> torch.Tensor:
-        if FAST_CTX_IDX_OFFSET and idx.is_cuda:
+        if idx.is_cuda:
             if n_ctx == 1:
                 return idx
             out = idx if inplace else torch.empty_like(idx)
@@ -406,8 +349,7 @@ def try_strided_indexer_k_cache_update(
 ) -> bool:
     """Update paged FP8 indexer K-cache directly from strided ``kw[:, :128]`` without copying."""
     if (
-        not STRIDED_IX_K_UPDATE
-        or kw.dim() != 2
+        kw.dim() != 2
         or kw.stride(1) != 1
         or kw.shape[1] < 128
         or kw.dtype != torch.bfloat16
@@ -445,8 +387,6 @@ def run_decode_topk_varlen(
     max_ctx_len: int,
 ) -> bool:
     """Run FlashInfer/Blackwell varlen self-sampling Top-K for decode/verify logits."""
-    if not VARLEN_DECODE_TOPK:
-        return False
     if (
         not isinstance(logits, torch.Tensor)
         or not logits.is_cuda
@@ -478,7 +418,7 @@ def warmup_decode_topk_varlen(
     batch_sizes: Sequence[int] | None = None,
 ) -> None:
     """Pre-warm ``selfsampling_topk_run_varlen`` across captured CUDA-graph batch sizes."""
-    if not VARLEN_DECODE_TOPK or top_k != _TOP_K or max_seq_len <= 0:
+    if top_k != _TOP_K or max_seq_len <= 0:
         return
     from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
         warmup_varlen,
@@ -510,7 +450,7 @@ def warmup_decode_topk_varlen(
 
 def effective_gen_col_width(step: dict, ctx: int, num_gens: int, max_ctx_len: int) -> int:
     """Use tight 256-aligned host max gen KV length in eager steps; keep static cap in capture."""
-    if not VARLEN_DECODE_TOPK or torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_current_stream_capturing():
         return max_ctx_len
     kv_lens_host = step.get("kv_lens_host")
     if kv_lens_host is None or num_gens <= 0:
@@ -527,7 +467,7 @@ def optimal_gvr_prefill_tile(
 ) -> int:
     """Pick the largest prefill MQA+TopK tile within budget, snapping to SM waves if lossless."""
     max_t = max(1, min(tc_rows, logits_budget // max(n_kv, 1)))
-    if not PREFILL_IDX_TUNED or max_t >= tc_rows:
+    if max_t >= tc_rows:
         return max_t
     n_passes = math.ceil(tc_rows / max_t)
     t_wave = (max_t // sm_count) * sm_count
@@ -548,8 +488,6 @@ def should_bypass_ctx_workspace(
     """Choose FP8 paged direct sparse decode vs BF16 context workspace prefill."""
     if n_kv_total > ws_max_rows:
         return True
-    if not PAGED_DIRECT_BYPASS:
-        return False
     if has_kept_ws:
         return tc <= 256
     if is_shared_source:
@@ -566,7 +504,7 @@ def should_use_tp4_a2a_64h(
     symm_comm: Optional[_SymmAttnCommLike],
 ) -> bool:
     """Choose NVLink-5 head<->sequence AllToAll 64-head Sparse MLA on TP4."""
-    if not TP4_A2A_64H or symm_comm is None:
+    if symm_comm is None:
         return False
     if not symm_comm.can_fit_rows(rows):
         return False
@@ -581,7 +519,7 @@ def should_use_tp4_seq_split_decode(
     symm_comm: Optional[_SymmAttnCommLike],
 ) -> bool:
     """Choose TP4 sequence-sharded decode indexing via symmetric allgather."""
-    if not TP4_SEQ_SPLIT_DECODE or symm_comm is None:
+    if symm_comm is None:
         return False
     if batch_size < 4 or (batch_size % 4) != 0 or not symm_comm.can_fit_rows(total_rows):
         return False

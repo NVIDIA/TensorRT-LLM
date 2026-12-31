@@ -128,9 +128,9 @@ def test_fast_encode_chat_v15_matches_mistral_common(tokenizer, monkeypatch):
         {"role": "assistant", "content": "The value is 123."},
         {"role": "user", "content": "Follow-up prompt reusing prefix messages " * 8},
     ]
-    monkeypatch.setenv("TRTLLM_ML4_FAST_RENDER_CHAT", "0")
+    monkeypatch.setattr(tokenizer, "_fast_render_chat", False)
     ref = tokenizer.apply_chat_template(messages, tools=tools, tokenize=True)
-    monkeypatch.setenv("TRTLLM_ML4_FAST_RENDER_CHAT", "1")
+    monkeypatch.setattr(tokenizer, "_fast_render_chat", True)
     # Call twice so both cold fill and warm LRU hit paths match bit-for-bit.
     assert tokenizer.apply_chat_template(messages, tools=tools, tokenize=True) == ref
     assert tokenizer.apply_chat_template(messages, tools=tools, tokenize=True) == ref

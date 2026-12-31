@@ -3,24 +3,19 @@
 """Unified SM103 MoE dispatchers and OpWrappers (``disp_m0`` TRTLLM-Gen + SHARP + low-M GEMV).
 
 Combines verified zero-weight-duplication SM103 MoE paths:
-- ``ML4PersistentDecodeWorkspace`` (`M <= 24` TP4 / `M_tot <= 24` DEP4);
-- ``Dep4SharpWorkspace`` ragged NVLink-5 SHARP dispatch + balanced shared offload + combine;
-- ``FusedRouterTopkNvfp4Quant`` + ``FusedFp8SharedExpertLowM`` + ``SiluAndMulFp8Quant`` +
+- ``PersistentTp4MoeOp`` / ``PersistentDep4MoeCombineOp`` (`M <= 24` TP4 / `M_tot <= 24` DEP4);
+- ``Dep4SharpDispatchOp`` / ``Dep4SharpCombineNormOp`` / ``Dep4BalancedSharedOp`` (NVLink-5 SHARP);
+- ``FusedRouterTopkNvfp4QuantOp`` + ``FusedFp8SharedExpertLowMOp`` + ``SiluAndMulFp8Quant`` +
   ``SharpDualAllreduceAddRmsnorm``.
 """
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass
 from typing import Any, Sequence
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
-    flashinfer_silu_and_mul,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
@@ -83,59 +78,10 @@ _BAL_SHARED_MIN_MAX_RANK = 2048
 _BAL_SHARED_MAX_MTOT = 24576
 
 
-def _env_flag(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "")
-
-
-# Load-time toggle for single-pass router GEMV + softmax top-4 + NVFP4 activation quant.
-# Why it exists: eliminates separate router cublas_mm + renorm + fp4_quantize launches.
-# Default on ("1"): enabled across SM103 4-GPU TP4 and DEP4 dispatch paths.
-# When to change: set TRTLLM_ML4_FUSED_ROUTER_QUANT=0 to revert to separate router + fp4_quantize.
-_FUSED_ROUTER_QUANT = _env_flag("TRTLLM_ML4_FUSED_ROUTER_QUANT", True)
-
-# Load-time toggle for low-M shared expert tcgen05 Split-K DSMEM cluster FP8 GEMM.
-# Why it exists: eliminates activation FP8 quantization overhead on shared expert projections
-# (measured faster than both DeepGEMM+SiluFP8 and GEMV across M <= 64 TP4 and M <= 128 DEP4).
-# Default on ("1"): uses FusedFp8SharedExpertLowM within winning bounds, else DeepGEMM+SiluFP8.
-# When to change: set TRTLLM_ML4_SHARED_OPT=0 to revert to standard fp8_quantize + DeepGEMM.
-_SHARED_OPT = _env_flag("TRTLLM_ML4_SHARED_OPT", True)
-
-# Load-time toggle for SM103 NVLink-5 SHARP dual-addend post-MoE closing AllReduce.
-# Why it exists: fuses routed+shared add, SHARP multimem reduction, residual, and RMSNorm.
-# Default on ("1"): enabled on 4-GPU NVSwitch SM103 TP4 deployments for M in [512, 4096].
-# When to change: set TRTLLM_ML4_SHARP_AR=0 to revert to Lamport allreduce_add2_rmsnorm.
-_SHARP_AR = _env_flag("TRTLLM_ML4_SHARP_AR", True)
-
-# Load-time toggle for persistent tcgen05 decode MoE engine (Route T5 / D5).
-# Why it exists: eliminates moe_sort/routing host-device overhead on small decode batches.
-# Default on ("1"): enabled for M in [2, 24] on TP4 and M_tot <= 24 on DEP4.
-# When to change: set TRTLLM_ML4_PERSISTENT_DECODE=0 to use fp4_block_scale_moe_runner for all M.
-_PERSISTENT_DECODE = _env_flag("TRTLLM_ML4_PERSISTENT_DECODE", True)
-
-# Load-time toggle for DEP4 ragged NVLink-5 SHARP MoE dispatch and combine.
-# Why it exists: avoids 4x padding under asymmetric rank counts with 3.4 KB/tok SoA transfers.
-# Default on ("1"): enabled on 4-GPU SM103 DEP4 when NVSwitch multicast rendezvous succeeds.
-# When to change: set TRTLLM_ML4_DEP4_SHARP=0 to revert to MNNVL/NCCL A2A MoE dispatch.
-_DEP4_SHARP = _env_flag("TRTLLM_ML4_DEP4_SHARP", True)
-
-# Load-time toggle for cross-rank balanced BF16 shared-expert offload on skewed DEP4 steps.
-# Why it exists: splits heavy prefill rank shared-expert work evenly across 4 GPUs.
-# Default on ("1"): triggers when max(counts) >= 2048 and exceeds 1.5x rank mean.
-# When to change: set TRTLLM_ML4_DEP4_BALANCED_SHARED=0 to compute shared MLP locally per rank.
-_DEP4_BALANCED_SHARED = _env_flag("TRTLLM_ML4_DEP4_BALANCED_SHARED", True)
-
-
-@dataclass(frozen=True)
-class ML4MoeFlags:
-    fused_router_quant: bool = _FUSED_ROUTER_QUANT
-    shared_opt: bool = _SHARED_OPT
-    sharp_ar: bool = _SHARP_AR
-    persistent_decode: bool = _PERSISTENT_DECODE
-    dep4_sharp: bool = _DEP4_SHARP
-    dep4_balanced_shared: bool = _DEP4_BALANCED_SHARED
+def _rmsnorm_ref(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.double()
+    inv_rms = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return (xf * inv_rms * weight.double()).to(torch.bfloat16)
 
 
 class FusedRouterTopkNvfp4QuantOp(OpWrapper):
@@ -222,9 +168,7 @@ class FusedAddSharedResidualRmsnormOp(OpWrapper):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         mlp = (routed.float() + shared.float()).to(torch.bfloat16)
         new_res = (residual.float() + mlp.float()).to(torch.bfloat16)
-        x = new_res.double()
-        inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
-        return (x * inv_rms * weight.double()).to(torch.bfloat16), new_res
+        return _rmsnorm_ref(new_res, weight, eps), new_res
 
     def is_valid(
         self,
@@ -295,9 +239,580 @@ class FusedFp8SharedExpertLowMOp(OpWrapper):
             raise ValueError("weight scales must be int32 DeepGEMM packed scales")
 
 
+class Dep4SharpDispatchOp(OpWrapper):
+    """Ragged NVLink-5 SHARP SoA AllGather dispatch of NVFP4 activations + routing metadata."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(why="DEP4 balanced decode M=4/rank", spec=dict(counts=(4, 4, 4, 4), slot=0)),
+        Cell(why="DEP4 ragged skew (0..16/rank)", spec=dict(counts=(0, 1, 4, 16), slot=1)),
+    )
+
+    def __call__(
+        self,
+        xq_local: torch.Tensor,
+        xs_local: torch.Tensor,
+        ids_local: torch.Tensor,
+        w_local: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        total_rows: int,
+        *,
+        slot: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return workspace.dispatch(
+            xq_local, xs_local, ids_local, w_local, row_offset, num_local, total_rows, slot=slot
+        )
+
+    def reference(
+        self,
+        xq_shards: Sequence[torch.Tensor],
+        xs_shards: Sequence[torch.Tensor],
+        ids_shards: Sequence[torch.Tensor],
+        w_shards: Sequence[torch.Tensor],
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        total_rows: int,
+        *,
+        slot: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        del workspace, row_offset, num_local, total_rows, slot
+        return (
+            torch.cat(list(xq_shards), dim=0),
+            torch.cat(list(xs_shards), dim=0),
+            torch.cat(list(ids_shards), dim=0),
+            torch.cat(list(w_shards), dim=0),
+        )
+
+    def is_valid(
+        self,
+        xq_local: torch.Tensor,
+        xs_local: torch.Tensor,
+        ids_local: torch.Tensor,
+        w_local: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        total_rows: int,
+        *,
+        slot: int = 0,
+    ) -> None:
+        del slot
+        assert row_offset >= 0 and num_local >= 0 and row_offset + num_local <= total_rows
+        assert total_rows <= workspace.max_total_rows
+        assert xq_local.shape == (num_local, _HIDDEN // 2) and xq_local.dtype == torch.uint8
+        assert xs_local.shape == (num_local, _HIDDEN // _NVFP4_SF_VEC)
+        assert xs_local.dtype == torch.uint8
+        assert ids_local.shape == (num_local, _TOP_K) and ids_local.dtype == torch.int32
+        assert w_local.shape == (num_local, _TOP_K) and w_local.dtype == torch.float32
+
+
+class Dep4SharpCombineNormOp(OpWrapper):
+    """NVSwitch SHARP ``multimem.ld_reduce`` DEP4 combine + shared + residual + RMSNorm."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(why="DEP4 balanced combine M=4/rank", spec=dict(counts=(4, 4, 4, 4), slot=0)),
+        Cell(why="DEP4 ragged combine (0..16/rank)", spec=dict(counts=(0, 1, 4, 16), slot=1)),
+    )
+
+    def __call__(
+        self,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        slot: int,
+    ) -> torch.Tensor:
+        return workspace.combine_add_shared_residual_rmsnorm(
+            shared, residual, weight, row_offset, num_local, slot=slot
+        )
+
+    def reference(
+        self,
+        comb_shards: Sequence[torch.Tensor],
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        slot: int,
+    ) -> torch.Tensor:
+        del slot
+        routed = torch.stack([c[row_offset : row_offset + num_local].float() for c in comb_shards])
+        routed_sum = routed.sum(dim=0).to(torch.bfloat16)
+        new_res = (residual.float() + (routed_sum.float() + shared.float())).to(torch.bfloat16)
+        return _rmsnorm_ref(new_res, weight, workspace.eps)
+
+    def is_valid(
+        self,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        slot: int,
+    ) -> None:
+        del workspace, slot
+        assert row_offset >= 0 and num_local >= 0
+        assert shared.shape == (num_local, _HIDDEN) and residual.shape == (num_local, _HIDDEN)
+        assert shared.dtype == torch.bfloat16 and residual.dtype == torch.bfloat16
+        assert weight.shape == (_HIDDEN,) and weight.dtype == torch.bfloat16
+
+
+class Dep4BalancedSharedOp(OpWrapper):
+    """Cross-rank balanced FP8 shared-expert offload across 4 NVSwitch DEP4 ranks."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="DEP4 skewed prefill (0,0,0,128 -> 32/rank)",
+            spec=dict(counts=(0, 0, 0, 128), inter=6144),
+        ),
+        Cell(
+            why="DEP4 mixed prefill (8,16,32,200 -> ~64/rank)",
+            spec=dict(counts=(8, 16, 32, 200), inter=6144),
+        ),
+    )
+
+    def __call__(
+        self,
+        oq_local: torch.Tensor,
+        os_local: torch.Tensor,
+        mlp_gu: torch.Tensor,
+        mlp_gu_s: torch.Tensor,
+        mlp_dn: torch.Tensor,
+        mlp_dn_s: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        total_rows: int,
+        *,
+        side_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        sl_fp8, sl_sf, sl_start, sl_m = workspace.balanced_shared_dispatch_fp8(
+            oq_local, os_local, row_offset, num_local, total_rows
+        )
+        dev = oq_local.device
+        main_s = torch.cuda.current_stream()
+        if side_stream is not None:
+            # `sl_sf` wraps a temporary `main_s` tensor allocated inside `balanced_shared_dispatch_fp8`;
+            # record its cross-stream read so `main_s` cannot recycle its storage before `side_stream` finishes.
+            sl_sf.record_stream(side_stream)
+            side_stream.wait_stream(main_s)
+            ctx = torch.cuda.stream(side_stream)
+        else:
+            from contextlib import nullcontext
+
+            ctx = nullcontext()
+        with ctx:
+            if sl_m > 0:
+                gu = fp8_prequantized_swap_ab_gemm(
+                    sl_fp8, sl_sf, mlp_gu, mlp_gu_s, torch.bfloat16, True
+                )
+                aq, as_ = silu_and_mul_fp8_quant(gu)
+                sh_sl = fp8_prequantized_swap_ab_gemm(
+                    aq, as_, mlp_dn, mlp_dn_s, torch.bfloat16, True
+                )
+            else:
+                sh_sl = torch.empty((0, _HIDDEN), dtype=torch.bfloat16, device=dev)
+            return workspace.balanced_shared_push_bf16(sh_sl, sl_start, sl_m, row_offset, num_local)
+
+    def reference(
+        self,
+        oq_local: torch.Tensor,
+        os_local: torch.Tensor,
+        mlp_gu: torch.Tensor,
+        mlp_gu_s: torch.Tensor,
+        mlp_dn: torch.Tensor,
+        mlp_dn_s: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        total_rows: int,
+        *,
+        side_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        del workspace, row_offset, total_rows, side_stream
+        if num_local == 0:
+            return torch.empty((0, _HIDDEN), dtype=torch.bfloat16, device=oq_local.device)
+        gu = fp8_prequantized_swap_ab_gemm.reference(
+            oq_local, os_local, mlp_gu, mlp_gu_s, torch.bfloat16, True
+        )
+        k = gu.shape[1] // 2
+        act = (torch.nn.functional.silu(gu[:, :k].float()) * gu[:, k:].float()).to(torch.bfloat16)
+        aq, as_ = fp8_quantize_1x128_packed_ue8m0.reference(act)
+        return fp8_prequantized_swap_ab_gemm.reference(
+            aq, as_, mlp_dn, mlp_dn_s, torch.bfloat16, True
+        )
+
+    def is_valid(
+        self,
+        oq_local: torch.Tensor,
+        os_local: torch.Tensor,
+        mlp_gu: torch.Tensor,
+        mlp_gu_s: torch.Tensor,
+        mlp_dn: torch.Tensor,
+        mlp_dn_s: torch.Tensor,
+        workspace: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local: int,
+        total_rows: int,
+        *,
+        side_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        del workspace, side_stream
+        assert row_offset >= 0 and num_local >= 0 and row_offset + num_local <= total_rows
+        assert oq_local.shape == (num_local, _HIDDEN) and oq_local.dtype == torch.float8_e4m3fn
+        assert os_local.shape[0] == num_local and os_local.dtype == torch.int32
+        assert mlp_dn.shape[0] == _HIDDEN and mlp_gu.shape == (2 * mlp_dn.shape[1], _HIDDEN)
+        assert mlp_gu_s.dtype == torch.int32 and mlp_dn_s.dtype == torch.int32
+
+
+class PersistentTp4MoeOp(OpWrapper):
+    """Persistent tcgen05 NVFP4 MoE + Lamport AllReduce + residual RMSNorm for SM103 TP4."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="TP4 persistent decode B=1 (4 rows)",
+            spec=dict(m=4, experts=128, inter=1536, topk=4),
+        ),
+        Cell(
+            why="TP4 persistent decode B=4 (16 rows)",
+            spec=dict(m=16, experts=128, inter=1536, topk=4),
+        ),
+    )
+
+    def __call__(
+        self,
+        o: torch.Tensor,
+        router_rm: torch.Tensor,
+        router_col: torch.Tensor,
+        gscale: torch.Tensor,
+        w31: torch.Tensor,
+        w31_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        scale_c: torch.Tensor,
+        alpha1: torch.Tensor,
+        alpha2: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ML4PersistentDecodeWorkspace,
+        *,
+        spare_sms: int = 8,
+        shared_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        return workspace.run_tp4(
+            o,
+            router_rm,
+            router_col,
+            gscale,
+            w31,
+            w31_sf,
+            w2,
+            w2_sf,
+            scale_c,
+            alpha1,
+            alpha2,
+            shared,
+            residual,
+            norm_w,
+            out,
+            spare_sms=spare_sms,
+            shared_stream=shared_stream,
+        )
+
+    def reference(
+        self,
+        o: torch.Tensor,
+        router_rm: torch.Tensor,
+        router_col: torch.Tensor,
+        gscale: torch.Tensor,
+        w31_shards: Sequence[torch.Tensor],
+        w31_sf_shards: Sequence[torch.Tensor],
+        w2_shards: Sequence[torch.Tensor],
+        w2_sf_shards: Sequence[torch.Tensor],
+        scale_c_shards: Sequence[torch.Tensor],
+        alpha1_shards: Sequence[torch.Tensor],
+        alpha2_shards: Sequence[torch.Tensor],
+        shared_shards: Sequence[torch.Tensor],
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ML4PersistentDecodeWorkspace,
+        *,
+        spare_sms: int = 8,
+        shared_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        del router_rm, out, spare_sms, shared_stream
+        logits = cublas_mm.reference(o, router_col, None, torch.float32)
+        ids, rw = renorm_moe_routing_op.reference(logits, _TOP_K, torch.bfloat16)
+        xq, xs = fp4_quantize.reference(o, gscale, _NVFP4_SF_VEC, False, _NVFP4_SF_LINEAR)
+        routed_sum = torch.zeros_like(residual, dtype=torch.float32)
+        shared_sum = torch.stack([s.float() for s in shared_shards]).sum(dim=0)
+        for r in range(workspace.world):
+            routed_r = fp4_block_scale_moe_runner(
+                None,
+                None,
+                xq,
+                xs.reshape(-1).view(torch.float8_e4m3fn),
+                w31_shards[r],
+                w31_sf_shards[r],
+                None,
+                None,
+                None,
+                None,
+                w2_shards[r],
+                w2_sf_shards[r],
+                None,
+                scale_c_shards[r],
+                alpha1_shards[r],
+                alpha2_shards[r],
+                _NUM_EXPERTS,
+                _TOP_K,
+                None,
+                None,
+                workspace.inter,
+                0,
+                workspace.num_local,
+                None,
+                _MOE_ROUTING_METHOD,
+                True,
+                _MOE_ACT_SWIGLU,
+                topk_weights=rw,
+                topk_ids=ids,
+                tune_max_num_tokens=workspace.max_m,
+            )[0]
+            routed_sum.add_(routed_r.float())
+        new_res = (residual.float() + routed_sum + shared_sum).to(torch.bfloat16)
+        return _rmsnorm_ref(new_res, norm_w, workspace.eps)
+
+    def is_valid(
+        self,
+        o: torch.Tensor,
+        router_rm: torch.Tensor,
+        router_col: torch.Tensor,
+        gscale: torch.Tensor,
+        w31: torch.Tensor,
+        w31_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        scale_c: torch.Tensor,
+        alpha1: torch.Tensor,
+        alpha2: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ML4PersistentDecodeWorkspace,
+        *,
+        spare_sms: int = 8,
+        shared_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        del router_col, gscale, w31, w31_sf, w2, w2_sf, scale_c, alpha1, alpha2
+        del spare_sms, shared_stream
+        m = o.shape[0]
+        assert 1 <= m <= workspace.max_m
+        assert o.shape == (m, _HIDDEN) and shared.shape == (m, _HIDDEN)
+        assert residual.shape == (m, _HIDDEN) and out.shape == (m, _HIDDEN)
+        assert router_rm.shape == (_NUM_EXPERTS, _HIDDEN)
+        assert norm_w.shape == (_HIDDEN,)
+
+
+class PersistentDep4MoeCombineOp(OpWrapper):
+    """Persistent tcgen05 NVFP4 DEP4 MoE + NVSwitch SHARP combine + residual RMSNorm."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="DEP4 persistent decode 1/rank (4 total rows)",
+            spec=dict(counts=(1, 1, 1, 1), inter=6144, slot=0),
+        ),
+        Cell(
+            why="DEP4 persistent ragged (0,1,4,8 -> 13 total rows)",
+            spec=dict(counts=(0, 1, 4, 8), inter=6144, slot=1),
+        ),
+    )
+
+    def __call__(
+        self,
+        xq_all: torch.Tensor,
+        xs_all: torch.Tensor,
+        ids_all: torch.Tensor,
+        w_all: torch.Tensor,
+        w31: torch.Tensor,
+        w31_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        scale_c: torch.Tensor,
+        alpha1: torch.Tensor,
+        alpha2: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ML4PersistentDecodeWorkspace,
+        dep_ws: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local_rows: int,
+        slot: int,
+        *,
+        local_start: int,
+        spare_sms: int = 8,
+        shared_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        return workspace.run_dep4_moe_and_combine(
+            xq_all,
+            xs_all,
+            ids_all,
+            w_all,
+            w31,
+            w31_sf,
+            w2,
+            w2_sf,
+            scale_c,
+            alpha1,
+            alpha2,
+            shared,
+            residual,
+            norm_w,
+            out,
+            dep_ws,
+            row_offset,
+            num_local_rows,
+            slot,
+            local_start=local_start,
+            spare_sms=spare_sms,
+            shared_stream=shared_stream,
+        )
+
+    def reference(
+        self,
+        xq_all: torch.Tensor,
+        xs_all: torch.Tensor,
+        ids_all: torch.Tensor,
+        w_all: torch.Tensor,
+        w31_shards: Sequence[torch.Tensor],
+        w31_sf_shards: Sequence[torch.Tensor],
+        w2_shards: Sequence[torch.Tensor],
+        w2_sf_shards: Sequence[torch.Tensor],
+        scale_c_shards: Sequence[torch.Tensor],
+        alpha1_shards: Sequence[torch.Tensor],
+        alpha2_shards: Sequence[torch.Tensor],
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ML4PersistentDecodeWorkspace,
+        dep_ws: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local_rows: int,
+        slot: int,
+        *,
+        local_start: int,
+        spare_sms: int = 8,
+        shared_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        del out, dep_ws, slot, local_start, spare_sms, shared_stream
+        routed_sum = torch.zeros_like(residual, dtype=torch.float32)
+        w_bf16 = w_all.to(torch.bfloat16)
+        for r in range(workspace.world):
+            routed_r = fp4_block_scale_moe_runner(
+                None,
+                None,
+                xq_all,
+                xs_all.reshape(-1).view(torch.float8_e4m3fn),
+                w31_shards[r],
+                w31_sf_shards[r],
+                None,
+                None,
+                None,
+                None,
+                w2_shards[r],
+                w2_sf_shards[r],
+                None,
+                scale_c_shards[r],
+                alpha1_shards[r],
+                alpha2_shards[r],
+                _NUM_EXPERTS,
+                _TOP_K,
+                None,
+                None,
+                workspace.inter,
+                r * workspace.num_local,
+                workspace.num_local,
+                None,
+                _MOE_ROUTING_METHOD,
+                True,
+                _MOE_ACT_SWIGLU,
+                topk_weights=w_bf16,
+                topk_ids=ids_all,
+                tune_max_num_tokens=workspace.max_m,
+            )[0]
+            routed_sum.add_(routed_r[row_offset : row_offset + num_local_rows].float())
+        new_res = (residual.float() + routed_sum + shared.float()).to(torch.bfloat16)
+        return _rmsnorm_ref(new_res, norm_w, workspace.eps)
+
+    def is_valid(
+        self,
+        xq_all: torch.Tensor,
+        xs_all: torch.Tensor,
+        ids_all: torch.Tensor,
+        w_all: torch.Tensor,
+        w31: torch.Tensor,
+        w31_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        scale_c: torch.Tensor,
+        alpha1: torch.Tensor,
+        alpha2: torch.Tensor,
+        shared: torch.Tensor,
+        residual: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        workspace: ML4PersistentDecodeWorkspace,
+        dep_ws: Dep4SharpWorkspace,
+        row_offset: int,
+        num_local_rows: int,
+        slot: int,
+        *,
+        local_start: int,
+        spare_sms: int = 8,
+        shared_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        del w31, w31_sf, w2, w2_sf, scale_c, alpha1, alpha2
+        del dep_ws, slot, local_start, spare_sms, shared_stream
+        m_tot = xq_all.shape[0]
+        assert 1 <= m_tot <= workspace.max_m
+        assert row_offset >= 0 and num_local_rows >= 0 and row_offset + num_local_rows <= m_tot
+        assert xs_all.shape == (m_tot, _HIDDEN // _NVFP4_SF_VEC)
+        assert ids_all.shape == (m_tot, _TOP_K) and w_all.shape == (m_tot, _TOP_K)
+        assert shared.shape == (num_local_rows, _HIDDEN)
+        assert residual.shape == (num_local_rows, _HIDDEN) and out.shape == (
+            num_local_rows,
+            _HIDDEN,
+        )
+        assert norm_w.shape == (_HIDDEN,)
+
+
 fused_router_topk_nvfp4_quant_op = FusedRouterTopkNvfp4QuantOp()
 fused_add_shared_residual_rmsnorm_op = FusedAddSharedResidualRmsnormOp()
 fused_fp8_shared_expert_low_m_op = FusedFp8SharedExpertLowMOp()
+dep4_sharp_dispatch_op = Dep4SharpDispatchOp()
+dep4_sharp_combine_norm_op = Dep4SharpCombineNormOp()
+dep4_balanced_shared_op = Dep4BalancedSharedOp()
+persistent_tp4_moe_op = PersistentTp4MoeOp()
+persistent_dep4_moe_combine_op = PersistentDep4MoeCombineOp()
 
 
 def _is_sm103_4gpu_geometry(world: int, hidden: int, num_experts: int, topk: int, dev: int) -> bool:
@@ -317,22 +832,16 @@ def _run_shared_expert(
     mlp_gu_s: torch.Tensor,
     mlp_dn: torch.Tensor,
     mlp_dn_s: torch.Tensor,
-    *,
-    use_opt: bool,
 ) -> torch.Tensor:
     m = o.shape[0]
     if m == 0:
         return torch.empty_like(o)
     low_m_max = _SHARED_LOW_M_MAX_DEP4 if mlp_dn.shape[1] >= 4096 else _SHARED_LOW_M_MAX_TP4
-    if use_opt and m <= low_m_max and o.is_contiguous():
+    if m <= low_m_max and o.is_contiguous():
         return fused_fp8_shared_expert_low_m_op(o, mlp_gu, mlp_gu_s, mlp_dn, mlp_dn_s)
     oq, os_ = fp8_quantize_1x128_packed_ue8m0(o)
     gu = fp8_prequantized_swap_ab_gemm(oq, os_, mlp_gu, mlp_gu_s, torch.bfloat16, True)
-    if use_opt:
-        aq, as_ = silu_and_mul_fp8_quant(gu)
-    else:
-        act = flashinfer_silu_and_mul(gu)
-        aq, as_ = fp8_quantize_1x128_packed_ue8m0(act)
+    aq, as_ = silu_and_mul_fp8_quant(gu)
     return fp8_prequantized_swap_ab_gemm(aq, as_, mlp_dn, mlp_dn_s, torch.bfloat16, True)
 
 
@@ -343,11 +852,10 @@ def _run_router_and_quant(
     gscale: torch.Tensor,
     topk: int,
     *,
-    use_fused: bool,
     weights_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     m = o.shape[0]
-    if use_fused and (m <= 12 or m >= 48):
+    if m <= 12 or m >= 48:
         return fused_router_topk_nvfp4_quant_op(o, router_rm, gscale, weights_dtype=weights_dtype)
     logits = cublas_mm(o, router_t, None, torch.float32)
     ids, rw = renorm_moe_routing_op(logits, topk, weights_dtype)
@@ -365,14 +873,12 @@ class Tp4MoeDispatcher:
     def __init__(
         self,
         core: Any,
-        flags: ML4MoeFlags,
         side_stream: torch.cuda.Stream,
         sharp_ws: SharpARWorkspace | None,
         dec_ws: ML4PersistentDecodeWorkspace | None,
         nccl_ar_args: dict[str, Any] | None,
     ) -> None:
         self.core = core
-        self.flags = flags
         self.side_stream = side_stream
         self.sharp_ws = sharp_ws
         self.dec_ws = dec_ws
@@ -386,15 +892,13 @@ class Tp4MoeDispatcher:
         norm_w: torch.Tensor,
     ) -> torch.Tensor:
         m = routed.shape[0]
-        if (
-            self.flags.sharp_ar
-            and self.sharp_ws is not None
-            and _SHARP_AR_MIN_M <= m <= min(_SHARP_AR_MAX_M, self.sharp_ws.max_rows)
+        if self.sharp_ws is not None and _SHARP_AR_MIN_M <= m <= min(
+            _SHARP_AR_MAX_M, self.sharp_ws.max_rows
         ):
             return sharp_dual_allreduce_add_rmsnorm_op(
                 routed, shared, residual, norm_w, self.sharp_ws, mode=_pick_sharp_ar_mode(m)
             )
-        if self.flags.sharp_ar and self.nccl_ar_args is not None and m > _SHARP_AR_MAX_M:
+        if self.nccl_ar_args is not None and m > _SHARP_AR_MAX_M:
             total = torch.add(routed, shared)
             reduced = allreduce(
                 input=total,
@@ -433,11 +937,9 @@ class Tp4MoeDispatcher:
         if self.dec_ws is not None and _PERSISTENT_TP4_MIN_M <= m <= _PERSISTENT_TP4_MAX_M:
             self.side_stream.wait_stream(main_s)
             with torch.cuda.stream(self.side_stream):
-                shared = _run_shared_expert(
-                    o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s, use_opt=self.flags.shared_opt
-                )
+                shared = _run_shared_expert(o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s)
             out = torch.empty_like(o)
-            return self.dec_ws.run_tp4(
+            return persistent_tp4_moe_op(
                 o,
                 m_obj.router_rm,
                 m_obj.router,
@@ -453,15 +955,14 @@ class Tp4MoeDispatcher:
                 residual,
                 L.next_norm,
                 out,
+                self.dec_ws,
                 spare_sms=8,
                 shared_stream=self.side_stream,
             )
 
         self.side_stream.wait_stream(main_s)
         with torch.cuda.stream(self.side_stream):
-            shared = _run_shared_expert(
-                o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s, use_opt=self.flags.shared_opt
-            )
+            shared = _run_shared_expert(o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s)
         if xq is not None and xs is not None:
             logits = cublas_mm(o, m_obj.router, None, torch.float32)
             ids, rw = renorm_moe_routing_op(logits, core.topk, torch.bfloat16)
@@ -472,7 +973,6 @@ class Tp4MoeDispatcher:
                 m_obj.router_rm,
                 m_obj.gscale,
                 core.topk,
-                use_fused=self.flags.fused_router_quant,
                 weights_dtype=torch.bfloat16,
             )
         routed = fp4_block_scale_moe_runner(
@@ -517,12 +1017,10 @@ class Dep4MoeDispatcher:
     def __init__(
         self,
         core: Any,
-        flags: ML4MoeFlags,
         dep_ws: Dep4SharpWorkspace,
         dec_ws: ML4PersistentDecodeWorkspace | None,
     ) -> None:
         self.core = core
-        self.flags = flags
         self.dep_ws = dep_ws
         self.dec_ws = dec_ws
 
@@ -547,7 +1045,6 @@ class Dep4MoeDispatcher:
                 m_obj.router_rm,
                 m_obj.gscale,
                 self.core.topk,
-                use_fused=self.flags.fused_router_quant,
                 weights_dtype=torch.float32,
             )
             xs_2d = xs_l.reshape(m_local, _HIDDEN // _NVFP4_SF_VEC)
@@ -556,7 +1053,9 @@ class Dep4MoeDispatcher:
             xs_2d = torch.empty((0, _HIDDEN // _NVFP4_SF_VEC), dtype=torch.uint8, device=dev)
             ids_l = torch.empty((0, _TOP_K), dtype=torch.int32, device=dev)
             rw_l = torch.empty((0, _TOP_K), dtype=torch.float32, device=dev)
-        return self.dep_ws.dispatch(xq_l, xs_2d, ids_l, rw_l, row_offset, m_local, m_tot, slot=slot)
+        return dep4_sharp_dispatch_op(
+            xq_l, xs_2d, ids_l, rw_l, self.dep_ws, row_offset, m_local, m_tot, slot=slot
+        )
 
     def run_moe_res_norm(
         self,
@@ -582,14 +1081,12 @@ class Dep4MoeDispatcher:
         if self.dec_ws is not None and m_tot <= min(_PERSISTENT_DEP4_MAX_MTOT, self.dec_ws.max_m):
             side.wait_stream(main_s)
             with torch.cuda.stream(side):
-                shared = _run_shared_expert(
-                    o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s, use_opt=self.flags.shared_opt
-                )
+                shared = _run_shared_expert(o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s)
             xq_all, xs_all, ids_all, w_all = self._run_local_dispatch(
                 o, m_obj, row_offset, m_local, m_tot, slot
             )
             out = torch.empty_like(o)
-            return self.dec_ws.run_dep4_moe_and_combine(
+            return persistent_dep4_moe_combine_op(
                 xq_all,
                 xs_all,
                 ids_all,
@@ -605,6 +1102,7 @@ class Dep4MoeDispatcher:
                 residual,
                 L.next_norm,
                 out,
+                self.dec_ws,
                 self.dep_ws,
                 row_offset,
                 m_local,
@@ -616,8 +1114,7 @@ class Dep4MoeDispatcher:
 
         max_rc = max(counts)
         use_bal_shared = (
-            self.flags.dep4_balanced_shared
-            and max_rc >= _BAL_SHARED_MIN_MAX_RANK
+            max_rc >= _BAL_SHARED_MIN_MAX_RANK
             and max_rc > 1.5 * (m_tot / float(_WORLD))
             and m_tot <= _BAL_SHARED_MAX_MTOT
         )
@@ -632,34 +1129,23 @@ class Dep4MoeDispatcher:
             xq_all, xs_all, ids_all, w_all = self._run_local_dispatch(
                 o, m_obj, row_offset, m_local, m_tot, slot
             )
-            sl_fp8, sl_sf, sl_start, sl_m = self.dep_ws.balanced_shared_dispatch_fp8(
-                oq_l, os_l, row_offset, m_local, m_tot
+            shared = dep4_balanced_shared_op(
+                oq_l,
+                os_l,
+                L.mlp_gu,
+                L.mlp_gu_s,
+                L.mlp_dn,
+                L.mlp_dn_s,
+                self.dep_ws,
+                row_offset,
+                m_local,
+                m_tot,
+                side_stream=side,
             )
-            side.wait_stream(main_s)
-            with torch.cuda.stream(side):
-                if sl_m > 0:
-                    gu = fp8_prequantized_swap_ab_gemm(
-                        sl_fp8, sl_sf, L.mlp_gu, L.mlp_gu_s, torch.bfloat16, True
-                    )
-                    if self.flags.shared_opt:
-                        aq, as_ = silu_and_mul_fp8_quant(gu)
-                    else:
-                        act = flashinfer_silu_and_mul(gu)
-                        aq, as_ = fp8_quantize_1x128_packed_ue8m0(act)
-                    sh_sl = fp8_prequantized_swap_ab_gemm(
-                        aq, as_, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
-                    )
-                else:
-                    sh_sl = torch.empty((0, _HIDDEN), dtype=torch.bfloat16, device=dev)
-                shared = self.dep_ws.balanced_shared_push_bf16(
-                    sh_sl, sl_start, sl_m, row_offset, m_local
-                )
         else:
             side.wait_stream(main_s)
             with torch.cuda.stream(side):
-                shared = _run_shared_expert(
-                    o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s, use_opt=self.flags.shared_opt
-                )
+                shared = _run_shared_expert(o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s)
             xq_all, xs_all, ids_all, w_all = self._run_local_dispatch(
                 o, m_obj, row_offset, m_local, m_tot, slot
             )
@@ -700,18 +1186,13 @@ class Dep4MoeDispatcher:
             tune_max_num_tokens=tune_max,
         )
         main_s.wait_stream(side)
-        return self.dep_ws.combine_add_shared_residual_rmsnorm(
-            shared, residual, L.next_norm, row_offset, m_local, slot=slot
+        return dep4_sharp_combine_norm_op(
+            shared, residual, L.next_norm, self.dep_ws, row_offset, m_local, slot
         )
 
 
 def build_tp4_moe_dispatcher(core: Any) -> Tp4MoeDispatcher | None:
     """Build the SM103 TP4 unified MoE dispatcher in ``post_load_weights``, or ``None``."""
-    flags = ML4MoeFlags()
-    if not (
-        flags.fused_router_quant or flags.shared_opt or flags.sharp_ar or flags.persistent_decode
-    ):
-        return None
     dev = torch.cuda.current_device()
     if not _is_sm103_4gpu_geometry(core.tp_size, core.hidden, core.num_experts, core.topk, dev):
         return None
@@ -723,36 +1204,29 @@ def build_tp4_moe_dispatcher(core: Any) -> Tp4MoeDispatcher | None:
             max_rows=min(core.max_num_tokens, _SHARP_AR_MAX_M),
             eps=core.eps,
         )
-        if flags.sharp_ar and core.max_num_tokens >= _SHARP_AR_MIN_M
+        if core.max_num_tokens >= _SHARP_AR_MIN_M
         else None
     )
-    dec_ws = (
-        ML4PersistentDecodeWorkspace.create(
-            rank=core.tp_rank,
-            world=core.tp_size,
-            num_local=core.local_experts,
-            inter=core.moe_inter,
-            max_m=_PERSISTENT_TP4_MAX_M,
-            eps=core.eps,
-            tp4=True,
-            device=torch.device("cuda", dev),
-        )
-        if flags.persistent_decode
-        else None
+    dec_ws = ML4PersistentDecodeWorkspace.create(
+        rank=core.tp_rank,
+        world=core.tp_size,
+        num_local=core.local_experts,
+        inter=core.moe_inter,
+        max_m=_PERSISTENT_TP4_MAX_M,
+        eps=core.eps,
+        tp4=True,
+        device=torch.device("cuda", dev),
     )
     nccl_ar_args = (
         allreduce_group_args(core.model_config.mapping, strategy=int(AllReduceStrategy.NCCL))
-        if flags.sharp_ar and core.max_num_tokens > _SHARP_AR_MAX_M
+        if core.max_num_tokens > _SHARP_AR_MAX_M
         else None
     )
-    return Tp4MoeDispatcher(core, flags, side_stream, sharp_ws, dec_ws, nccl_ar_args)
+    return Tp4MoeDispatcher(core, side_stream, sharp_ws, dec_ws, nccl_ar_args)
 
 
 def build_dep4_moe_dispatcher(core: Any) -> Dep4MoeDispatcher | None:
     """Build the SM103 DEP4 unified MoE dispatcher in ``post_load_weights``, or ``None``."""
-    flags = ML4MoeFlags()
-    if not flags.dep4_sharp:
-        return None
     dev = torch.cuda.current_device()
     world = len(core.dp_group)
     if not _is_sm103_4gpu_geometry(world, core.hidden, core.num_experts, core.topk, dev):
@@ -766,18 +1240,14 @@ def build_dep4_moe_dispatcher(core: Any) -> Dep4MoeDispatcher | None:
     )
     if dep_ws is None:
         return None
-    dec_ws = (
-        ML4PersistentDecodeWorkspace.create(
-            rank=core.dp_rank,
-            world=world,
-            num_local=core.local_experts,
-            inter=core.moe_inter,
-            max_m=_PERSISTENT_DEP4_MAX_MTOT,
-            eps=core.eps,
-            tp4=False,
-            device=torch.device("cuda", dev),
-        )
-        if flags.persistent_decode
-        else None
+    dec_ws = ML4PersistentDecodeWorkspace.create(
+        rank=core.dp_rank,
+        world=world,
+        num_local=core.local_experts,
+        inter=core.moe_inter,
+        max_m=_PERSISTENT_DEP4_MAX_MTOT,
+        eps=core.eps,
+        tp4=False,
+        device=torch.device("cuda", dev),
     )
-    return Dep4MoeDispatcher(core, flags, dep_ws, dec_ws)
+    return Dep4MoeDispatcher(core, dep_ws, dec_ws)

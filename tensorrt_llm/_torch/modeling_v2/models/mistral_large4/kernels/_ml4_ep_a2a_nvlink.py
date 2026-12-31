@@ -75,8 +75,8 @@ def _ld_v4_b32(addr: Int64, *, loc=None, ip=None):
     st = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [addr],
-        "ld.global.nc.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
         loc,
         ip,
     )
@@ -802,7 +802,9 @@ ML4Dep4BalancedSharedPushBF16.kernel.set_name_prefix(
 @dsl_user_op
 def _ld_i32_global_a2a(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(
-        _asm(T.i32(), [addr], "ld.global.nc.s32 $0, [$1];", "=r,l", loc, ip, side_effects=True)
+        _asm(
+            T.i32(), [addr], "ld.global.s32 $0, [$1];", "=r,l,~{memory}", loc, ip, side_effects=True
+        )
     )
 
 
@@ -1103,6 +1105,8 @@ def build_dep4_sharp_workspace(
     sh_fp8_buf, sh_fp8_mc = _alloc_symm((max_bal_rows, _HIDDEN), torch.uint8)
     sh_sf_buf, sh_sf_mc = _alloc_symm((max_bal_rows, _HIDDEN // 512), torch.int32)
     sh_bf16_buf, sh_bf16_mc = _alloc_symm((max_bal_rows, _HIDDEN), torch.bfloat16)
+    comb_buf.zero_()
+    sh_bf16_buf.zero_()
     flag_buf, flag_mc = _alloc_symm((4,), torch.int32)
     flag_buf.zero_()
     mc_ok = all(

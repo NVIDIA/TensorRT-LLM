@@ -140,7 +140,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_
     ds_mla_rope_append,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fast_attention_helpers import (  # noqa: E501
-    TWO_STREAM_OVERLAP,
     ctx_idx_offset,
     effective_gen_col_width,
     optimal_gvr_prefill_tile,
@@ -1729,7 +1728,7 @@ class DecodeTarget:
         core = self.core
         rows = x.shape[0]
         side = self._attn_side_stream
-        use_overlap = TWO_STREAM_OVERLAP and L.indexer is not None and side is not None
+        use_overlap = L.indexer is not None and side is not None
         main = torch.cuda.current_stream() if use_overlap else None
         if use_overlap:
             assert main is not None and side is not None
