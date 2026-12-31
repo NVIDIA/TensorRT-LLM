@@ -251,6 +251,20 @@ This estimate covers only the merged weights, not peak GPU memory.
 For NVFP4 layers, LTX-2.3 dequantizes the weights, merges the distilled LoRA, and requantizes the result to NVFP4.
 LTX-2 instead uses BF16 for those merged weights.
 
+The table shows peak memory per NVIDIA B200 from model loading through the first request, including warmup.
+Each recipe generated 33 frames at 512 × 768 with 8 + 3 steps, `torch.compile`, and CUDA graphs.
+The two-GPU row lists rank 0 and rank 1 separately.
+
+| Two-stage recipe | Peak PyTorch allocation (GiB) | Peak GPU memory use (GiB) |
+| --- | ---: | ---: |
+| BF16, one GPU | 104.84 | 108.91 |
+| FP8, one GPU | 81.43 | 85.14 |
+| NVFP4, one GPU | 93.52 | 97.05 |
+| BF16, two GPUs (Ulysses and parallel VAE) | 104.82 / 104.82 | 110.26 / 110.06 |
+
+`nvidia-smi` sampled total GPU memory use every 250 ms and can miss short peaks.
+Memory use depends on the input size and runtime.
+
 Two-stage generation does not support retake, caching, runtime LoRA, or CPU offloading.
 TeaCache and Cache-DiT remain single-stage features; disable CUDA graphs when using
 Cache-DiT, as described in the feature matrix above.

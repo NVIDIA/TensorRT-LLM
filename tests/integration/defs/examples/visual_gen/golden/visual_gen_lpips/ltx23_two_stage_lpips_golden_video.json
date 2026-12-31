@@ -30,14 +30,15 @@
   "audio_log_stft_threshold": 0.10,
   "validation": {
     "date": "2026-12-30",
-    "trtllm_commit": "056f66dd111d6d25801bf7dfba6dd20b6e569c69",
+    "single_gpu_commit": "056f66dd111d6d25801bf7dfba6dd20b6e569c69",
+    "two_gpu_commit": "ae44eae78c5844a8419db775c52d209f20ac4594",
     "gpu": "NVIDIA B200",
     "torch_version": "2.15.0+cu132",
     "torch_compile": true,
     "cuda_graph": true,
     "measured_metrics": {
       "bf16-1gpu": {"lpips": 0.100380077958107, "audio_log_stft": 0.007155220955610275},
-      "bf16-2gpu": {"lpips": 0.16743731498718262, "audio_log_stft": 0.009167029522359371},
+      "bf16-2gpu": {"lpips": 0.16782136261463165, "audio_log_stft": 0.009167029522359371},
       "fp8-1gpu": {"lpips": 0.15681014955043793, "audio_log_stft": 0.010505986399948597},
       "fp4-1gpu": {"lpips": 0.12023218721151352, "audio_log_stft": 0.016749491915106773}
     }
@@ -55,8 +56,10 @@
     "video": "ltx23_two_stage_33f_trtllm_bf16_1gpu.mp4",
     "audio": "ltx23_two_stage_33f_trtllm_bf16_1gpu.wav",
     "source": "TensorRT-LLM LTX23TwoStagesPipeline, BF16, 1x B200",
-    "trtllm_runtime": "1.4.0rc7 with PR #21979 VisualGen sources",
-    "config": "ltx23-t2v-bf16-1gpu.yaml",
+    "trtllm_commit": "ae44eae78c5844a8419db775c52d209f20ac4594",
+    "trtllm_runtime": "1.4.0rc9",
+    "container_image": "nvcr.io/nvidia/tensorrt-llm/devel@sha256:8fb0679d2702feee7312624ccbdec2f5ce2bd84c54dd233038621bed8f4d4b64",
+    "config": "ltx23-t2v-two-stage-bf16-1gpu.yaml",
     "prompt": "A beautiful sunset over the ocean",
     "num_frames": 33,
     "audio_samples": 63840,
@@ -64,7 +67,7 @@
     "cuda_graph": true,
     "torch_version": "2.15.0+cu132",
     "cuda_version": "13.2",
-    "video_sha256": "13ad17d512b7db8abb4fbc503d4bfca21880a526f3058e943c16da95fb409ee4",
+    "video_sha256": "35d6514820ee572e7f3d943f54b7dbac2886491a668d115045eaa95e12828d79",
     "audio_sha256": "bf48686c2514eebebb12ee3041fa0fcffb4334d70ce1510e8ed3e9defe06c881"
   }
 }
