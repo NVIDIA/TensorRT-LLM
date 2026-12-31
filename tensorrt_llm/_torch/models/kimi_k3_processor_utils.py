@@ -44,6 +44,24 @@ def as_pil_image(image: Union[Image.Image, torch.Tensor, np.ndarray]) -> Image.I
     return image
 
 
+def _checked_media_ids(ids: torch.Tensor | list[int]) -> list[int]:
+    """Return the processor IDs as a list if they fit the executor's int32 range.
+
+    Args:
+        ids: One row of token IDs before media placeholder expansion.
+    """
+    values = ids.tolist() if isinstance(ids, torch.Tensor) else ids
+    if not values:
+        return values
+    if isinstance(ids, torch.Tensor) and ids.device.type == "cpu":
+        low, high = torch.aminmax(ids)
+    else:
+        low, high = min(values), max(values)
+    if int(low) < -(2**31) or int(high) >= 2**31:
+        raise RuntimeError("value cannot be converted to type int32 without overflow")
+    return values
+
+
 def _unwrap_tokenizer(tokenizer: Any) -> Any:
     return tokenizer.tokenizer if isinstance(tokenizer, TransformersTokenizer) else tokenizer
 

@@ -23,8 +23,8 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Protocol, Tuple, run
 import torch
 from torch import nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySiteEnum, DeviceCopyBuffer, Direction
 from tensorrt_llm._utils import env_switch, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
@@ -96,6 +96,11 @@ _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
     from ..pyexecutor.resource_manager import KVCacheManager
+
+
+class DFlashCopySite(CopySiteEnum):
+    BATCH_INDICES = ("dflash.batch_indices", Direction.H2D)
+    BATCH_TO_SLOT = ("dflash.batch_to_slot", Direction.H2D)
 
 
 def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
@@ -743,6 +748,7 @@ class DFlashSpecMetadata(SpecMetadata):
         self.num_seq_slots = self.num_seq_slots or self.max_num_requests
         self._batch_indices_buffer = DeviceCopyBuffer(
             torch.empty([self.max_num_requests], dtype=torch.int, device="cuda"),
+            site=DFlashCopySite.BATCH_INDICES,
             pin_memory=prefer_pinned(),
         )
         self.batch_indices_cuda = self._batch_indices_buffer.tensor
@@ -1869,6 +1875,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_base_host = [0] * num_slots
         self._batch_to_slot_buffer = DeviceCopyBuffer(
             torch.zeros(num_req_slots, dtype=torch.long, device="cuda"),
+            site=DFlashCopySite.BATCH_TO_SLOT,
             pin_memory=prefer_pinned(),
         )
 

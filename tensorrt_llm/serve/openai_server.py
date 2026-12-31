@@ -100,6 +100,8 @@ from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve.api.anthropic.serving import (
     AnthropicBatchesServing, AnthropicCountTokensServing,
     AnthropicMessagesServing)
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import \
+    ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
@@ -114,9 +116,12 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
-    is_context_only_disagg_params, redact_response_opaque_state,
-    request_requires_internal_disagg_auth, sanitize_opaque_state_text,
-    validate_internal_disagg_request, validate_subagent_affinity)
+    CONTEXT_PROBE_HEADER, build_context_cancellation_headers,
+    context_cancellation_submission_payload, is_context_only_disagg_params,
+    redact_response_opaque_state, request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text, validate_context_cancellation_auth,
+    validate_context_probe, validate_internal_disagg_request,
+    validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
@@ -530,6 +535,17 @@ def _build_tool_strict_guided_decoding_params(
         return None
 
     parser = tool_parser_cls()
+    if (tool_parser_cls.tool_grammars_need_xgrammar
+            and guided_decoding_backend not in (None, "xgrammar")):
+        # This parser's strict grammar is an xgrammar structural tag; other
+        # backends reject it in the engine.
+        logger.warning_once(
+            f"Strict tools need guided_decoding_backend='xgrammar' (got "
+            f"{guided_decoding_backend!r}); tool calls are not constrained.",
+            key=("strict_tools_non_xgrammar", tool_parser_name,
+                 guided_decoding_backend),
+        )
+        return None
     # Parsers whose wire format can't be expressed through structure_info
     # triples (kimi_k3 XTML) provide a complete format themselves.
     custom_format = parser.build_strict_structural_tag_format(
@@ -596,7 +612,11 @@ def _parser_extracts_forced_tool_calls(tool_parser_name) -> bool:
                 and getattr(parser_cls, "extracts_forced_tool_calls", False))
 
 
-def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
+def _build_forced_tool_call_decoding(tools,
+                                     tool_parser_name,
+                                     forced_tool_name,
+                                     *,
+                                     guided_decoding_backend="xgrammar"):
     r"""Build the begin-prefix and guided-decoding params for a named tool_choice.
 
     OpenAI / Azure spec: ``tool_choice={"type":"function","function":{"name":"X"}}``
@@ -618,10 +638,16 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
     ``tool_calls`` entry — the raw model output is the JSON arguments
     string of the forced function call.
 
+    A parser whose call bodies are not JSON (qwen3_coder) instead supplies
+    the call opening and a structural tag for the rest of the call (see
+    ``BaseToolParser.build_forced_structural_tag``). Only the xgrammar
+    backend supports structural tags.
+
     Raises:
         ValueError: if ``tools`` is empty, ``tool_parser_name`` is unset, the
             parser is not registered, the parser does not support structural
-            tags, or ``forced_tool_name`` is not in ``tools``.
+            tags, ``forced_tool_name`` is not in ``tools``, or the parser's
+            structural tag needs a backend other than ``guided_decoding_backend``.
     """
     if not tools:
         raise ValueError("tool_choice requires a named function "
@@ -637,13 +663,6 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
             f"Tool parser '{tool_parser_name}' is not registered; cannot "
             f"force tool_choice to function '{forced_tool_name}'.")
 
-    parser = tool_parser_cls()
-    if not parser.supports_structural_tag():
-        raise ValueError(
-            f"Tool parser '{tool_parser_name}' does not support structural "
-            "tags, which are required to honor tool_choice with a named "
-            "function.")
-
     forced_tool = next(
         (t for t in tools if t.function.name == forced_tool_name), None)
     if forced_tool is None:
@@ -651,6 +670,29 @@ def _build_forced_tool_call_decoding(tools, tool_parser_name, forced_tool_name):
         raise ValueError(
             f"tool_choice requested function '{forced_tool_name}' which is "
             f"not present in `tools`. Available functions: {available}.")
+
+    parser = tool_parser_cls()
+    # A parser whose call bodies are not JSON (qwen3_coder) supplies the
+    # call opening and a structural tag for the rest of the call. The caller
+    # tells these apart from the JSON path by ``guided.structural_tag``.
+    forced_markup = parser.build_forced_structural_tag(forced_tool)
+    if forced_markup is not None:
+        if guided_decoding_backend != "xgrammar":
+            raise ValueError(
+                f"tool_choice with a named function for tool parser "
+                f"'{tool_parser_name}' requires guided_decoding_backend="
+                f"'xgrammar' (got {guided_decoding_backend!r}).")
+        begin_prefix, stag_format = forced_markup
+        resp_format = ResponseFormat(type="structural_tag", format=stag_format)
+        return begin_prefix, GuidedDecodingParams(
+            structural_tag=resp_format.model_dump_json(by_alias=True,
+                                                       exclude_none=True))
+
+    if not parser.supports_structural_tag():
+        raise ValueError(
+            f"Tool parser '{tool_parser_name}' does not support structural "
+            "tags, which are required to honor tool_choice with a named "
+            "function.")
 
     info = parser.structure_info()(forced_tool.function.name)
     begin_prefix = parser.forced_call_prefix(
@@ -1287,6 +1329,11 @@ class OpenAIServer:
             model_metadata=self._get_model_metadata)
         caps = ServerCapabilities.for_role(self.server_role)
         if caps.role_group is RoleGroup.LLM:
+            app.state.ops_serving_context_cancellation = ContextCancellationServing(
+                get_auth_key=lambda: self._internal_disagg_auth_key,
+                get_executor=lambda: getattr(self.generator, "_executor", None),
+                accepts_context_controls=self._accepts_context_controls,
+            )
             # Forwarded batches must win over the local router on attached frontends.
             self._register_launcher_forwarding_routes()
             caps = dataclasses.replace(caps, harmony_model=self.use_harmony)
@@ -1503,6 +1550,22 @@ class OpenAIServer:
             headers,
             require_key=require_key,
         )
+        cancellation_payload = context_cancellation_submission_payload(request)
+        if cancellation_payload is not None:
+            if (self._is_external_grpc_engine()
+                    or not self._has_local_cache_transceiver_config()):
+                raise ValueError(
+                    "Context cancellation requires a local cache transceiver")
+            validate_context_cancellation_auth(self._internal_disagg_auth_key,
+                                               "submit", cancellation_payload,
+                                               headers)
+            if isinstance(request, CompletionRequest) and isinstance(
+                    request.prompt, list):
+                if not request.prompt or isinstance(request.prompt[0],
+                                                    (str, list)):
+                    raise ValueError(
+                        "A context cancellation reservation requires one prompt"
+                    )
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -1529,6 +1592,13 @@ class OpenAIServer:
             remote_backend = getattr(getattr(generator, "_executor", None),
                                      "disagg_transfer_backend", None)
         return isinstance(remote_backend, str) and bool(remote_backend.strip())
+
+    def _accepts_context_controls(self) -> bool:
+        """Whether this HTTP worker can accept authenticated CTX inputs."""
+        return (getattr(self, "server_role", None) in (None, ServerRole.CONTEXT)
+                and bool(getattr(self, "_internal_disagg_auth_key", None))
+                and not self._is_external_grpc_engine()
+                and self._has_local_cache_transceiver_config())
 
     def _has_cache_transceiver_config(self) -> bool:
         return (self._has_local_cache_transceiver_config()
@@ -1765,7 +1835,8 @@ class OpenAIServer:
         self._register_memory_report_route()
         self._register_rl_control_routes()
         self.app.add_api_route("/server_info",
-                               self.get_server_info,
+                               self._get_server_info_http,
+                               name="get_server_info",
                                methods=["GET"])
         # The render and generate routes are a separate exposed surface: off
         # unless TRTLLM_ENABLE_RENDER_ENDPOINTS=1.
@@ -2851,12 +2922,27 @@ class OpenAIServer:
             # the tool call.
             forced_tool_name = None
             forced_tool_begin_prefix = None
+            forced_call_prefix = None
+            # Tools whose calls the parser's own grammar constrains; the
+            # post-processor parses them as constrained output.
+            constrained_tools: frozenset[str] = frozenset()
             if forced_tool_decoding is None and isinstance(
                     request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
                     raise InvalidRequestError(
                         message=("tool_choice with a named function requires "
                                  "`tools` to be set."))
+                forced_tool_name = request.tool_choice.function.name
+                if not any(t.function.name == forced_tool_name
+                           for t in request.tools):
+                    available = sorted({
+                        t.function.name
+                        for t in request.tools if t.function.name
+                    })
+                    raise InvalidRequestError(message=(
+                        f"tool_choice requested function "
+                        f"'{forced_tool_name}' which is not present in "
+                        f"`tools`. Available functions: {available}."))
                 if (request.prompt_token_ids is not None
                         or request.prompt_token_ids_b64):
                     # Tokenizing and concatenating the ``begin_prefix`` onto a
@@ -2909,7 +2995,6 @@ class OpenAIServer:
                         "server to be started with a guided decoding "
                         "backend (set `guided_decoding_backend` to "
                         "'xgrammar' or 'llguidance')."))
-                forced_tool_name = request.tool_choice.function.name
 
             reasoning_parser_name = self.generator.args.reasoning_parser
             sampling_params._omit_chat_eos = extension.omit_chat_eos
@@ -2941,27 +3026,61 @@ class OpenAIServer:
                         # Forced-call path: build the begin-prefix + JSON-schema
                         # guided decoding. The prefix is injected into the
                         # prompt after ``apply_chat_template`` below.
+                        build_forced = functools.partial(
+                            _build_forced_tool_call_decoding,
+                            request.tools,
+                            self.tool_parser,
+                            forced_tool_name,
+                            guided_decoding_backend=self.generator.args.
+                            guided_decoding_backend)
+                        forced_parser_cls = ToolParserFactory.parsers.get(
+                            self.tool_parser.lower())
                         try:
-                            forced_tool_begin_prefix, forced_guided = (
-                                _build_forced_tool_call_decoding(
-                                    request.tools, self.tool_parser,
-                                    forced_tool_name))
+                            if (forced_parser_cls is not None
+                                    and forced_parser_cls.
+                                    tool_grammars_need_xgrammar):
+                                # The parser compiles the tool's schema, which
+                                # can take seconds for nested schemas; keep it
+                                # off the event loop.
+                                forced_tool_begin_prefix, forced_guided = (
+                                    await
+                                    asyncio.get_running_loop().run_in_executor(
+                                        self._input_proc_executor,
+                                        build_forced))
+                            else:
+                                forced_tool_begin_prefix, forced_guided = (
+                                    build_forced())
                         except ValueError as e:
                             raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
+                        if forced_guided.structural_tag is not None:
+                            # The output continues the call markup in the
+                            # prefix, so the tool parser reads it. The forced
+                            # tool is the first tool with that name, as in
+                            # _build_forced_tool_call_decoding.
+                            forced_call_prefix = forced_tool_begin_prefix
+                            forced_tool = next(
+                                tool for tool in request.tools
+                                if tool.function.name == forced_tool_name)
+                            constrained_tools = ToolParserFactory.create_tool_parser(
+                                self.tool_parser).constrained_tool_names(
+                                    [forced_tool], forced=True)
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
                         # semantics; the parser may supply a default for omitted strict.
                         guided_backend = self.generator.args.guided_decoding_backend
                         parser_cls = ToolParserFactory.parsers.get(
                             self.tool_parser.lower())
-                        if (parser_cls is not None
-                                and parser_cls.applies_strict_tool_default()
-                                and guided_backend == "xgrammar"
-                                and any(t.function.strict is None
-                                        and t.function.parameters
-                                        for t in all_tools)):
-                            # Pre-compiling server-default client schemas can
+                        if parser_cls is not None and (
+                            (parser_cls.applies_strict_tool_default()
+                             and guided_backend == "xgrammar"
+                             and any(t.function.strict is None
+                                     and t.function.parameters
+                                     for t in all_tools)) or
+                            (parser_cls.tool_grammars_need_xgrammar
+                             and any(t.function.strict for t in all_tools))):
+                            # Pre-compiling server-default client schemas, or
+                            # a parser's own grammar of strict schemas, can
                             # take seconds for nested schemas; keep it off the
                             # event loop.
                             build_strict = functools.partial(
@@ -2979,6 +3098,13 @@ class OpenAIServer:
                                 guided_decoding_backend=guided_backend)
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
+                            if guided_backend == "xgrammar":
+                                # Without a backend the engine drops the
+                                # grammar, so the output keeps the parser's
+                                # recovery.
+                                constrained_tools = ToolParserFactory.create_tool_parser(
+                                    self.tool_parser).constrained_tool_names(
+                                        all_tools)
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
                 raise InvalidRequestError(
@@ -3011,6 +3137,8 @@ class OpenAIServer:
                         key="chat_parallel_tool_calls_unenforced")
             postproc_args = ChatPostprocArgs.from_request(request)
             postproc_args.single_call_stops = single_call_stops
+            postproc_args.forced_call_prefix = forced_call_prefix
+            postproc_args.tool_parser_constrained_tools = constrained_tools
             self._apply_spec_decode_stats_opt_in(postproc_args)
             # Some models' prompt-token accounting excludes trailing rendered
             # tokens (kimi_k3: the generation channel opener); the model still
@@ -4601,7 +4729,21 @@ class OpenAIServer:
             return None
         return capacity.get("tokensPerBlock") or None
 
-    async def get_server_info(self) -> JSONResponse:
+    async def _get_server_info_http(self, raw_request: Request) -> JSONResponse:
+        """Serve ordinary metadata or answer the caller's authenticated challenge."""
+        return await self.get_server_info(raw_request)
+
+    async def get_server_info(self,
+                              raw_request: Optional[Request] = None
+                              ) -> JSONResponse:
+        challenge = None
+        if raw_request is not None and CONTEXT_PROBE_HEADER in raw_request.headers:
+            try:
+                challenge = validate_context_probe(
+                    self._internal_disagg_auth_key, raw_request.headers)
+            except ValueError as error:
+                raise HTTPException(status_code=403,
+                                    detail=str(error)) from error
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
@@ -4613,6 +4755,22 @@ class OpenAIServer:
                 raise
             disaggregated_params = {}
         content = {"disaggregated_params": disaggregated_params}
+        executor = getattr(self.generator, "_executor", None)
+        capability = getattr(executor, "supports_logical_context_cancellation",
+                             None)
+        content["supports_logical_context_cancellation"] = False
+        if (self._accepts_context_controls() and callable(capability)
+                and callable(
+                    getattr(executor, "reserve_context_cancellation", None))
+                and callable(
+                    getattr(executor, "cancel_context_cancellation", None))):
+            try:
+                content["supports_logical_context_cancellation"] = (
+                    await asyncio.to_thread(capability) is True)
+            except RPCError:
+                # Unavailable is retryable; only a completed probe can reject support.
+                content["supports_logical_context_cancellation"] = None
+                logger.warning("Context cancellation capability is unavailable")
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)
@@ -4667,7 +4825,16 @@ class OpenAIServer:
             if callable(engine_server_info) and callable(engine_block):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
-        return JSONResponse(content=content)
+        reply_headers = None
+        if challenge is not None:
+            reply_headers = build_context_cancellation_headers(
+                self._internal_disagg_auth_key, "probe-result", {
+                    "challenge": challenge,
+                    "supported":
+                    content["supports_logical_context_cancellation"]
+                })
+            reply_headers["Cache-Control"] = "no-store"
+        return JSONResponse(content=content, headers=reply_headers)
 
     async def _wait_for_frontend_affinity_ports(self) -> None:
         """Wait for attached affinity listeners before advertising this worker.

@@ -133,7 +133,13 @@ items of the request. The values are added to the item's hash. `inputs` is
 the request as the hashing wrapper holds it before the processor call: the
 prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
-called for audio. The default adds nothing. Qwen-VL adds the resolved
+called for audio. The audio loader keeps the file's sample rate and channels.
+No request option changes them. When the processor identifies items, the
+loader provides `raw_bytes_hash` for encoded audio. The processor receives
+the samples and rate. When you submit an extracted audio track separately,
+its hash uses the samples and sample rate. See [multimodal cache identification](../features/kvcache.md#multimodal-uuid-support-for-cache-identification).
+
+The default hook adds nothing. Qwen-VL adds the resolved
 `do_rescale` setting. The shared video code includes the sampling options
 and source metadata for each clip. Cosmos3-Edge adds the resize bounds
 that `per_image_kwargs` gives an image slot. Nemotron-H adds the size
@@ -331,6 +337,9 @@ declaration, the loader decodes uniform frames and the processor keeps them.
 | `mm_processor_kwargs` `min_frames`, `max_frames` | The range of the rule's frame count. | The request, then the checkpoint. |
 | `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
 | `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. NumPy scalars give the clip a private scope that prevents KV block and encoder output reuse, while Python numbers allow sharing. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
+
+With a byte limit (`max_decoded_frame_bytes`), the loader rejects
+selections above 32,768 frames. OpenEngine always sets a byte limit.
 
 The media options are caps: the cap lowers the rule's own `num_frames` and
 `max_frames`, so the rule still places the frames, and a cap never adds

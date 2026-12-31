@@ -65,6 +65,7 @@ from tensorrt_llm.inputs.multimodal_data import (
     VideoData,
 )
 from tensorrt_llm.inputs.video import (
+    _EncodedVideoFramePlan,
     uniform_video_frame_indices,
     validate_video_frame_indices,
     video_frame_budget,
@@ -211,8 +212,9 @@ _MAX_REDIRECTS = 5
 # Compressed formats such as FLAC can expand a few hundred kilobytes into
 # gigabytes of samples, so decoded audio needs its own limit. The value is the
 # sample count of _MAX_RESPONSE_BYTES of 16-bit PCM, about 100 Mi samples, or
-# 800 MiB as float64.
+# 400 MiB as float32.
 _MAX_AUDIO_SAMPLES = _MAX_RESPONSE_BYTES // 2
+_AUDIO_DTYPE = np.dtype(np.float32)
 
 # Frame count that libsndfile reports when a file does not state its length,
 # such as a FLAC stream whose STREAMINFO total is 0.
@@ -1351,20 +1353,54 @@ def _cv2_seek_and_grab(
         return False
 
 
+# Protect the index list of a memory-bounded call when dimensions are tiny or missing.
+_MAX_VIDEO_FRAME_INDICES = 32 * 1024
+
+
+def _check_video_frame_bytes(peak_bytes: int, limit: int | None) -> None:
+    if limit is not None and peak_bytes > limit:
+        raise ValueError(
+            f"Decoded video frame buffers require {peak_bytes} bytes, "
+            f"exceeding the limit of {limit} bytes."
+        )
+
+
 def _select_video_frame_indices(
     frame_count: int,
     source_fps: float,
     num_frames: int,
     fps: float,
     select_video_frames: Optional[VideoFrameSelector],
+    *,
+    peak_bytes_per_frame: int = 0,
+    max_decoded_frame_bytes: int | None = None,
+    decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
 ) -> list[int]:
-    frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
-    if select_video_frames is None:
-        return uniform_video_frame_indices(frame_count, frame_budget)
+    bounded = max_decoded_frame_bytes is not None or decoded_memory_reserver is not None
+    count = video_frame_budget(frame_count, source_fps, num_frames, fps)
+    cap = count
+    if bounded and select_video_frames is not None:
+        limit = _MAX_VIDEO_FRAME_INDICES
+        if max_decoded_frame_bytes is not None and peak_bytes_per_frame:
+            _check_video_frame_bytes(peak_bytes_per_frame, max_decoded_frame_bytes)
+            limit = int(min(limit, max_decoded_frame_bytes // peak_bytes_per_frame))
+        # Let the rule signal overflow instead of silently truncating its selection.
+        cap = min(count, limit + 1)
+        if count > cap and isinstance(select_video_frames, _EncodedVideoFramePlan):
+            cap = min(count, select_video_frames._first_excess_count(limit))
 
-    indices = select_video_frames(frame_count, source_fps, frame_budget)
-    validate_video_frame_indices(indices, frame_count, frame_budget)
-    return indices
+    indices = None
+    if select_video_frames is not None:
+        indices = select_video_frames(frame_count, source_fps, cap)
+        validate_video_frame_indices(indices, frame_count, cap)
+        count = len(indices)
+
+    if bounded and count > _MAX_VIDEO_FRAME_INDICES:
+        raise ValueError(
+            f"Video frame count {count} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES}"
+        )
+    _check_video_frame_bytes(count * peak_bytes_per_frame, max_decoded_frame_bytes)
+    return indices if indices is not None else uniform_video_frame_indices(frame_count, count)
 
 
 def _load_video_by_cv2(
@@ -1410,9 +1446,9 @@ def _load_video_by_cv2(
                 without an extra frame-by-frame copy.
       `"pil"` - list[PIL.Image], one per sampled frame.
 
-    When `max_decoded_frame_bytes` or `decoded_memory_reserver` is set, the
-    counted peak frame buffers are sized from the first decoded frame and
-    checked before the frame stack is allocated. This covers buffers allocated
+    With a byte limit or a memory reserver, the loader bounds index allocation.
+    It checks the byte limit against the declared dimensions and again against
+    the decoded dimensions before allocating the frame stack. This covers buffers allocated
     here, not codec state, compressed input, Python overhead, or the process's
     complete memory peak. The reserver receives peak and retained byte estimates
     and may wait for sibling conversions to release their temporary buffers.
@@ -1449,6 +1485,14 @@ def _load_video_by_cv2(
             )
         return capture
 
+    def peak_item_size() -> int:
+        if format == "pt":
+            # The uint8 stack and one float32 tensor. A device transfer adds another tensor.
+            copies = 1 if torch.device(device).type == "cpu" else 2
+            return np.dtype(np.uint8).itemsize + copies * np.dtype(np.float32).itemsize
+        # The RGB stack plus PIL copies or a compact truncated ndarray.
+        return 2 * np.dtype(np.uint8).itemsize
+
     vidcap = open_capture()
     decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
     try:
@@ -1463,8 +1507,24 @@ def _load_video_by_cv2(
         duration = frame_count / original_fps
         if not 0 < duration <= np.iinfo(np.int32).max:
             raise ValueError(f"Video duration exceeds the signed 32-bit seconds range: {duration}")
+        item_size = 0
+        if max_decoded_frame_bytes is not None or decoded_memory_reserver is not None:
+            item_size = peak_item_size()
+        peak_bytes_per_frame = 0
+        if max_decoded_frame_bytes is not None:
+            # Some codecs report zero until the first decode. Check the actual size again below.
+            width = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+            height = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            peak_bytes_per_frame = width * height * 3 * item_size
         indices = _select_video_frame_indices(
-            frame_count, original_fps, num_frames, fps, select_video_frames
+            frame_count,
+            original_fps,
+            num_frames,
+            fps,
+            select_video_frames,
+            peak_bytes_per_frame=peak_bytes_per_frame,
+            max_decoded_frame_bytes=max_decoded_frame_bytes,
+            decoded_memory_reserver=decoded_memory_reserver,
         )
         num_frames_to_sample = len(indices)
 
@@ -1561,30 +1621,8 @@ def _load_video_by_cv2(
                         H, W = fh, fw
                         frame_values = num_frames_to_sample * H * W * 3
                         retained_frame_bytes = frame_values * (4 if format == "pt" else 1)
-                        if format == "pt":
-                            # uint8 RGB stack + one float32 CHW tensor. A
-                            # non-CPU destination briefly adds another tensor.
-                            peak_item_size = (
-                                np.dtype(np.uint8).itemsize + np.dtype(np.float32).itemsize
-                            )
-                            peak_item_size += (
-                                np.dtype(np.float32).itemsize
-                                if torch.device(device).type != "cpu"
-                                else 0
-                            )
-                        else:
-                            # RGB stack plus PIL copies or a compact truncated ndarray.
-                            peak_item_size = 2 * np.dtype(np.uint8).itemsize
-                        peak_decoded_frame_bytes = frame_values * peak_item_size
-                        if (
-                            max_decoded_frame_bytes is not None
-                            and peak_decoded_frame_bytes > max_decoded_frame_bytes
-                        ):
-                            raise ValueError(
-                                "Decoded video frame buffers require "
-                                f"{peak_decoded_frame_bytes} bytes, "
-                                f"exceeding the limit of {max_decoded_frame_bytes} bytes."
-                            )
+                        peak_decoded_frame_bytes = frame_values * (item_size or peak_item_size())
+                        _check_video_frame_bytes(peak_decoded_frame_bytes, max_decoded_frame_bytes)
                         if decoded_memory_reserver is not None:
                             decoded_memory_reservation = decoded_memory_reserver(
                                 peak_decoded_frame_bytes, retained_frame_bytes
@@ -1918,7 +1956,7 @@ class _BoundedAudioSoundFile(soundfile.SoundFile):
 
 
 def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
-    """Decode audio like ``soundfile.read`` with a cap on decoded samples.
+    """Decode audio to float32 with a cap on the number of samples.
 
     A file whose header reports more than ``_MAX_AUDIO_SAMPLES`` samples is
     rejected before any samples are read. For a file of unknown length, the
@@ -1934,7 +1972,7 @@ def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
         max_frames = _MAX_AUDIO_SAMPLES // audio_file.channels
         if audio_file.frames != _SF_UNKNOWN_FRAMES and audio_file.frames > max_frames:
             raise ValueError(too_many_samples)
-        data = audio_file.read(frames=max_frames + 1)
+        data = audio_file.read(frames=max_frames + 1, dtype=_AUDIO_DTYPE.name)
         samplerate = audio_file.samplerate
     if len(data) > max_frames:
         raise ValueError(too_many_samples)
@@ -2163,10 +2201,27 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
             merged.update(runtime_kwargs)
         return merged
 
+    _sourced = False
+
+    def sourced(self) -> Self:
+        """Return a copy for the hashing wrapper.
+
+        Its `load_bytes` returns an internal `ImageData` or `AudioData` with the digest
+        of the encoded bytes. A loader that hands media to a caller stays plain.
+        `VideoMediaIO` always records the digest and ignores this setting.
+        """
+        loader = copy.copy(self)
+        loader._sourced = True
+        return loader
+
     @abstractmethod
     def load_bytes(self, data: bytes) -> _MediaT:
         """Decode media from raw bytes."""
         ...
+
+    def with_base64_limit(self) -> Self:
+        """Return a loader whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
+        return self
 
     def load_base64(self, media_type: str, data: str) -> _MediaT:
         """Decode base64 media of at most the encoded size limit."""
@@ -2292,17 +2347,13 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
             .to(device=self._device)
         )
 
-    # Whether a loaded image carries the digest of its encoded bytes.
-    _sourced = False
+    # Whether `load_base64` enforces `_MAX_RESPONSE_BYTES`.
+    _limit_base64 = False
 
-    def sourced(self) -> Self:
-        """Return a copy whose images carry the digest of their encoded bytes.
-
-        The copy returns an internal `ImageData` for the hashing wrapper. A
-        loader that hands images to a caller stays plain.
-        """
+    def with_base64_limit(self) -> Self:
+        """Return a copy whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
         loader = copy.copy(self)
-        loader._sourced = True
+        loader._limit_base64 = True
         return loader
 
     def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray, ImageData]:
@@ -2324,10 +2375,12 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
     def load_base64(
         self, media_type: str, data: str
     ) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+        if self._limit_base64:
+            return super().load_base64(media_type, data)
         return self.load_bytes(base64.b64decode(data))
 
 
-class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
+class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
     """I/O for the audio modality."""
 
     _data_uri_mime_prefix: ClassVar[Optional[str]] = "audio/"
@@ -2343,11 +2396,14 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                 sorted(kwargs),
             )
 
-    def load_bytes(self, data: bytes) -> Tuple[np.ndarray, int]:
+    def load_bytes(self, data: bytes) -> tuple[np.ndarray, int] | AudioData:
         try:
-            return self._read(BytesIO(data))
+            audio = self._read(BytesIO(data))
         except soundfile.LibsndfileError:
             raise ValueError("Invalid audio data") from None
+        if self._sourced:
+            return AudioData(*audio, raw_bytes_hash=MultimodalHasher.source_digest(data).hex())
+        return audio
 
     def _read(self, source: Union[BytesIO, str]) -> Tuple[np.ndarray, int]:
         if self._decoded_memory_reserver is None:
@@ -2355,7 +2411,7 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
 
         reservation = None
         try:
-            # Read metadata and samples from the same handle. Reserve the float64
+            # Read metadata and samples from the same handle. Reserve the decoded
             # output before allocation; libsndfile's internal buffers are excluded.
             with _BoundedAudioSoundFile(source) as audio:
                 frames, channels = audio.frames, audio.channels
@@ -2368,10 +2424,10 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                         f"Audio input decodes to more than {_MAX_AUDIO_SAMPLES} samples "
                         f"(frames x channels), the maximum allowed."
                     )
-                decoded_bytes = frames * channels * np.dtype(np.float64).itemsize
+                decoded_bytes = frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = self._decoded_memory_reserver(decoded_bytes, decoded_bytes)
                 shape = (frames,) if channels == 1 else (frames, channels)
-                samples = np.empty(shape, dtype=np.float64)
+                samples = np.empty(shape, dtype=_AUDIO_DTYPE)
                 decoded = audio.read(frames=frames, out=samples)
                 if decoded.shape != samples.shape:
                     # Compressed headers may overestimate frames. Drop the decoder's
@@ -2405,11 +2461,11 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
         try:
             while True:
                 chunk_frames = min(16384, max_frames + 1 - total_frames)
-                chunk_bytes = chunk_frames * channels * np.dtype(np.float64).itemsize
+                chunk_bytes = chunk_frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = reserver(chunk_bytes, chunk_bytes)
                 reservations.append((reservation, 0))
                 shape = (chunk_frames,) if channels == 1 else (chunk_frames, channels)
-                samples = np.empty(shape, dtype=np.float64)
+                samples = np.empty(shape, dtype=_AUDIO_DTYPE)
                 decoded = audio.read(frames=chunk_frames, out=samples)
                 read_frames = len(decoded)
                 if total_frames + read_frames > max_frames:
@@ -2434,7 +2490,7 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                 concatenation_reservation = None
             else:
                 shape = (0,) if channels == 1 else (0, channels)
-                result = np.empty(shape, dtype=np.float64)
+                result = np.empty(shape, dtype=_AUDIO_DTYPE)
             for reservation, size in reservations:
                 reservation.commit(size)
             return result, audio.samplerate
@@ -2488,6 +2544,12 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         runtime_kwargs: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         merged = super().merge_kwargs(default_kwargs, runtime_kwargs)
+        limit = (default_kwargs or {}).get("max_decoded_frame_bytes")
+        if limit is not None:
+            requested = merged.get("max_decoded_frame_bytes")
+            merged["max_decoded_frame_bytes"] = (
+                limit if requested is None else min(limit, requested)
+            )
         # `fps` and `num_frames` together determine the time window of the
         # sampled clip. If a request overrides one without the other, keeping
         # the server's value for the unmentioned key produces a clip that

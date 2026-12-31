@@ -893,6 +893,7 @@ def test_qwenvl_opted_in_decoder_captures_and_refreshes(family, num_levels):
     check_stand_in_body_replay(runner, body, inputs, [image_step, text_step], num_tokens=4)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 @torch.inference_mode()
@@ -2214,6 +2215,31 @@ def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> Non
         assert getattr(custom, "tokenizer") is original
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3"])
+def test_qwen_prompt_tensor_conversion(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    processor = _make_qwen_media_processor(model, _qwen_media_tokenizer())
+    hf = processor.processor
+    text = "history " * 5 + "<|vision_start|><|image_pad|><|vision_end|>after"
+    images = [Image.new("RGB", (32, 32))]
+    expected = hf(text=[text], images=images, padding=True, return_tensors="pt")
+    fields = ["input_ids", "attention_mask"]
+    if model == "qwen3":
+        fields.append("mm_token_type_ids")
+    adapter = _install_qwen_media_tokenizer(processor)
+    for _ in range(2):
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            actual = processor._preprocess(text, {"image": images}, {})
+        assert actual.keys() == expected.keys()
+        for key, value in expected.items():
+            torch.testing.assert_close(actual[key], value, rtol=0, atol=0, check_stride=True)
+        packed = {call.args[0].ctypes.data for call in convert.call_args_list}
+        for key in fields:
+            assert actual[key].data_ptr() in packed
+    assert adapter._cache.hits == 1
+
+
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
     """The frames that the loader decodes from an encoded file."""
     from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource, plan_video_frames
@@ -2240,6 +2266,9 @@ def test_qwen_select_frames_on_source_timeline(model: str) -> None:
 
 @pytest.mark.cpu_only
 def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
+    from tensorrt_llm.inputs.media_io import _select_video_frame_indices
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
     processor = _make_qwen_media_processor("qwen2.5")
     component = processor.processor.video_processor
     assert not component.do_sample_frames
@@ -2250,6 +2279,14 @@ def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
     assert _select_qwen_frames(processor, component, {}, 60, 30, 10) == list(range(0, 60, 6))
     # The rule rounds a count to temporal patches, within an odd cap.
     assert _select_qwen_frames(processor, component, {}, 7, 30, 7) == [0, 1, 2, 3, 4, 5]
+
+    # A five-frame cap rounds down to four and can hide an oversized selection.
+    select = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor, {"num_frames": 8})
+    assert select is not None and len(select(60, 30, 10)) == 8
+    with pytest.raises(ValueError, match="Decoded video frame buffers"):
+        _select_video_frame_indices(
+            60, 30, 10, 30, select, peak_bytes_per_frame=6, max_decoded_frame_bytes=24
+        )
 
 
 @pytest.mark.cpu_only
@@ -4101,6 +4138,52 @@ def test_rot_pos_emb_cos_sin_matches_old_repeat_chain():
     # fp32 gap (~1e-7).
     torch.testing.assert_close(cos_new, cos_old, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(sin_new, sin_old, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.cpu_only
+def test_rotary_pos_emb_thw_instance_cache_does_not_pin_self_and_bounds_bytes():
+    """The per-instance _rotary_pos_emb_thw cache must not prevent GC of Qwen3VisionModel
+    and must evict LRU entries when the byte budget is exceeded."""
+    import weakref
+
+    vm = Qwen3VisionModel.__new__(Qwen3VisionModel)
+    torch.nn.Module.__init__(vm)
+    vm.spatial_merge_size = 2
+    rope_dim = 36
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim))
+    freqs = torch.outer(torch.arange(64, dtype=torch.float32), inv_freq)
+    rotary_pos_emb = torch.nn.Module()
+    rotary_pos_emb.rotary_cos_sin = torch.stack([freqs.cos(), freqs.sin()], dim=1)
+    vm.rotary_pos_emb = rotary_pos_emb
+    vm.patch_embed = torch.nn.Module()
+    vm.patch_embed.proj = torch.nn.Linear(1, 1, bias=False)
+
+    # Bound to ~2 entries of (1, 8, 8) (each 64 * 36 * 4 * 2 = 18432 bytes).
+    entry_bytes = 64 * 36 * 4 * 2
+    vm._rotary_pos_emb_thw._max_bytes = entry_bytes * 2
+    c1, s1 = vm._rotary_pos_emb_thw(1, 8, 8)
+    c2, s2 = vm._rotary_pos_emb_thw(1, 6, 8)
+    assert vm._rotary_pos_emb_thw(1, 8, 8)[0] is c1  # refresh (1, 8, 8) as MRU
+    vm._rotary_pos_emb_thw(1, 8, 6)
+    assert vm._rotary_pos_emb_thw._total_bytes <= entry_bytes * 2
+    assert (1, 8, 8, None) in vm._rotary_pos_emb_thw._entries
+    assert (1, 6, 8, None) not in vm._rotary_pos_emb_thw._entries
+    # Oversize entries bypass caching without evicting valid entries.
+    vm._rotary_pos_emb_thw(3, 8, 8)
+    assert (3, 8, 8, None) not in vm._rotary_pos_emb_thw._entries
+    assert (1, 8, 8, None) in vm._rotary_pos_emb_thw._entries
+    # clear_blocks_cuda_graph flushes the rotary cache.
+    vm._blocks_graph_runner = None
+    vm.clear_blocks_cuda_graph()
+    assert vm._rotary_pos_emb_thw._entries == {}
+    assert vm._rotary_pos_emb_thw._total_bytes == 0
+
+    # Re-populate before verifying immediate refcount drop (no reference cycle).
+    c3, s3 = vm._rotary_pos_emb_thw(1, 8, 8)
+    assert (1, 8, 8, None) in vm._rotary_pos_emb_thw._entries
+    ref = weakref.ref(vm)
+    del c1, s1, c2, s2, c3, s3, vm
+    assert ref() is None, "_rotary_pos_emb_thw cache must not keep Qwen3VisionModel alive"
 
 
 # ---------------------------------------------------------------------------

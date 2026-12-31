@@ -1650,3 +1650,435 @@ def test_a_thread_hook_that_chains_back_does_not_recurse(monkeypatch):
     worker.join()
     assert printed == [ValueError], "printed once by the default hook, no RecursionError"
     release_oom_reporter()
+
+
+@pytest.mark.cpu_only
+def test_oom_kv_borrow_and_monitor_interaction(armed, monkeypatch):
+    """Runtime OOM KV-cache borrow shrinks quota, raises PyTorch cap, and preserves monitor reporting."""
+    import types
+    from dataclasses import dataclass
+
+    from tensorrt_llm._torch.memory import oom_kv_borrow
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        CUDA_GRAPH_DUMMY_REQUEST_ID,
+        GpuCacheTierConfig,
+        KVCacheManagerV2,
+    )
+
+    mod, _, emitted, reset = armed
+
+    @dataclass
+    class _FakePyConfig:
+        cache_tiers: list[object]
+
+    class _FakeImpl:
+        def __init__(self, quota: int, min_quota: int) -> None:
+            self.quota = quota
+            self.min_quota = min_quota
+            self.calls: list[tuple[int, int, bool, list[list[tuple[int, int, int]]]]] = []
+
+        def get_quota(self, level: int) -> int:
+            return self.quota
+
+        def resize(
+            self,
+            level: int,
+            target: int,
+            best_efforts: bool = False,
+            min_batch_constraints=(),
+        ) -> bool:
+            recorded_descs = [
+                [
+                    (int(d.capacity), int(d.history_length), int(d.beam_width))
+                    for d in batch.kv_caches
+                ]
+                for batch in min_batch_constraints
+            ]
+            self.calls.append((int(level), int(target), bool(best_efforts), recorded_descs))
+            assert best_efforts is True
+            if target < self.quota:
+                new_quota = max(self.min_quota, target)
+                moved = new_quota < self.quota
+                self.quota = new_quota
+                return moved
+            return True
+
+    def _make_fake_kv_mgr(impl: _FakeImpl) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.impl = impl
+        mgr.is_estimating_kv_cache = False
+        mgr.is_draft = False
+        mgr.is_disagg = False
+        mgr._sleep_restore_mode = None
+        mgr.kv_connector_manager = None
+        mgr._sharing = None
+        mgr.pool_generation = 0
+        mgr._oom_borrow_baseline_quota = None
+        mgr.max_seq_len = 4096
+        mgr.max_num_tokens = 1024
+        mgr.max_beam_width = 1
+        mgr.num_extra_kv_tokens = 0
+        mgr._shared_draft_block_width = 0
+        mgr.max_draft_len = 0
+        mgr._generation_kv_capacity_headroom = 1
+        mgr.kv_cache_map = {
+            42: types.SimpleNamespace(capacity=128, history_length=64, beam_width=1),
+            CUDA_GRAPH_DUMMY_REQUEST_ID: types.SimpleNamespace(
+                capacity=16, history_length=0, beam_width=1
+            ),
+        }
+        mgr.mapping = types.SimpleNamespace(
+            tp_size=1, pp_size=1, cp_size=1, enable_attention_dp=False
+        )
+        mgr.kv_cache_manager_py_config = _FakePyConfig(
+            cache_tiers=[GpuCacheTierConfig(quota=impl.quota)]
+        )
+        return mgr
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        mod,
+        "_armed",
+        mod._Armed(owner=object(), rank=0, device=0, hooks=True, snapshot_on_oom=True),
+    )
+    monkeypatch.setattr(
+        mod,
+        "_capture_allocation",
+        lambda device, req, limit, free, *, rank, snapshot_on_oom: mod._FailedAllocation(
+            device,
+            req,
+            limit,
+            free,
+            10 * GIB,
+            12 * GIB,
+            0.0,
+            snapshot_summary="stub-snapshot" if snapshot_on_oom else "",
+            has_capture=bool(snapshot_on_oom),
+        ),
+    )
+
+    cap_raises: list[int] = []
+    impl = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+    kv_mgr = _make_fake_kv_mgr(impl)
+    borrower = oom_kv_borrow.OomKvCacheBorrower(
+        kv_mgr,
+        device=0,
+        on_memory_freed=cap_raises.append,
+    )
+
+    # 1. Successful borrow shrinks KV quota (1.25x headroom), raises PyTorch cap, keeps smaller
+    # quota, and does NOT consume the fatal OOM monitor report slot for a subsequent fatal OOM.
+    attempts = [0]
+
+    def _alloc_succeeds_on_retry() -> str:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+        return "allocated-after-borrow"
+
+    with oom_kv_borrow.use_kv_cache_borrower(borrower):
+        result = oom_kv_borrow.alloc_with_oom_kv_borrow(
+            _alloc_succeeds_on_retry,
+            1 << 30,
+            site="Buffers.get_buffer:test_buf",
+            device=0,
+        )
+    assert result == "allocated-after-borrow"
+    assert attempts[0] == 2
+    expected_borrow = ((1 << 30) * 5) // 4
+    expected_descs = [
+        [(4095, 3071, 1), (16, 0, 1)],
+        [(4097, 4095, 1), (16, 0, 1)],
+    ]
+    assert impl.calls == [(0, 2 * GIB - expected_borrow, True, expected_descs)]
+    assert impl.quota == 2 * GIB - expected_borrow
+    assert cap_raises == [expected_borrow]
+    assert kv_mgr.pool_generation == 1
+    assert kv_mgr.get_oom_borrow_quota_status() == (impl.quota, 2 * GIB)
+    assert kv_mgr.kv_cache_manager_py_config.cache_tiers[0].quota == impl.quota
+    assert borrower.borrow_events == 1
+    assert borrower.total_borrowed_bytes == expected_borrow
+    assert emitted == []
+
+    # A fatal OOM of another size immediately after a recovered borrow is still reported.
+    other_oom_bytes = 512 * MB
+    other_oom_msg = (
+        "CUDA out of memory. Tried to allocate 512.00 MiB. GPU 0 has a total capacity "
+        "of 80.00 GiB of which 16.00 MiB is free."
+    )
+    mod._on_out_of_memory(0, other_oom_bytes, 80 * GIB, 16 * MB)
+    mod.notify_error(error=torch.OutOfMemoryError(other_oom_msg), background=False)
+    assert len(emitted) == 1
+    assert "PyTorch could not allocate 512.00 MiB on device 0" in emitted[0]["headline"]
+    assert emitted[0]["incident"] == "stub-snapshot"
+
+    # 2. Failed retry: the retry fires _on_out_of_memory with the same (device, size) key, and
+    # oom_retry_guard keeps the first failure's matched allocation & snapshot intact for notify_error.
+    reset()
+    impl.quota = 2 * GIB
+    impl.min_quota = 512 * MB
+    impl.calls.clear()
+    failed_attempts = [0]
+
+    def _always_oom() -> str:
+        failed_attempts[0] += 1
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+        raise torch.OutOfMemoryError(_TORCH_OOM)
+
+    with oom_kv_borrow.use_kv_cache_borrower(borrower):
+        with pytest.raises(torch.OutOfMemoryError):
+            oom_kv_borrow.alloc_with_oom_kv_borrow(
+                _always_oom,
+                1 << 30,
+                site="Buffers.get_buffer:insufficient_borrow",
+                device=0,
+            )
+    assert failed_attempts[0] == 2
+    assert impl.quota < 2 * GIB
+    assert emitted == []
+    mod.notify_error(error=torch.OutOfMemoryError(_TORCH_OOM), background=False)
+    assert len(emitted) == 1
+    assert "PyTorch could not allocate 1.00 GiB on device 0" in emitted[0]["headline"]
+    assert emitted[0]["incident"] == "stub-snapshot"
+
+    # 3. 64 MiB floor is applied for small allocations; zero-byte borrow propagates cleanly.
+    reset()
+    impl.quota = 2 * GIB
+    impl.min_quota = 512 * MB
+    impl.calls.clear()
+    buf = torch.empty((16,), dtype=torch.uint8)
+    orig_storage = buf.untyped_storage()
+    storage_attempts = [0]
+
+    class _FlakyTensor:
+        def __init__(self, inner: torch.Tensor) -> None:
+            self._inner = inner
+            self.device = torch.device("cuda:0")
+
+        @property
+        def shape(self):
+            return self._inner.shape
+
+        def stride(self):
+            return self._inner.stride()
+
+        def storage_offset(self) -> int:
+            return self._inner.storage_offset()
+
+        def element_size(self) -> int:
+            return self._inner.element_size()
+
+        def untyped_storage(self):
+            inner_storage = self._inner.untyped_storage()
+
+            class _ProxyStorage:
+                def nbytes(self) -> int:
+                    return inner_storage.nbytes()
+
+                def resize_(self, nbytes: int) -> None:
+                    storage_attempts[0] += 1
+                    if storage_attempts[0] == 1:
+                        raise torch.OutOfMemoryError(_TORCH_OOM)
+                    inner_storage.resize_(nbytes)
+
+            return _ProxyStorage()
+
+        def resize_(self, shape):
+            return self._inner.resize_(shape)
+
+        def as_strided_(self, size, stride, offset):
+            return self._inner.as_strided_(size, stride, offset)
+
+    proxy = _FlakyTensor(buf)
+    with oom_kv_borrow.use_kv_cache_borrower(borrower):
+        resized = oom_kv_borrow.resize_tensor_with_oom_kv_borrow(
+            proxy,  # type: ignore[arg-type]
+            (128,),
+            site="CuteDslMlaFmha.prepare_workspace",
+        )
+    assert resized is buf
+    assert storage_attempts[0] == 2
+    assert impl.calls == [(0, 2 * GIB - (64 << 20), True, expected_descs)]
+    assert tuple(buf.shape) == (128,)
+    assert buf.untyped_storage().nbytes() >= 128
+    assert orig_storage.nbytes() >= 128
+
+    # Zero-byte borrow propagates without retrying.
+    impl.min_quota = impl.quota
+    zero_attempts = [0]
+
+    def _zero_oom() -> str:
+        zero_attempts[0] += 1
+        raise torch.OutOfMemoryError(_TORCH_OOM)
+
+    with oom_kv_borrow.use_kv_cache_borrower(borrower):
+        with pytest.raises(torch.OutOfMemoryError):
+            oom_kv_borrow.alloc_with_oom_kv_borrow(
+                _zero_oom,
+                1 << 30,
+                site="ContextLogitsPlan.project:sampling",
+                device=0,
+            )
+    assert zero_attempts[0] == 1
+
+    # 4. Eligibility gates: subclasses, env kill switch, disagg, sleeping, draft, estimating,
+    # sharing, non-capacity-only connectors, and lockstep parallel groups refuse borrowing.
+    class _SubclassKvManager(KVCacheManagerV2):
+        pass
+
+    sub_mgr = object.__new__(_SubclassKvManager)
+    sub_mgr.impl = impl
+    sub_mgr.is_estimating_kv_cache = False
+    sub_mgr.is_draft = False
+    sub_mgr.is_disagg = False
+    sub_mgr._sleep_restore_mode = None
+    sub_mgr.kv_connector_manager = None
+    sub_mgr._sharing = None
+    sub_mgr.mapping = kv_mgr.mapping
+    assert not sub_mgr.can_borrow_gpu_memory_for_oom()
+
+    monkeypatch.setenv(oom_kv_borrow.OOM_KV_BORROW_ENV_VAR, "0")
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    monkeypatch.delenv(oom_kv_borrow.OOM_KV_BORROW_ENV_VAR, raising=False)
+    assert kv_mgr.can_borrow_gpu_memory_for_oom()
+
+    kv_mgr.is_disagg = True
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.is_disagg = False
+    kv_mgr._sleep_restore_mode = "discard"
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr._sleep_restore_mode = None
+    kv_mgr.is_draft = True
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.is_draft = False
+    kv_mgr.is_estimating_kv_cache = True
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.is_estimating_kv_cache = False
+    kv_mgr._sharing = object()
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr._sharing = None
+    kv_mgr._sparse_kv_offload = object()
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr._sparse_kv_offload = None
+    kv_mgr._enable_kv_pool_rebalance = True
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr._enable_kv_pool_rebalance = False
+    kv_mgr.max_beam_width = 4
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.max_beam_width = 1
+    kv_mgr.kv_connector_manager = types.SimpleNamespace(capacity_only=False)
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.kv_connector_manager = types.SimpleNamespace(capacity_only=True)
+    assert kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.kv_connector_manager = None
+
+    kv_mgr.mapping = types.SimpleNamespace(
+        tp_size=2, pp_size=1, cp_size=1, enable_attention_dp=False
+    )
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.mapping = types.SimpleNamespace(
+        tp_size=2, pp_size=1, cp_size=1, enable_attention_dp=True
+    )
+    assert kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.mapping = types.SimpleNamespace(
+        tp_size=1, pp_size=2, cp_size=1, enable_attention_dp=True
+    )
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.mapping = types.SimpleNamespace(
+        tp_size=1, pp_size=1, cp_size=2, enable_attention_dp=True
+    )
+    assert not kv_mgr.can_borrow_gpu_memory_for_oom()
+    kv_mgr.mapping = types.SimpleNamespace(
+        tp_size=1, pp_size=1, cp_size=1, enable_attention_dp=False
+    )
+    assert kv_mgr.can_borrow_gpu_memory_for_oom()
+
+    # 5. Two-executor isolation via use_kv_cache_borrower (no fallback registry).
+    assert oom_kv_borrow.get_active_kv_borrower() is None
+    impl_a = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+    impl_b = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+    kv_a = _make_fake_kv_mgr(impl_a)
+    kv_b = _make_fake_kv_mgr(impl_b)
+    borrower_a = oom_kv_borrow.OomKvCacheBorrower(kv_a, device=0)
+    borrower_b = oom_kv_borrow.OomKvCacheBorrower(kv_b, device=0)
+    attempts_a = [0]
+
+    def _alloc_a() -> str:
+        attempts_a[0] += 1
+        if attempts_a[0] == 1:
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+        return "ok-a"
+
+    with oom_kv_borrow.use_kv_cache_borrower(borrower_b):
+        with oom_kv_borrow.use_kv_cache_borrower(borrower_a):
+            assert oom_kv_borrow.get_active_kv_borrower() is borrower_a
+            assert (
+                oom_kv_borrow.alloc_with_oom_kv_borrow(
+                    _alloc_a, 1 << 30, site="Buffers.get_buffer:exec_a", device=0
+                )
+                == "ok-a"
+            )
+        assert oom_kv_borrow.get_active_kv_borrower() is borrower_b
+    assert oom_kv_borrow.get_active_kv_borrower() is None
+    assert impl_a.quota < 2 * GIB
+    assert impl_b.quota == 2 * GIB
+
+    # 6. Post-shrink helper failure in OomKvCacheBorrower.borrow() still returns freed_bytes
+    #    so the allocation retry proceeds instead of aborting after a committed shrink.
+    impl_c = _FakeImpl(quota=2 * GIB, min_quota=512 * MB)
+    kv_c = _make_fake_kv_mgr(impl_c)
+
+    def _failing_on_freed(_bytes: int) -> None:
+        raise RuntimeError("cap raise failed")
+
+    borrower_c = oom_kv_borrow.OomKvCacheBorrower(
+        kv_c,
+        device=0,
+        on_memory_freed=_failing_on_freed,
+    )
+    attempts_c = [0]
+
+    def _alloc_c() -> str:
+        attempts_c[0] += 1
+        if attempts_c[0] == 1:
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+        return "ok-after-callback-error"
+
+    with oom_kv_borrow.use_kv_cache_borrower(borrower_c):
+        assert (
+            oom_kv_borrow.alloc_with_oom_kv_borrow(
+                _alloc_c, 1 << 30, site="Buffers.get_buffer:exec_c", device=0
+            )
+            == "ok-after-callback-error"
+        )
+    assert attempts_c[0] == 2
+    assert impl_c.quota < 2 * GIB
+    assert borrower_c.borrow_events == 1
+
+    # 7. Buffers internal OOM retries (unreserved eviction & shared-pool fallback) keep the
+    #    first fault-time snapshot instead of marking the same-size record ambiguous.
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    mod._recent_failures.clear()
+    bufs = mbu.Buffers()
+    bufs.buffers["evict_me"] = [
+        mbu.BufferBlock(buffer=torch.empty((64,), dtype=torch.uint8), is_reserved=False)
+    ]
+    monkeypatch.setattr(mbu, "_current_cuda_device_index", lambda: -1)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    raw_calls = [0]
+
+    def _always_oom_empty(shape, *, device=None, dtype=torch.uint8):
+        raw_calls[0] += 1
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 16 * MB)
+        raise torch.OutOfMemoryError(_TORCH_OOM)
+
+    monkeypatch.setattr(torch, "empty", _always_oom_empty)
+    with pytest.raises(torch.OutOfMemoryError):
+        bufs.get_buffer([1 << 30], torch.uint8, "target_buf", False)
+    assert raw_calls[0] == 2
+    rec = mod._recent_failures.get((0, 1 << 30))
+    assert rec is not None
+    assert not rec.ambiguous
+    assert rec.snapshot_summary == "stub-snapshot"
