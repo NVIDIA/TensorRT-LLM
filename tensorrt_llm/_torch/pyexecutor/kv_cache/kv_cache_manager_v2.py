@@ -2589,12 +2589,17 @@ def _recompute_claim_limit(
 ) -> int | None:
     """Reuse-claim cap leaving at least ``tail`` prompt tokens to recompute.
 
-    The target forward supplies both draft hidden states and attention queries.
-    Cap the match before claiming it so sliding-window layers load all pages
-    needed at that boundary. Rewinding afterwards can expose missing pages.
+    Hidden-state drafters (DFlash/DSpark) capture target hidden states only
+    for tokens that pass through a target forward, so a prefix-cache hit
+    starves the drafter and acceptance length drops (measured -15% AL at a
+    100% hit rate). Capping the reuse claim (not rewinding after it) keeps the
+    recompute sound for sliding-window layers: the core prunes a match to an
+    endpoint whose required pages exist, whereas a post-claim rewind walks the
+    cursor into spans whose pages an SWA life cycle never onboarded.
 
-    Return None for no cap, 0 for a full prefill (``tail`` < 0), or the
-    block-aligned prefix length.
+    ``tail`` combines the drafter and KVCC recompute requirements. Returns
+    None for no cap, 0 for a full re-prefill (``tail`` < 0), else the
+    block-aligned claim limit.
     """
     if not tail or is_draft or req.is_dummy:
         return None
@@ -10070,9 +10075,14 @@ class KVCacheManagerV2(BaseResourceManager):
         committable for later requests. Plain ``return_context_logits``
         requests without ``prompt_logprobs`` keep normal prefix reuse.
 
-        Target consumers share the same suffix. Leave the longest required
-        tail for the forward, preserving a negative (full prefill) draft
-        requirement. The cap applies to local matches and connector offers.
+        Otherwise, leave the longer of the draft and KVCC tails. A negative
+        draft tail still requires a full re-prefill. The claim is
+        capped rather than the cursor rewound afterwards: a capped claim is a
+        shorter match, so the core materializes every page the recompute needs
+        (SWA life cycles onboard only the sink and live-window pages at the
+        matched endpoint). With both tails disabled, the check short-circuits
+        before reading instance fields so partially constructed managers
+        carrying only the class-level defaults still work.
 
         A context-only (disaggregated) request is not capped for the spec
         recompute tail unless the drafter's layers share this manager: only
@@ -11851,7 +11861,12 @@ class KVCacheManagerV2(BaseResourceManager):
             # connector keeps offering tokens.
             num_tokens = 0
         end = self._connector_safe_prefix_end(req, local_end + num_tokens)
-        # Connector-served rows also skip the local target forward.
+        # A connector-served prefix starves a hidden-state drafter like local
+        # reuse does: leave the spec recompute tail to the forward pass.
+        # Startup allows a KV connector with speculative decoding only in
+        # speculative-prefill-only mode and for DSpark on a context_only server
+        # (py_executor.py). Of these, only DSpark sets a recompute tail
+        # (context_recompute_tail). KVCC can also require a local prompt suffix.
         limit = self.context_reuse_claim_limit(req)
         if limit is not None:
             end = min(end, max(limit, local_end))

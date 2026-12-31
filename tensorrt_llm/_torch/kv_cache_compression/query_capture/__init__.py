@@ -3,7 +3,7 @@
 
 """Policy interface for local attention query capture."""
 
+from .attention_sources import QueryPhase, QuerySource
 from .capture import QueryBatch, QueryCapture
-from .sources import QueryPhase, QuerySource
 
 __all__ = ["QueryBatch", "QueryCapture", "QueryPhase", "QuerySource"]

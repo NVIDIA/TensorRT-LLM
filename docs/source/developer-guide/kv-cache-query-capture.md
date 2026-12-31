@@ -110,7 +110,7 @@ Register cleanup on the stack. Call `record(tensor)` for packed Q or `record(Non
 For split tensors, pass `AttentionInputType.context_only` or `generation_only` as the second argument. Each starts at row zero.
 A model declaration covers all requested layers. Otherwise KVCC asks each layer for its own index.
 Return an empty mapping to decline capture. Only layers without a declaration use native adapters.
-For a new shared attention implementation, add its read point in `query_capture/sources.py`.
+For a new shared attention implementation, add its read point in `query_capture/attention_sources.py`.
 Use the original Q argument or output after RoPE. A fused path that keeps Q inside its kernel cannot supply it.
 
 KVCC preserves fusion settings and excludes hidden, absorbed and indexer queries. For packed NVFP4, count stored bytes

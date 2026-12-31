@@ -9,13 +9,13 @@ import triton.language as tl
 
 from tensorrt_llm.math_utils import ceil_div
 
-from ..sources import QueryKey
+from .attention_sources import QueryKey
 
 _BLOCK = 4096
 
 
 @triton.jit(do_not_specialize=["limit", "slot_rows", "ring", "span_count"])
-def _store_queries(
+def _store_query_rows_kernel(
     src,
     dst,
     indices,
@@ -55,8 +55,8 @@ def _store_queries(
     tl.store(out + write + col, value, mask=col < ROW_BYTES)
 
 
-class QueryBuffer:
-    """Views and launch geometry for one field in its producer's native format."""
+class QueryBufferView:
+    """View KVCC storage and launch row copies in the producer's native format."""
 
     def __init__(
         self,
@@ -85,7 +85,7 @@ class QueryBuffer:
         self._row_bytes = self._row_elements * self._element_bytes
         self._tiles_per_row = ceil_div(self._row_bytes, _BLOCK)
 
-    def accepts(self, query: torch.Tensor) -> bool:
+    def matches_layout(self, query: torch.Tensor) -> bool:
         """Allow token-major Q or the Q prefix of a pitched QKV projection."""
         rows = self.flat_rows
         if query.device != rows.device or query.ndim not in (2, 3):
@@ -97,7 +97,7 @@ class QueryBuffer:
             return strides[1] == 1 and query.size(1) >= self._row_elements
         return query.shape[1:] == rows.shape[1:] and strides[1:] == rows.stride()[1:]
 
-    def store(
+    def store_rows(
         self,
         query: torch.Tensor,
         indices: torch.Tensor,
@@ -108,7 +108,7 @@ class QueryBuffer:
         count = indices.size(0) if span_count is None else span_count
         grid_y = min(count, 65535)
         grid = (max_rows * self._tiles_per_row, grid_y, ceil_div(count, grid_y))
-        _store_queries[grid](
+        _store_query_rows_kernel[grid](
             query,
             self.rings,
             indices,

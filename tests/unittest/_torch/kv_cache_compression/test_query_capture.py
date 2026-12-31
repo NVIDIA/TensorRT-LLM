@@ -235,17 +235,18 @@ def test_failed_pipeline_binding_detaches_the_local_source(peer_failure, error, 
     assert cache.required_prompt_tail is None and not cache.kv_compression_manages_history
 
 
-def test_query_indices_land_before_eager_readers():
+@pytest.mark.parametrize("merge", [False, True])
+def test_query_indices_land_before_eager_readers(merge):
     site = device_copy.CopySite.KVCC_QUERY_INDICES
     plan = device_copy.CopyPlan(merge={site}, parallel_scatter=True)
     q = torch.arange(12, device="cuda", dtype=torch.float32).view(2, 6)
     request = _request(0, 2)
     capture = QueryCapture((1,), 1)
-    copier = device_copy.DeviceCopier(plan, q.device)
+    copier = device_copy.DeviceCopier(plan, q.device) if merge else None
     with (
         _bound(capture) as (_, engine, _),
         device_copy.active(copier),
-        patch.object(copier, "copy", wraps=copier.copy) as upload,
+        patch.object(device_copy, "copy", wraps=device_copy.copy) as upload,
     ):
         device_copy.begin()
         _write(capture, _dispatch(engine, context=[request]), q)
