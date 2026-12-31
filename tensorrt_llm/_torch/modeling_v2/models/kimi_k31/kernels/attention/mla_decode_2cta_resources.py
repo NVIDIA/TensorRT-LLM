@@ -58,6 +58,8 @@ from cutlass.experimental.task_scheduling.resources import (
     producer_work,
 )
 
+from tensorrt_llm._torch.attention.backends.prims_ts.device.task import TS_TREE_WALKING_TASK
+
 from .mla_decode_2cta_config import V_SMEM_K_BLOCK_TOKENS, V_TMA_LATENT_ELEMENTS, MlaDecodeConfig
 from .mla_decode_2cta_scheduler import (
     MLAStaticTileScheduler,
@@ -437,11 +439,66 @@ class MlaWorkQueue(WorkQueue):
             Boolean(True),
         )
 
+    @cute.jit
+    def _get_and_advance_work_tile_impl(self, stage_info: StageInfo):
+        """Return the next tile by static grid-stride.
+
+        The tree-walking work-tile loop carries this ``MlaTsWorkTileInfo`` as
+        the loop's next tile.
+        """
+        return self.next_static_work_tile(stage_info.work_tile)
+
     @consumer_work(returns=work_tile)
     @cute.jit
     def advance_tile(self, stage_info: StageInfo):
-        """Advance CLC through its response pipeline; static is task-owned."""
+        """Advance to the next tile; older tasks advance it themselves."""
+        if cutlass.const_expr(TS_TREE_WALKING_TASK):
+            return self._get_and_advance_work_tile_impl(stage_info)
         return stage_info.work_tile
+
+    if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def initial_work_tile_info(self):
+            """The tree-walking work-tile loop starts from the real first tile.
+
+            Older tasks computed the first tile themselves.
+            """
+            return self.initial_static_work_tile()
+
+    @cute.jit
+    def initial_static_work_tile(self):
+        """First tile of a static launch: this CTA's block, or grid-stride lane."""
+        if cutlass.const_expr(self.tile_sched_params.is_persistent):
+            return self._work_tile_from_linear_idx(cute.arch.block_idx()[0])
+        return self._work_tile_from_block_idx(cute.arch.block_idx())
+
+    @cute.jit
+    def next_static_work_tile(self, work_tile):
+        """Grid-stride to the next tile; a non-persistent launch has only one."""
+        if cutlass.const_expr(self.tile_sched_params.is_persistent):
+            return self._work_tile_from_linear_idx(
+                self.linear_idx_from_tile(work_tile.tile_idx) + cute.size(cute.arch.grid_dim())
+            )
+        return MlaTsWorkTileInfo(work_tile.tile_idx, Boolean(False))
+
+    @cute.jit
+    def k_tile_count_for_tile(self, tile_idx):
+        """Return the dynamic K-loop bound of the tree-walking ``Task``."""
+        return self._make_work_tile_info(tile_idx, Boolean(True)).k_tile_count
+
+    @cute.jit
+    def linear_idx_from_tile(self, tile_idx):
+        params = self.tile_sched_params
+        cluster_idx, s_idx, b_idx, split_kv_idx = tile_idx
+        return (
+            (split_kv_idx * params.problem_shape_b + b_idx) * params.problem_shape_s + s_idx
+        ) * params.cluster_shape_mnk[0] + cluster_idx
+
+    @cute.jit
+    def skip_work_tile_if(self, work_tile):
+        """Skip zero-K tiles while retaining WorkQueue bookkeeping."""
+        return work_tile.k_tile_count <= Int32(0)
 
 
 # =====================================================================
