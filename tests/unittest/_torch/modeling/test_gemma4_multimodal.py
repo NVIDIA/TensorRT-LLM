@@ -3349,8 +3349,8 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
         ([16384], None, True, True),  # Long context: use per-query bounds.
         ([46341], None, True, True),  # The dense mask would overflow int32.
         ([46341], None, False, False),  # Unsupported layer: keep the dense mask.
-        # Only the overflow rule selects bounds: the compact-mask rule sees 4096 tokens.
-        ([4096, 4096], [258048, 258048], True, True),
+        ([2048], [6143], True, False),  # One token below the cutoff.
+        ([2048], [6144], True, True),  # Cached tokens also enlarge the dense mask.
     ],
 )
 def test_gemma4_flashinfer_variable_window_selection(
@@ -3366,10 +3366,7 @@ def test_gemma4_flashinfer_variable_window_selection(
             attn=SimpleNamespace(supports_variable_window=lambda _: supported)
         ),
     )
-    model = SimpleNamespace(
-        model=SimpleNamespace(layers=[layer]),
-        _context_and_cached_lens=lambda m: Gemma4ForCausalLM._context_and_cached_lens(None, m),
-    )
+    model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
     metadata = mock.Mock(spec=FlashInferAttentionMetadata)
     metadata.is_cuda_graph = False
     metadata.num_contexts = len(context_lens)

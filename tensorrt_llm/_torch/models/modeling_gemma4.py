@@ -51,7 +51,6 @@ from ..attention.backends.interface import (
     RopeParams,
 )
 from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
-from ..attention.backends.utils import MAX_PACKED_MASK_ELEMENTS
 from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import AllReduce
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
@@ -83,9 +82,9 @@ from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..speculative.interface import SpecMetadata
 from ..utils import ActivationType, Fp4QuantizedTensor, is_torch_compiling
 from .modeling_gemma3 import (
-    _use_compact_image_mask_for_lengths,
     build_gemma_attention_mask,
     build_gemma_context_variable_window,
+    use_compact_image_mask,
 )
 from .modeling_speculative import (
     _SPECULATIVE_POSITION_HEADROOM,
@@ -113,6 +112,15 @@ if Version(transformers.__version__) < Version(_MIN_TRANSFORMERS_FOR_GEMMA4):
     )
 
 from transformers import Gemma4TextConfig  # noqa: E402
+
+
+def _get_context_and_cached_lens(attn_metadata: AttentionMetadata) -> Tuple[list[int], list[int]]:
+    """Return the new-token and cached-token counts of each context request."""
+    context_lens = attn_metadata.context_lens.tolist()
+    params = attn_metadata.kv_cache_params
+    if params is None or params.num_cached_tokens_per_seq is None:
+        return context_lens, [0] * len(context_lens)
+    return context_lens, list(params.num_cached_tokens_per_seq[: len(context_lens)])
 
 
 def _get_gemma4_per_layer_config(
@@ -1760,19 +1768,8 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         effective_sliding_window: Optional[int] = None,
     ) -> torch.Tensor:
         """Build a custom attention mask for context requests."""
-        num_contexts = attn_metadata.num_contexts
-        assert num_contexts > 0
-
-        context_lens = attn_metadata.context_lens.tolist()
-        if (
-            attn_metadata.kv_cache_params is not None
-            and attn_metadata.kv_cache_params.num_cached_tokens_per_seq is not None
-        ):
-            cached_token_lens = attn_metadata.kv_cache_params.num_cached_tokens_per_seq[
-                :num_contexts
-            ]
-        else:
-            cached_token_lens = [0] * num_contexts
+        assert attn_metadata.num_contexts > 0
+        context_lens, cached_token_lens = _get_context_and_cached_lens(attn_metadata)
 
         return build_gemma_attention_mask(
             mm_token_type_ids, context_lens, cached_token_lens, effective_sliding_window
@@ -1796,18 +1793,8 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         effective_sliding_window: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Build packed variable-window bounds for all context requests."""
-        num_contexts = attn_metadata.num_contexts
-        assert num_contexts > 0
-        context_lens = attn_metadata.context_lens.tolist()
-        if (
-            attn_metadata.kv_cache_params is not None
-            and attn_metadata.kv_cache_params.num_cached_tokens_per_seq is not None
-        ):
-            cached_token_lens = attn_metadata.kv_cache_params.num_cached_tokens_per_seq[
-                :num_contexts
-            ]
-        else:
-            cached_token_lens = [0] * num_contexts
+        assert attn_metadata.num_contexts > 0
+        context_lens, cached_token_lens = _get_context_and_cached_lens(attn_metadata)
 
         starts_list = []
         ends_list = []
@@ -1888,21 +1875,11 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             metadata=attn_metadata,
         )
 
-    def _context_and_cached_lens(self, attn_metadata: AttentionMetadata) -> Tuple[list, list]:
-        num_contexts = attn_metadata.num_contexts
-        context_lens = attn_metadata.context_lens[:num_contexts].tolist()
-        params = attn_metadata.kv_cache_params
-        if params is not None and params.num_cached_tokens_per_seq is not None:
-            cached_lens = list(params.num_cached_tokens_per_seq[:num_contexts])
-        else:
-            cached_lens = [0] * num_contexts
-        return context_lens, cached_lens
-
     def _use_variable_window_attention(self, attn_metadata: AttentionMetadata) -> bool:
         """Return True if sliding layers use per-query bounds instead of a dense mask.
 
-        A dense mask has sum(q * (p + q)) elements. Its memory grows with the
-        square of the context length. FlashInfer cannot index it past int32.
+        Bounds use memory that is linear in the number of context tokens. A
+        dense mask also grows with the number of cached tokens.
         """
         if attn_metadata.is_cuda_graph or is_torch_compiling():
             return False
@@ -1915,13 +1892,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
                 for layer in sliding_layers
             ):
                 return False
-            context_lens, cached_lens = self._context_and_cached_lens(attn_metadata)
-            # Use bounds when the dense mask is large. Require them when
-            # FlashInfer cannot index the dense mask.
-            mask_elements = sum(q * (p + q) for q, p in zip(context_lens, cached_lens, strict=True))
-            return mask_elements > MAX_PACKED_MASK_ELEMENTS or _use_compact_image_mask_for_lengths(
-                context_lens
-            )
+            return use_compact_image_mask(*_get_context_and_cached_lens(attn_metadata))
         return False
 
     @torch.inference_mode()

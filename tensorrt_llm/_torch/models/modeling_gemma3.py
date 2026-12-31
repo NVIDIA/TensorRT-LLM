@@ -138,12 +138,20 @@ def build_gemma_attention_mask(
 _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS = 8192
 
 
-def _use_compact_image_mask_for_lengths(context_lengths: list[int]) -> bool:
-    """Select compact masks using sum(length squared) / sum(length)."""
+def use_compact_image_mask(context_lengths: list[int],
+                           cached_lengths: list[int] | None = None) -> bool:
+    """Select compact masks using dense mask elements per context token.
+
+    A context with q new and p cached tokens has q * (p + q) mask elements.
+    """
+    if cached_lengths is None:
+        cached_lengths = [0] * len(context_lengths)
     total_tokens = sum(context_lengths)
-    return total_tokens > 0 and sum(
-        length * length for length in context_lengths
-    ) >= _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS * total_tokens
+    mask_elements = sum(
+        q * (p + q)
+        for q, p in zip(context_lengths, cached_lengths, strict=True))
+    return (total_tokens > 0 and mask_elements
+            >= _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS * total_tokens)
 
 
 def build_gemma_context_variable_window(
@@ -591,7 +599,7 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
             context_lens = self._get_image_context_lengths(attn_metadata)
             # Both global and sliding layers consume bounds; each backend must
             # support them under its current per-layer quantization settings.
-            if (_use_compact_image_mask_for_lengths(context_lens) and all(
+            if (use_compact_image_mask(context_lens) and all(
                     layer.self_attn.attn.supports_variable_window(attn_metadata)
                     for layer in self.model.layers)):
                 local_starts, ends = [], []
