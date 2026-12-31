@@ -268,6 +268,8 @@ class DecodedRow:
     time_breakdown: DecodedTimeBreakdown | None = None
     step_metrics: ProtoMessage | None = None
     error: ProtoMessage | None = None
+    handoff: pb.disagg_pb2.SignedHandoff | None = dataclasses.field(default=None, repr=False)
+    raw_handoff_bytes: bytes | None = dataclasses.field(default=None, repr=False)
 
     @property
     def is_first_row(self) -> bool:
@@ -315,7 +317,7 @@ class FrameDecoder:
 
     def decode(
         self,
-        frame: ProtoMessage | wire_codec.DecodedFrame,
+        frame: pb.output_pb2.Frame | wire_codec.DecodedFrame,
         *,
         active_handles: Collection[int] | None = None,
     ) -> list[DecodedRow]:
@@ -461,6 +463,8 @@ class FrameDecoder:
         step_metrics: ProtoMessage | None = None
         ctx_chunks: ProtoMessage | None = None
         error_info: ProtoMessage | None = synth_error
+        handoff: pb.disagg_pb2.SignedHandoff | None = None
+        raw_handoff_bytes: bytes | None = None
 
         try:
             extra = row.parsed_extra()
@@ -491,6 +495,19 @@ class FrameDecoder:
                 step_metrics = extra.step_metrics
             if extra.HasField("error"):
                 error_info = extra.error
+            if extra.HasField("handoff"):
+                handoff = extra.handoff
+                raw_handoff_bytes = extra.handoff.SerializeToString()
+
+        if finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE:
+            if handoff is None and row.seq == 0:
+                raise EngineProtocolError(
+                    f"CONTEXT_DONE row 0 missing handoff (seq={frame_seq}, handle={row.handle})"
+                )
+            if handoff is not None and not handoff.handoff_bytes:
+                raise EngineProtocolError(
+                    f"CONTEXT_DONE empty handoff_bytes (seq={frame_seq}, handle={row.handle})"
+                )
 
         is_seq_final = bool(row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
         is_request_done = bool(row_flags & wire_codec.ROW_FLAG_REQUEST_DONE)
@@ -539,6 +556,8 @@ class FrameDecoder:
             time_breakdown=time_breakdown_done,
             step_metrics=step_metrics,
             error=error_info,
+            handoff=handoff,
+            raw_handoff_bytes=raw_handoff_bytes,
         )
 
     def _apply_prompt_logprobs(
@@ -588,7 +607,7 @@ class FrameDecoder:
         return None
 
     def _apply_time_breakdown(
-        self, st: SequenceAssemblyState, tb: ProtoMessage
+        self, st: SequenceAssemblyState, tb: pb.output_pb2.TimeBreakdown
     ) -> DecodedTimeBreakdown | None:
         ref_kind = tb.WhichOneof("payload_ref")
         if ref_kind is not None:

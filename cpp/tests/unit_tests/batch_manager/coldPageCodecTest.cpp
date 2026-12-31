@@ -188,7 +188,14 @@ TEST(NativeColdPageCodecTest, UnownedLifecycleUsesLosslessFallback)
     EXPECT_EQ(codec.resolved.size(), 1U);
     EXPECT_EQ(codec.queryColdPageBytes(kv::LayerGroupId{0}), 777U);
     EXPECT_EQ(codec.queryColdPageBytes(kv::LayerGroupId{1}), 96U);
-    EXPECT_EQ(codec.queryPageIndexLocation(kv::LayerGroupId{1}), kv::PageIndexLocation::kHost);
+    EXPECT_EQ(codec.queryPageIndexLocation(kv::LayerGroupId{0}), kv::PageIndexLocation::kHost);
+
+    // The default codec selects the index location for the CPU-GPU link on this system.
+    auto const lossless = kv::createDefaultKvCacheColdPageCodec();
+    ASSERT_TRUE(lossless->configure(descs.data(), kv::PoolGroupIndex{2}));
+    auto const location = lossless->queryPageIndexLocation(kv::LayerGroupId{1});
+    ASSERT_NE(location, kv::PageIndexLocation::kBadLocation);
+    EXPECT_EQ(codec.queryPageIndexLocation(kv::LayerGroupId{1}), location);
 }
 
 TEST(NativeColdPageCodecTest, RejectsMixedMissingAndDuplicateLifecycleMappings)

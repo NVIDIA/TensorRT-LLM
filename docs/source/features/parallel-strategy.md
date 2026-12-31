@@ -101,8 +101,8 @@ front ends, run the same weights on each rank of the replica.
 The model must support encoder DP, `N` must divide `tensor_parallel_size`,
 and both pipeline and context parallel sizes must equal 1. Ray accepts
 `N = 1` and `N = tensor_parallel_size`. A worker that skips its encoder
-has no encoder items to distribute or share. If the model still builds and
-runs its encoder with `disable_mm_encoder: true`, the encoder uses `N`.
+has no encoder items to distribute or share. A worker with
+`disable_mm_encoder: true` rejects prefill requests with raw media.
 
 When replicas split a batch, each raw multimodal request needs item records
 with `output_embedding_lengths` for every input modality. The executor

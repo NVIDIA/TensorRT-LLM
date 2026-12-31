@@ -8,6 +8,7 @@ from functools import partial
 
 import grpc
 
+from tensorrt_llm.executor.utils import RequestError, is_request_rejection
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
@@ -163,7 +164,12 @@ async def encode(
             local_request.clear_mapping(task)
         if local_request.aborted or (reservation is not None and reservation.aborted):
             await context.abort(grpc.StatusCode.CANCELLED, "Encode aborted before submission")
-        handle = owner._llm.generate_async(inputs=inputs, sampling_params=sampling)
+        try:
+            handle = owner._llm.generate_async(inputs=inputs, sampling_params=sampling)
+        except RequestError as error:
+            if not is_request_rejection(error):
+                raise
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
         if metrics is not None:
             metrics.accepted()
         local_request.bind_engine(handle)

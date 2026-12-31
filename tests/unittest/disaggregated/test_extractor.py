@@ -340,6 +340,8 @@ def _make_fake_v2_manager(
     )
     return Mock(
         spec=KVCacheManagerV2,
+        dkv=None,
+        independent_draft_layer_ids=frozenset(),
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
@@ -350,6 +352,7 @@ def _make_fake_v2_manager(
         num_locality_domains=num_locality_domains,
         get_disagg_role_mapper_kinds=lambda: role_mapper_kinds,
         get_disagg_role_layouts=lambda: {},
+        get_disagg_draft_layout=lambda: None,
     )
 
 
@@ -1404,6 +1407,7 @@ def test_mixed_page_table_serialization():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 @pytest.mark.cuda
 def test_get_memory_pool_block_indices_vswa():
     """VSWA / multi-window dispatch boundary check.
@@ -1498,6 +1502,7 @@ def test_get_memory_pool_block_indices_vswa():
         manager.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.cuda
 def test_get_memory_pool_block_indices_with_offload_onboard():
     """Offload -> onboard -> transfer cycle.

@@ -25,9 +25,8 @@ hard-linked library is not updated by relinking the build output alone.
 Paths here are where things were when this was written; the code moves, and
 what it defines moves with it. Every path sits next to a symbol (a class,
 function, flag or test name): when the path is missing, `git grep -n` the
-symbol and use where it is now. `tree_map.md` in the run's workspace says where
-the backends, accuracy and perf tests and CI test lists are in the checkout
-under test. Where the tree disagrees with this skill, the tree wins.
+symbol in the checkout under test and use where it is now. Where the tree
+disagrees with this skill, the tree wins.
 
 ## Where a target sits
 
@@ -112,9 +111,9 @@ Climb only as far as the claim needs. Each rung says what it cannot see.
   and make a context call attend to KV it did not compute in this step.
 - The core configuration is CUDA graphs and the overlap scheduler at TP, TEP
   and ADP, with the KV and SSM caches in the checkpoint's own dtype; block reuse
-  and chunked prefill are off there. Prove every other feature once, as one
-  variant on core at the member the request validates fully (`spec/INTAKE.md`),
-  never two at once.
+  and chunked prefill are off there unless the task says otherwise. Use the
+  requested checks, not a cross-product of features and layouts. Variants
+  inherit their base unit's settings, including any earlier drafter.
 - **Only maintain a disaggregated pytest when `verification.disagg.<test>` states `pytest`.**
   With `deployment: {config, context, generation}` there the flow serves the deployment itself:
   a failing disagg gate is then about the target or its options, never about

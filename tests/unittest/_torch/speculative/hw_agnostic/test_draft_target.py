@@ -25,6 +25,7 @@ from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, DraftTargetDecodingConfig, KvCacheConfig
 
 
+@pytest.mark.post_merge
 @pytest.mark.high_cuda_memory
 def test_qwen3_draft_target():
     """Verify DraftTarget greedy parity in both eager and CUDA-graph modes on shared engines."""
@@ -113,6 +114,7 @@ def test_qwen3_draft_target():
             )
 
 
+@pytest.mark.post_merge
 @pytest.mark.high_cuda_memory
 def test_qwen3_draft_target_rejection():
     """DraftTarget one-model with rejection sampling on: the rejection path

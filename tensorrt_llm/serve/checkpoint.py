@@ -36,7 +36,7 @@ from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.rpc.rpc_common import RPCCancelled, RPCError
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.anthropic_adapter import anthropic_error_response
+from tensorrt_llm.serve.api.anthropic.adapter import anthropic_error_response
 from tensorrt_llm.serve.openai_protocol import ErrorResponse
 
 if TYPE_CHECKING:

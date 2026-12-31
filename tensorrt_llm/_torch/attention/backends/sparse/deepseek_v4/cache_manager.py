@@ -16,7 +16,7 @@
 from collections import defaultdict
 from dataclasses import replace
 from math import ceil, gcd
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, cast
 
 import torch
 
@@ -31,7 +31,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     get_scratch_entry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import scan_kv_buffer_for_invalid_values
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -47,7 +46,6 @@ from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig, KvCach
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import ceil_div
-from tensorrt_llm.runtime import ModelConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
     AttentionLayerConfig,
@@ -72,6 +70,9 @@ from .params import (
     compress_ratio_has_attention,
     is_overlap_compressor,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 COMPRESS_BLOCK_SCALE_ROLE = DataRole("deepseek_v4_compress_block_scale")
 _ATTENTION_TYPE_ROLES = frozenset(str(t.role) for t in DeepseekV4AttentionType)
@@ -320,6 +321,10 @@ def _get_index_mode(attn_type: DeepseekV4AttentionType) -> PageIndexMode:
 class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     _supports_reuse_match_backoff = False
     _supports_draft_reuse_match_backoff = False
+    # Offload resolves every verify token of a request in one selection, and the
+    # compressor writes each unit those tokens complete. MTP layers are sliding-window
+    # only, so draft steps read no offloaded history.
+    _sparse_offload_allows_speculation = True
 
     # This tensor is for compatibility with AttentionOp, it only contains swa attention.
     # kv_cache_pool_pointers contains one virtual attention-op pool per local
@@ -428,6 +433,17 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         # per-layer ratios are never modified, so a real layer with ratio==1
         # stays SWA-only.
         if self._max_draft_len > 0:
+            pretrained_config = kwargs.get("pretrained_config") or getattr(
+                kwargs.get("model_config"), "pretrained_config", None
+            )
+            base_layers = getattr(pretrained_config, "num_hidden_layers", num_layers)
+            if (
+                self._enable_kv_cache_offload
+                and DEEPSEEK_V4_SPARSE_RATIO in self._compress_ratios[base_layers:]
+            ):
+                raise ValueError(
+                    "DeepSeek-V4 KV cache offload requires MTP draft layers without ratio-4 compression"
+                )
             self._compress_ratios = self._compress_ratios + [self._compress_ratios[-1]] * (
                 self._max_draft_len - 1
             )
@@ -1193,12 +1209,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             if topk is None or topk <= 0:
                 raise ValueError("Sparse compressed KV requires a positive index_topk")
             # A selection names compressed rows of four original tokens each.
-            return sparse_cache_config(
-                num_selected_units=topk,
-                unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
-                tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
-            )
+            return self._sparse_offload_cache_config(config, unit_tokens=DEEPSEEK_V4_SPARSE_RATIO)
 
         def _add_layer(
             layer_idx: int,
@@ -1906,12 +1917,12 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     ) -> torch.Tensor:
         """Reserve this layer's pinned destinations on the compressor's stream.
 
-        Returns :meth:`prepare_sparse_write_indices`'s int32[B, F], in Batch and
+        Returns :meth:`prepare_sparse_write_indices`'s int32[B, F, U], in Batch and
         descriptor buffer order, under the same stream contract. The fused compressor
-        uses the data column as a one-row page table for both the data and the NVFP4
-        scales; that is sound because their arena geometry matches, which building the
-        sparse descriptors checks. Each buffer still uses its own arena base and byte
-        stride.
+        uses the entries of the data column as a page table of one-row pages for both
+        the data and the NVFP4 scales; that is sound because their arena geometry
+        matches, which building the sparse descriptors checks. Each buffer still uses
+        its own arena base and byte stride.
         """
         return self.prepare_sparse_write_indices(state, layer_idx)
 
@@ -1968,14 +1979,13 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         host_block_table[:num_seqs] = self._compute_shared_block_table(pool_id, scale, copy_idx)
 
     @staticmethod
-    def get_cache_size_per_token(model_config: ModelConfig, mapping: Mapping, **kwargs):
+    def get_cache_size_per_token(model_config: "ModelConfig", mapping: Mapping, **kwargs):
         config = model_config.pretrained_config
         head_dim = config.kv_lora_rank + config.qk_rope_head_dim
-        index_head_dim = model_config.sparse_attention_config.index_head_dim
+        sparse_config = cast(DeepSeekV4SparseAttentionConfig, model_config.sparse_attention_config)
+        index_head_dim = sparse_config.index_head_dim
         pp_layers = mapping.pp_layers(model_config.get_num_attention_layers())
-        compress_ratios = [
-            model_config.sparse_attention_config.compress_ratios[layer] for layer in pp_layers
-        ]
+        compress_ratios = [sparse_config.compress_ratios[layer] for layer in pp_layers]
         quant_config = model_config.quant_config
         has_nvfp4_compress = bool(
             quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache()
@@ -1984,13 +1994,13 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             quant_config is not None
             and (quant_config.quant_mode.has_fp8_kv_cache() or has_nvfp4_compress)
         )
-        indexer_k_dtype = model_config.sparse_attention_config.indexer_k_dtype
+        indexer_k_dtype = sparse_config.indexer_k_dtype
         kv_cache_config = kwargs.get("kv_cache_config")
         use_fp8_ds_mla = (
             kv_cache_config is not None
             and getattr(kv_cache_config, "dtype", "auto") == "fp8_ds_mla"
         )
-        offload = model_config.sparse_attention_config.enable_kv_cache_offload
+        offload = sparse_config.enable_kv_cache_offload
         non_sliding_attn_size_per_token = _estimate_non_sliding_attn_size_per_token(
             head_dim,
             index_head_dim,
@@ -2012,7 +2022,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             compress_ratios,
             has_fp8_kv_cache,
             kwargs["tokens_per_block"],
-            model_config.sparse_attention_config.window_size,
+            sparse_config.window_size,
             context=False,
             scratch=False,
             indexer_k_dtype=indexer_k_dtype,

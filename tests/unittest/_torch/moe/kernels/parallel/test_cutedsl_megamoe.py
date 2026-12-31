@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for CuTe DSL MegaMoE live rows, kernel keys and tail ordering.
+
+These checks do not verify generated kernel numerics or GPU synchronization.
+"""
+
+import ast
+from pathlib import Path
+
+import pytest
+
+from tensorrt_llm._torch.moe import live_rows
+
+pytestmark = pytest.mark.cpu_only
+
+ROOT = Path(__file__).resolve().parents[6]
+
+
+def test_kernel_rule_is_the_engine_rule():
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.live_rows import (
+        live_row_count_host,
+    )
+
+    for requests in (0, 1, 2, 3, 4, 8, 255, live_rows.MAX_REQUESTS):
+        for real in sorted({0, min(1, requests), requests // 2, max(requests - 1, 0), requests}):
+            word = live_rows.encode(real, requests)
+            for rows in (0, 1, 3, 8, 32, 96, 1024, 8192):
+                assert live_row_count_host(word, rows) == live_rows.live_row_count(word, rows), (
+                    word,
+                    rows,
+                )
+    # A word outside the rule (more real than requests) keeps every row, as the engine's does.
+    word = (4 << live_rows.REQUEST_BITS) | 6
+    assert live_row_count_host(word, 64) == live_rows.live_row_count(word, 64) == 64
+
+
+def _blackwell_kernel(**impl_changes):
+    pytest.importorskip("cutlass")
+    import cutlass
+    from cutlass.cute.nvgpu import OperandMajorMode
+
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.api import ImplDesc, ProblemDesc
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega.block_scaled_swap_ab_mega_moe_kernel import (  # noqa: E501
+        BlockScaledSwapAbMegaMoeKernel,
+    )
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat
+
+    shared = impl_changes.pop("shared", True)
+    problem = dict(
+        expert_count=16,
+        intermediate_gateup_size=512,
+        hidden_size=1024,
+        quant_kind="nvfp4",
+        a_major_mode=OperandMajorMode.K,
+        b_major_mode=OperandMajorMode.K,
+        combine_format=CombineFormat.parse("bf16"),
+        gate_up_clamp=None,
+        world_size=4,
+        topk=4,
+        topk_index_dtype=cutlass.Int64,
+        max_tokens_per_rank=128,
+        apply_topk_at_fc1=True,
+    )
+    if shared:
+        problem.update(shared_intermediate_size=1024, shared_gate_up_clamp=None)
+    impl = dict(
+        mma_tiler_mnk=(256, 128, 256),
+        cluster_shape_mn=(2, 1),
+        use_2cta_instrs=True,
+        schedule_policy=("grouped", 512),
+        token_padding_block=64,
+        sf_padding_block=128,
+        work_id_mode="atomic_counter",
+        fc2_use_bulk=False,
+        epi_flag_batches=(2, 4),
+        launch_cluster_count=64,
+        token_in_flag_batch=1,
+        token_back_mode="standalone_warps",
+        reduce_topk_in_kernel=False,
+    )
+    impl.update(impl_changes)
+    return BlockScaledSwapAbMegaMoeKernel(ProblemDesc(problem), ImplDesc(impl))
+
+
+def test_shared_live_rows_keys_the_kernel():
+    plain = _blackwell_kernel()
+    bounded = _blackwell_kernel(shared_live_rows=True)
+    assert "shared_live_rows" in type(plain).impl_desc_require()
+    assert not plain.shared_live_rows and bounded.shared_live_rows
+    assert bounded.name() == plain.name().replace(
+        plain._shared_name_suffix(), bounded._shared_name_suffix()
+    )
+    assert bounded._shared_name_suffix() == plain._shared_name_suffix() + "_live_v1"
+    assert bounded._shared_param_keys == plain._shared_param_keys + ("live_word",)
+    with pytest.raises(ValueError, match="shared_live_rows"):
+        _blackwell_kernel(shared=False, shared_live_rows=True)
+
+
+# Rubin tail synchronization
+
+
+_MEGA = ROOT / ("tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe/kernel_src/rubin/inference/mega")
+_GEN = _MEGA / "block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py"
+_EPI = _MEGA / "block_scaled_swap_ab_fc12_epilogue.py"
+
+
+def _method(path: Path, name: str) -> ast.FunctionDef:
+    class_name = "SwapABGatedActEpilogue" if path == _EPI else "BlockScaledSwapAbGenphaseMoeKernel"
+    cls = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    return next(
+        node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _calls(node: ast.AST, function: str) -> list[ast.Call]:
+    return [
+        child
+        for child in ast.walk(node)
+        if isinstance(child, ast.Call) and ast.unparse(child.func) == function
+    ]
+
+
+def test_role_join_precedes_tail_reset() -> None:
+    """Guard the tail ordering: all roles join before the last arriver resets the workspace."""
+    kernel = _method(_GEN, "_kernel")
+    tails = [
+        node
+        for node in kernel.body
+        if isinstance(node, ast.If) and _calls(node, "self.tail.reset_tail_space")
+    ]
+    assert len(tails) == 1
+    tail = tails[0]
+    assert ast.unparse(tail.test) == "warp_idx < len(self.epilogue_warp_ids)"
+    tail_index = kernel.body.index(tail)
+    joins = [
+        node
+        for node in kernel.body[:tail_index]
+        if isinstance(node, ast.Expr) and _calls(node, "cute.arch.sync_threads")
+    ]
+    # This join is outside every warp-role branch, including idle/gather/TMA roles.
+    assert len(joins) == 1
+    gathers = _calls(kernel, "self._mainloop.run_tma_gather_b1")
+    assert gathers and all(call.lineno < joins[0].lineno for call in gathers)
+    resets = _calls(tail, "self.tail.reset_tail_space")
+    assert resets and all(call.lineno > joins[0].lineno for call in resets)
+    # The tail helper clears both workspace spans.
+    helper = next(
+        node
+        for node in ast.walk(ast.parse((_MEGA / "genphase_tail.py").read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "reset_tail_space"
+    )
+    spans = {
+        ast.literal_eval(call.args[0]) for call in _calls(helper, "workspace.reset_tail_space")
+    }
+    assert spans == {"shared", "local"}

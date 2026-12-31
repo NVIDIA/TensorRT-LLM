@@ -1,3 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Unified multi-dimensional communicator mesh for visual generation models.
 
 VisualGenMapping subclasses DeviceMeshTopologyImpl and overrides build_mesh()
@@ -138,6 +152,9 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
     # across instances via the class object.
     seq_mesh: Optional[DeviceMesh] = None
 
+    # VisualGen prepares fused workspaces collectively before inference.
+    _supports_torch_dist_gemm_allreduce = True
+
     # Protect shutdown_pg from being called multiple times if multiple mappings
     # are used throughout the process
     _shutdown_pg_registered: bool = False
@@ -204,6 +221,10 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
 
         self.world_size = world_size
         self._rank = rank
+        # Linear/AllReduce consume the common Mapping interface. VisualGen does
+        # not currently implement attention data parallelism, so expose the
+        # expected capability flag explicitly.
+        self.enable_attention_dp = False
         self.cfg_size = cfg_size
         self.tp_size = tp_size
         self.ring_size = ring_size
@@ -599,11 +620,15 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
     # ------------------------------------------------------------------
     def to_llm_mapping(self) -> Mapping:
         """Return a ``Mapping`` whose TP group is backed by this mesh's TP dim."""
-        return Mapping(
+        mapping = Mapping(
             world_size=self.tp_size,
             rank=self.tp_rank,
             tp_size=self.tp_size,
         )
+        setattr(
+            mapping, "_supports_torch_dist_gemm_allreduce", self._supports_torch_dist_gemm_allreduce
+        )
+        return mapping
 
     def to_autotuner_mapping(self) -> Mapping:
         """Mapping that makes the autotuner treat all world ranks as one tuning

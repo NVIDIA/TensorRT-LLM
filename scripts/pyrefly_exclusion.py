@@ -21,8 +21,10 @@ import importlib.util
 import json
 import os
 import re
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     import tomllib
@@ -32,7 +34,7 @@ except ModuleNotFoundError:
 NAME_PATTERN = re.compile(r"`([^`]+)`|\"([^\"]+)\"")
 SYMBOL_PATTERN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\.\*)?")
 MODULE_OWNER_PATTERN = re.compile(
-    r"^(?:No attribute `[^`]+` in module|Could not import `[^`]+` from|Cannot find module) `([^`]+)`$"
+    r"^(?:(?:No attribute|Could not import) `([^`]+)` (?:in module|from)|Cannot find module) `([^`]+)`$"
 )
 MISSING_ATTRIBUTE_PATTERN = re.compile(
     r"^(?:Object of (?:class|type)|Class) `([^`]+)` has no (?:class )?attribute `([^`]+)`$"
@@ -68,6 +70,7 @@ TRITON_LAUNCH_KWARGS = frozenset(
         "enable_warp_specialization",
         "enable_fp_fusion",
         "launch_cooperative_grid",
+        "launch_pdl",
         "extern_libs",
         "warmup",
     }
@@ -353,8 +356,12 @@ def is_excluded_symbol(
 ) -> bool:
     description = str(error.get("concise_description") or error.get("description", ""))
     owner = MODULE_OWNER_PATTERN.fullmatch(description)
-    if owner and (owner[1] in modules or is_module_symbol(owner[1], modules)):
-        return True
+    if owner:
+        member, module = owner.groups()
+        if module in modules or is_module_symbol(module, modules):
+            return True
+        if member and matches_symbol(f"{module}.{member}", patterns):
+            return True
 
     def matches_reference(name: str) -> bool:
         return matches_symbol_reference(name, patterns) or (
@@ -366,10 +373,6 @@ def is_excluded_symbol(
     for first, second in NAME_PATTERN.findall(description):
         name = first or second
         if matches_reference(name):
-            return True
-        if error.get("name") == "missing-import" and any(
-            pattern.startswith(f"{name}.") for pattern in patterns
-        ):
             return True
         if error.get("name") not in (
             "missing-import",
@@ -391,19 +394,78 @@ def is_excluded_symbol(
     return False
 
 
-def load_triton_launch_kwargs(source_path: Path) -> set[tuple[int, str]]:
-    """Collect (line, kwarg) pairs for Triton launch kwargs in subscript kernel calls."""
+TRITON_JIT = {"triton.jit", "triton.runtime.jit.jit", "triton.experimental.gluon.jit"}
+CUTE_JIT = {"cutlass.cute.kernel", "cutlass.cute.jit"}
+
+
+class KernelSource(NamedTuple):
+    grid_keywords: set[tuple[int, int]]
+    triton_kernels: set[str]
+    jit_lines: set[int]
+
+
+def load_kernel_source(source_path: Path) -> KernelSource:
+    """Index Triton launch options and the bodies of Triton and CuTe specializations."""
+    sites = KernelSource(set(), set(), set())
     try:
         tree = ast.parse(source_path.read_text())
     except (OSError, SyntaxError, UnicodeError):
-        return set()
-    return {
-        (kw.lineno, kw.arg)
+        return sites
+    imports = ImportScope(tree)
+    # Some modules guard the CuTe import or unpack it from a shared kernel namespace.
+    imports_cute = any(
+        isinstance(node, ast.Import)
+        and any(alias.name == "cutlass.cute" and alias.asname == "cute" for alias in node.names)
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
-        for kw in node.keywords
-        if kw.arg in TRITON_LAUNCH_KWARGS
+    )
+
+    def qualified_name(fn: ast.expr) -> str | None:
+        root, dot, name = ast.unparse(fn).partition(".")
+        module = imports.resolve(root, fn.lineno)
+        if module is None and root == "cute" and imports_cute:
+            module = "cutlass.cute"
+        return module + dot + name if module else None
+
+    # A local decorator factory can retry triton.jit with different options.
+    def is_triton_factory(node: ast.FunctionDef) -> bool:
+        returns = [item.value for item in ast.walk(node) if isinstance(item, ast.Return)]
+        return bool(returns) and all(
+            isinstance(value, ast.Call) and qualified_name(value.func) in TRITON_JIT
+            for value in returns
+        )
+
+    factories = {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and not node.decorator_list and is_triton_factory(node)
     }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+            sites.grid_keywords.update(
+                (kw.lineno, kw.col_offset + 1)
+                for kw in node.keywords
+                if kw.arg is None or kw.arg in TRITON_LAUNCH_KWARGS
+            )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            lines = range(node.body[0].lineno, (node.end_lineno or node.lineno) + 1)
+            # A nested Python helper has its own scope, even inside a JIT body.
+            sites.jit_lines.difference_update(lines)
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for decorator in node.decorator_list:
+                fn = decorator.func if isinstance(decorator, ast.Call) else decorator
+                name = qualified_name(fn)
+                if name in TRITON_JIT or (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(fn, ast.Name)
+                    and fn.id in factories
+                ):
+                    sites.triton_kernels.add(node.name)
+                elif name not in CUTE_JIT:
+                    continue
+                sites.jit_lines.update(lines)
+                break
+    return sites
 
 
 def _union_members(receiver: ast.expr) -> list[str]:
@@ -446,33 +508,40 @@ def exclude_uninformative_missing_attribute(
     return matched_concrete
 
 
-def exclude_triton_launch_kwargs(
+def exclude_kernel_diagnostic(
     error: dict[str, Any],
     project_root: Path,
-    sites_by_path: dict[str, set[tuple[int, str]]],
+    source_info: Callable[[Path], KernelSource],
 ) -> bool:
-    """Suppress unexpected-keyword for Triton launch kwargs in subscript kernel calls."""
-    if error.get("name") != "unexpected-keyword":
+    """Handle constexpr guards in JIT bodies and launch options at Triton grid calls."""
+    if error.get("name") not in ("unbound-name", "unexpected-keyword"):
         return False
-    description = str(error.get("concise_description") or error.get("description", ""))
-    match = UNEXPECTED_KEYWORD_PATTERN.fullmatch(description)
     line = error.get("line")
     path = str(error.get("path", ""))
-    if (
-        match is None
-        or match.group(1) not in TRITON_LAUNCH_KWARGS
-        or not isinstance(line, int)
-        or not path
-    ):
+    if not isinstance(line, int) or not path:
         return False
-    if path not in sites_by_path:
-        source_path = relative_source_path(path, project_root)
-        sites_by_path[path] = (
-            load_triton_launch_kwargs(project_root / source_path)
-            if source_path is not None
-            else set()
-        )
-    return (line, match.group(1)) in sites_by_path[path]
+    relative = relative_source_path(path, project_root)
+    if relative is None:
+        return False
+    source_path = project_root / relative
+    if error["name"] == "unbound-name":
+        return line in source_info(source_path).jit_lines
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = UNEXPECTED_KEYWORD_PATTERN.fullmatch(description)
+    if match is None or match.group(1) not in TRITON_LAUNCH_KWARGS:
+        return False
+    if (line, error.get("column")) not in source_info(source_path).grid_keywords:
+        return False
+    parts = match.group(2).split(".")
+    if not all(part.isidentifier() for part in parts):
+        return False
+    # Pyrefly reports the defining module for an imported kernel, even when it was aliased.
+    definition = source_path
+    if len(parts) > 1:
+        module = project_root.joinpath(*parts[:-1])
+        package_init = module / "__init__.py"
+        definition = package_init if package_init.is_file() else module.with_suffix(".py")
+    return parts[-1] in source_info(definition).triton_kernels
 
 
 def filter_report(
@@ -494,7 +563,7 @@ def filter_report(
         symbols, modules = load_exclusions(config_path)
         excluded_paths = load_excluded_paths(config_path)
         scopes_by_path: dict[str, ImportScope | None] = {}
-        triton_sites_by_path: dict[str, set[tuple[int, str]]] = {}
+        kernel_source = cache(load_kernel_source)
         missing_dependencies = (
             uninstalled_dependencies(project_root) if ignore_uninstalled_dependencies else set()
         )
@@ -509,7 +578,7 @@ def filter_report(
             if (
                 excluded_path
                 or exclude_uninformative_missing_attribute(error, symbols, modules)
-                or exclude_triton_launch_kwargs(error, project_root, triton_sites_by_path)
+                or exclude_kernel_diagnostic(error, project_root, kernel_source)
                 or is_excluded_symbol(error, symbols, project_root, scopes_by_path, modules)
                 or is_uninstalled_dependency(error, missing_dependencies, project_root)
             ):

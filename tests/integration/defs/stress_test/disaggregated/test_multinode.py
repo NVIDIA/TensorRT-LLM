@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
-from defs.conftest import skip_no_sm100f, skip_pre_blackwell, skip_x86
+from defs.conftest import get_sm_version, skip_x86
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
     check_peer,
@@ -58,7 +58,13 @@ __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
 
 pytestmark = [
     skip_x86,
-    skip_pre_blackwell,
+    pytest.mark.skipif(
+        get_sm_version() not in (103, 107),
+        reason="Requires SM103 (GB300) or SM107 (VR200)",
+    ),
+    pytest.mark.skip_less_device(4),
+    pytest.mark.skip_less_device_memory(180000),
+    pytest.mark.timeout(13200),
     pytest.mark.threadleak(enabled=False),
 ]
 
@@ -246,8 +252,8 @@ def _worker_env(config: _StressConfig) -> dict[str, str]:
     return env
 
 
-def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> None:
-    """Require a complete export and enforce cancellation and success minima."""
+def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> int:
+    """Validate the complete export and return the client-side success count."""
     min_cancelled_requests = workload.min_cancelled_requests or 0
     min_successful_requests = workload.min_successful_requests
     total = 0
@@ -283,6 +289,7 @@ def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> None:
         f"aiperf recorded {successful} successful requests; "
         f"at least {min_successful_requests} were required."
     )
+    return successful
 
 
 def _print_process_logs(directory: Path, rank: int) -> None:
@@ -635,6 +642,49 @@ def disagg_cluster(
                     _print_process_logs(work_dir, rank)
 
 
+def _generation_counters(url: str) -> tuple[int, int]:
+    from urllib.request import urlopen
+
+    from prometheus_client.parser import text_string_to_metric_families
+
+    with urlopen(url, timeout=5) as response:
+        metrics = response.read().decode()
+    # Successes are split by finish reason. Bytes cover the reporting generation rank.
+    requests = "trtllm_request_success_total"
+    received = "trtllm_kv_cache_transfer_bytes_total"
+    totals = {}
+    for family in text_string_to_metric_families(metrics):
+        for sample in family.samples:
+            if sample.name in (requests, received):
+                assert math.isfinite(sample.value) and sample.value >= 0, sample
+                totals[sample.name] = totals.get(sample.name, 0) + int(sample.value)
+    assert requests in totals, f"Missing {requests} at {url}"
+    # The collector creates the labeled byte counter on the first nonzero transfer.
+    return totals[requests], totals.get(received, 0)
+
+
+def _check_kv_progress(samples: list[tuple[int, int]], successful: int, requested: int) -> None:
+    # Use completed requests as the clock to exclude startup and export idle time.
+    from itertools import pairwise
+
+    windows = 0
+    for (prev_count, prev_bytes), (completed, received) in pairwise(samples):
+        assert completed >= prev_count and received >= prev_bytes, (
+            f"Generation counters decreased: {(prev_count, prev_bytes)} -> {(completed, received)}"
+        )
+        if completed > prev_count:
+            assert received > prev_bytes, (
+                f"No KV bytes received across requests {prev_count}..{completed}"
+            )
+            windows += 1
+    assert windows >= 2, "Insufficient KV transfer samples during load"
+    covered = samples[-1][0] - samples[0][0]
+    # Generation may finish before the worker sees a client cancellation.
+    assert successful <= covered <= requested, (
+        f"Generation metrics covered {covered} requests, expected {successful}..{requested}"
+    )
+
+
 def _run_stress_test(cluster: _Cluster) -> None:
     """Drive the configured stress load and post-stress server accuracy checks."""
     budget = cluster.budget
@@ -680,15 +730,34 @@ def _run_stress_test(cluster: _Cluster) -> None:
         artifact_dir=str(artifacts),
     )
     cmd.extend(workload.extra_args)
+    samples = []
+    metrics_url = f"http://{cluster.hosts[1]}:{GEN_PORT}/prometheus/metrics"
+    progress = cluster.artifacts / "kv_transfer.jsonl"
+    next_sample = 0.0
+
+    def check_load(*, force: bool = False) -> None:
+        nonlocal next_sample
+        cluster.check()
+        if force or time.monotonic() >= next_sample:
+            completed, received = _generation_counters(metrics_url)
+            record = dict(timestamp=time.time(), completed=completed, received_bytes=received)
+            with progress.open("a" if samples else "w") as stream:
+                stream.write(json.dumps(record) + "\n")
+            samples.append((completed, received))
+            next_sample = time.monotonic() + 10
+
+    check_load()
     assert run_aiperf_process(
-        cmd, time.time(), budget.timeout("stress"), server, health_check=cluster.check
+        cmd, time.time(), budget.timeout("stress"), server, health_check=check_load
     )
+    check_load(force=True)
     enforce_aiperf_error_rate(
         str(artifacts),
         max_error_rate=workload.max_error_rate,
         expected_records=workload.request_count,
     )
-    _check_aiperf_request_counts(artifacts, workload)
+    successful = _check_aiperf_request_counts(artifacts, workload)
+    _check_kv_progress(samples, successful, workload.request_count)
     cluster.check()
     cluster.check_logs()
     _check_accuracy(cluster, server.url)
@@ -706,37 +775,30 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
 
 
-@pytest.mark.timeout(12000)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(140000)
 def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Gate cross-node KV-transfer stability under 8k/1k load and post-stress accuracy."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(12000)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(140000)
 def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Stress GLM-5.3-Flash context and generation workers on separate nodes."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(21600)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(180000)
+def test_mistral_large4_1p1d_tep4(disagg_cluster: _Cluster) -> None:
+    """Stress Mistral Large 4 sparse prefill and cross-node NIXL transfers before GSM8K."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
 def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
     """Stress attention-TP Muse workers with V2 KV transfer and post-load GSM8K."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(12000)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(180000)
-@skip_no_sm100f
 def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """QA stress coverage for the built-in MiniMax M3.1 Flash MSA path."""
     _run_stress_test(disagg_cluster)

@@ -9,7 +9,7 @@ Python and C++ codebase with a PyTorch execution path.
 
 **CRITICAL (YOU MUST):**
 - Read and follow `CODING_GUIDELINES.md` for ALL code changes (C++ and Python)
-- NVIDIA copyright header on ALL new files (update year on modified files)
+- Follow the [NVIDIA copyright guidelines](CODING_GUIDELINES.md#nvidia-copyright) for new and modified files, including files created by moving, copying, or extracting existing code.
 - `git commit -s` (DCO sign-off required). Never attribute AI tools in sign-off line. Always rely on `git` to do the sign off instead of directly adding sign off in commit message.
 - Do not add co-authors to the git commit message unless explicitly instructed to do so by the user.
 - `pre-commit` hooks run on commit — if files are modified by hooks, re-stage and commit again
@@ -63,7 +63,7 @@ Python and C++ codebase with a PyTorch execution path.
 | Task | Command |
 |------|---------|
 | Unit tests | `pytest tests/unittest/` |
-| C++ component tests | `cmake --build cpp/build_RelWithDebInfo --target common-tests` (also `runtime-tests`, `executor-tests`, `batch-manager-tests`, `kernel-tests`) |
+| C++ component tests | `cmake --build cpp/build_RelWithDebInfo --target common-tests` (also `runtime-tests`, `executor-tests`, `batch-manager-tests`, `kernel-tests`, `thop-tests`) |
 | C++ test scheduling | `ctest --test-dir cpp/build_RelWithDebInfo -L common --output-on-failure` (build the selected tests first) |
 | Specific test | `pytest tests/unittest/llmapi/test_llm_args.py` |
 | Pattern match | `pytest tests/unittest -k "test_llm_args"` |
@@ -149,7 +149,7 @@ Encoder and LLM forward Params are execution views.
 | **Attention backends** | `TorchLlmArgs.attn_backend` selects kernel: `TRTLLM` (default), `FlashInfer`, `FlashAttention` |
 | **Distributed execution** | Tensor/pipeline parallelism via `Mapping` class, multiple backends (MPI, Ray, RPC) |
 | **Auto-discovery** | Models self-register via `automodel.py`, resolved by HF config `architectures` field |
-| **Per-step device copies** | New per-step H2D/D2D copies in runtime code go through `_torch/pyexecutor/device_copy.py` with a named `CopySite`; a model opts in by declaring a `CopyPlan` (`copy_plan`). The step-input pack (`step_inputs.py`, `h2d_cache.py`, `tensorrt_llm/_device_copy.py`, `RuntimeHooks.pack_*` / `skip_unchanged_h2d`) is legacy: keep its users working, add no new ones. See [the copy plan guide](docs/source/developer-guide/device-copy-plan.md) |
+| **Per-step device copies** | New per-step H2D/D2D copies in runtime code go through `_torch/pyexecutor/device_copy.py` with a named `CopySite`. A model opts in to merging copies by declaring a `CopyPlan` (`copy_plan`). Keep existing users of the legacy step-input pack (`step_inputs.py`, `h2d_cache.py`, `RuntimeHooks.pack_*` / `skip_unchanged_h2d`) working and add no new ones. See [the copy plan guide](docs/source/developer-guide/device-copy-plan.md) |
 
 ## VisualGen
 
@@ -173,10 +173,15 @@ Key files:
 - **Pre-commit modifies files in-place** — if hooks fail, files are already modified. Re-stage (`git add`) and commit again.
 - **Protected APIs exist** — changes to LLM API signatures will fail `tests/unittest/api_stability` tests. Get code owner review.
 - **Test hardware and model weights** — set `LLM_MODELS_ROOT` for tests that use model weights. Unit tests can also require GPUs; only `cpu_only`-marked unit tests run in the CPU-only stages.
-- **Copyright year** — update to current year when modifying existing files; add full header to new files.
+- **Copyright notices** — preserve applicable source notices and license headers when moving, copying, or extracting code. Follow the [NVIDIA copyright guidelines](CODING_GUIDELINES.md#nvidia-copyright) when updating the ending year.
 - **Avoid broad exception handling** — catch specific exceptions, not bare `except:` (see `CODING_GUIDELINES.md`).
 - **One concern per PR** — avoid scope creep. If a PR touches unrelated areas, split it.
-- **Replacing a shared runtime mechanism** — add the new one beside the old, opt-in and off by default, so code on the old one keeps its behavior and performance; move models in follow-up PRs and delete the old mechanism last. Do not delete or change the old API in the PR that introduces the new one.
+- **Replacing a shared runtime mechanism** — Add the new mechanism alongside the old one.
+  Keep the new mechanism opt-in and disabled by default.
+  Preserve the behavior and performance of the old mechanism.
+  Migrate models in follow-up PRs. Remove the old mechanism last.
+  Keep the old API unchanged in the PR that introduces its replacement, with one exception.
+  That PR may remove an internal API if it migrates all in-tree users and preserves public API compatibility.
 - **User-facing configuration classes** - when editing or defining any user-facing configuration classes (particularly `BaseLlmArgs` or any class used in its fields), you **MUST** follow the Pydantic guidelines in `CODING_GUIDELINES.md`.
 
 ## Development Workflow

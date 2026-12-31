@@ -15,7 +15,7 @@
 
 import sys
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +43,7 @@ from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     ContextChunkingPolicy,
     ExecutorMemoryType,
+    MTPDecodingConfig,
     MultimodalConfig,
     SleepConfig,
     TorchLlmArgs,
@@ -336,6 +337,7 @@ def _run_create_py_executor(
     ctx_chunk_configs: list | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
+    call_log: list[str] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
 
@@ -357,6 +359,8 @@ def _run_create_py_executor(
         ctx_chunk_configs: Optional list that receives the executor chunk config.
         kv_cache_creator_cls: Mock cache creator, including optional capacity estimation.
         is_mla_model: Whether the model uses MLA.
+        call_log: Optional list that receives the calls of
+            ``start_sampling_module_build`` and ``ModelEngine``, in order.
 
     Returns:
         Tuple of (kv_cache_reuse_flag, runtime_cache_reuse_flag,
@@ -377,10 +381,19 @@ def _run_create_py_executor(
         is_last_pp_rank=lambda: True,
     )
 
+    def _record(call: str) -> None:
+        if call_log is not None:
+            call_log.append(call)
+
     monkeypatch.setattr(
         py_executor_creator,
         "_load_config_and_create_checkpoint_loader",
         lambda llm_args, checkpoint_dir: (llm_args, None, True),
+    )
+    monkeypatch.setattr(
+        py_executor_creator,
+        "start_sampling_module_build",
+        lambda: _record("start_sampling_module_build"),
     )
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda _: fake_mapping)
     monkeypatch.setattr(
@@ -414,6 +427,7 @@ def _run_create_py_executor(
     )
 
     def _create_model_engine(**kwargs):
+        _record("ModelEngine")
         return _DummyModelEngine(
             attn_runtime_features=kwargs["attn_runtime_features"],
             kv_cache_quant_algo=kv_cache_quant_algo,
@@ -511,6 +525,56 @@ def test_encoder_reuse_override_syncs_config_and_runtime(
     assert llm_args.kv_cache_config.enable_block_reuse is expected_reuse
     assert manager_reuse is expected_reuse
     assert runtime_reuse is expected_reuse
+
+
+def test_sampling_module_build_starts_before_the_model_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A generation model starts the sampling module build before its model engine."""
+    calls: list[str] = []
+    _run_create_py_executor(
+        monkeypatch,
+        sm_version=90,
+        kv_cache_quant_algo=QuantAlgo.NO_QUANT,
+        is_mla_model=False,
+        call_log=calls,
+    )
+
+    assert calls == ["start_sampling_module_build", "ModelEngine"]
+
+
+def test_non_generation_model_starts_no_sampling_module_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model that does not generate gets its encoder executor without a sampling module build."""
+    calls: list[str] = []
+    encoder_executor = object()
+    monkeypatch.setattr(
+        py_executor_creator,
+        "_load_config_and_create_checkpoint_loader",
+        lambda llm_args, checkpoint_dir: (llm_args, None, False),
+    )
+    monkeypatch.setattr(
+        py_executor_creator,
+        "start_sampling_module_build",
+        lambda: calls.append("start_sampling_module_build"),
+    )
+    monkeypatch.setattr(
+        py_executor_creator,
+        "_create_scheduled_encoder_executor",
+        lambda *args, **kwargs: encoder_executor,
+    )
+
+    executor = py_executor_creator._create_py_executor(
+        llm_args=_make_llm_args(),
+        _startup_timer=py_executor_creator._StartupTimer("executor_creation"),
+        model_engine_slot=[None],
+        startup_cleanup=ExitStack(),
+        creation_metrics={},
+    )
+
+    assert executor is encoder_executor
+    assert calls == []
 
 
 def test_move_model_engine_metrics_moves_and_clears() -> None:
@@ -713,6 +777,7 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         "_load_config_and_create_checkpoint_loader",
         lambda args, checkpoint_dir: (args, None, True),
     )
+    monkeypatch.setattr(py_executor_creator, "start_sampling_module_build", lambda: None)
     monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda mapping: mapping)
     monkeypatch.setattr(py_executor_creator.Distributed, "get", lambda mapping: SimpleNamespace())
     monkeypatch.setattr(py_executor_creator, "ModelEngine", create_model_engine)
@@ -1129,11 +1194,11 @@ def test_mla_sm121_fallback_preserves_cache_reuse_and_disables_chunked_prefill(
 
 
 @pytest.mark.parametrize(
-    "estimate, reuse_in_place",
-    [(False, False), (True, False), (True, True)],
-    ids=["direct", "estimated_rebuild", "estimated_in_place"],
+    "estimate, reuse_in_place, expand_ok",
+    [(False, False, True), (True, False, True), (True, True, True), (True, True, False)],
+    ids=["direct", "estimated_rebuild", "estimated_in_place", "estimated_in_place_declined"],
 )
-def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
+def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place, expand_ok):
     """Verify real creator timing across direct, rebuild, and in-place expansion allocation."""
     from tensorrt_llm._startup import _StartupTimer
 
@@ -1167,7 +1232,7 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
 
         def expand_managers(self, resources, final_max_seq_len):
             events.append(("expand", final_max_seq_len))
-            return True
+            return expand_ok
 
         def teardown_managers(self, resources):
             events.append(("teardown", None))
@@ -1196,11 +1261,14 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
         }
     ]
     if estimate and reuse_in_place:
-        assert events == [
+        expected_events = [
             ("allocate", True),
             ("profile", "memory_profiling", True),
             ("expand", 128),
         ]
+        if not expand_ok:
+            expected_events.extend([("teardown", None), ("allocate", False)])
+        assert events == expected_events
         assert allocation_phases == [
             "profiling_kv_cache_allocation",
             "profiling_executor_creation",
@@ -1231,35 +1299,44 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place):
     assert timers[0].depth == 0
 
 
-@pytest.mark.parametrize("decode_only", [False, True], ids=["default", "decode_only"])
-def test_decode_only_worker_skips_kv_cache_estimation(monkeypatch, decode_only):
-    """A decode-only worker cannot run the dummy-prompt profiling forward."""
-    skip_est_args = []
+@pytest.mark.parametrize(
+    ("offload", "mtp", "explicit_skip", "expected_skip", "expected_decode_profile"),
+    [
+        (False, False, False, False, False),
+        (False, True, False, False, False),
+        (True, False, False, True, False),
+        (True, True, False, False, True),
+        (True, True, True, True, False),
+    ],
+)
+def test_decode_only_kv_cache_estimation(
+    monkeypatch, offload, mtp, explicit_skip, expected_skip, expected_decode_profile
+):
+    llm_args = _make_llm_args()
+    if mtp:
+        llm_args.speculative_config = MTPDecodingConfig(max_draft_len=3)
+    monkeypatch.setattr(sys.modules[__name__], "_make_llm_args", lambda: llm_args)
+    monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", str(int(explicit_skip)))
+    monkeypatch.setattr(py_executor_creator, "is_decode_only", lambda config: offload)
+    modes = []
 
     class RecordingCacheCreator(_DummyKvCacheCreator):
-        """Record whether estimation was disabled at construction."""
-
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            skip_est_args.append(kwargs["skip_est"])
+            modes.append((kwargs["skip_est"], kwargs["profile_sparse_decode"]))
 
-    monkeypatch.delenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", raising=False)
-    monkeypatch.setattr(py_executor_creator, "is_decode_only", lambda config: decode_only)
     _run_create_py_executor(
         monkeypatch,
         sm_version=100,
         kv_cache_quant_algo=QuantAlgo.NO_QUANT,
         kv_cache_creator_cls=RecordingCacheCreator,
-        # A decode-only worker is a disaggregated generation server; creation refuses
-        # one without a cache transceiver.
         cache_transceiver_config=(
             CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-            if decode_only
+            if offload
             else None
         ),
     )
-
-    assert skip_est_args == [decode_only]
+    assert modes == [(expected_skip, expected_decode_profile)]
 
 
 @pytest.mark.parametrize("failure_stage", ["profiling", "allocation", "rebind", "expand_preserved"])

@@ -197,6 +197,10 @@ class _Plan:
 class _Ctx:
     """Trace-time bundle of the kernel's views, scalars and register buffers."""
 
+    pos_in_block: Int32
+    positions_out: Int32
+    position_stride: Int32
+
 
 class VaeNormKernel:
     def __init__(self, variant: Variant, has_sum: bool) -> None:

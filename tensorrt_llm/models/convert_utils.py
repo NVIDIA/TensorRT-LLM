@@ -292,15 +292,12 @@ def has_safetensors(model_dir: str):
 
 
 @torch.no_grad()
-def apply_smoothing(
-        scales: torch.Tensor,
-        gemm_weights: Union[torch.Tensor, List[torch.Tensor]],
-        layernorm_weights: Optional[Union[torch.Tensor,
-                                          List[torch.Tensor]]] = None,
-        layernorm_bias: Optional[Union[torch.Tensor,
-                                       List[torch.Tensor]]] = None,
-        dtype: torch.dtype = torch.float32,
-        layernorm_1p: bool = False):
+def apply_smoothing(scales: torch.Tensor,
+                    gemm_weights: Union[torch.Tensor, List[torch.Tensor]],
+                    layernorm_weights: Optional[torch.Tensor] = None,
+                    layernorm_bias: Optional[torch.Tensor] = None,
+                    dtype: torch.dtype = torch.float32,
+                    layernorm_1p: bool = False):
     if not isinstance(gemm_weights, list):
         gemm_weights = [gemm_weights]
 
@@ -417,9 +414,10 @@ def generate_int8(
     """
 
     # compute weight scaling factors for fp->int8 and int8->fp
+    scale_w_q = scale_w_k = scale_w_v = None
     if is_qkv and not multi_query_mode:
         scale_w_orig_quant_t = 127. / act_range["w"].reshape(3, -1).max(
-            dim=-1, keepdims=True)[0]
+            dim=-1, keepdim=True)[0]
         scale_w_orig_quant_c = 127. / act_range["w"].reshape(3, -1)
     elif is_qkv and multi_query_mode:
         hidden_dim = weights.shape[0]
@@ -497,60 +495,3 @@ def generate_int8(
         "scale_y_accum_quant.col": scale_y_accum_quant_c.to(torch.float32),
         "scale_y_quant_orig": scale_y_quant_orig_t.to(torch.float32),
     }
-
-
-def get_tllm_linear_weight(weight,
-                           prefix,
-                           bias=None,
-                           use_weight_only=False,
-                           plugin_weight_only_quant_type=torch.int8,
-                           dtype='float32',
-                           use_gemm_woq_plugin=False,
-                           use_fp8_rowwise=False,
-                           weight_scale=None,
-                           clamp_value=[-1200.0, 1200],
-                           tp_rank=0,
-                           postfix='weight',
-                           quant_scale_name=None):
-    results = {}
-    if use_weight_only:
-        if weight_scale:
-            logger.error(
-                "Weight only doesn't support loading scales from the weights.")
-        if weight.dim() > 2:
-            v = weight.transpose(1, 2).contiguous()
-        else:
-            v = weight.t().contiguous()
-        processed_torch_weights, torch_weight_scales = \
-            torch.ops.trtllm.symmetric_quantize_last_axis_of_batched_matrix(
-                v.cpu(), plugin_weight_only_quant_type)
-        if not use_gemm_woq_plugin:
-            results[prefix + postfix] = v.to(dtype)
-        else:
-            results[prefix + postfix] = processed_torch_weights
-        if quant_scale_name is not None:
-            results[quant_scale_name] = torch_weight_scales
-        else:
-            results[prefix + 'per_channel_scale'] = torch_weight_scales
-    elif use_fp8_rowwise:
-        if weight_scale is not None:
-            assert weight.dtype == torch.float8_e4m3fn, "weight data type must be torch.float8_e4m3fn"
-            results[prefix + postfix] = weight
-            torch_weight_scales = weight_scale.to(torch.float32)
-        else:
-            processed_torch_weights, torch_weight_scales = fp8_per_channel_quant_weight_gpu(
-                weight, clamp_value)
-            results[prefix + postfix] = processed_torch_weights
-            torch_weight_scales = torch_weight_scales.to(torch.float32)
-
-        if quant_scale_name is not None:
-            results[quant_scale_name] = torch_weight_scales
-        else:
-            results[prefix + 'per_channel_scale'] = torch_weight_scales
-    else:
-        results[prefix + postfix] = weight
-
-    if bias is not None:
-        results[prefix + 'bias'] = bias
-
-    return results

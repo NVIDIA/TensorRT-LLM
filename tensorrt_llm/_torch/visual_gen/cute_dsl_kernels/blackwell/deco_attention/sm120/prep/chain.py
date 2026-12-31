@@ -14,7 +14,7 @@
 # limitations under the License.
 """Host side that the preparation chains of the sm_120 kernels share: compile, launch sizes, scratch and the call.
 
-The chain of a kernel package is its host function (<kernel package>/prep.py): basis launch, V pass, Q'/K' pass, encode.
+The chain of a kernel package is its host function (<kernel package>/prep.py): basis launch, Q'/K' pass, V pass, encode.
 """
 
 import inspect
@@ -27,9 +27,9 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
-from ...constants import HEAD_DIM, QK_CHANNELS, TRANSFORM_BYTES, key_tiles
-from ...inputs import Compensation, hadamard
-from ...runtime import Basis, Layout, compiled, current_stream, num_sms, token_pitches
+from ...constants import HEAD_DIM, QK_CHANNELS, TRANSFORM_BYTES, Lens, key_tiles
+from ...inputs import Compensation, check_perm, hadamard
+from ...runtime import Basis, Layout, compiled, current_stream, gmem_ptr, num_sms, token_pitches
 from .basis import EIG_THREADS, basis_plan
 from .encode import ENCODE_THREADS, encode_kernel
 from .qk_pass import QK_THREADS, TILE_SCALES, qk_kernel
@@ -56,12 +56,21 @@ def basis(buffers: dict[str, torch.Tensor], bases: str) -> Basis:
     return tuple(buffers[name] for name in _UT[: 2 if bases == "separate" else 1])
 
 
+def _dummy_args(host: Callable) -> list:
+    """Build placeholder scalar arguments matching the Int64/Int32/Float32 parameters of ``host``."""
+    return [
+        Int64(0) if p.annotation is Int64 else p.annotation(1)
+        for p in inspect.signature(host).parameters.values()
+        if p.annotation in (Int64, Int32, Float32)
+    ]
+
+
 def _compile(
     host: Callable,
     cache: dict,
     device: torch.device,
     fused: bool,
-    with_lens: bool,
+    lens: Lens | None,
     rank: tuple[int, int],
     separate: bool,
     with_grams: bool,
@@ -70,18 +79,22 @@ def _compile(
 ) -> Callable:
     """Return the host function of a chain compiled for one key, kept in the cache of its kernel package.
 
-    head_groups: the Q heads per K/V head.
+    head_groups: the Q heads per K/V head. lens: None, or the pointers to the valid lengths (constants.Lens).
     """
-    key = (device.index, fused, with_lens, rank, separate, with_grams, qk_smoothing, head_groups)
+    key = (
+        device.index,
+        fused,
+        lens and lens.map(lambda p: True),
+        rank,
+        separate,
+        with_grams,
+        qk_smoothing,
+        head_groups,
+    )
 
     def make() -> tuple:
-        args = [
-            Int64(0) if p.annotation is Int64 else p.annotation(1)
-            for p in inspect.signature(host).parameters.values()
-            if p.annotation in (Int64, Int32, Float32)
-        ]
-        switches = (fused, with_lens, rank, separate, with_grams, qk_smoothing, head_groups)
-        return host, *args, cute.runtime.make_fake_stream(), *switches
+        switches = (fused, rank, separate, with_grams, qk_smoothing, head_groups)
+        return host, *_dummy_args(host), lens, cute.runtime.make_fake_stream(), *switches
 
     return compiled(cache, key, make)
 
@@ -122,7 +135,8 @@ def make_host(
         done_p: Int64,
         tr_p: Int64,
         k_mean_p: Int64,
-        lens_p: Int64,
+        k_center_p: Int64,
+        perm_p: Int64,
         B: Int32,
         SQ: Int32,
         SK: Int32,
@@ -143,20 +157,21 @@ def make_host(
         nv_cta: Int32,
         nenc_cta: Int32,
         rows_mode: Int32,
+        perm_stride: Int32,
         weight_q: Float32,
         weight_k: Float32,
+        lens,
         stream: cuda.CUstream,
         FUSED: cutlass.Constexpr,
-        LENS: cutlass.Constexpr,
         RANK: cutlass.Constexpr,
         SEPARATE: cutlass.Constexpr,
         WITH_GRAMS: cutlass.Constexpr,
         QK_SMOOTHING: cutlass.Constexpr,
         HEAD_GROUPS: cutlass.Constexpr,
     ):
-        # LENS: the kernels read the lengths at lens_p in place and take the rows mode; otherwise both are None
-        lens_p = lens_p if cutlass.const_expr(LENS) else None
-        rows_mode = rows_mode if cutlass.const_expr(LENS) else None
+        # lens: the kernels read the lengths in place and take the rows mode; otherwise both are None
+        rows_mode = rows_mode if cutlass.const_expr(lens is not None) else None
+        lens = lens.map(lambda p: p.toint()) if cutlass.const_expr(lens is not None) else None
         BH = B * H
         grams = None
         if cutlass.const_expr(WITH_GRAMS):
@@ -192,31 +207,19 @@ def make_host(
             weight_q,
             weight_k,
             FUSED,
-            lens_p,
+            lens,
             rows_mode,
             grams,
+            perm_p,
+            perm_stride,
             rank=RANK,
             separate=SEPARATE,
             qk_smoothing=QK_SMOOTHING,
             tr_p=tr_p,
             k_mean_p=k_mean_p,
+            k_center_p=k_center_p,
             head_groups=HEAD_GROUPS,
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
-        if cutlass.const_expr(not FUSED):
-            v_kernel(
-                v_p,
-                vmax_p,
-                *vout,
-                SK,
-                H,
-                VP,
-                TK,
-                nspare,
-                nv_items,
-                nv_cta,
-                lens_p,
-                head_groups=HEAD_GROUPS,
-            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         qk_kernel(
             q_p,
             k_p,
@@ -237,7 +240,9 @@ def make_host(
             TK,
             nqk_items,
             nqk_cta,
-            lens_p,
+            lens,
+            perm_p,
+            perm_stride,
             tile_pitch=k_pitch,
             rank=RANK,
             separate=SEPARATE,
@@ -245,6 +250,23 @@ def make_host(
             tr_p=tr_p,
             head_groups=HEAD_GROUPS,
         ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+        if cutlass.const_expr(not FUSED):
+            v_kernel(
+                v_p,
+                vmax_p,
+                *vout,
+                SK,
+                H,
+                VP,
+                TK,
+                nspare,
+                nv_items,
+                nv_cta,
+                lens.keys if cutlass.const_expr(lens is not None) else None,
+                perm_p,
+                perm_stride,
+                head_groups=HEAD_GROUPS,
+            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
             gmax_p,
@@ -341,8 +363,9 @@ def run(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
 ) -> None:
     """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128] into
     the call's buffers. H is a multiple of Hkv: the chain compiles for H / Hkv Q heads per K/V head."""
@@ -354,12 +377,13 @@ def run(
     qk_smoothing = comp.qk_smoothing
     grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate, qk_smoothing)
     with_grams = comp.grams is not None
+    lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(Int32, t, 4))
     fn = _compile(
         host,
         cache,
         dev,
         grids.fused,
-        lens is not None,
+        lens_ptr,
         comp.rank,
         separate,
         with_grams,
@@ -370,7 +394,9 @@ def run(
     if comp.basis is not None:
         neig, rows, ut = 0, (None, None), comp.basis
     tr_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    km_addr = comp.k_mean.data_ptr() if (qk_smoothing and comp.k_mean is not None) else 0
+    km_addr = comp.k_mean.data_ptr() if qk_smoothing and comp.k_mean is not None else 0
+    kc_addr = buffers["k_mean"].data_ptr() if qk_smoothing else 0
+    perm_stride = check_perm(perm, B, SK, dev)
     fn(
         q.data_ptr(),
         k.data_ptr(),
@@ -384,7 +410,8 @@ def run(
         *(buffers[n].data_ptr() if n else 0 for n in host_buffers),
         tr_addr,
         km_addr,
-        lens.data_ptr() if lens is not None else 0,
+        kc_addr,
+        perm.data_ptr(),
         B,
         SQ,
         SK,
@@ -403,10 +430,14 @@ def run(
         grids.nenc_cta,
         # the rows mode of the eigensolver, once per operand (q in bits 0..1, k in bits 2..3): 0 the mapped
         # default draw, 1 the caller's shared rows, 2 its rows per element
-        0 if comp.map_rows or neig == 0 or with_grams else rows[0].dim() | rows[1].dim() << 2,
+        0
+        if comp.map_rows or neig == 0 or with_grams or rows[0] is None
+        else rows[0].dim() | rows[1].dim() << 2,
+        perm_stride,
         # weight_q and weight_k of one problem per (batch, head): 1 and 1 at gram_weight 0.5 (the two problems of
         # bases "separate" each take one Gram matrix alone)
         2.0 * comp.gram_weight,
         2.0 - 2.0 * comp.gram_weight,
+        lens_ptr,
         current_stream(dev),
     )

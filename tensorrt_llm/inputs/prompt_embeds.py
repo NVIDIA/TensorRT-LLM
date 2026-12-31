@@ -12,6 +12,7 @@ import pickle  # nosec B403
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
@@ -153,7 +154,7 @@ def _as_mask(mask: Sequence[bool] | torch.Tensor, length: int) -> torch.Tensor:
     if not all(isinstance(v, bool) for v in values):
         raise TypeError("prompt_embeds_mask must contain only bools")
     _check_mask_length(len(values), length)
-    return torch.tensor(values, dtype=torch.bool, device="cpu")
+    return torch.from_numpy(np.asarray(values, dtype=np.bool_))
 
 
 def _check_mask_length(mask_length: int, length: int) -> None:
@@ -203,6 +204,15 @@ def build_prompt_embeds(
     num_rows, hidden_size = prompt_embeds.shape
     if num_rows == 0 or hidden_size == 0:
         raise ValueError("prompt_embeds must have at least one row and column")
+    # The snapshot below materialises the view; one larger than its backing
+    # storage (expand, stride 0) would allocate more than the caller holds.
+    if num_rows * hidden_size * prompt_embeds.element_size() > (
+        prompt_embeds.untyped_storage().nbytes()
+    ):
+        raise ValueError(
+            "prompt_embeds is a view larger than its backing storage, for example "
+            "an expand() result; pass prompt_embeds.contiguous()"
+        )
 
     if prompt_token_ids is None:
         if prompt_embeds_mask is not None:
@@ -382,7 +392,7 @@ def remap_prompt_embeds(
             "with the framing it inserts before an item (for example a Qwen3-VL "
             "frame timestamp); keep that position a token."
         )
-    positions = torch.tensor([mapping[p] for p in rows], dtype=torch.int64, device="cpu")
+    positions = torch.from_numpy(np.asarray([mapping[p] for p in rows], dtype=np.int64))
     embeds = prompt_embeds.embeds
     return dataclasses.replace(
         prompt_embeds,

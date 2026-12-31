@@ -24,6 +24,7 @@ class _CacheManagerStub(MambaHybridCacheManagerV2):
     local_num_mamba_layers = 1
     block_reuse_policy = BlockReusePolicy.PER_REQUEST
     tokens_per_block = 64
+    _ledger_tokens_per_block = tokens_per_block
     vocab_size = 2048
     num_extra_kv_tokens = 0
     _shared_draft_block_width = 0

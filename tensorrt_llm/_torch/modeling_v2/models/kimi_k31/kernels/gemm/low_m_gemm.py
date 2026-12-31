@@ -8,8 +8,8 @@ BF16 in and out, FP32 accumulation, one launch. Which kernel runs is a *plan* en
 
 * ``("direct", block_size, outputs_per_block)`` -- ``dense_bf16_gemm_direct``: SIMT, each CTA prefetches its
   weight rows' whole K into registers; the row tile is the runtime M (M <= 32);
-* ``("splitk", mma_m, mma_n, split_k, ab_stages)`` -- ``dense_bf16_gemm_sm100_splitk``: tcgen05 swap-AB with
-  the split-K partials reduced over a cluster through distributed shared memory (no second launch; M <= 32);
+* ``("splitk", mma_m, mma_n, split_k, ab_stages)`` -- ``kernels/gemm/splitk_chunked``: tcgen05 swap-AB with
+  equal split-K partitions reduced over a cluster through distributed shared memory (no second launch; M <= 32);
 * ``("splitkc", mma_m, mma_n, split_k, ab_stages)`` -- ``kernels/gemm/splitk_chunked``: the same cluster split-K
   over front-heavy K chunks (the first ``K tiles % split_k`` ranks take one K tile more; even chunks where ``split_k``
   divides the K tiles), which is cuBLAS's split-K partition, so where cuBLAS splits K that way it gives cuBLAS's bits;
@@ -43,6 +43,7 @@ The launcher is :func:`k31_low_m_gemm`.
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -57,7 +58,8 @@ LowMPlan = Dict[Tuple[int, int], Tuple[Tuple[int, tuple], ...]]
     _KIND_SPLITK_CHUNKED,
     _KIND_TGV_CHUNKED,
     _KIND_TGV_CHUNKED_M,
-) = range(6)
+    _KIND_TGV_TMA,
+) = range(7)
 _KINDS = {
     "direct": _KIND_DIRECT,
     "splitk": _KIND_SPLITK,
@@ -65,18 +67,28 @@ _KINDS = {
     "splitkc": _KIND_SPLITK_CHUNKED,
     "tgvchunk": _KIND_TGV_CHUNKED,
     "tgvchunkm": _KIND_TGV_CHUNKED_M,
+    "tgv_tma": _KIND_TGV_TMA,
 }
 
 
-def plan_choice(plan: Optional[LowMPlan], m: int, n: int, k: int) -> Optional[tuple]:
-    """The plan's kernel choice for an ``[M, K] x [K, N]`` product, or None for the caller's GEMM."""
+@cache
+def is_full_sm103(device_index: int) -> bool:
+    """Whether the operand's device is a 152-SM GB300."""
+    properties = torch.cuda.get_device_properties(device_index)
+    return (properties.major, properties.minor, properties.multi_processor_count) == (10, 3, 152)
+
+
+def plan_choice(
+    plan: Optional[LowMPlan], m: int, n: int, k: int, *, local_weight: bool = False
+) -> Optional[tuple]:
+    """Look up a local GEMM or a logical shape that a tray will partition before multiplication."""
     if not plan or m < 1:
         return None
     rows = plan.get((n, k))
     if not rows:
         return None
     choice = next((c for bound, c in rows if m <= bound), None)
-    if choice is None or choice[0] == "default":
+    if choice is None or choice[0] == "default" or (choice[0] == "tgv_tma" and not local_weight):
         return None
     return choice
 
@@ -117,6 +129,19 @@ def launch(
         from .tgv_gemm import run_tgv
 
         return run_tgv(a, w_t, out, pdl, (params[0], params[1], params[2], bool(params[3])))
+    if kind == _KIND_TGV_TMA:
+        from .tgv_gemm import run_tgv
+
+        tile_n, stages, defer_successor = params
+        return run_tgv(
+            a,
+            w_t,
+            out,
+            pdl,
+            (64, tile_n, stages, True),
+            tma_output=True,
+            defer_successor=bool(defer_successor),
+        )
     if kind == _KIND_TGV_CHUNKED:
         from .chunked_tgv_gemm import run_chunked_tgv
 

@@ -11,7 +11,7 @@ import torch
 from transformers import Qwen3NextConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -53,9 +53,16 @@ def _make_mixer():
 class _CacheManager:
     mamba_layer_cache: Callable[[int], SimpleNamespace]
     is_speculative: Callable[[], bool]
+    gdn_verify_mode = GDNVerifyMode.INTERMEDIATE
+    gdn_fused_verify = False
+    use_gdn_cached_replay_all_layer_commit = False
+    intermediate_state_indices = None
 
     def __init__(self, slots):
         self.slots = slots
+
+    def all_layer_state_pools(self):
+        return None
 
     def get_state_indices(self, request_ids, is_padding):
         return self.slots[: len(request_ids)]
@@ -84,7 +91,11 @@ def test_forward_core_channel_last_matches_channel_major(ctx_lens, n_dec):
         mixer._token_major_conv = channel_last
         conv, ssm = conv0.clone(), ssm0.clone()
         layer_cache = SimpleNamespace(
-            conv=conv, temporal=ssm, intermediate_conv_window=None, intermediate_ssm=None
+            conv=conv,
+            temporal=ssm,
+            intermediate_conv_window=None,
+            intermediate_ssm=None,
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
         )
         manager = _CacheManager(slots)
         manager.mamba_layer_cache = lambda layer_idx: layer_cache

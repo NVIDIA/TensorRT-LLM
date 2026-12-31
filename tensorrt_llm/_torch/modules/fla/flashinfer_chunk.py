@@ -457,6 +457,7 @@ def chunk_gated_delta_rule(
         else:
             # FI returns a single tensor (not a tuple) when output_final_state=False.
             flashinfer.chunk_gated_delta_rule(**flashinfer_args, output_final_state=False)
+            continue
 
         # --- Step 7: cast state back (if needed), scatter / return -----
         # Fuse cast (out_state.dtype -> destination dtype; a no-op on SM100/SM103

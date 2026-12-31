@@ -194,6 +194,214 @@ def test_precompile_k3_route_slot_map_covers_runtime_keys(monkeypatch):
     assert launched == precompiled
 
 
+@pytest.mark.cpu_only
+def test_compiled_route_entries_avoid_arg_rectification_and_none_lookups(monkeypatch):
+    """Compiled ``rubin_route_tail`` runtime entries must bind exact positional arity with zero
+    argument rectifications and zero ``None`` adapter lookups, while direct ``__call__`` preserves
+    operand names, order, defaults, and cross-spelling bindings."""
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("needs the CuTe DSL kernel module")
+    import cuda.bindings.driver as cuda
+    import numpy as np
+    from cutlass import Int32, Int64
+    from cutlass.base_dsl.dsl import BaseDSL
+    from cutlass.base_dsl.jit_executor import ExecutionArgs
+    from cutlass.base_dsl.runtime.jit_arg_adapters import JitArgAdapterRegistry
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import rubin_route_tail as tail
+
+    def bind_stats(entry, compile_args, launch_args, compile_kwargs=None, launch_kwargs=None):
+        compile_kwargs = compile_kwargs or {}
+        launch_kwargs = launch_kwargs or {}
+        if inspect.ismethod(entry):
+            bound_self, fn = entry.__self__, entry.__func__
+        else:
+            bound_self, fn = entry, entry.__call__.__func__
+        while hasattr(fn, "__wrapped__"):
+            fn = fn.__wrapped__
+        BaseDSL._lazy_initialize_dsl(fn)
+        setup = fn._dsl_object._prepare_compilation(
+            fn, bound_self, *compile_args, **compile_kwargs, compile_only=True, no_cache=True
+        )
+        rt_sig = setup.sig.replace(parameters=list(setup.sig.parameters.values())[1:])
+        ea = ExecutionArgs(
+            rt_sig, getattr(entry, "__name__", type(entry).__name__), adapter_scope="cutlass"
+        )
+        ea.record_arg_specs_from_compile_args(compile_args, compile_kwargs)
+        counts = {"rectifications": 0, "none_lookups": 0}
+        orig_rectify = ea.get_rectified_args
+        orig_lookup = JitArgAdapterRegistry.get_registered_adapter
+
+        def spy_rectify(args, kwargs):
+            counts["rectifications"] += 1
+            return orig_rectify(args, kwargs)
+
+        @classmethod
+        def spy_lookup(cls, arg):
+            if arg is None:
+                counts["none_lookups"] += 1
+            return orig_lookup(arg)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ea, "get_rectified_args", spy_rectify)
+            mp.setattr(JitArgAdapterRegistry, "get_registered_adapter", spy_lookup)
+            ea.generate_execution_args(launch_args, launch_kwargs)
+        bound = ea.bound_call_arguments(launch_args, launch_kwargs)
+        return (ea._meta.arg_count, counts["rectifications"], counts["none_lookups"]), bound
+
+    dummy = Int64(1 << 20)
+    direct_tail_plain_args = (
+        Int32(64),
+        *([dummy] * 10),
+        Int32(0),
+        Int32(224),
+        Int64(0),
+        cuda.CUstream(0),
+    )
+    direct_tail_adaptive_args = (*direct_tail_plain_args, *tail._adaptive_compile_args(960))
+    direct_wide_plain_args = (
+        Int32(384),
+        *([dummy] * 4),
+        Int64(0),
+        cuda.CUstream(0),
+    )
+    direct_wide_adaptive_args = (*direct_wide_plain_args, *tail._adaptive_compile_args(960))
+
+    class _SubTail(tail.K3RouteTailKernel):
+        pass
+
+    class _SubWide(tail.K3RouteWideKernel):
+        pass
+
+    # Runtime compilation and launch paths must bind exact positional arity with zero overhead.
+    records = []
+
+    def fake_compile(entry, *compile_args, **compile_kwargs):
+        assert not compile_kwargs
+        rec = {"entry": entry, "compile_args": compile_args, "launches": []}
+        records.append(rec)
+        return lambda *launch_args: rec["launches"].append(launch_args)
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *a, **kw: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(tail.cute, "compile", fake_compile)
+    tail._compiled_tail.cache_clear()
+    tail._compiled_wide.cache_clear()
+    try:
+        bias = torch.zeros(896)
+        logits_64 = torch.zeros(64, 896)
+        ids_64, weights_64 = _outputs(64, "cpu")
+        sort_outs = tuple(torch.zeros(1, dtype=torch.int32) for _ in range(6))
+        sm_64, _ = _slot_map(64, "cpu", num_slots=960)
+
+        tail.run_k3_route_tail(
+            logits_64, bias, 1.0, ids_64, weights_64, sort_outs, 0, 224, route_tail_bands="helix8"
+        )
+        tail.run_k3_route_tail(logits_64, bias, 1.0, ids_64, weights_64, None, 0, 896)
+        tail.run_k3_route_tail(
+            logits_64, bias, 1.0, ids_64, weights_64, None, 0, 896, slot_map=sm_64
+        )
+
+        logits_384 = torch.zeros(384, 896)
+        ids_384, weights_384 = _outputs(384, "cpu")
+        sm_384, _ = _slot_map(384, "cpu", num_slots=960)
+        tail.run_k3_route_wide(logits_384, bias, 1.0, ids_384, weights_384)
+        tail.run_k3_route_wide(logits_384, bias, 1.0, ids_384, weights_384, slot_map=sm_384)
+    finally:
+        tail._compiled_tail.cache_clear()
+        tail._compiled_wide.cache_clear()
+
+    expected_arities = (15, 15, 23, 7, 15)
+    assert len(records) == len(expected_arities)
+    for rec, expected_arity in zip(records, expected_arities):
+        assert len(rec["launches"]) == 1
+        stats, _ = bind_stats(rec["entry"], rec["compile_args"], rec["launches"][0])
+        assert stats == (expected_arity, 0, 0), (
+            f"{rec['entry']} triggered CuTe DSL arg rectification or None adapter lookups: {stats}"
+        )
+
+    # Direct positional adaptive calls (int, np.int64, subclasses): exact arity, zero overhead.
+    for entry, args, expected_arity in (
+        (tail.K3RouteTailKernel(8, 8, 1, False, 224, num_slots=960), direct_tail_adaptive_args, 23),
+        (
+            tail.K3RouteTailKernel(8, 8, 1, False, 224, num_slots=np.int64(960)),
+            direct_tail_adaptive_args,
+            23,
+        ),
+        (_SubTail(8, 8, 1, False, 224, num_slots=960), direct_tail_adaptive_args, 23),
+        (tail.K3RouteWideKernel(960), direct_wide_adaptive_args, 15),
+        (tail.K3RouteWideKernel(np.int64(960)), direct_wide_adaptive_args, 15),
+        (_SubWide(960), direct_wide_adaptive_args, 15),
+    ):
+        stats, _ = bind_stats(entry, args, args)
+        assert stats == (expected_arity, 0, 0), (
+            f"{entry} did not bind with exact arity {expected_arity} and zero overhead: {stats}"
+        )
+
+    # Cross-spelling adaptive controls: compile kwargs in reversed order -> positional launch,
+    # and positional compile -> keyword launch, preserving field names and positions.
+    adapt_kw_reversed = {
+        "tables": dummy,
+        "stats": dummy,
+        "forwards": dummy,
+        "stats_enabled": dummy,
+        "live_word": dummy,
+        "stats_tokens": Int32(64),
+        "ep_rank": Int32(3),
+        "stats_first": Int32(1),
+    }
+    adapt_pos_tail = (
+        *direct_tail_plain_args,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        Int32(64),
+        Int32(1),
+        Int32(3),
+    )
+    adapt_pos_wide = (
+        *direct_wide_plain_args,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        Int32(384),
+        Int32(1),
+        Int32(3),
+    )
+    for kernel, plain_args, pos_args in (
+        (
+            tail.K3RouteTailKernel(8, 8, 1, False, 224, num_slots=960),
+            direct_tail_plain_args,
+            adapt_pos_tail,
+        ),
+        (tail.K3RouteWideKernel(960), direct_wide_plain_args, adapt_pos_wide),
+    ):
+        _, bound_pos = bind_stats(kernel, plain_args, pos_args, compile_kwargs=adapt_kw_reversed)
+        assert bound_pos["stats_first"] == Int32(1) and bound_pos["ep_rank"] == Int32(3)
+        _, bound_kw = bind_stats(
+            kernel, pos_args, pos_args[:-1], launch_kwargs={"ep_rank": Int32(3)}
+        )
+        assert bound_kw["stats_first"] == Int32(1) and bound_kw["ep_rank"] == Int32(3)
+
+    # Cross-spelling non-adaptive controls on __call__: omitted operands and explicit None /
+    # tables=None remain interchangeable between compile and launch.
+    for kernel, plain_args in (
+        (tail.K3RouteTailKernel(8, 8, 1, True, 224, num_slots=0), direct_tail_plain_args),
+        (tail.K3RouteWideKernel(0), direct_wide_plain_args),
+    ):
+        _, b1 = bind_stats(kernel, (*plain_args, *([None] * 8)), plain_args)
+        assert b1["tables"] is None and b1["ep_rank"] is None
+        _, b2 = bind_stats(kernel, plain_args, plain_args, launch_kwargs={"tables": None})
+        assert b2["tables"] is None and b2["ep_rank"] is None
+        _, b3 = bind_stats(kernel, plain_args, plain_args, compile_kwargs={"tables": None})
+        assert b3["tables"] is None and b3["ep_rank"] is None
+
+
 CELLS = sample_cells(rubin_route_topk_out.CELLS, size_key="rows", group_keys=("slot_map",))
 
 

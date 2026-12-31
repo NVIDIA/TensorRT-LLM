@@ -20,7 +20,12 @@ from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import GroupedGemmInputsHelper
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_utils import PostInitCaller, remove_weights, skip_forward
+from tensorrt_llm._torch.models.modeling_utils import (
+    PostInitCaller,
+    declares_recurrent_state,
+    remove_weights,
+    skip_forward,
+)
 from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
@@ -35,7 +40,6 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     get_kimi_linear_layer_masks,
     get_qwen3_hybrid_layer_masks,
-    is_hybrid_linear,
     is_kimi_linear,
     is_mla,
     is_nemotron_hybrid,
@@ -48,7 +52,6 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaHybridCacheManagerV2,
-    MixedMambaHybridCacheManager,
     resolve_mamba_state_layout,
 )
 from tensorrt_llm._torch.pyexecutor.model_loader import (
@@ -1186,7 +1189,7 @@ class Runner:
 
         # Hybrids below also carry MLA fields, but only some of their layers
         # are MLA, so the pure-MLA route must exclude them.
-        if is_mla(config) and not is_hybrid_linear(config):
+        if is_mla(config) and not declares_recurrent_state(model_config):
             layer_mask = [i in layer_indices for i in range(config.num_hidden_layers)]
             num_layers = sum(layer_mask)
             kv_cache_manager = kv_cache_manager_cls(
@@ -1248,21 +1251,6 @@ class Runner:
                 # spec_config=None: it only feeds `num_draft_layers`, and the masks
                 # above come from `layer_indices` instead.
                 mamba_params = extract_mamba_kv_cache_params(model_config, spec_config=None)
-                kimi_extra_kwargs = {}
-                if spec_config is not None and issubclass(
-                    kv_cache_manager_cls, MixedMambaHybridCacheManager
-                ):
-                    # Multi-token verify reads per-slot replay caches when the fused
-                    # kernel is available, else the legacy per-step buffers.
-                    from tensorrt_llm._torch.modules.kimi_kda._kda_kernels import (
-                        kda_mtp_replay_num_spec,
-                    )
-
-                    kda_replay_num_spec = kda_mtp_replay_num_spec(
-                        spec_config.tokens_per_gen_step - 1
-                    )
-                    if kda_replay_num_spec is not None:
-                        kimi_extra_kwargs["kda_replay_num_spec"] = kda_replay_num_spec
                 kv_cache_manager = kv_cache_manager_cls(
                     # mamba (KDA) cache parameters
                     mamba_params.state_size,
@@ -1287,9 +1275,9 @@ class Runner:
                     mapping=mapping,
                     dtype=kv_cache_dtype,
                     spec_config=spec_config,
-                    # KDA conv state is [Q | K | V]: the qwen3_next section layout.
-                    model_type="qwen3_next",
-                    **kimi_extra_kwargs,
+                    # Legacy managers resolve KDA replay and translate to the qwen3_next
+                    # [Q | K | V] convolution section layout.
+                    model_type="kimi_linear",
                 )
         elif is_nemotron_hybrid(config):
             mamba_layer_mask = [

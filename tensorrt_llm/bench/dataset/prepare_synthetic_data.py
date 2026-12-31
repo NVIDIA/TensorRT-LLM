@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import random
 import warnings
 
@@ -56,8 +71,14 @@ def token_norm_dist(root_args, **kwargs):
     )
 
     num_reqs = len(input_lens)
+    # A different seed than the input lengths: with the same seed both lengths are drawn from the
+    # same standard-normal sequence, so every request's output length would follow its input length.
+    # np.random.seed only accepts seeds below 2**32, so wrap the derived seed.
     output_lens = get_norm_dist_lengths(
-        kwargs["output_mean"], kwargs["output_stdev"], num_reqs, root_args.random_seed
+        kwargs["output_mean"],
+        kwargs["output_stdev"],
+        num_reqs,
+        (root_args.random_seed + 1) % 2**32,
     )
     input_ids = gen_random_tokens(input_lens, root_args.tokenizer, root_args.random_seed)
     _, print_task_ids, lora_config = _generate_task_ids_and_lora_config(root_args, num_reqs)
@@ -93,8 +114,9 @@ def token_unif_dist(root_args, **kwargs):
     )
 
     num_reqs = len(input_lens)
+    # A different seed than the input lengths, see token_norm_dist.
     output_lens = get_unif_dist_lengths(
-        kwargs["output_min"], kwargs["output_max"], num_reqs, root_args.random_seed
+        kwargs["output_min"], kwargs["output_max"], num_reqs, root_args.random_seed + 1
     )
     input_ids = gen_random_tokens(input_lens, root_args.tokenizer, root_args.random_seed)
     _, print_task_ids, lora_config = _generate_task_ids_and_lora_config(root_args, num_reqs)

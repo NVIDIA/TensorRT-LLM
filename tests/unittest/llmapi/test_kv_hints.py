@@ -18,6 +18,7 @@ from pydantic import JsonValue, ValidationError
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.kv_hints import KvHintsEnvelope
 from tensorrt_llm.kv_hints.protocol import MAX_KV_HINTS_BYTES, admit_kv_hints, snapshot_kv_hints
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -475,6 +476,7 @@ def test_worker_and_llm_request_conversion(with_hints: bool) -> None:
     request = _request(_hints() if with_hints else None)
     request.set_id(42)
     worker = MagicMock()
+    worker.mapping = Mapping()
     worker._is_pytorch_backend = True
     worker.max_seq_len = None
     worker._effective_cache_salt.side_effect = lambda r: r.cache_salt
@@ -660,11 +662,15 @@ def test_http_handlers_forward_hints(request_kind: str, with_hints: bool) -> Non
         )
         handler = server.chat_harmony if request_kind == "harmony" else server.openai_chat
 
+    # Harmony also checks the raw message body for prompt_embeds.
+    raw_request = SimpleNamespace(
+        state=SimpleNamespace(), headers={}, json=AsyncMock(return_value={})
+    )
     with patch(
         "tensorrt_llm.serve.openai_server.responses_api_request_preprocess",
         new=AsyncMock(return_value=([1, 2], SamplingParams(max_tokens=4))),
     ):
-        response = asyncio.run(handler(request, None))
+        response = asyncio.run(handler(request, raw_request))
     server.generator.generate_async.assert_called_once()
     assert server.generator.generate_async.call_args.kwargs["kv_hints"] == hints
     assert b"captured at engine boundary" in response.body

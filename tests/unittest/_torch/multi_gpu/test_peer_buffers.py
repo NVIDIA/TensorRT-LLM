@@ -53,7 +53,27 @@ def _run(tp_size: int, transport: str) -> bool:
             rank=rank,
             gpus_per_node=torch.cuda.device_count(),
         )
-        buffers = PeerBuffers.create(mapping, tp_size * WORDS * 4, PeerTransport(transport))
+
+        # A single failing probe must not strand peers in transport selection.
+        def probe(group):
+            if group.rank == 0:
+                raise RuntimeError("injected peer access failure")
+            return PeerTransport.IPC
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(PeerBuffers, "_group_transport", staticmethod(probe))
+            with pytest.raises(RuntimeError, match="Peer transport probe failed"):
+                PeerBuffers.create(mapping, tp_size * WORDS * 4)
+            # Cleanly unsupported or inconsistent probes select the fallback.
+            for other in (None, PeerTransport.MNNVL):
+                patch.setattr(
+                    PeerBuffers,
+                    "_group_transport",
+                    staticmethod(lambda group: other if group.rank else PeerTransport.IPC),
+                )
+                assert PeerBuffers.create(mapping, tp_size * WORDS * 4) is None
+            patch.setattr(PeerBuffers, "_group_transport", staticmethod(probe))
+            buffers = PeerBuffers.create(mapping, tp_size * WORDS * 4, PeerTransport(transport))
         assert buffers is not None and buffers.transport is PeerTransport(transport)
         assert buffers.peer_ptrs[rank] == buffers.local_ptr
         nbytes = WORDS * 4

@@ -22,6 +22,8 @@ from transformers import Qwen3Config
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForTextReranking
 from tensorrt_llm.serve.reranker import rerank_probability
 
+pytestmark = pytest.mark.cpu_only
+
 _YES_TOKEN_ID = 9693
 _NO_TOKEN_ID = 2152
 

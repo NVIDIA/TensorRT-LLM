@@ -245,7 +245,6 @@ def test_qsa_metadata_allows_a_pp_rank_without_local_sparse_layers(monkeypatch) 
 def test_qsa_hybrid_routes_to_sparse_v2_cache_manager(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import _util
 
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: True)
     # The model declares another manager, so only the QSA route selects the sparse one.
     monkeypatch.setattr(
         _util, "resolve_recurrent_kv_cache_manager_cls", lambda config: MambaHybridCacheManagerV2
@@ -266,10 +265,7 @@ def test_qsa_hybrid_routes_to_sparse_v2_cache_manager(monkeypatch) -> None:
     assert manager_cls is Qwen4ExpHybridCacheManager
 
 
-def test_qsa_hybrid_rejects_kv_cache_manager_v1(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import _util
-
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: True)
+def test_qsa_hybrid_rejects_kv_cache_manager_v1() -> None:
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
         sparse_attention_config=QSASparseAttentionConfig(),
@@ -287,10 +283,8 @@ def test_qsa_hybrid_rejects_kv_cache_manager_v1(monkeypatch) -> None:
         )
 
 
-def test_qsa_rejects_non_hybrid_models(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import _util
-
-    monkeypatch.setattr(_util, "is_hybrid_linear", lambda config: False)
+@pytest.mark.parametrize("use_v2", [True, False])
+def test_qsa_rejects_non_hybrid_models(use_v2: bool) -> None:
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(),
         sparse_attention_config=QSASparseAttentionConfig(),
@@ -299,8 +293,24 @@ def test_qsa_rejects_non_hybrid_models(monkeypatch) -> None:
     with pytest.raises(ValueError, match="requires a hybrid"):
         get_kv_cache_manager_cls(
             model_config,
-            KvCacheConfig(use_kv_cache_manager_v2=True),
+            KvCacheConfig(use_kv_cache_manager_v2=use_v2),
         )
+
+
+def test_qsa_rejects_zero_recurrent_layer_hybrid_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    monkeypatch.setattr(_util, "declares_recurrent_state", lambda config: True)
+    model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(architectures=["Qwen4ExpForCausalLM"]),
+        sparse_attention_config=QSASparseAttentionConfig(),
+        get_num_mamba_layers=lambda: 0,
+        mapping=None,
+        spec_config=None,
+    )
+
+    with pytest.raises(ValueError, match="at least one recurrent layer"):
+        get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True))
 
 
 @pytest.mark.parametrize(

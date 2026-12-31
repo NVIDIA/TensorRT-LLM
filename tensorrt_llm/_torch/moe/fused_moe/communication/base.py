@@ -82,10 +82,25 @@ class Communication(ABC):
 
     supports_graph_padding_trim = False
 
+    @staticmethod
+    def validate_mapping(mapping: Mapping) -> None:
+        """Reject incompatible groups before strategy selection or direct construction."""
+        if mapping.has_cp_helix():
+            raise ValueError(
+                "MoE communication does not support Helix context parallelism directly. "
+                "Call Mapping.repurpose_helix_cp_to_tp() before strategy selection."
+            )
+        if mapping.has_cp_ulysses():
+            raise ValueError(
+                "MoE communication does not support Ulysses context parallelism because "
+                "the TP communicator excludes expert ranks with a different CP rank."
+            )
+
     def __init__(
         self,
         mapping: Mapping,
     ):
+        self.validate_mapping(mapping)
         self.mapping = mapping
         self.ep_size = mapping.moe_ep_size
         self.ep_rank = mapping.moe_ep_rank

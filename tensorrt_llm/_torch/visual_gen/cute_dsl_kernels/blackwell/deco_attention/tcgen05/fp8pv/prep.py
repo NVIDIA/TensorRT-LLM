@@ -25,16 +25,17 @@ capture: api.py).
                         not launched with a caller's basis, or rank (0, 0) without
                         qk_smoothing
     V scan              128-key means of V (v_mean) and their largest deviation, beside the   v_pass.v_scan_kernel
-                        eigensolver
+                        eigensolver (reads V through the key permutation)
     V encode            E4M3 V minus its means (v8) and the scaled means (v_mean)            v_pass.v_encode_kernel
     Q/K pass            Hadamard rotation, NVFP4 or MXFP8 codes and compensation channels    qk_pass.qk_kernel,
-                        (q4, k4); with MXFP8 also the UE8M0 scale factors (q_sf, k_sf)       qk_pass.qk_smooth_kernel
+                        (q4, k4; K gathered through the key permutation); with MXFP8 also    qk_pass.qk_smooth_kernel
+                        the UE8M0 scale factors (q_sf, k_sf)
     encode launch       NVFP4: UE4M3 scale factors (q_sf, k_sf), score_scale and v8_scale    encode.encode_kernel,
                         MXFP8: score_scale and v8_scale                                      mxfp8_finalize_kernel
 
-The first three are chained by programmatic dependent launch: the eigensolver waits for the clear launch, and the V
-scan starts beside the eigensolver CTAs and ends with a wait for them, so the plain launches after it see the basis.
-Without an eigensolver launch the V scan is a plain launch after the clear launch.
+The clear, eigensolver and V scan launches are chained by programmatic dependent launch: the eigensolver waits for the
+clear launch, and the V scan starts beside the eigensolver CTAs and ends with a wait for them, so the plain launches
+after it see the basis. Without an eigensolver launch the V scan is a plain launch after the clear launch.
 """
 
 from collections.abc import Callable
@@ -52,11 +53,12 @@ from ...constants import (
     HEAD_DIM,
     KEY_TILE,
     TRANSFORM_BYTES,
+    Lens,
     key_tiles,
     qk_channels,
     qk_scale_atoms,
 )
-from ...inputs import Compensation, hadamard, hadamard_t
+from ...inputs import Compensation, check_perm, hadamard, hadamard_t
 from ...runtime import Basis, Layout, compiled, num_sms, pdl_enabled, token_pitches
 from ..prep.basis import (
     EIG_THREADS,
@@ -69,7 +71,14 @@ from ..prep.basis import (
 from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
 from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel, qk_smooth_kernel
 from .softmax import MIN_SCORE_LOG2
-from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
+from .v_pass import (
+    V_BLOCK,
+    V_CTAS_PER_SM,
+    V_SCAN_CTAS_PER_SM,
+    V_THREADS,
+    v_encode_kernel,
+    v_scan_kernel,
+)
 
 
 def _gemm_view(t: cute.Tensor) -> cute.Tensor:
@@ -86,10 +95,13 @@ def _launch_chain(
     pitches: tuple,
     grids: tuple,
     gram_weight: Float32,
-    lens: Int64,
+    lens,
     records: Int64,
     k_mean: Int64,
+    k_center: Int64,
     rotation_t: Int64,
+    perm: Int64,
+    perm_stride: Int32,
     stream: cuda.CUstream,
     config: tuple,
 ) -> None:
@@ -143,7 +155,7 @@ def _launch_chain(
         )
         eig_build = (eig_directions(rank), rows_mode, two_row_sets, separate, grams, head_groups)
         if qk_smoothing:
-            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build)
+            eigs = eig_smooth_kernel(*eig_args, records, k_mean, k_center, *eig_build)
         else:
             eigs = eig_kernel(*eig_args, *eig_build)
         eigs.launch(
@@ -153,13 +165,41 @@ def _launch_chain(
             stream=stream,
         )
     vs = v_scan_kernel(
-        v, v_mean, gmax, SK, H, VP, NBK, v_units, v_counted, lens, with_lens, head_groups
+        v,
+        v_mean,
+        gmax,
+        SK,
+        H,
+        VP,
+        NBK,
+        v_units,
+        v_counted,
+        lens,
+        perm,
+        perm_stride,
+        with_lens,
+        head_groups,
     )
-    ve = v_encode_kernel(v, v8, v_mean, gmax, SK, H, VP, NBK, v_units, lens, with_lens, head_groups)
+    ve = v_encode_kernel(
+        v,
+        v8,
+        v_mean,
+        gmax,
+        SK,
+        H,
+        VP,
+        NBK,
+        v_units,
+        lens,
+        perm,
+        perm_stride,
+        with_lens,
+        head_groups,
+    )
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
-        min_blocks_per_mp=V_CTAS_PER_SM,
+        min_blocks_per_mp=V_SCAN_CTAS_PER_SM,
         use_pdl=pdl and eig,
         stream=stream,
     )
@@ -181,12 +221,24 @@ def _launch_chain(
     tma_q = cute.nvgpu.make_tiled_tma_atom_A(
         op, _gemm_view(q), a_layout, (128, 128, 128), tiled_mma
     )
-    tma_k = cute.nvgpu.make_tiled_tma_atom_A(
-        op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
-    )
     sf_dst_q = q_sf if qk_dtype == "mxfp8" else q_sfv
     sf_dst_k = k_sf if qk_dtype == "mxfp8" else k_sfv
-    qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, sf_dst_q, sf_dst_k, gmax)
+    qk_args = (
+        tiled_mma,
+        tma_q,
+        Int64(k.iterator.toint()),
+        KP,
+        perm,
+        perm_stride,
+        hadamard,
+        ut_q,
+        ut_k,
+        q4,
+        k4,
+        sf_dst_q,
+        sf_dst_k,
+        gmax,
+    )
     shape_args = (SQ, SK, H, NB, NBK, ntiles, lens)
     if qk_smoothing:
         qkp = qk_smooth_kernel(
@@ -248,13 +300,16 @@ def _make_host(config: tuple) -> Callable:
         egrid: Int32,
         v_counted: Int32,
         NK: Int32,
+        perm_stride: Int32,
         gram_weight: Float32,
         rows_k: Int64,
         ut_k: Int64,
-        lens: Int64,
+        lens,
         records: Int64,
         k_mean: Int64,
+        k_center: Int64,
         rotation_t: Int64,
+        perm: Int64,
         stream: cuda.CUstream,
     ):
         _launch_chain(
@@ -267,7 +322,10 @@ def _make_host(config: tuple) -> Callable:
             lens,
             records,
             k_mean,
+            k_center,
             rotation_t,
+            perm,
+            perm_stride,
             stream,
             config,
         )
@@ -341,8 +399,9 @@ def run(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> None:
     """Fill the operands of a call (buffers: the buffers of the call, the layout of this package) from raw BF16 q, k, v.
@@ -350,9 +409,10 @@ def run(
     * q is [B, SQ, H, 128]; k and v are [B, SK, H / head_groups, 128] (head_groups: _make_host).
     * Operands: see layout. score_scale is the multiplier of the raw scores in log2 units, a power of two of at
       least 2^MIN_SCORE_LOG2 (softmax.py); v8 and v_mean (row j: the mean of block j) are over v8_scale (v_pass.py).
-    * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place.
+    * lens: None, or the valid lengths (constants.Lens) on the device, which the kernels read in place.
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
       rows. With a caller's basis it is not launched; with rank (0, 0) it runs only when qk_smoothing is enabled.
+    * perm: int32 [1, SK] or [B, SK] key permutation (inputs.key_order).
     """
     B, SQ, H, _ = q.shape
     SK = k.shape[1]
@@ -382,33 +442,52 @@ def run(
     if compensated:
         u = basis(buffers, bases) if eig else caller_basis
         ut_q, ut_k_addr = u[0], u[-1].data_ptr()
-    if not eig:
+    if not eig or not compensated:
         rows_q = rows_k = gmax
     elif grams is not None:
         rows_q = rows_k = grams
-    # one row tensor on sequences of two lengths is read once per operand: each clamps a row to its own sequence
-    two_row_sets = rows_k is not rows_q or (eig and grams is None and SK != SQ)
+    # one row tensor on sequences of two lengths, or with lengths other than seq, is read once per operand: each
+    # clamps or maps a row to its own sequence
+    two_row_sets = compensated and (
+        rows_k is not rows_q
+        or (eig and grams is None and (SK != SQ or (lens is not None and lens.seq is None)))
+    )
     nk, rows_k_addr = (rows_k.shape[-1], rows_k.data_ptr()) if two_row_sets else (0, 0)
-    rows_mode = None if lens is None else (eig and rows_q.dim() == 2, eig and map_rows)
-    # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
-    # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
-    # the device's); a larger one on every SM.
+    rows_mode = (
+        None
+        if lens is None
+        else (eig and compensated and rows_q.dim() == 2, eig and compensated and map_rows)
+    )
+    # The V scan runs beside the eigensolver CTAs, with a grid of V_CTAS_PER_SM CTAs per SM. A pass of at most
+    # V_SMALL_PASS_BYTES per free SM is launched on the SMs that the eigensolver launch leaves free (at least
+    # V_SMALL_PASS_MIN_SMS, at most the device's); a larger one on every SM.
     eig_ctas = BH * (2 if separate else 1) if eig else 0
     free = min(nsm, max(nsm - eig_ctas, V_SMALL_PASS_MIN_SMS))
     v_sms = free if eig_ctas < nsm and B * SK * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
     v_grid = min(V_CTAS_PER_SM * v_sms, B * ((SK + V_BLOCK - 1) // V_BLOCK))
-    # a V scan on SMs that also hold eigensolver CTAs takes its work from the counter of the call (v_pass.py)
-    v_counted = int(eig_ctas > 0 and v_sms + min(eig_ctas, nsm) > nsm)
+    # a V scan beside an eigensolver launch takes its work from the counter of the call (v_pass.py)
+    v_counted = int(eig_ctas > 0)
     qgrid = min(nsm, BH * (NB + NBK))
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * max(NB, NBK))
     q_sfv = buffers["q_sfv"] if qk == "nvfp4" else gmax
     k_sfv = buffers["k_sfv"] if qk == "nvfp4" else gmax
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
     tensors += (gmax, ut_q, q_sfv, k_sfv)
-    sizes = (*token_pitches(q, k, v), v_grid, qgrid, egrid, v_counted, nk)
-    lens_addr = 0 if lens is None else lens.data_ptr()
+    pitches = token_pitches(q, k, v)
+    perm_stride = check_perm(perm, B, SK, dev)
+    sizes = (
+        *pitches,
+        v_grid,
+        qgrid,
+        egrid,
+        v_counted,
+        nk,
+        perm_stride,
+    )
+    lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
+    k_mean_addr = k_mean.data_ptr() if qk_smoothing and k_mean is not None else 0
+    k_center_addr = buffers["k_mean"].data_ptr() if qk_smoothing else 0
     rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
     config = (
@@ -423,14 +502,28 @@ def run(
         qk_smoothing,
         H // k.shape[2],
     )
-    values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr, records_addr, k_mean_addr, rot_t_addr)
+    values = (
+        gram_weight,
+        rows_k_addr,
+        ut_k_addr,
+        lens_addrs,
+        records_addr,
+        k_mean_addr,
+        k_center_addr,
+        rot_t_addr,
+        perm.data_ptr(),
+    )
 
     # the chain compiles per device and configuration (_make_host)
     def make():
         cargs = [_ffi_tensor(t) for t in tensors] + [Int32(x) for x in sizes]
-        cargs += [Float32(values[0]), *(Int64(x) for x in values[1:])]
+        cargs += [
+            Float32(values[0]),
+            *(x.map(Int64) if isinstance(x, Lens) else Int64(x) for x in values[1:]),
+        ]
         cargs.append(cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True))
         return _make_host(config), *cargs
 
-    fn = compiled(_hosts, (dev.index, *config), make, options="--enable-tvm-ffi")
+    key = (dev.index, *config, lens and lens.map(lambda t: True))
+    fn = compiled(_hosts, key, make, options="--enable-tvm-ffi")
     fn(*tensors, *sizes, *values)

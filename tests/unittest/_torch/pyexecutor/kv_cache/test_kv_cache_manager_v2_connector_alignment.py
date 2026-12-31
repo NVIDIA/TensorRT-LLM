@@ -16,7 +16,8 @@
 
 A lookahead backoff can end a match just short of a block boundary, where a
 connector that serves only from boundaries could offer nothing. The manager
-then aligns the match down to a boundary, after applying the backoff.
+then aligns the match down to a boundary, after applying the backoff, or drops
+the backoff when the connector asks for whole local matches instead.
 """
 
 from types import SimpleNamespace
@@ -47,6 +48,13 @@ def _connector(whole_blocks: bool | str, *, capacity_only: bool = False) -> Simp
     return SimpleNamespace(
         capacity_only=capacity_only,
         requires_block_aligned_reuse=whole_blocks is True and not capacity_only,
+    )
+
+
+def _dropping_connector(drops: bool | str, *, capacity_only: bool = False) -> SimpleNamespace:
+    return SimpleNamespace(
+        capacity_only=capacity_only,
+        drops_reuse_match_backoff=drops is True and not capacity_only,
     )
 
 
@@ -89,7 +97,44 @@ def test_reuse_match_alignment(
 
 
 @pytest.mark.parametrize(
-    "backoff, matched, expected", [(0, 128, 128), (1, 128, 0), (1, 256, 128), (129, 256, 0)]
+    "is_draft, connector, expected",
+    [
+        (False, _dropping_connector(True), True),
+        (False, _dropping_connector(False), False),
+        # A mock answers truthily; only a declared True counts.
+        (False, _dropping_connector("yes"), False),
+        (False, None, False),
+        (False, _dropping_connector(True, capacity_only=True), False),
+        (True, _dropping_connector(True), False),
+    ],
+    ids=[
+        "asked",
+        "not_asked",
+        "truthy_but_not_true",
+        "no_connector",
+        "capacity_only_connector",
+        "draft",
+    ],
+)
+def test_connector_drops_reuse_match_backoff(
+    is_draft: bool, connector: SimpleNamespace | None, expected: bool
+) -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager.is_draft = is_draft
+    manager.kv_connector_manager = connector
+    assert manager._connector_drops_reuse_match_backoff() is expected
+
+
+@pytest.mark.parametrize(
+    "backoff, matched, expected",
+    [(0, 128, 128), (1, 128, 0), (1, 256, 128), (129, 256, 0)],
+    # A connector that drops the backoff leaves reuse_match_backoff at 0: its offers stay whole.
+    ids=[
+        "no_or_dropped_backoff",
+        "trims_a_lone_block",
+        "trims_to_the_previous_block",
+        "trims_to_nothing",
+    ],
 )
 def test_external_prefix_keeps_native_lookahead(backoff: int, matched: int, expected: int) -> None:
     manager = _manager(backoff=backoff, partial_reuse=False, connector=None)

@@ -10,6 +10,7 @@ from collections.abc import Callable
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from .....catalog.attention import KeyPadding
@@ -49,9 +50,53 @@ class H3FA4Attention(H3AdapterBase):
         module_name: str,
         runtime: H3AttentionRuntime | None = None,
     ) -> H3FA4Attention:
-        """Construct ``H3FA4Attention`` from a model config."""
-        del config, layer_idx, module_name, runtime
-        return cls(num_heads=num_heads, head_dim=head_dim)
+        """Construct ``H3FA4Attention`` from a model config; resolves the 2-CTA request for its ``device``."""
+        del layer_idx, module_name, runtime
+        adapter = cls(num_heads=num_heads, head_dim=head_dim)
+        device = torch.device(getattr(config, "device", None) or "cuda")
+        if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+            device = torch.device("cuda", torch.cuda.current_device())
+        adapter._two_cta_by_device[device] = cls._two_cta_on(device)
+        return adapter
+
+    def __init__(self, *, num_heads: int, head_dim: int) -> None:
+        super().__init__(num_heads=num_heads, head_dim=head_dim)
+        # The 2-CTA request per input device, passed to every FA4 call of this layer. build() fills
+        # in the configured GPU; an input on any other device resolves its own on first use.
+        self._two_cta_by_device: dict[torch.device, bool] = {}
+
+    def _two_cta(self, q: torch.Tensor) -> bool:
+        two_cta = self._two_cta_by_device.get(q.device)
+        if two_cta is None:
+            two_cta = self._two_cta_by_device[q.device] = self._two_cta_on(q.device)
+        return two_cta
+
+    @staticmethod
+    def _two_cta_on(device: torch.device | str) -> bool:
+        """Whether H3 asks for FA4's 2-CTA forward on ``device``: an SM 107 GPU, where its shapes run faster.
+
+        Says once whether FA4 can lift its 2-CTA default for these calls; FA4's CUDA 12 veto and
+        shape rules still decide per call whether a kernel uses it.
+        """
+        if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+            return False
+        if torch.cuda.get_device_capability(device) != (10, 7):
+            return False
+        from .....catalog.attention.flash_attention_4 import flash_attention_4
+
+        if flash_attention_4.two_cta_forward_available():
+            logger.info_once(
+                "MiniMax-H3 FA4 on SM 107 asks for the 2-CTA forward; FA4's CUDA 12 veto and "
+                "shape rules still apply per call.",
+                key="h3_fa4_2cta",
+            )
+        else:
+            logger.warning_once(
+                "MiniMax-H3 FA4 on SM 107 asks for the 2-CTA forward, but the installed FA4 "
+                "or FA_DISABLE_2CTA=1 keeps it off.",
+                key="h3_fa4_2cta",
+            )
+        return True
 
     def forward(
         self,
@@ -73,7 +118,9 @@ class H3FA4Attention(H3AdapterBase):
         dtype = q.dtype
         if dtype not in (torch.float16, torch.bfloat16):
             q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
-        output, _ = flash_attention_4(q, k, v, softmax_scale=self.scale, seqused_k=lengths)
+        output, _ = flash_attention_4(
+            q, k, v, softmax_scale=self.scale, seqused_k=lengths, two_cta=self._two_cta(q)
+        )
         return output.to(dtype)
 
     def forward_last_head_apart(
@@ -118,7 +165,13 @@ class H3FA4Attention(H3AdapterBase):
             key_padding_mask.sum(dim=1).to(torch.int32) if key_padding_mask is not None else None
         )
         return flash_attention_4.last_head_apart(
-            q, k, v, softmax_scale=self.scale, between=between, seqused_k=lengths
+            q,
+            k,
+            v,
+            softmax_scale=self.scale,
+            between=between,
+            seqused_k=lengths,
+            two_cta=self._two_cta(q),
         )
 
     def last_head_apart_decline(self, q: torch.Tensor, k: torch.Tensor) -> str | None:
@@ -140,4 +193,4 @@ class H3FA4Attention(H3AdapterBase):
         """
         from .....catalog.attention.flash_attention_4 import flash_attention_4
 
-        return flash_attention_4.last_head_apart_decline(q, k)
+        return flash_attention_4.last_head_apart_decline(q, k, two_cta=self._two_cta(q))

@@ -56,6 +56,26 @@ l0_model_express:
 - condition:
     ranges:
       system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*h200*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: pre_merge
+      backend: pytorch
+      orchestrator: mpi
+  tests:
+  # A TP=4 donor and a TP=4 receiver need eight GPUs, so the TP=4 rows run in
+  # the on-demand 8xH200 stage.
+  - model_express/test_model_express.py::test_mx_donor_receiver[qwen3_5-moe-bf16-tp4]
+  - model_express/test_model_express.py::test_mx_donor_receiver[qwen3_5-moe-bf16-tp4-ep2]
+  - model_express/test_model_express.py::test_mx_donor_receiver[qwen3_5-moe-bf16-tp4-ep4]
+- condition:
+    ranges:
+      system_gpu_count:
         gte: 2
         lte: 2
     wildcards:

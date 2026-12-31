@@ -15,7 +15,7 @@
 
 import math
 import os
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from transformers import PretrainedConfig
@@ -36,6 +36,9 @@ from .kernels.fused_qk_norm_rope_gate import (fused_qkv_gemma_rmsnorm_rope_gate,
 _QKV_ROPE_TILING_ENABLED = os.environ.get("TRTLLM_ENABLE_QKV_ROPE_TILING",
                                           "0") == "1"
 
+if TYPE_CHECKING:
+    from .backends.trtllm import TrtllmAttention
+
 
 # Move out from this class
 def compute_yarn_parameters(
@@ -46,7 +49,9 @@ def compute_yarn_parameters(
     [original paper](https://huggingface.co/papers/2309.00071)
     Args:
         config ([`~transformers.PretrainedConfig`]):
-            The model configuration.
+            The original context length comes from
+            ``rope_scaling["original_max_position_embeddings"]`` and defaults
+            to ``config.max_position_embeddings`` when that key is absent.
     Returns:
         factor: float, the scaling factor for the RoPE embeddings
         low: float, the lower bound of the dimension range
@@ -65,17 +70,15 @@ def compute_yarn_parameters(
     head_dim = getattr(config, "head_dim",
                        config.hidden_size // config.num_attention_heads)
     dim = int(head_dim * partial_rotary_factor)
-    factor = rope_scaling.get("factor", 1.0)
+    factor = rope_scaling.get("factor")
     attention_factor = rope_scaling.get("attention_factor")
     mscale = rope_scaling.get("mscale")
     mscale_all_dim = rope_scaling.get("mscale_all_dim")
 
-    if "original_max_position_embeddings" in rope_scaling:
-        original_max_position_embeddings = rope_scaling[
-            "original_max_position_embeddings"]
+    original_max_position_embeddings = rope_scaling.get(
+        "original_max_position_embeddings", config.max_position_embeddings)
+    if factor is None:
         factor = config.max_position_embeddings / original_max_position_embeddings
-    else:
-        original_max_position_embeddings = config.max_position_embeddings
 
     def get_mscale(scale, mscale=1):
         if scale <= 1:
@@ -302,8 +305,10 @@ class QKNormRoPEAttention(Attention):
                      if use_mrope else position_ids.reshape(-1)).contiguous()
         mrope_section = (tuple(self.pos_embd_params.mrope_section)
                          if use_mrope else None)
-        gqa_decode = (self.attn.gqa_decode_fmha
-                      if attn_metadata is not None else None)
+        gqa_decode = None
+        if attn_metadata is not None:
+            attn: "TrtllmAttention" = self.attn
+            gqa_decode = attn.gqa_decode_fmha
         if gqa_decode is not None and qkv.dtype == torch.bfloat16:
             plan = gqa_decode.kv_append_plan(attn_metadata, qkv.shape[0])
             # The split-KV decode kernel runs the prologue itself when it takes
