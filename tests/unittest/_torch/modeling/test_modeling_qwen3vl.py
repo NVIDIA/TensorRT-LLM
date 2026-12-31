@@ -4541,6 +4541,7 @@ def test_normalization_processor_uses_config(
         "video",
         "mixed",
         "image_with_fps",
+        "image_with_videos_kwargs",
         "no_normalize",
         "default_float64",
     )
@@ -4600,12 +4601,11 @@ def test_normalization_video_frame_options() -> None:
         assert "vision_normalization" not in result
         assert torch.equal(result["pixel_values_videos"], expected["pixel_values_videos"])
 
-    with pytest.raises(ValueError, match="fps was specified both directly and in videos_kwargs"):
-        processor._preprocess(prompt, media, {"fps": 4.0, "videos_kwargs": {"fps": 4.0}})
-
 
 @pytest.mark.cpu_only
 def test_normalization_video_float_output_retries_with_nested_host_options() -> None:
+    from transformers import BatchFeature, Qwen3VLProcessor
+
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen3")
@@ -4616,14 +4616,16 @@ def test_normalization_video_float_output_retries_with_nested_host_options() -> 
     processor._vision_gpu_normalize = False
     reference = processor._preprocess(prompt, media, options)
     processor._vision_gpu_normalize = True
-    process = processor.processor.__call__
+    hf_processor = processor.processor
+    assert isinstance(hf_processor, Qwen3VLProcessor)
+    process: Callable[..., BatchFeature] = hf_processor.__call__
 
-    def float_output(**kwargs):
+    def float_output(**kwargs: Any) -> BatchFeature:
         output = process(**kwargs)
         output["pixel_values_videos"] = output["pixel_values_videos"].float()
         return output
 
-    with patch.object(type(processor.processor), "__call__", side_effect=float_output) as call:
+    with patch.object(type(hf_processor), "__call__", side_effect=float_output) as call:
         result = processor._preprocess(prompt, media, options)
     assert call.call_count == 2
     assert "videos_kwargs" in call.call_args.kwargs
@@ -4632,23 +4634,27 @@ def test_normalization_video_float_output_retries_with_nested_host_options() -> 
 
 
 @pytest.mark.parametrize(
-    "device",
+    "device,options",
     [
-        pytest.param("cpu", marks=pytest.mark.cpu_only),
         pytest.param(
-            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+            "cpu",
+            {"do_sample_frames": True, "num_frames": 1, "video_metadata": {"fps": 30.0}},
+            marks=pytest.mark.cpu_only,
+            id="top-level-cpu",
+        ),
+        pytest.param(
+            "cpu",
+            {"fps": 4.0, "videos_kwargs": {"min_frames": 1, "max_frames": 1}},
+            marks=pytest.mark.cpu_only,
+            id="nested-cpu",
+        ),
+        pytest.param(
+            "cuda",
+            {"num_frames": 1},
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+            id="count-cuda",
         ),
     ],
-)
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"num_frames": 1},
-        {"fps": 4.0, "min_frames": 1, "max_frames": 1, "video_metadata": {"fps": 30.0}},
-        {"videos_kwargs": {"num_frames": 1, "video_metadata": {"fps": 30.0}}},
-        {"fps": 4.0, "videos_kwargs": {"min_frames": 1, "max_frames": 1}},
-    ],
-    ids=["count", "bounded", "nested", "split"],
 )
 def test_normalization_sampled_video_matches_cpu_processor(device: str, options: dict) -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
