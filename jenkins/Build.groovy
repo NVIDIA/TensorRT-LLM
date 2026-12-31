@@ -813,9 +813,19 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
 
     if (buildFlags.checkPackageLocation) {
         stage("Check long-path package loading") {
-            def loaderCases = "^PackageLocationTest[.](RealLoaderLongOriginDirectoryDoesNotOverflow|LongPathSymlinkDotDotPreservesPhysicalPackageIdentity)\$"
+            def loaderCases = [
+                "RealLoaderLongOriginDirectoryDoesNotOverflow",
+                "LongPathSymlinkDotDotPreservesPhysicalPackageIdentity",
+                "ForkedWorkerUsesCachedFmhaExecPathAfterParentExit",
+                "DeepRelativeLoadUnderSearchOnlyAncestorSurvivesGetcwdEacces",
+                "DeepRelativeLoadFromLibsDirWithExternalSymlinkUnderSearchOnlyAncestor",
+                "DeepRelativeLoadUnderSearchOnlyAncestorPrefersWheelOverCheckoutBuild",
+                "DeepRelativeLoadLibsSymlinkFromPackageDirUnderSearchOnlyAncestor",
+                "ClosedStdoutDuringDlopenUnderSearchOnlyAncestorSurvivesStdoutRestore",
+            ].join("|")
+            def loaderCaseRegex = "^PackageLocationTest[.](${loaderCases})\$"
             sh "${shellHeader}${SKIP_CHILD_SHELL_INIT} && cd ${LLM_ROOT} && " +
-                "ctest --test-dir cpp/build/tests/unit_tests/common --output-on-failure --no-tests=error --timeout 60 -R '${loaderCases}'"
+                "ctest --test-dir cpp/build/tests/unit_tests/common --output-on-failure --no-tests=error --timeout 60 -R '${loaderCaseRegex}'"
         }
     }
 
