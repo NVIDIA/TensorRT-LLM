@@ -371,3 +371,70 @@ def test_cute_hist_topk_local_bypass_cuda_graph() -> None:
             [logits], kv_lens, out, next_n=next_n, group_size=1, l_thresh=ISS_DEFAULT_L_THRESH
         )
         torch.testing.assert_close(canonical_rows(out), ref)
+
+
+@pytest.mark.cpu_only
+def test_cute_hist_topk_launchers_clean_up_on_popen_failure_and_interrupt(monkeypatch) -> None:
+    """Verify worker cleanup on partial Popen failure and MPI job cleanup on KeyboardInterrupt."""
+    import importlib.util
+    import signal
+    import subprocess
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    here = Path(__file__).resolve().parent
+
+    def _load(name: str, path: Path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    matrix = _load("_cute_hist_topk_op_matrix_cpu", here / "_cute_hist_topk_op_matrix.py")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    events: list[tuple] = []
+
+    def _failing_popen(*_a, **_k):
+        if events:
+            raise OSError("boom")
+        events.append(("spawn", 3001))
+        return SimpleNamespace(
+            pid=3001, wait=lambda timeout=None: events.append(("wait", 3001)) or 0
+        )
+
+    monkeypatch.setattr(matrix.subprocess, "Popen", _failing_popen)
+    monkeypatch.setattr(matrix.os, "killpg", lambda pid, sig: events.append(("killpg", pid, sig)))
+    with pytest.raises(OSError, match="boom"):
+        matrix._spawn_ranks()
+    assert events == [("spawn", 3001), ("killpg", 3001, signal.SIGKILL), ("wait", 3001)]
+
+    monkeypatch.syspath_prepend(str(here.parents[3] / "comm"))
+    entry = _load(
+        "_test_cute_hist_topk_matrix_cpu", here / "test_modeling_v2_cute_hist_topk_op_matrix.py"
+    )
+    monkeypatch.setattr(entry, "_sm103_devices", lambda: 4)
+    monkeypatch.setenv(entry._LAUNCH_ENV, "mpirun -n 8")
+    mpi_events: list[tuple] = []
+
+    def _wait(timeout=None):
+        mpi_events.append(("wait", timeout))
+        if timeout == 60:
+            raise subprocess.TimeoutExpired("mpi", timeout)
+        if timeout is not None:
+            raise KeyboardInterrupt()
+        return 0
+
+    monkeypatch.setattr(
+        entry.subprocess, "Popen", lambda *a, **k: SimpleNamespace(pid=4004, wait=_wait)
+    )
+    monkeypatch.setattr(
+        entry.os, "killpg", lambda pid, sig: mpi_events.append(("killpg", pid, sig))
+    )
+    with pytest.raises(KeyboardInterrupt):
+        entry.test_cute_hist_topk_tp8_op_matrix()
+    assert mpi_events[1:] == [
+        ("killpg", 4004, signal.SIGTERM),
+        ("wait", 60),
+        ("killpg", 4004, signal.SIGKILL),
+        ("wait", None),
+    ]

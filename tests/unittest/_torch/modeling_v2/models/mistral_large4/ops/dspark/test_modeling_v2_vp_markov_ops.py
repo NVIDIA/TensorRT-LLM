@@ -257,7 +257,8 @@ def test_symm_pair_exchange_reduce_reference_and_guards() -> None:
     # Two ranks, 3 rows, 2 splits:
     # - row 0: rank 1 wins with numeric FP32 token ID 7.0 (not bitcast 1088421888)
     # - row 1: cross-rank tie at 5.0 -> lower index 42 wins over 100
-    # - row 2: NaN on rank 1 beats finite 99.0 on rank 0
+    # - row 2: non-canonical NaN payload 0x7FC00001 on rank 1 beats finite 99.0 and keeps payload bits
+    non_canon_nan = torch.tensor(0x7FC00001, dtype=torch.int32).view(torch.float32).item()
     r0 = torch.tensor(
         [
             [1.0, 10.0, 2.0, 20.0],
@@ -270,7 +271,7 @@ def test_symm_pair_exchange_reduce_reference_and_guards() -> None:
         [
             [8.5, 7.0, -1.0, 9.0],
             [5.0, 42.0, 4.0, 2.0],
-            [float("nan"), 19.0, 3.0, 4.0],
+            [non_canon_nan, 19.0, 3.0, 4.0],
         ],
         dtype=torch.float32,
     )
@@ -285,7 +286,7 @@ def test_symm_pair_exchange_reduce_reference_and_guards() -> None:
         assert ref_pairs[0, 1].item() == pytest.approx(7.0)
         assert ref_pairs[1, 0].item() == pytest.approx(5.0)
         assert ref_pairs[1, 1].item() == pytest.approx(42.0)
-        assert torch.isnan(ref_pairs[2, 0])
+        assert ref_pairs[2, 0].view(torch.int32).item() == 0x7FC00001
         assert ref_pairs[2, 1].item() == pytest.approx(19.0)
         if mode == 1:
             assert ref_tok.tolist() == [7, 42, 19]
@@ -296,6 +297,20 @@ def test_symm_pair_exchange_reduce_reference_and_guards() -> None:
             assert ref_tok_i32[:, 0].tolist() == [-1, -1, -1]
         else:
             assert torch.equal(ref_tok_i32, tokens_i32)
+
+    # Sentinel NaN 0xFFFFFFFF is normalized to canonical 0x7FC00000 matching kernel publish.
+    s_nan = torch.tensor(-1, dtype=torch.int32).view(torch.float32).item()
+    sp, st, _ = symm_pair_exchange_reduce.reference(
+        None,
+        [torch.tensor([[5.0, 1.0]]), torch.tensor([[s_nan, 23.0]])],
+        1,
+        torch.empty(1, 2),
+        torch.empty(1, dtype=torch.int64),
+        torch.empty(1, 1, dtype=torch.int32),
+        0,
+        1,
+    )
+    assert sp[0, 0].view(torch.int32).item() == 0x7FC00000 and st.tolist() == [23]
 
     with pytest.raises(ValueError, match="mode must be 0, 1, or 2"):
         symm_pair_exchange_reduce.is_valid(
@@ -402,20 +417,96 @@ def test_symm_fused_markov_step_reference_width512_gate_tanh_and_token_write() -
     )
 
     fake_ex = SimpleNamespace(compiled_fused_step0=object(), compiled_fused_stepn=object())
+    # Oversized local_pairs buffer (3 rows for 2 active state rows) is valid and slices to state rows.
+    r0_pad = torch.cat((r0, torch.tensor([[99.0, 31.0, 0.0, 0.0]])), dim=0)
+    r1_pad = torch.cat((r1, torch.tensor([[88.0, 30.0, 0.0, 0.0]])), dim=0)
+    pad_kw = dict(
+        do_exchange=True,
+        splits=splits,
+        anchor_tok=anchor,
+        tokens_out=tokens_out,
+        write_col=1,
+        emb_w=emb_w,
+        state_in=state_in,
+        w_se=w_se,
+        h_proj=h_proj,
+        joint_bias=joint_bias,
+        state_out=state_out,
+        emitted_out=emitted_out,
+    )
+    symm_fused_markov_step.is_valid(fake_ex, local_pairs=r0_pad, **pad_kw)
+    ns_pad, em_pad, toks_pad = symm_fused_markov_step.reference(
+        None, local_pairs=[r0_pad, r1_pad], **pad_kw
+    )
+    assert torch.equal(ns_pad, ns) and torch.equal(em_pad, em) and torch.equal(toks_pad, toks)
+
     with pytest.raises(ValueError, match="512"):
         symm_fused_markov_step.is_valid(
             fake_ex,
-            do_exchange=True,
             local_pairs=r0,
-            splits=splits,
-            anchor_tok=anchor,
-            tokens_out=tokens_out,
-            write_col=1,
-            emb_w=torch.zeros(vocab, 16, dtype=torch.bfloat16),
-            state_in=state_in,
-            w_se=w_se,
-            h_proj=h_proj,
-            joint_bias=joint_bias,
-            state_out=state_out,
-            emitted_out=emitted_out,
+            **{**pad_kw, "emb_w": torch.zeros(vocab, 16, dtype=torch.bfloat16)},
         )
+
+
+@pytest.mark.cpu_only
+def test_symm_vp_markov_launchers_clean_up_on_popen_failure_and_interrupt(monkeypatch) -> None:
+    """Verify worker cleanup on partial Popen failure and MPI job cleanup on KeyboardInterrupt."""
+    import importlib.util
+    import signal
+    import subprocess
+    from pathlib import Path
+
+    here = Path(__file__).resolve().parent
+
+    def _load(name: str, path: Path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    matrix = _load("_symm_vp_markov_op_matrix_cpu", here / "_symm_vp_markov_op_matrix.py")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    events: list[tuple] = []
+
+    def _failing_popen(*_a, **_k):
+        if events:
+            raise OSError("boom")
+        events.append(("spawn", 1001))
+        return SimpleNamespace(
+            pid=1001, wait=lambda timeout=None: events.append(("wait", 1001)) or 0
+        )
+
+    monkeypatch.setattr(matrix.subprocess, "Popen", _failing_popen)
+    monkeypatch.setattr(matrix.os, "killpg", lambda pid, sig: events.append(("killpg", pid, sig)))
+    with pytest.raises(OSError, match="boom"):
+        matrix._spawn_ranks()
+    assert events == [("spawn", 1001), ("killpg", 1001, signal.SIGKILL), ("wait", 1001)]
+
+    monkeypatch.syspath_prepend(str(here.parents[3] / "comm"))
+    entry = _load("_test_symm_vp_markov_ops_cpu", here / "test_modeling_v2_symm_vp_markov_ops.py")
+    monkeypatch.setattr(entry, "_supported_devices", lambda: 4)
+    monkeypatch.setenv(entry._LAUNCH_ENV, "mpirun -n 8")
+    mpi_events: list[tuple] = []
+
+    def _wait(timeout=None):
+        mpi_events.append(("wait", timeout))
+        if timeout == 60:
+            raise subprocess.TimeoutExpired("mpi", timeout)
+        if timeout is not None:
+            raise KeyboardInterrupt()
+        return 0
+
+    monkeypatch.setattr(
+        entry.subprocess, "Popen", lambda *a, **k: SimpleNamespace(pid=2002, wait=_wait)
+    )
+    monkeypatch.setattr(
+        entry.os, "killpg", lambda pid, sig: mpi_events.append(("killpg", pid, sig))
+    )
+    with pytest.raises(KeyboardInterrupt):
+        entry.test_symm_vp_markov_multinode_mpi_ranks()
+    assert mpi_events[1:] == [
+        ("killpg", 2002, signal.SIGTERM),
+        ("wait", 60),
+        ("killpg", 2002, signal.SIGKILL),
+        ("wait", None),
+    ]

@@ -820,7 +820,9 @@ class Ml4MxGemvSwiglu(OpWrapper):
         # MV2-EXCEPTION(op): shape-boundary fallback past MAX_TOKENS (or unconfigured shape)
         # executes flashinfer_silu_and_mul followed by ml4_mx_gemv (or DeepGEMM) in sequence.
         act = _silu_and_mul(gate_up)
-        return ml4_mx_gemv(act, weight, weight_scale, weight_scale_dg=weight_scale_dg)
+        return ml4_mx_gemv(
+            act, weight, weight_scale, weight_scale_dg=weight_scale_dg, use_pdl=use_pdl
+        )
 
     def reference(
         self,

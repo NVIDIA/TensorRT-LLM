@@ -570,12 +570,14 @@ def _reduce_global_argmax_pairs(
         .values
     )
     winners = torch.where(has_nan, is_nan, vals == finite_max)
-    best_idx = torch.where(winners, idxs, torch.iinfo(torch.int64).max).min(dim=1).values
-    best_val = torch.where(
-        has_nan.squeeze(1),
-        torch.full((vals.shape[0],), float("nan"), dtype=vals.dtype, device=vals.device),
-        finite_max.squeeze(1),
-    )
+    masked_idxs = torch.where(winners, idxs, torch.iinfo(torch.int64).max)
+    best_idx, best_pos = masked_idxs.min(dim=1)
+    best_val = vals.gather(1, best_pos.unsqueeze(1)).squeeze(1)
+    sentinel_nan = best_val.view(torch.int32) == -1
+    canonical_nan = torch.full(
+        best_val.shape, 0x7FC00000, dtype=torch.int32, device=best_val.device
+    ).view(torch.float32)
+    best_val = torch.where(sentinel_nan, canonical_nan, best_val)
     return best_val, best_idx
 
 
@@ -776,11 +778,12 @@ class SymmFusedMarkovStep(OpWrapper):
         state_out: torch.Tensor,
         emitted_out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del state_out, emitted_out
+        del emitted_out
         tok_out = tokens_out.clone()
         if do_exchange:
             pairs_per_rank = _gather_rank_pairs(exchange, local_pairs)
-            rows = pairs_per_rank[0].shape[0]
+            rows = state_out.shape[0]
+            pairs_per_rank = [pairs[:rows] for pairs in pairs_per_rank]
             _, tok = _reduce_global_argmax_pairs(pairs_per_rank, splits)
             tok_out[:rows, write_col] = tok.to(torch.int32)
         else:

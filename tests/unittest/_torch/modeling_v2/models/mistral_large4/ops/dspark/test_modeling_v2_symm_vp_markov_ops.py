@@ -62,6 +62,21 @@ def test_symm_vp_markov_world4() -> None:
     _rank_job.run("symm_vp_markov", world_size=_WORLD_SIZE, directory=_HERE)
 
 
+def _terminate_job(job: subprocess.Popen) -> None:
+    try:
+        os.killpg(job.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        job.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(job.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        job.wait()
+
+
 @pytest.mark.no_xdist
 def test_symm_vp_markov_multinode_mpi_ranks() -> None:
     if _supported_devices() < _WORLD_SIZE:
@@ -78,11 +93,9 @@ def test_symm_vp_markov_multinode_mpi_ranks() -> None:
     try:
         code = job.wait(timeout=deadline)
     except subprocess.TimeoutExpired:
-        os.killpg(job.pid, signal.SIGTERM)
-        try:
-            job.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(job.pid, signal.SIGKILL)
-            job.wait()
+        _terminate_job(job)
         raise AssertionError(f"the multi-node job did not finish in {deadline}s (wedged)") from None
+    except BaseException:
+        _terminate_job(job)
+        raise
     assert code == 0, f"the multi-node job exited {code}: {shlex.join(command)}"

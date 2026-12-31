@@ -104,6 +104,33 @@ def check_symm_pair_exchange_reduce_cells() -> None:
         _assert_same_on_every_rank(out_tok, f"{cell.why} out_tok")
         _assert_same_on_every_rank(tokens_i32, f"{cell.why} tokens_i32")
 
+    # Non-canonical NaN payload (0x7FC00001) preserved bitwise and sentinel (0xFFFFFFFF) normalized.
+    nan_rows, nan_splits = 2, 8
+    nan_pairs = _make_local_pairs(nan_rows, nan_splits, 777)
+    if RANK == 0:
+        nan_pairs[0, 0] = torch.tensor(0x7FC00001, dtype=torch.int32, device="cuda").view(
+            torch.float32
+        )
+        nan_pairs[0, 1] = 19.0
+        nan_pairs[1, 0] = torch.tensor(-1, dtype=torch.int32, device="cuda").view(torch.float32)
+        nan_pairs[1, 1] = 23.0
+    out_pairs = torch.full((nan_rows, 2), -1.0, dtype=torch.float32, device="cuda")
+    out_tok = torch.full((nan_rows,), -1, dtype=torch.int64, device="cuda")
+    tokens_i32 = torch.full((nan_rows, 4), -1, dtype=torch.int32, device="cuda")
+    ref_pairs, ref_tok, _ = reduce_op.reference(
+        EXCHANGE, nan_pairs, nan_splits, out_pairs, out_tok, tokens_i32, 0, 0
+    )
+    with validating(reduce_op):
+        reduce_op(EXCHANGE, nan_pairs, nan_splits, out_pairs, out_tok, tokens_i32, 0, 0)
+    torch.cuda.synchronize()
+    assert torch.equal(out_pairs.view(torch.int32), ref_pairs.view(torch.int32)), (
+        "NaN payload / sentinel canonicalization bitwise mismatch"
+    )
+    assert out_pairs[0, 0].view(torch.int32).item() == 0x7FC00001
+    assert out_pairs[1, 0].view(torch.int32).item() == 0x7FC00000
+    assert torch.equal(out_tok, ref_tok)
+    _assert_same_on_every_rank(out_pairs, "nan_payload out_pairs")
+
 
 def check_symm_fused_markov_step_cells() -> None:
     mine = [c for c in fused_op.CELLS if c.spec["world"] == WORLD]
@@ -276,14 +303,7 @@ def _spawn_ranks() -> None:
         TLLM_DISABLE_MPI="1",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
-    children = [
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), _WORKER_FLAG],
-            env=dict(env, RANK=str(r)),
-            start_new_session=True,
-        )
-        for r in range(world_size)
-    ]
+    children: list[subprocess.Popen] = []
 
     def _kill_all() -> None:
         for p in children:
@@ -298,6 +318,14 @@ def _spawn_ranks() -> None:
     live = set(range(world_size))
     failure = None
     try:
+        for r in range(world_size):
+            children.append(
+                subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), _WORKER_FLAG],
+                    env=dict(env, RANK=str(r)),
+                    start_new_session=True,
+                )
+            )
         while live and failure is None:
             if time.monotonic() > deadline:
                 failure = f"did not finish in {DEADLINE_S}s (wedged)"

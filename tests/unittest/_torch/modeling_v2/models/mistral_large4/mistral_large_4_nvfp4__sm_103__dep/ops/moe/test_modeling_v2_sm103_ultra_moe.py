@@ -503,7 +503,13 @@ def test_sm103_ultra_moe_cells_parity(cell) -> None:
         chunk_cos = torch.nn.functional.cosine_similarity(
             out_chunked.float().reshape(1, -1), out_single.float().reshape(1, -1)
         ).item()
-        assert chunk_cos >= 0.99999, f"chunked vs single cosine too low: {chunk_cos}"
+        chunk_rel_l2 = (
+            torch.linalg.norm(out_chunked.float() - out_single.float())
+            / torch.linalg.norm(out_single.float()).clamp_min(1e-6)
+        ).item()
+        assert chunk_cos >= 0.99999 and chunk_rel_l2 <= 0.01, (
+            f"chunked vs single mismatch: cos={chunk_cos}, rel_l2={chunk_rel_l2}"
+        )
 
         empty_ids = (
             torch.arange(0, top_k, dtype=torch.int32, device=device) + nonlocal_base

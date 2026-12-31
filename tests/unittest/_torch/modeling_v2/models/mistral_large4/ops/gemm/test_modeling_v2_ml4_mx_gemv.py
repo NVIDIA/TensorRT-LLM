@@ -288,3 +288,59 @@ def test_ml4_mx_gemv_swiglu_midm_and_fallback(m: int, k: int) -> None:
     out = ml4_mx_gemv_swiglu(gu, w, ws_r128c4, weight_scale_dg=ws_dg)
     expected = ml4_mx_gemv_swiglu.reference(gu, w, ws_r128c4)
     assert_within_ulp(out, expected, element_ulp=4.0, rms_ulp=2.0)
+
+
+@pytest.mark.cpu_only
+def test_ml4_mx_gemv_swiglu_fallback_forwards_use_pdl(monkeypatch) -> None:
+    """SwiGLU fallback shape (m=16, n=6144, k=1536) forwards `use_pdl` to `ml4_mx_gemv`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm import (  # noqa: E501
+        ml4_mx_gemv as mod,
+    )
+
+    m, n, k = 16, 6144, 1536
+    assert not serves(n, k, m, x_bf16=True, x_swiglu=True)
+    assert serves(n, k, m, x_bf16=True)
+
+    seen_pdl: list[bool | None] = []
+    monkeypatch.setattr(mod, "_silu_and_mul", lambda gu: gu[:, :k])
+    monkeypatch.setattr(
+        mod,
+        "ml4_mx_gemv",
+        lambda act, w, ws, *, weight_scale_dg=None, use_pdl=None: (
+            seen_pdl.append(use_pdl) or torch.empty((act.shape[0], w.shape[0]), dtype=act.dtype)
+        ),
+    )
+
+    gu = torch.empty((m, 2 * k), dtype=torch.bfloat16)
+    w = torch.empty((n, k), dtype=torch.uint8)
+    ws = torch.empty((1,), dtype=torch.uint8)
+    for flag in (False, True):
+        out = ml4_mx_gemv_swiglu(gu, w, ws, use_pdl=flag)
+        assert out.shape == (m, n)
+    assert seen_pdl == [False, True]
+
+
+@_requires_sm103
+def test_ml4_mx_gemv_swiglu_fallback_pdl_cache_keys() -> None:
+    """Fallback (m=16, n=6144, k=1536) with `use_pdl=False` adds no `use_pdl=True` cache entry."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm import (  # noqa: E501
+        ml4_mx_gemv as mod,
+    )
+
+    m, n, k = 16, 6144, 1536
+    w, ws_r128c4, ws_dg = _weights(n, k, seed=2200)
+    gu = torch.randn((m, 2 * k), dtype=torch.bfloat16, device="cuda")
+
+    def _shape_keys(pdl: bool) -> set[tuple]:
+        return {key for key in mod._COMPILED if key[0] == n and key[1] == k and key[-1] is pdl}
+
+    before_true = _shape_keys(True)
+    out_off = ml4_mx_gemv_swiglu(gu, w, ws_r128c4, weight_scale_dg=ws_dg, use_pdl=False)
+    assert _shape_keys(True) == before_true
+    assert _shape_keys(False)
+
+    out_on = ml4_mx_gemv_swiglu(gu, w, ws_r128c4, weight_scale_dg=ws_dg, use_pdl=True)
+    assert _shape_keys(True)
+    expected = ml4_mx_gemv_swiglu.reference(gu, w, ws_r128c4)
+    assert_within_ulp(out_off, expected, element_ulp=4.0, rms_ulp=2.0)
+    assert_within_ulp(out_on, expected, element_ulp=4.0, rms_ulp=2.0)

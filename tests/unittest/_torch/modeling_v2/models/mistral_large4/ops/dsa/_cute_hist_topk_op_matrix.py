@@ -204,14 +204,7 @@ def _spawn_ranks() -> None:
         TLLM_DISABLE_MPI="1",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
-    children = [
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), _WORKER_FLAG],
-            env=dict(env, RANK=str(r)),
-            start_new_session=True,
-        )
-        for r in range(world_size)
-    ]
+    children: list[subprocess.Popen] = []
 
     def _kill_all() -> None:
         for p in children:
@@ -226,6 +219,14 @@ def _spawn_ranks() -> None:
     live = set(range(world_size))
     failure = None
     try:
+        for r in range(world_size):
+            children.append(
+                subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), _WORKER_FLAG],
+                    env=dict(env, RANK=str(r)),
+                    start_new_session=True,
+                )
+            )
         while live and failure is None:
             if time.monotonic() > deadline:
                 failure = f"did not finish in {DEADLINE_S}s (wedged)"

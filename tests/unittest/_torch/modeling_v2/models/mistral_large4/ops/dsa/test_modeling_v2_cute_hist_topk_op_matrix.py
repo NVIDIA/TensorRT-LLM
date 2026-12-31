@@ -58,6 +58,21 @@ def _constants():
     return module
 
 
+def _terminate_job(job: subprocess.Popen) -> None:
+    try:
+        os.killpg(job.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        job.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(job.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        job.wait()
+
+
 @pytest.mark.no_xdist
 def test_cute_hist_topk_tp8_op_matrix() -> None:
     """Run all distributed TP8 ``CuteHistTopk.CELLS`` entries against the global reference."""
@@ -77,15 +92,13 @@ def test_cute_hist_topk_tp8_op_matrix() -> None:
         try:
             code = job.wait(timeout=deadline)
         except subprocess.TimeoutExpired:
-            os.killpg(job.pid, signal.SIGTERM)
-            try:
-                job.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                os.killpg(job.pid, signal.SIGKILL)
-                job.wait()
+            _terminate_job(job)
             raise AssertionError(
                 f"the TP8 ISS job did not finish in {deadline}s (wedged)"
             ) from None
+        except BaseException:
+            _terminate_job(job)
+            raise
         assert code == 0, f"the TP8 ISS job exited {code}: {shlex.join(command)}"
         return
 
