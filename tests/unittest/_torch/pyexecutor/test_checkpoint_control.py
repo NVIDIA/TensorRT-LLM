@@ -556,15 +556,18 @@ def native_control(protected_engine):
     [
         ("unused_tail", None),
         ("missing_backing", "backing"),
-        ("orphan_row", "owners"),
+        ("orphan_row", "owners do not match"),
+        ("unexpected_owner", "owners do not match"),
+        ("user_owner", "user KV owner: 42"),
         ("swapped_rows", "resident storage"),
-        ("wrong_owner", "owner"),
-        ("suspended", "owner"),
-        ("committed_prefix", "owner"),
+        ("wrong_owner", "owner 42 (row 0) has cache ID 41"),
+        ("suspended", "owner 42 (row 0) is inactive"),
+        ("committed_prefix", "owner 42 (row 0) has committed tokens"),
+        ("batch_member", "Batch-owned page table"),
         ("evictable_prefix", "evictable"),
         ("stale_table", "page table"),
         ("stale_host_row", "page table"),
-        ("missing_live_page", "page table"),
+        ("missing_live_page", "group 0, beam 0: missing live page at block 0"),
         ("expired_window_page", None),
         ("scaled_guard", None),
         ("wrong_guard", "guard"),
@@ -575,7 +578,12 @@ def native_control(protected_engine):
         ("unchanged", None),
     ],
 )
-def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, change, error) -> None:
+def test_resident_tp1_restore_gates_admission(
+    native_control: NativeCheckpoint,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    error: str | None,
+) -> None:
     """Exercise real rank restore and admission with native KV/CUDA reads at the boundary."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _GUARD_PAGE_REQUEST_ID
 
@@ -585,6 +593,8 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
     control._host = socket.gethostname()
     control._device_uuid = "test-gpu"
     engine.device_id = 0
+    engine.control_action = MagicMock()
+    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
     monkeypatch.setattr("torch.cuda.set_device", lambda device: None)
     monkeypatch.setattr(
         "torch.cuda.get_device_properties", lambda device: SimpleNamespace(uuid="test-gpu")
@@ -617,7 +627,7 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
     manager.impl.is_memory_ready.return_value = True
     manager.impl.is_stats_excluded.return_value = True
     pool = SimpleNamespace(total=8, free=7, evictable=0)
-    manager.impl.get_storage_statistics.return_value = [pool]
+    manager.get_storage_statistics.return_value = [pool]
     manager.index_mapper = MagicMock()
     manager.index_mapper.size.return_value = 1
     rows = {owner: 0}
@@ -629,6 +639,7 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
     manager.host_kv_cache_block_offsets = {(0, 0, 0): host_row}
     cache = SimpleNamespace(
         id=owner,
+        batch_row=None,
         is_active=True,
         num_committed_tokens=0,
         capacity=1,
@@ -652,21 +663,49 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         manager.host_kv_cache_block_offsets[0, 1, 0] = array("i", [4, -1])
         pool.free -= 1
     control.profile = CheckpointProfile(profile_digest="a" * 64, cohort_digest="b" * 64, ranks=[0])
+    queue.open_checkpoint_admission("source")
+    assert queue.can_enqueue_request()
+    control.session_id = None
+    control._parked = None
+    control._baseline = None
+    source = CheckpointContext(
+        protocol_version=1,
+        operation_id="prepare",
+        session_id="source",
+        session_kind="source",
+        template_id="template",
+        profile_digest=control.profile.profile_digest,
+        cohort_digest=control.profile.cohort_digest,
+        expected_state_version=0,
+        time_budget_seconds=60,
+    )
+    prepared = control._run_message(
+        {
+            "step": CheckpointStep.PREPARE.value,
+            "context": source.model_dump(),
+            "remaining_seconds": source.time_budget_seconds,
+        }
+    )
+    assert not queue.can_enqueue_request()
     if change == "missing_live_page":
         # Agreement between three invalid tables must not establish a capture baseline.
-        with pytest.raises(RuntimeError, match="page table"):
-            control._inventory()
-        assert not queue.can_enqueue_request()
+        assert error is not None and error in prepared["error"]
+        assert control._baseline is None
+        assert queue.admission_state is RequestAdmissionState.FAILED
         return
-    control._baseline = control._inventory()
-    control._phase = CheckpointStep.PREPARE
-    control._source_session_id = "source"
+    assert prepared["error"] is None
+    assert control._phase is CheckpointStep.PREPARE
     if change == "unused_tail":
         table[1] = 5
     elif change == "missing_backing":
         manager.impl.is_memory_ready.return_value = False
+        manager.impl.is_stats_excluded.reset_mock()
     elif change == "orphan_row":
         manager.index_mapper.size.return_value += 1
+    elif change == "unexpected_owner":
+        manager.kv_cache_map[43] = SimpleNamespace(num_committed_tokens=0)
+    elif change == "user_owner":
+        manager.impl.is_stats_excluded.return_value = False
     elif change == "swapped_rows":
         # Keep both page tables valid. Only the retained owner-to-row mapping changes.
         rows[owner], rows[43] = rows[43], rows[owner]
@@ -678,6 +717,8 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         cache.is_active = False
     elif change == "committed_prefix":
         cache.num_committed_tokens = 1
+    elif change == "batch_member":
+        cache.batch_row = 0
     elif change == "evictable_prefix":
         pool.evictable = 1
     elif change == "stale_table":
@@ -690,27 +731,34 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         manager.guard_page_index.return_value = 7
     elif change == "leaked_page":
         pool.free -= 1
-    ctx = CheckpointContext(
-        protocol_version=1,
-        operation_id="restore",
-        session_id="destination",
-        session_kind="restore",
-        template_id="template",
-        profile_digest="a" * 64,
-        cohort_digest="b" * 64,
-        expected_state_version=0,
-        time_budget_seconds=1,
+    else:
+        assert change in (
+            "expired_window_page",
+            "scaled_guard",
+            "validation_end",
+            "activation_prepare",
+            "unchanged",
+        )
+    ctx = source.model_copy(
+        update={
+            "operation_id": "restore",
+            "session_id": "destination",
+            "session_kind": "restore",
+            "expected_state_version": 1,
+        }
     )
     message = {
-        "step": "restore",
+        "step": CheckpointStep.RESTORE.value,
         "context": ctx.model_dump(),
-        "remaining_seconds": 1,
-        "source_session_id": "source",
+        "remaining_seconds": ctx.time_budget_seconds,
+        "source_session_id": source.session_id,
     }
     if change == "scaled_guard":
         manager.get_batch_cache_indices.reset_mock()
     reply = control._run_message(message)
     assert not queue.can_enqueue_request()
+    if change == "missing_backing":
+        manager.impl.is_stats_excluded.assert_not_called()
     if change == "scaled_guard":
         manager.get_batch_cache_indices.assert_called_once_with(
             [_GUARD_PAGE_REQUEST_ID], layer_idx=3
@@ -718,7 +766,7 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
     if change in ("validation_end", "activation_prepare", "unchanged"):
         assert reply["error"] is None
         assert control._phase is CheckpointStep.RESTORE
-        reply = _validate_resident_tp1(control, ctx, pool, change, monkeypatch)
+        reply = _validate_resident_tp1(control, ctx, pool, change)
         if change == "unchanged":
             assert reply["error"] is None
             assert queue.can_enqueue_request()
@@ -734,20 +782,19 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         assert not queue.can_enqueue_request()
 
 
-def _validate_resident_tp1(control, ctx, pool, change, monkeypatch):
+def _validate_resident_tp1(
+    control: NativeCheckpoint, ctx: CheckpointContext, pool: SimpleNamespace, change: str
+) -> dict:
     """Change only pool occupancy at the selected boundary after a successful restore."""
-    engine = control.engine
-    queue = engine.executor_request_queue
-    engine.control_action = MagicMock()
-    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
+    queue = control.engine.executor_request_queue
 
-    def run(step, **kwargs):
+    def run(step: CheckpointStep, **kwargs: str) -> dict:
         assert not queue.can_enqueue_request()
         return control._run_message(
             {
                 "step": step.value,
                 "context": dict(ctx.model_dump(), operation_id=step.value),
-                "remaining_seconds": 1,
+                "remaining_seconds": ctx.time_budget_seconds,
                 **kwargs,
             }
         )

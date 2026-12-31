@@ -18,7 +18,7 @@ from tensorrt_llm.executor.checkpoint import (
     ValidateRuntimeRequest,
     checkpoint_probe_sampling_params,
 )
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 from tensorrt_llm.serve.checkpoint import ExecutorCheckpointBackend
 
 
@@ -45,9 +45,14 @@ def test_mpi_resident_checkpoint_lifecycle(tp: int, stop_at: str, monkeypatch) -
     }
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
+    # A gap at batch size three makes warmup reserve a real padding request.
+    graphs = CudaGraphConfig()
+    if tp == 1 and stop_at == "serving":
+        graphs = CudaGraphConfig(enable_padding=True, batch_sizes=[1, 2, 4])
     with LLM(
         model=str(llm_models_root() / "Qwen3/Qwen3-0.6B"),
         tensor_parallel_size=tp,
+        cuda_graph_config=graphs,
         allreduce_strategy="NCCL",
         max_batch_size=4,
         max_seq_len=512,

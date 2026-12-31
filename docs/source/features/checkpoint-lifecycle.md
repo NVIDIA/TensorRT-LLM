@@ -162,11 +162,20 @@ The private probe uses the normal executor submit and result path. It receives
 one internal, single-use permit. Public requests cannot obtain this permit.
 Generation must match reference tokens and replay a warmed graph on each rank.
 The engine then retires the probe and checks retained storage again.
-For resident TP1, the parked engine checks the graph padding and guard owners
-against the KV manager and scheduler rows. It compares each live page-table
-entry with the slot held by the native cache, ignoring unused table tails.
-Changed resident slot assignments or GPU pool occupancy fail validation;
-public admission stays closed. This check does not apply to compact capture.
+
+For resident TP1, `prepare_capture` records KV owners, scheduler rows, live
+page indices and GPU pool occupancy. Only CUDA graph padding requests and the
+optional KV guard page (`TRTLLM_KV_GUARD_PAGE`) can own KV storage.
+The engine compares live page-table entries with native slots and ignores
+unused entries. It rejects Batch-owned tables because the manager's host
+rows do not track those tables.
+
+The engine checks this baseline at restore, after private validation and
+before it commits activation. If any check fails, the operation fails and
+public admission stays closed. TP2 retains its existing owner and committed
+token checks. The additional checks need a TP2 test that verifies a failure
+on one rank keeps both ranks closed.
+
 Before `prepare_capture`, select the probe's prompt token IDs and generate its
 reference with the same model and resolved profile. Choose a reference length
 `N` from 2 through 64 and use the shared helper for reference generation:
