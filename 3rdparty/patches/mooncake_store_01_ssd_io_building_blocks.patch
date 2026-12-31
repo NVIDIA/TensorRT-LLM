@@ -1829,7 +1829,7 @@ index 2a3292e4..c47bc6a3 100644
      set_tests_properties(nvlink_host_numa_registration_test
                           PROPERTIES LABELS "nvlink_vmm_unit")
 diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-index 8ff0c4e5..9697d523 100644
+index 8ff0c4e5..1ec4ed2f 100644
 --- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 +++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 @@ -8,6 +8,7 @@
@@ -1840,7 +1840,7 @@ index 8ff0c4e5..9697d523 100644
  #include "cuda_alike.h"
  #include "transfer_engine.h"
  #include "transfer_metadata.h"
-@@ -39,6 +40,84 @@ class NvlinkTransportTestPeer {
+@@ -39,6 +40,122 @@ class NvlinkTransportTestPeer {
      using RemoveLocalMemoryBufferOp =
          NvlinkTransport::RemoveLocalMemoryBufferOp;
      using UpdateLocalSegmentDescOp = NvlinkTransport::UpdateLocalSegmentDescOp;
@@ -1887,6 +1887,44 @@ index 8ff0c4e5..9697d523 100644
 +        entry.pin = new NvlinkTransport::MappingPin();
 +        entry.owns_fabric_handle = true;
 +    }
++    // Records the mappings closed through the IPC policy (fake mappings are
++    // never opened, so nothing is really closed).
++    struct ClosePolicy : GpuIpcTransportPolicy {
++        std::shared_ptr<GpuIpcTransportPolicy> inner;
++        mutable std::vector<void*> closed;
++        const char* protocol() const override { return inner->protocol(); }
++        const char* displayName() const override {
++            return inner->displayName();
++        }
++        int selectStreamDevice(const void* local, const void* src,
++                               const void* dst) const override {
++            return inner->selectStreamDevice(local, src, dst);
++        }
++        cudaError_t openIpcMemHandle(void** address, cudaIpcMemHandle_t handle,
++                                     const std::string& location,
++                                     int& device) const override {
++            return inner->openIpcMemHandle(address, handle, location, device);
++        }
++        cudaError_t closeIpcMemHandle(void* address, int) const override {
++            closed.push_back(address);
++            return cudaSuccess;
++        }
++    };
++    // Routes the mapping at `addr` through the IPC close path, at `shm_addr`.
++    static std::shared_ptr<ClosePolicy> RecordCloses(
++        NvlinkTransport& transport) {
++        auto policy = std::make_shared<ClosePolicy>();
++        policy->inner = transport.policy_;
++        transport.policy_ = policy;
++        transport.use_fabric_mem_ = false;
++        return policy;
++    }
++    static void UseIpcClose(NvlinkTransport& transport, uint64_t target_id,
++                            uint64_t addr, void* shm_addr) {
++        auto& entry = transport.remap_entries_[{target_id, addr}];
++        entry.owns_fabric_handle = false;
++        entry.shm_addr = shm_addr;
++    }
 +    static size_t RetiredCount(NvlinkTransport& transport) {
 +        return transport.retired_remap_entries_.size();
 +    }
@@ -1925,7 +1963,7 @@ index 8ff0c4e5..9697d523 100644
  
      static std::unique_ptr<NvlinkHostNumaAllocation> MakeOwnedRange(
          void* base, size_t length, const DriverApi& api, bool mapped = false) {
-@@ -959,6 +1038,169 @@ TEST(NvlinkHostNumaRegistrationTest,
+@@ -959,6 +1076,178 @@ TEST(NvlinkHostNumaRegistrationTest,
      EXPECT_TRUE(ob->Release().ok());
  }
  
@@ -2050,7 +2088,12 @@ index 8ff0c4e5..9697d523 100644
 +        NvlinkTransportTestPeer::InstallMapping(transport, kPeerId, buffer,
 +                                                r + 1);
 +        NvlinkTransportTestPeer::PinMapping(transport, kPeerId, buffer.addr);
++        NvlinkTransportTestPeer::UseIpcClose(
++            transport, kPeerId, buffer.addr,
++            reinterpret_cast<void*>(buffer.addr));
 +    }
++    auto closes = NvlinkTransportTestPeer::RecordCloses(transport);
++    const std::vector<void*> closed_a{reinterpret_cast<void*>(0x10000)};
 +    const std::string peer_name = peer->name;
 +    ASSERT_EQ(metadata->addLocalSegment(kPeerId, peer_name, std::move(peer)),
 +              0);
@@ -2087,8 +2130,12 @@ index 8ff0c4e5..9697d523 100644
 +    NvlinkTransportTestPeer::FreeSliceWithPin(pins[0], true);
 +    NvlinkTransportTestPeer::FreeSliceWithPin(pins[2], false);
 +    EXPECT_EQ(sweep(), 2U);
++    EXPECT_TRUE(closes->closed.empty());
 +    NvlinkTransportTestPeer::FreeSliceWithPin(pins[1], true);
 +    EXPECT_EQ(sweep(), 1U);  // A closed; B kept for its failed slice
++    EXPECT_EQ(closes->closed, closed_a);
++    EXPECT_EQ(sweep(), 1U);  // closed once
++    EXPECT_EQ(closes->closed, closed_a);
 +    NvlinkTransportTestPeer::DropMappings(transport);
 +}
 +
