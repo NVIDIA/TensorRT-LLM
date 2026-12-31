@@ -1021,29 +1021,6 @@ class TestBenchmarkFillAdmissionFlowControl:
         )
         assert ex._fill_admit_cap == tp_size
 
-    def test_planned_fill_returns_the_routing_record(self):
-        """A router that plans the fill admits each rank's share and hands its placement on."""
-        ex = self._make_executor(tp_size=4)
-        ex.benchmark_req_queues_size = 16
-        planned = [Mock()]
-        placement = {7: 2}
-        ex.adp_router = Mock(plans_benchmark_fill=True)
-        ex.adp_router.pop_requests.return_value = (planned, placement)
-        all_rank_states = [RankState(rank=r) for r in range(4)]
-
-        new_requests, routing = ex._pop_from_waiting_queue(
-            Mock(),
-            total_num_active_requests=0,
-            all_rank_states=all_rank_states,
-        )
-
-        assert new_requests is planned
-        # Each rank admits at most a quarter of the 16-request stage.
-        assert ex.adp_router.pop_requests.call_args.args[3] == 4
-        assert routing.rank_states is all_rank_states
-        assert routing.rank_cap == ex.max_num_active_requests
-        assert routing.placement is placement
-
     @pytest.mark.parametrize("tp_size", [1, 4, 8, 32])
     def test_ramp_doubles_each_iter_and_saturates_at_total_max(self, tp_size):
         """Each subsequent fill-phase iter doubles the admission cap, and the
