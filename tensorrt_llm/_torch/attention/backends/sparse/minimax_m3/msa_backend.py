@@ -1951,6 +1951,7 @@ class MiniMaxM3MsaSparseAttention(TrtllmAttention):
         # through the sparse backend payload.
         sparse_backend_args = forward_args.sparse_backend_args
         topk_indices = sparse_backend_args.topk_indices if sparse_backend_args is not None else None
+        # For sparse NVFP4, the MiniMax model must pass FP32 [Q, K, V] scales in forward_args.
         scales = forward_args.kv_scale_quant_orig
         forward_args.sparse_runtime_params.nvfp4_kv_dequant_scales = None
         if (

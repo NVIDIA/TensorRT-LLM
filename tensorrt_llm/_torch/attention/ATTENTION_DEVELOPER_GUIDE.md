@@ -421,10 +421,6 @@ A forward pass should leave both the fields and the contents of their tensors un
 - Use metadata for values shared across layers, including fixed limits and batch inputs prepared before each step.
 - Use `AttentionForwardArgs` for inputs to one layer call and values the backend computes during that call.
 
-A fixed KV cache scale can serve as a layer default. A caller can override it for one call.
-If `forward_args.kv_scale_quant_orig` is `None`, [`TrtllmAttention.forward`](backends/trtllm.py)
-fills it from `attn_layer_config.kv_scale_quant_orig`.
-
 **Next step**
 
 Extend `AttentionLayerConfig` to attention backends beyond `TrtllmAttention` and its subclasses.
