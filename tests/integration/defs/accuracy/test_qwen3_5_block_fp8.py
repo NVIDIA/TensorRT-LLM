@@ -13,10 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in TP1 GSM8K regression for the dense Qwen3.5-27B block-FP8 paths."""
+"""TP1 GSM8K regression for the dense Qwen3.5 block-FP8 paths on Qwen3.6-27B."""
 
 import json
-import os
 from collections import Counter
 from functools import wraps
 from pathlib import Path
@@ -28,6 +27,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.quantization import QuantAlgo
 
+from ..conftest import llm_models_root
 from .accuracy_core import GSM8K, HypothesisTestingParams
 
 
@@ -39,11 +39,11 @@ def _count_fusions(patch: pytest.MonkeyPatch) -> Counter[str]:
 
     hits: Counter[str] = Counter()
 
-    def track(owner, name: str, key: str) -> None:
+    def track(owner: object, name: str, key: str) -> None:
         original = getattr(owner, name)
 
         @wraps(original)
-        def counted(*args, **kwargs):
+        def counted(*args: object, **kwargs: object) -> object:
             result = original(*args, **kwargs)
             if result is not None:
                 hits[key] += 1
@@ -60,6 +60,7 @@ def _count_fusions(patch: pytest.MonkeyPatch) -> Counter[str]:
 
 
 def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextAttention
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
     evaluator = GSM8K.EVALUATOR_CLS(
@@ -93,8 +94,11 @@ def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
         ) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             assert llm.args.speculative_config is None
-            layers = llm._executor.engine.model_engine.model.modules()
-            projections = [m.in_proj_qkvz for m in layers if isinstance(m, Qwen3NextGatedDeltaNet)]
+            modules = list(llm._executor.engine.model_engine.model.modules())
+            projections = [m.in_proj_qkvz for m in modules if isinstance(m, Qwen3NextGatedDeltaNet)]
+            attention = [m for m in modules if isinstance(m, Qwen3NextAttention)]
+            assert attention
+            gate_in_backend = any(m.use_gqa_decode_fmha for m in attention)
             expected_dtype = torch.float8_e4m3fn if qkvz_fp8 else torch.bfloat16
             assert projections and all(
                 p.has_fp8_block_scales == qkvz_fp8 and p.weight.dtype == expected_dtype
@@ -113,23 +117,26 @@ def _score(model: Path, *, eager: bool, qkvz_fp8: bool, conv: bool) -> float:
             )
             assert evaluator.evaluated_samples == GSM8K.NUM_SAMPLES
             assert 0 < score <= 100
-            expected = {"residual", "output_gate", "gdn_norm", "gate_up"} if eager else set()
+            expected = {"residual", "gdn_norm", "gate_up"} if eager else set()
+            # GQA decode FMHA applies the gate inside the attention backend.
+            if eager and not gate_in_backend:
+                expected.add("output_gate")
             if conv:
                 expected.add("gdn_conv")
-            print(f"{eager=} {qkvz_fp8=} {conv=} GSM8K={score:.3f} hits={dict(hits)}")
+            print(
+                f"{eager=} {qkvz_fp8=} {conv=} {gate_in_backend=} "
+                f"GSM8K={score:.3f} hits={dict(hits)}"
+            )
             assert set(hits) == expected
             return score
 
 
 def test_qwen35_block_fp8_gsm8k(monkeypatch: pytest.MonkeyPatch) -> None:
     """Change one setting at a time without speculative decoding."""
-    path = os.getenv("QWEN3_5_27B_FP8_MODEL")
-    if not path:
-        pytest.skip("Set QWEN3_5_27B_FP8_MODEL to a local block-FP8 checkpoint")
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("The Gate/Up epilogue requires SM103")
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-    model = Path(path)
+    model = Path(llm_models_root()) / "Qwen3.6-27B-FP8"
     assert not (model / "hf_quant_config.json").exists(), "Use an HF FP8 config.json checkpoint"
     config = json.loads((model / "config.json").read_text(encoding="utf-8"))
     quant = config["quantization_config"]

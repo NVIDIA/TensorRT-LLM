@@ -16,8 +16,8 @@ on GB300 hardware.
 
 | Operation | Runtime requirements for the fused path | Default and control |
 | --- | --- | --- |
-| Output gate and activation quantization | SM 10.x, at least 1024 rows, contiguous gate matching the attention heads, total width divisible by 512 | Automatic. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` to disable. |
-| Gemma residual RMSNorm and activation quantization | SM 10.x, at least 1024 rows, dense MLP input width divisible by 512 and at most 16384 | Automatic. Same eager fusion switch. |
+| Output gate and activation quantization | SM 10.x, at least 1024 rows, contiguous gate matching the attention heads, total width divisible by 512. TensorRT LLM skips this fusion when GQA decode FMHA applies the gate inside attention. | Automatic. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` to disable. |
+| Gemma residual RMSNorm and activation quantization | SM 10.x, at least one prefill request, at least 1024 total rows, dense MLP input width divisible by 512 and at most 16384 | Automatic. Same eager fusion switch. |
 | Gated DeltaNet (GDN) gated RMSNorm and activation quantization | SM 10.x, at least 768 rows, groups of four 128-channel heads, gate strides `(any, 128, 1)` | Automatic. Same eager fusion switch. Each token needs a contiguous gate block. |
 | Gate/Up GEMM, SwiGLU and activation quantization | SM103 with 148 SMs (B300) or 152 SMs (GB300), at least 1024 rows, weights `[34816, 5120]`, matching native kernel | Automatic. Same eager fusion switch. |
 | GDN fused convolution with 32-token tiles | SM103, at least 1024 BF16 tokens, 128-channel heads and convolution width 4 | Off. Set `TRTLLM_GDN_FUSED_CONV=1` for fused convolution. Other eligible inputs use 16-token tiles. |
@@ -89,6 +89,15 @@ For residual RMSNorm, the attention output gate and GDN gated norm, INFO
 messages identify unsupported parallel layouts and channel dimensions.
 Set `TLLM_LOG_LEVEL=DEBUG` before startup to see when small batches or CUDA
 graph capture prevent fusion. Each process logs each reason once per fusion.
+
+The GSM8K regression runs four TP1 configurations on one B300 or GB300 without speculative decoding.
+The dense Qwen3.6-27B-FP8 checkpoint uses the Qwen3.5 architecture with 128 × 128 FP8 blocks.
+Set `LLM_MODELS_ROOT` to the directory that contains `Qwen3.6-27B-FP8` and `datasets/openai/gsm8k`.
+Run the test from the repository root.
+
+```bash
+python -m pytest -s tests/integration/defs/accuracy/test_qwen3_5_block_fp8.py::test_qwen35_block_fp8_gsm8k
+```
 
 For video captioning, hold input files, prompts, sampled frames, generation
 budget, warmup and stop conditions fixed. Time video reading through completion

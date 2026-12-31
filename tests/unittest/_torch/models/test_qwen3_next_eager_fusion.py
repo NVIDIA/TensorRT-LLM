@@ -308,6 +308,10 @@ def test_pre_moe_allreduce_runs_in_mixer_output_projection() -> None:
     assert mlp.call_args.kwargs["do_finalize"]
 
 
+class _StopInit(Exception):
+    pass
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_attention_takes_the_gqa_decode_kernel_where_the_model_declares_it(
     monkeypatch, enabled
@@ -319,9 +323,9 @@ def test_attention_takes_the_gqa_decode_kernel_where_the_model_declares_it(
 
     built = {}
 
-    def record_init(self, *args, **kwargs) -> None:
-        nn.Module.__init__(self)
+    def record_init(self, *args: object, **kwargs: object) -> None:
         built.update(kwargs)
+        raise _StopInit
 
     monkeypatch.setattr(Qwen3Attention, "__init__", record_init)
     config = SimpleNamespace(
@@ -330,7 +334,8 @@ def test_attention_takes_the_gqa_decode_kernel_where_the_model_declares_it(
         extra_attrs={"qwen3_next_decode_kernels": True} if enabled else {},
     )
 
-    modeling_qwen3_next.Qwen3NextAttention(config, layer_idx=0, fuse_qk_norm_rope=True)
+    with pytest.raises(_StopInit):
+        modeling_qwen3_next.Qwen3NextAttention(config, layer_idx=0, fuse_qk_norm_rope=True)
 
     assert built["use_gqa_decode_fmha"] is enabled
     assert built["fp8_output_gate"] is False
@@ -347,9 +352,9 @@ def test_attention_takes_the_prefill_kernels_where_the_model_declares_them(
 
     built = {}
 
-    def record_init(self, *args, **kwargs) -> None:
-        nn.Module.__init__(self)
+    def record_init(self, *args: object, **kwargs: object) -> None:
         built.update(kwargs)
+        raise _StopInit
 
     monkeypatch.setattr(Qwen3Attention, "__init__", record_init)
     config = SimpleNamespace(
@@ -358,15 +363,12 @@ def test_attention_takes_the_prefill_kernels_where_the_model_declares_them(
         extra_attrs={"qwen3_next_prefill_kernels": True} if declared else {},
     )
 
-    modeling_qwen3_next.Qwen3NextAttention(config, layer_idx=0, fuse_qk_norm_rope=True)
+    with pytest.raises(_StopInit):
+        modeling_qwen3_next.Qwen3NextAttention(config, layer_idx=0, fuse_qk_norm_rope=True)
 
     assert built["fp8_output_gate"] is declared
     assert built["context_fmha_head_dim_per_stage_kv"] == (256 if declared else 0)
     assert built["context_last_rows_only"] is False
-
-
-class _StopInit(Exception):
-    pass
 
 
 @pytest.mark.parametrize("declared", [False, True])
