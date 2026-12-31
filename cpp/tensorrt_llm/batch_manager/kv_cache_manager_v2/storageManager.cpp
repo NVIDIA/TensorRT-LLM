@@ -2108,6 +2108,12 @@ void StorageManager::_queueHostDrops(std::vector<Page*> const& pages, CacheLevel
                 {
                     continue;
                 }
+                // An unfenced disk read completes on its ticket, not on readyEvent.
+                if (page->ioFailed || (page->diskIoTicket && page->diskIoTicket->query() != DiskReadStatus::kOk))
+                {
+                    ++ringFull;
+                    continue;
+                }
                 PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
                 size_t const bytes = slotSize(level, pgIdx).at(PoolIndex{0});
                 if (bytes > mHostDropSlotBytes || mHostDropFree.empty())
@@ -5350,6 +5356,40 @@ void StorageManager::detachFailedPage(SharedPtr<Page> const& page)
     }
 }
 
+void StorageManager::recordFailedDiskTicket(std::shared_ptr<DiskIoTicket> const& ticket)
+{
+    if (!ticket)
+    {
+        recordDiskFailure();
+        return;
+    }
+    bool alreadyCounted = false;
+    auto writeIt = mCountedFailedTickets.begin();
+    for (auto it = mCountedFailedTickets.begin(); it != mCountedFailedTickets.end(); ++it)
+    {
+        auto locked = it->lock();
+        if (!locked)
+        {
+            continue;
+        }
+        if (locked.get() == ticket.get())
+        {
+            alreadyCounted = true;
+        }
+        if (writeIt != it)
+        {
+            *writeIt = std::move(*it);
+        }
+        ++writeIt;
+    }
+    mCountedFailedTickets.erase(writeIt, mCountedFailedTickets.end());
+    if (!alreadyCounted)
+    {
+        mCountedFailedTickets.emplace_back(ticket);
+        recordDiskFailure();
+    }
+}
+
 void StorageManager::waitForPageIo(Page& page)
 {
     if (!mHasDiskLevel || !page.diskIoTicket)
@@ -5360,6 +5400,7 @@ void StorageManager::waitForPageIo(Page& page)
     {
         promoteBackgroundDiskWrites(*bgWrite);
     }
+    mDiskIoWaitCount.fetch_add(1, std::memory_order_release);
     if (page.diskIoTicket->wait() == DiskReadStatus::kOk)
     {
         page.diskIoTicket.reset();
@@ -5368,8 +5409,9 @@ void StorageManager::waitForPageIo(Page& page)
     else
     {
         // Mark and detach this page immediately so callers observe ioFailed while sibling batch tickets still run.
+        auto const failedTicket = std::move(page.diskIoTicket);
         page.diskBackgroundWrite.reset();
-        recordDiskFailure();
+        recordFailedDiskTicket(failedTicket);
         detachFailedPage(page.sharedFromThis());
         reapDiskIo();
     }
@@ -5496,8 +5538,11 @@ void StorageManager::reapDiskIo()
             }
             continue;
         }
-        // Increment the monotonic failure counter even if weak page pointers already expired.
-        recordDiskFailure();
+        // Increment the monotonic failure counter once per failed ticket even if weak page pointers already expired.
+        for (auto const& ticket : failed)
+        {
+            recordFailedDiskTicket(ticket);
+        }
         size_t numFailedPages = 0;
         for (size_t i = 0; i < record.pages.size(); ++i)
         {
@@ -5508,6 +5553,11 @@ void StorageManager::reapDiskIo()
             ++numFailedPages;
             if (auto page = record.pages[i].lock())
             {
+                if (page->diskIoTicket == record.pageTickets[i])
+                {
+                    page->diskIoTicket.reset();
+                    page->diskBackgroundWrite.reset();
+                }
                 detachFailedPage(page);
             }
         }

@@ -639,6 +639,12 @@ public:
     void injectRetainedCopyInsertFailureForTesting(
         RetainedCopyInsertFaultStage stage, size_t count, size_t skip = 0) noexcept;
     void setPoisonTeardownTimeoutForTesting(std::chrono::milliseconds timeout) noexcept;
+
+    [[nodiscard]] uint64_t diskIoWaitCountForTesting() const noexcept
+    {
+        return mDiskIoWaitCount.load(std::memory_order_acquire);
+    }
+
     void waitRemoteIoIdle();
 
     friend class KvCacheManager;
@@ -1060,9 +1066,13 @@ private:
         std::shared_ptr<BackgroundDiskWrites const> backgroundWrite;
     };
 
+    void recordFailedDiskTicket(std::shared_ptr<DiskIoTicket> const& ticket);
+
     bool mHasDiskLevel{false};
     bool mLockStepDiskIo{false};
     std::atomic<uint64_t> mDiskFailureCount{0};
+    std::atomic<uint64_t> mDiskIoWaitCount{0};
+    std::vector<std::weak_ptr<DiskIoTicket const>> mCountedFailedTickets;
     std::vector<DiskBatchRecord> mInflightDiskBatches;
     std::vector<DeferredRelease> mDeferredReleases;
     mutable std::vector<WeakPtr<Page>> mFailedHeldPages;

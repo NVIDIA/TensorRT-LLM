@@ -1001,6 +1001,8 @@ private:
     // Latched when a deferred partial-reuse copy reads a source page whose disk read failed. Because the private copy
     // replaces that source page in this cache, pollDiskReads() and _copyPageToTreeBlock() check this flag.
     bool mDeferredCopySourceFailed = false;
+    // Set when resize() fails to relock rolled-back blocks. Only close() remains valid on this cache.
+    bool mRollbackFailed = false;
 
     PendingStats mPendingStats;
 

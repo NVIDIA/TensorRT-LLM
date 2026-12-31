@@ -24,6 +24,7 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/storageManager.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 #include "kv_cache_manager_v2/utils/math.h"
@@ -681,6 +682,10 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     TLLM_CHECK_DEBUG(!mFinishEvent.has_value());
 
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     if (mNeverResumed)
     {
         if (optionalReuseGroups && optionalReuseEndpoints)
@@ -1118,6 +1123,10 @@ bool KvCache::prefetch(CacheLevel target, int64_t* blocksMigrated)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     if (blocksMigrated != nullptr)
     {
         *blocksMigrated = 0;
@@ -1187,6 +1196,10 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        return DiskReadStatus::kFailed;
+    }
     auto& storageMgr = mManager->storage();
     if (!storageMgr.hasDiskLevel())
     {
@@ -1215,6 +1228,13 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
         if (!ticket)
         {
             continue;
+        }
+        if (wait)
+        {
+            if (auto bgWrite = page->diskBackgroundWrite.lock())
+            {
+                promoteBackgroundDiskWrites(*bgWrite);
+            }
         }
         DiskReadStatus const status = wait ? ticket->wait() : ticket->query();
         if (status == DiskReadStatus::kPending)
@@ -1251,6 +1271,10 @@ void KvCache::suspend()
         throw LogicError("A KvCache in a Batch cannot be suspended; remove it from the Batch first");
     }
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
     mOptionalCandidates.clear();
     TLLM_CHECK_DEBUG(_checkSanity());
@@ -2100,6 +2124,10 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
 {
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     if (mStatus == Status::UNMATERIALIZED)
     {
         throw LogicError("Cannot resize while cache memory is released");
@@ -2336,7 +2364,9 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 _recoverExcessScratchSlots(excessScratchSlots);
                 try
                 {
+                    auto markRollbackFailed = FuncGuard([this]() { mRollbackFailed = true; });
                     _lockHeldBlocks(backupHolders);
+                    markRollbackFailed.cancel();
                 }
                 catch (DiskIoError const&)
                 {
@@ -2353,11 +2383,13 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 _recoverExcessScratchSlots(excessScratchSlots);
                 try
                 {
+                    auto markRollbackFailed = FuncGuard([this]() { mRollbackFailed = true; });
                     _lockHeldBlocks(backupHolders);
+                    markRollbackFailed.cancel();
                 }
                 catch (DiskIoError const&)
                 {
-                    // Preserve the original failure from newGpuSlots after rollback completes.
+                    // Preserve the original failure from newGpuSlots; mRollbackFailed marks the cache unusable.
                 }
                 throw;
             }
@@ -2622,6 +2654,10 @@ void KvCache::setBeamWidth(BeamIndex beamWidth)
         throw LogicError("Cannot change beam_width while cache memory is released");
     }
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     if (mManager->enablePartialCommit())
         throw AssertionError("beam_width changes are not supported with partial commit");
 
@@ -3246,6 +3282,10 @@ void KvCache::commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     KVCM2_API_GUARD();
     TLLM_CHECK(isActive());
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     if (!ssmFromPending)
     {
         _commit(tokens, isEnd, /*ssmFromPending=*/false);
@@ -3383,7 +3423,8 @@ void KvCache::stopCommitting()
     TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
 
     int tokensLeft = static_cast<int>(mCommittedTokens.size()) - mNumCommittedBlocks * mTokensPerBlock;
-    if (tokensLeft > 0 && mManager->enablePartialCommit() && !mDeferredCopySourceFailed && !mNeverResumed)
+    if (tokensLeft > 0 && mManager->enablePartialCommit() && !mDeferredCopySourceFailed && !mRollbackFailed
+        && !mNeverResumed)
     {
         TLLM_CHECK_DEBUG(BlockOrdinal{mNumCommittedBlocks} < mBlocks.size());
         auto scope = recordEventScope();
@@ -3407,6 +3448,10 @@ std::optional<int> KvCache::acquireSsmSnapshotSlot()
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
+    if (mRollbackFailed)
+    {
+        throw DiskIoError("KV cache is unusable after resize rollback relocking failed");
+    }
     if (!isActive())
         throw LogicError("acquire_ssm_snapshot_slot() requires an active KV cache");
     if (mPendingSsmSnapshot.has_value())
@@ -4045,6 +4090,8 @@ bool KvCache::_checkSanity() const
 {
     if (mStatus == Status::CLOSED)
         return numBlocks() == BlockOrdinal{0};
+    if (mRollbackFailed)
+        return true;
 
     TLLM_CHECK_DEBUG(numCommittedTokens() <= mHistoryLength && mHistoryLength <= mCapacity);
     TLLM_CHECK_DEBUG(numBlocks() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});

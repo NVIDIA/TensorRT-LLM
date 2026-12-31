@@ -34,11 +34,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -2471,7 +2473,11 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedReadDetachesPagesReportsFailedAndBlocks
     EXPECT_EQ(reader->numCommittedTokens(), 8);
     ASSERT_TRUE(reader->prefetch(kHostLevel));
     EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskReadStatus::kFailed);
+    auto const failureCountAfterPoll = mManager->diskFailureCount();
+    EXPECT_EQ(failureCountAfterPoll, 1U);
     EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
+    EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
+    EXPECT_EQ(mManager->diskFailureCount(), failureCountAfterPoll);
     EXPECT_FALSE(reader->isActive());
     reader->close();
     injectDiskIoFaultsForTesting(0, 0);
@@ -2554,20 +2560,43 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedFencedWriteRejectsRestore)
     setDiskIoPausedForTesting(true);
     injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
     pressure(kHostLevel);
-    ASSERT_NE(pages[0]->diskIoTicket, nullptr);
-    EXPECT_EQ(pages[0]->diskIoTicket->query(), DiskReadStatus::kPending);
+    auto const pendingTicket = pages[0]->diskIoTicket;
+    ASSERT_NE(pendingTicket, nullptr);
+    EXPECT_EQ(pendingTicket->query(), DiskReadStatus::kPending);
 
     auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
     ASSERT_EQ(reader->numCommittedTokens(), 8);
+    auto const waitsBefore = storage().diskIoWaitCountForTesting();
+    std::atomic<bool> mainDone{false};
+    std::atomic<bool> sawWaitBeforeUnpause{false};
+    std::atomic<bool> ticketPendingAtUnpause{false};
     std::thread unpauseThread(
-        []()
+        [&]()
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (storage().diskIoWaitCountForTesting() == waitsBefore && !mainDone.load(std::memory_order_acquire)
+                && std::chrono::steady_clock::now() < deadline)
+            {
+                std::this_thread::yield();
+            }
+            sawWaitBeforeUnpause.store(storage().diskIoWaitCountForTesting() > waitsBefore, std::memory_order_release);
+            ticketPendingAtUnpause.store(pendingTicket->query() == DiskReadStatus::kPending, std::memory_order_release);
             setDiskIoPausedForTesting(false);
         });
-    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
+    auto joinThread = FuncGuard(
+        [&]()
+        {
+            mainDone.store(true, std::memory_order_release);
+            if (unpauseThread.joinable())
+            {
+                unpauseThread.join();
+            }
+            setDiskIoPausedForTesting(false);
+        });
     EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), DiskIoError);
     joinThread.run();
+    EXPECT_TRUE(sawWaitBeforeUnpause.load(std::memory_order_acquire));
+    EXPECT_TRUE(ticketPendingAtUnpause.load(std::memory_order_acquire));
     injectDiskIoFaultsForTesting(0, 0);
     EXPECT_FALSE(reader->isActive());
     reader->close();
@@ -2591,27 +2620,29 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedTailWriteNotPublishedOnClose)
     static_cast<void>(mManager->getAndResetDiskIoStats());
     auto const apiLock = mManager->lockExclusive();
 
-    // Commit 1 full block (4 tokens) plus a 2-token uncommitted tail (total 6 tokens).
+    // Commit only a 2-token tail so no failed earlier block can hide a published tail.
     std::vector<TokenIdExt> tokens;
-    auto const tokenSpan = makeTokenSpan(tokens, 6, /*firstToken=*/500);
+    auto const tokenSpan = makeTokenSpan(tokens, 2, /*firstToken=*/500);
     auto cache = mManager->createKvCache({}, {}, mNextCacheId++);
     ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
-    ASSERT_TRUE(cache->resize(6));
+    ASSERT_TRUE(cache->resize(2));
     cache->commit(tokenSpan);
     cache->suspend();
 
-    // Evict full block + uncommitted tail from GPU -> host, then inject a write failure only when evicting to disk.
+    // Evict the uncommitted tail from GPU -> host, then inject a write failure only when evicting to disk.
     pressure(kHotLevel);
     storage().flushDiskIo();
     injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
     pressure(kHostLevel);
     storage().flushDiskIo();
     injectDiskIoFaultsForTesting(0, 0);
+    EXPECT_GE(mManager->getAndResetDiskIoStats().writeErrors, 1U);
 
     // Closing the suspended cache must not publish the failed tail block into the radix tree.
     cache->close();
     auto probe = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
     EXPECT_EQ(probe->numCommittedTokens(), 0);
+    EXPECT_EQ(probe->historyLength(), 0);
     probe->close();
 }
 
@@ -2660,14 +2691,36 @@ TEST_F(KvCacheManagerV2DiskIoTest, LockStepModeReturnsFreedSlotsImmediately)
     EXPECT_LT(storage().getStatistics(kDiskLevel, diskGroup).free, freeBefore);
 
     // Clear reusable blocks while paused: lock-step mode returns disk slots immediately without ticket deferral.
+    std::mutex cvMutex;
+    std::condition_variable cv;
+    bool mainDone = false;
+    std::atomic<bool> unpausedBeforeReturn{false};
     std::thread unpauseThread(
-        []()
+        [&]()
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            std::unique_lock<std::mutex> lock(cvMutex);
+            if (!cv.wait_for(lock, std::chrono::seconds(5), [&]() { return mainDone; }))
+            {
+                unpausedBeforeReturn.store(true, std::memory_order_release);
+            }
             setDiskIoPausedForTesting(false);
         });
-    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
+    auto joinThread = FuncGuard(
+        [&]()
+        {
+            {
+                std::lock_guard<std::mutex> lock(cvMutex);
+                mainDone = true;
+            }
+            cv.notify_one();
+            if (unpauseThread.joinable())
+            {
+                unpauseThread.join();
+            }
+            setDiskIoPausedForTesting(false);
+        });
     mManager->clearReusableBlocks();
+    EXPECT_FALSE(unpausedBeforeReturn.load(std::memory_order_acquire));
     EXPECT_EQ(storage().getStatistics(kDiskLevel, diskGroup).free, freeBefore);
     joinThread.run();
     storage().flushDiskIo();
