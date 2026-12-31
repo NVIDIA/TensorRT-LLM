@@ -78,10 +78,26 @@ public:
         {
             ::unlink(tmpl.c_str());
             EXPECT_EQ(::ftruncate(mFd, static_cast<off_t>(numBytes)), 0);
-            if (requestDirectIo)
+            if (requestDirectIo && numBytes >= kv::kDirectIoAlignment)
             {
-                int const flags = ::fcntl(mFd, F_GETFL);
-                mDirectIo = flags >= 0 && ::fcntl(mFd, F_SETFL, flags | O_DIRECT) == 0;
+                int const origFlags = ::fcntl(mFd, F_GETFL);
+                if (origFlags >= 0 && ::fcntl(mFd, F_SETFL, origFlags | O_DIRECT) == 0)
+                {
+                    auto probeBuf = makeAlignedBuffer(kv::kDirectIoAlignment);
+                    bool const probeOk = probeBuf != nullptr
+                        && ::pwrite(mFd, probeBuf.get(), kv::kDirectIoAlignment, 0)
+                            == static_cast<ssize_t>(kv::kDirectIoAlignment)
+                        && ::pread(mFd, probeBuf.get(), kv::kDirectIoAlignment, 0)
+                            == static_cast<ssize_t>(kv::kDirectIoAlignment);
+                    if (probeOk)
+                    {
+                        mDirectIo = true;
+                    }
+                    else
+                    {
+                        static_cast<void>(::fcntl(mFd, F_SETFL, origFlags));
+                    }
+                }
             }
         }
     }
@@ -110,6 +126,22 @@ public:
 private:
     int mFd{-1};
     bool mDirectIo{false};
+};
+
+class DiskIoDrainGuard
+{
+public:
+    DiskIoDrainGuard() = default;
+    DiskIoDrainGuard(DiskIoDrainGuard const&) = delete;
+    DiskIoDrainGuard& operator=(DiskIoDrainGuard const&) = delete;
+
+    ~DiskIoDrainGuard()
+    {
+        kv::setDiskIoPausedForTesting(false);
+        kv::injectDiskIoFaultsForTesting(0, 0);
+        kv::delayBackgroundDiskWritesForTesting(0.0);
+        kv::waitForDiskIo();
+    }
 };
 
 class DiskIoPoolTest : public ::testing::Test
@@ -191,6 +223,7 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
 
     auto writeBuf = makeAlignedBuffer(kNumPages * kPageBytes);
     auto readBuf = makeAlignedBuffer(kNumPages * kPageBytes);
+    DiskIoDrainGuard drainGuard;
     for (size_t i = 0; i < kNumPages; ++i)
     {
         fillPattern(writeBuf.get() + i * kPageBytes, kPageBytes, static_cast<uint8_t>(19 + i * 37));
@@ -253,6 +286,9 @@ TEST_F(DiskIoPoolTest, UnfencedTicketCallbacksKeepDeferredResourceAliveUntilDone
     TempDiskFile file(kPageBytes, /*requestDirectIo=*/false);
     ASSERT_GE(file.fd(), 0);
     auto buf = makeAlignedBuffer(kPageBytes);
+    std::atomic<int> cbCalls{0};
+    std::atomic<int> cbStatus{-1};
+    DiskIoDrainGuard drainGuard;
     fillPattern(buf.get(), kPageBytes, 33);
 
     kv::setDiskIoPausedForTesting(true);
@@ -262,8 +298,6 @@ TEST_F(DiskIoPoolTest, UnfencedTicketCallbacksKeepDeferredResourceAliveUntilDone
 
     auto lifetimeToken = std::make_shared<int>(42);
     std::weak_ptr<int> weakToken = lifetimeToken;
-    std::atomic<int> cbCalls{0};
-    std::atomic<int> cbStatus{-1};
     ticket->onComplete(
         [token = std::move(lifetimeToken), &cbCalls, &cbStatus](kv::DiskReadStatus status, int err)
         {
@@ -302,6 +336,7 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     ASSERT_GE(file.fd(), 0);
     auto writeBuf = makeAlignedBuffer(2 * kPageBytes);
     auto readBuf = makeAlignedBuffer(2 * kPageBytes);
+    DiskIoDrainGuard drainGuard;
     fillPattern(writeBuf.get(), 2 * kPageBytes, 55);
 
     kv::injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1);
@@ -359,6 +394,7 @@ TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequir
     TempDiskFile file(kPageBytes, /*requestDirectIo=*/false);
     ASSERT_GE(file.fd(), 0);
     auto writeBuf = makeAlignedBuffer(kPageBytes);
+    DiskIoDrainGuard drainGuard;
     fillPattern(writeBuf.get(), kPageBytes, 77);
 
     kv::delayBackgroundDiskWritesForTesting(10.0);
@@ -398,6 +434,7 @@ TEST_F(DiskIoPoolTest, BackgroundWriteBudgetAndPromoteCompactionPreservesRemaini
     ASSERT_GE(file.fd(), 0);
     auto writeBuf = makeAlignedBuffer(kTotalPages * kPageBytes);
     auto readBuf = makeAlignedBuffer(kTotalPages * kPageBytes);
+    DiskIoDrainGuard drainGuard;
     for (size_t i = 0; i < kTotalPages; ++i)
     {
         fillPattern(writeBuf.get() + i * kPageBytes, kPageBytes, static_cast<uint8_t>(11 + i * 13));

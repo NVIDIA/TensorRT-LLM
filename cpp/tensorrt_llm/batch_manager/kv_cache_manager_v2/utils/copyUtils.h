@@ -74,7 +74,11 @@ class DiskIoTicket
 public:
     using CompletionCallback = std::function<void(DiskReadStatus, int)>;
 
-    DiskIoTicket() = default;
+    explicit DiskIoTicket(bool awaitingCudaActivation = false) noexcept
+        : mAwaitingCudaActivation(awaitingCudaActivation)
+    {
+    }
+
     DiskIoTicket(DiskIoTicket const&) = delete;
     DiskIoTicket& operator=(DiskIoTicket const&) = delete;
 
@@ -90,6 +94,13 @@ public:
         return mError.load(std::memory_order_acquire);
     }
 
+    //! Marks that any CUDA host-function activation for this ticket has started, so completion now depends only on
+    //! host I/O workers and must not be abandoned early on a sticky CUDA context error.
+    void markCudaActivated() noexcept
+    {
+        mAwaitingCudaActivation.store(false, std::memory_order_release);
+    }
+
     //! Registers a callback that runs when the transfer finishes, or immediately if already finished.
     void onComplete(CompletionCallback cb);
 
@@ -102,6 +113,7 @@ public:
 private:
     std::atomic<int> mStatus{static_cast<int>(DiskReadStatus::kPending)};
     std::atomic<int> mError{0};
+    std::atomic<bool> mAwaitingCudaActivation{false};
     mutable std::mutex mMutex;
     mutable std::condition_variable mCv;
     bool mCompleting{false};
