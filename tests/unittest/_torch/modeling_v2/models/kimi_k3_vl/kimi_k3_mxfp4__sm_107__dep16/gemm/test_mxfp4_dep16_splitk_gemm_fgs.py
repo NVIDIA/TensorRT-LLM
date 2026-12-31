@@ -209,6 +209,7 @@ def test_decode_shapes_ready_and_late_chunk(shape: str, m: int) -> None:
     counter = torch.zeros(fgs.RETRY_COUNTER_SLOTS, dtype=torch.int32, device="cuda")
     ready = run(x, "fgs", counter)
     torch.cuda.synchronize()
+    assert bool(torch.isfinite(plain).all()) and bool(plain.any())
     assert torch.equal(ready.view(torch.int16), plain.view(torch.int16))
     assert counter.tolist() == [0, 0]
 

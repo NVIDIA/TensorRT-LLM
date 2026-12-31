@@ -8,10 +8,12 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ...kernels.moe import fc2 as _fc2
-from ...kernels.moe.plan import ExpertWeights, RoutingPlan
+from ...kernels.moe.plan import TOP_K, ExpertWeights, RoutingPlan
+from .k3_latent_down import dequantize_mxfp8
+from .mxfp4_expert_pack import CheckpointExperts
 
 #: Local experts per rank at EP16 (896 / 16).
 LOCAL_EXPERTS = 56
@@ -69,16 +71,31 @@ class K3MoeFc2Finalize(OpWrapper):
         self,
         act: torch.Tensor,
         act_sf: torch.Tensor,
-        weights: ExpertWeights,
+        weights: CheckpointExperts,
         plan: RoutingPlan,
         topk_w: torch.Tensor,
         out: torch.Tensor,
         y: torch.Tensor,
         rows_used: Optional[torch.Tensor] = None,
-    ):
-        raise NotImplementedError(
-            "the test builds the fp32 reference from the dequantized checkpoint-layout MXFP4 weights"
-        )
+    ) -> torch.Tensor:
+        """The FP32 down projection (TF32 off) rounded to BF16 per pair, then the FP32 sum in k order rounded once.
+        ``weights`` are the checkpoint-layout experts, so the comparison covers the packing. ``out``, ``y`` and
+        ``rows_used`` are not read."""
+        act_fp32 = dequantize_mxfp8(act, act_sf)
+        pairs = torch.zeros(y.shape, device=y.device)
+        first_rows, counts = plan.expert_offsets.tolist(), plan.expert_counts.tolist()
+        with true_fp32_matmul():
+            for e, count in enumerate(counts):
+                rows = slice(first_rows[e], first_rows[e] + count)
+                pairs[rows] = (
+                    (act_fp32[rows] @ weights.dense(e, "w2").t()).to(torch.bfloat16).float()
+                )
+        e2p = plan.expanded_idx_to_permuted_idx[: topk_w.numel()].view(-1, TOP_K).long()
+        w = topk_w.float().masked_fill(e2p < 0, 0.0)
+        total = torch.zeros(out.shape, device=out.device)
+        for k in range(TOP_K):
+            total += w[:, k : k + 1] * pairs[e2p[:, k].clamp_min(0)]
+        return total.to(torch.bfloat16)
 
 
 k3_moe_fc2_finalize = K3MoeFc2Finalize()

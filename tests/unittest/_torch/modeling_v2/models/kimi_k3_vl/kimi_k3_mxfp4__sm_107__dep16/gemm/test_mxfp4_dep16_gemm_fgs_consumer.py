@@ -325,7 +325,12 @@ def ranks_for(pattern: str, n: int, seed: int = 0) -> torch.Tensor:
 
 
 def run_hazard(
-    case: Case, pattern: str, variant: str = "c", delay_us: float = 300.0, step_us: float = 2.0
+    case: Case,
+    pattern: str,
+    variant: str = "c",
+    delay_us: float = 300.0,
+    step_us: float = 2.0,
+    **extra,
 ):
     """Writer on its own stream first, consumer second; returns (output buffer, re-issues, published A).
 
@@ -342,7 +347,7 @@ def run_hazard(
     warm_base = case.base.clone()
     late_write(ref_a, case.with_a(warm_base), ranks, 0.0, 0.0, br, bc)
     gpu_sleep(0)
-    run_variant(case, case.with_a(warm_base), case.new_out()[1], variant)
+    run_variant(case, case.with_a(warm_base), case.new_out()[1], variant, **extra)
     torch.cuda.synchronize()
 
     flag = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -353,15 +358,13 @@ def run_hazard(
     with torch.cuda.stream(sc):
         gpu_sleep(HOST_SLACK_NS)
         flag.fill_(1)
-        run_variant(case, slot_a, out, variant, counter=counter)
+        run_variant(case, slot_a, out, variant, counter=counter, **extra)
     torch.cuda.synchronize()
     return buf, int(counter.item()), bool(torch.equal(bits(slot_a), bits(ref_a)))
 
 
-@pytest.mark.parametrize("name", ["qkvg_m16", "fb_m16_x4", "wuk_m16", "oproj_pf"])
-def test_middle_kernel_pzo_early_trigger(name: str) -> None:
-    """Consumer of its input and early-triggering PZO producer of its output: equal up to -0.0,
-    which it never stores."""
+def _negative_zero_case(name: str):
+    """A case with outputs that round to -0.0 in the stock build, and the stock output bits with those as +0.0."""
     case = Case(name)
     # These outputs are -2^-140, which rounds to -0.0 in BF16 without .pzo.
     case.w[:, :16] = 0.0
@@ -369,12 +372,24 @@ def test_middle_kernel_pzo_early_trigger(name: str) -> None:
     neg = case.base.clone()
     neg[: max(1, case.M // 4)] = 0.0
     neg[: max(1, case.M // 4), ..., 0] = 2.0**-70
-    a = case.with_a(neg)
-    ref_buf, ref_out = case.new_out()
-    run_stock(case, a, ref_out)
+    case.base, case.a = neg, case.with_a(neg)
+    canon = bits(reference(case))
+    assert bool((canon == NEG0).any()), "the stock build produced no -0.0"
+    canon[canon == NEG0] = 0
+    return case, canon
+
+
+MIDDLE_KERNELS = ["qkvg_m16", "fb_m16_x4", "wuk_m16", "oproj_pf"]
+
+
+@pytest.mark.parametrize("name", MIDDLE_KERNELS)
+def test_middle_kernel_pzo_early_trigger(name: str) -> None:
+    """Consumer of its input and early-triggering PZO producer of its output: equal up to -0.0,
+    which it never stores."""
+    case, canon = _negative_zero_case(name)
     buf, out = case.new_out()
     fgs.run_gemm_fgs(
-        a,
+        case.a,
         case.w,
         out,
         case.tactic,
@@ -385,11 +400,19 @@ def test_middle_kernel_pzo_early_trigger(name: str) -> None:
         early_trigger=True,
     )
     torch.cuda.synchronize()
-    canon = bits(ref_buf).clone()
-    assert bool((canon == NEG0).any()), "the stock build produced no -0.0"
-    canon[canon == NEG0] = 0
     assert torch.equal(bits(buf), canon)
     assert not bool((bits(out) == NEG0).any())
+
+
+@pytest.mark.parametrize("name", MIDDLE_KERNELS)
+def test_middle_kernel_late_producer(name: str) -> None:
+    """The same kernel checking its input by TMA ``report_valid`` behind a late writer."""
+    case, canon = _negative_zero_case(name)
+    buf, reissues, published = run_hazard(case, "random", pzo=True, early_trigger=True)
+    assert published, f"{name}: the writer did not publish A"
+    assert torch.equal(bits(buf), canon), f"{name}: output differs ({reissues} re-issues)"
+    assert not bool((bits(case.written(buf)) == NEG0).any())
+    assert reissues > 0, f"{name}: the writer finished before the consumer read (no re-issue)"
 
 
 @pytest.mark.parametrize("pattern", ["forward", "reverse", "random", "one_late"])

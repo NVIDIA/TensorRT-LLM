@@ -8,10 +8,12 @@ from typing import Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ...kernels.moe import fc1 as _fc1
-from ...kernels.moe.plan import ExpertWeights, RoutingPlan
+from ...kernels.moe.plan import TOP_K, ExpertWeights, RoutingPlan
+from .k3_latent_down import dequantize_mxfp8, mxfp8_quantize_reference
+from .mxfp4_expert_pack import CheckpointExperts
 
 #: Local experts per rank at EP16 (896 / 16).
 LOCAL_EXPERTS = 56
@@ -72,16 +74,27 @@ class K3MoeFc1(OpWrapper):
         self,
         x: torch.Tensor,
         x_sf: torch.Tensor,
-        weights: ExpertWeights,
+        weights: CheckpointExperts,
         plan: RoutingPlan,
         act: torch.Tensor,
         act_sf: torch.Tensor,
         lamport: bool = False,
         rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
-    ):
-        raise NotImplementedError(
-            "the test builds the fp32 reference from the dequantized checkpoint-layout MXFP4 weights"
-        )
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """FP32 (TF32 off), rounded once to MXFP8; the rows of ``act`` / ``act_sf`` that hold no pair are zero.
+        ``weights`` are the checkpoint-layout experts, so the comparison covers the packing. ``lamport`` and
+        ``rearm_prev`` are not read."""
+        x_fp32 = dequantize_mxfp8(x, x_sf)
+        y = torch.zeros(act.shape, device=act.device)
+        first_rows, counts = plan.expert_offsets.tolist(), plan.expert_counts.tolist()
+        with true_fp32_matmul():
+            for e, count in enumerate(counts):
+                rows = slice(first_rows[e], first_rows[e] + count)
+                h = x_fp32[plan.permuted_idx_to_expanded_idx[rows].long() // TOP_K]
+                g, u = h @ weights.dense(e, "w1").t(), h @ weights.dense(e, "w3").t()
+                gate = weights.gate_cap * torch.tanh(g / weights.gate_cap) * torch.sigmoid(g)
+                y[rows] = gate * weights.linear_cap * torch.tanh(u / weights.linear_cap)
+        return mxfp8_quantize_reference(y)
 
     def is_valid(
         self,

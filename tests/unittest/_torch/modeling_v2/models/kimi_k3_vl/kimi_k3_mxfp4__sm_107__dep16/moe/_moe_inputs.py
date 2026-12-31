@@ -18,8 +18,6 @@ SF_VEC = 32
 #: Kimi K3's SiTU caps (activation_situ_beta, activation_situ_linear_beta).
 GATE_CAP, LINEAR_CAP = 4.0, 25.0
 
-_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
-
 
 def sm107() -> pytest.MarkDecorator:
     """The mark of a single-GPU op test: it runs on sm_107, where the ops are certified."""
@@ -31,15 +29,6 @@ def sm107() -> pytest.MarkDecorator:
 
 def generator(seed: int) -> torch.Generator:
     return torch.Generator(device="cuda").manual_seed(seed % 2**31)
-
-
-def dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """FP32 values of group-32 MXFP4 ``packed [r, c / 2]`` (two E2M1 codes per byte, the low nibble first) with
-    UE8M0 ``scale [r, c / 32]``."""
-    lut = torch.tensor(_E2M1, device=packed.device)
-    b = packed.to(torch.int64)
-    codes = torch.stack([b & 0xF, b >> 4], -1).reshape(packed.shape[0], -1)
-    return lut[codes] * torch.exp2(scale.float() - 127.0).repeat_interleave(SF_VEC, 1)
 
 
 def dequant_mxfp8(q: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
@@ -66,7 +55,8 @@ def mxfp8_rows(
 
 class Experts:
     """``local`` random checkpoint experts (``w1`` gate / ``w3`` up ``[3072, 1792]`` + ``[3072, 112]`` scales, ``w2``
-    ``[3584, 1536]`` + ``[3584, 96]``) and their slots in the TRTLLM-Gen layout (``ExpertWeights``)."""
+    ``[3584, 1536]`` + ``[3584, 96]``) and their slots in the TRTLLM-Gen layout (``ExpertWeights``); ``checkpoint``
+    is the unpacked form the ops' references take."""
 
     def __init__(self, local: int, slot_start: int, seed: int):
         from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.kernels.moe.plan import (  # noqa: E501
@@ -125,15 +115,7 @@ class Experts:
             GATE_CAP,
             LINEAR_CAP,
         )
-        self._cache: Dict[Tuple[int, str], torch.Tensor] = {}
-
-    def dense(self, slot: int, which: str) -> torch.Tensor:
-        """FP32 ``w1`` / ``w3`` ``[3072, 3584]`` or ``w2`` ``[3584, 3072]`` of local slot ``slot`` (cached)."""
-        key = (slot, which)
-        if key not in self._cache:
-            w = self.ckpt[slot]
-            self._cache[key] = dequant_mxfp4(w[f"{which}_weight"], w[f"{which}_weight_scale"])
-        return self._cache[key]
+        self.checkpoint = pack.CheckpointExperts(self.ckpt, GATE_CAP, LINEAR_CAP)
 
 
 def random_routing(
@@ -149,15 +131,6 @@ def random_routing(
         ids[::unused_every] = -1
     w = torch.rand(rows, TOP_K, generator=gen, device="cuda") + 0.5
     return ids.contiguous(), (w / w.sum(1, keepdim=True)).to(torch.bfloat16).contiguous()
-
-
-def situ_glu(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-    return (
-        GATE_CAP
-        * torch.tanh(g / GATE_CAP)
-        * torch.sigmoid(g)
-        * (LINEAR_CAP * torch.tanh(u / LINEAR_CAP))
-    )
 
 
 def assert_mxfp8_close(q: torch.Tensor, sf: torch.Tensor, ref: torch.Tensor, what: str) -> None:

@@ -144,7 +144,8 @@ def test_bmm_cells(cell, edges) -> None:
     if row is not None:
         # MLA prefill kv_b: the latent broadcast over the heads into one head-strided view of a [t, B, row] buffer.
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=g).expand(b, m, k)
-        out = torch.zeros(m, b, row, device="cuda", dtype=torch.bfloat16)[:, :, :n].transpose(0, 1)
+        buf = torch.full((m, b, row), 7.0, device="cuda", dtype=torch.bfloat16)
+        out = buf[:, :, :n].transpose(0, 1)
         ref, cublas = (
             torch.bmm(x.float(), w.float().transpose(1, 2)),
             torch.bmm(x, w.transpose(1, 2)),
@@ -152,6 +153,7 @@ def test_bmm_cells(cell, edges) -> None:
         with validating(bmm):
             bmm(x, w, out)
         _assert_no_worse_than_cublas(out, cublas, ref)
+        assert bool((buf[:, :, n:] == 7.0).all()), "the BMM wrote past column N"
         return
     x = torch.randn(b, m, k, device="cuda", dtype=torch.bfloat16, generator=g)
     x.masked_fill_(x == 0, 0.5)

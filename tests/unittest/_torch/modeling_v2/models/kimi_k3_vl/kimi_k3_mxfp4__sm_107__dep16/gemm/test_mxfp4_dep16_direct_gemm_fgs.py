@@ -360,6 +360,7 @@ def run_hazard(
         run(slot, w, tactic, dict(CONSUMERS[variant], spin_limit=SPIN_LIMIT), counter, buf=got)
     torch.cuda.synchronize()
     reloads, gave_up = counter.tolist()
+    assert bool(torch.isnan(got[-1].float()).all()), "the consumer wrote past row M"
     return got[:-1], ref, reloads, gave_up, bool(torch.equal(bits(slot), bits(x)))
 
 

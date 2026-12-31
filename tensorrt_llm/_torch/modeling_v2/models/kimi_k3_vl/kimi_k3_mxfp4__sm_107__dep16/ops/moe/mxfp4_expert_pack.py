@@ -36,7 +36,7 @@ indices twice.
 from __future__ import annotations
 
 import threading
-from typing import Dict, NamedTuple, Optional, Set, Tuple
+from typing import Dict, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -66,6 +66,27 @@ EPILOGUE_TILE_M = 128
 #: K3 routed-expert geometry: latent hidden 3584, intermediate 3072 (per rank: 3072 / MoE TP).
 _K3_HIDDEN = 3584
 _K3_INTERMEDIATE = 3072
+
+
+#: Values of the E2M1 codes 0..15.
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)  # fmt: skip
+
+
+class CheckpointExperts(NamedTuple):
+    """The experts of one rank before packing, as the FC1 / FC2 references take them: per local slot the
+    ``w{1,2,3}_weight`` / ``w{1,2,3}_weight_scale`` checkpoint tensors, and the SiTU-GLU caps."""
+
+    experts: Sequence[Mapping[str, torch.Tensor]]
+    gate_cap: float
+    linear_cap: float
+
+    def dense(self, slot: int, name: str) -> torch.Tensor:
+        """FP32 values of tensor ``name`` (``w1`` / ``w2`` / ``w3``) of local slot ``slot``."""
+        packed = self.experts[slot][f"{name}_weight"].long()
+        scale = self.experts[slot][f"{name}_weight_scale"].float()
+        codes = torch.stack([packed & 0xF, packed >> 4], -1).flatten(1)
+        values = torch.tensor(_E2M1_VALUES, device=packed.device)[codes]
+        return values * torch.exp2(scale - 127.0).repeat_interleave(SCALING_VECTOR_SIZE, 1)
 
 
 def _round_up(value: int, alignment: int) -> int:

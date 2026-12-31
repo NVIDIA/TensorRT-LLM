@@ -1,10 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests of the expert-path FC1 and FC2 + finalize on their cells, with one rank's 56 random MXFP4 experts packed
-into the TRTLLM-Gen layout from their checkpoint form. The references are built here from the dequantized
-checkpoint-layout weights (the ops' ``reference`` says so): FC1 against FP32 SiTU-GLU of the gathered rows, FC2 +
-finalize against the FP32 down projection and the k-order weighted sum, on a sample of rows. The Lamport builds
-(fc1_fc2 edge) must give the plain builds' bits."""
+into the TRTLLM-Gen layout from their checkpoint form. Every row is compared with the ops' FP32 references, which take
+the checkpoint-layout weights. The Lamport builds (fc1_fc2 edge) must give the plain builds' bits."""
 
 import zlib
 
@@ -13,7 +11,6 @@ import torch
 
 pytest.importorskip("cutlass")
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul  # noqa: E402
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.kernels.moe.plan import (  # noqa: E501, E402
     RoutingPlan,
     bucket_rows,
@@ -43,7 +40,6 @@ from _moe_inputs import (  # noqa: E402
     generator,
     mxfp8_rows,
     random_routing,
-    situ_glu,
     sm107,
 )
 from _validating import assert_within_ulp, validating  # noqa: E402
@@ -54,8 +50,6 @@ pytestmark = sm107()
 SLOT_START = 5 * LOCAL_EXPERTS
 #: Received rows of the largest cell (16 ranks x 128 tokens), the workspaces' capacity.
 MAX_ROWS = 16 * 128
-#: Rows of each reference sample.
-SAMPLE = 192
 
 
 @pytest.fixture(scope="module")
@@ -75,12 +69,10 @@ def _plan(ids: torch.Tensor) -> RoutingPlan:
     return plan
 
 
-def _valid_rows(plan: RoutingPlan):
-    """``(permuted rows, their local expert)`` of every pair the plan placed."""
+def _valid_rows(plan: RoutingPlan) -> torch.Tensor:
+    """The permuted rows of every pair the plan placed."""
     p2e = plan.permuted_idx_to_expanded_idx[: int(plan.total_num_padded_tokens)]
-    rows = torch.nonzero(p2e >= 0).flatten()
-    expert = torch.searchsorted(plan.expert_offsets, rows, right=True) - 1
-    return rows, expert
+    return torch.nonzero(p2e >= 0).flatten()
 
 
 def _canonical(q: torch.Tensor) -> torch.Tensor:
@@ -100,21 +92,11 @@ def test_fc1_cells(cell, experts) -> None:
     act_sf = torch.empty(p, INTER // SF_VEC, dtype=torch.uint8, device="cuda")
     with validating(k3_moe_fc1):
         k3_moe_fc1(x, x_sf, experts.weights, plan, act, act_sf)
-    valid, expert = _valid_rows(plan)
+    valid = _valid_rows(plan)
     assert valid.numel() > 0
 
-    pick = torch.randperm(valid.numel(), generator=gen, device="cuda")[:SAMPLE]
-    pv, pe = valid[pick], expert[pick]
-    src = plan.permuted_idx_to_expanded_idx[pv].long() // TOP_K
-    xd = dequant_mxfp8(x[src], x_sf[src])
-    ref = torch.empty(pv.numel(), INTER, device="cuda")
-    with true_fp32_matmul():
-        for e in pe.unique().tolist():
-            sel = pe == e
-            g = xd[sel] @ experts.dense(e, "w1").t()
-            u = xd[sel] @ experts.dense(e, "w3").t()
-            ref[sel] = situ_glu(g, u)
-    assert_mxfp8_close(act[pv], act_sf[pv], ref, "FC1")
+    ref, ref_sf = k3_moe_fc1.reference(x, x_sf, experts.checkpoint, plan, act, act_sf)
+    assert_mxfp8_close(act[valid], act_sf[valid], dequant_mxfp8(ref[valid], ref_sf[valid]), "FC1")
 
     if lamport:
         slot = torch.full((p, INTER), 0x80, dtype=torch.uint8, device="cuda").view(
@@ -156,24 +138,10 @@ def test_fc2_finalize_cells(cell, experts) -> None:
         k3_moe_fc2_finalize(act, act_sf, experts.weights, plan, topk_w, out, y)
 
     e2p = plan.expanded_idx_to_permuted_idx[: rows * TOP_K].view(rows, TOP_K).long()
-    sample = torch.randperm(rows, generator=gen, device="cuda")[: min(rows, 64)]
-    valid_rows, expert = _valid_rows(plan)
-    expert_of = torch.full((p,), -1, dtype=torch.long, device="cuda")
-    expert_of[valid_rows] = expert
-    ref = torch.zeros(sample.numel(), HIDDEN, device="cuda")
-    actd = dequant_mxfp8(act, act_sf)
-    with true_fp32_matmul():
-        for i, r in enumerate(sample.tolist()):
-            for k in range(TOP_K):
-                pr = int(e2p[r, k])
-                if pr < 0:
-                    continue
-                y_ref = (actd[pr] @ experts.dense(int(expert_of[pr]), "w2").t()).to(torch.bfloat16)
-                ref[i] += topk_w[r, k].float() * y_ref.float()
-    ref = ref.to(torch.bfloat16)
+    ref = k3_moe_fc2_finalize.reference(act, act_sf, experts.checkpoint, plan, topk_w, out, y)
     # FC2 sums K = 3072 in its own order before the BF16 rounding of each pair's row, then the finalize adds up to 16
     # rounded rows in FP32: a few BF16 steps of the row scale per element, under one in aggregate.
-    assert_within_ulp(out[sample], ref, element_ulp=8.0, rms_ulp=1.0)
+    assert_within_ulp(out, ref, element_ulp=8.0, rms_ulp=1.0)
     no_pair = (e2p < 0).all(1)
     assert bool((out[no_pair] == 0).all()), "a row without a local pair is not zero"
 

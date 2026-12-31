@@ -255,6 +255,7 @@ def _rank_one_sided() -> dict:
         exchange.moe_a2a_get_combine_payload_tensor,
         exchange.moe_a2a_combine,
     )
+    transports = set()
     for cell in exchange.moe_a2a_dispatch.CELLS:
         spec = cell.spec
         counts = list(spec["all_rank_num_tokens"])
@@ -265,11 +266,15 @@ def _rank_one_sided() -> dict:
         with validating(*entries):
             # A peer that finished the combine may start the next cell and overwrite this workspace.
             recv = [r.clone() for r in a2a.dispatch(x, x_sf, ids, w, counts)]
+            sentinel = a2a._pending[-1]
             payload = a2a.combine_payload(HIDDEN, torch.bfloat16)
             payload.copy_(_moe(rank, recv[0], recv[2], recv[3]))
             out = a2a.combine(payload, payload_in_workspace=True)
         torch.cuda.synchronize()
         t = max(counts)
+        transports.add(sentinel)
+        if sentinel != (t <= a2a.sentinel_max_tokens):
+            fails.append((cell.why, "transport", sentinel, a2a.sentinel_max_tokens))
         expected = exchange.moe_a2a_dispatch.reference(payloads, rank, WORLD, NUM_EXPERTS)
         for src, rows in enumerate(expected):
             block = [r[src * t : (src + 1) * t] for r in recv]
@@ -294,6 +299,8 @@ def _rank_one_sided() -> dict:
             assert_within_ulp(out, ref, element_ulp=1.0, rms_ulp=0.5)
         except AssertionError as err:
             fails.append((cell.why, "combine", str(err)[:200]))
+    if transports != {False, True}:
+        fails.append(("the cells did not cover both transports", a2a.sentinel_max_tokens))
     a2a.close()
     return dict(rank=rank, fails=fails)
 
