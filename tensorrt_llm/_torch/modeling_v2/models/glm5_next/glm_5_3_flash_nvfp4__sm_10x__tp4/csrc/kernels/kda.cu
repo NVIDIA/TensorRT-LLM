@@ -1320,7 +1320,7 @@ __device__ __forceinline__ void kda_mbar_wait0(uint64_t* b)
         "{\n"
         ".reg .pred p;\n"
         "KDA_MBW_%=:\n"
-        "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n"
         "@!p bra KDA_MBW_%=;\n"
         "}\n" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(b)))
         : "memory");

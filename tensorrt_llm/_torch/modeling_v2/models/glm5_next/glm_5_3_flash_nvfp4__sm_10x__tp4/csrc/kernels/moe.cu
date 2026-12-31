@@ -318,8 +318,9 @@ __global__ void __cluster_dims__(kRmCluster, 1, 1) __launch_bounds__(kRmThreads)
         if constexpr (XB)
         { // (every partial of this CTA's outputs is here)
             asm volatile(
-                "{\n.reg .pred p;\nXB_WAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n@!p bra "
-                "XB_WAIT;\n}\n" ::"r"(rm_smem(&xbar))
+                "{\n.reg .pred p;\nXB_WAIT:\n"
+                "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n"
+                "@!p bra XB_WAIT;\n}\n" ::"r"(rm_smem(&xbar))
                 : "memory");
         }
         int const n = tid >> 4, m = (tid >> 2) & 3, j = tid & 3, l = c + 8 * m;
