@@ -92,8 +92,8 @@ triton==3.9.0 # NOTE: if you update this, you must also run scripts/vendor_trito
 tiktoken
 blobfile
 openai-harmony==0.0.4
-# 4.8.0 is the first final release exposing Rubin/SM107 (replaces the 4.8.0.dev0 pre-release pin).
-nvidia-cutlass-dsl[cu13]==4.8.0; python_version >= "3.10" # required by PrimTS task-scheduled kernels and Rubin CuTe DSL kernels
+# 4.9.0 adds the SM107 TMA load validity report and the v1 mbarrier ops that the Kimi K3 fine-grained sync kernels use.
+nvidia-cutlass-dsl[cu13]==4.9.0; python_version >= "3.10" # required by PrimTS task-scheduled kernels and Rubin CuTe DSL kernels
 nvidia-matmul-heuristics==0.2.0.6; python_version >= "3.10" # analytic GEMM heuristics for CuTe DSL autotuner tactic pruning
 quack-kernels==0.5.0; python_version >= "3.10" # required for MiniMax-M3 MSA, FlashAttention 4 and the VisualGen gate/up SwiGLU GEMM epilogue; only published release compatible with CUTLASS DSL >= 4.7
 jinja2 # required for MinimaxM3 MSA
