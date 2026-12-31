@@ -95,7 +95,7 @@ def test_failed_sizing_keeps_static_counts(monkeypatch, tmp_path):
 
 
 def test_previous_registry_path_is_not_legacy(monkeypatch, tmp_path):
-    previous = dryrun.STAGE_CONFIG_RELS[1]
+    previous = "jenkins/scripts/test_stage_configs.json"
     _fake_worktree(monkeypatch, {previous: json.dumps({"configs": []})})
     sized_from = {}
 
