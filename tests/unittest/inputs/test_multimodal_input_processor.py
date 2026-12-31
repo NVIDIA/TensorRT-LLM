@@ -3,6 +3,8 @@
 
 """Unit tests for the multimodal processor and profiler contracts."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,79 @@ from tensorrt_llm.inputs.registry import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(("paused", "other"), [(2, 3), (2, None), (None, 2)])
+def test_concurrent_processor_options(paused: int | None, other: int | None) -> None:
+    """Pause an encode after it sets the limit. The other request must still finish."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    configured, resume = Event(), Event()
+
+    class PausingTokenizer(PreTrainedTokenizerFast):
+        def set_truncation_and_padding(self, **kwargs) -> None:
+            super().set_truncation_and_padding(**kwargs)
+            if kwargs["max_length"] == paused:
+                configured.set()
+                assert resume.wait(10)
+
+    backend = Tokenizer(WordLevel({"a": 0}, unk_token="a"))
+    backend.pre_tokenizer = Whitespace()
+
+    class Processor(BaseMultimodalInputProcessor):
+        config = tokenizer = dtype = None
+        _processor = SimpleNamespace(tokenizer=PausingTokenizer(tokenizer_object=backend))
+
+        @property
+        def processor(self) -> SimpleNamespace:
+            return self._processor
+
+        def call_with_text_prompt(self, inputs, sampling_params) -> tuple[list[int], None]:
+            options = inputs.get("mm_processor_kwargs", {})
+            return self.processor.tokenizer(inputs["prompt"], **options).input_ids, None
+
+    processor = Processor(None, None, None)
+
+    def run(limit: int | None) -> list[int]:
+        inputs = {"prompt": "a a a a"}
+        if limit is not None:
+            inputs["mm_processor_kwargs"] = {"truncation": True, "max_length": limit}
+        return processor(inputs, None)[0]
+
+    resume.set()
+    expected = run(paused), run(other)
+    configured.clear()
+    resume.clear()
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(run, paused)
+        try:
+            assert configured.wait(10)
+            assert pool.submit(run, other).result(timeout=5) == expected[1]
+        finally:
+            resume.set()
+        assert first.result(timeout=5) == expected[0]
+
+
+def test_processor_options_without_hf_processor() -> None:
+    class Processor(BaseMultimodalInputProcessor):
+        config = tokenizer = dtype = None
+
+        @property
+        def processor(self) -> None:
+            raise AttributeError("No Hugging Face processor")
+
+        def call_with_text_prompt(self, inputs, sampling_params) -> tuple[list[int], None]:
+            return [1], None
+
+    inputs = {
+        "prompt": "a",
+        "multi_modal_data": {"image": [object()]},
+        "mm_processor_kwargs": {"max_length": 1},
+    }
+    assert Processor(None, None, None)(inputs, None) == ([1], None)
 
 
 def test_token_ids_expand_from_processed_video_grid():
