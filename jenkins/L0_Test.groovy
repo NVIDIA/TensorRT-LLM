@@ -1539,13 +1539,9 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             stage("[${stageName}] Prepare Container") {
                 if (cluster.fatBuilderArgs != null) {
                     try {
-                        LocalTimeout.convert("Prepare Container (5 min idle, 40 min total)") {
-                            pipeline.timeout(time: 40, unit: 'MINUTES') {
-                                pipeline.timeout(time: 5, unit: 'MINUTES', activity: true) {
-                                    Utils.exec(pipeline, timeout: false,
-                                        script: Utils.sshUserCmd(remote, scriptPreparePathNode), numRetries: 3)
-                                }
-                            }
+                        LocalTimeout.run(pipeline, 40, "Prepare Container") {
+                            Utils.exec(pipeline, timeout: false,
+                                script: Utils.sshUserCmd(remote, scriptPreparePathNode), numRetries: 3)
                         }
                     } catch (InterruptedException e) {
                         throw e
@@ -3360,13 +3356,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // died before the build still needs one.
             stage("[${stageName}] Prepare Container") {
                 try {
-                    LocalTimeout.convert("Prepare Container (5 min idle, 40 min total)") {
-                        pipeline.timeout(time: 40, unit: 'MINUTES') {
-                            pipeline.timeout(time: 5, unit: 'MINUTES', activity: true) {
-                                Utils.exec(pipeline, timeout: false,
-                                    script: Utils.sshUserCmd(remote, scriptPreparePathNode), numRetries: 3)
-                            }
-                        }
+                    LocalTimeout.run(pipeline, 40, "Prepare Container") {
+                        Utils.exec(pipeline, timeout: false,
+                            script: Utils.sshUserCmd(remote, scriptPreparePathNode), numRetries: 3)
                     }
                 } catch (InterruptedException e) {
                     throw e
