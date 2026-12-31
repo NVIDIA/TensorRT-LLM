@@ -34,6 +34,7 @@ left unchanged — audio tower refactor (Conformer migration) is a follow-up.
 
 from __future__ import annotations
 
+import itertools
 import os
 import unittest
 import weakref
@@ -3339,6 +3340,54 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
             pooler(lg_hidden, lg_pos, lg_pad, output_length=lg_len)
         assert lg_tracker.max_numel <= lg_hidden.numel()
         assert lg_tracker.max_numel < 2 * lg_n * lg_len
+
+
+def _reference_gemma_mask(types: list[int], prefix_len: int, window: int | None) -> torch.Tensor:
+    """AND(sliding window, OR(causal, same image)) for each new token."""
+    blobs = [0] * prefix_len + list(
+        itertools.accumulate(int(t != prev) for prev, t in zip([-1, *types[:-1]], types))
+    )
+    total_len = prefix_len + len(types)
+    mask = torch.zeros(len(types), total_len, dtype=torch.bool)
+    for row, token_type in enumerate(types):
+        query = prefix_len + row
+        for key in range(total_len):
+            same_image = token_type in (1, 2) and blobs[key] == blobs[query]
+            in_window = window is None or key > query - window
+            mask[row, key] = in_window and (key <= query or same_image)
+    return mask
+
+
+@pytest.mark.parametrize("prefix_len", [0, 3])
+@pytest.mark.parametrize("window", [None, 4])
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_only),
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+        ),
+    ],
+)
+def test_gemma_sliding_window_limits_long_images(device, window, prefix_len) -> None:
+    """The window applies inside images that are longer than the window."""
+    from tensorrt_llm._torch.models.modeling_gemma3 import (
+        build_gemma_attention_mask,
+        build_gemma_context_variable_window,
+    )
+
+    types = [0, 0] + [1] * 9 + [0] * 3 + [1] * 6 + [2] * 5 + [0]
+    token_types = torch.tensor(types, device=device)
+    expected = _reference_gemma_mask(types, prefix_len, window)
+
+    starts, ends = build_gemma_context_variable_window(token_types, window, prefix_len)
+    keys = torch.arange(prefix_len + len(types), device=device)
+    bounds_mask = (keys >= starts[:, None]) & (keys <= ends[:, None])
+    assert torch.equal(bounds_mask.cpu(), expected)
+
+    if device == "cuda":  # The dense mask builder is a Triton kernel.
+        mask = build_gemma_attention_mask(token_types, [len(types)], [prefix_len], window)
+        assert torch.equal(mask.view(expected.shape).cpu(), expected)
 
 
 @pytest.mark.cpu_only

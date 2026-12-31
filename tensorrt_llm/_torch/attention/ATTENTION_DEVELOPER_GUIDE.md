@@ -337,14 +337,16 @@ probe for its Triton prefill fallback. The inclusive per-query KV bounds use
 `AttentionForwardArgs.variable_window_token_starts/ends`; they replace prefill
 causal/window masking, while generation retains its normal sliding window.
 Gemma3 and Gemma4 use this path for sufficiently long image contexts and share
-the bound construction. Eligibility is checked again by the backend, including
-mutable KV quantization settings.
+the bound construction. The sliding window also limits attention inside an image.
+Eligibility is checked again by the backend, including mutable KV quantization
+settings.
 
-FA2 packs dense custom masks with int32 offsets. The start and the size of each
-request's mask must fit in int32. If `can_pack_dense_mask()` returns `False`,
-FlashInfer sends paged prefill to the Triton kernel, which uses int64 offsets. This route does not support XQA generation rows
-or layers without key/value inputs. In these cases,
-`FlashInferAttentionMetadata.plan()` raises a `ValueError`.
+FA2 packs dense custom masks with int32 offsets. The start of each request's
+mask must fit in int32. The size limit is 7 elements lower, because FlashInfer
+rounds the size up to bytes. If `can_pack_dense_mask()` returns `False`,
+FlashInfer sends paged prefill to the Triton kernel, which uses int64 offsets.
+This route does not support XQA generation rows or layers without key/value inputs.
+In these cases, `FlashInferAttentionMetadata.plan()` raises a `ValueError`.
 
 Text-only warmup does not exercise variable-window Triton prefill. If its JIT
 cache entry is absent, the first eligible image request compiles the variant

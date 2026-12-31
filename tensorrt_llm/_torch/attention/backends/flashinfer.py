@@ -48,8 +48,8 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMetadata,
                         CustomAttentionMask, MLAParams, PredefinedAttentionMask,
                         merge_attention_forward_args)
-from .utils import (MAX_PACKED_MASK_ELEMENTS, check_page_table,
-                    log_attention_failure_context)
+from .utils import (MAX_PACKED_MASK_ELEMENTS, MAX_PACKED_MASK_SIZE,
+                    check_page_table, log_attention_failure_context)
 
 # Guard on a visible GPU: with CUDA_VISIBLE_DEVICES="" (pure client) the
 # check would force a CUDA context at import time.
@@ -2324,9 +2324,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
         The packing kernel reads the start of each request's mask as int32. It
         gets the size of each mask from an int32 difference, which stays correct
-        when only the end offset wraps. Each start and each size must fit.
+        when only the end offset wraps. FlashInfer also rounds each size up to
+        bytes in int32, so the size limit is lower than the start limit.
         """
-        if attention_mask_data.numel() <= MAX_PACKED_MASK_ELEMENTS:
+        if attention_mask_data.numel() <= MAX_PACKED_MASK_SIZE:
             return True
         query_lens = self.seq_lens[:self.num_contexts].tolist()
         cached_lens = [0] * self.num_contexts
@@ -2335,7 +2336,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 and params.num_cached_tokens_per_seq is not None):
             cached_lens = params.num_cached_tokens_per_seq[:self.num_contexts]
         sizes = [q * (p + q) for q, p in zip(query_lens, cached_lens)]
-        return (max(sizes) <= MAX_PACKED_MASK_ELEMENTS
+        return (max(sizes) <= MAX_PACKED_MASK_SIZE
                 and sum(sizes[:-1]) <= MAX_PACKED_MASK_ELEMENTS)
 
     def plan(self,

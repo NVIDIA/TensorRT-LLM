@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 # FlashInfer packs dense attention masks with int32 offsets.
 MAX_PACKED_MASK_ELEMENTS = 2**31 - 1
+# FlashInfer adds 7 to the mask size of each request to round it up to bytes.
+MAX_PACKED_MASK_SIZE = MAX_PACKED_MASK_ELEMENTS - 7
 
 
 def get_attention_backend(

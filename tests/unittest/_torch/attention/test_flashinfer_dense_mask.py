@@ -53,6 +53,9 @@ def make_mask(context_lens, cached_lens=None) -> torch.Tensor:
         ([33000, 33000], None, True),  # Only the end offset is larger than int32.
         ([33000, 33000, 33000], None, False),  # The last start is larger than int32.
         ([4096], [1 << 20], False),  # The cached prefix counts.
+        ([1], [2**31 - 9], True),  # The largest size that FlashInfer can round up to bytes.
+        ([1], [2**31 - 8], False),  # The round-up of the size wraps.
+        ([46340, 1, 1], [0, 88040, 0], True),  # The start limit has no round-up.
     ],
 )
 def test_can_pack_dense_mask(context_lens, cached_lens, expected) -> None:
