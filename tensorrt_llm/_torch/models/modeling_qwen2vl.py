@@ -145,23 +145,42 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
     chosen = _qwen_rescale(processor, kwargs, images, videos)
     rescale = {}
     local = processor
-    scale_per_image = None
+    mixed_scales = False
     if "image" in chosen:
         scales = chosen["image"]
         if isinstance(scales, list):
             rescale["images_kwargs"] = any(scales)
-            if len(set(scales)) > 1:
-                # HF takes one scale per call, so the image step runs each
-                # image with its own scale.
-                scale_per_image = [{"do_rescale": scale} for scale in scales]
+            mixed_scales = len(set(scales)) > 1
+            if mixed_scales:
+                image_processor = processor.image_processor
+                preprocess_image = image_processor.preprocess
+
+                # HF takes one scale per call. Pack each image's singleton patches
+                # and grid so resizing and rescaling both match standalone processing.
+                def preprocess(images: list,
+                               **options: Any) -> dict[str, torch.Tensor]:
+                    parts = [
+                        preprocess_image(image, **{
+                            **options, "do_rescale": scale
+                        }) for image, scale in zip(images, scales, strict=True)
+                    ]
+                    return {
+                        key: torch.cat([part[key] for part in parts])
+                        for key in ("pixel_values", "image_grid_thw")
+                    }
+
+                local = copy.copy(processor)
+                local_image_processor = copy.copy(image_processor)
+                local_image_processor.preprocess = preprocess
+                local.image_processor = local_image_processor
         else:
             rescale["images_kwargs"] = scales
     if "video" in chosen:
         rescale["videos_kwargs"] = chosen["video"]
     if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
         kwargs["do_rescale"] = next(iter(rescale.values()), True)
-        return input_processor._with_mm_item_step(local,
-                                                  item_options=scale_per_image)
+        return local if mixed_scales else input_processor._with_mm_item_step(
+            local)
 
     for name, value in rescale.items():
         if name in kwargs:
@@ -177,8 +196,7 @@ def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
             component = copy.copy(component)
             component.do_rescale = value
             setattr(local, attr, component)
-    return input_processor._with_mm_item_step(local,
-                                              item_options=scale_per_image)
+    return local if mixed_scales else input_processor._with_mm_item_step(local)
 
 
 def _prepare_qwen_vl_mrope_config(

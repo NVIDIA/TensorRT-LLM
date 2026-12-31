@@ -1474,9 +1474,9 @@ class PrometheusExposure:
             self, cache: "Optional[MMPreprocessorCache]") -> None:
         """Export the multimodal preprocessor cache of this process, if any.
 
-        The series start at zero with the capacity set. The cache then
-        reports each lookup and store, so a scrape reads these values and
-        never the cache.
+        The gauges start with the current capacity, byte count and item count.
+        The counters track subsequent lookups and evictions. A scrape reads
+        these metrics without accessing the cache.
         """
         if cache is None:
             return

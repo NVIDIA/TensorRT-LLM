@@ -51,7 +51,7 @@ from .data import TextPrompt
 from .media_io import (MEDIA_IO_REGISTRY, VideoMediaIO, decode_base64_image,
                        hash_local_file, is_local_media_url, local_file_identity,
                        read_media_bytes)
-from .mm_preprocessor_cache import MMPreprocessorCache, _canonical_encoding
+from .mm_preprocessor_cache import MMPreprocessorCache
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -378,24 +378,18 @@ class BaseMultimodalInputProcessor(ABC):
         fields: Mapping[str, torch.Tensor],
         num_items: int,
     ) -> Optional[Sequence[Mapping[str, torch.Tensor]]]:
-        """A processor uses the multimodal preprocessor cache for this modality
-        only if it overrides this hook.
+        """Split the image step output into one mapping per item.
 
-        The default returns `None` and leaves caching off. With a nonzero
-        capacity (`multimodal_config.preprocessor_cache_max_bytes`), the
-        cache stores the per-item fields that the override returns.
-        Later requests can reuse those fields for the same item.
+        To use the cache, override this hook and call the checkpoint
+        processor that `self._with_mm_item_step(processor)` returns.
+        With a nonzero capacity, an LLM that accepts raw images builds a
+        cache for an override.
+        The default hook disables caching for the processor.
 
-        Override it only when preprocessing one item alone gives
-        exactly that item's part of preprocessing the whole request. A
-        processor whose result for an item depends on the other items of the
-        request, or on the item's position in the call, as with an option
-        that holds one entry per item, keeps the default: the step runs only
-        on the items that are not cached. A subclass that changes the step
-        of a caching processor restores the default.
-
-        The step is the `preprocess` call of the checkpoint processor's
-        `<modality>_processor`. Only image items are cached today.
+        Each image must give the same result alone and in a batch.
+        The step processes only missing images, so it cannot read options
+        by position in the original batch. A subclass that changes the
+        step must restore the default hook or provide a compatible split.
 
         Args:
             modality: Modality of the step, "image".
@@ -404,14 +398,10 @@ class BaseMultimodalInputProcessor(ABC):
             num_items: Number of items of that call.
 
         Returns:
-            One mapping per item with that item's part of every field, so
-            that concatenating the parts of a field along its first
-            dimension gives the field of the items together. A part can be
-            in the form that the processor ships, such as the model dtype.
-            `split_batched_mm_fields` is the split for fields that hold one
-            entry per item. None, the default, leaves the items of the
-            modality uncached: an LLM with such a processor builds no cache,
-            and the step runs as before.
+            One mapping per item. Concatenating each field along the first
+            dimension must reproduce the batch in the output dtype.
+            Use `split_batched_mm_fields` for fields with one entry per item.
+            Return None to skip caching for this call.
         """
         return None
 
@@ -419,51 +409,25 @@ class BaseMultimodalInputProcessor(ABC):
         self,
         processor: AutoProcessor,
         modality: str = "image",
-        item_options: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> AutoProcessor:
-        """Return `processor` with its `modality` step run as the common item step.
+        """Wrap the component's preprocess method when the request uses the cache.
 
-        The common item step takes the items that the multimodal
-        preprocessor cache holds from it, runs the step of `processor` once
-        for the others that have equal options, splits that result with
-        `split_mm_preprocessor_cache_items`, stores the parts and returns
-        the fields of all items in the order of the request. `item_options[i]` are
-        options of item `i` alone, for a step that takes one value per call:
-        without the cache each such item runs in a call of its own.
-
-        Without a cache for this request and without per-item options,
-        `processor` is returned as it is.
+        The wrapper computes missing items and combines them with hits in
+        request order. Without a cache, return the original processor.
         """
         memos = self._mm_item_memos.get()
         memo = None
         if memos is not None and memos[0] is self:
             memo = memos[1].get(modality)
-        if memo is None and item_options is None:
+        if memo is None:
             return processor
         attr = f"{modality}_processor"
         component = getattr(processor, attr)
         step = component.preprocess
 
         def run(items: Any, **options: Any) -> Mapping[str, torch.Tensor]:
-            fields = None
-            if memo is not None:
-                fields = memo(step, items, options, item_options)
-            if fields is not None:
-                return fields
-            if item_options is None:
-                return step(items, **options)
-            # Pack each item's own fields, so that every item matches
-            # standalone processing.
-            parts = [
-                step(item, **{
-                    **options,
-                    **extra
-                }) for item, extra in zip(items, item_options, strict=True)
-            ]
-            return {
-                name: torch.cat([part[name] for part in parts])
-                for name in parts[0]
-            }
+            fields = memo(step, items, options)
+            return fields if fields is not None else step(items, **options)
 
         local = copy.copy(processor)
         component = copy.copy(component)
@@ -2259,24 +2223,19 @@ def _unwrap_media(media: dict, decoded: dict) -> None:
 
 
 @contextmanager
-def _mm_item_memos(
+def _mm_preprocessor_cache_scope(
+    *,
     cache: Optional[MMPreprocessorCache],
     cache_salt: Optional[str],
     input_processor: BaseMultimodalInputProcessor,
     media: Dict[str, Any],
-    digests: Optional[Dict[str, List[str]]],
+    mm_hashes: Optional[Dict[str, List[str]]],
     decoded: Dict[str, Any],
-    settings: Any,
+    mm_processor_kwargs: Any,
 ) -> Iterator[None]:
-    """Give the common item step of the processor this request's cache scope.
+    """Give the processor a memo for each modality with reusable item hashes.
 
-    A modality gets one when the processor overrides
-    `split_mm_preprocessor_cache_items`,
-    the request's items have digests that a later request can have again,
-    and TRT-LLM decoded every item of the modality from its encoded bytes
-    into one format, as PIL images or arrays. Otherwise the processor runs
-    its step as without the cache, and a processor that keeps the default
-    hook is not touched.
+    TensorRT LLM must decode every image into the same format.
     """
     if cache is None or (
             type(input_processor).split_mm_preprocessor_cache_items
@@ -2286,9 +2245,10 @@ def _mm_item_memos(
     # A hit is what the step gave an earlier request, so a request takes part
     # only when its step gives the same and its items can be found again.
     unkeyed = None
-    if digests is None:
+    if mm_hashes is None:
         unkeyed = "no item digest"
-    elif _canonical_encoding(settings) is None:
+    elif MultimodalHasher.try_serialize_item(mm_processor_kwargs,
+                                             settings=True) is None:
         # The hasher gave the items a random scope: no later request has it.
         unkeyed = "request settings"
     elif (torch.get_default_dtype() != torch.float32
@@ -2310,7 +2270,7 @@ def _mm_item_memos(
             else:
                 memos["image"] = _mm_item_memo(cache, cache_salt,
                                                input_processor, "image", items,
-                                               digests["image"])
+                                               mm_hashes["image"])
     token = BaseMultimodalInputProcessor._mm_item_memos.set(
         (input_processor, memos))
     try:
@@ -2325,7 +2285,7 @@ def _mm_item_memo(cache: MMPreprocessorCache, cache_salt: Optional[str],
                   digests: List[str]) -> Callable[..., Any]:
     """Return the memo of a request's items for the common item step.
 
-    `memo(step, items, options, item_options)` returns the fields of all
+    `memo(step, items, options)` returns the fields of all
     items, or None when the step has to run as without the cache.
     """
     fetch = cache.memo(cache_salt, modality, digests)
@@ -2343,9 +2303,9 @@ def _mm_item_memo(cache: MMPreprocessorCache, cache_salt: Optional[str],
         return parts if parts is not None and len(parts) == count else None
 
     def memo(
-        step: Callable[..., Mapping[str, torch.Tensor]], items: Any,
-        options: Dict[str, Any], item_options: Optional[Sequence[Mapping[str,
-                                                                         Any]]]
+        step: Callable[..., Mapping[str, torch.Tensor]],
+        items: Any,
+        options: Dict[str, Any],
     ) -> Optional[Mapping[str, torch.Tensor]]:
         # The digests are those of the request's items, in their order.
         if (not isinstance(items,
@@ -2354,15 +2314,10 @@ def _mm_item_memo(cache: MMPreprocessorCache, cache_salt: Optional[str],
                        for item, request_item in zip(items, request_items))):
             cache.count_uncached("other items")
             return None
-        resolved = [
-            options if extra is None else {
-                **options,
-                **extra
-            } for extra in item_options or [None] * len(items)
-        ]
         return fetch(
-            resolved, lambda indices: step([items[index] for index in indices],
-                                           **resolved[indices[0]]), split)
+            options, lambda indices: step([items[index]
+                                           for index in indices], **options),
+            split)
 
     return memo
 
@@ -2564,10 +2519,14 @@ def create_input_processor_with_hash(
         # A processor failure leaves no result. A placement failure keeps it.
         if capture is not None:
             capture.clear()
-        with _mm_item_memos(mm_preprocessor_cache, cache_salt, input_processor,
-                            media, None if hashing_error else hashes,
-                            decoded,
-                            inputs.get("mm_processor_kwargs")):
+        with _mm_preprocessor_cache_scope(
+                cache=mm_preprocessor_cache,
+                cache_salt=cache_salt,
+                input_processor=input_processor,
+                media=media,
+                mm_hashes=None if hashing_error else hashes,
+                decoded=decoded,
+                mm_processor_kwargs=inputs.get("mm_processor_kwargs")):
             prompt_ids, extra = input_processor(inputs, sampling_params)
         if capture is not None:
             capture.append((prompt_ids, extra))

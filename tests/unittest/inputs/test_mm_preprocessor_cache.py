@@ -33,7 +33,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
-    size = MMPreprocessorCache._ENTRY_OVERHEAD + 1000
+    size = MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 1000
     cache = MMPreprocessorCache(3 * size)
     calls = []
 
@@ -49,7 +49,7 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
 
         # A new memo each time, as each request gets one.
         memo = cache.memo(key.get("salt"), key.get("modality", "image"), list(names))
-        fields = memo([key.get("options")] * len(names), compute, split_batched_mm_fields)
+        fields = memo(key.get("options"), compute, split_batched_mm_fields)
         if fields is None:
             # The step runs as without the cache.
             fields = compute(range(len(names)))
@@ -73,7 +73,7 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
     # call do not keep the storage of the call.
     for fields, charged in cache._entries.values():
         (pixels,) = fields.values()
-        assert pixels.untyped_storage().nbytes() == pixels.nbytes == charged - cache._ENTRY_OVERHEAD
+        assert pixels.untyped_storage().nbytes() == pixels.nbytes == charged - cache._ENTRY_OVERHEAD_BYTES
     # An item larger than the cache is computed each time and never stored.
     before = cache.stats()
     assert fetch("e", 4 * size) == fetch("e", 4 * size) == [ord("e")]
@@ -107,7 +107,7 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
         return {"pixels": torch.zeros(1, 1000, dtype=torch.uint8)}
 
     def first_sight(_: int) -> object:
-        return cache.memo(None, "image", ["a"])([None], compute_together, split_batched_mm_fields)
+        return cache.memo(None, "image", ["a"])(None, compute_together, split_batched_mm_fields)
 
     with ThreadPoolExecutor(4) as pool:
         assert all(
@@ -124,7 +124,7 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
 
 
 def test_cache_reports_each_lookup_and_store_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    size = MMPreprocessorCache._ENTRY_OVERHEAD + 1000
+    size = MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 1000
     cache = MMPreprocessorCache(2 * size)
 
     def fetch(names: str) -> None:
@@ -132,7 +132,7 @@ def test_cache_reports_each_lookup_and_store_once(monkeypatch: pytest.MonkeyPatc
             return {"pixels": torch.zeros(len(indices), 1000, dtype=torch.uint8)}
 
         cache.memo(None, "image", list(names))(
-            [None] * len(names), compute, split_batched_mm_fields
+            None, compute, split_batched_mm_fields
         )
 
     fetch("a")
@@ -250,12 +250,7 @@ class _CachedImagesProcessor(SimpleNamespace, BaseMultimodalInputProcessor):
 
     def call_with_text_prompt(self, inputs, sampling_params):
         images = inputs["multi_modal_data"]["image"]
-        # One scale for the request, or one per image, which the step takes
-        # one at a time.
-        scales = (inputs.get("mm_processor_kwargs") or {}).get("scales")
-        processor = self._with_mm_item_step(
-            self.processor, item_options=scales and [{"scale": scale} for scale in scales]
-        )
+        processor = self._with_mm_item_step(self.processor)
         assert isinstance(processor, SimpleNamespace)
         fields = processor.image_processor.preprocess(images, option=self.step_option)
         metadata = MultimodalItemMetadata(
@@ -313,30 +308,9 @@ def test_request_is_the_same_with_the_cache_on_and_off() -> None:
         assert cache.stats()["hits"] - hits == sum(resident)
         new = tuple(2 + 2 * seed for seed, held in enumerate(resident) if not held)
         assert processor.calls == ([new] if new else [])
-    # Images with different step options run one at a time without the cache.
-    # With it they keep one call per option, and are cached all the same.
-    cache = MMPreprocessorCache(1 << 20)
-    process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
-    scaled = _request(0, 1, 2, 0, mm_processor_kwargs={"scales": [1, 2, 1, 2]})
-    processor.calls.clear()
-    expected = _plain(uncached(scaled, None))
-    assert processor.calls == [(2,), (4,), (6,), (2,)]
-    for calls in ([(2, 6), (4, 2)], []):
-        processor.calls.clear()
-        assert _plain(process(scaled, None)) == expected
-        assert processor.calls == calls
-    # At another position of a request, next to cached images that are not
-    # first, a new image runs with its own option, not with the option of its
-    # position in the call of the step.
-    moved = _request(3, 2, 0, 1, mm_processor_kwargs={"scales": [1, 2, 1, 2]})
-    expected = _plain(uncached(moved, None))
-    hits = cache.stats()["hits"]
-    processor.calls.clear()
-    assert _plain(process(moved, None)) == expected
-    assert processor.calls == [(2,), (6,)] and cache.stats()["hits"] - hits == 2
     # An item that a request holds twice is processed once, also when the
     # cache is too small to keep it.
-    for max_bytes in (1 << 20, MMPreprocessorCache._ENTRY_OVERHEAD + 24):
+    for max_bytes in (1 << 20, MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 24):
         small = MMPreprocessorCache(max_bytes)
         duplicated = _request(3, 4, 3)
         processor.calls.clear()
@@ -348,6 +322,8 @@ def test_request_is_the_same_with_the_cache_on_and_off() -> None:
         "larger than the cache": 2
     }
     # Requests on eight threads get what each gets alone.
+    cache = MMPreprocessorCache(1 << 20)
+    process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
     requests = [_request(index % 4, (index + 1) % 5) for index in range(40)]
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(lambda request: _plain(process(request, None)), requests))

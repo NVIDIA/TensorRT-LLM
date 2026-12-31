@@ -209,13 +209,13 @@ class TestIterationStatsTopLevel:
         # No cache (capacity 0, or a processor that does not split its items): no series.
         collector.observe_mm_preprocessor_cache(None)
         assert [sample(name) for name in names] == [None] * 6
-        size = MMPreprocessorCache._ENTRY_OVERHEAD + 8
+        size = MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 8
         cache = MMPreprocessorCache(2 * size)
 
         def fetch(names):
             memo = cache.memo(None, "image", list(names))
             memo(
-                [None] * len(names),
+                None,
                 lambda indices: {"pixels": torch.zeros(len(indices), 8, dtype=torch.uint8)},
                 split_batched_mm_fields,
             )

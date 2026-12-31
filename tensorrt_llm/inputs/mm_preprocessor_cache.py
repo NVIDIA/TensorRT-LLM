@@ -16,16 +16,16 @@ from blake3 import blake3
 from ..logger import logger
 from .multimodal_data import MultimodalHasher
 
-ItemFields = Mapping[str, torch.Tensor]
+_Fields = Mapping[str, torch.Tensor]
 # memo(options, compute, split): the preprocessed fields of all items of a
 # modality of one request, or None. See `MMPreprocessorCache.memo`.
 ItemMemo = Callable[
     [
-        Sequence[object],
-        Callable[[Sequence[int]], ItemFields],
-        Callable[[ItemFields, int], "Sequence[ItemFields] | None"],
+        object,
+        Callable[[Sequence[int]], _Fields],
+        Callable[[_Fields, int], "Sequence[_Fields] | None"],
     ],
-    "ItemFields | None",
+    "_Fields | None",
 ]
 # observer(hits, misses, evictions, held): what one lookup or store counted,
 # and after a store the bytes and the items that the cache holds. See
@@ -35,18 +35,7 @@ CacheObserver = Callable[[int, int, int, "tuple[int, int] | None"], None]
 _STATS_LOG_PERIOD_S = 30.0
 
 
-def _canonical_encoding(settings: object) -> bytes | None:
-    """Return the encoding by which the item hasher keys settings, or None.
-
-    The hasher gives settings without one a random scope, so they key no entry.
-    """
-    try:
-        return b"".join(MultimodalHasher._iter_serialized_item(settings, settings=True))
-    except (TypeError, ValueError, OverflowError, RuntimeError):
-        return None
-
-
-def split_batched_mm_fields(fields: ItemFields, num_items: int) -> Sequence[ItemFields] | None:
+def split_batched_mm_fields(fields: _Fields, num_items: int) -> Sequence[_Fields] | None:
     """Split fields that hold one entry per item along their first dimension.
 
     This is the split of a step whose every field is a batch of its items. A
@@ -75,12 +64,12 @@ class MMPreprocessorCache:
     """
 
     # Charged per entry for its key, its map slot and its tensor objects.
-    _ENTRY_OVERHEAD = 512
+    _ENTRY_OVERHEAD_BYTES = 512
 
     def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max_bytes
         self._lock = threading.Lock()
-        self._entries: OrderedDict[bytes, tuple[ItemFields, int]] = OrderedDict()
+        self._entries: OrderedDict[bytes, tuple[_Fields, int]] = OrderedDict()
         self._bytes = 0
         self._lookups = 0
         self._hits = 0
@@ -127,24 +116,16 @@ class MMPreprocessorCache:
             )
 
     def memo(self, cache_salt: str | None, modality: str, digests: Sequence[str]) -> ItemMemo:
-        """Return the item-step memo of one request for the items of a modality.
+        """Return a memo for one modality of one request, with `digests` in item order.
 
-        `digests` are the item digests of the request, in modality-local
-        order. Items are shared only between requests with the same
-        `cache_salt`, where none differs from an empty one, as for the
-        encoder cache.
+        Requests share entries only when their `cache_salt` values match.
+        None and an empty string select different scopes.
 
-        The common item step calls `memo(options, compute, split)` once, in
-        place of the step on all items. `options[i]` holds every value that
-        the step reads for item `i` besides the item. `compute(indices)`
-        runs the step once on those items, which have equal options, and
-        `split(fields, count)` returns its result as one mapping per item,
-        or None when the processor does not split it. The memo returns the
-        fields of all items, in order and in storage that the request owns:
-        items that the cache holds are not computed, the others go through
-        one `compute` call per distinct options, and an item that the
-        request holds twice is computed once. It returns None when it cannot
-        serve the request, which then runs the step as without the cache.
+        The processor calls `memo(options, compute, split)` with the options of the step.
+        `compute(indices)` processes each distinct missing item once in a single call.
+        `split(fields, count)` returns one mapping per item or None for an unsupported layout.
+        The memo returns all fields in request order, in storage that the request owns.
+        If the memo returns None, the processor runs the step on the whole request.
         """
         bases = [
             MultimodalHasher.serialize_item((b"mm-preprocessor-cache-v1", cache_salt, modality, d))
@@ -152,41 +133,35 @@ class MMPreprocessorCache:
         ]
 
         def fetch(
-            options: Sequence[object],
-            compute: Callable[[Sequence[int]], ItemFields],
-            split: Callable[[ItemFields, int], Sequence[ItemFields] | None],
-        ) -> ItemFields | None:
-            # The items of a request mostly share one options object.
-            encoded: dict[int, bytes | None] = {}
-            for item_options in options:
-                if id(item_options) not in encoded:
-                    encoded[id(item_options)] = _canonical_encoding(item_options)
-            if None in encoded.values():
-                # Options without a canonical encoding key no entry.
+            options: object,
+            compute: Callable[[Sequence[int]], _Fields],
+            split: Callable[[_Fields, int], Sequence[_Fields] | None],
+        ) -> _Fields | None:
+            encoded = MultimodalHasher.try_serialize_item(options, settings=True)
+            if encoded is None:
                 self.count_uncached("step options")
                 return None
-            keys = [
-                blake3(base + encoded[id(item_options)]).digest()
-                for base, item_options in zip(bases, options, strict=True)
-            ]
+            keys = [blake3(base + encoded).digest() for base in bases]
             parts = self._lookup(keys)
-            groups: dict[bytes, list[int]] = {}
-            grouped = set(parts)
+            missing: dict[bytes, int] = {}
             for index, key in enumerate(keys):
-                if key not in grouped:
-                    grouped.add(key)
-                    groups.setdefault(encoded[id(options[index])], []).append(index)
-            computed: list[tuple[bytes, ItemFields]] = []
-            for indices in groups.values():
-                fields = compute(indices)
-                new = split(fields, len(indices))
+                if key not in parts:
+                    missing.setdefault(key, index)
+            if missing:
+                fields = compute(list(missing.values()))
+                new = split(fields, len(missing))
                 if new is None:
-                    # Not split, so not cached. One call for every item is
-                    # the request's result, as without the cache.
                     self.count_uncached("not split")
-                    return fields if len(indices) == len(keys) else None
-                computed += zip((keys[index] for index in indices), new, strict=True)
-            parts.update(self._store(computed))
+                    return fields if len(missing) == len(keys) else None
+                parts.update(self._store(list(zip(missing, new, strict=True))))
+                # One call produced the whole request. If every part views
+                # larger storage, _store cloned each part that it kept.
+                if len(missing) == len(keys) > 1 and all(
+                    tensor.untyped_storage().nbytes() > tensor.nbytes
+                    for part in new
+                    for tensor in part.values()
+                ):
+                    return fields
             ordered = [parts[key] for key in keys]
             # New storage also for one item: a part can be an entry, and a
             # request exports its tensors in place.
@@ -199,8 +174,8 @@ class MMPreprocessorCache:
 
         return fetch
 
-    def _lookup(self, keys: Sequence[bytes]) -> dict[bytes, ItemFields]:
-        found: dict[bytes, ItemFields] = {}
+    def _lookup(self, keys: Sequence[bytes]) -> dict[bytes, _Fields]:
+        found: dict[bytes, _Fields] = {}
         distinct = dict.fromkeys(keys)
         now = time.monotonic()
         period = None
@@ -235,7 +210,7 @@ class MMPreprocessorCache:
             )
         return found
 
-    def _store(self, items: Sequence[tuple[bytes, ItemFields]]) -> dict[bytes, ItemFields]:
+    def _store(self, items: Sequence[tuple[bytes, _Fields]]) -> dict[bytes, _Fields]:
         """Keep each new item and return the items as given, for the request.
 
         An entry owns exactly its bytes: a field that is a view of a larger
@@ -243,7 +218,7 @@ class MMPreprocessorCache:
         """
         entries = []
         for key, fields in items:
-            size = self._ENTRY_OVERHEAD + sum(tensor.nbytes for tensor in fields.values())
+            size = self._ENTRY_OVERHEAD_BYTES + sum(tensor.nbytes for tensor in fields.values())
             if size > self.max_bytes:
                 logger.warning_once(
                     f"A preprocessed media item of {size} bytes is larger than "

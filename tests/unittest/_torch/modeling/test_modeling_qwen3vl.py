@@ -2922,7 +2922,7 @@ def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() ->
             assert lookups > 0 and hits >= lookups / 2, prompt
             if not index and not device_normalize:
                 # An item is kept as it ships: 16 patches in the model dtype and one grid.
-                assert cache.stats()["bytes"] == cache._ENTRY_OVERHEAD + 16 * 1536 * 2 + 3 * 8
+                assert cache.stats()["bytes"] == cache._ENTRY_OVERHEAD_BYTES + 16 * 1536 * 2 + 3 * 8
             if not isinstance(expected, list):
                 refused.append(index)
             # Alone equals together, which is what overriding the hook promises:

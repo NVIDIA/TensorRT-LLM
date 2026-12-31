@@ -987,8 +987,8 @@ class Cosmos3EdgeInputProcessor(Qwen3VLInputProcessorBase):
 
     # Keep the frames of an already sampled clip unless the request asks for sampling.
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
-    # Not checked with the multimodal preprocessor cache, so its items are
-    # not cached: restore the default of the base.
+    # The image step reads per_image_kwargs by position. Keep the default
+    # because the cache sends only missing images to the step.
     split_mm_preprocessor_cache_items = (
         BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
     )
