@@ -139,32 +139,33 @@ def test_log_mel_frontend_does_not_mutate_input():
     torch.testing.assert_close(batch, snapshot, atol=0.0, rtol=0.0)
 
 
-_ENGLISH_ONLY_PROMPT = ["<|startoftranscript|>", "<|notimestamps|>"]
-_MULTILINGUAL_PROMPT = ["<|startoftranscript|>", "<|en|>", "<|transcribe|>", "<|notimestamps|>"]
+_SHORT_PROMPT = ["<|startoftranscript|>", "<|notimestamps|>"]
+_LANGUAGE_TASK_PROMPT = ["<|startoftranscript|>", "<|en|>", "<|transcribe|>", "<|notimestamps|>"]
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "vocab_size,tokenizer_kwargs,expected",
     [
-        pytest.param(51864, {}, _ENGLISH_ONLY_PROMPT, id="english-only"),
+        pytest.param(51864, {}, _SHORT_PROMPT, id="english-only"),
         pytest.param(
             51864,
             {"language": "en", "task": "transcribe"},
-            _ENGLISH_ONLY_PROMPT,
+            _LANGUAGE_TASK_PROMPT,
             id="english-only-with-stored-language",
         ),
-        pytest.param(51865, {}, _MULTILINGUAL_PROMPT, id="multilingual"),
-        pytest.param(51866, {}, _MULTILINGUAL_PROMPT, id="large-v3"),
+        pytest.param(51865, {}, _LANGUAGE_TASK_PROMPT, id="multilingual"),
+        pytest.param(51866, {}, _LANGUAGE_TASK_PROMPT, id="large-v3"),
+        pytest.param(32768, {}, _LANGUAGE_TASK_PROMPT, id="multilingual-trimmed-vocab"),
     ],
 )
 def test_default_decoder_prompt_matches_checkpoint_kind(
     tmp_path, vocab_size, tokenizer_kwargs, expected
 ):
-    """English-only checkpoints get no language/task tokens.
+    """English-only checkpoints get language/task tokens only if the tokenizer config stores them.
 
-    Every published Whisper tokenizer defines those tokens, English-only ones
-    included, so only the model config tells the two kinds of checkpoint apart.
+    Their tokenizers define those tokens too, so the vocabulary size tells them
+    apart from multilingual checkpoints.
     """
     tokenizer = WhisperTokenizer(vocab={"<|endoftext|>": 0, "a": 1}, merges=[], **tokenizer_kwargs)
     tokenizer.add_tokens(
