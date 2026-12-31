@@ -334,6 +334,12 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
     parallel = kwargs["parallel"]
     _parallel_config(**parallel).validate_world_size(world_size)
 
+    quant_attention_config = None
+    if kwargs.get("fp8_attention"):
+        from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+
+        quant_attention_config = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
+
     # The CE quality arm must actually complete an exchange on every worker.
     # This helper loads with skip_warmup=True, so finish() here runs during generation.
     use_ce = parallel.get("ulysses_head_plan") is not None
@@ -366,6 +372,7 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
             attention_backend=kwargs["attention_backend"],
             parallel=parallel,
             fully_eager=True,
+            quant_attention_config=quant_attention_config,
         )
     if use_ce:
         assert ce_completed, f"Rank {rank} did not complete a Ulysses CE exchange"
@@ -522,4 +529,69 @@ def test_wan22_t2v_ce_lpips_against_golden(
         golden_video="wan22_t2v_lpips_golden_video.mp4",
         # Match the existing single-GPU Wan2.2 check against this frozen golden.
         golden_threshold=0.25,
+    )
+
+
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skipif(
+    torch.cuda.device_count() >= 4
+    and any(torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3)) for rank in range(4)),
+    reason="Ulysses CE backend quality comparison requires four SM100 or SM103 GPUs",
+)
+@pytest.mark.parametrize(
+    "backend,fp8_attention,ce_plan",
+    [
+        pytest.param("TRTLLM", False, "5,5", id="trtllm_bf16"),
+        pytest.param("CUDNN", True, "whole", id="cudnn_fp8"),
+        pytest.param("TRTLLM", True, "whole", id="trtllm_fp8"),
+    ],
+)
+def test_wan22_t2v_ce_backend_matches_nccl(
+    _visual_gen_deps: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    fp8_attention: bool,
+    ce_plan: str,
+) -> None:
+    """Compare a completed CE exchange with same-seed NCCL generation."""
+    if backend == "TRTLLM" and fp8_attention:
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+
+    videos = {}
+    for route, plan in (("nccl", None), ("ce", ce_plan)):
+        output = tmp_path / f"wan22_{backend.lower()}_{route}_{ce_plan}.mp4"
+        run_test_in_distributed(
+            world_size=4,
+            test_fn=_wan22_lpips_distributed_worker,
+            model_path=_lpips_model_path("Wan2.2-T2V-A14B-Diffusers"),
+            generated_path=str(output),
+            prompt=WAN22_LPIPS_PROMPT,
+            negative_prompt=WAN22_LPIPS_NEGATIVE_PROMPT,
+            height=WAN22_LPIPS_HEIGHT,
+            width=WAN22_LPIPS_WIDTH,
+            num_frames=WAN22_LPIPS_NUM_FRAMES,
+            num_inference_steps=WAN22_LPIPS_NUM_INFERENCE_STEPS,
+            guidance_scale=WAN22_LPIPS_GUIDANCE_SCALE,
+            seed=WAN22_LPIPS_SEED,
+            frame_rate=WAN22_LPIPS_FRAME_RATE,
+            parallel={"ulysses_size": 4, "ulysses_head_plan": plan},
+            attention_backend=backend,
+            fp8_attention=fp8_attention,
+        )
+        assert output.is_file(), f"{route} run did not produce {output}"
+        videos[route] = output
+
+    score = _run_lpips_eval(
+        tmp_path,
+        f"wan22_{backend.lower()}_{ce_plan}_against_nccl",
+        "video",
+        WAN22_LPIPS_PROMPT,
+        videos["nccl"],
+        videos["ce"],
+    )
+    _assert_lpips_below_threshold(
+        score,
+        WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
+        label=f"{backend} CE {ce_plan} vs same-seed NCCL",
     )
