@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -85,7 +86,7 @@ void captureAndReplay(cudaStream_t stream, auto&& fn)
     ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
 }
 
-TEST(KvCacheManagerV2SparseOffloadTest, MergeVerifyColdCaptureRequiresOptInAboveDefaultSmem)
+void runMergeVerifyColdCaptureChecks()
 {
     if (!initCudaContext())
     {
@@ -170,6 +171,26 @@ TEST(KvCacheManagerV2SparseOffloadTest, MergeVerifyColdCaptureRequiresOptInAbove
         EXPECT_EQ(fusedSel[kWideK + 1], 99);
     }
     ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(KvCacheManagerV2SparseOffloadTest, MergeVerifyColdCaptureRequiresOptInAboveDefaultSmem)
+{
+    int deviceCount = 0;
+    if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount <= 0)
+    {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+#if !defined(_WIN32)
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            runMergeVerifyColdCaptureChecks();
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+#else
+    runMergeVerifyColdCaptureChecks();
+#endif
 }
 
 TEST(KvCacheManagerV2SparseOffloadTest, FetchResolvedPagesSkipsOutIndicesAndUsesPreparedResolve)
