@@ -62,3 +62,6 @@ def merge_top_k_pairs(gathered: torch.Tensor, top_k: int) -> tuple[torch.Tensor,
         return values.view(shape), ids.view(shape)
     values, selected = torch.topk(gathered[..., 1::2], top_k, dim=-1)
     return values, gathered[..., 0::2].gather(-1, selected).long()
+
+
+__all__ = ["merge_top_k_pairs", "ordered_top_k", "shard_top_k_pairs"]
