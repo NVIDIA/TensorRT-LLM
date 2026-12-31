@@ -263,6 +263,58 @@ def _mpi_pool_worker_options(
     return env, python_args
 
 
+_MPI_POOL_START_LOCK = threading.Lock()
+
+
+class _DaemonMpiManagerThread(threading.Thread):
+
+    def start(self) -> None:
+        # mpi4py can set daemon=False after it constructs the manager.
+        self.daemon = True
+        super().start()
+
+
+class _MpiPoolThreading:
+
+    def __init__(self) -> None:
+        self._owner = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "Thread" and threading.get_ident() == self._owner:
+            return _DaemonMpiManagerThread
+        return getattr(threading, name)
+
+
+def _start_mpi_pool_with_daemon_manager(start: Callable[[], T]) -> T:
+    """Start the MPI manager without adding a native shutdown join."""
+    if sys.version_info < (3, 13):
+        return start()
+
+    # mpi4py still joins registered managers at exit. On Python 3.13 and
+    # later, CPython also tracks non-daemon threads in a native list.
+    # Replace only mpi4py's module reference during this start. The facade
+    # gives other callers the original threading behavior.
+    pool_impl = sys.modules.get(
+        "mpi4py.futures._lib") or sys.modules["mpi4py.futures._core"]
+    with _MPI_POOL_START_LOCK:
+        original_threading = pool_impl.threading
+        pool_impl.threading = _MpiPoolThreading()
+        try:
+            return start()
+        finally:
+            pool_impl.threading = original_threading
+
+
+def _enter_mpi_comm_executor(
+        executor: "MPICommExecutor",
+        comm: Optional[MPI.Comm]) -> Optional[MPIPoolExecutor]:
+    if sys.version_info >= (3, 13):
+        active_comm = comm if comm is not None else MPI.COMM_WORLD
+        if active_comm.Get_rank() == 0:
+            return _start_mpi_pool_with_daemon_manager(executor.__enter__)
+    return executor.__enter__()
+
+
 def create_mpi_pool_executor(
         max_workers: Optional[int] = None,
         initializer: Optional[Callable[..., object]] = None,
@@ -294,13 +346,19 @@ def create_mpi_pool_executor(
         and managed bootstrap ``python_args``.
     """
     worker_env, python_args = _mpi_pool_worker_options(env, mpi_info)
-    return MPIPoolExecutor(max_workers=max_workers,
-                           initializer=initializer,
-                           initargs=initargs,
-                           env=worker_env,
-                           python_args=python_args,
-                           mpi_info=mpi_info,
-                           path=path)
+    executor = MPIPoolExecutor(max_workers=max_workers,
+                               initializer=initializer,
+                               initargs=initargs,
+                               env=worker_env,
+                               python_args=python_args,
+                               mpi_info=mpi_info,
+                               path=path)
+    # Preserve lazy pool creation. mpi4py calls this factory on first use.
+    make_pool = getattr(type(executor), "_make_pool", None)
+    if sys.version_info >= (3, 13) and make_pool is not None:
+        executor._make_pool = lambda owner: _start_mpi_pool_with_daemon_manager(
+            lambda: make_pool(owner))
+    return executor
 
 
 class MPINodeState:
@@ -586,18 +644,16 @@ def _abandon_mpi_thread(thread) -> None:
 
 
 def _abandon_mpi_pool_threads(mpi_pool) -> None:
-    """Let interpreter exit proceed despite a wedged pool manager thread.
+    """Let Python skip the shutdown joins for a blocked MPI pool manager.
 
-    When the worker world dies abruptly, the ``MPIPoolExecutor`` manager
-    thread stays blocked in an MPI call forever, and process exit hangs on
-    it twice: mpi4py's exit hook joins every registered manager thread, and
-    CPython joins every non-daemon thread. Deregister the thread from both;
-    it is reaped with the process.
+    If a worker rank dies, the manager can remain blocked in an MPI call.
+    Remove the manager from mpi4py's private exit registry. On Python 3.12
+    and earlier, also remove its CPython shutdown lock. On newer Python
+    versions, the manager must already be a daemon.
 
-    Best-effort: the touched names are private to mpi4py (``THREADS_QUEUES``
-    in ``_lib``/3.x and ``_core``/4.x) and CPython
-    (``threading._shutdown_locks``, 3.9-3.12). Where a name is absent, that
-    mechanism is left alone and exit may still block on it.
+    The manager can remain blocked until the process exits. Recovery requires
+    the MPI runtime to return from the blocked call and mpi4py to handle the
+    failure.
     """
     _abandon_mpi_thread(
         getattr(getattr(mpi_pool, '_pool', None), 'thread', None))
@@ -1544,8 +1600,8 @@ class MpiCommSession(MpiSession):
                 logger_debug("Creating global MPICommExecutor for COMM_WORLD\n",
                              "yellow")
                 MPINodeState._global_comm_executor = MPICommExecutor(self.comm)
-                MPINodeState._global_mpi_pool = MPINodeState._global_comm_executor.__enter__(
-                )
+                MPINodeState._global_mpi_pool = _enter_mpi_comm_executor(
+                    MPINodeState._global_comm_executor, self.comm)
                 MPINodeState._global_rank0_dispatcher = _Rank0Dispatcher()
             else:
                 logger_debug("Reusing global MPICommExecutor for COMM_WORLD\n",
@@ -1559,7 +1615,7 @@ class MpiCommSession(MpiSession):
                 "grey")
             # For non-COMM_WORLD communicators, create a new executor
             comm_executor = MPICommExecutor(self.comm)
-            self.mpi_pool = comm_executor.__enter__()
+            self.mpi_pool = _enter_mpi_comm_executor(comm_executor, self.comm)
             self._rank0_dispatcher = _Rank0Dispatcher()
             self.owns_mpi_pool = True
 

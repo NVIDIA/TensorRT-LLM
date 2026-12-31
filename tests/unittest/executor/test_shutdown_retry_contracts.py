@@ -1670,12 +1670,14 @@ def load_defs(path, names, ns):
 
 ns = {{
     'sys': sys, 'threading': threading, 'weakref': weakref,
-    'Callable': Callable, 'List': List, 'Tuple': Tuple, 'Optional': Optional,
-    '_SESSION_SYNC_INIT_LOCK': threading.Lock(),
+    'Callable': Callable, 'List': List, 'Tuple': Tuple, 'Optional': Optional, 'Any': Any,
+    'T': Any, '_SESSION_SYNC_INIT_LOCK': threading.Lock(),
+    '_MPI_POOL_START_LOCK': threading.Lock(),
     'logger': SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None),
 }}
 load_defs('tensorrt_llm/executor/mpi_session.py', {{
     '_abandon_mpi_thread', '_abandon_mpi_pool_threads',
+    '_DaemonMpiManagerThread', '_MpiPoolThreading', '_start_mpi_pool_with_daemon_manager',
 }}, ns)
 tree = ast.parse((root / 'tensorrt_llm/executor/mpi_session.py').read_text())
 base_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MpiSession')
@@ -1742,17 +1744,24 @@ Proxy._RANK_LOCAL_SHUTDOWN_TIMEOUT_S = 30.0
 Proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
 
 # Simulate mpi4py.futures._core.THREADS_QUEUES + its threading._register_atexit join_threads hook.
-fake_core = SimpleNamespace(THREADS_QUEUES={{}})
+fake_core = SimpleNamespace(THREADS_QUEUES={{}}, threading=threading)
 sys.modules['mpi4py.futures._core'] = fake_core
 
 mgr_started = threading.Event()
 mgr_stop = threading.Event()
-mgr_thread = threading.Thread(
-    target=lambda: (mgr_started.set(), mgr_stop.wait()),
-    daemon=False,
-    name='fake-mpi-pool-manager',
-)
-mgr_thread.start()
+
+def _start_manager():
+    thread = fake_core.threading.Thread(
+        target=lambda: (mgr_started.set(), mgr_stop.wait()),
+        name='fake-mpi-pool-manager',
+    )
+    thread.daemon = False
+    thread.start()
+    return thread
+
+mgr_thread = ns['_start_mpi_pool_with_daemon_manager'](_start_manager)
+assert mgr_thread.daemon == (sys.version_info >= (3, 13))
+assert fake_core.threading is threading
 assert mgr_started.wait(timeout=2.0)
 fake_core.THREADS_QUEUES[mgr_thread] = object()
 
