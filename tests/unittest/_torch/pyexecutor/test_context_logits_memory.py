@@ -182,6 +182,17 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
 
     monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", _forbid_cpu_fallback)
 
+    from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import streaming_prompt_logprobs
+
+    targets = torch.tensor(oov_tokens, device="cuda")
+    for src, normalized in ((fp32_strided, False), (bf16_norm, True)):
+        scores, ranks, *_ = streaming_prompt_logprobs(
+            src, targets, normalized=normalized, compute_rank=False
+        )
+        assert ranks is None
+        expected = logprobs_mod.reduce_prompt_logprobs(src, oov_tokens, 0, normalized=normalized)
+        assert torch.equal(scores.cpu(), expected[:, 0])
+
     # Representative scenarios covering every distinct branch:
     # - strided fp32 raw + targets + top_k>0 (sliced torch.topk + multi-tile LSE)
     # - strided fp32 raw + OOV targets + top_k=0 (bounds-checked OOV -> -inf)
@@ -316,6 +327,39 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     mixed_expected = logprobs_mod.reduce_prompt_logprobs(chunked_logits.cpu(), chunked_tokens, 1)
     assert chunked_cuda_sizes == [4096, 1]
     torch.testing.assert_close(mixed_actual, mixed_expected, atol=2e-6, rtol=1e-6)
+
+    chunked_cuda_sizes.clear()
+    simple = logprobs_mod.reduce_prompt_logprobs(chunked_logits, chunked_tokens, 0, simple=True)
+    assert chunked_cuda_sizes == [4096, 1]
+    torch.testing.assert_close(simple, mixed_expected[:, :1], atol=2e-6, rtol=1e-6)
+
+
+@pytest.mark.cpu_only
+def test_simple_prompt_logprobs_include_the_generated_token() -> None:
+    from tensorrt_llm._torch.pyexecutor.context_logits_plan import store_context_logits
+    from tensorrt_llm.executor.base_worker import _compute_pytorch_prompt_logprobs
+
+    request = make_request(3, 4, full=False, k=0, simple=True)
+    logits = torch.eye(4)[1:]
+    store_context_logits(request, logits)
+    result = request.py_result
+    assert torch.cat(result.context_prompt_logprob_rows).shape == (2, 1)
+    response = SimpleNamespace(
+        result=SimpleNamespace(
+            context_logits=None,
+            context_prompt_logprob_rows=result.context_prompt_logprob_rows,
+            context_prompt_last_logprobs=result.context_prompt_last_logprobs,
+            get_result=lambda: SimpleNamespace(output_token_ids=[[3]]),
+        )
+    )
+    generation = SimpleNamespace(
+        _streaming=False,
+        _logprob_params=SimpleNamespace(prompt_logprobs=0, prompt_logprobs_simple_format=True),
+        _generation_request=SimpleNamespace(prompt_token_ids=request.get_tokens(0)),
+    )
+    actual = _compute_pytorch_prompt_logprobs(generation, response)
+    assert actual is not None
+    assert actual.prompt == logits.log_softmax(-1).diagonal(offset=1).tolist()
 
 
 def make_model_and_mapping() -> tuple[torch.nn.Module, SimpleNamespace]:

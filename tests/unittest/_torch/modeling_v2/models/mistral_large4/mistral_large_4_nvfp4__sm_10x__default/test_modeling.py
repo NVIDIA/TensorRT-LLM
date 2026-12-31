@@ -132,6 +132,7 @@ def test_context_logits_and_prompt_logprobs_with_active_plan(monkeypatch):
         py_return_context_logits=True,
         py_context_logits_explicit=True,
         py_prompt_logprobs=0,
+        py_prompt_logprobs_simple_format=False,
         py_prompt_len=len(tokens),
         get_tokens=lambda beam: tokens,
         prepopulated_prompt_len=0,

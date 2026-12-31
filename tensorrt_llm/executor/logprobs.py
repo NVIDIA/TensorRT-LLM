@@ -63,7 +63,11 @@ _STREAMING_CUDA_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _reduce_prompt_logprobs_chunk_torch(
-    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, normalized: bool
+    logits: torch.Tensor,
+    token_ids: list[int] | None,
+    top_k: int,
+    normalized: bool,
+    target_only: bool = False,
 ) -> torch.Tensor:
     logprobs = logits.to(dtype=torch.float32)
     if not normalized:
@@ -75,6 +79,8 @@ def _reduce_prompt_logprobs_chunk_torch(
         target_logprobs = logprobs.gather(1, targets.clamp(0, logprobs.shape[-1] - 1)).masked_fill(
             ~in_vocab, float("-inf")
         )
+        if target_only:
+            return target_logprobs.to(torch.float64).cpu()
         ranks = (logprobs > target_logprobs).sum(dim=1, keepdim=True) + 1
         columns += [target_logprobs, ranks]
     if top_k > 0:
@@ -87,7 +93,11 @@ def _reduce_prompt_logprobs_chunk_torch(
 
 
 def _reduce_prompt_logprobs_cuda_streaming(
-    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, normalized: bool
+    logits: torch.Tensor,
+    token_ids: list[int] | None,
+    top_k: int,
+    normalized: bool,
+    target_only: bool = False,
 ) -> torch.Tensor:
     """Streaming CUDA reduction that never materializes a ``[rows, vocab]`` log-softmax buffer."""
     from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import streaming_prompt_logprobs
@@ -107,10 +117,13 @@ def _reduce_prompt_logprobs_cuda_streaming(
     row_log_sum: torch.Tensor | None = None
     if targets is not None or not normalized:
         target_logprobs, target_ranks, row_max, row_log_sum = streaming_prompt_logprobs(
-            logits, targets, normalized=normalized
+            logits, targets, normalized=normalized, compute_rank=not target_only
         )
 
     columns = []
+    if target_only:
+        assert target_logprobs is not None
+        return target_logprobs.unsqueeze(1).to(torch.float64).cpu()
     if target_logprobs is not None and target_ranks is not None:
         columns += [target_logprobs.unsqueeze(1), target_ranks.unsqueeze(1)]
     if top_k > 0:
@@ -135,7 +148,11 @@ def _reduce_prompt_logprobs_cuda_streaming(
 
 
 def _reduce_prompt_logprobs_cpu_chunked(
-    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, normalized: bool
+    logits: torch.Tensor,
+    token_ids: list[int] | None,
+    top_k: int,
+    normalized: bool,
+    target_only: bool = False,
 ) -> torch.Tensor:
     """CPU fallback chunked to bound host scratch on very long prompts."""
     rows_per_chunk = max(1, (16 * 1024 * 1024) // (4 * logits.shape[-1]))
@@ -143,12 +160,19 @@ def _reduce_prompt_logprobs_cpu_chunked(
     for start in range(0, logits.shape[0], rows_per_chunk):
         chunk = logits[start : start + rows_per_chunk]
         tokens = None if token_ids is None else token_ids[start : start + chunk.shape[0]]
-        chunks.append(_reduce_prompt_logprobs_chunk_torch(chunk.cpu(), tokens, top_k, normalized))
+        chunks.append(
+            _reduce_prompt_logprobs_chunk_torch(chunk.cpu(), tokens, top_k, normalized, target_only)
+        )
     return torch.cat(chunks) if len(chunks) > 1 else chunks[0]
 
 
 def reduce_prompt_logprobs(
-    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, *, normalized: bool = False
+    logits: torch.Tensor,
+    token_ids: list[int] | None,
+    top_k: int,
+    *,
+    normalized: bool = False,
+    simple: bool = False,
 ) -> torch.Tensor:
     """Reduce context logits to the values reported as prompt logprobs.
 
@@ -156,8 +180,7 @@ def reduce_prompt_logprobs(
     per bounded chunk, so no per-token host synchronization is needed. On CUDA
     with unit last stride and FP32/FP16/BF16 inputs, a streaming Triton kernel
     computes log-sum-exp stats and ranks without a ``[rows, vocab]`` buffer.
-    Raw logits with targets stream in two passes (stats then ranks), and top-k
-    runs separately.
+    Raw logits with targets need a second pass only for ranks. Top-k runs separately.
 
     Args:
         logits: ``[rows, vocab]`` (or ``[1, rows, vocab]``) logits of any
@@ -167,18 +190,20 @@ def reduce_prompt_logprobs(
         top_k: Number of most likely tokens to report per row.
         normalized: ``logits`` already hold log probabilities, so they are
             reported as is instead of being log-softmaxed again.
+        simple: With targets and zero top-k, return only the target logprob column.
 
     Returns:
         ``[rows, columns]`` FP64 host tensor. With ``token_ids``, the columns
-        start with the target logprob and its 1-based vocabulary rank; ``top_k``
-        logprobs and then ``top_k`` token ids follow.
+        start with the target logprob and its optional 1-based rank.
+        ``top_k`` logprobs and then ``top_k`` token ids follow.
     """
     if logits.dim() == 3:
         logits = logits.squeeze(0)
     if token_ids is not None:
         logits = logits[: len(token_ids)]
+    target_only = simple and top_k == 0 and token_ids is not None
     if logits.shape[0] == 0:
-        columns = (0 if token_ids is None else 2) + 2 * top_k
+        columns = 1 if target_only else (0 if token_ids is None else 2) + 2 * top_k
         return torch.empty((0, columns), dtype=torch.float64)
     streaming = logits.is_cuda and logits.stride(-1) == 1 and logits.dtype in _STREAMING_CUDA_DTYPES
     if streaming:
@@ -194,13 +219,15 @@ def reduce_prompt_logprobs(
         chunk = logits[start : start + rows_per_chunk]
         tokens = None if token_ids is None else token_ids[start : start + chunk.shape[0]]
         try:
-            reduced = reducer(chunk, tokens, top_k, normalized)
+            reduced = reducer(chunk, tokens, top_k, normalized, target_only)
         except torch.OutOfMemoryError:
             if not chunk.is_cuda:
                 raise
             reduced = None
         if reduced is None:
-            reduced = _reduce_prompt_logprobs_cpu_chunked(chunk, tokens, top_k, normalized)
+            reduced = _reduce_prompt_logprobs_cpu_chunked(
+                chunk, tokens, top_k, normalized, target_only
+            )
         chunks.append(reduced)
     return torch.cat(chunks) if len(chunks) > 1 else chunks[0]
 
@@ -256,7 +283,9 @@ def compute_prompt_logprobs(
     """
     if k_prompt_logprobs is None or context_logits is None:
         return LogProbsResult(prompt=None)
-    reduced = reduce_prompt_logprobs(context_logits, prompt_token_ids, k_prompt_logprobs)
+    reduced = reduce_prompt_logprobs(
+        context_logits, prompt_token_ids, k_prompt_logprobs, simple=simple_prompt_logprobs
+    )
     tokens = None if prompt_token_ids is None else prompt_token_ids[: reduced.shape[0]]
     return LogProbsResult(
         prompt=prompt_logprobs_from_reduced(

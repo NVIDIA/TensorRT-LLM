@@ -60,7 +60,12 @@ def store_context_logits(
     targets = request.get_tokens(0)[begin:end]
     # Appended even when empty, so a compact request always reports its rows.
     request.py_result.append_prompt_logprobs(
-        reduce_prompt_logprobs(logits[: len(targets)], targets, request.py_prompt_logprobs)
+        reduce_prompt_logprobs(
+            logits[: len(targets)],
+            targets,
+            request.py_prompt_logprobs,
+            simple=request.py_prompt_logprobs_simple_format,
+        )
     )
     if offset + logits.shape[0] == request.context_chunk_size and request.is_last_context_chunk:
         request.py_result.set_prompt_last_logprobs(_normalized_host_row(logits[-1:]))

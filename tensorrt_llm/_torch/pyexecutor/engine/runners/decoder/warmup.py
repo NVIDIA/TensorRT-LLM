@@ -577,9 +577,9 @@ class DecoderWarmup:
             if self._context_logits_heads:
                 # Bounded projection reduces prompt logprobs between TP votes;
                 # compile that Triton kernel at startup instead of on a request.
-                reduce_prompt_logprobs(
-                    torch.zeros((1, 16), dtype=torch.float32, device="cuda"), [0], 0
-                )
+                logits = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+                for simple in (False, True):
+                    reduce_prompt_logprobs(logits, [0], 0, simple=simple)
             self._prewarm_engram_kernels(kv_cache_manager)
             self._prewarm_csa2_sparse_indexer(kv_cache_manager)
             self._prewarm_minimax_m3_msa_indexer(kv_cache_manager)
