@@ -3323,8 +3323,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             else None
         )
         if not self._prepare_context_pair_with_preflight(req, preflight_spec):
+            preflight_chunk, _ = self._consume_preflight_failure()
+            if preflight_chunk > 0:
+                logger.debug(
+                    f"prepare_context preflight rejected resize for context request {req.py_request_id}"
+                )
+                return ScheduleAction.SKIP, 0, False
             self._ctx_prepare_failed = True
-            self._consume_preflight_failure()
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
             self._preempt_for_resume(req, preempt_for_pages)
             return ScheduleAction.STOP, 0, False
@@ -5403,9 +5408,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 sig = self._oop_gate_signature()
                 if len(sig) != len(sig_rec) or any(a > b for a, b in zip(sig, sig_rec)):
                     reason = "rise"
-        if reason is None and kind_rec == "alloc" and self._oop_gate_attempt_guards(req):
-            # The attempt's own guard (the decoder hold window) could defer it instead of
-            # preempting: let it attempt.
+        if (
+            reason is None
+            and (kind_rec == "alloc" or chunk_rec > 0)
+            and self._oop_gate_attempt_guards(req)
+        ):
+            # The attempt's own guard (the decoder hold window) could defer or shorten
+            # the chunk instead of failing/preempting: let it attempt.
             reason = "guard"
         if reason is not None:
             return None

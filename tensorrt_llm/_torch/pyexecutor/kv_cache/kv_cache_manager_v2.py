@@ -10310,7 +10310,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Exits before reading storage statistics when the request has no cold cached tokens.
         Leaves failed chunk fields as None when ``cold_blocks > available``. Records the
-        attempted chunk size and settled position when ``cold_blocks + new_blocks > available``.
+        pre-alignment chunk budget and settled position when ``cold_blocks + new_blocks > available``.
         """
         self._last_preflight_failed_chunk_tokens = None
         self._last_preflight_failed_position = None
@@ -10337,7 +10337,7 @@ class KVCacheManagerV2(BaseResourceManager):
             or not self._supports_exact_resume_preflight_config()
         ):
             return True
-        cold_blocks = cold_tokens // self.tokens_per_block
+        cold_blocks = ceil_div(cold_tokens, self.tokens_per_block)
         if cold_blocks <= 0:
             return True
         stats = self._get_storage_statistics(GPU_LEVEL)
@@ -10352,7 +10352,6 @@ class KVCacheManagerV2(BaseResourceManager):
             return True
         reused = kv_cache.num_committed_tokens
         eff_pos = min(max(reused, req.py_served_prefix_end), max(req.prompt_len - 1, 0))
-        eff_pos = (eff_pos // self.tokens_per_block) * self.tokens_per_block
         remaining = req.prompt_len - eff_pos
         if remaining <= 0:
             return True
@@ -10366,7 +10365,10 @@ class KVCacheManagerV2(BaseResourceManager):
         budget_remaining = (
             remaining if spec.pre_prepare_remaining is None else spec.pre_prepare_remaining
         )
-        chunk = min(budget_cap, budget_remaining) if budget_cap is not None else budget_remaining
+        budget_chunk = (
+            min(budget_cap, budget_remaining) if budget_cap is not None else budget_remaining
+        )
+        chunk = budget_chunk
         if spec.chunk_unit_size > 0 and chunk < budget_remaining:
             unit = (
                 self.tokens_per_block
@@ -10382,7 +10384,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cur_blocks = ceil_div(max(kv_cache.capacity, reused), self.tokens_per_block)
         new_blocks = max(0, ceil_div(target_cap, self.tokens_per_block) - cur_blocks)
         if cold_blocks + new_blocks > st.available:
-            self._last_preflight_failed_chunk_tokens = chunk
+            self._last_preflight_failed_chunk_tokens = budget_chunk
             self._last_preflight_failed_position = eff_pos
             return False
         return True
