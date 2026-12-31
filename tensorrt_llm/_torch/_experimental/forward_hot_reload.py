@@ -100,10 +100,18 @@ class _LoadedCandidate:
     cleanup: Callable[[object], None] | None
     kv_compatible: bool = False
 
-    def release(self) -> None:
+    def unregister(self) -> None:
         name = self.descriptor.module_name
         if sys.modules.get(name) is self.module:
             del sys.modules[name]
+
+    def release(self) -> None:
+        self.unregister()
+        # Candidate functions retain their globals and scratch until cyclic garbage collection.
+        # Drop later bindings first so finalizers can still use earlier imports.
+        namespace = vars(self.module)
+        for key in reversed(tuple(namespace)):
+            namespace.pop(key, None)
 
 
 _BASELINE = Candidate("baseline", None, None)
@@ -326,7 +334,8 @@ class ForwardHotReload:
                 self._pending_descriptor = loaded.descriptor
                 self._transition("PREPARING")
         except BaseException:
-            loaded.release()
+            # A candidate exception can use module globals to format its message.
+            loaded.unregister()
             raise
         return loaded.descriptor
 
