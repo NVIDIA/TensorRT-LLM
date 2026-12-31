@@ -27,6 +27,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.fused_moe import quantization
 from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassNvfp4Impl
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
     _SHARED_B12X_DYNAMIC_WORKSPACE,
@@ -1053,8 +1054,10 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
     quant_algo: QuantAlgo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Refitting the sole layer owning a pooled buffer preserves the output
-    tensor address across wrapper replacement and still releases it on teardown."""
+    """A refit keeps the wrapper and writes the new weights into the live tensors.
+
+    The pooled output buffer keeps its address, and the teardown releases it.
+    """
     _install_fake_flashinfer_with_output_buf(monkeypatch)
     _SHARED_MOE_OUTPUT_BUF.clear()
     try:
@@ -1064,7 +1067,7 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
             max_num_tokens=64,
             use_cuda_graph=True,
         )
-        first_wrapper_id = id(leaf.b12x_wrapper)
+        wrapper, live = leaf.b12x_wrapper, leaf._b12x_weights
         old_addr = leaf.b12x_wrapper._moe_output.data_ptr()
         buf_ref = weakref.ref(leaf.b12x_wrapper._moe_output)
 
@@ -1074,11 +1077,16 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
             ),
             patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
             patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
+            patch.object(quantization, "refit_in_place") as refit,
         ):
             leaf.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
             leaf.post_load_weights()
 
-        assert id(leaf.b12x_wrapper) != first_wrapper_id
+        refit.assert_called_once()
+        assert refit.call_args.args[0] is wrapper and refit.call_args.args[1] is live
+        assert leaf.b12x_wrapper is wrapper and leaf._b12x_weights is live
+        del wrapper, live
+        refit.reset_mock()
         assert leaf.b12x_wrapper._moe_output.data_ptr() == old_addr
         assert leaf.b12x_wrapper._moe_output is buf_ref()
         assert len(_SHARED_MOE_OUTPUT_BUF) == 1
@@ -1290,13 +1298,15 @@ def test_shared_workspaces_reused_across_layers_refit_and_released(
         assert ws_ref() is not None
         assert out_ref() is not None
 
-        # Same-layer refit reuses the live pooled workspace and output buffer.
+        # A new wrapper reuses the live pooled workspace and output buffer.
         with (
             patch.object(
                 NVFP4CutlassFusedMoEMethod, "load_expert_weights_to_dst", return_value=None
             ),
             patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
             patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
+            # The parameters moved, so the layer needs a new wrapper.
+            patch.object(quantization, "can_refit_in_place", return_value=False),
         ):
             layer_one.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
             layer_one.post_load_weights()
