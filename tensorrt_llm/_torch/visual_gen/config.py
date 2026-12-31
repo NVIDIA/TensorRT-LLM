@@ -624,6 +624,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                     config["quantization_config"] = json.loads(meta["quantization_config"])
                 elif "_quantization_metadata" in meta:
                     qmeta = json.loads(meta["_quantization_metadata"])
+                    if not isinstance(qmeta, dict) or not isinstance(qmeta.get("layers", {}), dict):
+                        return None
                     converted = cls._convert_quantization_metadata(qmeta, keys)
                     if converted:
                         config["quantization_config"] = converted

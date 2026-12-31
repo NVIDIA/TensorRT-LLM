@@ -240,6 +240,21 @@ def test_ltx23_directory_ignores_auxiliary_files(ltx23_checkpoint: str, tmp_path
     assert loader._resolve_checkpoint_dir(ltx23_checkpoint) == ltx23_checkpoint
 
 
+@pytest.mark.parametrize(
+    "qmeta", ['{"layers": [{"format": "float8_e4m3fn"}]}', "[]"], ids=["layers", "root"]
+)
+def test_ltx23_rejects_invalid_quantization_metadata(tmp_path: Path, qmeta: str) -> None:
+    """Reject the selected checkpoint instead of loading the next valid model."""
+    config = '{"transformer": {}, "vae": {}}'
+    checkpoint = tmp_path / "a.safetensors"
+    save_file({}, str(checkpoint), metadata={"config": config, "_quantization_metadata": qmeta})
+    save_file({}, str(tmp_path / "b.safetensors"), metadata={"config": config})
+
+    for path in (checkpoint, tmp_path):
+        with pytest.raises(ValueError, match="Config not found at"):
+            DiffusionPipelineConfig.from_pretrained(str(path), device="cpu")
+
+
 def test_ltx23_directory_requires_native_metadata(tmp_path: Path) -> None:
     """A matching filename does not identify a different model as LTX-2.3."""
     save_file({}, str(tmp_path / "a.safetensors"))
