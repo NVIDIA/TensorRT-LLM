@@ -97,6 +97,7 @@ def _load_manager_admission_cls():
             keywords=[],
             body=method_nodes,
             decorator_list=[],
+            type_params=[],
         )
         mod = ast.fix_missing_locations(ast.Module(body=[cls_node], type_ignores=[]))
         ns: dict[str, object] = {
@@ -457,15 +458,17 @@ def test_env_disabled_preserves_legacy_behavior(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
 
-    class _SnapshotStub:
-        total_bytes = 250 * _GIB
-        immediate_free_bytes = 2 * _GIB
-        deferred_free_bytes = 20 * _GIB
-        clean_retained_bytes = 0
-        min_group_free_fraction = 0.01
-
     class _ManagerFixture(_KVCacheManagerV2):
-        def __init__(self, calib_params, *, lock_step=False, explicit_budget=None, ready_count=1):
+        def __init__(
+            self,
+            calib_params,
+            *,
+            lock_step=False,
+            explicit_budget=None,
+            ready_count=1,
+            immediate_free_bytes=2 * _GIB,
+            min_group_free_fraction=0.01,
+        ):
             self._disk_auto_calibrate_params = calib_params
             self._disk_evict_floor_bytes = calib_params.evict_floor_bytes if calib_params else 0
             self._disk_evict_floor_fraction = (
@@ -475,12 +478,19 @@ def test_env_disabled_preserves_legacy_behavior(monkeypatch):
             self._context_onboard_byte_budget = explicit_budget
             self._context_onboards = {}
             self._ready_context_onboards = {i: object() for i in range(ready_count)}
+            self._snapshot_val = types.SimpleNamespace(
+                total_bytes=250 * _GIB,
+                immediate_free_bytes=immediate_free_bytes,
+                deferred_free_bytes=20 * _GIB,
+                clean_retained_bytes=0,
+                min_group_free_fraction=min_group_free_fraction,
+            )
             self.snapshot_calls = 0
             self.impl = types.SimpleNamespace(host_headroom_snapshot=self._snapshot)
 
         def _snapshot(self):
             self.snapshot_calls += 1
-            return _SnapshotStub()
+            return self._snapshot_val
 
         @property
         def context_onboard_byte_budget(self) -> int:
@@ -515,6 +525,16 @@ def test_env_disabled_preserves_legacy_behavior(monkeypatch):
     mgr_on = _ManagerFixture(calib, ready_count=1)
     assert mgr_on.can_fit_context_onboard_bytes(est_req_bytes) is False
     assert mgr_on.snapshot_calls == 1
+
+    # Enabled with sufficient immediate headroom and group free fraction: admits through both checks.
+    mgr_on_ok = _ManagerFixture(
+        calib,
+        ready_count=1,
+        immediate_free_bytes=40 * _GIB,
+        min_group_free_fraction=0.16,
+    )
+    assert mgr_on_ok.can_fit_context_onboard_bytes(est_req_bytes) is True
+    assert mgr_on_ok.snapshot_calls == 1
 
     # Enabled with zero inflight and zero ready onboards: deadlock-free admission skips snapshot.
     mgr_first = _ManagerFixture(calib, ready_count=0)
