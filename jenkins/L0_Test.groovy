@@ -2548,6 +2548,387 @@ def runSanityTestOnSlurm(pipeline, Map opts) {
     })
 }
 
+// Keep the Slurm submission method under the JVM bytecode limit after CPS transformation.
+def writeSlurmTestLaunch(Map launchArgs) {
+    def cluster = launchArgs.cluster
+    def jobUID = launchArgs.jobUID
+    def retryContext = launchArgs.retryContext
+    def partition = launchArgs.partition
+    def stageName = launchArgs.stageName
+    def llmSrcLocal = launchArgs.llmSrcLocal
+    def gpuCount = launchArgs.gpuCount
+    def disaggMultiNodeMode = launchArgs.disaggMultiNodeMode
+    def modelExpress = launchArgs.modelExpress
+    def aggMultiNodeMode = launchArgs.aggMultiNodeMode
+    def sbatchOverrides = launchArgs.sbatchOverrides
+    def nodeCount = launchArgs.nodeCount
+    def singleNvlinkDomainMode = launchArgs.singleNvlinkDomainMode
+    def container = launchArgs.container
+    def fatSqshPath = launchArgs.fatSqshPath
+    def enrootConfigDirNode = launchArgs.enrootConfigDirNode
+    def pytestCommand = launchArgs.pytestCommand
+    def jobWorkspace = launchArgs.jobWorkspace
+    def placementContext = launchArgs.placementContext
+    def pipeline = launchArgs.pipeline
+    def remote = launchArgs.remote
+    def targetDockerImage = launchArgs.targetDockerImage
+    def slurmJobLogPath = launchArgs.slurmJobLogPath
+    def scriptProfilerEnvPathNode = launchArgs.scriptProfilerEnvPathNode
+    def tarName = launchArgs.tarName
+    def llmTarArtifactPath = launchArgs.llmTarArtifactPath
+    def cppTestTarArtifactPath = launchArgs.cppTestTarArtifactPath
+    def artifactoryNetrcPathNode = launchArgs.artifactoryNetrcPathNode
+    def llmTarfile = launchArgs.llmTarfile
+    def llmSrcNode = launchArgs.llmSrcNode
+    def infraDryRun = launchArgs.infraDryRun
+    def resourcePathNode = launchArgs.resourcePathNode
+    def coverageConfigFile = launchArgs.coverageConfigFile
+    def useRunTests = launchArgs.useRunTests
+    def testListPathNode = launchArgs.testListPathNode
+    def splits = launchArgs.splits
+    def splitId = launchArgs.splitId
+    def failSignaturesList = launchArgs.failSignaturesList
+    def pytestTargets = launchArgs.pytestTargets
+    def s3SecretKeyPathNode = launchArgs.s3SecretKeyPathNode
+    def testListPathLocal = launchArgs.testListPathLocal
+    def scriptLaunchPathLocal = launchArgs.scriptLaunchPathLocal
+    def scriptRunPathNode = launchArgs.scriptRunPathNode
+    def scriptInstallPathNode = launchArgs.scriptInstallPathNode
+    def mxEnrootConfigDirNode = launchArgs.mxEnrootConfigDirNode
+    def scriptMxServicesPathNode = launchArgs.scriptMxServicesPathNode
+
+    // Generate Job Launch Script
+    def enrootSbatch = cluster.containerRuntime.toString() == "ENROOT"
+    def mounts = (enrootSbatch ?
+        ciSharedCache.sbatchMounts(cluster.scratchPath.toString(), jobUID.toString()) :
+        getMountListForSlurmTest(cluster, true)).join(",")
+    // An existing Slurm retry can recover from a mount failure after the host check.
+    def sharedCache = (retryContext?.attempt ?: 1) == 1 ?
+        getSharedCacheLaunch(cluster, partition.clusterName, stageName, llmSrcLocal,
+            gpuCount > 0 ? 'gpu' : 'cpu', !disaggMultiNodeMode && !modelExpress, aggMultiNodeMode) : null
+    if (sharedCache) {
+        mounts += sharedCache.mounts
+    }
+    def extraMounts = (cluster.containerRuntime.toString() == "ENROOT" && sbatchOverrides?.enrootExtraMounts)
+        ? sbatchOverrides.enrootExtraMounts : []
+    if (extraMounts) {
+        mounts += "," + extraMounts.join(",")
+    }
+    // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
+    // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
+    String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
+    if (taskArgs == null) {
+        error "Invalid Slurm test stage name is set"
+    }
+    taskArgs = [
+        *taskArgs,
+    ]
+
+    def containerImageArg = container
+    def srunPrologue = ""
+    if (cluster.containerRuntime.toString() == "ENROOT") {
+        // containerImageArg is resolved at bash runtime via $enrootImagePath,
+        // which srunPrologue sets to the fat sqsh (pre-built) or the digest-named
+        // base sqsh (fallback). Base sqsh is shared across jobs by image digest.
+        containerImageArg = "\${enrootImagePath}"
+        def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
+
+        srunPrologue = """
+        export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
+
+        # Fat sqsh: pre-built on CPU node; if present, skip all pip installs.
+        # Path pre-computed on Jenkins controller.
+        if [ -f "${fatSqshPath}" ]; then
+            echo "Reusing fat sqsh: ${fatSqshPath} (SKIP_INSTALL=1)"
+            export enrootImagePath="${fatSqshPath}"
+            export SKIP_INSTALL=1
+            touch "${fatSqshPath}" || true
+        else
+            # Fat sqsh not ready; use digest-cached base sqsh + full install.
+            export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
+            containerDir="$containerDir"
+            mkdir -p "\$containerDir"
+            # If the image URI already contains a manifest digest (@sha256:...) use
+            # it directly for content-addressed caching; otherwise hash the tag
+            # string, which is stable for per-build images but will not detect a
+            # re-pushed mutable tag while the cached .sqsh is kept.
+            if printf '%s' "$container" | grep -q '@sha256:'
+            then
+                imageDigest=\$(printf '%s' "$container" | grep -oP '(?<=@sha256:)[a-f0-9]+')
+            else
+                imageDigest=\$(printf '%s' "$container" | sha256sum | cut -d' ' -f1)
+            fi
+            export enrootImagePath="\$containerDir/container-\${imageDigest}.sqsh"
+
+            importContainerWithRetries() {
+                local docker_uri=\$1
+                local output_path=\$2
+                local max_attempts=\${3:-3}
+                local delay=\${4:-60}
+                local attempt=1
+                local tmp_path
+                local import_base
+                local import_tmp_dir
+
+                # Best-effort lock so racing jobs don't all import the same image.
+                exec 9>"\${output_path}.lock" || true
+                flock 9 || true
+
+                if [ -f "\$output_path" ]
+                then
+                    echo "Reusing cached container image: \$output_path"
+                    touch "\$output_path" || true
+                    flock -u 9 || true
+                    return 0
+                fi
+
+                tmp_path="\${output_path}.\${SLURM_JOB_ID}.tmp"
+                rm -f "\$tmp_path"
+
+                # enroot import unpacks the image layers under ENROOT_TEMP_PATH. On some MARS Slurm clusters (for example cs-oci-ord),
+                # the prolog of a new job can wrongly chown the directories in the default ENROOT_TEMP_PATH to another user, and an
+                # import running at that time then produces a broken .sqsh. See TRTLLMINF-548.
+                # As a workaround, point ENROOT_TEMP_PATH to a job-private directory under this user's enroot data directory, or under
+                # /tmp when enroot cannot report that directory.
+                import_base=\$(enroot info 2>/dev/null | sed -n 's/^[[:space:]]*ENROOT_DATA_PATH=//p' || true)
+                if [ -z "\$import_base" ] || [ ! -O "\$import_base" ] || [ ! -w "\$import_base" ]
+                then
+                    echo "WARNING: no writable per-user ENROOT_DATA_PATH from 'enroot info' ('\$import_base'); importing in /tmp"
+                    import_base=/tmp
+                fi
+                # Remove directories left behind by killed imports: ours, last changed more than one day ago (an import takes far less).
+                find "\$import_base" -mindepth 1 -maxdepth 1 -type d -name '.enroot-import.*' -user "\$(id -u)" -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+                import_tmp_dir=\$(mktemp -d "\$import_base/.enroot-import.XXXXXX")
+                echo "Enroot import temp dir: \$import_tmp_dir"
+                df -hP "\$import_tmp_dir" || true
+
+                until ENROOT_TEMP_PATH="\$import_tmp_dir" enroot import -o "\$tmp_path" -- "docker://\$docker_uri"
+                do
+                    if ((attempt >= max_attempts))
+                    then
+                        echo "enroot import failed after \$max_attempts attempts"
+                        rm -f "\$tmp_path"
+                        rm -rf "\$import_tmp_dir"
+                        flock -u 9 || true
+                        return 1
+                    fi
+
+                    echo "enroot import failed (attempt \$attempt of \$max_attempts). Retrying in \${delay}s..."
+                    rm -f "\$tmp_path"
+                    sleep \$delay
+                    attempt=\$((attempt + 1))
+                done
+
+                rm -rf "\$import_tmp_dir"
+                mv -f "\$tmp_path" "\$output_path"
+                flock -u 9 || true
+            }
+
+            importContainerWithRetries "$container" "\$enrootImagePath"
+        fi
+        """.replaceAll("(?m)^\\s*", "")
+    }
+
+    // Define environment variables to export
+    def envVarNames = [
+        'PIP_INDEX_URL',
+        'FLASHINFER_CUBINS_REPOSITORY',
+        'OPEN_SEARCH_DB_BASE_URL',
+        'OPEN_SEARCH_DB_CREDENTIALS_USR',
+        'OPEN_SEARCH_DB_CREDENTIALS_PSW',
+        'BUILD_ID',
+        'BUILD_URL',
+        'JOB_NAME',
+        'globalVars',
+        'gitlabCommit',
+        'TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY',
+        'TRTLLM_CI_RUNTIME_IMAGE'
+    ]
+    def extraExportMap = sbatchOverrides?.extraEnv ?: [:]
+    def containerEnv = 'BASH_ENV'
+    if (pytestCommand.contains(FLASHINFER_CCACHE_DEFAULT)) {
+        // The batch shell exports pytestCommand in double quotes. Defer the
+        // default to the test container so its image can opt out of ccache.
+        pytestCommand = pytestCommand.replace(FLASHINFER_CCACHE_DEFAULT,
+                                              escapeShellDoubleQuoted(FLASHINFER_CCACHE_DEFAULT))
+        if (env.TRTLLM_FLASHINFER_CCACHE in ['0', '1']) {
+            envVarNames << 'TRTLLM_FLASHINFER_CCACHE'
+        }
+        // Only an explicit job setting takes precedence over the image.
+        containerEnv += '${TRTLLM_FLASHINFER_CCACHE:+,TRTLLM_FLASHINFER_CCACHE}'
+    }
+    def srunArgs = [
+        "--container-name=multi_node_test-\${SLURM_JOB_ID}",
+        "--container-image=$containerImageArg",
+        "--container-workdir=$jobWorkspace",
+        "--container-mounts=$mounts",
+        // Other CI variables inherit the exported job environment.
+        // BASH_ENV must override the CI image's /etc/bash.bashrc default.
+        // Put any image overrides in one comma-separated --container-env option;
+        // Repeating --container-env forwards only the last value.
+        "--container-env=$containerEnv"
+    ]
+    srunArgs.addAll(enrootSbatch ? ciSharedCache.enrootOptions() : ["--no-container-mount-home"])
+
+    def exemptionComment = ""
+    if (SlurmConfig.needsIdleGpuExemption(cluster)) {
+        exemptionComment = "--comment='${SlurmConfig.IDLE_GPU_EXEMPTION_PAYLOAD}'"
+    }
+    def clusterExcludes = placementContext?.excludedSlurmNodeListsByCluster?.get(partition.clusterName)
+    if (clusterExcludes) {
+        echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${trtllm_utils.buildSlurmExcludeArg(clusterExcludes)}"
+    }
+    def submitPartition = SlurmConfig.withSlurmPlacementArgs(pipeline, remote, partition, clusterExcludes)
+
+    def envExportStatements = (
+        envVarNames.collect { varName ->
+            // Original OCI/base reference; derived .sqsh identity is not captured.
+            def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? targetDockerImage : env."${varName}"
+            "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
+        } + extraExportMap.collect { k, v -> "export ${k}=\"${escapeShellDoubleQuoted(v)}\"" }
+    ).join('\n')
+    def cacheWriter = sharedCache?.finish ?: ""
+    envExportStatements += "\nunset TRTLLM_CACHE_APPS TRTLLM_CACHE_WRITEBACK TRTLLM_CACHE_POLICY"
+
+    def scriptLaunchPrefix = """#!/bin/bash
+        #SBATCH ${exemptionComment}
+        #SBATCH --output=${slurmJobLogPath}
+        ${taskArgs.collect { "#SBATCH $it" }.join('\n')}
+        #SBATCH ${submitPartition.additionalArgs}
+        ${partition?.time ? "#SBATCH --time=${partition.time}" : "#SBATCH --time=${SlurmConfig.DEFAULT_TIMEOUT_SHORT}"}
+        ${(partition?.name && partition.name != "unspecified") ? "#SBATCH --partition=${partition.name}" : ""}
+
+        # SBATCH directives must appear before any executable commands.
+        set -xEeuo pipefail
+        trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
+
+        echo "Starting Slurm job \$SLURM_JOB_ID on \$SLURM_NODELIST"
+        export jobWorkspace=$jobWorkspace
+        # Inherited SSH markers can make fresh bash -c processes skip
+        # BASH_ENV and use startup files that re-enable the image profiler.
+        unset SSH_CLIENT SSH2_CLIENT
+        export BASH_ENV="$scriptProfilerEnvPathNode"
+        export tarName=$tarName
+        export llmTarArtifactPath=$llmTarArtifactPath
+        export cppTestTarArtifactPath="$cppTestTarArtifactPath"
+        export ARTIFACTORY_NETRC=$artifactoryNetrcPathNode
+        export ARTIFACTORY_CREDENTIAL_ID=$LLM_ARTIFACTS_CREDENTIALS_ID
+        export llmTarfile=$llmTarfile
+        export llmSrcNode=$llmSrcNode
+        export stageName=$stageName
+        ${infraDryRun ? "export infraDryRun=true" : ""}
+        ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
+        export resourcePathNode=$resourcePathNode
+        export pytestCommand="$pytestCommand"
+        export coverageConfigFile="$coverageConfigFile"
+        export useRunTests=$useRunTests
+        export testListPathNode="$testListPathNode"
+        export testSplits="$splits"
+        export testGroup="$splitId"
+        export failSignaturesList="$failSignaturesList"
+        export pytestTargets="$pytestTargets"
+        # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
+        set +x
+        export HF_TOKEN=$HF_TOKEN
+        export GITHUB_CLONE_TOKEN=$GITHUB_CLONE_TOKEN
+        set -x
+        if [ -f "${s3SecretKeyPathNode}" ]; then
+            set +x
+            export S3_SECRET_KEY="\$(cat "${s3SecretKeyPathNode}")"
+            set -x
+        fi
+        export NVIDIA_IMEX_CHANNELS=\${NVIDIA_IMEX_CHANNELS:-0}
+        export NVIDIA_VISIBLE_DEVICES=\${NVIDIA_VISIBLE_DEVICES:-\$(seq -s, 0 \$((\$(nvidia-smi --query-gpu=count -i 0 --format=csv,noheader)-1)))}
+        # Keep xtrace off here too: the exported pipeline env includes OpenSearch credentials.
+        set +x
+        ${envExportStatements}
+        set -x
+
+        echo "Env NVIDIA_IMEX_CHANNELS: \$NVIDIA_IMEX_CHANNELS"
+        echo "Env NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
+
+        ${srunPrologue}
+    """.replaceAll("(?m)^\\s*", "")
+
+    if (enrootSbatch) {
+        scriptLaunchPrefix += ciSharedCache.workspaceSetup()
+    }
+    // Preserve indentation in the library's embedded Python and install its
+    // cleanup trap after the image preparation trap has been cleared.
+    if (sharedCache) {
+        scriptLaunchPrefix += "\nset +x\n${sharedCache.prepare}\nset -x\n"
+    }
+
+    if (!isInfraDryRun() && (disaggMultiNodeMode || aggMultiNodeMode)) {
+        def scriptLaunchPrefixPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch_prefix.sh")
+        def scriptLaunchSrunArgsPathLocal = Utils.createTempLocation(pipeline, "./slurm_srun_args.txt")
+        // The unified submit.py handles both agg and disagg; only the
+        // draft launch script differs between the two paths.
+        def scriptLaunchDraftPathLocal = disaggMultiNodeMode
+            ? "${llmSrcLocal}/jenkins/scripts/perf/disaggregated/slurm_launch_draft.sh"
+            : "${llmSrcLocal}/jenkins/scripts/perf/aggregated/slurm_launch_draft.sh"
+        def scriptSubmitLocalPath = "${llmSrcLocal}/jenkins/scripts/perf/submit.py"
+
+        srunArgs.removeAll { it == "--mpi=pmi2" || it == "--mpi=pmix" }
+
+        pipeline.writeFile(file: scriptLaunchPrefixPathLocal, text: scriptLaunchPrefix)
+        pipeline.writeFile(file: scriptLaunchSrunArgsPathLocal, text: srunArgs.join(" "))
+
+        sh """
+            pip3 install 'pyyaml>=6.0.1,<6.0.3' && \\
+            python3 ${scriptSubmitLocalPath} \\
+            --llm-src ${llmSrcLocal} \\
+            --test-list ${testListPathLocal} \\
+            --draft-launch-sh ${scriptLaunchDraftPathLocal} \\
+            --launch-sh ${scriptLaunchPathLocal} \\
+            --run-sh ${scriptRunPathNode} \\
+            --install-sh ${scriptInstallPathNode} \\
+            --script-prefix ${scriptLaunchPrefixPathLocal} \\
+            --srun-args ${scriptLaunchSrunArgsPathLocal} \\
+            --split-group ${splitId} \\
+            --stage-name ${stageName} \\
+            --cluster-name ${partition.clusterName}
+        """
+    } else {
+        if(nodeCount > 1) {
+            srunArgs.add("--mpi=pmix")
+        }
+
+        // Redis and the ModelExpress server start as srun steps beside the test step.
+        def mxServicesLaunch = ""
+        if (modelExpress) {
+            // The two service steps run with --overlap, so they do not count against the
+            // job's allocation and the test step still gets all of its CPUs, GPUs and
+            // memory. The test step stays a normal step: before Slurm 26.05.3, an
+            // overlapping step can be given one GPU fewer than the job.
+            def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
+            // enroot addresses an image as host#path.
+            def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
+            mxServicesLaunch = """
+                export MX_REDIS_IMAGE="${mxImage(MODEL_EXPRESS_REDIS_IMAGE.toString())}"
+                export MX_SERVER_IMAGE="${mxImage(MODEL_EXPRESS_SERVER_IMAGE.toString())}"
+                export MX_SERVICES_ENROOT=${mxEnroot ? 1 : 0}
+                export MX_CONTAINER_DIR="${cluster.scratchPath}/users/svc_tensorrt/containers"
+                export MX_ENROOT_CONFIG_PATH="${mxEnrootConfigDirNode}"
+                source ${scriptMxServicesPathNode}
+                mx_services_start
+            """
+        }
+        def scriptContent = scriptLaunchPrefix + "\n" + """
+            ${mxServicesLaunch}
+            srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${scriptRunPathNode}
+        """.replaceAll("(?m)^\\s*", "")
+        pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
+    }
+
+    // Both generated launch scripts exit on a failed test srun.
+    if (cacheWriter) {
+        def launch = pipeline.readFile(file: scriptLaunchPathLocal)
+        pipeline.writeFile(file: scriptLaunchPathLocal, text: launch + cacheWriter)
+    }
+    return sharedCache != null
+}
+
 def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", Map placementContext=null, Map retryContext=null, Map sbatchOverrides=[:])
 {
     // DO NOT MERGE. Keep the pilot stages on the same cluster in all three runs.
@@ -2877,336 +3258,54 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def pytestCommand = pytestCommandParts.join(" ")
                 def failSignaturesList = trtllm_utils.getFailSignaturesList().join(",")
 
-                // Generate Job Launch Script
-                def enrootSbatch = cluster.containerRuntime.toString() == "ENROOT"
-                def mounts = (enrootSbatch ?
-                    ciSharedCache.sbatchMounts(cluster.scratchPath.toString(), jobUID.toString()) :
-                    getMountListForSlurmTest(cluster, true)).join(",")
-                // An existing Slurm retry can recover from a mount failure after the host check.
-                def sharedCache = (retryContext?.attempt ?: 1) == 1 ?
-                    getSharedCacheLaunch(cluster, partition.clusterName, stageName, llmSrcLocal,
-                        gpuCount > 0 ? 'gpu' : 'cpu', !disaggMultiNodeMode && !modelExpress, aggMultiNodeMode) : null
-                collectCacheReports = sharedCache != null
-                if (sharedCache) {
-                    mounts += sharedCache.mounts
-                }
-                def extraMounts = (cluster.containerRuntime.toString() == "ENROOT" && sbatchOverrides?.enrootExtraMounts)
-                    ? sbatchOverrides.enrootExtraMounts : []
-                if (extraMounts) {
-                    mounts += "," + extraMounts.join(",")
-                }
-                // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
-                // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
-                String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
-                if (taskArgs == null) {
-                    error "Invalid Slurm test stage name is set"
-                }
-                taskArgs = [
-                    *taskArgs,
-                ]
-
-                def containerImageArg = container
-                def srunPrologue = ""
-                if (cluster.containerRuntime.toString() == "ENROOT") {
-                    // containerImageArg is resolved at bash runtime via $enrootImagePath,
-                    // which srunPrologue sets to the fat sqsh (pre-built) or the digest-named
-                    // base sqsh (fallback). Base sqsh is shared across jobs by image digest.
-                    containerImageArg = "\${enrootImagePath}"
-                    def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
-
-                    srunPrologue = """
-                    export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
-
-                    # Fat sqsh: pre-built on CPU node; if present, skip all pip installs.
-                    # Path pre-computed on Jenkins controller.
-                    if [ -f "${fatSqshPath}" ]; then
-                        echo "Reusing fat sqsh: ${fatSqshPath} (SKIP_INSTALL=1)"
-                        export enrootImagePath="${fatSqshPath}"
-                        export SKIP_INSTALL=1
-                        touch "${fatSqshPath}" || true
-                    else
-                        # Fat sqsh not ready; use digest-cached base sqsh + full install.
-                        export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
-                        containerDir="$containerDir"
-                        mkdir -p "\$containerDir"
-                        # If the image URI already contains a manifest digest (@sha256:...) use
-                        # it directly for content-addressed caching; otherwise hash the tag
-                        # string, which is stable for per-build images but will not detect a
-                        # re-pushed mutable tag while the cached .sqsh is kept.
-                        if printf '%s' "$container" | grep -q '@sha256:'
-                        then
-                            imageDigest=\$(printf '%s' "$container" | grep -oP '(?<=@sha256:)[a-f0-9]+')
-                        else
-                            imageDigest=\$(printf '%s' "$container" | sha256sum | cut -d' ' -f1)
-                        fi
-                        export enrootImagePath="\$containerDir/container-\${imageDigest}.sqsh"
-
-                        importContainerWithRetries() {
-                            local docker_uri=\$1
-                            local output_path=\$2
-                            local max_attempts=\${3:-3}
-                            local delay=\${4:-60}
-                            local attempt=1
-                            local tmp_path
-                            local import_base
-                            local import_tmp_dir
-
-                            # Best-effort lock so racing jobs don't all import the same image.
-                            exec 9>"\${output_path}.lock" || true
-                            flock 9 || true
-
-                            if [ -f "\$output_path" ]
-                            then
-                                echo "Reusing cached container image: \$output_path"
-                                touch "\$output_path" || true
-                                flock -u 9 || true
-                                return 0
-                            fi
-
-                            tmp_path="\${output_path}.\${SLURM_JOB_ID}.tmp"
-                            rm -f "\$tmp_path"
-
-                            # enroot import unpacks the image layers under ENROOT_TEMP_PATH. On some MARS Slurm clusters (for example cs-oci-ord),
-                            # the prolog of a new job can wrongly chown the directories in the default ENROOT_TEMP_PATH to another user, and an
-                            # import running at that time then produces a broken .sqsh. See TRTLLMINF-548.
-                            # As a workaround, point ENROOT_TEMP_PATH to a job-private directory under this user's enroot data directory, or under
-                            # /tmp when enroot cannot report that directory.
-                            import_base=\$(enroot info 2>/dev/null | sed -n 's/^[[:space:]]*ENROOT_DATA_PATH=//p' || true)
-                            if [ -z "\$import_base" ] || [ ! -O "\$import_base" ] || [ ! -w "\$import_base" ]
-                            then
-                                echo "WARNING: no writable per-user ENROOT_DATA_PATH from 'enroot info' ('\$import_base'); importing in /tmp"
-                                import_base=/tmp
-                            fi
-                            # Remove directories left behind by killed imports: ours, last changed more than one day ago (an import takes far less).
-                            find "\$import_base" -mindepth 1 -maxdepth 1 -type d -name '.enroot-import.*' -user "\$(id -u)" -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
-                            import_tmp_dir=\$(mktemp -d "\$import_base/.enroot-import.XXXXXX")
-                            echo "Enroot import temp dir: \$import_tmp_dir"
-                            df -hP "\$import_tmp_dir" || true
-
-                            until ENROOT_TEMP_PATH="\$import_tmp_dir" enroot import -o "\$tmp_path" -- "docker://\$docker_uri"
-                            do
-                                if ((attempt >= max_attempts))
-                                then
-                                    echo "enroot import failed after \$max_attempts attempts"
-                                    rm -f "\$tmp_path"
-                                    rm -rf "\$import_tmp_dir"
-                                    flock -u 9 || true
-                                    return 1
-                                fi
-
-                                echo "enroot import failed (attempt \$attempt of \$max_attempts). Retrying in \${delay}s..."
-                                rm -f "\$tmp_path"
-                                sleep \$delay
-                                attempt=\$((attempt + 1))
-                            done
-
-                            rm -rf "\$import_tmp_dir"
-                            mv -f "\$tmp_path" "\$output_path"
-                            flock -u 9 || true
-                        }
-
-                        importContainerWithRetries "$container" "\$enrootImagePath"
-                    fi
-                    """.replaceAll("(?m)^\\s*", "")
-                }
-
-                // Define environment variables to export
-                def envVarNames = [
-                    'PIP_INDEX_URL',
-                    'FLASHINFER_CUBINS_REPOSITORY',
-                    'OPEN_SEARCH_DB_BASE_URL',
-                    'OPEN_SEARCH_DB_CREDENTIALS_USR',
-                    'OPEN_SEARCH_DB_CREDENTIALS_PSW',
-                    'BUILD_ID',
-                    'BUILD_URL',
-                    'JOB_NAME',
-                    'globalVars',
-                    'gitlabCommit',
-                    'TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY',
-                    'TRTLLM_CI_RUNTIME_IMAGE'
-                ]
-                def extraExportMap = sbatchOverrides?.extraEnv ?: [:]
-                def containerEnv = 'BASH_ENV'
-                if (pytestCommand.contains(FLASHINFER_CCACHE_DEFAULT)) {
-                    // The batch shell exports pytestCommand in double quotes. Defer the
-                    // default to the test container so its image can opt out of ccache.
-                    pytestCommand = pytestCommand.replace(FLASHINFER_CCACHE_DEFAULT,
-                                                          escapeShellDoubleQuoted(FLASHINFER_CCACHE_DEFAULT))
-                    if (env.TRTLLM_FLASHINFER_CCACHE in ['0', '1']) {
-                        envVarNames << 'TRTLLM_FLASHINFER_CCACHE'
-                    }
-                    // Only an explicit job setting takes precedence over the image.
-                    containerEnv += '${TRTLLM_FLASHINFER_CCACHE:+,TRTLLM_FLASHINFER_CCACHE}'
-                }
-                def srunArgs = [
-                    "--container-name=multi_node_test-\${SLURM_JOB_ID}",
-                    "--container-image=$containerImageArg",
-                    "--container-workdir=$jobWorkspace",
-                    "--container-mounts=$mounts",
-                    // Other CI variables inherit the exported job environment.
-                    // BASH_ENV must override the CI image's /etc/bash.bashrc default.
-                    // Put any image overrides in one comma-separated --container-env option;
-                    // Repeating --container-env forwards only the last value.
-                    "--container-env=$containerEnv"
-                ]
-                srunArgs.addAll(enrootSbatch ? ciSharedCache.enrootOptions() : ["--no-container-mount-home"])
-
-                def exemptionComment = ""
-                if (SlurmConfig.needsIdleGpuExemption(cluster)) {
-                    exemptionComment = "--comment='${SlurmConfig.IDLE_GPU_EXEMPTION_PAYLOAD}'"
-                }
-                def clusterExcludes = placementContext?.excludedSlurmNodeListsByCluster?.get(partition.clusterName)
-                if (clusterExcludes) {
-                    echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${trtllm_utils.buildSlurmExcludeArg(clusterExcludes)}"
-                }
-                def submitPartition = SlurmConfig.withSlurmPlacementArgs(pipeline, remote, partition, clusterExcludes)
-
-                def envExportStatements = (
-                    envVarNames.collect { varName ->
-                        // Original OCI/base reference; derived .sqsh identity is not captured.
-                        def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? targetDockerImage : env."${varName}"
-                        "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
-                    } + extraExportMap.collect { k, v -> "export ${k}=\"${escapeShellDoubleQuoted(v)}\"" }
-                ).join('\n')
-                def cacheWriter = sharedCache?.finish ?: ""
-                envExportStatements += "\nunset TRTLLM_CACHE_APPS TRTLLM_CACHE_WRITEBACK TRTLLM_CACHE_POLICY"
-
-                def scriptLaunchPrefix = """#!/bin/bash
-                    #SBATCH ${exemptionComment}
-                    #SBATCH --output=${slurmJobLogPath}
-                    ${taskArgs.collect { "#SBATCH $it" }.join('\n')}
-                    #SBATCH ${submitPartition.additionalArgs}
-                    ${partition?.time ? "#SBATCH --time=${partition.time}" : "#SBATCH --time=${SlurmConfig.DEFAULT_TIMEOUT_SHORT}"}
-                    ${(partition?.name && partition.name != "unspecified") ? "#SBATCH --partition=${partition.name}" : ""}
-
-                    # SBATCH directives must appear before any executable commands.
-                    set -xEeuo pipefail
-                    trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
-
-                    echo "Starting Slurm job \$SLURM_JOB_ID on \$SLURM_NODELIST"
-                    export jobWorkspace=$jobWorkspace
-                    # Inherited SSH markers can make fresh bash -c processes skip
-                    # BASH_ENV and use startup files that re-enable the image profiler.
-                    unset SSH_CLIENT SSH2_CLIENT
-                    export BASH_ENV="$scriptProfilerEnvPathNode"
-                    export tarName=$tarName
-                    export llmTarArtifactPath=$llmTarArtifactPath
-                    export cppTestTarArtifactPath="$cppTestTarArtifactPath"
-                    export ARTIFACTORY_NETRC=$artifactoryNetrcPathNode
-                    export ARTIFACTORY_CREDENTIAL_ID=$LLM_ARTIFACTS_CREDENTIALS_ID
-                    export llmTarfile=$llmTarfile
-                    export llmSrcNode=$llmSrcNode
-                    export stageName=$stageName
-                    ${infraDryRun ? "export infraDryRun=true" : ""}
-                    ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
-                    export resourcePathNode=$resourcePathNode
-                    export pytestCommand="$pytestCommand"
-                    export coverageConfigFile="$coverageConfigFile"
-                    export useRunTests=$useRunTests
-                    export testListPathNode="$testListPathNode"
-                    export testSplits="$splits"
-                    export testGroup="$splitId"
-                    export failSignaturesList="$failSignaturesList"
-                    export pytestTargets="$pytestTargets"
-                    # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
-                    set +x
-                    export HF_TOKEN=$HF_TOKEN
-                    export GITHUB_CLONE_TOKEN=$GITHUB_CLONE_TOKEN
-                    set -x
-                    if [ -f "${s3SecretKeyPathNode}" ]; then
-                        set +x
-                        export S3_SECRET_KEY="\$(cat "${s3SecretKeyPathNode}")"
-                        set -x
-                    fi
-                    export NVIDIA_IMEX_CHANNELS=\${NVIDIA_IMEX_CHANNELS:-0}
-                    export NVIDIA_VISIBLE_DEVICES=\${NVIDIA_VISIBLE_DEVICES:-\$(seq -s, 0 \$((\$(nvidia-smi --query-gpu=count -i 0 --format=csv,noheader)-1)))}
-                    # Keep xtrace off here too: the exported pipeline env includes OpenSearch credentials.
-                    set +x
-                    ${envExportStatements}
-                    set -x
-
-                    echo "Env NVIDIA_IMEX_CHANNELS: \$NVIDIA_IMEX_CHANNELS"
-                    echo "Env NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
-
-                    ${srunPrologue}
-                """.replaceAll("(?m)^\\s*", "")
-
-                if (enrootSbatch) {
-                    scriptLaunchPrefix += ciSharedCache.workspaceSetup()
-                }
-                // Preserve indentation in the library's embedded Python and install its
-                // cleanup trap after the image preparation trap has been cleared.
-                if (sharedCache) {
-                    scriptLaunchPrefix += "\nset +x\n${sharedCache.prepare}\nset -x\n"
-                }
-
-                if (!isInfraDryRun() && (disaggMultiNodeMode || aggMultiNodeMode)) {
-                    def scriptLaunchPrefixPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch_prefix.sh")
-                    def scriptLaunchSrunArgsPathLocal = Utils.createTempLocation(pipeline, "./slurm_srun_args.txt")
-                    // The unified submit.py handles both agg and disagg; only the
-                    // draft launch script differs between the two paths.
-                    def scriptLaunchDraftPathLocal = disaggMultiNodeMode
-                        ? "${llmSrcLocal}/jenkins/scripts/perf/disaggregated/slurm_launch_draft.sh"
-                        : "${llmSrcLocal}/jenkins/scripts/perf/aggregated/slurm_launch_draft.sh"
-                    def scriptSubmitLocalPath = "${llmSrcLocal}/jenkins/scripts/perf/submit.py"
-
-                    srunArgs.removeAll { it == "--mpi=pmi2" || it == "--mpi=pmix" }
-
-                    pipeline.writeFile(file: scriptLaunchPrefixPathLocal, text: scriptLaunchPrefix)
-                    pipeline.writeFile(file: scriptLaunchSrunArgsPathLocal, text: srunArgs.join(" "))
-
-                    sh """
-                        pip3 install 'pyyaml>=6.0.1,<6.0.3' && \\
-                        python3 ${scriptSubmitLocalPath} \\
-                        --llm-src ${llmSrcLocal} \\
-                        --test-list ${testListPathLocal} \\
-                        --draft-launch-sh ${scriptLaunchDraftPathLocal} \\
-                        --launch-sh ${scriptLaunchPathLocal} \\
-                        --run-sh ${scriptRunPathNode} \\
-                        --install-sh ${scriptInstallPathNode} \\
-                        --script-prefix ${scriptLaunchPrefixPathLocal} \\
-                        --srun-args ${scriptLaunchSrunArgsPathLocal} \\
-                        --split-group ${splitId} \\
-                        --stage-name ${stageName} \\
-                        --cluster-name ${partition.clusterName}
-                    """
-                } else {
-                    if(nodeCount > 1) {
-                        srunArgs.add("--mpi=pmix")
-                    }
-
-                    // Redis and the ModelExpress server start as srun steps beside the test step.
-                    def mxServicesLaunch = ""
-                    if (modelExpress) {
-                        // The two service steps run with --overlap, so they do not count against the
-                        // job's allocation and the test step still gets all of its CPUs, GPUs and
-                        // memory. The test step stays a normal step: before Slurm 26.05.3, an
-                        // overlapping step can be given one GPU fewer than the job.
-                        def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
-                        // enroot addresses an image as host#path.
-                        def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
-                        mxServicesLaunch = """
-                            export MX_REDIS_IMAGE="${mxImage(MODEL_EXPRESS_REDIS_IMAGE.toString())}"
-                            export MX_SERVER_IMAGE="${mxImage(MODEL_EXPRESS_SERVER_IMAGE.toString())}"
-                            export MX_SERVICES_ENROOT=${mxEnroot ? 1 : 0}
-                            export MX_CONTAINER_DIR="${cluster.scratchPath}/users/svc_tensorrt/containers"
-                            export MX_ENROOT_CONFIG_PATH="${mxEnrootConfigDirNode}"
-                            source ${scriptMxServicesPathNode}
-                            mx_services_start
-                        """
-                    }
-                    def scriptContent = scriptLaunchPrefix + "\n" + """
-                        ${mxServicesLaunch}
-                        srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${scriptRunPathNode}
-                    """.replaceAll("(?m)^\\s*", "")
-                    pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
-                }
-
-                // Both generated launch scripts exit on a failed test srun.
-                if (cacheWriter) {
-                    def launch = pipeline.readFile(file: scriptLaunchPathLocal)
-                    pipeline.writeFile(file: scriptLaunchPathLocal, text: launch + cacheWriter)
-                }
+                collectCacheReports = writeSlurmTestLaunch(
+                    cluster: cluster,
+                    jobUID: jobUID,
+                    retryContext: retryContext,
+                    partition: partition,
+                    stageName: stageName,
+                    llmSrcLocal: llmSrcLocal,
+                    gpuCount: gpuCount,
+                    disaggMultiNodeMode: disaggMultiNodeMode,
+                    modelExpress: modelExpress,
+                    aggMultiNodeMode: aggMultiNodeMode,
+                    sbatchOverrides: sbatchOverrides,
+                    nodeCount: nodeCount,
+                    singleNvlinkDomainMode: singleNvlinkDomainMode,
+                    container: container,
+                    fatSqshPath: fatSqshPath,
+                    enrootConfigDirNode: enrootConfigDirNode,
+                    pytestCommand: pytestCommand,
+                    jobWorkspace: jobWorkspace,
+                    placementContext: placementContext,
+                    pipeline: pipeline,
+                    remote: remote,
+                    targetDockerImage: targetDockerImage,
+                    slurmJobLogPath: slurmJobLogPath,
+                    scriptProfilerEnvPathNode: scriptProfilerEnvPathNode,
+                    tarName: tarName,
+                    llmTarArtifactPath: llmTarArtifactPath,
+                    cppTestTarArtifactPath: cppTestTarArtifactPath,
+                    artifactoryNetrcPathNode: artifactoryNetrcPathNode,
+                    llmTarfile: llmTarfile,
+                    llmSrcNode: llmSrcNode,
+                    infraDryRun: infraDryRun,
+                    resourcePathNode: resourcePathNode,
+                    coverageConfigFile: coverageConfigFile,
+                    useRunTests: useRunTests,
+                    testListPathNode: testListPathNode,
+                    splits: splits,
+                    splitId: splitId,
+                    failSignaturesList: failSignaturesList,
+                    pytestTargets: pytestTargets,
+                    s3SecretKeyPathNode: s3SecretKeyPathNode,
+                    testListPathLocal: testListPathLocal,
+                    scriptLaunchPathLocal: scriptLaunchPathLocal,
+                    scriptRunPathNode: scriptRunPathNode,
+                    scriptInstallPathNode: scriptInstallPathNode,
+                    mxEnrootConfigDirNode: mxEnrootConfigDirNode,
+                    scriptMxServicesPathNode: scriptMxServicesPathNode
+                )
                 jobFiles += [[local: scriptLaunchPathLocal, remote: scriptLaunchPathNode, mode: "755", label: "Script for Slurm sbatch job to submit"]]
 
                 def filesToKeepWhenRetry = [
