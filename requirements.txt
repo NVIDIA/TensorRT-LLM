@@ -100,7 +100,6 @@ jinja2 # required for MinimaxM3 MSA
 plotly
 numexpr
 partial_json_parser
-mcp>=1.30.0,<2.0.0 # 2.0.0 removed mcp.server.fastmcp; scaffolding still uses the 1.x APIs
 apache-tvm-ffi==0.1.13.post2; python_version < "3.14" # required by the CUTLASS DSL TVM-FFI provider
 apache-tvm-ffi==0.1.13.post3; python_version >= "3.14"
 torch-c-dlpack-ext==0.1.5 # used for reduce nvidia-cutlass-dsl host overhead, optional package for improved torch tensor calling perf

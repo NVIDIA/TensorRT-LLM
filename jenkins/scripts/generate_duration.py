@@ -16,6 +16,7 @@
 import argparse
 import glob
 import json
+import math
 import os
 import sys
 import time
@@ -89,13 +90,20 @@ def with_pytest_split_keys(durations):
 
 
 def load_test_list_specs(test_list_dir):
-    """Collect the set of normalized test specs declared in the test-db YAMLs."""
+    """Collect normalized specs from test-db YAMLs and QA text or YAML lists."""
     import yaml
 
     specs = set()
     yml_files = sorted(glob.glob(os.path.join(test_list_dir, "*.yml")))
+    yml_files += sorted(glob.glob(os.path.join(test_list_dir, "*.txt")))
     for path in yml_files:
         with open(path) as f:
+            if path.endswith(".txt"):
+                for line in f:
+                    spec = normalize_test_spec(line.split("#", 1)[0].strip())
+                    if spec:
+                        specs.add(spec)
+                continue
             try:
                 data = yaml.safe_load(f) or {}
             except yaml.YAMLError as e:
@@ -107,10 +115,45 @@ def load_test_list_specs(test_list_dir):
             for block in value:
                 if not isinstance(block, dict):
                     continue
+                if isinstance(block.get("case"), str):
+                    specs.add(normalize_test_spec(block["case"]))
                 for test in block.get("tests", []) or []:
                     if isinstance(test, str):
                         specs.add(normalize_test_spec(test))
     return specs, yml_files
+
+
+def load_registered_durations(test_lists_dir, registered_specs):
+    """Load listed test durations, preferring general records over legacy records."""
+    if not registered_specs:
+        return {}
+    defs_dir = os.path.join(test_lists_dir, "..", "defs")
+    previous = {}
+    for path in (
+        os.path.join(defs_dir, ".test_durations"),
+        os.path.join(defs_dir, "test_durations", ".general"),
+    ):
+        try:
+            with open(path) as file:
+                data = json.load(file)
+        except FileNotFoundError:
+            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Cannot read existing duration data: {path}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected a duration mapping: {path}")
+        for name, duration in data.items():
+            if name not in registered_specs:
+                continue
+            if (
+                isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or duration <= 0
+            ):
+                raise ValueError(f"Invalid duration for {name!r} in {path}")
+            previous[name] = duration
+    return previous
 
 
 def _partial_result_reason(data, agg_name=None):
@@ -432,8 +475,8 @@ def main():
         "--test-list-dir",
         type=str,
         default=DEFAULT_TEST_LIST_DIR,
-        help="Directory of turtle test-db YAML lists used to filter OpenSearch "
-        "results. Only turtle names present in these lists are written "
+        help="Directory of test-db YAML lists used to filter new measurements. "
+        "Lists in the sibling qa/functional directory select retained historical values "
         f"(default: {DEFAULT_TEST_LIST_DIR}).",
     )
     parser.add_argument(
@@ -472,9 +515,7 @@ def main():
     else:
         NEW_TEST_DURATION = "new_test_duration.json"
 
-    # Only turtle names that appear in the checked-in test-db lists are kept: an
-    # aggregated name may be a stale entry or a subtest that is no longer scheduled.
-    # The lists go into the query itself, so OpenSearch returns just those names.
+    # Queries use test-db specs. Shared output also retains registered QA records.
     specs = None
     if args.no_filter:
         print("Filtering disabled (--no-filter); writing all turtle names.")
@@ -491,7 +532,14 @@ def main():
         f"Querying OpenSearch for last {args.days} day(s)..."
         + (f" (cluster: {args.cluster})" if args.cluster else "")
     )
-    test_durations = query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs)
+    previous_durations = {}
+    if specs is not None and not args.cluster:
+        test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
+        qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
+        previous_durations = load_registered_durations(test_lists_dir, qa_specs)
+    fresh_durations = query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs)
+    # Keep query results separate from retained QA history in the output.
+    test_durations = {**previous_durations, **fresh_durations}
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
     # nothing to schedule from gets no file instead of a near-empty one.
@@ -503,7 +551,13 @@ def main():
         )
         return
 
-    test_durations = with_pytest_split_keys(test_durations)
+    if not args.cluster:
+        queried_path = os.path.splitext(NEW_TEST_DURATION)[0] + ".queried.json"
+        with open(queried_path, "w") as file:
+            json.dump(dict(sorted(with_pytest_split_keys(fresh_durations).items())), file, indent=3)
+            file.write("\n")
+
+    test_durations = dict(sorted(with_pytest_split_keys(test_durations).items()))
 
     with open(NEW_TEST_DURATION, "w") as file:
         json.dump(test_durations, file, indent=3)
