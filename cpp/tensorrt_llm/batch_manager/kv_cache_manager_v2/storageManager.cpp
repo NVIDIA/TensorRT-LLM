@@ -738,6 +738,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // write-through.
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
+    mBypassHostOnRetainedCopyAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     bool hasDiskWriteThrough = false;
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
@@ -756,6 +757,14 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     "[kvCacheManagerV2] disk tier %d: write_through needs a host tier right above it; disabled",
                     static_cast<int>(level.value()));
             }
+            if (disk->bypassHostOnRetainedCopy && !hostAbove)
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] disk tier %d: bypass_host_on_retained_copy needs a host tier right above it; "
+                    "disabled",
+                    static_cast<int>(level.value()));
+            }
+            mBypassHostOnRetainedCopyAt[level] = disk->bypassHostOnRetainedCopy && hostAbove;
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
@@ -802,13 +811,24 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
-        if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level])
+        if (cacheTier(level) == CacheTier::DISK)
         {
-            char const* const tierName = cacheTier(level) == CacheTier::REMOTE ? "remote" : "disk";
+            if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level] || mBypassHostOnRetainedCopyAt[level])
+            {
+                TLLM_LOG_INFO(
+                    "[kvCacheManagerV2] disk tier %d: keep_copy_after_restore=%d write_through=%d "
+                    "protected_copy_fraction=%g bypass_host_on_retained_copy=%d",
+                    static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
+                    static_cast<int>(mWriteThroughAt[level]), static_cast<double>(mProtectedCopyFractionAt[level]),
+                    static_cast<int>(mBypassHostOnRetainedCopyAt[level]));
+            }
+        }
+        else if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level])
+        {
             TLLM_LOG_INFO(
-                "[kvCacheManagerV2] %s tier %d: keep_copy_after_restore=%d write_through=%d "
+                "[kvCacheManagerV2] remote tier %d: keep_copy_after_restore=%d write_through=%d "
                 "protected_copy_fraction=%g",
-                tierName, static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
+                static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
                 static_cast<int>(mWriteThroughAt[level]), static_cast<double>(mProtectedCopyFractionAt[level]));
         }
     }
@@ -3954,7 +3974,8 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     if (!isLast && cacheTier(lvlId) == CacheTier::HOST_MEM)
     {
         CacheLevel const diskLevel = lvlId + 1;
-        if (cacheTier(diskLevel) == CacheTier::DISK && numRetainedCopies(diskLevel) > 0)
+        if (cacheTier(diskLevel) == CacheTier::DISK && mBypassHostOnRetainedCopyAt[diskLevel]
+            && numRetainedCopies(diskLevel) > 0)
         {
             auto canBypassHostToRetainedDisk = [&](Page const& page) -> bool
             {

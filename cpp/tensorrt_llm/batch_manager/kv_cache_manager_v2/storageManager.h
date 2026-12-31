@@ -972,8 +972,9 @@ private:
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
     void eraseRetainedCopy(RetainedCopyList::iterator iter);
 
-    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk/remote tier
-    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk/remote tier
+    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;     // per level: keepCopyAfterRestore of that disk/remote tier
+    TypedVec<CacheLevel, float> mProtectedCopyFractionAt;   // per level: protectedCopyFraction of that disk/remote tier
+    TypedVec<CacheLevel, bool> mBypassHostOnRetainedCopyAt; // per level: bypassHostOnRetainedCopy of that disk tier
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.

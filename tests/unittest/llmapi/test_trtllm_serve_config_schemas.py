@@ -147,6 +147,16 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_write_through": "yes"}}, False),
         (
             generator.SERVE_SCHEMA,
+            {"kv_cache_config": {"disk_bypass_host_on_retained_copy": "yes"}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {"context_servers": {"kv_cache_config": {"disk_bypass_host_on_retained_copy": "yes"}}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
             {
                 "kv_cache_config": {
                     "disk_cache_size": 1 << 30,
@@ -154,6 +164,21 @@ _COLD_PAGE_FORMAT_CASES = [
                     "disk_io_threads": 16,
                     "disk_keep_copy_after_restore": True,
                     "disk_write_through": True,
+                    "disk_bypass_host_on_retained_copy": True,
+                }
+            },
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "context_servers": {
+                    "kv_cache_config": {
+                        "disk_cache_size": 1 << 30,
+                        "disk_cache_path": "/tmp",
+                        "disk_keep_copy_after_restore": True,
+                        "disk_bypass_host_on_retained_copy": True,
+                    }
                 }
             },
             True,

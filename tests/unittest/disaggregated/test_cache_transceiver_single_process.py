@@ -202,6 +202,7 @@ class KvCacheConfigV2:
     disk_keep_copy_after_restore: bool = False
     disk_write_through: bool = False
     disk_protected_copy_fraction: float = 1.0
+    disk_bypass_host_on_retained_copy: bool = False
     onboard_blocks: bool = True
     cross_kv_cache_fraction: Optional[float] = None
     cold_tier_offload_min_priority: Optional[int] = None

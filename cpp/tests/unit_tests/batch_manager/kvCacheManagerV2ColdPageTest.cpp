@@ -2243,11 +2243,64 @@ public:
     std::vector<std::pair<CacheLevel, CacheLevel>> levelUpdates;
 };
 
+TEST_F(KvCacheManagerV2DiskIoTest, DefaultConfigDoesNotBypassHostForCompletedRetainedDiskCopy)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.directIo = false;
+    EXPECT_FALSE(disk.bypassHostOnRetainedCopy);
+
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(makeHostDiskTierConfig(std::move(disk)), nullptr, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/1500);
+    auto pages = commitPrefix(span, 16);
+    ASSERT_EQ(pages.size(), 4U);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kDiskLevel);
+    }
+
+    {
+        auto reader = mManager->createKvCache({}, span, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    // With bypassHostOnRetainedCopy disabled by default, GPU eviction follows the standard GPU -> Host path.
+    auto const encodeBefore = codecObserver->encodeCalls;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_GT(codecObserver->encodeCalls, encodeBefore);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kHostLevel);
+    }
+}
+
 TEST_F(KvCacheManagerV2DiskIoTest, BypassHostForCompletedRetainedDiskCopy)
 {
     DiskCacheTierConfig disk{4 << 20, "/tmp"};
     disk.numIoThreads = 4;
     disk.keepCopyAfterRestore = true;
+    disk.bypassHostOnRetainedCopy = true;
     disk.directIo = false;
 
     auto eventSink = std::make_shared<RecordingLevelEventSink>();
@@ -2349,6 +2402,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, DoesNotBypassHostForPendingWriteThroughOrHeld
     disk.numIoThreads = 4;
     disk.keepCopyAfterRestore = true;
     disk.writeThrough = true;
+    disk.bypassHostOnRetainedCopy = true;
     disk.directIo = false;
 
     auto codec = std::make_unique<OptionalTestColdPageCodec>();
@@ -2429,6 +2483,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWith
     DiskCacheTierConfig disk{4 * kColdBytes, "/tmp"};
     disk.numIoThreads = 4;
     disk.keepCopyAfterRestore = true;
+    disk.bypassHostOnRetainedCopy = true;
     disk.directIo = false;
     config.cacheTiers.emplace_back(std::move(disk));
     AttentionLayerConfig layer;

@@ -4261,6 +4261,13 @@
           "title": "Disagg Gen Prealloc Tokens",
           "type": "integer"
         },
+        "disk_bypass_host_on_retained_copy": {
+          "default": false,
+          "description": "When evicting a reusable block from GPU whose retained disk copy (from `disk_keep_copy_after_restore` or `disk_write_through`) is already complete, bypass host-tier allocation and GPU-to-host D2H copy and reclaim the retained disk slot directly. Opt-in (default False): reduces D2H bandwidth and host-to-disk write amplification when working sets exceed GPU + host memory, at the cost of higher disk read traffic for blocks that would otherwise hit in host memory. Only used by KV cache manager v2 with a disk cache.",
+          "status": "prototype",
+          "title": "Disk Bypass Host On Retained Copy",
+          "type": "boolean"
+        },
         "disk_cache_path": {
           "anyOf": [
             {
