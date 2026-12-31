@@ -185,6 +185,51 @@ def test_lender_hears_of_the_free_right_before_the_close(defer: bool) -> None:
     assert order.mock_calls == [call.sharing._on_free(7, cache), call.close()]
 
 
+@pytest.mark.parametrize("close_raises", [False, True])
+def test_deferred_release_updates_locality_domain_load_on_flush(close_raises: bool) -> None:
+    """Deferred release decrements locality-domain load when the cache closes."""
+    manager, cache = _manager_for_release(7)
+    cache.locality_domain_id = 1
+    manager.impl.num_locality_domains = 2
+    manager._locality_domain_load = [1, 2]
+    manager.enable_deferred_close(True)
+
+    manager.free_resources(_finished_request(7))
+
+    # The cache still holds pages in domain 1 until flush runs.
+    assert manager._locality_domain_load == [1, 2]
+
+    if close_raises:
+        later = Mock(locality_domain_id=0)
+        assert isinstance(manager._deferred_closes, deque)
+        manager._deferred_closes.append((8, later))
+        cache.close.side_effect = RuntimeError("close failed")
+        with pytest.raises(RuntimeError, match="close failed"):
+            manager.flush_deferred_closes()
+        # Flush forgets the failed cache and leaves the queued cache open.
+        assert manager._locality_domain_load == [1, 1]
+        assert manager.flush_deferred_closes() is True
+        assert manager._locality_domain_load == [0, 1]
+    else:
+        assert manager.flush_deferred_closes() is True
+        assert manager._locality_domain_load == [1, 1]
+
+
+def test_deferred_release_clears_mixed_precision_low_prefix_len() -> None:
+    """Deferred release removes per-id mixed-precision state before flush."""
+    manager, _ = _manager_for_release(7)
+    manager._mixed_precision_low_prefix_len = {7: 512, 8: 256}
+    manager.enable_deferred_close(True)
+
+    manager.free_resources(_finished_request(7))
+    assert manager._mixed_precision_low_prefix_len == {8: 256}
+
+    # A reused request id keeps its new entry when the deferred close flushes.
+    manager._mixed_precision_low_prefix_len[7] = 128
+    assert manager.flush_deferred_closes() is True
+    assert manager._mixed_precision_low_prefix_len == {7: 128, 8: 256}
+
+
 def test_deferred_release_keeps_other_requests_immediate() -> None:
     manager, cache = _manager_for_release(7)
     manager.enable_deferred_close(True)
