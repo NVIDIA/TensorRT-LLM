@@ -51,6 +51,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import Encode
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     SHUTDOWN_REQUEST_ID,
+    ExecutorRequestQueue,
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -100,6 +101,7 @@ from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
+from tensorrt_llm.executor.utils import RequestRejectedError
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
     EncodeCudaGraphConfig,
@@ -1143,6 +1145,39 @@ def test_remote_tail_rejects_replay_window_larger_than_batch(limited_by: str) ->
 
     with pytest.raises(ValueError, match=f"replay window exceeds {limited_by}"):
         PyExecutor._configure_csa2_remote_tail(executor, request)
+
+
+def test_remote_tail_rejects_sampling_group_before_enqueue(monkeypatch) -> None:
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    executor = object.__new__(PyExecutor)
+    executor._csa2_remote_tail = True
+    queue = executor.executor_request_queue = ExecutorRequestQueue(Mock(), 1, False, 0)
+    request = Mock(
+        request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        py_disaggregated_params=DisaggregatedParams(ctx_request_id=42),
+        **{"sampling_config.beam_width": 1, "sampling_config.num_return_sequences": 2},
+    )
+    with pytest.raises(RequestRejectedError, match="n=1 and best_of=1"):
+        executor.enqueue_request(request)
+
+    # A two-candidate group left in a one-slot queue would block the next request.
+    single = Mock(
+        request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        py_disaggregated_params=DisaggregatedParams(remote_tail_start=0),
+        **{"sampling_config.beam_width": 1, "sampling_config.num_return_sequences": 1},
+    )
+    request.py_disaggregated_params = DisaggregatedParams(
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+    )
+    with pytest.raises(RequestRejectedError, match="n=1 and best_of=1"):
+        executor.enqueue_requests([single, request])
+    assert queue.request_queue.empty()
+    executor.enqueue_request(single)
+    assert queue.request_queue.get_nowait().request is single
+
+    monkeypatch.setenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", "1")
+    executor.enqueue_request(request)
+    assert queue.request_queue.get_nowait().request is request
 
 
 def test_model_without_remote_tail_does_not_inspect_request() -> None:

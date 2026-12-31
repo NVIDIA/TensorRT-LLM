@@ -106,6 +106,29 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "style,n,best_of", [("context_first", 2, None), ("generation_first", 1, 2)]
+)
+async def test_remote_tail_rejects_shared_handoff_before_dispatch(monkeypatch, style, n, best_of):
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service(style)
+    service._ctx_client = AsyncMock()
+    service._gen_client = AsyncMock()
+    request = CompletionRequest(model="model", prompt=[1, 2], temperature=0.8, n=n, best_of=best_of)
+    ordinary = service._get_ctx_request(request, disagg_request_id=42)
+    assert (ordinary.n, ordinary.best_of) == (n, best_of)
+
+    service._config.bounded_replay_on_generation = True
+    with pytest.raises(HTTPException) as exc:
+        await service._send_disagg_request(request)
+
+    assert exc.value.status_code == 400
+    assert "n=1 and best_of=1" in exc.value.detail
+    service._ctx_client.send_request.assert_not_called()
+    service._gen_client.send_request.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_completion_with_prompt_embeds_is_client_error() -> None:
     service = _make_service("context_first")
     service.is_ready = AsyncMock(return_value=True)
@@ -197,13 +220,14 @@ async def test_remote_tail_cold_local_prefill_skips_context_worker(monkeypatch):
     service._gen_client.send_request = AsyncMock(
         return_value=_make_completion_response("ok", finish_reason="stop")
     )
-    request = CompletionRequest(model="model", prompt=[1] * 32)
+    request = CompletionRequest(model="model", prompt=[1] * 32, temperature=0.8, n=2)
 
     await service._send_disagg_request_ctx_first(request)
 
     service._ctx_client.send_request.assert_not_awaited()
     gen_request = service._gen_client.send_request.call_args.args[0]
     assert gen_request.disaggregated_params is None
+    assert gen_request.n == 2
 
 
 @pytest.mark.asyncio

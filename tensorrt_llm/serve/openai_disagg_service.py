@@ -24,6 +24,7 @@ import anyio
 from fastapi import HTTPException
 
 from tensorrt_llm._utils import get_global_steady_clock_now_in_seconds
+from tensorrt_llm.disaggregated_params import _REMOTE_TAIL_SAMPLING_ERROR
 from tensorrt_llm.llmapi.disagg_utils import (
     ConditionalDisaggConfig,
     DisaggServerConfig,
@@ -823,6 +824,13 @@ class OpenAIDisaggregatedService(OpenAIService):
     def _get_ctx_request(
         self, request: UCompletionRequest, disagg_request_id: Optional[int]
     ) -> UCompletionRequest:
+        if (
+            self._config.bounded_replay_on_generation
+            and isinstance(request, (CompletionRequest, ChatCompletionRequest))
+            and not request.use_beam_search
+            and (request.n != 1 or request.best_of not in (None, 1))
+        ):
+            raise HTTPException(status_code=400, detail=_REMOTE_TAIL_SAMPLING_ERROR)
         update = {
             "disaggregated_params": DisaggregatedParams(
                 request_type="context_only",

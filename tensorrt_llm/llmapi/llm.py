@@ -51,7 +51,8 @@ from .._utils import nvtx_range_debug
 from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import steady_clock_now
 from ..conversation_params import ConversationParams
-from ..disaggregated_params import DisaggregatedParams
+from ..disaggregated_params import (_REMOTE_TAIL_SAMPLING_ERROR,
+                                    DisaggregatedParams, _uses_kv_handoff)
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
@@ -1042,6 +1043,20 @@ class BaseLLM:
                     f"disaggregated_params length ({len(disaggregated_params)}) "
                     f"does not match number of prompts ({len(request_inputs_list)})"
                 )
+
+        # generate_async submits each item separately. A late rejection would
+        # leave earlier context handoffs without a caller to consume them.
+        if (len(request_inputs_list) > 1 and disaggregated_params is not None
+                and sampling_params is not None
+                and getattr(self.args, "bounded_replay_on_generation", False)):
+            for i in range(len(request_inputs_list)):
+                params = self._item_at(disaggregated_params, i)
+                sampling = self._item_at(sampling_params, i)
+                if (params is not None and sampling is not None
+                        and not sampling.use_beam_search
+                        and (sampling.best_of or sampling.n) > 1
+                        and _uses_kv_handoff(params.get_request_type())):
+                    raise ValueError(_REMOTE_TAIL_SAMPLING_ERROR)
 
         futures = []
         for i, request_input in enumerate(request_inputs_list):

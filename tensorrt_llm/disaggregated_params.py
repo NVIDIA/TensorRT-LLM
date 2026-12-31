@@ -34,6 +34,17 @@ class DisaggScheduleStyle(IntEnum):
     GENERATION_FIRST = 1
 
 
+_REMOTE_TAIL_SAMPLING_ERROR = "CSA2 remote-tail replay requires n=1 and best_of=1 per KV handoff."
+
+
+def _uses_kv_handoff(request_type: tllme.RequestType) -> bool:
+    """A generation-only benchmark can run without a context peer."""
+    return request_type == tllme.RequestType.REQUEST_TYPE_CONTEXT_ONLY or (
+        request_type == tllme.RequestType.REQUEST_TYPE_GENERATION_ONLY
+        and os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") != "1"
+    )
+
+
 SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
 
 

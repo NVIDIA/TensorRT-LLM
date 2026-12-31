@@ -57,7 +57,10 @@ from tensorrt_llm.bindings.executor import (ContextPhaseParams,
 # yapf: enable
 from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
                                                           ReqIdsSet)
+from tensorrt_llm.disaggregated_params import (_REMOTE_TAIL_SAMPLING_ERROR,
+                                               _uses_kv_handoff)
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.executor.utils import RequestRejectedError
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
 # yapf: disable
@@ -1277,6 +1280,7 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    _csa2_remote_tail = False
     # Device memory in use as read for the last measured record, or at startup
     # before the first one. Zero-duration records (idle heartbeats, queue
     # snapshots) report it instead of querying CUDA, which can be unavailable
@@ -2060,11 +2064,12 @@ class PyExecutor:
         # ordinary work. All ranks must use the same admission vote format,
         # including a peer with an empty local batch.
         backbone = getattr(self.model_engine.model, "model", None)
+        self._csa2_remote_tail = self.kv_cache_transceiver is not None and getattr(
+            backbone, "disagg_remote_tail_replay", False)
         self._check_csa2_schedule = (
-            self._is_kv_manager_v2 and self.kv_cache_transceiver is not None
+            self._is_kv_manager_v2 and self._csa2_remote_tail
             and not self.enable_attention_dp and self.dist.pp_size == 1
             and self.dist.tp_size > 1
-            and getattr(backbone, "disagg_remote_tail_replay", False)
             and not getattr(backbone, "disagg_context_only", False))
         # Debug: compare each aggregated helix CP rank's schedule every
         # iteration; see _check_helix_schedule_consistency.
@@ -3869,6 +3874,21 @@ class PyExecutor:
                 self.control_request_barrier.set()
             return error
 
+    def _check_enqueue_request(self, request: ExecutorRequest) -> None:
+        """Reject unsupported sampling groups before they can block the queue."""
+        if (self._benchmark_sweep and self.is_benchmark_disagg
+                and get_num_child_requests(request) > 0):
+            raise ValueError(
+                f"{BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME} schedules count "
+                "requests and require n=1")
+
+        # Sampling siblings copy the handoff ID but need separate destination KV.
+        if (self._csa2_remote_tail and get_num_child_requests(request)
+                and _uses_kv_handoff(request.request_type)):
+            raise RequestRejectedError(
+                f"{_REMOTE_TAIL_SAMPLING_ERROR} Cancel any separately started context request."
+            )
+
     def enqueue_requests(
             self,
             requests: List[ExecutorRequest],
@@ -3877,7 +3897,7 @@ class PyExecutor:
         Enqueue new requests
         """
         for request in requests:
-            self._check_benchmark_schedule_request(request)
+            self._check_enqueue_request(request)
         waiter = None if result_wait_queue is None else (self._response_channel,
                                                          result_wait_queue)
         return self.executor_request_queue.enqueue_requests(requests,
@@ -5160,7 +5180,7 @@ class PyExecutor:
         """
         Enqueue a new request.
         """
-        self._check_benchmark_schedule_request(request)
+        self._check_enqueue_request(request)
         waiter = None if result_wait_queue is None else (self._response_channel,
                                                          result_wait_queue)
         return self.executor_request_queue.enqueue_request(request,
@@ -13100,15 +13120,6 @@ class PyExecutor:
                     f"stage {index}: requested fill target {requested.fill_target} "
                     f"exceeds the executor request admission capacity {admission_capacity}; "
                     f"using effective fill target {effective.fill_target}.")
-
-    def _check_benchmark_schedule_request(self,
-                                          request: ExecutorRequest) -> None:
-        """Reject n > 1 requests, which a request-counting schedule can't fit."""
-        if (self._benchmark_sweep and self.is_benchmark_disagg
-                and get_num_child_requests(request) > 0):
-            raise ValueError(
-                f"{BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME} schedules count "
-                "requests and require n=1")
 
     def _benchmark_stage_fetched(self) -> int:
         """Count admitted requests relative to the current measurement."""

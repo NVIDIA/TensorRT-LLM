@@ -659,6 +659,12 @@ and speculative decoding on the context worker are unsupported. Saved weight
 memory is available to KV cache or larger batches/token budgets, subject to the
 remaining runtime memory requirements.
 
+Each CSA2 remote-tail handoff supports one sampled candidate (`n=1`, `best_of=1`).
+For more samples, start independent context and generation pairs with distinct
+`disagg_request_id` values. Direct clients should check both requests before
+submitting either one. If the generation worker rejects a request, the client
+must cancel any context request it started separately.
+
 Remote-tail handoffs disable HTTP retries on the generation hop in context-first
 serving, and on both hops in generation-first serving. Retrying one side cannot
 safely replay or cancel the paired transfer. Context-first context requests and

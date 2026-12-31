@@ -28,6 +28,21 @@ from tensorrt_llm.sampling_params import SamplingParams
 pytestmark = pytest.mark.cpu_only
 
 
+def test_remote_tail_batch_rejects_before_submitting_first_context():
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    llm = object.__new__(BaseLLM)
+    llm.args = MagicMock(bounded_replay_on_generation=True)
+    llm.generate_async = MagicMock()
+    contexts = [
+        DisaggregatedParams(request_type="context_only", disagg_request_id=i) for i in (1, 2)
+    ]
+    samples = [SamplingParams(), SamplingParams(n=1, best_of=2, temperature=0.8)]
+    with pytest.raises(ValueError, match="best_of=1"):
+        llm.generate([[1], [2]], samples, use_tqdm=False, disaggregated_params=contexts)
+    llm.generate_async.assert_not_called()
+
+
 def test_disaggregated_params_ctx_dp_rank():
     params = DisaggregatedParams()
     assert params.ctx_dp_rank is None
