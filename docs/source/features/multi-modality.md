@@ -17,6 +17,19 @@ Multimodal LLMs typically handle non-text inputs by combining a multimodal encod
 * **Multimodal Encoder**: Encodes the processed input into embeddings that are aligned with the LLM’s embedding space.
 * **Integration with LLM Decoder**: Fuses multimodal embeddings with text embeddings as the input to the LLM decoder.
 
+## Per-request processor options
+
+On HTTP chat, send the processor options as an object in `mm_processor_kwargs`.
+For aggregated OpenEngine requests, encode that object as a JSON string in
+`extra["mm_processor_kwargs"]`.
+For example, `{"images_kwargs": {"do_normalize": false}}` disables image
+normalization if the model supports it. These options affect cache keys.
+For models with a frame selector, the processor selects video frames within
+the limits in `media_io_kwargs`. These limits do not bound processor memory use.
+Limit or remove `mm_processor_kwargs` from untrusted requests before they reach the server.
+See [OpenEngine media preparation](source:tensorrt_llm/grpc/openengine/README.md#media-preparation)
+for an example and restrictions on separate prefill and decode workers.
+
 ## Mixing image and video representations
 
 Images and videos in the same request can use different scales. For example,

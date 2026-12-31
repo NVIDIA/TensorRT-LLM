@@ -18,6 +18,7 @@ import functools
 import math
 import os
 import time
+import weakref
 from collections.abc import Callable
 
 import cuda.bindings.driver as cuda
@@ -165,3 +166,80 @@ def not_under_capture(device: torch.device, what: str) -> None:
             f"DeCo-Attention {what} first needed during CUDA graph capture; "
             "run the call eagerly once before capturing"
         )
+
+
+def capture_graph(device: torch.device) -> torch.cuda.CUDAGraph | None:
+    """Get the capturing PyTorch graph that owns temporary allocations, or None in eager mode."""
+    if device.type != "cuda" or not torch.cuda.current_stream(device).is_capturing():
+        return None
+    with torch.cuda.device(device):
+        try:
+            graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+        except RuntimeError:
+            # A CUDA runtime capture is not registered with the PyTorch allocator.
+            graph = None
+    if not isinstance(graph, torch.cuda.CUDAGraph):
+        raise RuntimeError(
+            "DeCo operations that allocate temporary tensors require torch.cuda.CUDAGraph during capture."
+        )
+    return graph
+
+
+# Active CUDA graph capture cache, keyed by (capture_id, stream_ptr). Layers sharing the same
+# input tensors inside one capture reuse one derived tensor per graph replay and keep its storage
+# live until capture finishes. Cleared on the next eager call, next capture, or graph finalization.
+_capture_cache_key: tuple[int, int] | None = None
+_capture_cache_entries: list[
+    tuple[tuple[object, ...], tuple[torch.Tensor | None, ...], object]
+] = []
+
+
+def _clear_capture_cache(expected_key: tuple[int, int] | None = None) -> None:
+    global _capture_cache_key
+    if expected_key is not None and _capture_cache_key != expected_key:
+        return
+    _capture_cache_key = None
+    _capture_cache_entries.clear()
+
+
+def capture_token(device: torch.device) -> tuple[int, int] | None:
+    """Return ``(capture_id, stream_ptr)`` during PyTorch CUDA graph capture, or None eagerly."""
+    global _capture_cache_key
+    graph = capture_graph(device)
+    if graph is None:
+        if _capture_cache_key is not None:
+            _clear_capture_cache()
+        return None
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    cu_stream = cuda.CUstream(stream_ptr)
+    if hasattr(cuda, "cuStreamGetCaptureInfo_v2"):
+        err, _status, capture_id, *_ = cuda.cuStreamGetCaptureInfo_v2(cu_stream)
+    else:
+        err, _status, capture_id, *_ = cuda.cuStreamGetCaptureInfo(cu_stream)
+    cid = int(capture_id) if err == cuda.CUresult.CUDA_SUCCESS else id(graph)
+    token = (cid, stream_ptr)
+    if _capture_cache_key != token:
+        _capture_cache_key = token
+        _capture_cache_entries.clear()
+        weakref.finalize(graph, _clear_capture_cache, token)
+    return token
+
+
+def capture_cached(
+    key: tuple[object, ...],
+    tensors: tuple[torch.Tensor | None, ...],
+    compute: Callable[[], object],
+    *,
+    non_inference: bool = False,
+) -> object:
+    """Return a cached value for the active CUDA graph capture, or compute and retain it."""
+    for kept_key, kept_tensors, value in _capture_cache_entries:
+        if kept_key == key and all(a is b for a, b in zip(kept_tensors, tensors)):
+            return value
+    if non_inference:
+        with torch.inference_mode(False):
+            value = compute()
+    else:
+        value = compute()
+    _capture_cache_entries.append((key, tensors, value))
+    return value

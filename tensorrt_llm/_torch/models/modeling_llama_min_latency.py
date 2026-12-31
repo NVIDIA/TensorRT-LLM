@@ -437,6 +437,7 @@ class Llama4MinLatencyAttention(Llama4Attention):
         skip_attn_scaling = False
         if self.enable_min_latency_qkv \
             and self.enable_fused_gemm_attn_scaling \
+            and self.qkv_proj.has_fp8_qdq \
             and position_ids is not None \
             and hidden_states.shape[0] <= MIN_LATENCY_QKV_GEMM_ATTN_SCALING_NUM_TOKENS:
             self.qkv_proj.set_position_ids(position_ids)

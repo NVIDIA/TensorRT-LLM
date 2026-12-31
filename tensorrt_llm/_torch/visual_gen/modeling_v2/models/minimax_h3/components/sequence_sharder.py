@@ -185,7 +185,9 @@ def shard_dit_inputs(
             packed_hidden_states = _pad_tensor_dim(packed_hidden_states, 1, pad)
         adaln_indices = _pad_tensor_dim(adaln_indices, 0, pad)
         timestep_indices = _pad_tensor_dim(timestep_indices, 0, pad)
-        token_tags_for_mask = _pad_tensor_dim(token_tags, 0, pad, -1)
+        # Keep a version counter so DeCo row-order and key-order caches reuse across blocks.
+        with torch.inference_mode(False):
+            token_tags_for_mask = _pad_tensor_dim(token_tags, 0, pad, -1)
         rotary_emb = _pad_rotary_emb(rotary_emb, pad)
 
     key_padding_mask = None

@@ -17,7 +17,7 @@ class TestShortcutNvfp4Sm90(ShortcutTextAccuracy):
 
     @pytest.mark.parametrize("tp", hopper_quantized_tp_params())
     def test_gsm8k(self, tp: int):
-        self.evaluate_gsm8k(tp=tp)
+        self.evaluate_gsm8k(tp=tp, check_long_context=True)
 
 
 @pytest.mark.parametrize("tp", hopper_quantized_tp_params())

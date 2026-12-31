@@ -129,6 +129,10 @@ struct SparseStepScratch
     //! Carried here so a fetch reaches it the way it reaches the rest of its arguments.
     SparseHitMiss* hitMiss = nullptr;
 
+    //! This life cycle's entry of the Batch's peak cache use. Per life cycle, unlike the
+    //! statistics, because a peak is read against the cells of the cache it was counted in.
+    int32_t* peakUse = nullptr;
+
     //! What differs between the pools of a copy, on the device for the kernel to index by
     //! `blockIdx.z`. Built and uploaded once with the Batch: every field comes from the
     //! buffer plan and the index tables, both fixed at construction, so a captured graph
@@ -219,10 +223,10 @@ public:
     //! advancing `t` tokens crosses at most `t / unitTokens + 1` units, so the batch
     //! crosses at most `maxTotalInputTokens / unitTokens + maxBatchSize` of them.
     //!
-    //! Left unset it falls back to `maxBatchSize * maxInFlightUnits`, which is
-    //! `maxBatchSize` -- a decode step advances capacity one token per row, so one row
-    //! crosses at most one unit boundary. Pass it once a step can ingest more than that,
-    //! which is what chunked prefill under in-flight batching does.
+    //! Left unset it falls back to `maxBatchSize * maxInFlightUnits`: a decode step moves a
+    //! row's history only across units that were in flight, so one row crosses at most that
+    //! many. Pass it once a step can ingest more than that, which is what chunked prefill
+    //! under in-flight batching does.
     explicit Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpec> indexTables,
         std::optional<int> maxBatchSize = std::nullopt, std::optional<int> maxBlocksPerSeq = std::nullopt,
         std::optional<PageIndexMode> mode = std::nullopt, std::optional<int> maxTotalInputTokens = std::nullopt);
@@ -303,7 +307,10 @@ public:
     //! Throws when it is not a member.
     //!
     //! Returns the arena lease, which discards whatever the GPU cache held: a lease comes back
-    //! with every entry free. Call flushSparseUnits() first for anything worth keeping.
+    //! with every entry free. Call flushSparseUnits() first for anything worth keeping, and
+    //! this refuses a member whose history is not the one that wrote back to. A row the
+    //! device advances keeps no such record and has nothing left to write back, so its member
+    //! may leave whatever its own history is; see advanceSparseHistory().
     std::shared_ptr<KvCache> removeKvCache(KvCache& kvCache);
 
     //! The same, by the row addKvCache returned. Null when nothing is seated there.
@@ -317,7 +324,9 @@ public:
     //! entry free -- and so would discard residency the member is still entitled to.
     //!
     //! Throws when either row is out of range, when `srcRow` holds nothing, or when `dstRow`
-    //! is occupied -- including `dstRow == srcRow`, which is both at once.
+    //! is occupied -- including `dstRow == srcRow`, which is both at once. Also when the
+    //! device advances `srcRow`'s history, which is not supported yet: the destination is
+    //! seeded from the member's own count, and that may be behind.
     //!
     //! Waits for the previous staging upload before touching either row. Device tables retain
     //! their addresses; the move reaches them on the next publish.
@@ -343,6 +352,13 @@ public:
     //! check and needs no slots -- both the stale range and the scratch range are monotone
     //! in history, so raising it only releases. Its result is still 0: the row is not at the
     //! state that was asked for.
+    //!
+    //! For a row whose history the device advances, the member's count -- all a lower
+    //! capacity is checked against -- may be behind the device's, which only the device
+    //! knows. The caller keeps such a row's capacity at or above the history its queued
+    //! advances can reach: below it, the next resolve finds the row's in-flight span negative
+    //! and stops the device. Handing back only the capacity a step did not use, once its count
+    //! is taken up, stays above it.
     std::vector<uint8_t> resize(
         std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths);
 
@@ -376,6 +392,10 @@ public:
     //! into the same hazard. It refuses rather than waiting because a wait here covers only
     //! its own write -- a member mutated before the call has already raced by then, and
     //! waiting would hide it.
+    //!
+    //! A row's history is published from its member's own count, except for a row the device
+    //! advances: the device holds that history, the member's count may be behind it, and the
+    //! publish leaves it alone. See advanceSparseHistory().
     void publish();
 
     //! Write back the units each row's watermark is about to pass, given the history the
@@ -401,7 +421,58 @@ public:
     //!
     //! Reads the index table as of the last publish, which covers the blocks in range for
     //! the same reason -- they were allocated by an earlier step.
+    //!
+    //! A row whose history the device advances -- see advanceSparseHistory() -- may only
+    //! repeat its current history here.
     void flushSparseUnits(std::vector<int> const& newHistoryLengths);
+
+    //! Advance each row's history by a token count held on the device, writing back the
+    //! units it passes.
+    //!
+    //! For a step that writes several tokens per request and keeps a prefix of them, where
+    //! the step itself produces the count kept: the host knows neither the new history nor
+    //! the units it passes when the step ends, and waiting to read them would hold the next
+    //! step back. Enqueued on the Batch's stream behind the step, this is flushSparseUnits()
+    //! and the history advance in one, with both taken from the device.
+    //!
+    //! `advances` is device int32[maxBatchSize] in row order: the tokens each row keeps, zero
+    //! for a row that keeps none or holds no member. The caller orders the Batch's stream
+    //! after whatever produces it. An advance that is negative or passes the row's published
+    //! capacity stops the device, like any other sparse precondition.
+    //!
+    //! With `batchRows`, advances are in forward order. The device map names every
+    //! published member exactly once and excludes padding. Both arrays have the same length.
+    //! The host checks the length, and a row the map names twice, or one the last publish()
+    //! left free, stops the device.
+    //!
+    //! From this call on the device holds the row's history and the host's count follows it:
+    //! - publish() leaves the row's history alone, so a member is published before it is
+    //!   first advanced and this refuses one that is not. It also refuses a call once a
+    //!   member the last publish() carried has left, whose row the device takes for a
+    //!   member until the next publish().
+    //! - The member's resize() may raise its history without a flushSparseUnits() for it,
+    //!   which is how the host takes up the count once it has read it. Nothing checks that
+    //!   count against the device's; the caller gives both the same number.
+    //! - removeKvCache() does not hold the member's history to a write-back record, which
+    //!   the row no longer keeps: everything the device advanced past is already in its host
+    //!   pages, whether or not the host has taken the count up. The row forgets the device
+    //!   history then, and a later occupant is seeded from its own host history, so a member
+    //!   takes up the count before it is seated again.
+    //! - move() refuses the row.
+    //!
+    //! Throws when the manager has no sparse cache, and when a life cycle with a fetch path
+    //! includes partial units, even for a one-token advance: a growing unit is written back by
+    //! the token, which only flushSparseUnits() stages, so such a cache advances its history
+    //! with flushSparseUnits() and resize().
+    //!
+    //! A write-back that fails to launch after the advance is queued poisons the manager: the
+    //! device has taken the count, so the rows' histories pass units no copy reaches, and
+    //! neither a removal nor a repeated advance could tell that from a completed one.
+    void advanceSparseHistory(int32_t const* advances, std::span<int32_t const> batchRows = {});
+
+    //! Whether the device has advanced this row's history since its member was seated, so
+    //! the host's count for it may be behind.
+    [[nodiscard]] bool historyOnDevice(BatchRow row) const;
 
     //! Where each of `buffers` reads its indices in fetchSparsePages()' output.
     //!
@@ -473,7 +544,9 @@ public:
     //! `unitMask`, when given, is [maxBatchSize][selectionWidth]: the chunks of each selected
     //! unit that will be read -- for a head-major page, the KV heads that selected it. A
     //! resident cell missing any of them is filled for just those; nothing else is copied.
-    //! Null reads every chunk, which is what a layout with one chunk per unit does.
+    //! Null reads every chunk, which is what a layout with one chunk per unit does. A row
+    //! carrying masks names each unit at most once: a second position naming a unit that
+    //! misses stops the device, since the copy brings only the first position's chunks.
     void fetchSparsePages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         int32_t* out, std::optional<CUstream> stream = std::nullopt, int32_t const* unitMask = nullptr);
 
@@ -491,6 +564,10 @@ public:
     //! stream gives that ordering; across streams it takes an event. A model gets it by
     //! running a group's layers together, as the SWA scratch already assumes of the
     //! currently executing layer.
+    //!
+    //! A selection may be resolved more than once in a step, as a draft layer that runs once
+    //! per draft token does. A repeat starts the selection's miss list over on `stream`, so
+    //! the same ordering covers it.
     void resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         std::optional<CUstream> stream = std::nullopt, int32_t const* unitMask = nullptr);
 
@@ -502,31 +579,42 @@ public:
     void fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         int32_t* out, std::optional<CUstream> stream = std::nullopt);
 
-    //! Give the in-flight unit of each request a cell, and report where to write it.
+    //! Give every in-flight unit of each request a cell, and report where to write it.
     //!
-    //! The unit between the watermarks is the one the model is about to produce.
-    //! With includePartialUnits, a newly reserved cell restores its host prefix before
-    //! exposing the write index. A resident cell is left intact. Other units have no
-    //! host contents until complete, so they only reserve a cell.
+    //! The units between the two watermarks are the ones the model is producing. They have
+    //! no host copy yet -- a unit reaches its page only when resize() carries the watermark
+    //! past it -- so the call assigns cells and leaves their bytes to the model. The one
+    //! exception is includePartialUnits, where a newly reserved cell for the growing unit
+    //! restores its host prefix before the write index is exposed; a resident cell is left
+    //! intact. Partial units allow a single in-flight unit.
     //!
     //! Needs only the watermarks, not the selection, so it runs before fetchSparsePages.
     //!
-    //! Idempotent while the watermarks and the reservation hold: the resolve probes
-    //! residency before it takes a victim, so a later call -- including the fetch's own
-    //! resolve -- finds the entry and reuses it rather than assigning a second. The entry
-    //! is pinned for as long as its unit is in flight, so no fetch can evict it.
+    //! Idempotent while the reservation holds: the resolve probes residency before it takes
+    //! a victim, so a later call -- including the fetch's own resolve -- finds a unit's
+    //! entry and reuses it rather than assigning a second. An entry is pinned from the call
+    //! that assigns it until history passes its unit, whether or not capacity still covers
+    //! the unit in between. So a unit that leaves the in-flight span when capacity shrinks
+    //! and re-enters it when capacity grows again is reported at the same cell, which is
+    //! what lets the model overwrite it in place.
     //!
     //! `buffers` is one layer's sparse buffers, exactly as for fetchSparsePages.
     //!
-    //! `out` is [maxBatchSize][buffers.size()], written in full, in the same expanded index
-    //! space fetchSparsePages produces and relative to the same per-pool arena region:
-    //! kBadPageIndex where the row holds no reservation or has nothing in flight.
+    //! `maxInFlightUnits` is the last extent of `out`, and must be the manager's
+    //! sparseCacheMaxInFlightUnits() for the layer's life cycle.
+    //!
+    //! `out` is [maxBatchSize][buffers.size()][maxInFlightUnits], written in full, in the
+    //! same expanded index space fetchSparsePages produces and relative to the same per-pool
+    //! arena region. Entry `i` of a row is the cell of unit `historyUnits + i`, and
+    //! kBadPageIndex where the row holds no reservation or that unit is not below
+    //! `capacityUnits`.
     //! `stream` defaults to the Batch's own, on the same terms as fetchSparsePages.
-    void prepareSparseWriteIndices(
-        std::vector<BufferId> const& buffers, int32_t* out, std::optional<CUstream> stream = std::nullopt);
+    void prepareSparseWriteIndices(std::vector<BufferId> const& buffers, int maxInFlightUnits, int32_t* out,
+        std::optional<CUstream> stream = std::nullopt);
 
-    //! The history each row has been written back to. A row that has never needed a flush
-    //! reads its own history, so a caller may always compare against it.
+    //! The history each row has been written back to by flushSparseUnits(). A row that has
+    //! never needed a flush reads its own history, so a caller may always compare against it.
+    //! It says nothing of a row the device advances, whose write-back the host does not see.
     [[nodiscard]] int flushedHistory(BatchRow row) const;
 
     //! Block until the last publish() has finished reading the staging rows.
@@ -566,6 +654,23 @@ public:
     //! Zero the cumulative pair. Enqueued on the Batch's stream, so it orders against the
     //! fetches around it rather than tearing one.
     void resetHitMissCounter();
+
+    //! The most cells a request's sparse cache has had in use after a fetch, beside the
+    //! cells the cache has, since the Batch was built or the peaks were last reset. For the
+    //! layer's life cycle, whose layers keep caches of one size; zero for both when it has
+    //! no sparse fetch path.
+    //!
+    //! In use are the cells holding units the row named, the cells pinned in flight and the
+    //! cells its misses took. A row needing more than the cache has cannot be resolved and
+    //! stops the device, so this is how close the fetches so far have come to that. It is
+    //! what a cache narrower than sparseQueriesPerRequest selections is judged by, since
+    //! whether a row fits there depends on how far the request's queries overlap.
+    //!
+    //! Read back the way peekHitMissCounter() reads, so it may be a few launches stale.
+    [[nodiscard]] SparseCachePeakUse peekSparseCachePeakUse(LayerId layerId) const;
+
+    //! Zero every life cycle's peak. Enqueued on the Batch's stream.
+    void resetSparseCachePeakUse();
 
     //! Device backing required outside the cache tiers' quota, rounded per sparse arena.
     //! Zero without sparse offload; unchanged during sleep, not a current residency measurement.
@@ -647,6 +752,7 @@ private:
     //! `stream` carries the same obligations as fetchSparsePages' when it is not the
     //! Batch's own; unlike there it has no default, so a caller naming the Batch's stream
     //! is opting into the simple case rather than out of it.
+    void _launchSparseWriteBack();
     void writeBackSparseUnits(LifeCycleId lifeCycle, CUstream stream);
 
     //! One layer group's page table on the device, which the index conversion reads.
@@ -691,9 +797,10 @@ private:
     //! token count quantises differently per life cycle. That is why these are per life
     //! cycle where flushedHistory(), which is in tokens, is not.
     //!
-    //! Device memory, written by flushSparseUnits() and read by the scan it launches.
-    //! Stale unless that flush found work: a step where no row crossed a boundary skips
-    //! the upload, which is safe only because nothing reads these then.
+    //! Device memory, written by flushSparseUnits() or advanceSparseHistory() and read by
+    //! the scan either launches. Stale unless that call found work: a flushSparseUnits()
+    //! where no row crossed a boundary skips the upload, which is safe only because nothing
+    //! reads these then.
     [[nodiscard]] int32_t const* flushFromUnits(LifeCycleId lifeCycle) const;
 
     //! @see flushFromUnits
@@ -801,17 +908,35 @@ private:
     void _allocateCopyDesc();
 
     //! Device room for the per-row unit and token ranges a write-back reads:
-    //! [life cycle][4][maxBatchSize], as [fromUnit][toUnit][fromToken][toToken]. Allocated with the fetch scratch,
-    //! which has the same lifetime.
-    //! Yields the elements the write-back ranges need, then clears the slice.
+    //! [life cycle][kFlushRangeFields][maxBatchSize], as [fromUnit][toUnit][fromToken][toToken],
+    //! then each life cycle's unit size. Allocated with the fetch scratch, which has the same
+    //! lifetime.
+    //! Yields the elements both need, then clears the ranges and fills the unit sizes.
     LayoutGenerator _layoutFlushRanges();
 
     //! Points into mDeviceArena; null when no life cycle holds a sparse cache.
     int32_t* mFlushRanges = nullptr;
+    //! [life cycle] tokens one selection unit holds, zero without a sparse fetch path, for
+    //! the history advance to quantise a token count by. Follows mFlushRanges.
+    int32_t* mFlushUnitTokens = nullptr;
     //! Staged host-side, then handed to a copy that consumes it before returning.
     std::vector<int32_t> mFlushRangeStaging;
-    //! Per row, the history its units have been written back to.
+    //! Per row, the history its units have been written back to. Not kept for a row whose
+    //! history the device advances.
     TypedVec<BatchRow, int> mFlushedHistory;
+    //! Per row, whether advanceSparseHistory() has advanced the member seated there. The
+    //! device then holds the row's history, and publish() stages kKeepSparseHistory for it.
+    TypedVec<BatchRow, uint8_t> mHistoryOnDevice;
+    //! Rows set in mHistoryOnDevice. Zero keeps publish() on the single copy that carries
+    //! every row's history.
+    int mHistoryOnDeviceRows = 0;
+    //! Per row, whether a publish has carried the member seated there to the device, which
+    //! is what the history advance reads the row through.
+    TypedVec<BatchRow, uint8_t> mRowPublished;
+    //! Members the last publish carried. The device takes their rows for members, by the
+    //! leases it published for them, until the next publish, including a row whose member
+    //! has left since.
+    int mPublishedMembers = 0;
     //! Recorded after the write-back, so the next call's staging can wait for its reads.
     CachedCudaEvent mFlushRead = CachedCudaEvent::makeNull();
     //! Whether the write-back counters hold a total some earlier launch left there. The
@@ -852,14 +977,19 @@ private:
     //!
     //! One list serves every selection of a step because each is consumed, by the copies of
     //! the layers resolving within it, before the next resolve overwrites it; the counters
-    //! are per selection because they are cleared once per publish rather than between
-    //! resolves, so a second resolve on a used counter would claim past the list.
+    //! are per selection because publish() clears them all at once rather than between
+    //! resolves. A selection resolved again in the same step clears its own first; see
+    //! _clearRepeatedFetchCount().
     [[nodiscard]] static SparseWorkList _sparseFetchWork(SparseStepScratch const& scratch, int32_t selectionSlot)
     {
         SparseWorkList work = scratch.fetchWork;
         work.total += selectionSlot;
         return work;
     }
+
+    //! Clear a life cycle's fetch counters together on first use in a capture. After that
+    //! only a repeated selection needs a clear. Eager resolves track use since publish().
+    void _clearRepeatedFetchCount(LifeCycleId lifeCycle, int32_t selectionSlot, CUstream stream);
 
     //! This life cycle's arena of GPU cells, from which a member takes its lease when it
     //! joins. Empty when the life cycle has no sparse fetch path configured.
@@ -908,6 +1038,9 @@ private:
     //! because the step's clear must not touch it.
     CudaUniqPtr<SparseHitMiss> mHitMiss;
 
+    //! Peak cache use, one entry per life cycle. Outside mStepScratch for the same reason.
+    CudaUniqPtr<int32_t> mPeakUse;
+
     //! The eviction clock every resolve of this Batch reads. Advanced in publish(), which
     //! is the one place a step begins: a step resolves once per layer, so advancing per
     //! resolve would age an entry by the layer count, and advancing from the watermarks
@@ -931,6 +1064,19 @@ private:
     //! them, so that allocation frees them.
     int32_t* mCounters = nullptr;
     size_t mCounterElements = 0;
+
+    //! Eager use since publish(), including resolves recorded for replay.
+    std::vector<uint8_t> mFetchResolved;
+
+    //! A replay can follow warmup or another replay without publish(). Its first resolve
+    //! clears this life cycle's fetch counters, leaving outstanding flush counts alone.
+    struct FetchCapture
+    {
+        std::optional<unsigned long long> id;
+        std::vector<uint8_t> resolved;
+    };
+
+    TypedVec<LifeCycleId, FetchCapture> mFetchCaptures;
 
     //! Per life cycle, fixed at construction. Only scratch-slot substitution can make one
     //! layer's indices differ from another's in the same life cycle, so a life cycle that
