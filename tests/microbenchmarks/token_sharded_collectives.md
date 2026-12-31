@@ -4,7 +4,7 @@
 # Token-sharded collective benchmarks
 
 Use these scripts on peer-accessible SM100-family GPUs with a matching TensorRT-LLM build.
-Both scripts compare complete projection paths through CUDA graph replay.
+The projection microbenchmarks compare complete projection paths through CUDA graph replay.
 They report the slowest rank and the median of repeated samples.
 
 ## Shared input gathers
@@ -67,46 +67,58 @@ torchrun --standalone --nproc-per-node=4 tests/microbenchmarks/bench_token_shard
 torchrun --standalone --nproc-per-node=4 tests/microbenchmarks/bench_token_sharded_ce_reduce_scatter.py --rows 32768 --bias
 ```
 
-A December 30, 2026 development-build run used four B200 GPUs, TP4, `K_local=1280`, and `N=5120`.
-Each destination held 8,192 rows. Each measurement used five repeats of 50 CUDA graph replays.
+## Whole-model measurements
 
-| Wait implementation | NCCL projection median | CE projection median | NCCL / CE |
-|---|---:|---:|---:|
-| Individual native waits | 1004.199 us | 504.012 us | 1.992 |
-| Fused waits | 1004.220 us | 491.978 us | 2.041 |
+Use a wheel built from the measured checkout, with matching Python and native libraries.
+Archive the source revision, clean source status, build log, wheel, and environment beside the raw results.
+The benchmark records versions and native-library hashes. It rejects mismatched distribution and Python versions or native registration files.
+These checks catch version and registration mismatches. The build artifacts establish binary provenance.
 
-The CE medians differ by 2.4 percent in this paired experiment.
-The receive slot uses 320 MiB per rank. Staging uses 240 MiB per rank.
-These timings describe the prequantized row projection and reduction at this shape.
-They exclude model loading, activation quantization, attention, decoding, and serving overhead.
+For example, build and install the checkout in a development container configured for the target GPU:
 
-The environment used PyTorch `2.15.0a0+fd23299d96.nv26.11`, CUDA 13.5, and TensorRT-LLM 1.4.0rc9 Python source.
-Native libraries came from `1.4.0rc8.dev202612210007`.
-The native registration module matched those libraries; changed collective implementations came from the working source.
-This compatibility setup needs confirmation with a matching native build before release performance claims.
+```bash
+git lfs install --local
+git lfs pull --include 'cpp/tensorrt_llm/kernels/**,cpp/tensorrt_llm/deep_ep/**'
+python scripts/build_wheel.py --out-of-tree --build_root /tmp/trtllm-build --cuda_architectures 103-real -D TRTLLM_MODELING_V2_TARGETS=none
+python -m pip install --force-reinstall --no-deps /tmp/trtllm-build/dist/tensorrt_llm-*.whl
+unset PYTHONPATH
+```
 
-## Whole-model development measurement
+The architecture above targets B300. Select the architecture for the measured hardware when building for another GPU.
+The ModelCore filter omits unrelated Modeling V2 libraries. It keeps VisualGen and DeepGEMM enabled.
+Do not combine source Python with native libraries from a different release for reported performance comparisons.
 
-A separate paired run used four B200 GPUs and the `Wan2.2-T2V-A14B-Diffusers` checkpoint.
-Both arms used dynamic `FP8_BLOCK_SCALES`, token-sharded TP4, VANILLA attention, and disabled `torch.compile`.
-Each request generated 61 frames at 512 by 512 pixels with four denoising steps and guidance scale 5.0.
-The maximum text sequence length was 512.
-The prompt was "A sailboat crosses a quiet bay at dawn."
-Three measured requests used seeds 41, 42, and 43 after one warmup request per execution mode.
+Run each backend in a separate process group. Keep all other settings and sample seeds identical:
 
-Timings include request preparation, denoising, VAE decoding, and request completion agreement.
-They exclude model loading, kernel warmup, initial graph capture, and video export.
-Each sample uses the maximum synchronized rank duration. The table reports the median of three samples.
-The CE arm explicitly selects both copy-engine modes and asserts that both transports execute.
-The graph arm also asserts captured transport replay.
+```bash
+torchrun --standalone --nproc-per-node=4 tests/microbenchmarks/bench_token_sharded_model.py \
+  --model "$LLM_MODELS_ROOT/Wan2.2-T2V-A14B-Diffusers" --build-source "$PWD" \
+  --backend nccl --steps 40 --frames 61 --samples 10 --warmup-requests 2 \
+  --shapes 512x512 720x1280 --execution both --output nccl.json
 
-| Execution | NCCL request median | CE request median | Latency reduction |
-|---|---:|---:|---:|
-| Eager | 2.266630 s | 2.095662 s | 7.5% |
-| CUDA graph | 2.275932 s | 2.070616 s | 9.0% |
+torchrun --standalone --nproc-per-node=4 tests/microbenchmarks/bench_token_sharded_model.py \
+  --model "$LLM_MODELS_ROOT/Wan2.2-T2V-A14B-Diffusers" --build-source "$PWD" \
+  --backend copy_engine --steps 40 --frames 61 --samples 10 --warmup-requests 2 \
+  --shapes 512x512 720x1280 --execution both --output copy_engine.json
+```
 
-The same-seed final outputs were encoded with the same H.264 encoder and compared with the repository LPIPS evaluator.
-CE versus NCCL scored 0.100312 in both execution modes, below the existing within-build reorder threshold of 0.30.
-This comparison does not replace the existing golden-reference quality gate.
-One prompt, three timing samples, and this reduced-step workload do not establish general serving performance.
-The native-library compatibility limitation above also applies to this measurement.
+These commands compare dynamic FP8 block-scale Wan TP4 with VANILLA attention and disabled `torch.compile` and autotuning.
+Both CE modes must execute in the CE arm. The graph arm must replay captured transport work.
+Warmup checks graph replay for both backends. Replay probes do not run during measured samples.
+Startup warms every requested shape before capture so larger shapes do not silently select captured-capacity fallback.
+The eager arm disables graph execution as well as new capture.
+
+Each JSON file contains every measured sample and each rank's phase timings.
+Denoise time comes from pipeline CUDA events and excludes text encoding and VAE decoding.
+Divide the slowest rank's denoise duration by the actual denoising-step count to report milliseconds per step.
+Synchronized request wall time includes preparation, text encoding, denoising, decoding, and completion agreement.
+It excludes loading, warmup requests, and media export.
+
+Report the production step count, full sample list, median, range, and variability for each shape and execution mode.
+Keep request-level percentages separate from denoise-time percentages.
+Record the actual local shard rows and reduce-scatter round count for CE measurements.
+The 720p workload must exercise multiple transport rounds; a one-chunk projection result does not establish its model-level performance.
+
+Keep dated results and hardware-specific tables in the PR description or an attached report.
+Leave this document as the measurement method and reproduction commands.
+Performance measurements do not replace the existing model-quality gates.
