@@ -209,8 +209,13 @@ def _rank_setup_failure(failing_step: str) -> dict:
     the workspace setup on its own. The buffers are rank-local memory in place of the MNNVL allocation, so the only
     group collectives are the setup's own convergence checks: a rank that skipped one would leave its peers waiting
     in it, and the case would hang."""
+    import importlib
+
     import tensorrt_llm
-    from tensorrt_llm._torch.distributed import ops
+
+    # Not ``from ... import ops``: the name ``ops`` in this function's code makes cloudpickle ship ``torch.ops``
+    # (an unpicklable ``_Ops`` object) along with the function.
+    distributed_ops = importlib.import_module("tensorrt_llm._torch.distributed.ops")
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import helix_value as hv
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import (
         helix_value as helix_value_module,
@@ -252,16 +257,16 @@ def _rank_setup_failure(failing_step: str) -> dict:
             raise RuntimeError("arming failed on this rank only")
         real_arm(workspace)
 
-    real_allocate = ops._make_mnnvl_mcast_buffer
+    real_allocate = distributed_ops._make_mnnvl_mcast_buffer
     key = helix_value_module._workspace_key(mapping, FAIL_HEADS)
-    ops._make_mnnvl_mcast_buffer = allocate
+    distributed_ops._make_mnnvl_mcast_buffer = allocate
     hv.K31HelixValue.arm = arm
     try:
         first = helix_value_module.helix_value_workspace(mapping, FAIL_HEADS, ROW_LIMIT, False)
         # The group's answer is kept: a later layer asks no collective.
         again = helix_value_module.helix_value_workspace(mapping, FAIL_HEADS, ROW_LIMIT, False)
     finally:
-        ops._make_mnnvl_mcast_buffer = real_allocate
+        distributed_ops._make_mnnvl_mcast_buffer = real_allocate
         hv.K31HelixValue.arm = real_arm
         helix_value_module._WORKSPACES.pop(key, None)
     problems = []
