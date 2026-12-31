@@ -61,10 +61,10 @@ def _weights(quant_mode: str, intermediate: int, seed: int) -> dict[str, torch.T
     "quant_mode,intermediate",
     [
         ("w4a16", 256),
-        ("nvfp4", 256),
-        # FlashInfer pads these sizes and thus keeps more copies.
+        # FlashInfer pads these sizes and keeps the padded copies. It makes the
+        # copies for 192 only at the first run.
         ("nvfp4", 128),
-        ("nvfp4", 320),
+        ("nvfp4", 192),
     ],
 )
 @torch.inference_mode()

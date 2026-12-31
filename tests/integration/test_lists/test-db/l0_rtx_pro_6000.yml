@@ -27,8 +27,8 @@ l0_rtx_pro_6000:
       stage: pre_merge
       backend: pytorch
   tests:
-  - unittest/_torch/moe/test_b12x_refit.py
   # ------------- PyTorch tests ---------------
+  - unittest/_torch/moe/test_b12x_refit.py
   - unittest/_torch/modeling/test_modeling_out_of_tree.py
   - unittest/_torch/modeling/test_modeling_deepseekv4.py::test_deepseek_v4_sanity[fp8-ds-mla]
   - unittest/_torch/attention/sparse/test_flashinfer_utils.py
