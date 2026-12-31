@@ -68,6 +68,7 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
+from ..memory.oom_kv_borrow import OomKvCacheBorrower
 from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
@@ -858,6 +859,36 @@ def _get_mapping(_mapping: Mapping) -> Mapping:
     return mapping
 
 
+def _validate_phi3_cache_window(model: torch.nn.Module,
+                                kv_cache_config: KvCacheConfig,
+                                max_seq_len: int) -> None:
+    windows = kv_cache_config.max_attention_window
+    if not windows:
+        return
+    from tensorrt_llm._torch.models.modeling_phi3 import (Phi3ForCausalLM,
+                                                          phi3_attention_window)
+
+    # Phi4MM embeds a Phi3 decoder whose window can differ from the outer config.
+    decoder = next(
+        (module
+         for module in model.modules() if isinstance(module, Phi3ForCausalLM)),
+        None)
+    if decoder is None:
+        return
+    config = decoder.config
+    window = phi3_attention_window(config)
+    if window is None:
+        return
+
+    # Phi3 passes an explicit window to attention, so the cache must not
+    # evict tokens inside that window between prefill and decode.
+    required = min(window, max_seq_len)
+    if min(windows[:config.num_hidden_layers]) < required:
+        raise ValueError(
+            f"Phi3 requires kv_cache_config.max_attention_window to be at least "
+            f"{required} for every layer, got {windows}.")
+
+
 def _extend_full_attention_windows_for_spec_decode(
     kv_cache_config: KvCacheConfig,
     spec_config: Optional[SpeculativeConfig],
@@ -1307,8 +1338,7 @@ def _create_py_executor(
             and not is_disagg_enabled(cache_transceiver_config)):
         raise NotImplementedError(
             "Sparse KV cache offload runs only on disaggregated generation "
-            "servers: it admits one input token per request per step, so it "
-            "cannot serve context requests. Set cache_transceiver_config, or "
+            "servers. Set cache_transceiver_config, or "
             "disable sparse_attention_config.enable_kv_cache_offload.")
     if is_agg_helix(mapping, cache_transceiver_config):
         _validate_agg_helix_args(llm_args)
@@ -1522,6 +1552,8 @@ def _create_py_executor(
             raise NotImplementedError(_AGG_HELIX_SPARSE_ERROR)
 
     config = model_engine.model.model_config.pretrained_config
+    _validate_phi3_cache_window(model_engine.model, kv_cache_config,
+                                net_max_seq_len)
     max_num_seq_slots = model_engine.max_num_seq_slots
     if is_mla(config):
         fp4_mla = uses_fp4_mla_attention(model_engine.model.model_config)
@@ -1902,13 +1934,16 @@ def _create_py_executor(
     # Get draft config for one-engine speculative decoding if available
     draft_config = getattr(model_engine.model, 'draft_config', None)
 
+    profile_sparse_decode = False
     if not skip_est and is_decode_only(sparse_attention_config):
-        # The estimation dry run prefills dummy prompts, which a
-        # decode-only worker cannot execute. Size the KV cache from free
-        # memory instead, as with TRTLLM_SKIP_KV_CACHE_ESTIMATION=1.
-        logger.info("KV cache size estimation is not supported for a "
-                    "decode-only worker, disable it.")
-        skip_est = True
+        profile_sparse_decode = (
+            spec_config is not None
+            and spec_config.spec_dec_mode.is_mtp_eagle_one_model())
+        skip_est = not profile_sparse_decode
+        if skip_est:
+            logger.info(
+                "Skipping the dummy-prefill KV sizing pass on a decode-only worker."
+            )
 
     kv_cache_creator = KvCacheCreator(
         model_engine=model_engine,
@@ -1930,6 +1965,8 @@ def _create_py_executor(
         gen_preemption_headroom=getattr(model_engine, "gen_preemption_headroom",
                                         0),
         skip_est=skip_est,
+        profile_sparse_decode=profile_sparse_decode,
+        enable_cuda_graph=llm_args.cuda_graph_config is not None,
         is_disagg=is_disagg,
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
@@ -2154,10 +2191,28 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
-    torch_mem_fraction = _adjust_torch_mem_fraction(
-        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
-    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
-        py_executor.register_torch_mem_fraction(torch_mem_fraction)
+    from .py_executor import _TORCH_MEM_FRACTION_LOCK
+    with _TORCH_MEM_FRACTION_LOCK:
+        torch_mem_fraction = _adjust_torch_mem_fraction(
+            runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+        if torch_mem_fraction is not None and isinstance(
+                py_executor, PyExecutor):
+            py_executor.register_torch_mem_fraction(torch_mem_fraction)
+
+    # Attach the per-executor OOM borrower after startup/warmup and before
+    # _start_worker() launches the serving worker thread so the worker sees the
+    # borrower without a cross-thread publication race.
+    kv_mgr = getattr(py_executor, "kv_cache_manager", None)
+    if (isinstance(py_executor, PyExecutor)
+            and isinstance(kv_mgr, KVCacheManagerV2)
+            and kv_mgr.can_borrow_gpu_memory_for_oom()):
+        py_executor._last_kv_pool_generation = kv_mgr.pool_generation
+        py_executor._oom_kv_borrower = OomKvCacheBorrower(
+            kv_mgr,
+            device=torch.cuda.current_device()
+            if torch.cuda.is_available() else None,
+            on_memory_freed=py_executor.raise_torch_mem_fraction_by_bytes,
+        )
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
@@ -2187,6 +2242,7 @@ def _create_py_executor(
         if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
         if isinstance(py_executor, PyExecutor):
+            py_executor._oom_kv_borrower = None
             py_executor._release_torch_mem_fraction()
         raise
 

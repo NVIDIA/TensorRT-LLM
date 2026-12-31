@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -142,7 +142,9 @@ __global__ void prepareAttentionMask(AttentionMaskParams<MaskDataType> params)
             }
             if constexpr (MaskType == AttentionMaskType::CAUSAL)
             {
-                valid = row < qSeqLen && col < kvSeqLen && col <= row;
+                // Unfused prefill receives a causal mask even for sliding-window layers.
+                valid = row < qSeqLen && col < kvSeqLen && col <= row
+                    && (params.slidingWindowSize <= 0 || col > row - params.slidingWindowSize);
             }
             else if constexpr (MaskType == AttentionMaskType::SLIDING_WINDOW_CAUSAL)
             {

@@ -299,6 +299,7 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
         runtime_lora_config=RuntimeLoRAConfig(path="/tmp/lora.safetensors"),
     )
     config = DiffusionPipelineConfig(runtime_lora=args.runtime_lora_config)
+    config.torch_compile.enable = True
 
     monkeypatch.setattr(PipelineLoader, "_resolve_checkpoint_dir", lambda self, path: path)
     monkeypatch.setattr(PipelineLoader, "_resolve_pipeline_config", lambda self, path: {})
@@ -323,8 +324,8 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
     preparation = events.index("prepare_gemm_allreduce")
     assert events.index("post_load_weights") < preparation < events.index("offload")
     assert events.index("runtime_lora") < preparation
-    if "compile" in events:
-        assert preparation < events.index("compile")
+    assert events.count("compile") == 1
+    assert preparation < events.index("compile")
     assert events.count("runtime_lora") == 1
     if step_quant:
         assert events.index("load_weights") < events.index("runtime_lora")

@@ -28,13 +28,13 @@ from typing import Any, Callable, Optional
 
 import torch
 
-from ..._device_copy import DeviceCopyBuffer
 from ..._utils import current_cuda_stream, prefer_pinned
 from ...bindings.executor import FinishReason
 from ...logger import logger
 from ...sampling_params import LogprobMode, SamplingParams
 from ..kernels.spec_step_copies import op as spec_step_copies
 from ..modules.multi_stream_utils import _record_stream
+from ..pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from ..pyexecutor.llm_request import LlmRequest, LlmRequestState, get_effective_draft_token_length
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..pyexecutor.runtime_hooks import SpecStepFold
@@ -788,6 +788,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             self._store_scatter = spec_step_copies.SlotScatter()
             self._slot_table_buffer = DeviceCopyBuffer(
                 torch.zeros((seq_slots,), dtype=torch.int32, device="cuda"),
+                site=CopySite.SPEC_SLOT_TABLE,
                 pin_memory=prefer_pinned(),
             )
         # Recorded after the last step's host snapshot of the stores, which reads
