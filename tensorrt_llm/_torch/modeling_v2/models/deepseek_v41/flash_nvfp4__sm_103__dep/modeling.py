@@ -236,6 +236,8 @@ _MAX_REQS = 4096
 # Rows per rank the engram attention-DP exchange's peer buffers hold (the engine's `max_num_tokens`, up to this; an
 # engine with a larger `max_num_tokens` takes the all-gather path, decided once at load: `_engram_exchange_setup`).
 _ENGRAM_EXCHANGE_MAX_ROWS = 2048
+# Maximum per-rank rows for side-stream Engram precompute under multi-stream forwards.
+_ENGRAM_PRECOMPUTE_MAX_ROWS = _ENGRAM_EXCHANGE_MAX_ROWS
 # query rows of an eager generation step on the paged path (the fused indexer has no row cap; a CUDA-graph step takes
 # it at any width)
 _PAGED_MAX_ROWS = 4096
@@ -353,11 +355,22 @@ class _Engram(nn.Module):
         return full
 
     def precompute(self, ids: torch.Tensor, all_rank_num_tokens, stream: torch.cuda.Stream):
-        """The engine's attention-DP `DeepseekV41Engram.precompute`, launched at the start of the forward: the hash rows
-        of the exchange group gathered on the forward's stream (it orders the model's collectives), this rank's heads of
-        them looked up on `stream` with half the SMs (`background`), beside the first layers. -> `(rows, counts, event)`
-        for `forward(pre=...)`, or None when the group has no tokens. Head-sharded tables only."""
+        """Launch the head-sharded Engram lookup on `stream` at the start of a multi-stream forward.
+
+        Gather exchange-group hash rows on the forward stream, then look up this rank's heads on
+        `stream` with `background=True`. Return `(rows, counts, event)` for `forward(pre=...)`, or
+        `None` when the group has no tokens, multi-stream is off, or any rank exceeds
+        `_ENGRAM_PRECOMPUTE_MAX_ROWS`.
+        """
         sizes = all_rank_num_tokens
+        # MV2-EXCEPTION(target): graph-captured vs eager is this step's input (`do_multi_stream()`).
+        # Eager and wide prefill steps run inline on the main stream to avoid cross-stream allocator limbo.
+        if (
+            not sizes
+            or not do_multi_stream()
+            or max((int(c) for c in sizes), default=0) > _ENGRAM_PRECOMPUTE_MAX_ROWS
+        ):
+            return None
         g0 = self.group_start
         counts = [int(c) for c in sizes[g0 : g0 + self.group_size]]
         if not sum(counts):
@@ -365,6 +378,8 @@ class _Engram(nn.Module):
         gathered = engine_allgather(ids, self.mapping, 0, sizes)
         group_ids = gathered.narrow(0, sum(sizes[:g0]), sum(counts))
         caller = torch.cuda.current_stream()
+        if stream is None or stream == caller:
+            return self.table(group_ids), counts, None
         stream.wait_stream(caller)
         group_ids.record_stream(stream)
         event = torch.cuda.Event()
@@ -387,7 +402,8 @@ class _Engram(nn.Module):
             # the lookup ran beside the first layers (`precompute`); here each member gets its tokens' rows of every
             # head shard, as the engine's `_local_token_embeddings`
             local, counts, event = pre
-            torch.cuda.current_stream().wait_event(event)
+            if event is not None:
+                torch.cuda.current_stream().wait_event(event)
             shards = engine_alltoallv_tokens(
                 local.reshape(local.shape[0], -1).contiguous(),
                 counts,
@@ -1285,23 +1301,29 @@ class ModelingV2Core(DecoderModel):
         return round_
 
     def _engram_precompute(self, engram_ids: torch.Tensor, attn_metadata):
-        """Without this forward's exchange round, under attention DP with head-sharded tables: every engram layer's
-        lookup launched at the start of the forward (`_Engram.precompute`), as the engine's `_precompute_engram` does
-        (its precompute start layer is 0 outside context overlap). -> {hash index: precompute} or None."""
+        """Launch head-sharded Engram lookups on the Engram stream for multi-stream forwards.
+
+        Return `{hash_index: precompute}` when attention DP runs without an exchange round,
+        `do_multi_stream()` is active, and every rank is within `_ENGRAM_PRECOMPUTE_MAX_ROWS`.
+        Return `None` otherwise so each Engram layer runs inline on the main stream.
+        """
         m = self.mapping
         engrams = [layer.engram for layer in self.layers if layer.engram is not None]
+        counts = attn_metadata.all_rank_num_tokens
+        # MV2-EXCEPTION(target): graph-captured vs eager is this step's input (`do_multi_stream()`).
+        # Eager and wide prefill steps run inline on the main stream to avoid cross-stream allocator limbo.
         if (
             not engrams
+            or not counts
+            or not do_multi_stream()
             or not (m.enable_attention_dp and m.tp_size > 1)
             or not all(e.table.shard_heads for e in engrams)
+            or max((int(c) for c in counts), default=0) > _ENGRAM_PRECOMPUTE_MAX_ROWS
         ):
             return None
         stream = self.aux_stream_dict[AuxStreamType.EngramPrecompute]
         return {
-            e.hash_index: e.precompute(
-                engram_ids[:, e.hash_index], attn_metadata.all_rank_num_tokens, stream
-            )
-            for e in engrams
+            e.hash_index: e.precompute(engram_ids[:, e.hash_index], counts, stream) for e in engrams
         }
 
     @property
