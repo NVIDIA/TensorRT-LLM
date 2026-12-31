@@ -31,9 +31,11 @@ Covers:
    windowed layer groups, Confidential Compute, CopyPlan interop, and finalizers.
 """
 
-import contextlib
+import copy
 import gc
 import threading
+import weakref
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -44,11 +46,13 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa import metadata as dsa_me
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
     CopySite,
     DSACopySite,
-    DSAtrtllmAttentionMetadata,
     _async_h2d_copy,
     _cuda_memcpy_2d_h2d_async,
     _DSAStagingRing,
     device_copy,
+)
+from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+    DSAtrtllmAttentionMetadata as _BaseDSAMetadata,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAMetadataParams
 from tensorrt_llm._torch.memory_buffer_utils import Buffers, get_memory_buffers
@@ -56,31 +60,29 @@ from tensorrt_llm._torch.memory_buffer_utils import Buffers, get_memory_buffers
 pytestmark = pytest.mark.cpu_only
 
 
+class DSAtrtllmAttentionMetadata(_BaseDSAMetadata):
+    """Test-local subclass isolating shadow and storage-writer registries."""
+
+    _GLOBAL_IX_BT_SHADOWS = {}
+    _STORAGE_WRITER_LOCK = threading.Lock()
+    _STORAGE_WRITER_REGISTRY = {}
+    _STORAGE_WRITER_FINALIZERS = {}
+    _PENDING_WRITER_OWNER_RETIREMENTS = deque()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_global_staging_state():
-    """Keep process-global shadow and storage-writer registries isolated per test."""
-    saved_shadows = dict(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS)
-    saved_writers = {
-        k: dict(v) for k, v in DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY.items()
-    }
-    saved_writer_fins = dict(DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS)
-    saved_pending_retirements = list(DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS)
-    DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS.clear()
-    DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY.clear()
-    DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS.clear()
-    DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS.clear()
+    """Keep shadow and storage-writer registries isolated without mutating base state."""
+    DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS = {}
+    DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY = {}
+    DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS = {}
+    DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS = deque()
     try:
         yield
     finally:
         for key in list(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS):
             DSAtrtllmAttentionMetadata._pop_global_ix_bt_shadow(key)
-        DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS.update(saved_shadows)
         DSAtrtllmAttentionMetadata._forget_writer_storages(None)
-        DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY.update(saved_writers)
-        DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS.update(saved_writer_fins)
-        DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS.extend(
-            saved_pending_retirements
-        )
 
 
 class _DummyIndexMapper:
@@ -160,6 +162,7 @@ class _DummyPool:
 
     _dsa_staging_rings: dict[tuple[int, torch.dtype, torch.dtype], _DSAStagingRing]
     _dsa_preserving_storages: set[tuple[int, int]]
+    _dsa_private_storages: set[tuple[int, int]]
 
 
 def _make_metadata(
@@ -984,6 +987,9 @@ def test_two_in_process_runners_isolated_pool_and_overlap_forces_named_writes():
     ):
         md_a = _make_via_create(cm_a, scratch_a)
         md_b = _make_via_create(cm_b, scratch_b)
+        # No forward_scratch_buffers with global cuda_graph_buffers also stays isolated.
+        md_no_scratch_a = _make_via_create(cm_a, None)
+        md_no_scratch_b = _make_via_create(cm_b, None)
 
     assert not hasattr(md_a, "host_block_table")
     assert md_a.block_table.data_ptr() != md_b.block_table.data_ptr()
@@ -991,21 +997,52 @@ def test_two_in_process_runners_isolated_pool_and_overlap_forces_named_writes():
         md_a.indexer_k_cache_block_offsets.data_ptr()
         != md_b.indexer_k_cache_block_offsets.data_ptr()
     )
+    assert md_no_scratch_a._dsa_table_pool is None
+    assert md_no_scratch_b._dsa_table_pool is None
+    assert md_no_scratch_a.block_table.data_ptr() != md_no_scratch_b.block_table.data_ptr()
+    assert (
+        md_no_scratch_a.indexer_k_cache_block_offsets.data_ptr()
+        != md_no_scratch_b.indexer_k_cache_block_offsets.data_ptr()
+    )
+    # Proven-private tables skip global writer registry and per-step CUDA Event allocations.
+    assert md_a._resolve_table_backing(
+        md_a.block_table, md_a.indexer_k_cache_block_offsets, for_incremental=True
+    )[4]
+    assert md_no_scratch_a._resolve_table_backing(
+        md_no_scratch_a.block_table,
+        md_no_scratch_a.indexer_k_cache_block_offsets,
+        for_incremental=True,
+    )[4]
 
     _set_batch(md_a, [1], [64], [1])
     _set_batch(md_b, [2], [64], [1])
-    md_a.prepare_for_indexer_k_cache()
-    md_b.prepare_for_indexer_k_cache()
-    md_a.prepare_for_indexer_k_cache()
+    _set_batch(md_no_scratch_a, [1], [64], [1])
+    _set_batch(md_no_scratch_b, [2], [64], [1])
+    with patch.object(
+        torch.cuda,
+        "Event",
+        side_effect=AssertionError("proven-private tables must not allocate writer Events"),
+    ):
+        md_a.prepare_for_indexer_k_cache()
+        md_b.prepare_for_indexer_k_cache()
+        md_a.prepare_for_indexer_k_cache()
+        md_no_scratch_a.prepare_for_indexer_k_cache()
+        md_no_scratch_b.prepare_for_indexer_k_cache()
+    assert DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY == {}
     assert md_a.block_table[0, :2].tolist() == [7, 9]
     assert md_a.indexer_k_cache_block_offsets[0, :2].tolist() == [14, 18]
     assert md_b.block_table[0, :2].tolist() == [42, 43]
     assert md_b.indexer_k_cache_block_offsets[0, :2].tolist() == [84, 86]
+    assert md_no_scratch_a.block_table[0, :2].tolist() == [7, 9]
+    assert md_no_scratch_b.block_table[0, :2].tolist() == [42, 43]
 
-    # Releasing scratch_a retires runner A's pool, shadow, and staging ring.
-    scratch_a.clear_all()
-    assert len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS) == 1
-    scratch_b.clear_all()
+    # Releasing pools or calling forget_copy_records while _STORAGE_WRITER_LOCK is held is lock-free.
+    with DSAtrtllmAttentionMetadata._STORAGE_WRITER_LOCK:
+        md_no_scratch_a.forget_copy_records()
+        md_no_scratch_b.forget_copy_records()
+        scratch_a.clear_all()
+        assert len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS) == 1
+        scratch_b.clear_all()
     assert DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS == {}
 
     # Part B: Deliberate storage overlap (A -> B -> A) forces BOTH named writes on fallback
@@ -1049,57 +1086,111 @@ def test_two_in_process_runners_isolated_pool_and_overlap_forces_named_writes():
     assert shared_bt[0, :2].tolist() == [7, 9]
     assert shared_ix[0, :2].tolist() == [14, 18]
 
-    # Part C: Draft snapshot preserves DRAFT_INDEXER_BLOCK_OFFSETS + pre-clamp barrier + DSA_BLOCK_TABLE.
-    draft_md = _make_metadata(cm_a, _DummyPool(), max_num_sequences=4, max_cols=8)
+    # Part C: Draft snapshot uses DRAFT_INDEXER_BLOCK_OFFSETS + pre-clamp barrier, keeps
+    # draft block_table eager (site=None), and never touches target CopySite.DSA_BLOCK_TABLE state.
+    shared_draft_pool = _DummyPool()
+    target_md = _make_metadata(cm_a, shared_draft_pool, max_num_sequences=4, max_cols=8)
+    _set_batch(target_md, [1], [64], [1])
+    draft_md = _make_metadata(cm_a, shared_draft_pool, max_num_sequences=4, max_cols=8)
     draft_md._snapshot_draft_host_copies = True
     _set_batch(draft_md, [1], [64], [1])
-    draft_copier = _DeferredCpuCopier({DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS})
-    with device_copy.active(draft_copier):
-        draft_copier.begin()
+    both_sites_copier = _DeferredCpuCopier(
+        {
+            DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS,
+            CopySite.DSA_BLOCK_TABLE,
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+        }
+    )
+    with (
+        device_copy.active(both_sites_copier),
+        patch.object(dsa_metadata, "prefer_pinned", return_value=False),
+    ):
+        both_sites_copier.begin()
+        target_md.prepare_for_indexer_k_cache()
+        both_sites_copier.flush()
+        target_state = target_md._get_copy_state(create=False)
+        assert target_state is not None
+        assert target_state.copies.has_valid_record(target_md.block_table, CopySite.DSA_BLOCK_TABLE)
+
+        both_sites_copier.issued_sites.clear()
+        both_sites_copier.events.clear()
+        both_sites_copier.begin()
         draft_md.prepare_for_indexer_k_cache()
-        draft_copier.flush()
-    assert draft_copier.issued_sites == [
-        DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS,
-        CopySite.DSA_BLOCK_TABLE,
-    ]
-    assert "barrier" in draft_copier.events
+        # Draft block_table landed eagerly before flush() without merging into CopySite.DSA_BLOCK_TABLE.
+        assert draft_md.block_table[0, :2].tolist() == [7, 9]
+        both_sites_copier.flush()
+    assert both_sites_copier.issued_sites == [DSACopySite.DRAFT_INDEXER_BLOCK_OFFSETS]
+    assert "barrier" in both_sites_copier.events
+    assert target_state.copies.has_valid_record(target_md.block_table, CopySite.DSA_BLOCK_TABLE)
     assert draft_md.block_table[0, :2].tolist() == [7, 9]
     assert draft_md.indexer_k_cache_block_offsets[0, :2].tolist() == [14, 18]
 
 
 def test_inference_mode_both_orders_on_staging_ring_and_shadow_growth():
-    # Order 1: allocate under torch.inference_mode(), then mutate & grow shadow outside it.
-    cm = _DummyCacheManager(max_requests=128, max_cols=8, tokens_per_block=64, page_scale=2)
+    # Order 1: allocate 2 pages in a 1-slot ring + shadow inside torch.inference_mode(),
+    # keep incremental active (no fallback invalidation), then append 1 page outside it
+    # on the EXACT same slot and shadow tensors.
+    cm = _DummyCacheManager(max_requests=16, max_cols=8, tokens_per_block=64, page_scale=2)
     pool = _DummyPool()
-    md = _make_metadata(cm, pool, max_num_sequences=80, max_cols=8)
+    md = _make_metadata(cm, pool, max_num_sequences=4, max_cols=8)
     cm.set_request_blocks(1, 0, [3, 4])
     _set_batch(md, [1], [64], [1])
 
-    with torch.inference_mode():
-        md.prepare_for_indexer_k_cache()
-        # Also test fallback staging ring allocation inside inference_mode().
-        md._use_incremental_ix_bt_shadow = False
-        md.prepare_for_indexer_k_cache()
-        md._use_incremental_ix_bt_shadow = True
+    with patch.object(DSAtrtllmAttentionMetadata, "_RING_SLOTS", 1):
+        with torch.inference_mode():
+            md.prepare_for_indexer_k_cache()
 
-    # Outside inference_mode() without clearing caches: grow batch > initial 64-row cap.
-    rids = list(range(1, 75))
-    for i, rid in enumerate(rids):
-        cm.set_request_blocks(rid, i, [5, 6])
-    _set_batch(md, rids, [64] * len(rids), [1] * len(rids))
-    md.prepare_for_indexer_k_cache()
-    assert md.block_table[73, :2].tolist() == [5, 6]
+        ring = pool._dsa_staging_rings[next(iter(pool._dsa_staging_rings))]
+        assert len(ring.slots) == 1
+        slot0 = ring.slots[0]
+        assert slot0.bt is not None and not slot0.bt.is_inference()
+        assert slot0.ix is not None and not slot0.ix.is_inference()
+        shadow = next(iter(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS.values()))
+        assert not shadow["bt_t"].is_inference()
+        assert not shadow["ix_t"].is_inference()
+        bt_ptr_before = slot0.bt.data_ptr()
+        ix_ptr_before = slot0.ix.data_ptr()
+        sh_bt_ptr_before = shadow["bt_t"].data_ptr()
+        sh_ix_ptr_before = shadow["ix_t"].data_ptr()
 
-    # Order 2: allocate outside inference_mode(), then run inside torch.inference_mode().
+        # Outside inference_mode(): append 1 page reusing the exact slot0 & shadow tensors in place.
+        cm.set_request_blocks(1, 0, [3, 4, 9])
+        _set_batch(md, [1], [128], [1])
+        md.prepare_for_indexer_k_cache()
+        assert slot0.bt.data_ptr() == bt_ptr_before
+        assert slot0.ix.data_ptr() == ix_ptr_before
+        assert shadow["bt_t"].data_ptr() == sh_bt_ptr_before
+        assert shadow["ix_t"].data_ptr() == sh_ix_ptr_before
+        assert md.block_table[0, :3].tolist() == [3, 4, 9]
+        assert md.indexer_k_cache_block_offsets[0, :3].tolist() == [6, 8, 18]
+
+        # Separate fallback ring check: allocate fallback slot inside inference_mode(), reuse outside.
+        fb_pool = _DummyPool()
+        md_fb = _make_metadata(cm, fb_pool, max_num_sequences=4, max_cols=8)
+        md_fb._use_incremental_ix_bt_shadow = False
+        _set_batch(md_fb, [1], [64], [1])
+        with torch.inference_mode():
+            md_fb.prepare_for_indexer_k_cache()
+        fb_ring = fb_pool._dsa_staging_rings[next(iter(fb_pool._dsa_staging_rings))]
+        fb_slot0 = fb_ring.slots[0]
+        assert fb_slot0.bt is not None and not fb_slot0.bt.is_inference()
+        fb_bt_ptr = fb_slot0.bt.data_ptr()
+        cm.set_request_blocks(1, 0, [11, 12])
+        md_fb.prepare_for_indexer_k_cache()
+        assert fb_slot0.bt.data_ptr() == fb_bt_ptr
+        assert md_fb.block_table[0, :2].tolist() == [11, 12]
+
+    # Order 2 (reverse-order control): allocate outside inference_mode(), then run inside it.
     pool2 = _DummyPool()
     md2 = _make_metadata(cm, pool2, max_num_sequences=4, max_cols=8)
     _set_batch(md2, [1], [64], [1])
     md2.prepare_for_indexer_k_cache()
-    cm.set_request_blocks(1, 0, [5, 6, 9])
+    cm.set_request_blocks(1, 0, [11, 12, 15])
     _set_batch(md2, [1], [128], [1])
     with torch.inference_mode():
         md2.prepare_for_indexer_k_cache()
-    assert md2.block_table[0, :3].tolist() == [5, 6, 9]
+    assert md2.block_table[0, :3].tolist() == [11, 12, 15]
+    assert md2.indexer_k_cache_block_offsets[0, :3].tolist() == [22, 24, 30]
 
 
 def test_memset_discard_vs_preserving_restore_merged_and_unmerged():
@@ -1177,28 +1268,78 @@ def test_memset_discard_vs_preserving_restore_merged_and_unmerged():
     assert md_p.indexer_k_cache_block_offsets.data_ptr() == ix_ptr
     assert issued_p == []
 
-    # Also verify _preserve_dsa_table_contents() promotes MEMSET scope via preserve_contents().
-    entered_preserve = []
-
-    @contextlib.contextmanager
-    def _fake_preserve():
-        entered_preserve.append(True)
-        yield
-
+    # (4) Active sleep pools keep create_buffers_for_indexer() out of byte-preserving mode
+    # without mutating virtual_memory's global scope stack.
+    md_sleep = object.__new__(DSAtrtllmAttentionMetadata)
+    md_sleep.kv_cache_manager = cm
+    md_sleep.draft_kv_cache_manager = None
+    md_sleep.cuda_graph_buffers = None
+    md_sleep.forward_scratch_buffers = None
+    md_sleep.max_num_sequences = 4
+    md_sleep.max_num_tokens = 4
+    md_sleep.max_draft_tokens = 0
+    md_sleep.num_sms = 1
+    md_sleep.num_sparse_topk = 4
+    md_sleep.enable_helix = False
+    md_sleep.enable_context_mla_with_cached_kv = False
+    md_sleep.use_fp8_ds_mla = False
+    md_sleep.beam_width = 1
+    md_sleep._num_contexts = 0
+    md_sleep._num_generations = 0
+    md_sleep.request_ids = []
+    md_sleep._seq_lens = torch.empty(0, dtype=torch.int32)
+    md_sleep._seq_lens_kv = md_sleep._seq_lens
+    md_sleep.kv_cache_params = SimpleNamespace(num_cached_tokens_per_seq=[], num_extra_kv_tokens=0)
+    md_sleep.sparse_metadata_params = DSAMetadataParams(
+        indexer_max_chunk_size=128,
+        max_sparse_topk=4,
+        index_head_dim=64,
+        enable_indexer_skip=False,
+        enable_heuristic_topk=False,
+        use_cute_dsl_topk=False,
+        use_cute_dsl_paged_mqa_logits=False,
+        q_split_threshold=0,
+    )
+    md_sleep.enable_indexer_skip = False
+    md_sleep.needs_gvr_prior = False
+    md_sleep.use_expanded_buffers_for_mtp = False
+    md_sleep.max_num_requests = 4
+    md_sleep._snapshot_draft_host_copies = False
+    md_sleep._pool_cache_valid = False
+    md_sleep._group_remap_batched = {}
+    md_sleep._skipped_topk_groups = {}
+    md_sleep.nvfp4_mla_context_fp8_scratch = None
+    md_sleep.get_empty = (
+        lambda pool, shape, cache_name=None, dtype=torch.int32, capture_graph=False: (
+            torch.zeros(shape, dtype=dtype)
+        )
+    )
+    md_sleep._create_kv_lens_2d_buffer = lambda capture_graph=False: None
+    md_sleep._create_radix_aux_buffers = lambda capture_graph=False: None
+    md_sleep.create_expanded_buffers = lambda capture_graph=False: None
     fake_vm = SimpleNamespace(
         RestoreMode=SimpleNamespace(NONE=0, MEMSET=1, CPU=2),
         _pool_stack=[(None, SimpleNamespace(mode=1), "executor_extra")],
-        preserve_contents=_fake_preserve,
+        preserve_contents=lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("must not enter virtual_memory.preserve_contents during allocation")
+        ),
     )
     import tensorrt_llm._torch as _tllm_torch
 
     with (
         patch.dict("sys.modules", {"tensorrt_llm._torch.virtual_memory": fake_vm}),
         patch.object(_tllm_torch, "virtual_memory", fake_vm, create=True),
+        patch.object(dsa_metadata, "prefer_pinned", return_value=False),
     ):
-        with dsa_metadata._preserve_dsa_table_contents():
-            pass
-    assert entered_preserve == [True]
+        md_sleep.create_buffers_for_indexer(capture_graph=False)
+        assert getattr(md_sleep, "_dsa_preserving_storages", None) is None
+        _set_batch(md_sleep, [1], [64], [1])
+        md_sleep.prepare_for_indexer_k_cache()
+        md_sleep.block_table.zero_()
+        md_sleep.indexer_k_cache_block_offsets.zero_()
+        md_sleep.prepare_for_indexer_k_cache()
+    assert md_sleep.block_table[0, :2].tolist() == [7, 9]
+    assert md_sleep.indexer_k_cache_block_offsets[0, :2].tolist() == [14, 18]
 
 
 def test_upload_and_cleanup_failure_recovery_windowed_cc_and_finalizers():
@@ -1535,6 +1676,7 @@ def test_cross_stream_writer_ordering_lockfree_gc_and_pinned_source_lifetimes():
     ):
         draft_md.prepare_for_indexer_k_cache()
     assert h2d_calls and h2d_calls[-1].get("use_runtime_2d") is False
+    assert h2d_calls[-1].get("site") is None
     assert draft_md.block_table[0, :2].tolist() == [5, 6]
     assert draft_md.block_table[1, :2].tolist() == [7, 8]
 
@@ -1593,3 +1735,91 @@ def test_cross_stream_writer_ordering_lockfree_gc_and_pinned_source_lifetimes():
         prod_pool._dsa_preserving_storages = {bt_key, ix_key}
         assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=True)[2] is True
         assert prod_md._resolve_table_backing(bt_t, ix_t, for_incremental=False)[2] is True
+
+
+def test_shallow_clone_isolation_weakref_mirror_bounded_tail_and_exact_cap():
+    cm = _DummyCacheManager(max_requests=32, max_cols=8, tokens_per_block=64, page_scale=2)
+    cm.set_request_blocks(1, 0, [5, 6])
+    cm.set_request_blocks(2, 1, [7, 8])
+
+    # (1) Exact shadow cap matches dev_rows (no 64-row minimum floor for small graphs).
+    pool_small = _DummyPool()
+    md_small = _make_metadata(cm, pool_small, max_num_sequences=4, max_cols=8)
+    _set_batch(md_small, [1], [64], [1])
+    md_small.prepare_for_indexer_k_cache()
+    sh_small = next(iter(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS.values()))
+    assert sh_small["cap"] == 4
+    assert isinstance(sh_small["last_host_ix_ref"], weakref.ref)
+
+    # (2) Weakref host mirror identity detects replaced host_indexer_k_cache_block_offsets
+    # without another device upload even if the old tensor is collected first.
+    old_host_ix = md_small.host_indexer_k_cache_block_offsets
+    md_small.host_indexer_k_cache_block_offsets = torch.zeros_like(old_host_ix)
+    del old_host_ix
+    gc.collect()
+    assert sh_small["last_host_ix_ref"]() is None
+    issued: list[object] = []
+    real_copy = device_copy.copy
+
+    def _spy(site, dst, src, **kwargs):
+        if not kwargs.get("unchanged", False):
+            issued.append(site)
+        return real_copy(site, dst, src, **kwargs)
+
+    with patch.object(device_copy, "copy", side_effect=_spy):
+        md_small.prepare_for_indexer_k_cache()
+    assert issued == []
+    assert md_small.host_indexer_k_cache_block_offsets[0, :2].tolist() == [10, 12]
+
+    # (3) Shallow clone (create_cuda_graph_metadata pattern) isolates local DSA state from parent.
+    parent = _make_metadata(cm, None, max_num_sequences=4, max_cols=8)
+    _set_batch(parent, [1], [64], [1])
+    parent.prepare_for_indexer_k_cache()
+    parent_state = parent._get_copy_state(create=True)
+    parent_rings = parent._dsa_staging_rings
+    assert parent_state is not None and parent_rings
+
+    clone = copy.copy(parent)
+    clone.forget_copy_records()
+    assert parent._get_copy_state(create=False) is parent_state
+    assert parent._dsa_staging_rings is parent_rings and len(parent_rings) == 1
+
+    clone.block_table = torch.full((4, 8), -1, dtype=torch.int32)
+    clone.indexer_k_cache_block_offsets = torch.zeros((4, 8), dtype=torch.int32)
+    clone.host_indexer_k_cache_block_offsets = torch.zeros((4, 8), dtype=torch.int32)
+    _set_batch(clone, [2], [64], [1])
+    clone.prepare_for_indexer_k_cache()
+    assert clone._dsa_staging_rings is not parent_rings
+    assert clone.block_table[0, :2].tolist() == [7, 8]
+    assert parent.block_table[0, :2].tolist() == [5, 6]
+
+    # (4) Bounded host tail clear skips untouched inactive rows on graph-key switches,
+    # while fallback marks local extent unknown so the next incremental call clears full tail.
+    pool_big = _DummyPool()
+    md_big = _make_metadata(cm, pool_big, max_num_sequences=32, max_cols=8)
+    md_other = _make_metadata(
+        cm,
+        pool_big,
+        max_num_sequences=32,
+        max_cols=8,
+        block_table=md_big.block_table,
+        indexer_offsets=md_big.indexer_k_cache_block_offsets,
+    )
+    _set_batch(md_big, [1, 2], [64, 64], [1, 1])
+    _set_batch(md_other, [1, 2], [64, 64], [1, 1])
+    md_big.prepare_for_indexer_k_cache()
+    assert md_big._dsa_host_ix_populated_rows == 2
+
+    # Switch to md_other and back to md_big: sentinel in never-populated row 10 stays untouched.
+    md_big.host_indexer_k_cache_block_offsets[10, 0] = 777
+    md_other.prepare_for_indexer_k_cache()
+    md_big.prepare_for_indexer_k_cache()
+    assert int(md_big.host_indexer_k_cache_block_offsets[10, 0].item()) == 777
+    assert md_big.host_indexer_k_cache_block_offsets[0, :2].tolist() == [10, 12]
+
+    # Fallback marks extent unknown, so the next incremental call clears the full inactive tail.
+    md_big._update_indexer_k_cache_block_offsets()
+    assert md_big._dsa_host_ix_populated_rows is None
+    md_big.prepare_for_indexer_k_cache()
+    assert int(md_big.host_indexer_k_cache_block_offsets[10, 0].item()) == 0
+    assert md_big._dsa_host_ix_populated_rows == 2
