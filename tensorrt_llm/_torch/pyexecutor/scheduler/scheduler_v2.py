@@ -4652,6 +4652,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req.py_request_id not in failed_ids
                 and req.py_request_id not in preempted_ids
                 and req.request_id not in inflight_request_ids
+                and not is_context_request_waiting_for_kv_onboard(req)
             ):
                 candidates.append(req)
                 failed_ids.add(req.py_request_id)
@@ -4701,7 +4702,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx = [
             r
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.request_id not in inflight_request_ids
+            and not is_context_request_waiting_for_kv_onboard(r)
         ]
         gen_init = [
             r

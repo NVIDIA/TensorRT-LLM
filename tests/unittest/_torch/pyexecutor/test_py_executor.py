@@ -4071,8 +4071,9 @@ class TestIdleDisaggLoopPacing:
         executor.async_transfer_manager.has_any_inflight_requests.return_value = ctx_inflight
         executor.active_requests = [self._make_request(**request_kwargs)]
 
-        executor.disagg.pace_idle()
+        slept = executor.disagg.pace_idle()
 
+        assert slept is expect_sleep
         assert sleep.called is expect_sleep
 
 
@@ -5839,7 +5840,10 @@ def test_encoder_decoder_disagg_wait_and_transfer_states_are_not_schedulable(sta
 def test_context_request_onboarding_from_disk_is_not_schedulable():
     """Verify that a request waiting for disk reads leaves the rank unschedulable."""
     for with_transceiver, scheduler_aware in ((True, True), (False, True), (True, False)):
-        stub = _make_adp_executor(enable_scheduler_aware_adp_dummy=scheduler_aware)
+        stub = _make_adp_executor(
+            enable_scheduler_aware_adp_dummy=scheduler_aware,
+            enable_non_overlap_adp_forward_intent=False,
+        )
         if not with_transceiver:
             stub.kv_cache_transceiver = None
         request = _make_adp_request(LlmRequestState.CONTEXT_INIT)
@@ -5847,6 +5851,7 @@ def test_context_request_onboarding_from_disk_is_not_schedulable():
         stub.active_requests = [request]
         stub.expected_num_active_requests = 2
 
+        assert stub._count_schedulable_active_requests() == 0
         _run_pad(stub)
 
         assert len(_recorded_dummy_calls(stub)) == 1

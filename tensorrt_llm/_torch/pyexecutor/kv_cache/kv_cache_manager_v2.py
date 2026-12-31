@@ -16250,10 +16250,10 @@ class KVCacheManagerV2(BaseResourceManager):
         env_gib = os.environ.get("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB")
         if env_gib is not None and env_gib.strip() != "":
             try:
-                val = float(env_gib)
-                if val >= 0.0:
-                    return int(val * (1 << 30))
-            except ValueError:
+                bytes_val = float(env_gib) * (1 << 30)
+                if math.isfinite(bytes_val) and bytes_val >= 0.0:
+                    return int(bytes_val)
+            except (ValueError, OverflowError):
                 pass
         host_quota = self._resolve_host_cache_quota()
         if host_quota <= 0:
@@ -16535,6 +16535,10 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> tuple[list[LlmRequest], list[LlmRequest]]:
         """Keep completed onboards at host MRU and re-onboard pages evicted to disk.
 
+        Re-onboards stay within ``disk_prefetch_num_reqs`` and
+        ``context_onboard_byte_budget``. Entries evicted to disk while at capacity
+        close their stale ready hold and return to the pending queue.
+
         Returns ``(re_onboarded, out_of_pages)`` lists for entries that re-entered
         async onboarding or could not fit back into host memory.
         """
@@ -16544,6 +16548,8 @@ class KVCacheManagerV2(BaseResourceManager):
         re_onboarded: list[LlmRequest] = []
         oom_requests: list[LlmRequest] = []
         kv_cache_map = getattr(self, "kv_cache_map", None)
+        limit = getattr(self, "disk_prefetch_num_reqs", 0)
+        byte_budget = self.context_onboard_byte_budget
         for request_id, onboard in list(ready.items()):
             if request_id not in active_request_ids or (
                 kv_cache_map is not None and request_id in kv_cache_map
@@ -16552,6 +16558,24 @@ class KVCacheManagerV2(BaseResourceManager):
                 onboard.kv_cache.close()
                 continue
             if skip_request_ids is not None and request_id in skip_request_ids:
+                continue
+            at_concurrency_cap = limit > 0 and len(self._context_onboards) >= limit
+            est_bytes = onboard.estimated_bytes or self._estimate_onboard_bytes(
+                onboard.request, onboard.kv_cache
+            )
+            other_held_bytes = self.inflight_and_ready_onboard_bytes - onboard.estimated_bytes
+            over_byte_budget = (
+                byte_budget > 0
+                and other_held_bytes > 0
+                and (other_held_bytes + est_bytes) > byte_budget
+            )
+            if at_concurrency_cap or over_byte_budget:
+                if self.has_disk_resident_prefix(onboard.request):
+                    ready.pop(request_id, None)
+                    onboard.kv_cache.close()
+                    onboard.request.py_kv_onboard_pending = True
+                    if not at_concurrency_cap and over_byte_budget:
+                        oom_requests.append(onboard.request)
                 continue
             try:
                 ok = onboard.kv_cache.prefetch(CACHE_LEVEL1)
@@ -16623,13 +16647,15 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             return False
         req_id = req.py_request_id
-        if self.is_context_onboard_bypassed(req_id) or self.is_context_onboard_ready(req_id):
+        if self.is_context_onboard_bypassed(req_id):
             return False
         if req_id in self._context_onboards:
             req.py_kv_onboard_pending = True
             return True
         if not self.has_disk_resident_prefix(req):
             return False
+        if self.is_context_onboard_ready(req_id):
+            self.release_ready_context_onboard(req_id)
         if len(
             self._context_onboards
         ) < self.disk_prefetch_num_reqs and self.can_fit_context_onboard_bytes(req):

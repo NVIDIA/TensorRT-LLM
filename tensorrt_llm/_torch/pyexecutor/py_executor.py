@@ -8152,7 +8152,11 @@ class PyExecutor:
                 continue
 
             if req.py_kv_onboard_pending:
-                if budget <= 0 or not _can_start_within_byte_budget(req):
+                fits_bytes = _can_start_within_byte_budget(req)
+                if budget <= 0 or not fits_bytes:
+                    if byte_budget > 0 and (not fits_bytes
+                                            or _over_onboard_byte_budget()):
+                        deferred_oom_reqs.append(req)
                     continue
                 status = PyExecutor._try_start_context_onboard(
                     kv_cache_manager, req)
@@ -8203,7 +8207,8 @@ class PyExecutor:
                 req.py_kv_onboard_pending = False
                 host_verified_at[req_id] = now
                 continue
-            if budget > 0 and _can_start_within_byte_budget(req):
+            fits_bytes = _can_start_within_byte_budget(req)
+            if budget > 0 and fits_bytes:
                 status = PyExecutor._try_start_context_onboard(
                     kv_cache_manager, req)
                 if status == ContextOnboardStatus.STARTED:
@@ -8221,6 +8226,9 @@ class PyExecutor:
                     deferred_oom_reqs.append(req)
             else:
                 req.py_kv_onboard_pending = True
+                if byte_budget > 0 and (not fits_bytes
+                                        or _over_onboard_byte_budget()):
+                    deferred_oom_reqs.append(req)
 
         if deferred_oom_reqs:
             PyExecutor._maybe_release_oom_context_onboard(

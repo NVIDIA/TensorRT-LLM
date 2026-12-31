@@ -148,7 +148,6 @@ def _manager(
     manager._reserves_completion = False
     manager._reserves_disagg_completion = False
     manager._keep_growth_block = False
-    manager.num_locality_domains = 1
     manager._prefix_windows = None
     manager._defer_decode_resize_flag = False
     manager._logical_cap = {}
@@ -944,6 +943,7 @@ def test_path1a_jit_scheduler_guard_catches_immediate_eviction_before_resume():
         lora_task_id=None,
         cache_salt=None,
         context_remaining_length=128,
+        context_current_position=0,
         state=LlmRequestState.CONTEXT_INIT,
         state_value=LlmRequestState.CONTEXT_INIT.value,
         is_generation_in_progress_state=False,
@@ -966,6 +966,12 @@ def test_path1a_jit_scheduler_guard_catches_immediate_eviction_before_resume():
     )
     scheduler._stalled_schedules = 0
     scheduler._async_transfer_manager = None
+    scheduler._gen_paused_ids = set()
+    scheduler.has_cp_helix = False
+    scheduler._disagg_gen_init_state_value = LlmRequestState.DISAGG_GENERATION_INIT.value
+    scheduler._retiring_gen_receives_probe = lambda: 0
+    scheduler._has_pending_connector_load = lambda _r: False
+    scheduler._failed_requests = []
 
     budget = BudgetTracker(max_num_requests=8, max_num_tokens=4096)
     action, tokens, chunking = scheduler._try_schedule_context(req, budget, lambda _r: False)
@@ -979,6 +985,56 @@ def test_path1a_jit_scheduler_guard_catches_immediate_eviction_before_resume():
     # Deferring via the JIT guard does not trip _detect_deadlock on the same pass.
     scheduler._detect_deadlock([req], set(), [req], set(), made_progress=False)
     assert scheduler._stalled_schedules == 0
+
+    # Victim selection excludes onboarding requests even when they are newer than a stalled request.
+    stalled_req = _context_request(
+        20,
+        lora_task_id=None,
+        cache_salt=None,
+        context_remaining_length=128,
+        context_current_position=0,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_generation_in_progress_state=False,
+        is_generation_to_complete_state=False,
+    )
+    stalled_req.request_id = 20
+    scheduler._stalled_schedules = KVCacheV2Scheduler._DEADLOCK_STALL_ITERS - 1
+    scheduler._detect_deadlock(
+        [stalled_req, req],
+        set(),
+        [stalled_req, req],
+        set(),
+        made_progress=False,
+    )
+    assert scheduler._failed_requests == [stalled_req]
+
+
+def test_jit_guard_defers_ready_onboard_evicted_back_to_disk():
+    """Verify the JIT guard checks residency for ready onboards before admission."""
+    ready_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    re_onboard_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    manager = _manager(ready_cache, re_onboard_cache, prefetch_limit=1)
+    req = _context_request(22, lora_task_id=None, cache_salt=None)
+
+    assert manager.start_context_onboard(req)
+    assert manager.poll_context_onboards() == [req]
+    assert manager.is_context_onboard_ready(22)
+    assert not ready_cache.closed
+
+    # Host-resident ready prefix proceeds without deferral and keeps its hold.
+    manager.impl.has_disk_resident_prefix.return_value = False
+    assert manager.should_defer_context_for_disk_onboard(req) is False
+    assert manager.is_context_onboard_ready(22)
+    assert not ready_cache.closed
+
+    # If host pages move back to disk before admission, the guard releases the stale hold and defers.
+    manager.impl.has_disk_resident_prefix.return_value = True
+    assert manager.should_defer_context_for_disk_onboard(req) is True
+    assert ready_cache.closed
+    assert not manager.is_context_onboard_ready(22)
+    assert manager.is_context_onboard_inflight(22)
+    assert req.py_kv_onboard_pending is True
 
 
 def test_path1b_ready_onboard_stays_pinned_refreshes_mru_and_closes_on_prepare_or_cancel():
@@ -1076,6 +1132,63 @@ def test_path1b_ready_onboard_re_evicted_back_to_disk_reenters_async_onboard():
     assert not req.py_kv_onboard_pending
     assert manager.num_context_onboards == 0
     assert manager.num_ready_context_onboards == 1
+
+
+def test_refresh_ready_onboards_respects_concurrency_and_byte_limits(monkeypatch):
+    """Verify ready-cache refresh does not exceed concurrency or byte limits."""
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_RESERVE_SHARE", raising=False)
+
+    # Concurrency limit=1 with two evicted ready caches restarts only one.
+    c1 = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.PENDING])
+    c2 = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.PENDING])
+    manager = _manager(c1, c2, prefetch_limit=1)
+    manager.impl.has_disk_resident_prefix.return_value = True
+    req1 = _context_request(33, lora_task_id=None, cache_salt=None)
+    req2 = _context_request(34, lora_task_id=None, cache_salt=None)
+
+    assert manager.start_context_onboard(req1)
+    assert manager.poll_context_onboards() == [req1]
+    assert manager.start_context_onboard(req2)
+    assert manager.poll_context_onboards() == [req2]
+    assert manager.num_ready_context_onboards == 2
+
+    re_onboarded, oom_reqs = manager.refresh_ready_context_onboards({33, 34})
+    assert re_onboarded == [req1]
+    assert oom_reqs == []
+    assert manager.num_context_onboards == 1
+    assert manager.num_ready_context_onboards == 0
+    assert not c1.closed
+    assert c2.closed
+    assert len(c2.prefetch_targets) == 1
+    assert req2.py_kv_onboard_pending is True
+
+    # Byte budget cap prevents re-onboarding a second ready entry when held bytes exceed budget.
+    bc1 = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.OK])
+    bc2 = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.PENDING])
+    b_manager = _manager(bc1, bc2, prefetch_limit=4)
+    b_manager.get_cache_bytes_per_token = lambda: 20 * gib // 1024
+    b_req1 = _context_request(35, lora_task_id=None, cache_salt=None, prompt_len=1024)
+    b_req2 = _context_request(36, lora_task_id=None, cache_salt=None, prompt_len=512)
+    assert b_manager.start_context_onboard(b_req1)
+    assert b_manager.poll_context_onboards() == [b_req1]
+    assert b_manager.start_context_onboard(b_req2)
+    assert b_manager.poll_context_onboards() == [b_req2]
+    b_manager._context_onboard_byte_budget = 25 * gib
+    # Only b_req2 moved back to disk; b_req1 remains host-resident (20 GiB + 10 GiB > 25 GiB).
+    b_manager.impl.has_disk_resident_prefix.side_effect = [False, True]
+
+    re_onboarded, oom_reqs = b_manager.refresh_ready_context_onboards({35, 36})
+    assert re_onboarded == []
+    assert oom_reqs == [b_req2]
+    assert b_manager.num_context_onboards == 0
+    assert b_manager.num_ready_context_onboards == 1
+    assert not bc1.closed
+    assert bc2.closed
+    assert len(bc2.prefetch_targets) == 1
+    assert b_req2.py_kv_onboard_pending is True
 
 
 def test_path1b_ready_onboards_are_bounded_and_cleaned_on_cancel_and_reset():
@@ -1244,6 +1357,66 @@ def test_path2b_escape_valve_releases_unscheduled_ready_holds_before_bypassing()
     assert not retry_ok_cache.closed
 
 
+@pytest.mark.parametrize("already_pending", [False, True], ids=["fresh", "pending_reentry"])
+def test_byte_refused_onboard_triggers_unscheduled_ready_hold_release(monkeypatch, already_pending):
+    """Verify byte-refused onboards release unscheduled ready holds when no work progresses."""
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_RESERVE_SHARE", raising=False)
+    held_ready_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.OK])
+    second_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    manager = _manager(held_ready_cache, second_cache, prefetch_limit=2)
+    manager._context_onboard_byte_budget = 25 * gib
+    manager.get_cache_bytes_per_token = lambda: 20 * gib // 1024
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    peer_wait_req = _context_request(
+        63,
+        lora_task_id=None,
+        cache_salt=None,
+        prompt_len=1024,
+        state=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER,
+        state_value=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER.value,
+        is_context_init_state=False,
+    )
+    second_req = _context_request(
+        64,
+        lora_task_id=None,
+        cache_salt=None,
+        prompt_len=512,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_context_init_state=True,
+    )
+    second_req.py_kv_onboard_pending = already_pending
+    scheduler = SimpleNamespace(
+        scheduling_state_range=(
+            LlmRequestState.CONTEXT_INIT,
+            LlmRequestState.GENERATION_TO_COMPLETE,
+        )
+    )
+    scheduler.is_request_in_schedulable_state = (
+        lambda r: RequestScheduler.is_request_in_schedulable_state(scheduler, r)
+    )
+
+    assert manager.start_context_onboard(peer_wait_req)
+    assert manager.poll_context_onboards() == [peer_wait_req]
+    assert manager.inflight_and_ready_onboard_bytes == 20 * gib
+
+    executor = _executor(manager, [peer_wait_req, second_req])
+    executor.scheduler = scheduler
+    # 20 GiB held + 10 GiB second > 25 GiB budget: no-progress release drops the parked hold.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert held_ready_cache.closed
+    assert manager.num_ready_context_onboards == 0
+    assert manager.num_context_onboards == 1
+    assert manager.is_context_onboard_inflight(64)
+    assert second_req.py_kv_onboard_pending is True
+    assert not manager.is_context_onboard_bypassed(64)
+    assert not second_cache.closed
+
+
 def test_dynamic_host_reserve_onboard_byte_budget_scales_without_hardcoded_constants(monkeypatch):
     """Verify onboard byte budget scales with host_cache_size and host_reserve_fraction."""
     gib = 1 << 30
@@ -1270,6 +1443,14 @@ def test_dynamic_host_reserve_onboard_byte_budget_scales_without_hardcoded_const
     assert manager.context_onboard_byte_budget == int(250 * gib * 0.08)
     monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.0")
     assert manager.context_onboard_byte_budget == 0
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+
+    # Explicit GiB override uses finite values and falls back on overflowing inputs.
+    monkeypatch.setenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", "16")
+    assert manager.context_onboard_byte_budget == 16 * gib
+    for bad_gib in ("inf", "1e309", "1e308", "nan"):
+        monkeypatch.setenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", bad_gib)
+        assert manager.context_onboard_byte_budget == int(250 * gib * 0.15)
 
 
 def test_write_through_onboard_byte_budget_disables_cap_when_host_reserve_is_zero(
