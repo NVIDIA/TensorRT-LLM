@@ -619,6 +619,28 @@ def test_decode_restores_context_with_empty_media_or_prompt_embeds(
         }
 
 
+def test_decode_keeps_expanded_ids_with_original_prompt() -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor(call_with_text_prompt=Mock(
+        return_value=([10, 101, 20], None)))
+    handoff = _context_handoff(True)
+    handoff.request_type = "generation_only"
+    handoff.multimodal_input = MultimodalInput([[1] * 8], [1], [2])
+    handoff.multimodal_prompt_length = 4
+    with patch.object(RequestOutput, "_from_generation_result"):
+        for media in (None, {}):
+            inputs: dict = {
+                "prompt": "Describe <image>.",
+                "prompt_token_ids": [10, 101, 102, 20],
+                "multi_modal_data": media,
+            }
+            llm.generate_async(inputs, disaggregated_params=handoff)
+    control, empty = llm._executor.generate_async.call_args_list
+    assert empty == control
+
+
 def test_decode_releases_restored_handles_on_rejection() -> None:
     import torch
 

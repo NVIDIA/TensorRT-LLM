@@ -309,7 +309,6 @@ def _normalize_decode_inputs(
 ) -> GenerationInputs | PreprocessedInputs:
     """Keep expanded IDs on the token path when the caller sends no media."""
     if (not _context_first_decode(params) or not isinstance(inputs, dict)
-            or inputs.get("prompt") is not None
             or inputs.get("prompt_token_ids") is None):
         return inputs
     for key in ("multi_modal_data", "multi_modal_embeddings"):
