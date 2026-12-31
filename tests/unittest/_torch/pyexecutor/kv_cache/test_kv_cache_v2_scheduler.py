@@ -9664,6 +9664,61 @@ class TestColdPrefixResumePreflight:
         assert sched4._ctx_prepare_failed is False
         assert preempt_calls_resize == []
 
+        # 3c. Non-chunked mode with enable_prefix_aware_scheduling=True:
+        #     32-token blocks, 320-token cold prefix (10 blocks), 128-token suffix (4 new blocks),
+        #     12 available GPU blocks (preflight rejects 10+4 > 12 with preflight_chunk=128).
+        #     - Remaining budget 96 (< 128): preserves token-budget STOP (req 2 does not overtake).
+        #     - Remaining budget 128 (>= 128 control): preserves resize-failure SKIP (req 2 runs).
+        for max_tokens, expected_ctx_ids in ((96, []), (128, [2])):
+            pf_stub = _make_preflight_manager_stub(tokens_per_block=32, available=12, total=100)
+            cold_320 = SimpleNamespace(
+                is_active=False,
+                cached_tokens_by_level=(0, 320),
+                num_committed_tokens=320,
+                capacity=320,
+            )
+
+            def prepare_pas(
+                req: Mock,
+                reuse_limit: int | None = None,
+                *,
+                _stub: KVCacheManagerV2 = pf_stub,
+                _cache: SimpleNamespace = cold_320,
+            ) -> bool:
+                if req.py_request_id == 1:
+                    _stub._context_preflight_spec = mgr_pas._context_preflight_spec
+                    ok = _stub._can_fit_context_resume(req, _cache)
+                    mgr_pas._last_preflight_failed_chunk_tokens = (
+                        _stub._last_preflight_failed_chunk_tokens
+                    )
+                    mgr_pas._last_preflight_failed_position = _stub._last_preflight_failed_position
+                    return ok
+                return True
+
+            mgr_pas = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=True,
+                prepare_context_fn=prepare_pas,
+            )
+            mgr_pas.can_resume_fresh_cache.return_value = True
+            sched_pas = make_scheduler(
+                mgr_pas,
+                max_num_tokens=max_tokens,
+                ctx_chunk_config=None,
+                enable_prefix_aware_scheduling=True,
+            )
+            preempt_pas: list[int] = []
+            sched_pas._preempt_for_resume = lambda req, _pfp, _calls=preempt_pas: _calls.append(
+                req.py_request_id
+            )
+            req_cold = make_ctx_request(1, 448, prompt_len=448)
+            req_cold.is_disagg_generation_init_state = False
+            req_small = make_ctx_request(2, 64, prompt_len=64)
+            out_pas = sched_pas.schedule_request([req_cold, req_small], set())
+            assert ids(out_pas.context_requests) == expected_ctx_ids
+            assert sched_pas._ctx_prepare_failed is False
+            assert preempt_pas == []
+
     def test_ctx_oop_retry_gate_handoff_for_preflight_failures(self) -> None:
         """Chunk-dependent preflight failures allow smaller-chunk retries in ctx_oop_retry_gate."""
         prepare_calls: list[int] = []
