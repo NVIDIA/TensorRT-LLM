@@ -17,6 +17,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.modeling_v2._features import step_targets
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.model_hooks import call_load_weights
+from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     EncoderGroup,
     MultimodalModelMixin,
@@ -244,6 +245,11 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                             f"(encoder_tp_size={layout.tp_size})."
                         )
                     tower = spec.cls(tower_config, self.llm.model_config.torch_dtype, **kwargs)
+                    if (
+                        isinstance(tower, MultimodalEncoderMixin)
+                        and tower.encoder_cuda_graph_modality
+                    ):
+                        tower.configure_encoder_cuda_graph(model_config.multimodal_config)
                     self.mm_encoders[name] = tower
                     groups.append(EncoderGroup(spec.modalities, tower, tower.build_batched_input))
         self.mm_encoder_groups = tuple(groups)

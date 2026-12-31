@@ -13,11 +13,14 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+import numpy as np
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ..buffers import KVCCBuffers
 
 if TYPE_CHECKING:
     from ..token_eviction.compaction import KVLayout
@@ -1323,15 +1326,9 @@ def _encode_tma_descriptors(
             ]
         )
 
-    descriptors = torch.tensor(
-        descriptor_rows,
-        dtype=torch.int64,
-        device=anchor.device,
-    )
+    descriptors = torch.tensor(descriptor_rows, dtype=torch.int64, device="cpu")
     if descriptors.shape != (len(layer_pools), TMA_DESCRIPTOR_QWORDS):
         raise AssertionError("each TriAttention TMA descriptor must occupy 128 bytes")
-    if descriptors.data_ptr() % 128 or descriptors.stride(0) != TMA_DESCRIPTOR_QWORDS:
-        raise AssertionError("TriAttention TMA descriptor rows must be 128-byte aligned")
     return descriptors
 
 
@@ -1358,9 +1355,81 @@ def _get_or_compile(cache_key: tuple, build: Callable[[], object]) -> object:
     return compiled
 
 
+def reserve_score_buffers(
+    buffers: KVCCBuffers,
+    layout: KVLayout,
+    request_capacity: int,
+    q_heads: int,
+    num_freqs: int,
+    score_token_capacity: int,
+    union: bool,
+    *,
+    score_workspace_target_bytes: int | None = None,
+) -> dict[int, tuple[int, ...]]:
+    """Reserve one round and return the kernel configuration for each active batch size."""
+    from .triattention_cute_selection import _select_normalize_union_config
+
+    layers = len(layout.dense_layers)
+    pool = layout.layer_pools[layout.dense_layers[0]]
+    heads, tokens_per_block = pool.shape[2:4]
+    score_elements_per_request = heads * PADDED_HEAD_COLUMNS * layers * score_token_capacity
+    if score_workspace_target_bytes is not None:
+        score_bytes_per_request = score_elements_per_request * torch.float32.itemsize
+        request_capacity = min(
+            request_capacity, max(1, score_workspace_target_bytes // score_bytes_per_request)
+        )
+    segment_count = request_capacity * layers
+    if (segment_count - 1) * score_token_capacity >= 2**31:
+        raise ValueError("score bucket overflows the int32 segment offsets")
+    # Each scorer and its normalizer must agree on the partial-statistics stride.
+    sm_count = torch.cuda.get_device_properties(pool.device).multi_processor_count
+    configs = {}
+    partial_stats_elements = 1
+    for count in range(1, request_capacity + 1):
+        shards = SMALL_WORKLOAD_PAGE_SHARDS if count * layers * heads < sm_count else 2
+        normalize = (
+            _select_normalize_union_config(count, score_token_capacity, sm_count) if union else ()
+        )
+        configs[count] = (shards, *normalize)
+        if union:
+            partial_stats_elements = max(
+                partial_stats_elements, count * layers * q_heads * shards * STATS_FIELDS
+            )
+    request_indices = np.repeat(np.arange(request_capacity, dtype=np.int32), layers)
+    buffers.constant("segment_request_indices", request_indices, alignment=16)
+    buffers.constant(
+        "segment_layer_ids",
+        np.tile(layout.dense_layers, request_capacity),
+        torch.int32,
+        alignment=16,
+    )
+    buffers.reserve("segment_page_offsets", (segment_count,), torch.int64, alignment=16)
+    buffers.constant(
+        "segment_output_offsets",
+        np.arange(segment_count, dtype=np.int32) * score_token_capacity,
+        alignment=16,
+    )
+    buffers.constant(
+        "tma_descriptors",
+        _encode_tma_descriptors(
+            list(layout.layer_pools), list(layout.dense_layers), num_freqs, tokens_per_block
+        ),
+        alignment=128,
+    )
+    buffers.reserve(
+        "score_scratch",
+        (request_capacity * score_elements_per_request,),
+        torch.float32,
+        alignment=16,
+    )
+    buffers.reserve("partial_stats", (partial_stats_elements,), torch.float32, alignment=16)
+    return configs
+
+
 def build_score_pipeline(
     layout: KVLayout,
     *,
+    score_configs: dict[int, tuple[int, ...]],
     block_offsets: torch.Tensor,
     source_lengths: torch.Tensor,
     prompt_lengths: torch.Tensor,
@@ -1373,80 +1442,55 @@ def build_score_pipeline(
     score_token_capacity: int,
     union_scores: Optional[torch.Tensor] = None,
     compact_scores: bool = False,
-    resident_requests: Optional[int] = None,
-) -> Tuple[torch.Tensor, Callable[[int, Optional[torch.Tensor]], None]]:
+    buffers: KVCCBuffers,
+) -> Tuple[torch.Tensor, Callable[[int], None]]:
     """Compile a capacity-specific score pipeline and return its scratch and launcher."""
     layer_pools = layout.layer_pools
     scored_layers = layout.dense_layers
-    layer_pool_ids = layout.layer_pool_ids
     anchor_pool = layer_pools[scored_layers[0]]
     device = anchor_pool.device
-    request_capacity = int(source_lengths.numel())
+    request_capacity = len(score_configs)
+    num_freqs = int(q_real.shape[2])
+    if min(source_lengths.numel(), prompt_lengths.numel()) < request_capacity:
+        raise ValueError("TriAttention needs a source length and a prompt length per score row")
+    if min(mean_cos.numel(), mean_sin.numel()) < request_capacity * num_freqs:
+        raise ValueError("TriAttention needs a complete cosine and sine vector per score row")
+    if union_scores is not None and union_scores.size(0) < request_capacity:
+        raise ValueError("TriAttention needs a union output row per request")
+    pools, rows, planes, width = block_offsets.shape
+    if rows < request_capacity or planes != K_PLANES_PER_POOL_PAGE or not width:
+        raise ValueError("TriAttention needs a nonempty K/V page table for each score row")
+    if block_offsets.stride(-1) != 1:
+        raise ValueError("TriAttention requires contiguous block indices within a page table row")
+    pool_ids = np.take(np.asarray(layout.layer_pool_ids, dtype=np.int64), scored_layers)
+    if pool_ids.min() < 0 or pool_ids.max() >= pools:
+        raise ValueError("TriAttention page table does not cover all scored pools")
+    # Use the physical page-table strides even when the scoring round has fewer rows.
+    pool_stride, row_stride = block_offsets.stride()[:2]
+    row_offsets = np.arange(request_capacity, dtype=np.int64) * row_stride
+    offsets = row_offsets[:, None] + pool_ids * pool_stride
+    page_offsets = buffers["segment_page_offsets"]
+    page_offsets.copy_(torch.from_numpy(offsets.ravel()), non_blocking=True)
+    span = (pools - 1) * pool_stride + (request_capacity - 1) * row_stride + width
     num_layers = len(scored_layers)
     score_token_capacity = int(score_token_capacity)
 
     num_q_heads = int(q_real.shape[1])
-    num_freqs = int(q_real.shape[2])
     _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
     num_kv_heads = int(num_kv_heads)
     tokens_per_block = int(tokens_per_block)
-    max_segments = request_capacity * num_layers
-    max_segment_offset = (max_segments - 1) * score_token_capacity
-    if max_segment_offset >= 2**31:
-        raise ValueError(f"score bucket overflows the int32 segment offsets: {max_segment_offset}")
-
-    segment_request_ids = torch.arange(
-        request_capacity, dtype=torch.int32, device=device
-    ).repeat_interleave(num_layers)
-    segment_layer_ids = torch.tensor(scored_layers, dtype=torch.int32, device=device).repeat(
-        request_capacity
-    )
-    segment_pool_slots = torch.tensor(
-        tuple(layer_pool_ids[layer] for layer in scored_layers),
-        dtype=torch.int64,
-        device=device,
-    ).repeat(request_capacity)
-    segment_page_offsets = segment_pool_slots * block_offsets.stride(0) + segment_request_ids.to(
-        torch.int64
-    ) * block_offsets.stride(1)
-    segment_output_offsets = (
-        torch.arange(max_segments, dtype=torch.int64, device=device) * score_token_capacity
-    ).to(torch.int32)
-
-    resident_requests = request_capacity if resident_requests is None else resident_requests
-    if not 1 <= resident_requests <= request_capacity:
-        raise ValueError("resident request count must fit the compiled request capacity")
-    scratch_per_request = num_kv_heads * PADDED_HEAD_COLUMNS * num_layers * score_token_capacity
-    score_scratch = torch.empty(
-        scratch_per_request * resident_requests,
-        dtype=torch.float32,
-        device=device,
-    )
-    partial_stats = torch.empty(
-        (
-            request_capacity * num_layers * num_q_heads * SMALL_WORKLOAD_PAGE_SHARDS * STATS_FIELDS
-            if union_scores is not None
-            else 1
-        ),
-        dtype=torch.float32,
-        device=device,
-    )
-    tma_descriptors = _encode_tma_descriptors(
-        list(layer_pools),
-        list(scored_layers),
-        num_freqs,
-        tokens_per_block,
-    )
+    score_scratch = buffers["score_scratch"]
+    partial_stats = buffers["partial_stats"]
 
     scratch_operand_index = 13
     normalize_scratch_operand_index = 1
     score_operands = (
-        (block_offsets.view(-1), 16),
-        (segment_page_offsets, 16),
-        (segment_request_ids, 16),
-        (segment_layer_ids, 16),
+        (block_offsets.as_strided((span,), (1,)), 16),
+        (page_offsets, 16),
+        (buffers["segment_request_indices"], 16),
+        (buffers["segment_layer_ids"], 16),
         (source_lengths, 4),
-        (segment_output_offsets, 16),
+        (buffers["segment_output_offsets"], 16),
         (prompt_lengths, 4),
         (q_real.view(-1), 16),
         (q_imag.view(-1), 16),
@@ -1457,7 +1501,7 @@ def build_score_pipeline(
         (score_scratch, 16),
         (partial_stats, 16),
         (anchor_pool, 16),
-        (tma_descriptors, 128),
+        (buffers["tma_descriptors"], 128),
     )
     assert score_operands[scratch_operand_index][0] is score_scratch
     score_args = tuple(
@@ -1485,25 +1529,13 @@ def build_score_pipeline(
         tuple(int(value) for value in anchor_pool.stride()),
     )
     stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
-    variants = [(1, SMALL_WORKLOAD_PAGE_SHARDS)]
-    if request_capacity > 1:
-        variants.append((request_capacity, 2))
-
-    compiled_scores: Dict[int, object] = {}
-    page_shards_by_request_count: Dict[int, int] = {}
+    scorers = {}
     variant_key = (
         "triattention_cute_score_stats" if union_scores is not None else "triattention_cute_score"
     )
-    for request_count, page_shards in variants:
-        cache_key = (
-            variant_key,
-            static_geometry,
-            tensor_specs,
-            request_count,
-            page_shards,
-        )
-        compiled_scores[request_count] = _get_or_compile(
+    for page_shards in sorted({config[0] for config in score_configs.values()}):
+        cache_key = (variant_key, static_geometry, tensor_specs, page_shards)
+        scorers[page_shards] = _get_or_compile(
             cache_key,
             lambda page_shards=page_shards: cute.compile(
                 _TriAttentionScoreKernel(
@@ -1522,33 +1554,20 @@ def build_score_pipeline(
                 stream,
             ),
         )
-        page_shards_by_request_count[request_count] = page_shards
-
-    if request_capacity > 1:
-        small = compiled_scores[1]
-        large = compiled_scores[request_capacity]
-        for request_count in range(1, request_capacity + 1):
-            use_extra_shard = request_count * num_layers * num_kv_heads * 2 < 2 * sm_count
-            compiled_scores[request_count] = small if use_extra_shard else large
-            page_shards_by_request_count[request_count] = (
-                SMALL_WORKLOAD_PAGE_SHARDS if use_extra_shard else 2
-            )
+    compiled_scores = {count: scorers[config[0]] for count, config in score_configs.items()}
 
     normalize_args: Tuple[object, ...] = ()
     compiled_normalizers: Dict[int, object] = {}
     if union_scores is not None:
         # Local import avoids a module cycle: selection imports the score
         # module's shared layout constants.
-        from .triattention_cute_selection import (
-            _select_normalize_union_config,
-            _TriAttentionNormalizeUnionKernel,
-        )
+        from .triattention_cute_selection import _TriAttentionNormalizeUnionKernel
 
         normalize_operands = (
             (partial_stats, 16),
             (score_scratch, 16),
             (source_lengths, 4),
-            (segment_output_offsets, 16),
+            (buffers["segment_output_offsets"], 16),
             (prompt_lengths, 4),
             (union_scores, 16),
         )
@@ -1562,18 +1581,15 @@ def build_score_pipeline(
                 score_args[scratch_operand_index],
                 *normalize_args[normalize_scratch_operand_index + 1 :],
             )
-        for request_count in range(1, request_capacity + 1):
-            page_shards = page_shards_by_request_count[request_count]
-            config = _select_normalize_union_config(request_count, score_token_capacity, sm_count)
-            config_key = (page_shards, *config)
+        for request_count, config in score_configs.items():
             cache_key = (
                 "triattention_cute_normalize_union",
                 static_geometry,
                 tensor_specs,
-                config_key,
+                config,
                 _tensor_spec(union_scores),
             )
-            tokens_per_lane, token_subtiles, row_cluster_ctas = config
+            page_shards, tokens_per_lane, token_subtiles, row_cluster_ctas = config
 
             def build_normalizer(
                 page_shards=page_shards,
@@ -1601,50 +1617,13 @@ def build_score_pipeline(
 
             compiled_normalizers[request_count] = _get_or_compile(cache_key, build_normalizer)
 
-    def launch_score(request_count: int, workspace: Optional[torch.Tensor] = None) -> None:
-        """Validate scratch storage and enqueue scoring on the current CUDA stream."""
+    def launch_score(request_count: int) -> None:
         if not 1 <= request_count <= request_capacity:
             raise ValueError("request count exceeds compiled score capacity")
-        scratch = score_scratch if workspace is None else workspace
-        if (
-            scratch.numel() < scratch_per_request * request_count
-            or scratch.dtype != score_scratch.dtype
-            or scratch.device != device
-            or not scratch.is_contiguous()
-        ):
-            raise ValueError("score workspace does not cover this request cohort")
         current_stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-        launch_args = score_args
-        union_args = normalize_args
-        if workspace is not None:
-            # The kernels address scratch by pointer and runtime request count.
-            # Match the compiled argument's shape; the backing allocation still
-            # covers the complete cohort, checked above.
-            scratch_arg = (
-                make_ptr(
-                    cutlass.Float32, workspace.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                )
-                if compact_scores
-                else _to_cute(workspace[: score_scratch.numel()], assumed_align=16)
-            )
-            launch_args = (
-                *score_args[:scratch_operand_index],
-                scratch_arg,
-                *score_args[scratch_operand_index + 1 :],
-            )
-            if normalize_args:
-                union_args = (
-                    *normalize_args[:normalize_scratch_operand_index],
-                    scratch_arg,
-                    *normalize_args[normalize_scratch_operand_index + 1 :],
-                )
-        compiled_scores[request_count](*launch_args, request_count, current_stream)
+        compiled_scores[request_count](*score_args, request_count, current_stream)
         if compiled_normalizers:
-            compiled_normalizers[request_count](
-                *union_args,
-                request_count,
-                current_stream,
-            )
+            compiled_normalizers[request_count](*normalize_args, request_count, current_stream)
 
     # The closure retains every DLPack-backed argument for the launcher's lifetime.
     return score_scratch, launch_score

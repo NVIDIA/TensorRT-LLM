@@ -898,6 +898,10 @@ class Cosmos3CrossAttention(Attention):
         real_text_lens: list[int],
         timestep: Optional[torch.Tensor],
         gen_runs: Tuple[Tuple[Modality, int], ...],
+        token_tags: Optional[Union[Modality, torch.Tensor]] = None,
+        kv_token_tags: Optional[
+            Union[Modality, torch.Tensor, Tuple[Union[Modality, torch.Tensor], ...]]
+        ] = None,
     ) -> torch.Tensor:
         """Run the unsharded batch with each sample's exact text prefix."""
         if len(real_text_lens) != q.shape[0]:
@@ -910,16 +914,22 @@ class Cosmos3CrossAttention(Attention):
                 f"Cosmos3 text lengths must be in [0, {k_und.shape[1]}], got {text_lens}."
             )
 
+        q_tags = _run_tags(*gen_runs, device=q.device) if token_tags is None else token_tags
         if all(length == text_lens[0] for length in text_lens):
             text_len = text_lens[0]
+            k_tags = (
+                kv_token_tags
+                if kv_token_tags is not None and not isinstance(kv_token_tags, tuple)
+                else _run_tags((Modality.TEXT, text_len), *gen_runs, device=q.device)
+            )
             return self._attn_impl(
                 q,
                 torch.cat([k_und[:, :text_len], k], dim=1),
                 torch.cat([v_und[:, :text_len], v], dim=1),
                 attention_mask=PredefinedAttentionMask.FULL,
                 timestep=timestep,
-                token_tags=_run_tags(*gen_runs, device=q.device),
-                kv_token_tags=_run_tags((Modality.TEXT, text_len), *gen_runs, device=q.device),
+                token_tags=q_tags,
+                kv_token_tags=k_tags,
             )
 
         outputs = []
@@ -930,6 +940,11 @@ class Cosmos3CrossAttention(Attention):
                 and timestep.ndim > 0
                 and timestep.shape[0] == q.shape[0]
                 else timestep
+            )
+            k_tags = (
+                kv_token_tags[batch_idx]
+                if isinstance(kv_token_tags, tuple)
+                else _run_tags((Modality.TEXT, text_len), *gen_runs, device=q.device)
             )
             outputs.append(
                 self._attn_impl(
@@ -950,8 +965,8 @@ class Cosmos3CrossAttention(Attention):
                     ),
                     attention_mask=PredefinedAttentionMask.FULL,
                     timestep=timestep_batch,
-                    token_tags=_run_tags(*gen_runs, device=q.device),
-                    kv_token_tags=_run_tags((Modality.TEXT, text_len), *gen_runs, device=q.device),
+                    token_tags=q_tags,
+                    kv_token_tags=k_tags,
                 )
             )
         return torch.cat(outputs, dim=0)
@@ -968,6 +983,10 @@ class Cosmos3CrossAttention(Attention):
         global_generated_seq_len: Optional[int] = None,
         *,
         gen_runs: Tuple[Tuple[Modality, int], ...],
+        token_tags: Optional[Union[Modality, torch.Tensor]] = None,
+        kv_token_tags: Optional[
+            Union[Modality, torch.Tensor, Tuple[Union[Modality, torch.Tensor], ...]]
+        ] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -1024,21 +1043,27 @@ class Cosmos3CrossAttention(Attention):
                 real_text_lens,
                 timestep,
                 gen_runs,
+                token_tags=token_tags,
+                kv_token_tags=kv_token_tags,
             )
         else:
             k_all = torch.cat([k_und, k], dim=1).contiguous()
             v_all = torch.cat([v_und, v], dim=1).contiguous()
 
+            q_tags = _run_tags(*gen_runs, device=q.device) if token_tags is None else token_tags
+            k_tags = (
+                kv_token_tags
+                if kv_token_tags is not None and not isinstance(kv_token_tags, tuple)
+                else _run_tags((Modality.TEXT, k_und.shape[1]), *gen_runs, device=q.device)
+            )
             out = self._attn_impl(
                 q,
                 k_all,
                 v_all,
                 attention_mask=PredefinedAttentionMask.FULL,
                 timestep=timestep,
-                token_tags=_run_tags(*gen_runs, device=q.device),
-                kv_token_tags=_run_tags(
-                    (Modality.TEXT, k_und.shape[1]), *gen_runs, device=q.device
-                ),
+                token_tags=q_tags,
+                kv_token_tags=k_tags,
             )
 
         return self.to_out[0](out)
@@ -1229,6 +1254,10 @@ class Cosmos3GenDecoderLayer(nn.Module):
         global_generated_seq_len: Optional[int] = None,
         *,
         gen_runs: Tuple[Tuple[Modality, int], ...],
+        token_tags: Optional[Union[Modality, torch.Tensor]] = None,
+        kv_token_tags: Optional[
+            Union[Modality, torch.Tensor, Tuple[Union[Modality, torch.Tensor], ...]]
+        ] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -1244,6 +1273,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
             real_text_lens=real_text_lens,
             global_generated_seq_len=global_generated_seq_len,
             gen_runs=gen_runs,
+            token_tags=token_tags,
+            kv_token_tags=kv_token_tags,
         )
         hidden_states = residual + hidden_states
 
@@ -1932,6 +1963,29 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         sin = self.sharder.shard(sin, dim=1, pad_to_multiple=True)
         sharded_freqs_gen = (cos, sin)
 
+        # Build shared modality tags once outside compiled blocks so attention caches reuse them.
+        gen_tags = None
+        kv_tags = None
+        if not self.sharder.is_active and self.cached_kv:
+            gen_tags = _run_tags(*gen_runs, device=hidden_gen.device)
+            if layer_text_lens is not None and hidden_gen.shape[0] > 1:
+                text_lens = [int(length) for length in layer_text_lens]
+                if all(length == text_lens[0] for length in text_lens):
+                    kv_tags = _run_tags(
+                        (Modality.TEXT, text_lens[0]), *gen_runs, device=hidden_gen.device
+                    )
+                else:
+                    kv_tags = tuple(
+                        _run_tags((Modality.TEXT, length), *gen_runs, device=hidden_gen.device)
+                        for length in text_lens
+                    )
+            else:
+                kv_tags = _run_tags(
+                    (Modality.TEXT, self.cached_kv[0][0].shape[1]),
+                    *gen_runs,
+                    device=hidden_gen.device,
+                )
+
         with offload_context("generator"):
             for i, layer in enumerate(self.gen_layers):
                 k_und, v_und = self.cached_kv[i]
@@ -1944,6 +1998,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         timestep=timestep,
                         real_text_lens=layer_text_lens,
                         gen_runs=gen_runs,
+                        token_tags=gen_tags,
+                        kv_token_tags=kv_tags,
                     )
                 else:
                     hidden_gen = layer(

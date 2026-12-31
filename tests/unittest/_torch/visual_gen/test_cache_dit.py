@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -21,6 +22,13 @@ import torch
 from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.visual_gen.cache.cache_dit_enablers import split_wan22_inference_steps
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.models.ltx2.text_cache import TextCache
+    from tensorrt_llm._torch.visual_gen.models.ltx23.ltx23_core.modality import LTX23Modality
+    from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
+
+    _TinyCacheModel = tuple[LTX23Model, dict, LTX23Modality, LTX23Modality, TextCache]
 
 # ---------------------------------------------------------------------------
 # Integration prerequisites
@@ -36,6 +44,202 @@ _FLUX_SUBDIR = "FLUX.1-dev"
 _QWEN_IMAGE_SUBDIR = "qwen-image"
 _LTX2_CHECKPOINT_SUBDIR = "LTX-2/ltx-2-19b-dev.safetensors"
 _LTX2_TEXT_ENCODER_SUBDIR = "gemma/gemma-3-12b-it"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("blockwise", [False, True], ids=["wan", "flux"])
+def test_cache_dit_graph_capture_policy(blockwise: bool) -> None:
+    """Wan warns about whole-forward replay. FLUX installs per-block graphs."""
+    from tensorrt_llm._torch.visual_gen import pipeline
+    from tensorrt_llm._torch.visual_gen.models.flux.pipeline_flux import FluxPipeline
+    from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan import WanPipeline
+    from tensorrt_llm.visual_gen.args import CacheDiTConfig
+
+    pipeline_class = FluxPipeline if blockwise else WanPipeline
+    pipe = pipeline_class.__new__(pipeline_class)
+    torch.nn.Module.__init__(pipe)
+    pipe.pipeline_config = SimpleNamespace(
+        cache_backend="cache_dit",
+        cache_dit=CacheDiTConfig(max_warmup_steps=2),
+        cuda_graph=SimpleNamespace(enable=True),
+    )
+    pipe._cuda_graph_runners = {} if blockwise else {"transformer": object()}
+    with (
+        patch.object(pipeline, "CacheDiTAccelerator", autospec=True) as accelerator,
+        patch.object(pipe, "_setup_blockwise_cuda_graphs") as setup_blocks,
+        patch.object(pipeline.logger, "warning") as warning,
+    ):
+        pipe._setup_cache_acceleration()
+        accelerator.return_value.wrap.assert_called_once_with()
+        if blockwise:
+            setup_blocks.assert_called_once_with()
+            warning.assert_not_called()
+        else:
+            setup_blocks.assert_not_called()
+            warning.assert_called_once()
+            assert "whole-forward CUDA graph" in warning.call_args.args[0]
+            assert "Graph capture can fail when max_warmup_steps <= 2" in warning.call_args.args[0]
+
+
+@pytest.fixture
+def ltx23_tiny_cache_model() -> _TinyCacheModel:
+    """Build real dual-stream blocks and nonzero conditions, without a checkpoint."""
+    from _torch.visual_gen.test_ltx2_transformer import (
+        _init_all_weights,
+        _make_audio_positions,
+        _make_video_positions,
+    )
+
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.models.ltx23.ltx23_core.modality import LTX23Modality
+    from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
+    from tensorrt_llm.visual_gen.args import AttentionConfig
+
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.random.default_generator.manual_seed(42)
+        torch.cuda.manual_seed(42)
+        config = DiffusionModelConfig(attention=AttentionConfig(backend="VANILLA"))
+        kwargs = dict(
+            num_attention_heads=1,
+            attention_head_dim=128,
+            audio_num_attention_heads=1,
+            audio_attention_head_dim=64,
+            in_channels=16,
+            out_channels=16,
+            audio_in_channels=16,
+            audio_out_channels=16,
+            cross_attention_dim=128,
+            audio_cross_attention_dim=64,
+            caption_channels=128,
+            num_layers=4,
+            positional_embedding_max_pos=[4, 32, 32],
+            audio_positional_embedding_max_pos=[4],
+        )
+        model = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
+        _init_all_weights(model)
+        video = LTX23Modality(
+            latent=torch.randn(1, 8, 16, device="cuda", dtype=torch.bfloat16),
+            timesteps=torch.tensor([0.8], device="cuda"),
+            sigma=torch.tensor([0.8], device="cuda"),
+            positions=_make_video_positions(1, 8, 2, 2, 2, torch.device("cuda")),
+            context=torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16),
+        )
+        audio = LTX23Modality(
+            latent=torch.randn(1, 4, 16, device="cuda", dtype=torch.bfloat16),
+            timesteps=torch.tensor([0.6], device="cuda"),
+            sigma=torch.tensor([0.6], device="cuda"),
+            positions=_make_audio_positions(1, 4, torch.device("cuda")),
+            context=torch.randn(1, 8, 64, device="cuda", dtype=torch.bfloat16),
+        )
+        cache = model.prepare_text_cache(
+            video_context=video.context,
+            audio_context=audio.context,
+            video_positions=video.positions,
+            audio_positions=audio.positions,
+            video_context_mask=None,
+            audio_context_mask=None,
+            dtype=torch.bfloat16,
+        )
+    return model, kwargs, video, audio, cache
+
+
+@requires_cuda
+@pytest.mark.parametrize("full_compute", [True, False])
+def test_ltx23_cache_dit_numerics_and_real_hits(
+    ltx23_tiny_cache_model: _TinyCacheModel, full_compute: bool
+) -> None:
+    """The adapter preserves full computation; an independently configured run really skips."""
+    import cache_dit
+
+    from tensorrt_llm._torch.visual_gen.cache.cache_dit_enablers import enable_cache_dit_for_ltx2
+    from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
+    from tensorrt_llm.visual_gen.args import CacheDiTConfig
+
+    model, kwargs, video, audio, text_cache = ltx23_tiny_cache_model
+    cfg = CacheDiTConfig(max_warmup_steps=8 if full_compute else 0, residual_diff_threshold=1e6)
+    config = model.model_config.model_copy(update={"cache": cfg})
+    cached = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
+    # Recreate checkpoint keys, leaving block wrapping and QKV fusion to load_weights.
+    checkpoint = {}
+    for name, tensor in model.state_dict().items():
+        if ".qkv_proj." in name:
+            for proj, chunk in zip(("to_q", "to_k", "to_v"), tensor.chunk(3), strict=True):
+                checkpoint[name.replace(".qkv_proj.", f".{proj}.")] = chunk
+        else:
+            key = name.replace("ff.up_proj.", "ff.net.0.proj.").replace(
+                "ff.down_proj.", "ff.net.2."
+            )
+            key = key.replace(".norm_q.", ".q_norm.").replace(".norm_k.", ".k_norm.")
+            checkpoint[key] = tensor
+    cached.load_weights(checkpoint)
+    for (name, reference), value in zip(model.named_parameters(), cached.parameters(), strict=True):
+        assert torch.equal(value, reference), name
+    with (
+        torch.inference_mode(),
+        patch.object(
+            cached.transformer_blocks[0], "forward", side_effect=RuntimeError("block failed")
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="block failed"):
+            cached(video, audio, text_cache=text_cache)
+        assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
+    enabled = enable_cache_dit_for_ltx2(SimpleNamespace(transformer=cached), cfg)
+    try:
+        enabled.refresh(4)
+        with torch.inference_mode():
+            expected = model(video, audio, text_cache=text_cache)
+            for _ in range(4):
+                actual = cached(video, audio, text_cache=text_cache)
+                assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
+                torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1e-2)
+                for stream, value, reference in zip(
+                    ("video", "audio"), actual, expected, strict=True
+                ):
+                    assert value is not None and reference is not None
+                    assert torch.isfinite(value).all() and value.shape == reference.shape
+                    if full_compute:
+                        assert torch.equal(value, reference), stream
+        stats = {"transformer_0": cache_dit.summary(cached, details=False)}
+        hits = _total_accumulated_cached_steps(stats)
+        # With warmup disabled, the first call fills the cache and the next three hit.
+        assert hits == (0 if full_compute else 3)
+    finally:
+        enabled.disable()
+
+
+@requires_cuda
+def test_ltx23_teacache_actually_skips(
+    ltx23_tiny_cache_model: _TinyCacheModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Controlled coefficients exercise a cache hit, not a claimed model calibration."""
+    from tensorrt_llm._torch.visual_gen.cache import teacache
+    from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import (
+        LTX2Pipeline,
+        LTX2TeaCacheExtractor,
+    )
+    from tensorrt_llm.visual_gen.args import TeaCacheConfig
+
+    model, _, video, audio, text_cache = ltx23_tiny_cache_model
+    monkeypatch.setitem(
+        teacache._EXTRACTORS,
+        "LTX23Model",
+        LTX2TeaCacheExtractor(LTX2Pipeline._compute_ltx2_timestep_embedding),
+    )
+    backend = teacache.TeaCacheBackend(TeaCacheConfig(coefficients=[0.0]))
+    with torch.inference_mode():
+        expected = model(video, audio, text_cache=text_cache)
+    backend.enable(model)
+    try:
+        backend.refresh(4)
+        with torch.inference_mode():
+            for _ in range(4):
+                output = model(video, audio, text_cache=text_cache)
+                assert all(value is not None and torch.isfinite(value).all() for value in output)
+                torch.testing.assert_close(output, expected, rtol=1.6e-2, atol=1e-2)
+        # TeaCache always computes the first and last steps in the default mode.
+        assert backend.get_stats()["cached"] == 2
+    finally:
+        backend.disable(model)
 
 
 @contextlib.contextmanager

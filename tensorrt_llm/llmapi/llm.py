@@ -684,6 +684,14 @@ class BaseLLM:
 
             self._build_model()
 
+            # Only the selected IPC proxy knows the effective wire mode.
+            # Strict protobuf cannot carry the torch.dtype fields in
+            # VisionNormalization, so send host-normalized pixels instead.
+            if (getattr(self._executor, "_serve_engine_wire_mode", "off")
+                    == "strict" and isinstance(self.input_processor,
+                                               BaseMultimodalInputProcessor)):
+                self.input_processor._vision_gpu_normalize = False
+
         except Exception:
             # _owns_mpi_session is assigned before this try block, so it is
             # always present here.

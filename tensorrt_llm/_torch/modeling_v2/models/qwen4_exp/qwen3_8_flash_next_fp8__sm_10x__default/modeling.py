@@ -7098,6 +7098,22 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
                 f"the checkpoint has Qwen3.8-Flash-Next's shape but declares {differs}; the "
                 f"target implements { ({k: _TEXT_SETTINGS[k] for k in differs}) }"
             )
+        mm = llm_args.multimodal_config
+        if (
+            mm is not None
+            and mm.encoder_cuda_graph
+            and not (model_config.mm_encoder_only or llm_args.mm_encoder_only)
+            and not (model_config.disable_mm_encoder or llm_args.disable_mm_encoder)
+        ):
+            graph = mm.encoder_cuda_graph.get("vision")
+            if graph is not None and graph.buckets:
+                limit = _vision.VisionTower.graph_patch_limit(graph)
+                oversized = [pair for pair in graph.buckets if pair[0] > limit]
+                if oversized:
+                    raise NoTarget(
+                        f"multimodal_config.encoder_cuda_graph.vision.buckets {oversized} "
+                        f"exceed the limit of {limit} real patches"
+                    )
         # The opt-in switches, read here so a misspelled value fails before the build; one that
         # would do nothing at this deployment declines rather than being ignored.
         mapping = model_config.mapping
