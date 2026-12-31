@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@main']) _
+@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@user/yuel/cache-pilot-24303']) _
 
 import java.lang.InterruptedException
 import groovy.transform.Field
@@ -2550,6 +2550,10 @@ def runSanityTestOnSlurm(pipeline, Map opts) {
 
 def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", Map placementContext=null, Map retryContext=null, Map sbatchOverrides=[:])
 {
+    // DO NOT MERGE. Keep the pilot stages on the same cluster in all three runs.
+    if (platform == "auto:dgx-a100-x1" && stageName in ["DGX_A100-PyTorch-1", "DGX_A100-PyTorch-2"]) {
+        platform = "dgx-a100-x1-oci-ord"
+    }
     SlurmPartition partition = SlurmConfig.resolvePlatform(platform)
     SlurmCluster cluster = SlurmConfig.clusterConfig[partition.clusterName]
     def targetDockerImage = sbatchOverrides?.containerImage ?: LLM_DOCKER_IMAGE
