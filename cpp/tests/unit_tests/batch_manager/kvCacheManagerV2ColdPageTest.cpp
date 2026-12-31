@@ -2230,6 +2230,7 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
     FuncGuard streamGuard([&] { cudaStreamDestroy(stream); });
 
     constexpr CacheLevel kHostLevel{1};
+    constexpr CacheLevel kDiskLevel{2};
     RequestIdType nextCacheId{1};
 
     auto commitAndEvictToHost = [&](std::shared_ptr<KvCacheManager> const& manager, LifeCycleId lifeCycle,
@@ -2269,22 +2270,31 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         auto manager = std::make_shared<KvCacheManager>(std::move(config));
         FuncGuard shutdownGuard([&] { manager->shutdown(); });
 
-        // Range validation on host reserve fraction [0.0, 0.5] and max pending write bytes >= 1 GiB.
+        auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
+        auto& storage = manager->storage();
+
+        // Range validation and effective-value updates on host reserve fraction [0.0, 0.5]
+        // and max pending write bytes >= 1 GiB.
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.0F);
         EXPECT_THROW(manager->setDiskHostReserveFraction(-0.01F), TllmException);
         EXPECT_THROW(manager->setDiskHostReserveFraction(0.51F), TllmException);
         EXPECT_THROW(manager->setDiskHostReserveFraction(std::numeric_limits<float>::quiet_NaN()), TllmException);
         EXPECT_THROW(manager->setDiskHostReserveFraction(std::numeric_limits<float>::infinity()), TllmException);
-        EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.0F));
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.0F);
         EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.5F));
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.5F);
         EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.0F));
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.0F);
 
+        auto const initialPendingCap = storage.diskMaxPendingWriteBytes(kDiskLevel);
         EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(0), TllmException);
         EXPECT_THROW(manager->setDiskMaxPendingWriteBytes((size_t{1} << 30) - 1), TllmException);
+        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), initialPendingCap);
         EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{1} << 30));
+        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), size_t{1} << 30);
         EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{16} << 30));
+        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), size_t{16} << 30);
 
-        auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
-        auto& storage = manager->storage();
         auto const hostGroup = storage.getPoolGroupIndex(kHostLevel, lifeCycle);
         auto const hostSlots = storage.getStatistics(kHostLevel, hostGroup).total;
         auto const targetReserve = static_cast<SlotCount>(std::ceil(static_cast<double>(hostSlots) * 0.5));
@@ -2301,6 +2311,8 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         // Raising reserve fraction at runtime takes effect on the next maintainHostReserve().
         manager->setDiskHostReserveFraction(0.5F);
         manager->setDiskMaxPendingWriteBytes(size_t{2} << 30);
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.5F);
+        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), size_t{2} << 30);
         size_t totalMoved = 0;
         for (SlotCount i = 0; i < hostSlots && storage.getStatistics(kHostLevel, hostGroup).free < targetReserve; ++i)
         {
@@ -2312,8 +2324,13 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         EXPECT_GE(storage.getStatistics(kHostLevel, hostGroup).free, targetReserve);
         EXPECT_EQ(manager->radixTree().match({}, TokenSpan{tokens.data(), numBlocks * 4}).numTokens, numBlocks * 4);
 
-        // Lowering back to 0.0 disables further reserve eviction.
+        // Refill host below the previous 0.5 reserve target so an ignored decrease to 0.0 would
+        // still trigger eviction; lowering to 0.0 must keep maintainHostReserve() at zero.
+        std::vector<TokenIdExt> refillTokens;
+        commitAndEvictToHost(manager, lifeCycle, numBlocks, /*firstToken=*/5000, refillTokens);
+        ASSERT_LT(storage.getStatistics(kHostLevel, hostGroup).free, targetReserve);
         manager->setDiskHostReserveFraction(0.0F);
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), 0.0F);
         EXPECT_EQ(manager->maintainHostReserve(), 0U);
     }
 
@@ -2329,10 +2346,16 @@ TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
         auto manager = std::make_shared<KvCacheManager>(std::move(config));
         FuncGuard shutdownGuard([&] { manager->shutdown(); });
 
+        auto& storage = manager->storage();
+        auto const initialLockStepFraction = storage.diskHostReserveFraction(kDiskLevel);
+        auto const initialLockStepPending = storage.diskMaxPendingWriteBytes(kDiskLevel);
+
         EXPECT_THROW(manager->setDiskHostReserveFraction(0.6F), TllmException);
         EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(size_t{512} << 20), TllmException);
         EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.5F));
         EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{2} << 30));
+        EXPECT_FLOAT_EQ(storage.diskHostReserveFraction(kDiskLevel), initialLockStepFraction);
+        EXPECT_EQ(storage.diskMaxPendingWriteBytes(kDiskLevel), initialLockStepPending);
 
         auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
         auto const hostGroup = manager->storage().getPoolGroupIndex(kHostLevel, lifeCycle);

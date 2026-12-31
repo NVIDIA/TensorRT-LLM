@@ -325,6 +325,12 @@ public:
     //! is active.
     void setDiskMaxPendingWriteBytes(size_t maxPendingBytes);
 
+    //! Return the effective host reserve fraction configured for `level`.
+    [[nodiscard]] float diskHostReserveFraction(CacheLevel level) const;
+
+    //! Return the effective pending-write byte cap configured for `level`.
+    [[nodiscard]] size_t diskMaxPendingWriteBytes(CacheLevel level) const;
+
     // ---- Query helpers -----------------------------------------------------
 
     LifeCycleRegistry const& lifeCycles() const noexcept

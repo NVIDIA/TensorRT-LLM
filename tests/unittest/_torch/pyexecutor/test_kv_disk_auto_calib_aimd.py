@@ -582,7 +582,36 @@ class TestLocksAccumulationAndEma:
             initial_max_pending_write_bytes=8 * GIB,
             allow_slow_loop=False,
         )
+        enabled_ctrl = _make_controller(
+            host_quota_bytes=512 * GIB,
+            initial_reserve_fraction=0.10,
+            initial_onboard_share=0.50,
+            initial_max_pending_write_bytes=8 * GIB,
+            allow_slow_loop=True,
+        )
 
+        # Deferred-write pressure with high write bandwidth expands the cap when slow loop is
+        # enabled, but must leave both reserve_fraction and max_pending_write_bytes untouched
+        # when allow_slow_loop=False.
+        pending_pressure = DiskCalibWindowStats(
+            elapsed_s=4.0,
+            required_write_bytes=10 * GIB,
+            write_bytes=12 * GIB,
+            busy_time_ns=1_000_000_000,
+            reserve_deferred_pages=16,
+            active_onboard=True,
+        )
+        enabled_dec = enabled_ctrl.update(pending_pressure)
+        assert enabled_dec.max_pending_changed is True
+        assert enabled_dec.max_pending_write_bytes == 24 * GIB
+
+        disabled_dec = ctrl.update(pending_pressure)
+        assert disabled_dec.reserve_changed is False
+        assert disabled_dec.max_pending_changed is False
+        assert disabled_dec.reserve_fraction == pytest.approx(0.10)
+        assert disabled_dec.max_pending_write_bytes == 8 * GIB
+
+        # Pure shortfall windows also leave reserve_fraction unchanged while fast loop still runs.
         for _ in range(10):
             dec = ctrl.update(
                 DiskCalibWindowStats(

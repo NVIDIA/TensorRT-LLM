@@ -4806,6 +4806,16 @@ void StorageManager::setDiskMaxPendingWriteBytes(size_t maxPendingBytes)
     }
 }
 
+float StorageManager::diskHostReserveFraction(CacheLevel level) const
+{
+    return mHostReserveFractionAt.at(level);
+}
+
+size_t StorageManager::diskMaxPendingWriteBytes(CacheLevel level) const
+{
+    return mMaxPendingWriteBytesAt.at(level);
+}
+
 // ---------------------------------------------------------------------------
 // Query helpers
 // ---------------------------------------------------------------------------
