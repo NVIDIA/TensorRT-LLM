@@ -21,7 +21,7 @@ This feature is a prototype: its settings may change.
 
 ## Support
 
-- The default `fa2` prefix kernel has been validated on H100 (SM90) and GB200 (SM100).
+- Validation covers the default `fa2` prefix kernel on H100 (SM90) and GB200 (SM100).
   The optional `fa4` prefix kernel supports SM90, SM100 and SM103.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`). With the legacy
   manager, planning raises an error instead of falling back.

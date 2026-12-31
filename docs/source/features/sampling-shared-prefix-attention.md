@@ -52,13 +52,16 @@ Set the environment variable before starting `trtllm-serve` or creating the `LLM
 export TLLM_FMHA_LIBS=+sampling_shared_prefix
 ```
 
-`+sampling_shared_prefix` enables shared-prefix attention on every supported GPU. On H100 (SM90),
-GB200/B200 (SM100) and B300 (SM103), add `+flash_attn4_generation` to run the remaining
+`+sampling_shared_prefix` enables shared-prefix attention on every supported GPU. On H100 (SM90)
+and GB200/B200 (SM100), add `+flash_attn4_generation` to run the remaining
 decode batches through FlashAttention-4 as well.
 
 ```bash
 export TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation
 ```
+
+B300 (SM103) also supports both libraries. For one-model EAGLE-3 on B300, compare
+decode latency with and without `+flash_attn4_generation` on your workload.
 
 No per-request setting is needed: the samples of each `n > 1` request are grouped
 automatically. Samples without a group to share with, including `n = 1` requests, are

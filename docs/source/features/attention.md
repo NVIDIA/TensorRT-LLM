@@ -36,27 +36,42 @@ The TRT-LLM backend, `TrtllmAttention`, serves as the default backend and suppor
 
 ### BF16 FlashAttention-4 for vision context
 
-TensorRT LLM can use FlashAttention-4 (FA4) for eager, full attention in
-a vision encoder on B300 (SM103). Use the `TRTLLM` attention backend and
-the FA4, QuACK and CUTLASS DSL versions in [requirements.txt](source:requirements.txt).
-Set these variables before you start the process.
+TensorRT LLM can use FlashAttention-4 (FA4) for eager, full vision attention on SM103 GPUs,
+including B300 and GB300. Validation covers B300. Use the FA4, QuACK and CUTLASS DSL
+versions in [requirements.txt](source:requirements.txt).
+
+The vision encoder must use the `TRTLLM` attention backend.
+For Qwen3-VL, `multimodal_config.encoder_attention_backend["vision"]` overrides
+`attn_backend` for images and videos. Qwen3-VL uses `attn_backend` when you omit this entry.
+See [encoder attention backends](multi-modality.md#encoder-attention-backends).
+
+Each encoder rank must have 16 query heads and 16 KV heads with head dimension 72.
+For example, tensor parallelism (TP) across two ranks splits a 16-head Qwen3-VL
+encoder into eight heads per rank. FA4 skips these layers.
+With the default encoder layout, `enable_attention_dp=True` keeps all 16 heads on each rank.
+To configure the encoder independently, set `multimodal_config.encoder_data_parallel_size`
+to the number of replicas. Each replica uses `tensor_parallel_size / encoder_data_parallel_size` ranks.
+Set both sizes to 2 for a complete encoder on each rank at TP2.
+See [multimodal encoder parallelism](parallel-strategy.md#multimodal-encoders) for restrictions.
+
+Set the following variable before you start the process.
 
 ```bash
 export TLLM_FMHA_LIBS=+flash_attn4_context
-export TLLM_LOG_LEVEL=INFO
 ```
 
 The `+` gives FA4 priority and keeps the other configured libraries as fallbacks.
-The layer must have 16 query heads, 16 KV heads and a head dimension of 72.
 FA4 accepts packed or separate BF16 Q, K and V and writes BF16 output.
-FA4 uses one dense call for equal-length segments. For mixed lengths, it uses
-one variable-length call with the encoder's cumulative sequence lengths on the GPU.
-If these offsets are unavailable, it groups consecutive segments of the same length.
+FA4 uses one dense call per layer for equal-length segments and one variable-length call per layer for mixed lengths.
+For mixed lengths, FA4 reuses the encoder's GPU offsets when available.
+Otherwise, it computes the offsets once per batch and shares them across layers.
 
 KV caching, generation, CUDA graphs, a local attention window and requests
-for softmax statistics use other libraries. Check the INFO log for
-`FMHA layer <index>: FlashAttn4ContextFmha serves`. Each library logs once
-per layer when selected, so a layer can also report a fallback.
+for softmax statistics use other libraries.
+
+To verify selection, set `TLLM_LOG_LEVEL=INFO` before startup.
+Check the log for `FMHA layer <index>: FlashAttn4ContextFmha serves`.
+The log level does not affect selection. A layer can also report a fallback.
 
 ## Implement a New Attention Backend
 

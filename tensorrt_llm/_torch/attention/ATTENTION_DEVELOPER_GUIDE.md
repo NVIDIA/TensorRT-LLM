@@ -716,10 +716,6 @@ six members.
 
 The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.
-`TLLM_FMHA_LIBS=+flash_attn4_context` prioritizes BF16 FlashAttention-4
-for eager full vision attention on SM103. It requires 16 query and KV heads,
-head dimension 72 and no KV cache. Generation and shared-prefix FA4 support
-SM90, SM100 and SM103.
 
 On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
 because compiling decode kernels for a new configuration can take minutes on a
@@ -796,10 +792,14 @@ Availability requirements must be finalized before manager construction and
 remain invariant for its lifetime. Request-varying capability requirements
 must be represented in `FmhaManager._make_cache_key`, because a cache hit
 reuses the selected library without rechecking support.
-Only layers with a `flash_attn4_context` candidate check the vision layout,
-window, and optional operands for context calls. A request for softmax
-statistics and a regular vision request use separate keys. Neither can
-reuse the other's selection.
+Override `Fmha.request_selection_key(q, k, v, metadata, forward_args)` for
+request properties that the shared key and per-step plan do not cover.
+The manager collects keys only from candidate libraries that override the hook.
+Return immutable host values. Do not retain tensors or synchronize the device.
+Keep the key next to the support checks. Separate requests that can select
+different fallback libraries, even if your library declines both.
+For example, `flash_attn4_context` keys context-only calls on the QKV layout,
+window, and optional operands. Statistics and output gating use distinct keys.
 
 For a configuration a library would serve *incorrectly* rather than not at
 all -- a failure inside the library's own kernels that selection cannot see
@@ -1070,12 +1070,22 @@ their own non-evicting lifecycle with the FP4 MLA page size, and
 `fmha/cute_dsl_mla.py` serves their generation phase, including in mixed
 batches.
 
-##### 3.2.2.8 Opt-in generation libraries
+##### 3.2.2.8 Opt-in vision and generation libraries
 
-Two libraries are off by default. `TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
-attention on every supported GPU. On SM90, SM100 and SM103, add `+flash_attn4_generation` to run the
+These three libraries are off by default.
+
+- `flash_attn4_context` (`fmha/flash_attn4_context.py`) runs eager, full BF16 vision
+  attention on SM103 without a KV cache. It requires 16 query heads and 16 KV heads
+  per encoder rank, each with head dimension 72.
+  Set `TLLM_FMHA_LIBS=+flash_attn4_context` to prioritize it.
+  See [BF16 FlashAttention-4 for vision context](../../../docs/source/features/attention.md#bf16-flashattention-4-for-vision-context).
+
+`TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
+attention on every supported GPU. On SM90 and SM100, add `+flash_attn4_generation` to run the
 remaining decode batches through FlashAttention-4 as well
-(`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`). See
+(`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`).
+SM103 also supports both libraries. For one-model EAGLE-3 on SM103, compare
+decode latency with and without `+flash_attn4_generation` on your workload. See
 [Shared-Prefix Attention for n-Sample Requests](../../../docs/source/features/sampling-shared-prefix-attention.md).
 
 - `flash_attn4_generation` (`fmha/flash_attn4_generation.py`): FlashAttention-4
