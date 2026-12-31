@@ -93,10 +93,15 @@ def test_incompatible_capture_buffer_is_reallocated(metadata, mismatch: str) -> 
     assert result.device == metadata.batch_indices_cuda.device
 
 
-@pytest.mark.parametrize("layers", [None, []])
-def test_no_capture_layers(metadata, layers) -> None:
-    metadata.layers_to_capture = layers
+def test_no_capture_layers(metadata) -> None:
+    metadata.layers_to_capture = None
     metadata.captured_hidden_states = None
     metadata.__post_init__()
     assert metadata.create_cuda_graph_metadata(1).captured_hidden_states is None
     assert not metadata.is_layer_capture(1)
+
+
+def test_empty_capture_layers_rejected(metadata) -> None:
+    metadata.layers_to_capture = []
+    with pytest.raises(ValueError, match="layers_to_capture must be non-empty"):
+        metadata.__post_init__()
