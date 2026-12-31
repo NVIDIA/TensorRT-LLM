@@ -332,6 +332,9 @@ declaration, the loader decodes uniform frames and the processor keeps them.
 | `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
 | `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. NumPy scalars give the clip a private scope that prevents KV block and encoder output reuse, while Python numbers allow sharing. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
 
+With a byte limit (`max_decoded_frame_bytes`), the loader rejects
+selections above 32,768 frames. OpenEngine always sets a byte limit.
+
 The media options are caps: the cap lowers the rule's own `num_frames` and
 `max_frames`, so the rule still places the frames, and a cap never adds
 frames. Some other serving engines treat fps as a target; here a target rate

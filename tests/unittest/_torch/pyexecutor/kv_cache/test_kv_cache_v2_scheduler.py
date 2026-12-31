@@ -259,7 +259,9 @@ DISAGG_CTX_COMPLETE = LlmRequestState.DISAGG_CONTEXT_COMPLETE.value  # 22
 # Mock factories
 # ---------------------------------------------------------------------------
 def _scheduler_request() -> Mock:
-    return make_llm_request_mock()
+    req = make_llm_request_mock()
+    req.is_attention_dp_dummy = False
+    return req
 
 
 def make_gen_request(
@@ -562,6 +564,8 @@ def make_kv_cache_manager(
     mgr.enable_joint_kv_cache_reuse = enable_joint_kv_cache_reuse
     mgr.enable_block_reuse = enable_block_reuse
     mgr.num_extra_kv_tokens = 0
+    mgr.prefetch_growth_fits.return_value = True
+    mgr.num_free_gpu_blocks.return_value = 1024
     mgr._kv_alloc_extra_tokens = 0
     mgr._reserves_disagg_completion = False
     # Real scalars, not auto-created Mocks: tests bind the real
@@ -639,12 +643,15 @@ def make_kv_cache_manager(
 
     mgr.preempt_request.side_effect = preempt_request
     # A bare Mock would answer truthily and suppress every stall check.
+    mgr.defers_generation_resume.return_value = False
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
     # Completion headroom is plentiful unless a test says otherwise.
     mgr.reserve_context_completion.return_value = True
     mgr.completion_admission_blocked.return_value = False
+    # Fresh caches pass the GPU utilization check unless a test simulates pressure.
+    mgr.can_resume_fresh_cache.return_value = True
     return mgr
 
 
@@ -692,9 +699,8 @@ def make_scheduler(
     recover_lost_kv_per_rank: bool = True,
     scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
     **scheduler_kwargs,
-) -> object:
+) -> KVCacheV2Scheduler:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
     with patch(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KVCacheManagerV2",
@@ -910,6 +916,30 @@ def test_generation_prefix_respects_evicted_tail(
     manager.suspend_request.assert_called_once_with(requests[3])
     attempts = [0, 1, 2, 2] if refused == 2 else [0, 0, 1, 2]
     assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in attempts]
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+@pytest.mark.parametrize("waiting", [0, 2], ids=["head", "middle"])
+def test_generation_prefix_skips_deferred_resume(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, waiting: int
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    manager.defers_generation_resume.side_effect = lambda req: req.py_request_id == waiting
+    scheduler = make_scheduler(manager, max_batch_size=4, max_num_tokens=8)
+    results = _observe_native_prefix(scheduler, enabled)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(1, 2, 2)] if enabled and waiting == 2 else [])
+    admitted = [rid for rid in range(4) if rid != waiting]
+    assert ids(output.generation_requests) == admitted
+    assert not output.paused_requests
+    assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in admitted]
+    manager.flush_deferred_closes.assert_not_called()
+    manager.suspend_request.assert_not_called()
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
@@ -1560,6 +1590,18 @@ class TestKVCacheFailuresGen:
         reqs = [make_gen_request(i) for i in range(3)]
         out = sched.schedule_request(reqs, set())
         assert len(out.generation_requests) == 3
+
+    def test_deferred_resume_skips_allocation_and_admits_following_requests(self):
+        mgr = make_kv_cache_manager(can_evict=True)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        waiting, ready = make_gen_request(0), make_gen_request(1)
+        mgr.defers_generation_resume.side_effect = lambda req: req is waiting
+        out = sched.schedule_request([waiting, ready], set())
+        assert ids(out.generation_requests) == [1]
+        mgr.try_allocate_generation.assert_called_once_with(ready)
+        mgr.suspend_request.assert_not_called()
+        mgr.defers_generation_resume.side_effect = None
+        assert ids(sched.schedule_request([waiting], set()).generation_requests) == [0]
 
     def test_gen_alloc_fails_no_victim(self):
         call_count = [0]
@@ -8914,6 +8956,478 @@ class TestConnectorAdmission:
         assert req.context_chunk_size == 512
         mgr.resize_context.assert_called_once_with(req, 512)
         assert sched.uncharged_park_ids == frozenset({0})
+
+
+class TestGpuResumePressureGate:
+    """Tests for KVCacheManagerV2.can_resume_fresh_cache and lazy scheduler gating."""
+
+    @staticmethod
+    def _make_stub_manager(max_util_for_resume: float = 0.95) -> KVCacheManagerV2:
+        manager = object.__new__(KVCacheManagerV2)
+        manager.kv_cache_manager_py_config = SimpleNamespace(
+            max_util_for_resume=max_util_for_resume
+        )
+        manager.impl = Mock()
+        return manager
+
+    def test_can_resume_fresh_cache_float32_threshold_and_disagg_prealloc(self) -> None:
+        """can_resume_fresh_cache matches float32 KvCache::resume and disagg prealloc reclaim."""
+        manager = self._make_stub_manager(0.95)
+
+        manager.impl.get_storage_statistics.return_value = []
+        assert manager.can_resume_fresh_cache() is True
+
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=95, available=5),
+            SimpleNamespace(total=200, unavailable=100, available=100),
+            SimpleNamespace(total=0, unavailable=0, available=0),
+        ]
+        assert manager.can_resume_fresh_cache() is True
+
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=96, available=4),
+            SimpleNamespace(total=200, unavailable=50, available=150),
+        ]
+        assert manager.can_resume_fresh_cache() is False
+
+        # Boundary parity with float32 division (diverges from float64 in both directions).
+        assert 19_000_001 / 20_000_001 > 0.95
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=20_000_001, unavailable=19_000_001, available=1_000_000),
+        ]
+        assert manager.can_resume_fresh_cache() is True
+
+        assert 31_876_711 / 33_554_433 <= 0.95
+        manager.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=20_000_001, unavailable=19_000_001, available=1_000_000),
+            SimpleNamespace(total=33_554_433, unavailable=31_876_711, available=1_677_722),
+        ]
+        assert manager.can_resume_fresh_cache() is False
+
+        # Reclaimable disaggregated preallocation allows fresh resume attempts.
+        manager.impl.get_storage_statistics.reset_mock()
+        manager._disagg_prealloc_credit = {1: 64}
+        assert manager.can_resume_fresh_cache() is True
+        manager.impl.get_storage_statistics.assert_not_called()
+
+        manager._disagg_prealloc_credit = {}
+        manager._prealloc_floor_cpp = {2: 128}
+        assert manager.can_resume_fresh_cache() is True
+        manager.impl.get_storage_statistics.assert_not_called()
+
+        manager._prealloc_floor_cpp = {}
+        assert manager.can_resume_fresh_cache() is False
+        manager.impl.get_storage_statistics.assert_called_once()
+
+    @pytest.mark.parametrize("chunking", [True, False], ids=["chunked", "non_chunked"])
+    @pytest.mark.parametrize("with_draft", [False, True], ids=["single_pool", "with_draft"])
+    def test_unsaturated_admissions_never_query_gpu_resume_check(
+        self, chunking: bool, with_draft: bool
+    ) -> None:
+        """Default admissions and below-threshold resize failures skip can_resume_fresh_cache."""
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        draft = make_kv_cache_manager(has_cache_tier_below_gpu=True) if with_draft else None
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64) if chunking else None,
+            draft_kv_cache_manager=draft,
+        )
+        reqs = [make_ctx_request(i, 128) for i in range(4)]
+
+        out = sched.schedule_request(reqs, set())
+
+        assert ids(out.context_requests) == [0, 1, 2, 3]
+        mgr.can_resume_fresh_cache.assert_not_called()
+        if draft is not None:
+            draft.can_resume_fresh_cache.assert_not_called()
+        assert sched._gpu_resume_pressure is False
+
+        # A resize failure (prepare succeeded) also leaves the pressure latch off.
+        mgr.resize_context.side_effect = lambda req, n: False
+        out2 = sched.schedule_request([make_ctx_request(10, 128)], set())
+        assert out2.context_requests == []
+        mgr.can_resume_fresh_cache.assert_not_called()
+        assert sched._gpu_resume_pressure is False
+
+    @pytest.mark.parametrize("chunking", [True, False], ids=["chunked", "non_chunked"])
+    def test_pressure_latch_caches_snapshot_and_continues_chunked_or_stops_non_chunked(
+        self, chunking: bool
+    ) -> None:
+        """Pressure latch caches one query per pass, skips in chunked mode, and stops in full mode."""
+        can_resume = False
+        allow_fresh_prepare = False
+
+        def prepare_fn(req: Mock, reuse_limit: int | None = None) -> bool:
+            if req.is_first_context_chunk and req.py_request_id not in mgr.kv_cache_map:
+                return allow_fresh_prepare
+            return True
+
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_fn,
+        )
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64) if chunking else None,
+        )
+        fresh0 = make_ctx_request(0, 128)
+        fresh1 = make_ctx_request(1, 128)
+        cont2 = make_ctx_request(2, 128, is_first_context_chunk=False)
+
+        # Pass 1: fresh0 fails prepare and trips the latch; fresh1 skips without prepare.
+        out1 = sched.schedule_request([fresh0, fresh1, cont2], set())
+        assert sched._gpu_resume_pressure is True
+        mgr.can_resume_fresh_cache.assert_called_once()
+        if chunking:
+            assert ids(out1.context_requests) == [2]
+            assert mgr.prepare_context.call_count == 2
+        else:
+            assert out1.context_requests == []
+            assert mgr.prepare_context.call_count == 1
+
+        # Pass 2: while still above threshold, fresh chunks make zero prepare calls and one query.
+        mgr.prepare_context.reset_mock()
+        mgr.can_resume_fresh_cache.reset_mock()
+        holder = make_ctx_request(3, 128, is_first_context_chunk=True)
+        mgr.kv_cache_map[3] = Mock(is_active=True, capacity=0)
+        out2 = sched.schedule_request([fresh0, fresh1, holder], set())
+        mgr.can_resume_fresh_cache.assert_called_once()
+        assert "gpu_resume_pressure=True" in sched._summarize_stall(
+            [fresh0, fresh1], [fresh0, fresh1], set(), set()
+        )
+        if chunking:
+            assert ids(out2.context_requests) == [3]
+            assert mgr.prepare_context.call_count == 1
+        else:
+            assert out2.context_requests == []
+            mgr.prepare_context.assert_not_called()
+
+        # Pass 3: utilization drops below threshold, clearing the latch on one query.
+        mgr.prepare_context.reset_mock()
+        mgr.can_resume_fresh_cache.reset_mock()
+        can_resume = True
+        allow_fresh_prepare = True
+        out3 = sched.schedule_request([fresh0, fresh1], set())
+        assert ids(out3.context_requests) == [0, 1]
+        assert sched._gpu_resume_pressure is False
+        mgr.can_resume_fresh_cache.assert_called_once()
+        assert mgr.prepare_context.call_count == 2
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["continuation", "existing_cache", "helix_cp", "dkv"],
+    )
+    def test_pressure_gate_bypassed_for_continuation_existing_cache_helix_and_dkv(
+        self, mode: str
+    ) -> None:
+        """Continuation chunks, cache holders, Helix CP, and DKV bypass the pressure gate."""
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        mgr.can_resume_fresh_cache.return_value = False
+        if mode == "helix_cp":
+            mgr._has_cp_helix = True
+        elif mode == "dkv":
+            mgr.dkv = Dkv(2, 0, 64, lambda value: [value, value])
+            mgr.has_remote_cache_level = False
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        sched._gpu_resume_pressure = True
+
+        req = make_ctx_request(0, 128, is_first_context_chunk=(mode != "continuation"))
+        if mode == "existing_cache":
+            mgr.kv_cache_map[0] = Mock(is_active=True, capacity=0)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        mgr.prepare_context.assert_called_once()
+        mgr.can_resume_fresh_cache.assert_not_called()
+
+    def test_non_chunked_completion_reservation_skips_before_pressure_stop(self) -> None:
+        """A completion-blocked newcomer returns SKIP so a cache holder behind it still runs."""
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        mgr.can_resume_fresh_cache.return_value = False
+        mgr.completion_admission_blocked.side_effect = lambda r: r.py_request_id == 0
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=None)
+        sched._gpu_resume_pressure = True
+
+        held_newcomer = make_ctx_request(0, 128)
+        holding_ctx = make_ctx_request(1, 128)
+        mgr.kv_cache_map[1] = Mock(is_active=True, capacity=0)
+
+        out = sched.schedule_request([held_newcomer, holding_ctx], set())
+
+        assert ids(out.context_requests) == [1]
+        mgr.can_resume_fresh_cache.assert_not_called()
+        mgr.prepare_context.assert_called_once_with(holding_ctx)
+
+    @pytest.mark.parametrize("chunking", [True, False], ids=["chunked", "non_chunked"])
+    def test_disagg_prealloc_reclaim_bypasses_pressure_gate_until_exhausted(
+        self, chunking: bool
+    ) -> None:
+        """While reclaimable disaggregated prealloc exists, fresh chunks still reach prepare."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=lambda req, reuse_limit=None: False,
+        )
+        mgr.kv_cache_manager_py_config = SimpleNamespace(max_util_for_resume=0.95)
+        mgr._get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=96, available=4)
+        ]
+        mgr._disagg_prealloc_credit = {99: 64}
+        mgr._prealloc_floor_cpp = {}
+        mgr.can_resume_fresh_cache.side_effect = lambda: KVCacheManagerV2.can_resume_fresh_cache(
+            mgr
+        )
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64) if chunking else None,
+        )
+        req = make_ctx_request(0, 128)
+
+        # Credit present: prepare is attempted and pressure does not latch.
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+        assert sched._gpu_resume_pressure is False
+
+        # Credit exhausted: failed prepare latches pressure and blocks the next pass.
+        mgr._disagg_prealloc_credit = {}
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 2
+        assert sched._gpu_resume_pressure is True
+
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 2
+
+    @pytest.mark.parametrize("pairing", ["joint", "unpaired", "shared"])
+    def test_draft_manager_pressure_gate_joint_unpaired_and_shared(self, pairing: str) -> None:
+        """Separate draft pools trigger and release the pressure gate; shared pools query once."""
+        target = make_kv_cache_manager(
+            enable_joint_kv_cache_reuse=(pairing == "joint"),
+            has_cache_tier_below_gpu=True,
+        )
+        draft = (
+            target if pairing == "shared" else make_kv_cache_manager(has_cache_tier_below_gpu=True)
+        )
+        sched = make_scheduler(
+            target,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            draft_kv_cache_manager=draft,
+        )
+        req = make_ctx_request(0, 128)
+
+        if pairing == "shared":
+            target.prepare_context.side_effect = [False, True]
+            target.can_resume_fresh_cache.side_effect = [False, False, True]
+            assert sched.schedule_request([req], set()).context_requests == []
+            assert target.can_resume_fresh_cache.call_count == 1
+            assert sched._gpu_resume_pressure is True
+
+            assert sched.schedule_request([req], set()).context_requests == []
+            assert target.can_resume_fresh_cache.call_count == 2
+            assert target.prepare_context.call_count == 1
+
+            assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+            assert target.can_resume_fresh_cache.call_count == 3
+            assert sched._gpu_resume_pressure is False
+            return
+
+        draft_can_resume = False
+        draft.can_resume_fresh_cache.side_effect = lambda: draft_can_resume
+        if pairing == "joint":
+            draft.prepare_context_cache.side_effect = [None, 0]
+            target.prepare_context_cache.side_effect = [0]
+        else:
+            draft.admit_mirror.side_effect = [False, True]
+
+        # Pass 1: draft failure trips pressure latch.
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert sched._gpu_resume_pressure is True
+
+        # Pass 2: pressure gate skips before touching target or draft preparation.
+        assert sched.schedule_request([req], set()).context_requests == []
+        if pairing == "joint":
+            assert draft.prepare_context_cache.call_count == 1
+        else:
+            assert draft.admit_mirror.call_count == 1
+
+        # Pass 3: draft utilization drops and admission succeeds.
+        draft_can_resume = True
+        assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+        assert sched._gpu_resume_pressure is False
+
+    def test_remote_mem_error_invalidates_cached_resume_snapshot_in_same_pass(self) -> None:
+        """RemoteMemError recovery clears the cached Phase-2 snapshot so later fresh chunks re-check."""
+        can_resume = False
+
+        def prepare_fn(req: Mock, reuse_limit: int | None = None) -> bool:
+            nonlocal can_resume
+            if req.py_request_id == 1:
+                can_resume = True
+                raise RemoteMemError("remote tier lost")
+            return True
+
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_fn,
+        )
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        sched._gpu_resume_pressure = True
+
+        fresh0 = make_ctx_request(0, 128)
+        cont1 = make_ctx_request(1, 128, is_first_context_chunk=False)
+        fresh2 = make_ctx_request(2, 128)
+
+        out = sched.schedule_request([fresh0, cont1, fresh2], set())
+
+        assert ids(out.context_requests) == [2]
+        assert sched._gpu_resume_pressure is False
+        assert mgr.can_resume_fresh_cache.call_count == 2
+
+    def test_normal_attempt_cleanup_invalidates_cached_resume_snapshot_in_same_pass(self) -> None:
+        """An ordinary scheduling attempt resets the cached Phase-2 snapshot before later fresh chunks."""
+        can_resume = False
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 1,
+        )
+        orig_free = mgr.free_resources.side_effect
+
+        def free_and_recover(req: Mock) -> None:
+            nonlocal can_resume
+            if orig_free is not None:
+                orig_free(req)
+            if req.py_request_id == 1:
+                can_resume = True
+
+        mgr.free_resources.side_effect = free_and_recover
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        sched._gpu_resume_pressure = True
+
+        fresh0 = make_ctx_request(0, 128)
+        holder1 = make_ctx_request(1, 128, is_first_context_chunk=True)
+        mgr.kv_cache_map[1] = Mock(is_active=True, capacity=64)
+        fresh2 = make_ctx_request(2, 128)
+
+        out = sched.schedule_request([fresh0, holder1, fresh2], set())
+
+        assert ids(out.context_requests) == [2]
+        assert sched._gpu_resume_pressure is False
+        assert mgr.can_resume_fresh_cache.call_count == 2
+
+    def test_consecutive_below_threshold_prepare_failures_query_once_per_pass(self) -> None:
+        """Consecutive failed fresh first chunks below threshold reuse one resume-check snapshot."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=lambda req, reuse_limit=None: False,
+        )
+        mgr.can_resume_fresh_cache.return_value = True
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+
+        fresh0 = make_ctx_request(0, 128)
+        fresh1 = make_ctx_request(1, 128)
+        out = sched.schedule_request([fresh0, fresh1], set())
+
+        assert out.context_requests == []
+        assert sched._gpu_resume_pressure is False
+        assert mgr.prepare_context.call_count == 2
+        assert mgr.can_resume_fresh_cache.call_count == 1
+
+    def test_admitted_fresh_chunk_invalidates_cached_true_snapshot_before_later_failure(
+        self,
+    ) -> None:
+        """An admitted fresh chunk clears a cached True snapshot so a later failure latches pressure."""
+        can_resume = True
+
+        def prepare_fn(req: Mock, reuse_limit: int | None = None) -> bool:
+            return req.py_request_id == 1
+
+        def resize_fn(req: Mock, num_tokens: int) -> bool:
+            nonlocal can_resume
+            if req.py_request_id == 1:
+                can_resume = False
+            return True
+
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_fn,
+            resize_context_fn=resize_fn,
+        )
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+
+        reqs = [make_ctx_request(i, 128) for i in range(4)]
+        out = sched.schedule_request(reqs, set())
+
+        assert ids(out.context_requests) == [1]
+        assert sched._gpu_resume_pressure is True
+        assert mgr.can_resume_fresh_cache.call_count == 2
+        assert mgr.prepare_context.call_count == 3
+
+    def test_pipeline_parallel_below_threshold_failure_retries_every_pass(self) -> None:
+        """Under pipeline parallelism, below-threshold failures retry on the next pass without backoff."""
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=Mock(side_effect=[False, True]),
+        )
+        mgr.mapping = SimpleNamespace(pp_size=2, tp_size=1, cp_size=1, enable_attention_dp=False)
+        mgr.can_resume_fresh_cache.return_value = True
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        req = make_ctx_request(0, 128)
+
+        assert sched.schedule_request([req], set()).context_requests == []
+        assert sched._gpu_resume_pressure is False
+        assert mgr.prepare_context.call_count == 1
+
+        out = sched.schedule_request([req], set())
+        assert ids(out.context_requests) == [0]
+        assert mgr.prepare_context.call_count == 2
+
+    def test_oop_retry_gate_coexists_with_gpu_resume_pressure_gate(self) -> None:
+        """Below-threshold resize failures stay in ctx_oop_retry_gate; above-threshold failures latch pressure."""
+        can_resume = True
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            resize_context_fn=lambda req, n: False,
+        )
+        mgr.impl = Mock()
+        mgr.impl.cache_tier_list = [0]
+        mgr.impl.get_storage_statistics.return_value = [
+            SimpleNamespace(total=100, unavailable=70, available=30, evictable=0)
+        ]
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            ctx_oop_retry_gate=True,
+        )
+        assert sched._oop_gate_track is True
+        req0 = make_ctx_request(0, 128)
+
+        # Below-threshold resize failure is replayed by _oop_gate without latching pressure.
+        assert sched.schedule_request([req0], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+        assert 0 in sched._oop_gate_fail
+        assert sched._gpu_resume_pressure is False
+        mgr.can_resume_fresh_cache.assert_not_called()
+
+        assert sched.schedule_request([req0], set()).context_requests == []
+        assert mgr.prepare_context.call_count == 1
+
+        # Above-threshold prepare failure on a new arrival latches pressure and skips further arrivals.
+        can_resume = False
+        mgr.prepare_context.side_effect = lambda req, reuse_limit=None: False
+        req1 = make_ctx_request(1, 128)
+        req2 = make_ctx_request(2, 128)
+        assert sched.schedule_request([req1, req2], set()).context_requests == []
+        assert sched._gpu_resume_pressure is True
+        assert mgr.prepare_context.call_count == 2
 
 
 # ===========================================================================

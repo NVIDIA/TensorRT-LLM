@@ -402,7 +402,9 @@ def _expected_mm_event_hashes(llm: LLM, inp: TextPrompt,
     }
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True])
 @pytest.mark.parametrize("use_uuids", [False, True])
 def test_kv_event_mm_keys_with_uuid(use_uuids, use_kv_cache_manager_v2):
     """V2 emits digest plus UUID; V1 preserves the UUID as its hash label."""
@@ -484,7 +486,9 @@ def _load_inputs_with_uuids(llm: LLM, prompts, media, uuids):
     return inputs
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True])
 @pytest.mark.parametrize("uuids", [
     ["custom-uuid-first", None],
     ["uuid-img-a", "uuid-img-b"],
@@ -562,7 +566,9 @@ def test_kv_event_mm_keys_with_partial_uuids(uuids, use_kv_cache_manager_v2):
                             if use_kv_cache_manager_v2 else set())
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True])
 def test_kv_event_mm_keys_with_uuid_multiple_prompts(use_kv_cache_manager_v2):
     """Check MM event identities across multiple requests with distinct UUIDs."""
     encoder_model_dir = _QWEN_3_VL_DIR
@@ -632,7 +638,9 @@ def test_kv_event_mm_keys_with_uuid_multiple_prompts(use_kv_cache_manager_v2):
     assert mm_key_uuids == (set(uuids) if use_kv_cache_manager_v2 else set())
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True])
 def test_kv_event_mm_keys_with_very_long_uuid(use_kv_cache_manager_v2):
     """Long UUIDs remain intact in V1 labels and V2 UUID fields."""
     encoder_model_dir = _QWEN_3_VL_DIR

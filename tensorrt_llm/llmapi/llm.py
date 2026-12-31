@@ -21,7 +21,8 @@ import socket
 import threading
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
@@ -89,6 +90,20 @@ from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
 from .utils import (append_docstring, exception_handler, logger_debug,
                     set_api_status)
+
+
+@contextmanager
+def _processor_option_errors(
+        options: Mapping[str, Any] | None) -> Iterator[None]:
+    """Classify rejections only while the processor applies request options."""
+    try:
+        yield
+    except Exception as error:
+        # Processors can reject options with model-specific exception types.
+        if not options:
+            raise
+        reason = str(error) or type(error).__name__
+        raise RequestRejectedError(f"mm_processor_kwargs: {reason}") from error
 
 
 def _has_mm_handoff(handoff: Optional[DisaggregatedParams]) -> bool:
@@ -1561,7 +1576,9 @@ class BaseLLM:
                             "worker that encodes it.")
                 input_processor_with_hash = create_input_processor_with_hash(
                     self.input_processor)
-                with nvtx_range_debug("input_processor_with_hash"):
+                with nvtx_range_debug(
+                        "input_processor_with_hash"), _processor_option_errors(
+                            inputs.get("mm_processor_kwargs")):
                     prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
                         inputs, sampling_params)
             elif 'multi_modal_embeddings' in inputs:
@@ -1574,7 +1591,9 @@ class BaseLLM:
                     prompt_token_ids, extra_processed_inputs,
                     cast(BaseMultimodalInputProcessor, self.input_processor))
             else:
-                with nvtx_range_debug("input_processor"):
+                with nvtx_range_debug(
+                        "input_processor"), _processor_option_errors(
+                            inputs.get("mm_processor_kwargs")):
                     prompt_token_ids, extra_processed_inputs = self.input_processor(
                         inputs, sampling_params)
             prompt = inputs.get(
@@ -2444,19 +2463,29 @@ class BaseLLM:
 
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
-        if hasattr(self, "_executor") and self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown()
+            if getattr(executor, "shutdown_complete", True) is not False:
+                if getattr(self, "_executor", None) is executor:
+                    self._executor = None
 
-        if hasattr(self,
-                   "_encoder_executor") and self._encoder_executor is not None:
-            self._encoder_executor.shutdown()
-            self._encoder_executor = None
+        encoder_executor = getattr(self, "_encoder_executor", None)
+        if encoder_executor is not None:
+            encoder_executor.shutdown()
+            if getattr(encoder_executor, "shutdown_complete",
+                       True) is not False:
+                if getattr(self, "_encoder_executor", None) is encoder_executor:
+                    self._encoder_executor = None
 
-        if (hasattr(self, 'mpi_session') and self.mpi_session is not None
+        if (getattr(self, "_executor", None) is None
+                and getattr(self, "_encoder_executor", None) is None
                 and getattr(self, "_owns_mpi_session", True)):
-            self.mpi_session.shutdown()
-            self.mpi_session = None
+            mpi_session = getattr(self, "mpi_session", None)
+            if mpi_session is not None:
+                mpi_session.shutdown()
+                if getattr(self, "mpi_session", None) is mpi_session:
+                    self.mpi_session = None
 
     def _record_usage_shutdown(self) -> None:
         """Update the process counter at most once for this LLM object."""
@@ -2491,7 +2520,11 @@ class BaseLLM:
             bool: True if the LLM is healthy, False otherwise.
         """
         if self._encode_only:
-            return getattr(self, "_encoder_executor", None) is not None
+            encoder_executor = getattr(self, "_encoder_executor", None)
+            if encoder_executor is None:
+                return False
+            return (getattr(encoder_executor, "doing_shutdown", False)
+                    is not True)
         executor = getattr(self, "_executor", None)
         if executor is not None:
             return executor.check_health()

@@ -57,6 +57,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
 )
 from tensorrt_llm.inputs.multimodal_data import VideoData
+from tensorrt_llm.inputs.tokenization import _tokenize_ids, _tokenize_text
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import prefer_pinned
@@ -79,6 +80,7 @@ from ..modules.layer_norm import LayerNorm
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
 from .checkpoints.base_weight_loader import ConsumableWeightsDict
+from .kimi_k3_processor_utils import _checked_media_ids
 from .modeling_deepseekv3 import DeepseekV3ForCausalLM
 from .modeling_multimodal_encoder import MultimodalEncoderMixin
 from .modeling_multimodal_utils import (
@@ -1162,8 +1164,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
 
         # Text-only path
         if not images and not videos:
-            token_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
-            return token_ids.to(torch.int32).tolist(), {}
+            return _tokenize_ids(self._tokenizer, text_prompt, int32=True), {}
 
         # Build the ``medias`` list expected by KimiK25Processor.
         # The HF processor accepts either ``messages`` (chat format) or
@@ -1286,16 +1287,9 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
             image_processor = getattr(
                 self._processor, "image_processor", self._processor.media_processor
             )
-            preprocessed = image_processor.preprocess(medias, return_tensors="pt")
-            text_inputs = self._tokenizer(text_prompt, return_tensors="pt")
-            # Merge into a single dict matching the processor's output format.
-            # Both BatchFeature and BatchEncoding support dict-like iteration.
-            processed = dict(text_inputs)
-            processed.update(dict(preprocessed))
+            processed = image_processor.preprocess(medias, return_tensors="pt")
         else:
             processed = self._processor(medias=medias, text=text_prompt, return_tensors="pt")
-
-        input_ids = processed["input_ids"][0]
 
         # Expand each single <|media_pad|> placeholder into N copies so that
         # fuse_input_embeds sees the correct number of MM tokens.
@@ -1315,6 +1309,10 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
 
         multimodal_data: Dict[str, Any] = {}
         grid_thws = processed.get("grid_thws", processed.get("image_grid_thw"))
+        if videos:
+            input_ids = _tokenize_ids(self._tokenizer, text_prompt, int32=grid_thws is None)
+        else:
+            input_ids = processed["input_ids"][0]
         if grid_thws is not None:
             vision_cfg = getattr(self._config, "vision_config", self._config)
             if hasattr(vision_cfg, "merge_kernel_size"):
@@ -1326,7 +1324,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
 
             new_ids: List[int] = []
             media_idx = 0
-            for tok in input_ids.tolist():
+            for tok in _checked_media_ids(input_ids):
                 if tok == self._media_placeholder_token_id:
                     if media_idx >= len(tokens_per_media):
                         raise ValueError(
@@ -1346,14 +1344,16 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     f"Kimi prompt has {media_idx} media placeholders for "
                     f"{len(tokens_per_media)} media chunks"
                 )
-            input_ids = torch.tensor(new_ids, dtype=torch.int32)
-
             chunk_counts = iter(tokens_per_media)
             multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
                 refs,
                 output_embedding_lengths=[
                     sum(next(chunk_counts) for _ in item_media[ref]) for ref in refs
                 ],
+            )
+        else:
+            new_ids = (
+                input_ids if isinstance(input_ids, list) else input_ids.to(torch.int32).tolist()
             )
         # Build multimodal_data dict with pixel values and grid_thws.
         # MoonViT3d requires image_grid_thw for 3D patch embedding.
@@ -1378,9 +1378,7 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                 mm_entry["image_grid_thw"] = gt
             multimodal_data["image"] = mm_entry
 
-        return input_ids.to(torch.int32).tolist(), {
-            "multimodal_data": multimodal_data,
-        }
+        return new_ids, {"multimodal_data": multimodal_data}
 
     def build_disagg_prefill_multimodal_inputs(
         self,
@@ -1415,43 +1413,34 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     f"must match model hidden size {expected_hidden_size}"
                 )
 
-        input_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
-
+        input_ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt").input_ids[0]
         placeholder_id = self._media_placeholder_token_id
-        image_mask = input_ids == self._media_placeholder_token_id
-        image_positions = torch.where(image_mask)[0]
+        image_positions = torch.where(input_ids == placeholder_id)[0].tolist()
         num_images = len(image_positions)
         assert num_images == len(mm_handles), (
             f"Number of placeholders ({num_images}) must match "
             f"number of mm_handles ({len(mm_handles)})"
         )
 
-        total_mm_tokens = sum(h["tensor_size"][0] for h in mm_handles)
-        final_length = len(input_ids) - num_images + total_mm_tokens
-
-        expanded_ids = torch.empty(final_length, dtype=input_ids.dtype)
-        write_pos = 0
-        image_cnt = 0
+        token_ids = input_ids.to(torch.int32).tolist()
+        expanded_ids: list[int] = []
         mm_token_length = []
         mm_token_offsets = []
+        start = 0
+        for pos, handle in zip(image_positions, mm_handles):
+            expanded_ids.extend(token_ids[start:pos])
+            mm_token_offsets.append(len(expanded_ids))
+            length = handle["tensor_size"][0]
+            mm_token_length.append(length)
+            expanded_ids.extend([token_ids[pos]] * length)
+            start = pos + 1
+        expanded_ids.extend(token_ids[start:])
 
-        for read_pos in range(len(input_ids)):
-            if input_ids[read_pos] == self._media_placeholder_token_id:
-                mm_token_num = mm_handles[image_cnt]["tensor_size"][0]
-                expanded_ids[write_pos : write_pos + mm_token_num] = placeholder_id
-                mm_token_offsets.append(write_pos)
-                mm_token_length.append(mm_token_num)
-                write_pos += mm_token_num
-                image_cnt += 1
-            else:
-                expanded_ids[write_pos] = input_ids[read_pos]
-                write_pos += 1
-
-        return expanded_ids.to(torch.int32).tolist(), MultimodalParams.from_embeddings(
+        return expanded_ids, MultimodalParams.from_embeddings(
             mm_handles,
             MultimodalItemMetadata(
                 [("image", i) for i in range(len(mm_handles))],
-                output_embedding_lengths=[handle["tensor_size"][0] for handle in mm_handles],
+                output_embedding_lengths=mm_token_length,
             ),
             multimodal_hashes=mm_hashes,
             multimodal_lengths=mm_token_length,

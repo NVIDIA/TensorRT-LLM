@@ -19,7 +19,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
 from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
-                                  MultimodalItemMetadata)
+                                  MultimodalItemMetadata, _call_hf_processor)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -103,12 +103,14 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         do_rescale = self.processor.image_processor.do_rescale
         if images is not None and isinstance(images[0], torch.Tensor):
             do_rescale = False
-        processor_output = self.processor(
-            text=text_prompt,
-            images=images,
-            do_rescale=do_rescale,
-            return_tensors="pt",
-        ).to(dtype=self.dtype)
+        processor_output = _call_hf_processor(
+            self.processor,
+            dict(
+                text=text_prompt,
+                images=images,
+                do_rescale=do_rescale,
+                return_tensors="pt",
+            )).to(dtype=self.dtype)
 
         input_ids = processor_output["input_ids"]
         pixel_values = processor_output.get("pixel_values")

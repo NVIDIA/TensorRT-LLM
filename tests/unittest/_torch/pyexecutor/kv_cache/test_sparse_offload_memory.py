@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import replace
+
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
@@ -37,22 +39,17 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
     AttnLifeCycle,
-    Batch,
     BatchDesc,
     BufferConfig,
-    BufferId,
     CacheTier,
-    CudaStream,
     DataRole,
     GpuCacheTierConfig,
     KVCacheDesc,
-    KVCacheManager,
     KVCacheManagerConfig,
     LayerId,
     SparseCacheConfig,
     SsmLayerConfig,
     _introspection,
-    sparse_resolve_shared_bytes,
 )
 
 TOKENS_PER_BLOCK = 128
@@ -75,10 +72,8 @@ V4_FLASH_BATCH = SparseBatchShape(
     selection_widths=(512,),
     layer_counts=(2,),
     flush_capacities=(256,),
+    max_in_flight_units=(1,),
     index_table_entries=2,
-    in_flight_units=(1,),
-    copy_descriptors=4,
-    index_table_count=2,
 )
 # The Batch and DeepSeek-V4's attention metadata offload state, of which the eager
 # and the CUDA graph metadata each hold one: 64 MiB of dequantized NVFP4 rows and
@@ -109,6 +104,7 @@ def _sparse_layer(
     *,
     fetched: bool = True,
     selection_id: int | None = None,
+    wide_probe: bool = False,
 ) -> AttentionLayerConfig:
     """A V4-Flash CSA layer: offloaded NVFP4 rows beside the GPU-resident fp4 indexer.
 
@@ -124,6 +120,7 @@ def _sparse_layer(
             max_cached_units=max_cached_units,
             unit_tokens=4,
             selection_id=selection_id,
+            wide_probe=wide_probe,
         )
         if fetched
         else None,
@@ -175,24 +172,49 @@ def test_units_per_page(unit_tokens: int | None, units_per_page: int) -> None:
 def test_sparse_max_seq_len_includes_the_in_flight_ordinal(
     unit_tokens: int, window: int | None
 ) -> None:
+    last_supported_length = 262_143 * unit_tokens - 1
     layer = _layer(
         7,
         ("data", 128 * 576, True),
         window=window,
-        sparse_cache=SparseCacheConfig(
-            num_selected_blocks=2, max_cached_units=128, unit_tokens=unit_tokens
+        sparse_cache=sparse_cache_config(
+            num_selected_units=2,
+            unit_tokens=unit_tokens,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=last_supported_length,
+            gpu_cache_factor=1.0,
+            max_in_flight_tokens=1,
         ),
     )
-    assert layer.sparse_cache.max_unit_ordinal == 16_777_214
-    last_supported_length = 16_777_215 * unit_tokens - 1
+    assert layer.sparse_cache is not None
+    assert layer.sparse_cache.max_unit_ordinal == 262_142
     # Partial units use floor division, and a window does not rebase ordinals.
-    for length in (16_777_214 * unit_tokens, last_supported_length):
+    for length in (262_142 * unit_tokens, last_supported_length):
         validate_sparse_max_seq_len([layer], max_seq_len=length)
-    for length in (last_supported_length + 1, 16_777_216 * unit_tokens):
+    for length in (last_supported_length + 1, 262_144 * unit_tokens):
         with pytest.raises(ValueError, match=f"layer 7 with unit_tokens={unit_tokens}") as exc:
             validate_sparse_max_seq_len([layer], max_seq_len=length)
         assert f"max_seq_len={length}" in str(exc.value)
         assert f"Set max_seq_len <= {last_supported_length}" in str(exc.value)
+
+
+@pytest.mark.cpu_only
+def test_wide_token_probe_accepts_the_one_million_token_watermark() -> None:
+    layer = _layer(
+        0,
+        ("key", 4096, True),
+        sparse_cache=sparse_cache_config(
+            num_selected_units=2,
+            unit_tokens=1,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=262_143,
+            gpu_cache_factor=1.0,
+            max_in_flight_tokens=1,
+        ),
+    )
+    validate_sparse_max_seq_len([layer], max_seq_len=1 << 20)
+    with pytest.raises(ValueError, match="Set max_seq_len <= 1048576"):
+        validate_sparse_max_seq_len([layer], max_seq_len=(1 << 20) + 1)
 
 
 @pytest.mark.cpu_only
@@ -203,33 +225,9 @@ def test_sparse_max_seq_len_checks_each_layers_unit_size() -> None:
         num_selected_blocks=2, max_cached_units=128, unit_tokens=1
     )
 
-    validate_sparse_max_seq_len([compressed, token_sparse], max_seq_len=1_048_576)
-    validate_sparse_max_seq_len([compressed], max_seq_len=1 << 24)
+    validate_sparse_max_seq_len([compressed], max_seq_len=1_000_000)
     with pytest.raises(ValueError, match="layer 1 with unit_tokens=1"):
-        validate_sparse_max_seq_len([compressed, token_sparse], max_seq_len=1 << 24)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("max_input_tokens", [1, 10])
-def test_sparse_max_seq_len_clamps_to_int32_max(max_input_tokens: int) -> None:
-    # For unit_tokens >= 129, (max_unit_ordinal + 1) * unit_tokens exceeds INT32_MAX;
-    # Python sizing must match native KvCacheManager::_computeSparseCacheShape clamping.
-    layer = _layer(
-        7,
-        ("data", 129 * 576, True),
-        sparse_cache=SparseCacheConfig(
-            num_selected_blocks=2,
-            max_cached_units=128,
-            unit_tokens=129,
-            max_input_tokens=max_input_tokens,
-        ),
-    )
-    last_supported_length = ((1 << 31) - 1) - max_input_tokens
-    validate_sparse_max_seq_len([layer], max_seq_len=last_supported_length)
-    with pytest.raises(ValueError, match="layer 7 with unit_tokens=129") as exc:
-        validate_sparse_max_seq_len([layer], max_seq_len=last_supported_length + 1)
-    assert f"max_seq_len={last_supported_length + 1}" in str(exc.value)
-    assert f"Set max_seq_len <= {last_supported_length}" in str(exc.value)
+        validate_sparse_max_seq_len([compressed, token_sparse], max_seq_len=1_000_000)
 
 
 @pytest.mark.cpu_only
@@ -319,8 +317,9 @@ def test_arena_follows_the_batch_rows() -> None:
 
 
 @pytest.mark.cpu_only
-def test_layers_of_one_arena_must_agree_on_the_cache() -> None:
-    layers = [_sparse_layer(0, 17 * 32), _sparse_layer(1, 33 * 32)]
+@pytest.mark.parametrize(("units", "wide_probe"), [(17 * 32, False), (33 * 32, True)])
+def test_layers_of_one_arena_must_agree_on_the_cache(units: int, wide_probe: bool) -> None:
+    layers = [_sparse_layer(0, units, wide_probe=wide_probe), _sparse_layer(1, 33 * 32)]
 
     with pytest.raises(ValueError, match="same sparse_cache"):
         sparse_arena_shapes(layers, tokens_per_block=TOKENS_PER_BLOCK)
@@ -381,14 +380,6 @@ def test_no_arena_without_a_fetch_path_or_leases() -> None:
     # A sparse buffer without a fetch path has no cache to lease.
     unfetched = _sparse_layer(0, fetched=False)
     assert sparse_arena_bytes(_config([unfetched], lease_constraint), 4) == 0
-    # A zero-size sparse buffer is not fetched and needs no arena or block size.
-    zero_sized = _layer(
-        0,
-        ("data", 0, True),
-        ("indexer", 4096, False),
-        sparse_cache=SparseCacheConfig(num_selected_blocks=2, max_cached_units=32, unit_tokens=4),
-    )
-    assert sparse_arena_bytes(_config([zero_sized], lease_constraint), 4) == 0
     # No rows to seat means no leases, whatever the layers declare.
     assert sparse_arena_bytes(_config([_sparse_layer(0)], []), 0) == 0
 
@@ -469,209 +460,30 @@ def test_life_cycle_with_only_sparse_buffers_is_rejected() -> None:
 
 @pytest.mark.cpu_only
 def test_batch_matches_native_layout() -> None:
-    # The step clock occupies one aligned array between the two watermarks and leases.
-    assert V4_FLASH_BATCH.block_bytes == 4 * 256 * (3 * 8196 + 3) + 16
-    assert V4_FLASH_BATCH.mirror_bytes == 3 * 256 * 4 + 16
+    # Three int32 page tables of 8,196 pages, two watermarks per row, and one arena slot
+    # per row, which serves every life cycle.
+    assert V4_FLASH_BATCH.block_bytes == 4 * 256 * (3 * 8196 + 2 + 1)
+    assert V4_FLASH_BATCH.block_bytes == 25_181_184
+    # The mirror carries only the block's tail: what a captured kernel reads.
+    assert V4_FLASH_BATCH.mirror_bytes == 4 * 256 * (2 + 1) == 3_072
+    # The staging copy is mapped in whole 4 KiB pages.
     assert V4_FLASH_BATCH.staging_bytes == 25_182_208
-    # Slot arrays, fetch/flush lists, both banks of counters, flush counts and ranges.
-    work = 256 * (512 + 2) + 4 * 256 * (512 + 2) + 2 * 2 + 256 * 2 + 4 * 256 * 3
-    # One hit/miss counter, four copy descriptors and two tables with one offset each.
-    assert V4_FLASH_BATCH.fetch_scratch_bytes == 4 * work + 24 + 4 * 64 + 2 * (64 + 4)
+    # Per row: a slot per selected unit, a miss count and the unit in flight. Then the
+    # two compacted work lists -- a row, an ordinal, a slot and a chunk mask per entry --
+    # one for the fetch, sized for every row missing its whole selection, and one per
+    # layer for the write-back, sized by the step's token budget; each of the two layers
+    # keeps a total for both. Then each of the three life cycles' write-back ranges, four
+    # fields per row, and its unit size.
+    assert V4_FLASH_BATCH.fetch_scratch_bytes == 4 * (
+        256 * (512 + 2) + (4 * 256 * 512 + 2) + 2 * (4 * 256 + 1) + 256 * 2 + 3 * (4 * 256 + 1)
+    )
+    assert V4_FLASH_BATCH.fetch_scratch_bytes == 2_646_044
+    # The fetch and the write-back read converted indices: a table per sparse buffer,
+    # shared by the life cycle's layers since nothing substitutes a scratch slot there.
     assert V4_FLASH_BATCH.index_table_bytes == 4 * 2 * 256 * 8196 == 16_785_408
-    assert V4_FLASH_BATCH.device_bytes == 25_181_200 + 3_088 + 16_785_408 + 2_646_448
-
-
-@pytest.mark.cpu_only
-def test_verify_workspace_and_overlap_capacity() -> None:
-    cache = sparse_cache_config(
-        num_selected_units=8192,
-        unit_tokens=1,
-        tokens_per_block=32,
-        gpu_cache_factor=1.5,
-        selection_id=-69,
-        max_input_tokens=10,
-    )
-    assert cache.max_input_tokens == 10
-    assert cache.max_cached_units == 385 * 32
-    layers = [
-        _layer(i, ("key", 32 * 656, True), ("index", 4096, False), sparse_cache=cache)
-        for i in range(68, 71)
-    ]
-    for max_seq_len in (1 << 20, 1_048_581, 1_048_584):
-        validate_sparse_max_seq_len(layers, max_seq_len=max_seq_len)
-    with pytest.raises(ValueError, match="ordinal"):
-        validate_sparse_max_seq_len(layers, max_seq_len=(1 << 24) - 10)
-    (arena,) = sparse_arena_shapes(layers, tokens_per_block=32)
-    assert arena.num_selections == 1 and arena.num_layers == 3
-    assert arena.layout_bytes(0) == 128 * 656 + 3 * 256
-
-    # 16,384 split probe buckets, entries and flags, aligned misses, age histogram.
-    needed = 16_384 * 6 + 12_320 * 5 + 32_816 + 16_416 + 256 * 4
-    assert sparse_resolve_shared_bytes(12_320, 8192, 10, False) == needed == 210_160
-    assert sparse_resolve_shared_bytes(12_320, 8192, 10, True) == 288_128
-
-    def batch(limit: int, budget: int | None = None) -> SparseBatchShape:
-        return sparse_batch_shape(
-            layers,
-            tokens_per_block=32,
-            max_batch_size=3,
-            max_blocks_per_seq=32_772,
-            max_total_input_tokens=budget,
-            resolve_shared_limit_bytes=limit,
-        )
-
-    shared, fallback = batch(needed), batch(needed - 1)
-    assert shared.selection_widths == (8192,) and shared.in_flight_units == (10,)
-    assert shared.flush_capacities == (30,)
-    assert batch(needed, 30).flush_capacities == (33,)
-    p_cfg = SparseCacheConfig(2, 16, 128, 0, True, 4)
-    p = _layer(0, ("key", 8192, True), ("index", 1024, False), sparse_cache=p_cfg)
-    assert sparse_batch_shape(
-        [p],
-        tokens_per_block=128,
-        max_batch_size=4,
-        max_blocks_per_seq=64,
-        max_total_input_tokens=128,
-        resolve_shared_limit_bytes=needed,
-    ).flush_capacities == (9,)
-    with pytest.raises(ValueError, match="int32 limit"):
-        batch(needed, 1 << 31)
-    assert shared.index_table_entries == shared.index_table_count == 1
-    assert shared.block_bytes == 3 * 32_772 * 4 + 64
-    assert shared.mirror_bytes == 60
-    assert shared.resolve_workspace_bytes == 0
-    assert fallback.resolve_workspace_bytes == 3 * needed + 12
-    assert fallback.device_bytes - shared.device_bytes == 3 * needed + 12
-    assert fallback.staging_bytes == shared.staging_bytes
-    layers[1].sparse_cache = SparseCacheConfig(8192, 12_320, 1, -69, False, 6)
-    with pytest.raises(ValueError, match="same sparse_cache"):
-        batch(needed)
-
-
-@pytest.mark.cpu_only
-def test_sparse_batch_shape_requires_uniform_unit_chunks() -> None:
-    cache = sparse_cache_config(
-        num_selected_units=8192,
-        unit_tokens=1,
-        tokens_per_block=32,
-        gpu_cache_factor=1.5,
-        selection_id=-69,
-        max_input_tokens=10,
-    )
-
-    def make_layer(layer_id: int, *chunks: int) -> AttentionLayerConfig:
-        buffers = [
-            BufferConfig(
-                role=DataRole(f"key_{idx}"), size=32 * 656, is_sparse=True, sparse_unit_chunks=c
-            )
-            for idx, c in enumerate(chunks)
-        ]
-        buffers.append(BufferConfig(role=DataRole("index"), size=4096, is_sparse=False))
-        return AttentionLayerConfig(layer_id=LayerId(layer_id), buffers=buffers, sparse_cache=cache)
-
-    multi_chunk_needed = sparse_resolve_shared_bytes(12_320, 8192, 10, True)
-    uniform_layers = [make_layer(68, 2, 2), make_layer(69, 2)]
-    shared = sparse_batch_shape(
-        uniform_layers,
-        tokens_per_block=32,
-        max_batch_size=3,
-        max_blocks_per_seq=32_772,
-        resolve_shared_limit_bytes=multi_chunk_needed,
-    )
-    fallback = sparse_batch_shape(
-        uniform_layers,
-        tokens_per_block=32,
-        max_batch_size=3,
-        max_blocks_per_seq=32_772,
-        resolve_shared_limit_bytes=multi_chunk_needed - 1,
-    )
-    assert shared.resolve_workspace_bytes == 0
-    assert fallback.resolve_workspace_bytes == 3 * multi_chunk_needed + 12
-
-    # Mismatched chunks across buffers of one layer or across layers of one life cycle.
-    for mismatched in ([make_layer(68, 1, 2)], [make_layer(68, 1), make_layer(69, 2)]):
-        with pytest.raises(ValueError, match="chunk count per unit"):
-            sparse_batch_shape(
-                mismatched,
-                tokens_per_block=32,
-                max_batch_size=3,
-                max_blocks_per_seq=32_772,
-                resolve_shared_limit_bytes=multi_chunk_needed,
-            )
-
-
-@pytest.mark.parametrize("entries", [12_320, 32_768])
-def test_native_verify_slots_and_long_history(entries: int) -> None:
-    """Check shared and oversized layouts against the expected absolute ordinals."""
-    import torch
-
-    stream = torch.cuda.current_stream()
-    handle = CudaStream(stream.cuda_stream)
-    # Reach the expanded overlap watermark on one layout and cross a page on the other.
-    history = 1_048_584 if entries == 12_320 else (1 << 20) - 35
-    capacity = history + 10
-    layer = _layer(
-        0,
-        ("key", 512, True),
-        ("index", 512, False),
-        sparse_cache=SparseCacheConfig(8192, entries, 1, max_input_tokens=10),
-    )
-    manager = KVCacheManager(
-        KVCacheManagerConfig(
-            tokens_per_block=32,
-            cache_tiers=[GpuCacheTierConfig(64 << 20)],
-            layers=[layer],
-            constraints=[BatchDesc(kv_caches=[KVCacheDesc(capacity, history)])],
-        )
-    )
-    cache = manager.create_kv_cache()
-    try:
-        assert cache.max_input_length == 10
-        assert cache.resume(handle)
-        assert cache.resize(history + 4, history)
-        batch = Batch(
-            manager,
-            handle,
-            max_batch_size=2,
-            max_blocks_per_seq=32_772,
-            index_tables=manager.sparse_index_table_specs(),
-        )
-        batch.add_kv_cache(cache)
-        batch.publish()
-        buffers = [BufferId(LayerId(0), DataRole("key"))]
-        out = torch.empty((2, 1, 10), dtype=torch.int32, device="cuda")
-        with pytest.raises(RuntimeError, match="10 write positions"):
-            batch.prepare_sparse_write_indices(buffers, out.flatten()[:2].view(2, 1), handle)
-        batch.prepare_sparse_write_indices(buffers, out, handle)
-        first = out.clone()
-        batch.wait_published()
-        assert cache.resize(capacity, history)
-        batch.publish()
-        batch.prepare_sparse_write_indices(buffers, out, handle)
-        before = out.clone()
-        selected = torch.full((2, 8192), -1, dtype=torch.int32, device="cuda")
-        # The first four collide in the probe and have identical low 18 bits.
-        wanted = [0, 1 << 18, 2 << 18, 3 << 18, history - 1]
-        selected[0, : len(wanted)] = torch.tensor(wanted, dtype=torch.int32, device="cuda")
-        fetched = torch.empty((2, 1, 8192), dtype=torch.int32, device="cuda")
-        batch.fetch_sparse_pages(buffers, selected, fetched, handle)
-        batch.prepare_sparse_write_indices(buffers, out, handle)
-        stream.synchronize()
-        assert torch.equal(first[0, 0, :4], out[0, 0, :4])
-        assert (first[0, 0, 4:] == -1).all()
-        assert torch.equal(before, out)
-        assert (out[1] == -1).all() and (fetched[1] == -1).all()
-        assert (fetched[0, 0, len(wanted) :] == -1).all()
-        slots = out[0, 0].tolist() + fetched[0, 0, : len(wanted)].tolist()
-        assert len(set(slots)) == len(slots) and min(slots) >= 0 and max(slots) < entries
-        group = manager.get_layer_group_id(LayerId(0))
-        resident = _introspection.sparse_cache_resident_ordinals(cache, group)
-        assert [resident[i] for i in slots] == list(range(history, capacity)) + wanted
-        batch.wait_published()
-        batch.remove_kv_cache(cache)
-    finally:
-        cache.close()
-        manager.shutdown()
+    # The device holds the staged block a publish fills ahead of the step, the mirror of
+    # its tail that a captured kernel reads, the converted tables and the work arrays.
+    assert V4_FLASH_BATCH.device_bytes == 25_181_184 + 3_072 + 16_785_408 + 2_646_044 == 44_615_708
 
 
 @pytest.mark.cpu_only
@@ -688,7 +500,9 @@ def test_partial_blocks_reserve_a_prefix_fetch_per_batch_row() -> None:
                         num_selected_units=32,
                         unit_tokens=128,
                         tokens_per_block=128,
+                        max_seq_len=128 * 1024,
                         gpu_cache_factor=1.0,
+                        max_in_flight_tokens=1,
                         include_partial_units=partial,
                     ),
                 )
@@ -696,6 +510,7 @@ def test_partial_blocks_reserve_a_prefix_fetch_per_batch_row() -> None:
             tokens_per_block=128,
             max_batch_size=4,
             max_blocks_per_seq=1024,
+            max_in_flight_tokens=1,
         )
 
     partial, complete = shape(True), shape(False)
@@ -716,6 +531,7 @@ def test_the_token_budget_sizes_the_write_back_list() -> None:
         tokens_per_block=TOKENS_PER_BLOCK,
         max_batch_size=256,
         max_blocks_per_seq=8196,
+        max_in_flight_tokens=1,
         max_total_input_tokens=8192,
     )
 
@@ -731,19 +547,62 @@ def test_the_token_budget_sizes_the_write_back_list() -> None:
 
 
 @pytest.mark.cpu_only
-def test_batch_has_a_page_table_per_life_cycle_and_a_fetch_per_sparse_one() -> None:
+def test_the_queries_per_request_widen_the_selection_row() -> None:
+    """A request's row holds a selection for each query token it may feed a step."""
+    shape = dict(
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_batch_size=256,
+        max_blocks_per_seq=8196,
+        max_in_flight_tokens=1,
+    )
+    batch = sparse_batch_shape(_v4_flash_like_layers(), queries_per_request=3, **shape)
+
+    (width,) = V4_FLASH_BATCH.selection_widths
+    assert batch == replace(V4_FLASH_BATCH, selection_widths=(3 * width,))
+    # Each added position is an output entry per row, and four entries per row in the
+    # fetch's work list: a row, an ordinal, a slot and a chunk mask.
+    assert batch.fetch_scratch_bytes - V4_FLASH_BATCH.fetch_scratch_bytes == (
+        4 * 256 * 2 * width * (1 + 4)
+    )
+
+    with pytest.raises(ValueError, match="queries_per_request"):
+        sparse_batch_shape(_v4_flash_like_layers(), queries_per_request=0, **shape)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("max_in_flight_tokens", "in_flight_units"), [(1, 1), (10, 3)])
+def test_batch_has_a_page_table_per_life_cycle_and_a_fetch_per_sparse_one(
+    max_in_flight_tokens: int, in_flight_units: int
+) -> None:
     layers = _v4_flash_like_layers()
 
-    assert (
-        sparse_batch_shape(
-            layers, tokens_per_block=TOKENS_PER_BLOCK, max_batch_size=256, max_blocks_per_seq=8196
-        )
-        == V4_FLASH_BATCH
+    batch = sparse_batch_shape(
+        layers,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_batch_size=256,
+        max_blocks_per_seq=8196,
+        max_in_flight_tokens=max_in_flight_tokens,
+    )
+    # The tokens in flight span that many four-token rows, rounded up. A decode step
+    # can write back every one of them for every row.
+    assert batch == replace(
+        V4_FLASH_BATCH,
+        max_in_flight_units=(in_flight_units,),
+        flush_capacities=(256 * in_flight_units,),
+    )
+    # Each unit in flight adds an entry per row, and four per row to each of the two
+    # layers' write-back lists.
+    assert batch.fetch_scratch_bytes - V4_FLASH_BATCH.fetch_scratch_bytes == (
+        4 * 256 * (in_flight_units - 1) * (1 + 2 * 4)
     )
     # Layers without a fetch path still get page tables, but no fetch work arrays.
     layers = [_layer(0, ("swa", 4096, False), window=128), _sparse_layer(1, fetched=False)]
     batch = sparse_batch_shape(
-        layers, tokens_per_block=TOKENS_PER_BLOCK, max_batch_size=4, max_blocks_per_seq=8
+        layers,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_batch_size=4,
+        max_blocks_per_seq=8,
+        max_in_flight_tokens=max_in_flight_tokens,
     )
     assert batch.num_life_cycles == 2
     assert batch.selection_widths == ()
@@ -755,65 +614,85 @@ def test_batch_has_a_page_table_per_life_cycle_and_a_fetch_per_sparse_one() -> N
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("cache_factor", "num_selected_blocks", "units_per_cell", "cells"),
+    ("cache_factor", "num_selected_blocks", "units_per_cell", "max_in_flight_units", "cells"),
     [
         # The smallest cache holds 512 selected rows plus the row being written.
-        (1.0, 512, 32, 17),
+        (1.0, 512, 32, 1, 17),
         # The factor scales the selection; the row being written stays one row.
-        (1.5, 512, 32, 25),
-        (2.0, 512, 32, 33),
-        (3.0, 512, 32, 49),
+        (1.5, 512, 32, 1, 25),
+        (2.0, 512, 32, 1, 33),
+        (3.0, 512, 32, 1, 49),
         # A selection that does not fill whole cells rounds up once, at the end.
-        (2.0, 500, 32, 32),
-        (1.0, 512, 64, 9),
-        (1.0, 1, 32, 1),
+        (2.0, 500, 32, 1, 32),
+        (1.0, 512, 64, 1, 9),
+        (1.0, 1, 32, 1, 1),
         # Float error from a computed factor does not add a unit.
-        (0.1 * 3 / 0.3, 512, 32, 17),
+        (0.1 * 3 / 0.3, 512, 32, 1, 17),
+        # Every unit in flight takes a row beside the selection, whatever the factor.
+        (1.0, 500, 32, 12, 16),
+        (1.0, 500, 32, 13, 17),
+        (2.0, 64, 1, 3, 131),
     ],
 )
 def test_sparse_cache_cells_scale_the_selection(
-    cache_factor: float, num_selected_blocks: int, units_per_cell: int, cells: int
+    cache_factor: float,
+    num_selected_blocks: int,
+    units_per_cell: int,
+    max_in_flight_units: int,
+    cells: int,
 ) -> None:
-    assert sparse_cache_cells(cache_factor, num_selected_blocks, units_per_cell) == cells
+    assert (
+        sparse_cache_cells(cache_factor, num_selected_blocks, units_per_cell, max_in_flight_units)
+        == cells
+    )
 
 
 @pytest.mark.cpu_only
 def test_sparse_cache_cells_reject_less_than_one_selection() -> None:
     with pytest.raises(ValueError, match="at least 1"):
-        sparse_cache_cells(0.5, 512, 32)
+        sparse_cache_cells(0.5, 512, 32, 1)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("unit_tokens", "num_selected_units", "units_per_page", "cells"),
+    ("unit_tokens", "num_selected_units", "units_per_page", "max_in_flight_tokens", "cells"),
     [
         # Two selections of 512 rows plus the one being written fill 33 cells of 32 rows.
-        (4, 512, 32, 33),
+        (4, 512, 32, 1, 33),
         # Two selections of 2048 tokens plus one fill 33 cells of 128 tokens.
-        (1, 2048, 128, 33),
+        (1, 2048, 128, 1, 33),
         # Two selections of 128 pools of 16 tokens plus one fill 33 cells of 8 pools.
-        (16, 128, 8, 33),
+        (16, 128, 8, 1, 33),
         # Two selections of 64 pages plus one, a unit given as a page or left unset.
-        (TOKENS_PER_BLOCK, 64, 1, 129),
-        (None, 64, 1, 129),
+        (TOKENS_PER_BLOCK, 64, 1, 1, 129),
+        (None, 64, 1, 1, 129),
+        # 130 tokens in flight span nine pools of 16 tokens, which take a 34th cell.
+        (16, 128, 8, 130, 34),
     ],
-    ids=["compressed_row", "token", "token_pool", "page", "unset"],
+    ids=["compressed_row", "token", "token_pool", "page", "unset", "tokens_in_flight"],
 )
 def test_sparse_cache_config_sizes_the_cache_for_any_selection_unit(
-    unit_tokens: int | None, num_selected_units: int, units_per_page: int, cells: int
+    unit_tokens: int | None,
+    num_selected_units: int,
+    units_per_page: int,
+    max_in_flight_tokens: int,
+    cells: int,
 ) -> None:
     cache = sparse_cache_config(
         num_selected_units=num_selected_units,
         unit_tokens=unit_tokens,
         tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=1 << 20,
         gpu_cache_factor=2.0,
+        max_in_flight_tokens=max_in_flight_tokens,
     )
 
     assert cache.num_selected_blocks == num_selected_units
     # The config names a definite unit size: a caller passing none means a whole page,
     # and the helper resolves that rather than storing the absence.
     assert cache.unit_tokens == (TOKENS_PER_BLOCK if unit_tokens is None else unit_tokens)
-    # The default cache holds two selections plus the unit being written, in whole cells.
+    assert cache.wide_probe == (unit_tokens in (1, 4))
+    # The default cache holds two selections plus the units in flight, in whole cells.
     assert cache.max_cached_units == cells * units_per_page
     (arena,) = sparse_arena_shapes(
         [_layer(0, ("history", 64 * units_per_page, True), ("key", 64, False), sparse_cache=cache)],
@@ -831,7 +710,9 @@ def test_sparse_cache_config_rejects_a_unit_that_does_not_divide_a_page() -> Non
             num_selected_units=8,
             unit_tokens=48,
             tokens_per_block=TOKENS_PER_BLOCK,
+            max_seq_len=1024,
             gpu_cache_factor=1.0,
+            max_in_flight_tokens=1,
         )
 
 

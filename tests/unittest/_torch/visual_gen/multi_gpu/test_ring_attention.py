@@ -465,7 +465,7 @@ def _logic_ring_deco_vs_standard(rank: int, world_size: int) -> None:
     device = torch.device(f"cuda:{rank}")
     ring_pg, _ = _cp_ulysses_mesh_groups(world_size, 1)
     assert deco._deco_import_error is None, deco._deco_import_error
-    recipe = DeCoQuantAttentionConfig(v_dtype="fp8", qk_smoothing=True)
+    recipe = DeCoQuantAttentionConfig(v_dtype="fp8")
     inner = create_attention(
         backend="CUTEDSL",
         layer_idx=0,

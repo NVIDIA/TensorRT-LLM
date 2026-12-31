@@ -102,7 +102,6 @@ import triton
 from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch import kimi_k3_cache_policy as _kimi_k3_cache_policy
 from tensorrt_llm._torch.attention.backends import AttentionMetadata, TrtllmAttentionMetadata
 from tensorrt_llm._torch.custom_ops import BufferKind
@@ -133,12 +132,13 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
-from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from tensorrt_llm._torch.pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS, RuntimeHooks
 from tensorrt_llm._torch.speculative import DFlashSpecMetadata
+from tensorrt_llm._torch.speculative.dflash import DFlashCopySite
 from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
@@ -6437,6 +6437,7 @@ class K3DSparkWorker(SpecWorkerBase):
         self._ctx_len_host = [0] * num_slots
         self._batch_to_slot_buffer = DeviceCopyBuffer(
             torch.zeros(max_batch, dtype=torch.long, device="cuda"),
+            site=DFlashCopySite.BATCH_TO_SLOT,
             pin_memory=prefer_pinned(),
         )
         self._free_slots = deque(range(max_batch))

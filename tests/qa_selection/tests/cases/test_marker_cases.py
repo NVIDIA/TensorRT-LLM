@@ -17,8 +17,8 @@
 - A GPU bound at two levels: the class asks for more than any machine here
   has and the method for less, so a run that keeps the method read the
   closest marker only.
-- A memory demand at two levels: every catalogued machine has between 46 068
-  and 284 208 MiB, so 1 000 never blocks and 1 000 000 always does.
+- Every machine meets the method's 1 000 MiB requirement.
+  The class requires 1 000 000 MiB, which exceeds each machine's capacity.
 - A skip the rule table encodes, and one it declines to. Without the first,
   `deselected_by_reason` would be omitted from the record entirely.
 - A skip on a class, and marks on one `pytest.param` each -- the two other
@@ -44,6 +44,12 @@ class TestClosestGpus:
     @pytest.mark.skip_less_device(2)
     def test_method_bound(self):
         pass
+
+
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skip_less_mpi_world_size(16)
+def test_distributed() -> None:
+    pass
 
 
 @pytest.mark.skip_less_device_memory(1000000)

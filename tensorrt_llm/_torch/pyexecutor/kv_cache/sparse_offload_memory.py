@@ -43,16 +43,18 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Sequence, TypeGuard
+from typing import TYPE_CHECKING, Callable, Sequence, TypeGuard
 
+from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    SPARSE_FLUSH_RANGE_FIELDS,
+    SPARSE_MAX_CACHE_ENTRIES,
     AttentionLayerConfig,
     CacheTier,
     SparseCacheConfig,
     _introspection,
-    sparse_resolve_shared_bytes,
-    sparse_resolve_shared_limit_bytes,
+    sparse_max_in_flight_units,
 )
 
 if TYPE_CHECKING:
@@ -91,20 +93,6 @@ _HOST_PAGE_BYTES = 4096
 # A host-backed pool rounds its bytes up to this grain (hostMemSizeGranularity in
 # utils/hostMemBacking.cpp: 2 MiB, or the commit alignment where that is larger).
 _HOST_POOL_GRANULARITY = 2 << 20
-# Batch::_layoutBufs aligns each array, including the step clock and the empty scratch tail.
-_BATCH_ALIGNMENT = 16
-# sizeof(IndexTableDesc), sizeof(SparseCopyDesc) and sizeof(SparseHitMiss).
-_INDEX_DESC_BYTES = 64
-_COPY_DESC_BYTES = 64
-_HIT_MISS_BYTES = 24
-
-
-def _max_in_flight_units(max_input_tokens: int, unit_tokens: int, partial: bool) -> int:
-    """Return the maximum span for any starting offset within a unit."""
-    if max_input_tokens < 1 or unit_tokens < 1:
-        raise ValueError("max_input_tokens and unit_tokens must be positive")
-    span = max_input_tokens + unit_tokens - 1
-    return ceil_div(span, unit_tokens) if partial else span // unit_tokens
 
 
 def _index_array_bytes(num_entries: int) -> int:
@@ -134,7 +122,6 @@ class SparseArenaShape:
         cells_per_buffer: Cells each fetched sparse buffer gets per lease.
         units_per_cell: Selection units in one cell.
         cell_bytes: Bytes of one cell of each fetched sparse buffer, in layer order.
-        coalescing_groups: Optional pool group per buffer, defaulting to group zero.
     """
 
     num_layers: int
@@ -142,7 +129,6 @@ class SparseArenaShape:
     cells_per_buffer: int
     units_per_cell: int
     cell_bytes: tuple[int, ...]
-    coalescing_groups: tuple[int, ...] = ()
 
     @property
     def entries(self) -> int:
@@ -175,16 +161,19 @@ class SparseArenaShape:
 
     def layout_bytes(self, max_leases: int) -> int:
         """Return the bytes of pool cells, tails, shared tables and per-lease state."""
-        # Coalescing group and cell size both participate in the storage pool key.
-        groups = self.coalescing_groups or (0,) * len(self.cell_bytes)
-        pools = Counter(zip(groups, self.cell_bytes, strict=True))
+        # One region per pool. Buffers of one cell size share a pool, so a region
+        # holds every lease's cells of every buffer of that size, then one fixed
+        # over-read tail. The tail is not part of any lease's usable capacity.
+        buffers_by_cell_bytes: dict[int, int] = defaultdict(int)
+        for cell_bytes in self.cell_bytes:
+            buffers_by_cell_bytes[cell_bytes] += 1
         cell_regions = sum(
             pad_up(
                 max_leases * num_buffers * self.cells_per_buffer * cell_bytes
                 + _SPARSE_ARENA_TAIL_UNITS * (cell_bytes // self.units_per_cell),
                 SPARSE_ARENA_ALIGNMENT,
             )
-            for (_, cell_bytes), num_buffers in pools.items()
+            for cell_bytes, num_buffers in buffers_by_cell_bytes.items()
         )
         num_buffers = len(self.cell_bytes)
         shared_arrays = (
@@ -209,7 +198,7 @@ def _fetched_sparse_buffers(layer: LayerConfig) -> list[BufferConfig]:
     """Return the sparse buffers of ``layer`` that are read through a sparse cache."""
     if getattr(layer, "sparse_cache", None) is None:
         return []
-    return [buffer for buffer in layer.buffers if buffer.is_sparse and buffer.size]
+    return [buffer for buffer in layer.buffers if buffer.is_sparse]
 
 
 def _has_sparse_fetch_path(layer: LayerConfig) -> TypeGuard[AttentionLayerConfig]:
@@ -233,14 +222,9 @@ def validate_sparse_max_seq_len(layers: Sequence[LayerConfig], *, max_seq_len: i
         assert cache is not None
         # The history watermark itself names the next in-flight unit. Checking only
         # the last history ordinal (unit count minus one) would miss that write.
-        # Match native KvCacheManager::_computeSparseCacheShape, which clamps
-        # capacity at INT32_MAX when (max_unit_ordinal + 1) * unit_tokens overflows.
-        max_supported_seq_len = (
-            min((cache.max_unit_ordinal + 1) * cache.unit_tokens, (1 << 31) - 1)
-            - cache.max_input_tokens
-        )
-        if max_seq_len > max_supported_seq_len:
-            max_history_unit = (max_seq_len + cache.max_input_tokens - 1) // cache.unit_tokens
+        max_history_unit = max_seq_len // cache.unit_tokens
+        if max_history_unit > cache.max_unit_ordinal:
+            max_supported_seq_len = (cache.max_unit_ordinal + 1) * cache.unit_tokens - 1
             raise ValueError(
                 f"Sparse KV cache offload: max_seq_len={max_seq_len} reaches history unit "
                 f"ordinal {max_history_unit} for layer {int(layer.layer_id)} with "
@@ -285,25 +269,21 @@ def sparse_arena_shapes(
                 layer.sparse_cache.max_cached_units,
                 sparse_units_per_page(layer.sparse_cache.unit_tokens, tokens_per_block),
                 layer.sparse_cache.include_partial_units,
-                layer.sparse_cache.max_input_tokens,
+                layer.sparse_cache.wide_probe,
             )
             for layer in grouped_layers
-            if layer.sparse_cache is not None
         }
         if len(geometries) > 1:
             raise ValueError(
                 "Layers sharing a life cycle must declare the same sparse_cache; they share "
-                f"one arena. Got (selected, cached, units per page, partial, input) "
-                f"{sorted(geometries)}."
+                f"one arena. Got (selected, cached, units per page, partial units, wide probe) {sorted(geometries)}."
             )
         ((_, max_cached_units, units_per_page, _, _),) = geometries
-        buffers = [buf for layer in grouped_layers for buf in _fetched_sparse_buffers(layer)]
-        groups = tuple(buf.coalescing_group for buf in buffers)
         # An unset selection_id reads as the layer's own, so a layer that names
         # nothing keeps a row to itself and only an explicit id merges two.
         selections = {
             layer.sparse_cache.selection_id
-            if layer.sparse_cache is not None and layer.sparse_cache.selection_id is not None
+            if layer.sparse_cache.selection_id is not None
             else layer.layer_id
             for layer in grouped_layers
         }
@@ -314,8 +294,11 @@ def sparse_arena_shapes(
                 cells_per_buffer=ceil_div(max_cached_units, units_per_page),
                 units_per_cell=units_per_page,
                 # A cell holds one page of one buffer, and a buffer's size is one page.
-                cell_bytes=tuple(buf.size for buf in buffers),
-                coalescing_groups=groups if any(groups) else (),
+                cell_bytes=tuple(
+                    buffer.size
+                    for layer in grouped_layers
+                    for buffer in _fetched_sparse_buffers(layer)
+                ),
             )
         )
     return shapes
@@ -333,7 +316,7 @@ def sparse_arena_bytes(config: KVCacheManagerConfig, max_leases: int) -> int:
     """
     if not any(
         getattr(layer, "sparse_cache", None) is not None
-        and any(buffer.is_sparse and buffer.size for buffer in layer.buffers)
+        and any(buffer.is_sparse for buffer in layer.buffers)
         for layer in config.layers
     ):
         return 0
@@ -453,20 +436,18 @@ class SparseBatchShape:
         num_life_cycles: Life cycles of the manager; each has a page table.
         max_batch_size: Rows.
         max_blocks_per_seq: Columns of each page table.
-        selection_widths: Units one step selects, for each life cycle with a sparse
-            fetch path.
+        selection_widths: Positions of a request's selection row, for each life cycle
+            with a sparse fetch path: the units one query token selects, times the query
+            tokens a request may feed a step.
         layer_counts: Layers of each of those life cycles. The write-back keeps a work
             list per layer, so this scales that term; a zero would drop it and under-size
             the allocation, which is why it is required rather than defaulted.
         flush_capacities: Units one step can write back per layer, for each of those life
             cycles, from the step's token budget.
+        max_in_flight_units: Units a row can have in flight, for each of those life cycles.
         index_table_entries: Entries of the converted index tables, summed over the
             tables; each entry is a page table's worth of indices. Required for the same
             reason as ``layer_counts``.
-        in_flight_units: Maximum write width of each fetched life cycle.
-        resolve_workspace_bytes: Aligned device fallback allocations, including padding.
-        copy_descriptors: Number of fetched buffers across all layers.
-        index_table_count: Converted tables after sharing.
         partial_unit_groups: Life cycles that restore a partially filled unit on
             reservation, requiring one write-preparation restore entry per row.
     """
@@ -477,27 +458,26 @@ class SparseBatchShape:
     selection_widths: tuple[int, ...]
     layer_counts: tuple[int, ...]
     flush_capacities: tuple[int, ...]
+    max_in_flight_units: tuple[int, ...]
     index_table_entries: int
-    in_flight_units: tuple[int, ...]
-    copy_descriptors: int
-    index_table_count: int
-    resolve_workspace_bytes: int = 0
     partial_unit_groups: int = 0
 
     @property
     def block_bytes(self) -> int:
         """Device bytes of the staged block: the page tables, watermarks and leases."""
-        page_tables = (
-            _INDEX_BYTES * self.max_batch_size * self.num_life_cycles * self.max_blocks_per_seq
+        entries = self.max_batch_size * (
+            self.num_life_cycles * self.max_blocks_per_seq + _BATCH_WATERMARKS_PER_ROW + 1
         )
-        return pad_up(page_tables, _BATCH_ALIGNMENT) + pad_up(self.mirror_bytes, _BATCH_ALIGNMENT)
+        return _INDEX_BYTES * entries
 
     @property
     def mirror_bytes(self) -> int:
-        """Bytes from the first history value through the final lease."""
-        rows = _INDEX_BYTES * self.max_batch_size
-        marks = _BATCH_WATERMARKS_PER_ROW * pad_up(rows, _BATCH_ALIGNMENT)
-        return marks + pad_up(_INDEX_BYTES, _BATCH_ALIGNMENT) + rows
+        """Device bytes of the mirror: the block's tail, which a captured kernel reads.
+
+        The page tables leading the block are read from its device staging copy by the
+        index conversion, so they are not carried on.
+        """
+        return _INDEX_BYTES * self.max_batch_size * (_BATCH_WATERMARKS_PER_ROW + 1)
 
     @property
     def staging_bytes(self) -> int:
@@ -508,7 +488,7 @@ class SparseBatchShape:
     def index_table_bytes(self) -> int:
         """Device bytes of the converted index tables, each sized for every row.
 
-        Descriptors and offsets are counted in fetch_scratch_bytes.
+        Their descriptors, a few bytes per table and buffer, are not counted.
         """
         return (
             _INDEX_BYTES * self.index_table_entries * self.max_batch_size * self.max_blocks_per_seq
@@ -524,31 +504,32 @@ class SparseBatchShape:
 
     @property
     def fetch_scratch_bytes(self) -> int:
-        """Device bytes of the work lists, descriptors, counters and resolve fallback."""
-        if not self.selection_widths:
-            return 0
+        """Device bytes of a step's work arrays, for the fetch and the write-back both.
+
+        Per life cycle and row: one entry per position of the selection row, a miss count
+        and the units in flight. Then the two compacted work lists, which carry a row, an
+        ordinal, a slot and a chunk mask per entry: one list for the fetch, sized for every
+        row missing its whole selection row, and one per layer for the write-back, sized by
+        the step's token budget. Each layer keeps a total for both lists. Then every life
+        cycle's write-back range per row and its unit size, which the history advance
+        writes.
+        """
         rows = self.max_batch_size
-        # The flush ranges carry two unit and two token bounds per row per life cycle.
-        total = 4 * rows * self.num_life_cycles
-        total += _WORK_LIST_ARRAYS * rows * self.partial_unit_groups
-        for width, num_layers, flush_capacity, in_flight in zip(
+        total = 0
+        for width, num_layers, flush_capacity, in_flight_units in zip(
             self.selection_widths,
             self.layer_counts,
             self.flush_capacities,
-            self.in_flight_units,
+            self.max_in_flight_units,
             strict=True,
         ):
-            total += rows * (width + 1 + in_flight)
-            total += _WORK_LIST_ARRAYS * (rows * width + num_layers * flush_capacity)
-            # Both counter banks reserve one element per layer, even for shared selections.
-            total += num_layers * (rows + 2)
-        return (
-            _INDEX_BYTES * (total + self.index_table_entries)
-            + _INDEX_DESC_BYTES * self.index_table_count
-            + _COPY_DESC_BYTES * self.copy_descriptors
-            + _HIT_MISS_BYTES
-            + self.resolve_workspace_bytes
-        )
+            total += rows * (width + 1 + in_flight_units)
+            total += _WORK_LIST_ARRAYS * rows * width + num_layers
+            total += num_layers * (_WORK_LIST_ARRAYS * flush_capacity + 1)
+            total += rows * num_layers
+        if self.selection_widths:
+            total += self.num_life_cycles * (SPARSE_FLUSH_RANGE_FIELDS * rows + 1)
+        return _INDEX_BYTES * (total + _WORK_LIST_ARRAYS * rows * self.partial_unit_groups)
 
 
 def sparse_batch_shape(
@@ -557,8 +538,9 @@ def sparse_batch_shape(
     tokens_per_block: int,
     max_batch_size: int,
     max_blocks_per_seq: int,
+    max_in_flight_tokens: int,
     max_total_input_tokens: int | None = None,
-    resolve_shared_limit_bytes: int | None = None,
+    queries_per_request: int = 1,
 ) -> SparseBatchShape:
     """Return the Batch a manager with ``layers`` steps its requests in.
 
@@ -567,88 +549,67 @@ def sparse_batch_shape(
         tokens_per_block: Tokens per page.
         max_batch_size: Rows of the Batch.
         max_blocks_per_seq: Pages the longest request can hold.
+        max_in_flight_tokens: Tokens a request may hold between its history and its
+            capacity, the manager config's ``sparse_max_in_flight_tokens``. It sizes
+            each row's in-flight units.
         max_total_input_tokens: Tokens one step may ingest across every row. It sizes
             the write-back's work lists: a row advancing ``t`` tokens crosses at most
-            ``t / unit_tokens + 1`` units, or ``+ 2`` when partial units are enabled.
-            The default uses each row's full reservation.
-        resolve_shared_limit_bytes: Dynamic shared memory limit for offline sizing.
-            By default multi-token groups use the current CUDA context's native limit.
+            ``t / unit_tokens + 1`` units. Left unset, a decode step is assumed, where
+            a row's history crosses only units that were in flight.
+        queries_per_request: Query tokens a request may feed one step, the manager
+            config's ``sparse_queries_per_request``. A request's selection row holds a
+            selection for each.
     """
-    fetch_groups = _fetch_path_life_cycles(layers, tokens_per_block)
-    arenas = sparse_arena_shapes(layers, tokens_per_block=tokens_per_block)
-    in_flight_units = []
-    flush_capacities = []
-    selection_widths = []
-    partial_unit_groups = 0
-    workspace_bytes = 0
-    index_entries = 0
-    index_tables = 0
-    for group, arena in zip(fetch_groups, arenas, strict=True):
-        cache = group[0].sparse_cache
-        assert cache is not None
-        selection_widths.append(cache.num_selected_blocks)
-        if cache.include_partial_units:
-            partial_unit_groups += 1
-        in_flight = _max_in_flight_units(
-            cache.max_input_tokens, cache.unit_tokens, cache.include_partial_units
-        )
-        in_flight_units.append(in_flight)
-        extra_per_row = 2 if cache.include_partial_units else 1
-        flush_capacity = (
-            max_batch_size * in_flight
-            if max_total_input_tokens is None
-            else max_total_input_tokens // cache.unit_tokens + extra_per_row * max_batch_size
-        )
-        if flush_capacity > (1 << 31) - 1:
-            raise ValueError(f"Sparse flush capacity {flush_capacity} exceeds int32 limit")
-        flush_capacities.append(flush_capacity)
-        chunk_counts = {
-            buf.sparse_unit_chunks for layer in group for buf in _fetched_sparse_buffers(layer)
-        }
-        if len(chunk_counts) != 1:
-            raise ValueError(
-                "Sparse buffers of one life cycle must share a chunk count per unit; "
-                f"got {sorted(chunk_counts)}."
-            )
-        (chunks,) = chunk_counts
-        if cache.max_input_tokens > 1:
-            if resolve_shared_limit_bytes is None:
-                resolve_shared_limit_bytes = sparse_resolve_shared_limit_bytes()
-            multi_chunk = in_flight == 1 or chunks > 1
-            needed = sparse_resolve_shared_bytes(
-                arena.cells_per_buffer * arena.units_per_cell,
-                cache.num_selected_blocks,
-                in_flight,
-                multi_chunk,
-            )
-            if needed > resolve_shared_limit_bytes:
-                # Each life cycle has its own int32-aligned slice of the Batch device arena.
-                workspace_bytes += max_batch_size * needed + 3 * _INDEX_BYTES
+    if queries_per_request <= 0:
+        raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
+    fetch_groups = list(_fetch_path_life_cycles(layers, tokens_per_block))
 
-        # One spec per (layer, pool). Count each distinct run once for shared tables.
-        # Windowed layers may substitute scratch pages, requiring per-layer tables.
-        # Separate pools with identical scales and offsets may merge further.
-        runs = set()
-        for layer in group:
-            counts = Counter((b.coalescing_group, b.size) for b in _fetched_sparse_buffers(layer))
-            owner = layer.layer_id if layer.sliding_window_size is not None else None
-            runs.update((owner, pool, width) for pool, width in counts.items())
-        index_tables += len(runs)
-        index_entries += sum(width for _, _, width in runs)
+    def sparse_cache(grouped_layers: Sequence[AttentionLayerConfig]) -> SparseCacheConfig:
+        cache = grouped_layers[0].sparse_cache
+        assert cache is not None
+        return cache
+
+    def unit_tokens(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
+        return sparse_cache(grouped_layers).unit_tokens or tokens_per_block
+
+    def in_flight_units(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
+        return sparse_max_in_flight_units(max_in_flight_tokens, unit_tokens(grouped_layers))
+
+    def flush_capacity(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
+        if max_total_input_tokens is None:
+            return max_batch_size * in_flight_units(grouped_layers)
+        return max_total_input_tokens // unit_tokens(grouped_layers) + max_batch_size
+
+    def index_table_entries(grouped_layers: Sequence[AttentionLayerConfig]) -> int:
+        # The Batch converts every sparse buffer's indices (sparseIndexTableSpecs, one spec
+        # per layer and pool), and merges the specs of a life cycle's layers into shared
+        # tables where nothing can substitute a scratch slot (_buildIndexTables). Only a
+        # windowed life cycle can hold scratch (supportsIndexMode); counting its layers'
+        # tables separately is exact with SWA scratch reuse on and an upper bound without.
+        entries = len(_fetched_sparse_buffers(grouped_layers[0]))
+        if grouped_layers[0].sliding_window_size is not None:
+            entries *= len(grouped_layers)
+        return entries
 
     return SparseBatchShape(
         num_life_cycles=len(life_cycle_pages(layers, tokens_per_block)),
         max_batch_size=max_batch_size,
         max_blocks_per_seq=max_blocks_per_seq,
-        selection_widths=tuple(selection_widths),
-        layer_counts=tuple(len(group) for group in fetch_groups),
-        flush_capacities=tuple(flush_capacities),
-        index_table_entries=index_entries,
-        in_flight_units=tuple(in_flight_units),
-        copy_descriptors=sum(len(arena.cell_bytes) for arena in arenas),
-        index_table_count=index_tables,
-        resolve_workspace_bytes=workspace_bytes,
-        partial_unit_groups=partial_unit_groups,
+        selection_widths=tuple(
+            queries_per_request * sparse_cache(grouped_layers).num_selected_blocks
+            for grouped_layers in fetch_groups
+        ),
+        layer_counts=tuple(len(grouped_layers) for grouped_layers in fetch_groups),
+        flush_capacities=tuple(flush_capacity(grouped_layers) for grouped_layers in fetch_groups),
+        max_in_flight_units=tuple(
+            in_flight_units(grouped_layers) for grouped_layers in fetch_groups
+        ),
+        index_table_entries=sum(
+            index_table_entries(grouped_layers) for grouped_layers in fetch_groups
+        ),
+        partial_unit_groups=sum(
+            sparse_cache(group).include_partial_units for group in fetch_groups
+        ),
     )
 
 
@@ -659,29 +620,26 @@ def sparse_batch_shape(
 
 
 def sparse_cache_cells(
-    cache_factor: float,
-    num_selected_units: int,
-    units_per_cell: int,
-    max_in_flight_units: int = 1,
+    cache_factor: float, num_selected_units: int, units_per_cell: int, max_in_flight_units: int
 ) -> int:
     """Return the cells one sparse buffer gets in each request's device cache.
 
-    Round the selection budget plus all reserved writes to whole cells.
+    The cache holds ``cache_factor`` selections plus the units in flight, rounded
+    up to whole cells. A factor of 1 is the smallest cache the native manager
+    accepts.
 
     Args:
         cache_factor: Selections the cache holds; at least 1.
         num_selected_units: Units one step selects.
         units_per_cell: Units in one cell, i.e. in one page.
-        max_in_flight_units: Units reserved beyond the selection budget.
+        max_in_flight_units: Units a request can have in flight.
     """
-    if cache_factor < 1:
-        raise ValueError(f"cache_factor must be at least 1, got {cache_factor}")
-    if max_in_flight_units <= 0:
-        raise ValueError("max_in_flight_units must be positive")
-    if num_selected_units <= 0 or units_per_cell <= 0:
+    if not math.isfinite(cache_factor) or cache_factor < 1:
+        raise ValueError(f"cache_factor must be finite and at least 1, got {cache_factor}")
+    if num_selected_units <= 0 or units_per_cell <= 0 or max_in_flight_units <= 0:
         raise ValueError(
-            "num_selected_units and units_per_cell must be positive, got "
-            f"{num_selected_units} and {units_per_cell}"
+            "num_selected_units, units_per_cell and max_in_flight_units must be positive, got "
+            f"{num_selected_units}, {units_per_cell} and {max_in_flight_units}"
         )
     # Round before taking the ceiling so float error cannot add a unit.
     selected_units = math.ceil(round(cache_factor * num_selected_units, 6))
@@ -693,54 +651,111 @@ def sparse_cache_config(
     num_selected_units: int,
     unit_tokens: int | None,
     tokens_per_block: int,
-    gpu_cache_factor: float,
+    max_seq_len: int,
+    gpu_cache_factor: float | None,
+    max_in_flight_tokens: int,
     selection_id: int | None = None,
+    queries_per_request: int = 1,
+    max_resolvable_entries: Callable[[int, int, bool], int] | None = None,
     include_partial_units: bool = False,
-    max_input_tokens: int = 1,
 ) -> SparseCacheConfig:
     """Return a layer's sparse fetch path whose cache holds ``gpu_cache_factor`` selections.
 
     A selection unit is what one selection names: a token, a compressed row or
     pool of tokens, or a whole page. Each request caches selected units in GPU
-    cells of one page each. The cache holds ``gpu_cache_factor`` selections plus
-    all in-flight units, rounded up to whole cells.
+    cells of one page each. The cache holds ``gpu_cache_factor`` selections per query plus
+    the units in flight, rounded up to whole cells.
 
     Args:
-        num_selected_units: Units one decode step selects for one request. When
-            heads select separately, this is the size of their union.
+        num_selected_units: Units one query token selects. When heads select
+            separately, this is the size of their union.
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
-        gpu_cache_factor: Selections the cache holds; at least 1.
+        max_seq_len: Longest sequence in tokens, which sets the probe width the
+            resolve needs for this layer's unit ordinals.
+        gpu_cache_factor: Selections retained per query token. None keeps two selections
+            for single-query decode and one per query for multi-query decode.
+        max_in_flight_tokens: Tokens a request may hold between its history and its
+            capacity. Must be the ``sparse_max_in_flight_tokens`` of the manager
+            config the layer goes into: the native manager checks the cache against it.
         selection_id: Names the selection this layer resolves, where several layers
             are handed one. Layers naming the same id share a resident set and
             resolve once between them, so the id must be shared by exactly the
             layers an indexer selects for, and those layers must agree on every
             other argument here. None, the default, means the layer selects for
             itself; a layer that names nothing never shares.
+        queries_per_request: Query tokens a request feeds a step, each with its own
+            selection. The cache is capped at the entries the resolve can name and,
+            with ``max_resolvable_entries``, hold. It must fit all queries' selections
+            beside the units in flight even when the selections are disjoint.
+        max_resolvable_entries: Returns the most entries a cache may hold for its
+            resolve to fit the device, given the width of a request's selection row, the
+            units in flight and whether the probe is wide; ``sparse_resolve_max_cache_entries``
+            asks the current device. None caps the cache only where the resolve can name its
+            entries.
         include_partial_units: Restore a growing block's prefix on reservation and
             write it back after each token, rather than waiting for a complete unit.
-        max_input_tokens: Capacity beyond committed history, including overlapping steps.
     """
     if unit_tokens is not None and (unit_tokens <= 0 or tokens_per_block % unit_tokens):
         raise ValueError(
             f"unit_tokens ({unit_tokens}) must divide tokens_per_block ({tokens_per_block})"
         )
+    if queries_per_request <= 0:
+        raise ValueError(f"queries_per_request must be positive, got {queries_per_request}")
     units_per_page = sparse_units_per_page(unit_tokens, tokens_per_block)
-    in_flight = _max_in_flight_units(
-        max_input_tokens, tokens_per_block // units_per_page, include_partial_units
-    )
-    cells = sparse_cache_cells(gpu_cache_factor, num_selected_units, units_per_page, in_flight)
-    return SparseCacheConfig(
+    # Resolved rather than passed through: the config names a unit size, and a whole
+    # page is one of them. None is this helper's convenience, not the config's.
+    resolved_unit_tokens = tokens_per_block // units_per_page
+    in_flight_units = sparse_max_in_flight_units(max_in_flight_tokens, resolved_unit_tokens)
+    if gpu_cache_factor is None:
+        gpu_cache_factor = 2.0 if queries_per_request == 1 else 1.0
+    if not math.isfinite(gpu_cache_factor) or gpu_cache_factor <= 0:
+        raise ValueError(f"gpu_cache_factor must be finite and positive, got {gpu_cache_factor}")
+    if queries_per_request == 1 and gpu_cache_factor < 1:
+        raise ValueError("gpu_cache_factor below 1 requires MTP with draft length >= 1")
+    # Even complete overlap between the queries leaves one full top-k to fetch.
+    selections = max(1.0, gpu_cache_factor * queries_per_request)
+    cells = sparse_cache_cells(selections, num_selected_units, units_per_page, in_flight_units)
+    config = SparseCacheConfig(
         num_selected_blocks=num_selected_units,
         max_cached_units=cells * units_per_page,
-        # Resolved rather than passed through: the config names a unit size, and a whole
-        # page is one of them. None is this helper's convenience, not the config's.
-        unit_tokens=tokens_per_block // units_per_page,
+        unit_tokens=resolved_unit_tokens,
         selection_id=selection_id,
         include_partial_units=include_partial_units,
-        max_input_tokens=max_input_tokens,
     )
+    config.wide_probe = max_seq_len // config.unit_tokens > config.max_unit_ordinal
+    if queries_per_request > 1:
+        width = queries_per_request * num_selected_units
+        max_entries = SPARSE_MAX_CACHE_ENTRIES
+        if max_resolvable_entries is not None:
+            max_entries = min(
+                max_entries, max_resolvable_entries(width, in_flight_units, config.wide_probe)
+            )
+        max_cells = max_entries // units_per_page
+        min_cells = ceil_div(width + in_flight_units, units_per_page)
+        if min_cells > max_cells:
+            raise ValueError(
+                f"A sparse cache for {queries_per_request} query tokens of "
+                f"{num_selected_units} selected units needs {min_cells * units_per_page} "
+                f"entries, more than the {max_cells * units_per_page} its resolve can name "
+                "and hold on this device; reduce speculative_config.max_draft_len"
+            )
+        if cells < min_cells:
+            raise ValueError(
+                f"gpu_cache_factor={gpu_cache_factor} provides {cells * units_per_page} entries "
+                f"per request. {queries_per_request} disjoint selections of {num_selected_units} "
+                f"units plus {in_flight_units} in-flight units need {min_cells * units_per_page} "
+                "entries after page rounding. Increase gpu_cache_factor to 1."
+            )
+        if cells > max_cells:
+            logger.info_once(
+                f"Sparse KV offload requested {cells * units_per_page} GPU cache entries per "
+                f"request. The device limit caps this at {max_cells * units_per_page}.",
+                key=("sparse_offload_cache_cap", cells, max_cells, units_per_page),
+            )
+            config.max_cached_units = max_cells * units_per_page
+    return config
 
 
 def sparse_history_floor_bytes(
@@ -766,17 +781,12 @@ def sparse_history_floor_bytes(
         tokens_per_block: Tokens per page.
         max_util_for_resume: The utilization the manager keeps every pool group under.
     """
+    # The native manager gives each size of sparse buffer in a life cycle a pool.
     host_pools = {
-        (
-            layer.sliding_window_size,
-            ceil_div(layer.num_sink_tokens or 0, tokens_per_block),
-            buffer.coalescing_group,
-            buffer.size,
-        )
+        (layer.sliding_window_size, ceil_div(layer.num_sink_tokens or 0, tokens_per_block), size)
         for layer in layers
         if isinstance(layer, AttentionLayerConfig)
-        for buffer in layer.buffers
-        if buffer.is_sparse and buffer.size
+        for size in (buffer.size for buffer in layer.buffers if buffer.is_sparse)
     }
     if not host_pools or not constraints:
         return 0
@@ -1077,7 +1087,7 @@ def solve_sparse_offload_capacity(
 
 
 class HostHistoryReservations:
-    """Host history pages reserved for admitted requests through their last token.
+    """Host history pages reserved for admitted requests through their last decoding step.
 
     Used only when no cache level lies below the hot one. A suspended request's
     history then has nowhere to move, so suspension frees no slots, and a

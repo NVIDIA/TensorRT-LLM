@@ -56,7 +56,7 @@ from ...inputs import (
     register_input_processor,
     support_multimodal_disaggregated,
 )
-from ...inputs.tokenization import MediaTokenizer
+from ...inputs.tokenization import MediaTokenizer, _tokenize_text
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ...tokenizer import TransformersTokenizer
@@ -2644,7 +2644,9 @@ class NemotronHMultimodalInputProcessor(
             multimodal_data["audio"] = audio_data
 
         encoder = self.tokenizer if self._media_encoder is None else self._media_encoder
-        input_ids = encoder.encode(prompt, add_special_tokens=False, return_tensors="pt")
+        input_ids = _tokenize_text(
+            encoder.encode, prompt, add_special_tokens=False, return_tensors="pt"
+        )
         if not multimodal_data:
             return input_ids[0].to(torch.int32).tolist(), {}
 

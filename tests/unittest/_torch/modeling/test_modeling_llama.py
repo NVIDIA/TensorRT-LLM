@@ -46,6 +46,50 @@ def test_llama4_accepts_attached_embeddings_without_encoder() -> None:
     validate_mm_request(model, {"multimodal_embedding": torch.ones(1, 2)})
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fp8_qdq,num_tokens,fused", [(False, 8, False),
+                                                      (True, 8, True),
+                                                      (True, 9, False)])
+def test_llama4_min_latency_nope_scaling(fp8_qdq, num_tokens, fused):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.models.modeling_llama_min_latency import \
+        Llama4MinLatencyAttention
+
+    class CaptureQuery(Llama4MinLatencyAttention):
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.enable_min_latency_qkv = True
+            self.enable_fused_gemm_attn_scaling = True
+            self.attn_temperature_tuning = True
+            self.floor_scale = 8192.0
+            self.attn_scale = 0.1
+            self.qkv_proj = Mock(has_fp8_qdq=fp8_qdq, side_effect=lambda x: x)
+            self.o_proj = lambda x, **kwargs: x
+
+        def split_qkv(self, q, k, v):
+            return q, k, v
+
+        def convert_qkv(self, q, k, v):
+            return q, k, v
+
+        def forward_impl(self, q, **kwargs):
+            return q
+
+    layer = CaptureQuery()
+    positions = torch.arange(8192, 8192 + num_tokens)
+    hidden = torch.ones(num_tokens, 2, dtype=torch.bfloat16)
+    query = layer._forward_nope(positions, hidden, attn_metadata=None)
+    if fused:
+        layer.qkv_proj.set_position_ids.assert_called_once_with(positions)
+        torch.testing.assert_close(query, hidden)
+    else:
+        torch.testing.assert_close(query,
+                                   layer._attention_scaling(hidden, positions))
+        layer.qkv_proj.set_position_ids.assert_not_called()
+
+
 LLAMA_3_1_8B_CONFIG = {
     "architectures": ["LlamaForCausalLM"],
     "attention_bias": False,
