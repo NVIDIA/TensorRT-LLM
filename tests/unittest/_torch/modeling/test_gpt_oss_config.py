@@ -111,4 +111,5 @@ def test_gpt_oss_legacy_config_with_rope_scaling_factor() -> None:
         "beta_fast": 32.0,
         "beta_slow": 1.0,
         "original_max_position_embeddings": 4096,
+        "truncate": False,
     }
