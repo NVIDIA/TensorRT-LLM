@@ -338,16 +338,21 @@ __global__ __cluster_dims__(kCluster, 1, 1)
     bool const qEarly = (p.flags & kH8FlagInputsReady) != 0U, mainEarly = (p.flags & kH8FlagMainReady) != 0U;
     if (tidx == 0)
     {
-        asm volatile(
-            "mbarrier.init.shared::cta.b64 [%0],1; mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%2; "
-            "mbarrier.init.shared::cta.b64 [%1],1; mbarrier.arrive.expect_tx.shared::cta.b64 _,[%1],%3; "
-            "fence.mbarrier_init.release.cluster;" ::"r"(smemAddr(&sm.sMbarO)),
-            "r"(smemAddr(&sm.sMbarML)), "r"(4096U * 4U), "r"(static_cast<uint32_t>(kCluster) * 64U)
+        uint32_t const mbarO = smemAddr(&sm.sMbarO);
+        uint32_t const mbarML = smemAddr(&sm.sMbarML);
+        asm volatile("mbarrier.init.shared::cta.b64 [%0],1; mbarrier.init.shared::cta.b64 [%1],1;" ::"r"(mbarO),
+            "r"(mbarML)
             : "memory");
         if (useRowsIn)
         {
             asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" ::"r"(smemAddr(&sm.sMbarTma)) : "memory");
         }
+        asm volatile(
+            "fence.mbarrier_init.release.cluster; "
+            "mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%2; "
+            "mbarrier.arrive.expect_tx.shared::cta.b64 _,[%1],%3;" ::"r"(mbarO),
+            "r"(mbarML), "r"(4096U * 4U), "r"(static_cast<uint32_t>(kCluster) * 64U)
+            : "memory");
     }
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     auto prepPass = [&](int mainColBase, int swaColBase, bool doMain, bool doSwa)
