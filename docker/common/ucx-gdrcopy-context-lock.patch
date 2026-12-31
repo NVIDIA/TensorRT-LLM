@@ -1,0 +1,41 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+diff --git a/src/uct/cuda/gdr_copy/gdr_copy_md.c b/src/uct/cuda/gdr_copy/gdr_copy_md.c
+--- a/src/uct/cuda/gdr_copy/gdr_copy_md.c
++++ b/src/uct/cuda/gdr_copy/gdr_copy_md.c
+@@ -347,12 +347,15 @@
+         goto err;
+     }
+
++    pthread_mutex_lock(&uct_gdr_copy_context.lock);
+     ctx = gdr_open();
+     if (ctx == NULL) {
++        pthread_mutex_unlock(&uct_gdr_copy_context.lock);
+         ucs_debug("could not open gdr copy. disabling gdr copy resource");
+         goto err;
+     }
+     gdr_close(ctx);
++    pthread_mutex_unlock(&uct_gdr_copy_context.lock);
+
+     return uct_cuda_base_query_md_resources(component, resources_p,
+                                             num_resources_p);
+@@ -602,16 +605,17 @@
+     uint32_t new_pin_flags;
+     int new_pin_fallback;
+
++    pthread_mutex_lock(&uct_gdr_copy_context.lock);
+     if (!md_config->shared) {
+         status = uct_gdr_copy_md_create(component, md_config, &md);
+         if (status == UCS_OK) {
+             *md_p = &md->super;
+         }
+
++        pthread_mutex_unlock(&uct_gdr_copy_context.lock);
+         return status;
+     }
+
+-    pthread_mutex_lock(&uct_gdr_copy_context.lock);
+     if (uct_gdr_copy_context.refcount > 0) {
+         if ((uct_gdr_copy_context.md->rcache != NULL) !=
+              md_config->enable_rcache) {

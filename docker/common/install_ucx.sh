@@ -50,6 +50,9 @@ rm ucx/ucx-timer-fix.patch
 # so multi-message dumps on Linux 5.15.212+ / Ubuntu 5.15.0-198+ do not hang.
 git -C ucx apply "${SCRIPT_DIR}/ucx-netlink-dump-end.patch"
 
+# Serialize GDRCopy context creation and destruction.
+git -C ucx apply "${SCRIPT_DIR}/ucx-gdrcopy-context-lock.patch"
+
 tar -czf /third-party-source/ucx-${UCX_VERSION}.tar.gz ucx
 cd ucx
 # Pull external/gpunetio shallow, for the same reason: autogen.sh below does a
