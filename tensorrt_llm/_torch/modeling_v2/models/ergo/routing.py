@@ -153,10 +153,11 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
 
     cfg, moe = config.pretrained_config, args.moe_config
     protocol = _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL")
-    alloc_confs = [
-        (_worker_env(args, name) or "").replace(" ", "").lower()
-        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
-    ]
+    # PyTorch reads PYTORCH_ALLOC_CONF only while PYTORCH_CUDA_ALLOC_CONF is unset.
+    alloc_conf = _worker_env(args, "PYTORCH_CUDA_ALLOC_CONF")
+    if alloc_conf is None:
+        alloc_conf = _worker_env(args, "PYTORCH_ALLOC_CONF") or ""
+    alloc_conf = alloc_conf.replace(" ", "").lower()
     widths = (cfg.shared_intermediate_size, cfg.moe_intermediate_size)
     requirements = [
         (
@@ -193,9 +194,9 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
         ("shared_intermediate_size 8192 and moe_intermediate_size 4096", widths == (8192, 4096)),
         ("aarch64 hosts", platform.machine().lower() == "aarch64"),
         (
-            "the native CUDA allocator (no backend:cudaMallocAsync in PYTORCH_CUDA_ALLOC_CONF "
-            "or PYTORCH_ALLOC_CONF)",
-            not any("backend:cudamallocasync" in conf for conf in alloc_confs),
+            "the native CUDA allocator (no backend:cudaMallocAsync in PYTORCH_CUDA_ALLOC_CONF, "
+            "or in PYTORCH_ALLOC_CONF when the former is unset)",
+            "backend:cudamallocasync" not in alloc_conf,
         ),
         (f"GPUs with {DecodeExperts.num_sms} SMs (GB300)", _device_sms() == DecodeExperts.num_sms),
     ]
