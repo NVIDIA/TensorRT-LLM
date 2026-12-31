@@ -765,14 +765,6 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         return cfg;
     };
 
-    std::string skipMsg;
-    auto sender = tryMakeAgent(makeCfg("unregDramS"), skipMsg);
-    auto recv = sender ? tryMakeAgent(makeCfg("unregDramR"), skipMsg) : nullptr;
-    if (!sender || !recv)
-    {
-        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
-    }
-
     constexpr std::size_t kBytes = 8192;
     std::vector<std::uint8_t> hSrc(kBytes);
     for (std::size_t i = 0; i < kBytes; ++i)
@@ -789,16 +781,36 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         ~DevFreeGuard()
         {
             if (ptr != nullptr)
-            {
                 EXPECT_EQ(cudaFree(ptr), cudaSuccess);
-            }
         }
     } dSrcGuard{dSrc};
 
     ASSERT_EQ(cudaMemcpy(dSrc, hSrc.data(), kBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+    std::string skipMsg;
+    auto sender = tryMakeAgent(makeCfg("unregDramS"), skipMsg);
+    auto recv = sender ? tryMakeAgent(makeCfg("unregDramR"), skipMsg) : nullptr;
+    if (!sender || !recv)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+
+    struct RegGuard
+    {
+        kvc::NixlTransferAgent* agent{nullptr};
+        kvc::RegisterDescs const* descs{nullptr};
+
+        ~RegGuard()
+        {
+            if (agent != nullptr && descs != nullptr)
+                agent->deregisterMemory(*descs);
+        }
+    };
+
     kvc::RegisterDescs srcReg{
         kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
     sender->registerMemory(srcReg);
+    RegGuard srcRegGuard{sender.get(), &srcReg};
 
     auto const kNotVramIdx = static_cast<std::size_t>(kvc::bounce::BounceRejectReason::kNotVram);
 
@@ -826,6 +838,7 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         kvc::RegisterDescs defaultReg{
             kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(defaultPinnedHost), kBytes, 0}}};
         recv->registerMemory(defaultReg);
+        RegGuard defaultRegGuard{recv.get(), &defaultReg};
         auto const recvDesc = recv->getLocalAgentDesc();
         EXPECT_TRUE(recvDesc.getVerifiedDramSlabs().empty());
         sender->loadRemoteAgent("unregDramR", recvDesc);
@@ -837,13 +850,13 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         kvc::TransferRequest req{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "unregDramR", std::nullopt};
         auto status = sender->submitTransferRequests(req);
         ASSERT_NE(status, nullptr);
-        EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
+        ASSERT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
         EXPECT_EQ(sender->getBounceSubmitCount(), 0u);
         EXPECT_GE(sender->getBounceRejectCounts()[kNotVramIdx], 1u);
         EXPECT_EQ(std::memcmp(defaultPinnedHost, hSrc.data(), kBytes), 0);
         EXPECT_TRUE(status->release());
         status.reset();
-        recv->deregisterMemory(defaultReg);
+        sender->invalidateRemoteAgent("unregDramR");
     }
 
     // Case B: Peer advertising a legacy v4 AgentDesc (without verified DRAM slabs) even when its
@@ -870,6 +883,7 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         kvc::RegisterDescs mappedReg{
             kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(mappedHost), kBytes, 0}}};
         recv->registerMemory(mappedReg);
+        RegGuard mappedRegGuard{recv.get(), &mappedReg};
         auto const fullDesc = recv->getLocalAgentDesc();
         ASSERT_FALSE(fullDesc.getVerifiedDramSlabs().empty());
         // Strip verifiedDramSlabs to simulate a pre-DRAM v4 peer.
@@ -885,15 +899,15 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         kvc::TransferRequest req{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "unregDramR", std::nullopt};
         auto status = sender->submitTransferRequests(req);
         ASSERT_NE(status, nullptr);
-        EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
+        ASSERT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
         EXPECT_EQ(sender->getBounceSubmitCount(), 0u);
         EXPECT_EQ(sender->getBounceRejectCounts()[kNotVramIdx], rejectBefore + 1u);
         EXPECT_EQ(std::memcmp(mappedHost, hSrc.data(), kBytes), 0);
         EXPECT_TRUE(status->release());
         status.reset();
-        recv->deregisterMemory(mappedReg);
     }
 
+    srcRegGuard.agent = nullptr;
     sender->deregisterMemory(srcReg);
     sender->shutdown();
     recv->shutdown();

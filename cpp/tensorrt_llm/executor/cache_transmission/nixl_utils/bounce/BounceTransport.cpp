@@ -538,29 +538,51 @@ void VerifiedDramRegistry::WriterPreferringLock::unlock_shared() noexcept
 
 void VerifiedDramRegistry::addFaultPin() noexcept
 {
-    std::lock_guard<std::mutex> lk(mFaultMu);
-    ++mFaultedPins;
+    mFaultedPins.fetch_add(1, std::memory_order_release);
 }
 
-void VerifiedDramRegistry::releaseFaultPin() noexcept
+void VerifiedDramRegistry::clearFaultPins() noexcept
 {
-    std::lock_guard<std::mutex> lk(mFaultMu);
-    if (mFaultedPins > 0 && --mFaultedPins == 0)
+    std::lock_guard<std::mutex> lk(mDrainMu);
+    mFaultedPins.store(0, std::memory_order_release);
+}
+
+void VerifiedDramRegistry::drainFaultPinsOnDevice()
+{
+    if (mFaultedPins.load(std::memory_order_acquire) == 0)
     {
-        mFaultCv.notify_all();
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mDrainMu);
+    std::size_t const observed = mFaultedPins.load(std::memory_order_acquire);
+    if (observed == 0)
+    {
+        return;
+    }
+    int prevDev = -1;
+    cudaError_t const getErr = cudaGetDevice(&prevDev);
+    cudaError_t const setErr = cudaSetDevice(mDeviceId);
+    cudaError_t const syncErr = (setErr == cudaSuccess) ? cudaDeviceSynchronize() : setErr;
+    if (getErr == cudaSuccess && prevDev >= 0 && prevDev != mDeviceId)
+    {
+        (void) cudaSetDevice(prevDev);
+    }
+    if (syncErr == cudaSuccess)
+    {
+        mFaultedPins.fetch_sub(observed, std::memory_order_acq_rel);
+    }
+    else
+    {
+        TLLM_LOG_WARNING(
+            "VerifiedDramRegistry: device %d synchronize during DRAM deregistration failed (%s); "
+            "returning so same-thread teardown can proceed",
+            mDeviceId, cudaGetErrorString(syncErr));
     }
 }
 
-void VerifiedDramRegistry::waitFaultPinsDrained() const
+std::size_t VerifiedDramRegistry::faultedPinCountForTest() const noexcept
 {
-    std::unique_lock<std::mutex> lk(mFaultMu);
-    mFaultCv.wait(lk, [this] { return mFaultedPins == 0; });
-}
-
-std::size_t VerifiedDramRegistry::faultedPinCountForTest() const
-{
-    std::lock_guard<std::mutex> lk(mFaultMu);
-    return mFaultedPins;
+    return mFaultedPins.load(std::memory_order_acquire);
 }
 
 VerifiedDramSlab const* VerifiedDramRegistry::ReadGuard::findCoveringSlab(std::uint64_t addr) const noexcept
@@ -684,7 +706,7 @@ std::vector<VerifiedDramRegistry::VerifiedRegistration> VerifiedDramRegistry::ve
     return out;
 }
 
-std::vector<VramRegionMeta> VerifiedDramRegistry::commitVerified(std::vector<VerifiedRegistration> verified)
+void VerifiedDramRegistry::commitVerified(std::vector<VerifiedRegistration> verified)
 {
     std::unique_lock<WriterPreferringLock> lk(mLock);
     bool changed = false;
@@ -709,7 +731,6 @@ std::vector<VramRegionMeta> VerifiedDramRegistry::commitVerified(std::vector<Ver
     {
         rebuildSlabsLocked();
     }
-    return snapshotSubSlabsLocked();
 }
 
 void VerifiedDramRegistry::add(RegisterDescs const& descs, int deviceId)
@@ -718,7 +739,7 @@ void VerifiedDramRegistry::add(RegisterDescs const& descs, int deviceId)
     {
         return;
     }
-    (void) commitVerified(verify(descs, deviceId));
+    commitVerified(verify(descs, deviceId));
 }
 
 void VerifiedDramRegistry::addSlab(std::uint64_t addr, std::size_t len, int deviceId)
@@ -772,9 +793,37 @@ std::vector<VramRegionMeta> VerifiedDramRegistry::remove(RegisterDescs const& de
     }
     if (changed)
     {
-        waitFaultPinsDrained();
+        drainFaultPinsOnDevice();
     }
     return out;
+}
+
+void VerifiedDramRegistry::removeNoSnapshot(RegisterDescs const& descs) noexcept
+{
+    if (descs.getType() != MemoryType::kDRAM)
+    {
+        return;
+    }
+    try
+    {
+        std::unique_lock<WriterPreferringLock> lk(mLock);
+        bool changed = false;
+        for (auto const& desc : descs.getDescs())
+        {
+            if (desc.getLen() > 0)
+            {
+                eraseLocked(static_cast<std::uint64_t>(desc.getAddr()), desc.getLen());
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            rebuildSlabsLocked();
+        }
+    }
+    catch (...)
+    {
+    }
 }
 
 void VerifiedDramRegistry::removeSlab(std::uint64_t addr, std::size_t len)
@@ -788,7 +837,7 @@ void VerifiedDramRegistry::removeSlab(std::uint64_t addr, std::size_t len)
         eraseLocked(addr, len);
         rebuildSlabsLocked();
     }
-    waitFaultPinsDrained();
+    drainFaultPinsOnDevice();
 }
 
 std::vector<VramRegionMeta> VerifiedDramRegistry::snapshotSubSlabsLocked() const
@@ -977,6 +1026,7 @@ bool BounceContext::sendToRegisteredPeer(
 
 BounceReceiver::BounceReceiver(BounceContext& ctx)
     : mCtx(ctx)
+    , mDramRegistry(std::make_shared<VerifiedDramRegistry>(ctx.deviceId))
 {
 }
 
@@ -1192,11 +1242,12 @@ void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, s
 std::unordered_set<std::uint64_t> BounceReceiver::scatteringRegions() const
 {
     std::unordered_set<std::uint64_t> busy;
-    busy.reserve(mScattering.size());
+    busy.reserve(mScattering.size() + mRetiredRegions.size());
     for (auto const& [off, scatter] : mScattering)
     {
         busy.insert(off);
     }
+    busy.insert(mRetiredRegions.begin(), mRetiredRegions.end());
     return busy;
 }
 
@@ -1208,31 +1259,27 @@ void BounceReceiver::reclaimAndFlagDeferred(
     mCtx.sendGrants(reclaim(scatteringRegions(), deferred));
     for (auto off : deferred)
     {
-        mScattering.at(off).orphaned = true;
+        if (auto it = mScattering.find(off); it != mScattering.end())
+        {
+            it->second.orphaned = true;
+        }
     }
 }
 
 void BounceReceiver::releaseFaultedPins()
 {
-    std::vector<VerifiedDramRegistry::FaultPin> pins;
-    {
-        std::lock_guard<std::mutex> lk(mDoneMu);
-        pins.swap(mFaultedDramPins);
-    }
+    mDramRegistry->clearFaultPins();
 }
 
-void BounceReceiver::retainFaultedDramPin(std::optional<VerifiedDramRegistry::ReadGuard>& dram)
+void BounceReceiver::retainFaultedDramPin(std::optional<VerifiedDramRegistry::ReadGuard>& dram) noexcept
 {
     if (!dram.has_value())
     {
         return;
     }
-    // Pin deregistration before releasing the registry rwlock so remove() waits for shutdown drain.
-    VerifiedDramRegistry::FaultPin pin(mDramRegistry);
-    {
-        std::lock_guard<std::mutex> lk(mDoneMu);
-        mFaultedDramPins.emplace_back(std::move(pin));
-    }
+    // Pin deregistration before releasing the registry rwlock so remove() drains the device
+    // without allocating or holding the rwlock.
+    mDramRegistry->addFaultPin();
     dram.reset();
 }
 
@@ -1266,7 +1313,11 @@ bool BounceReceiver::drainScatterDone()
         {
             mScattering.erase(it);
         }
-        if (orphaned)
+        if (d.retireRegion)
+        {
+            mRetiredRegions.insert(d.offset);
+        }
+        else if (orphaned)
         {
             // Flow was reclaimed while this scatter ran; the region was kept out of the arena so it
             // couldn't be re-granted under the worker. Now it's safe to free.
@@ -1535,11 +1586,12 @@ void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cuda
         "donePushed=%d)",
         mCtx.selfName.c_str(), static_cast<unsigned long long>(job.rid), job.chunkIdx, what, static_cast<int>(acked),
         static_cast<int>(nackSent), static_cast<int>(donePushed));
+    bool retireRegion = !destinationDrained;
     if (ctx != nullptr)
     {
         // A scatter kernel may still be reading the region: drain the stream before letting the
-        // scheduler re-grant it. If draining fails, retain ctx, region, and a DRAM fault pin until
-        // shutdown synchronizes the device.
+        // scheduler re-grant it. If draining fails, retain ctx, region, and a DRAM fault pin, and
+        // retire the scatter entry from mScattering so the reactor does not spin forever.
         destinationDrained = waitScatter(ctx, launchStream, eventRecorded) == cudaSuccess;
         (void) cudaGetLastError();
         if (destinationDrained)
@@ -1549,7 +1601,7 @@ void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cuda
         else
         {
             retainFaultedDramPin(dram);
-            donePushed = true;
+            retireRegion = true;
         }
     }
     // An ACK that was attempted (delivered or not) must never be followed by a NACK: a duplicated or
@@ -1570,7 +1622,7 @@ void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cuda
     if (!donePushed) // donePushed is set only after a successful push, so this never duplicates it
     {
         std::lock_guard<std::mutex> lk(mDoneMu);
-        mDone.push_back(ScatterDone{job.key, job.offset, destinationDrained});
+        mDone.push_back(ScatterDone{job.key, job.offset, destinationDrained, retireRegion});
     }
 }
 
@@ -2122,10 +2174,16 @@ void BounceReceiver::scatterWorkerLoop()
             auto const retainFaultedAndNack = [&]()
             {
                 retainFaultedDramPin(dram);
+                destinationDrained = false;
                 ctx = nullptr;
                 nackSent = true;
-                donePushed = true;
                 mCtx.sendReply(job.peer, encodeNack(job.rid, job.requestToken, job.chunkIdx, job.offset));
+                {
+                    std::lock_guard<std::mutex> lk(mDoneMu);
+                    mDone.push_back(ScatterDone{job.key, job.offset, /*destinationDrained=*/false,
+                        /*retireRegion=*/true});
+                    donePushed = true;
+                }
             };
             if (fenceFailed)
             {
@@ -3031,19 +3089,12 @@ bool BounceSender::drainOrphanGather()
         return false;
     }
     bool didWork = false;
-    std::vector<OrphanGather> keep;
-    keep.reserve(mOrphanGather.size());
-    auto const finishGatherForRequest = [this](std::uint64_t rid, bool quiescent)
+    auto const finishGatherForRequest = [this](std::uint64_t rid)
     {
         auto it = mPendingFailures.find(rid);
         if (it == mPendingFailures.end())
         {
             return;
-        }
-        if (!quiescent)
-        {
-            it->second.result.remoteDrained = false;
-            it->second.result.remoteDrain.reset();
         }
         if (it->second.pendingGathers > 1)
         {
@@ -3061,8 +3112,10 @@ bool BounceSender::drainOrphanGather()
             // Promise already resolved (benign double-resolve guard).
         }
     };
-    for (auto& o : mOrphanGather)
+    std::size_t idx = 0;
+    while (idx < mOrphanGather.size())
     {
+        auto& o = mOrphanGather[idx];
         // Non-blocking poll of the exec STREAM, not the event: a GatherFailed chunk may have a
         // successfully launched kernel or partial DMA whose event cannot be trusted, so only the
         // stream tells us when the source and staging region are no longer touched.
@@ -3083,7 +3136,7 @@ bool BounceSender::drainOrphanGather()
                     mCtx.selfName.c_str(), static_cast<unsigned long long>(o.rid),
                     static_cast<unsigned long long>(o.localOffset), static_cast<long long>(ageMs));
             }
-            keep.push_back(o); // kernel/DMA may still read source or write staging -> wait
+            ++idx; // kernel/DMA may still read source or write staging -> wait
             continue;
         }
         bool streamQuiescent = (st == cudaSuccess);
@@ -3108,15 +3161,21 @@ bool BounceSender::drainOrphanGather()
                     cudaGetErrorString(syncSt));
             }
         }
+        // Remove the retired entry before releasing or notifying so an exception cannot replay it.
+        OrphanGather const done = o;
+        if (idx + 1 < mOrphanGather.size())
+        {
+            mOrphanGather[idx] = mOrphanGather.back();
+        }
+        mOrphanGather.pop_back();
         if (streamQuiescent)
         {
-            mCtx.exec->release(o.ctx);
-            mCtx.sendGrants(mCtx.scheduler.releaseLocal(o.localOffset));
+            mCtx.exec->release(done.ctx);
+            mCtx.sendGrants(mCtx.scheduler.releaseLocal(done.localOffset));
         }
-        finishGatherForRequest(o.rid, streamQuiescent);
+        finishGatherForRequest(done.rid);
         didWork = true;
     }
-    mOrphanGather.swap(keep);
     return didWork;
 }
 
@@ -3219,8 +3278,9 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     if (orphanedGathers > 0)
     {
         // Retain source ownership until every accepted gather stream for this request is proven
-        // quiescent in drainOrphanGather() (or until shutdown drains the device).
-        mPendingFailures.emplace(rid, PendingFailure{std::move(req.promise), std::move(result), orphanedGathers});
+        // quiescent in drainOrphanGather() (or until shutdown drains the device). Copy req.promise
+        // so a map-node allocation failure cannot destroy the caller's only promise owner.
+        mPendingFailures.emplace(rid, PendingFailure{req.promise, std::move(result), orphanedGathers});
     }
     else
     {
@@ -3346,7 +3406,8 @@ void BounceSender::failAll(bool deviceDrained)
         bounceRangeEnd(req.nvtxReq);
         try
         {
-            req.promise->set_value({TransferState::kFAILURE, BounceFailReason::kShutdown, deviceDrained});
+            // Local sender GPU sync does not prove remote receiver scatters have drained.
+            req.promise->set_value({TransferState::kFAILURE, BounceFailReason::kShutdown, /*remoteDrained=*/false});
         }
         catch (...)
         {
@@ -3360,16 +3421,11 @@ void BounceSender::failAll(bool deviceDrained)
     {
         (void) mCtx.scheduler.endLocalSend();
     }
-    // Resolve every deferred-failure promise whose gather was still parked at shutdown; never
-    // discard a waiting promise, and clear remoteDrained if the device drain failed.
+    // Resolve every deferred-failure promise whose gather was still parked at shutdown; preserve
+    // independent remote-destination drain evidence (mAwaitingDrain resolves any pending drain below).
     for (auto& [rid, pending] : mPendingFailures)
     {
         (void) rid;
-        if (!deviceDrained)
-        {
-            pending.result.remoteDrained = false;
-            pending.result.remoteDrain.reset();
-        }
         try
         {
             pending.promise->set_value(std::move(pending.result));
@@ -3439,6 +3495,8 @@ BounceTransport::BounceTransport(std::string selfName, BounceConfig cfg, int dev
     // (e.g. a 96 MiB arena has only 64 MiB usable, so a 65 MiB chunk never fits). Clamp to the largest
     // block the drained arena can actually hand out.
     std::size_t const cap = mCtx.scheduler.arenaCapacity();
+    mVramDescriptorCapBytes = std::min<std::size_t>(
+        {mCtx.cfg.maxChunkSizeBytes, cap, static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())});
     if (cap < mCtx.cfg.arenaSizeBytes)
     {
         // The whole arena is allocated and NIXL-registered, but only the power-of-two prefix is

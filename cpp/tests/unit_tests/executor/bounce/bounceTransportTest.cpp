@@ -1082,43 +1082,30 @@ TEST(BounceTransport, FaultedDramPinDoesNotDeadlockDeregistrationAndShutdown)
     ASSERT_EQ(cudaMemset(dSrc, 0x3C, kBytes), cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-    auto const hAddr = reinterpret_cast<std::uint64_t>(hDst);
-    receiver->tx->registerVerifiedDramSlab(hAddr, kBytes);
-    receiver->tx->retainFaultedDramPinForTest();
-    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 1u);
-
-    std::promise<void> deregDonePromise;
-    auto deregDone = deregDonePromise.get_future();
-    std::thread deregThread(
-        [&]()
-        {
-            receiver->tx->deregisterVerifiedDramSlab(hAddr, kBytes);
-            deregDonePromise.set_value();
-        });
-
     struct Cleanup
     {
         bounce_test::Node *sender, *receiver;
-        std::thread& deregThread;
         void *dSrc, *hDst;
 
         ~Cleanup()
         {
             sender->tx->shutdown();
             receiver->tx->shutdown();
-            if (deregThread.joinable())
-                deregThread.join();
             (void) cudaFreeHost(hDst);
             (void) cudaFree(dSrc);
         }
-    } cleanup{sender.get(), receiver.get(), deregThread, dSrc, hDst};
+    } cleanup{sender.get(), receiver.get(), dSrc, hDst};
 
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty()
-        && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    ASSERT_TRUE(receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty());
-    EXPECT_EQ(deregDone.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    auto const hAddr = reinterpret_cast<std::uint64_t>(hDst);
+    receiver->tx->registerVerifiedDramSlab(hAddr, kBytes);
+    receiver->tx->retainFaultedDramPinForTest();
+    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 1u);
+
+    // Deregistration must drain the fault pin on the device without waiting for shutdown() (matches
+    // the same-thread deregister_memory -> shutdown teardown sequence in native/transfer.py).
+    receiver->tx->deregisterVerifiedDramSlab(hAddr, kBytes);
+    EXPECT_TRUE(receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty());
+    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 0u);
 
     kvc::TransferDescs const srcDescs{
         kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
@@ -1130,10 +1117,6 @@ TEST(BounceTransport, FaultedDramPinDoesNotDeadlockDeregistrationAndShutdown)
     EXPECT_EQ(res.state, kvc::TransferState::kFAILURE);
     EXPECT_EQ(res.reason, b::BounceFailReason::kPeerNack);
 
-    auto shutdownFut = std::async(std::launch::async, [&]() { receiver->tx->shutdown(); });
-    ASSERT_EQ(shutdownFut.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    shutdownFut.get();
-    ASSERT_EQ(deregDone.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    deregThread.join();
+    receiver->tx->shutdown();
     EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 0u);
 }
