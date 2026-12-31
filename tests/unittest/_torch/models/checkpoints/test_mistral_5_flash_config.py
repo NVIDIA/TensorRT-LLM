@@ -54,7 +54,7 @@ from tensorrt_llm.llmapi.reasoning.registry import (
 )
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.sampling_params import GuidedDecodingParams
-from tensorrt_llm.serve.extensions.mistral_5_flash import Mistral5FlashServingExtension
+from tensorrt_llm.serve.extensions.mistral_large_4 import MistralLarge4ServingExtension
 from tensorrt_llm.serve.openai_protocol.chat import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -512,7 +512,7 @@ def test_auto_detection_reuses_mistral_large_4_parsers(tmp_path: Path) -> None:
 def test_mistral_5_flash_serving_extension_contracts() -> None:
     """Verify serving extension properties and forced ``llguidance`` tool grammar rules."""
     ext = get_serving_extension("mistral_5_flash")
-    assert isinstance(ext, Mistral5FlashServingExtension)
+    assert isinstance(ext, MistralLarge4ServingExtension)
     assert ext.tool_call_id_type == "mistral"
     assert ext.ignores_server_chat_template is True
     assert ext.required_tool_choice_mode() == "native"
