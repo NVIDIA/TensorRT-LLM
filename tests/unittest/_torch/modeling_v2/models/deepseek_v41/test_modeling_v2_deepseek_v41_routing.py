@@ -447,6 +447,22 @@ CASES = [
           model=_csa2(skip_indexer_for_short_seqs=False)),
     _case("tep8-q-split-threshold", "tep8", "q_split_threshold 4096", model=_csa2(q_split_threshold=4096)),
     _case("deterministic", "dep2", "FORCE_DETERMINISTIC=1", env={"FORCE_DETERMINISTIC": "1"}),
+    _case("moe-deterministic", "dep2", "FORCE_MOE_KERNEL_DETERMINISTIC=1",
+          env={"FORCE_MOE_KERNEL_DETERMINISTIC": "1"}),
+    _case("dep2-disable-finalize-fusion-args", "dep2", "moe_config.disable_finalize_fusion",
+          args=dict(moe_config={"disable_finalize_fusion": True})),
+    _case("dep2-disable-finalize-fusion-model-config", "dep2", "moe_config.disable_finalize_fusion",
+          model=dict(moe_disable_finalize_fusion=True)),
+    _case("cep2-disable-finalize-fusion", "cep2", "moe_config.disable_finalize_fusion",
+          model=dict(moe_disable_finalize_fusion=True)),
+    _case("dep8-disable-finalize-fusion", "dep8", "moe_config.disable_finalize_fusion",
+          model=dict(moe_disable_finalize_fusion=True)),
+    _case("tep8-disable-finalize-fusion", "tep8", "moe_config.disable_finalize_fusion",
+          model=dict(moe_disable_finalize_fusion=True)),
+    _sm120("sm120-disable-finalize-fusion", "moe_config.disable_finalize_fusion",
+           args=dict(moe_config={"disable_finalize_fusion": True})),
+    _sm120("sm120-moe-deterministic", "FORCE_MOE_KERNEL_DETERMINISTIC=1",
+           env={"FORCE_MOE_KERNEL_DETERMINISTIC": "1"}),
     _case("lora", "dep32", "LoRA", fields=dict(lora_config=object())),
     _case("bounded-replay-dep2-context", "dep2", target=_DEP2_TARGET,
           args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "context"}),
@@ -558,9 +574,12 @@ def test_direct_constructor_limits_fallbacks(monkeypatch):
     `use_low_precision_moe_combine`, `moe_backend=MEGAMOE_CUTEDSL`, and `bounded_replay_on_generation` role)."""
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import (
+        cep2_refused,
         default_refused,
         dep2_refused,
         dep_refused,
+        sm120_tp4_refused,
+        tep8_refused,
     )
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -619,6 +638,58 @@ def test_direct_constructor_limits_fallbacks(monkeypatch):
         ),
     )
     assert any("no image class" in r for r in default_refused(dft_vis))
+    # Direct constructor refusal when moe_disable_finalize_fusion is enabled
+    for fn, overrides in (
+        (dep_refused, {}),
+        (
+            dep2_refused,
+            dict(
+                mapping=Mapping(
+                    world_size=2, tp_size=2, enable_attention_dp=True, moe_ep_size=2, moe_tp_size=1
+                )
+            ),
+        ),
+        (
+            cep2_refused,
+            dict(
+                mapping=Mapping(
+                    world_size=2, tp_size=2, enable_attention_dp=False, moe_ep_size=2, moe_tp_size=1
+                )
+            ),
+        ),
+        (
+            tep8_refused,
+            dict(
+                mapping=Mapping(
+                    world_size=8, tp_size=8, enable_attention_dp=False, moe_ep_size=2, moe_tp_size=4
+                )
+            ),
+        ),
+        (
+            default_refused,
+            dict(
+                mapping=Mapping(
+                    world_size=4, tp_size=4, enable_attention_dp=True, moe_ep_size=4, moe_tp_size=1
+                )
+            ),
+        ),
+        (
+            sm120_tp4_refused,
+            dict(
+                pretrained_config=_sm120_config(),
+                mapping=Mapping(
+                    world_size=4, tp_size=4, moe_ep_size=2, moe_tp_size=2, gpus_per_node=4
+                ),
+                sparse_attention_config=CSA2SparseAttentionConfig(
+                    use_fp8_staging=False, use_cute_dsl_topk=False
+                ),
+            ),
+        ),
+    ):
+        assert any(
+            "moe_config.disable_finalize_fusion" in r
+            for r in fn(_dep_cfg(moe_disable_finalize_fusion=True, **overrides))
+        ), fn.__name__
 
 
 def test_accuracy_gates_declare_supported_kv_cache_dtype(monkeypatch):

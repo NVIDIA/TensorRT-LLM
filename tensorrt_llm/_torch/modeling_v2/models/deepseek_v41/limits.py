@@ -31,7 +31,11 @@ ENGRAM_RING = 16
 # Capacity of cep2's Engram request-slot map (`req_slot` in `flash_nvfp4__sm_103__cep2/modeling.py`).
 _CEP2_MAX_REQS = 4096
 # Environment switches the built-in model honors and the targets do not implement.
-_DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC")
+_DETERMINISM_ENV = (
+    "FORCE_DETERMINISTIC",
+    "FORCE_MHC_KERNEL_DETERMINISTIC",
+    "FORCE_MOE_KERNEL_DETERMINISTIC",
+)
 _ONE_SIDED_A2A_ENV = (
     "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL",
     "TRTLLM_NVLINK_ONE_SIDED_A2A_SENTINEL_MAX_TOKENS",
@@ -135,6 +139,14 @@ def _low_precision_moe_combine(model_config: ModelConfig, llm_args: Optional[Tor
     return bool(
         getattr(moe_config, "use_low_precision_moe_combine", False)
         or getattr(model_config, "use_low_precision_moe_combine", False)
+    )
+
+
+def _disable_finalize_fusion(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> bool:
+    moe_config = _moe_config(llm_args)
+    return bool(
+        getattr(moe_config, "disable_finalize_fusion", False)
+        or getattr(model_config, "moe_disable_finalize_fusion", False)
     )
 
 
@@ -286,6 +298,8 @@ def _common_refused(
             refused.append(
                 f"{name}=1 (the targets' Hyper-Connection and MoE kernels pin no deterministic tactics)"
             )
+    if _disable_finalize_fusion(model_config, llm_args):
+        refused.append("moe_config.disable_finalize_fusion (the targets require fused MoE finalize)")
     # Engram's tokenizer and the node-shared table key come from the checkpoint directory the config was loaded from
     # (`ModelConfig.from_pretrained` fills `_name_or_path`; the composite's travels on the text config).
     if not os.path.isdir(checkpoint_dir(model_config) or ""):
