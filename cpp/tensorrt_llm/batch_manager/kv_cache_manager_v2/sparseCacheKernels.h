@@ -42,6 +42,14 @@ inline constexpr int32_t kNoSparseSlot = -1;
     return tokens / unitTokens + static_cast<int32_t>(includePartialUnits && tokens % unitTokens != 0);
 }
 
+//! A life cycle's flush ranges hold these fields in order, each one batch wide. The host
+//! stages them for a flush, and the history advance writes them on the device.
+inline constexpr size_t kFlushFromUnit = 0;
+inline constexpr size_t kFlushToUnit = 1;
+inline constexpr size_t kFlushFromToken = 2;
+inline constexpr size_t kFlushToToken = 3;
+inline constexpr size_t kFlushRangeFields = 4;
+
 //! These kernels enforce their preconditions by trapping, not by reporting: a violation is
 //! a KVCM2 logic error, and the trap destroys the context, so no status could be read back.
 //! A debug build names the condition before halting.
@@ -87,8 +95,10 @@ struct SparseWorkList
 //! Fetch statistics, as the device counter and as its host copy.
 //!
 //! The two figures the resolve produces, not the two a reader wants: `hits()` is their
-//! difference and is never stored. `misses` counts selected units that were not resident
-//! and had to be copied from host. Partial-prefix restores are excluded from both figures.
+//! difference and is never stored. Both count selection entries: `misses` counts the ones
+//! whose unit was not resident with every chunk they read, so a unit several entries name
+//! is missed by each of them though it is copied once. Partial-prefix restores are excluded
+//! from both figures.
 //!
 //! `unsigned long long` rather than `uint64_t` because the device side accumulates with
 //! `atomicAdd`, which has no overload for `unsigned long` on LP64.
@@ -101,8 +111,9 @@ struct SparseHitMiss
     unsigned long long resolved;
     //! Of those, the ones the cache did not hold.
     unsigned long long misses;
-    //! Chunk copies the misses asked for: per miss, one for each chunk it needed. With one chunk
-    //! per unit this equals `misses`; with several it measures what a head-wise fetch saved.
+    //! Chunk copies the misses asked for: per unit copied, one for each chunk it needed. With one
+    //! chunk per unit and no unit named twice this equals `misses`; with several chunks it
+    //! measures what a head-wise fetch saved.
     unsigned long long slices;
 
     //! Clamped, because a host copy races a running fetch and the two are separate atomics:
@@ -112,6 +123,18 @@ struct SparseHitMiss
     {
         return resolved >= misses ? resolved - misses : 0;
     }
+};
+
+//! How full a request's sparse cache has been, for one life cycle.
+//!
+//! `peak` is the most entries one row had in use after a fetch's resolve: the entries
+//! holding units the row named, the entries pinned in flight, and the entries its misses
+//! took. A row needing more than `cells` cannot be resolved, so the gap between the two is
+//! the room the fetches so far have left.
+struct SparseCachePeakUse
+{
+    int32_t peak;
+    int32_t cells;
 };
 
 //! One selection's resolve across a batch: turn each row's selection of unit ordinals into
@@ -138,12 +161,15 @@ struct SparseResolveArgs
     //! Which of the life cycle's selections this call resolves: the metadata row every
     //! sparse buffer of every layer naming that selection shares.
     int32_t selectionSlot;
+    bool wideProbe = false; //!< Use the long-ordinal probe word.
 
     //! [numRows][selectionWidth] unit ordinals, negative where the selection is padded.
-    //! Ordinals must be unique within a row; duplicates would be resolved as separate
-    //! misses and waste an entry each.
+    //! An ordinal may repeat within a row: every position naming a unit resolves to the one
+    //! entry holding it, and a unit that is not resident is given one entry and copied once.
     int32_t const* selected;
-    //! Selected units per row, uniform across requests so shapes stay static.
+    //! Positions per row, uniform across requests so shapes stay static. A row carries a
+    //! selection for each query its request feeds, so it may be wider than the cache has
+    //! entries; what has to fit is the row's distinct units.
     int32_t selectionWidth;
     //! [numRows][selectionWidth] the chunks each selected unit is read through this call, one
     //! bit per chunk, or null for every chunk. A unit already resident is a hit only if the
@@ -152,11 +178,13 @@ struct SparseResolveArgs
     //! follows reads nothing the entry's validity bits do not cover.
     //!
     //! One CTA resolves a row, and it reads every entry's validity before any is written, so
-    //! all of a row's selections are decided against the state the launch began with: a
-    //! unit one selection brings in is not a hit for another selection of the same launch,
-    //! which is what keeps several queries of one request from seeing each other's partial
-    //! admissions. The chunks the launch lists become valid for later launches, in stream
-    //! order, which is after the copy that fills them.
+    //! all of a row's selections are decided against the state the launch began with. The
+    //! chunks the launch lists become valid for later launches, in stream order, which is
+    //! after the copy that fills them.
+    //!
+    //! A row carrying masks names each unit once. A unit that is not resident is copied once,
+    //! through the chunks of the position that took its miss on, so a second position naming
+    //! it could read chunks the cell never receives; the resolve stops the device instead.
     int32_t const* unitMask = nullptr;
 
     //! [numRows] history length and capacity, in tokens, as Batch::watermarks() publishes
@@ -186,10 +214,10 @@ struct SparseResolveArgs
     int32_t* outSlot;
 
     //! [numRows][maxInFlightUnits] entry index per in-flight unit, in ordinal order from
-    //! historyUnits. Entries past the live count receive kNoSparseSlot. The model writes new
+    //! historyUnits. Entries past the live count are left untouched. The model writes new
     //! KV through these, so they are resolved before the selection takes any victim.
     int32_t* inFlightSlot;
-    //! Array stride, bounding capacityUnits - historyUnits. Follows from maxInputTokens,
+    //! Array stride, bounding capacityUnits - historyUnits. Follows from the configured in-flight token bound,
     //! so the shape stays static while the live count varies.
     int32_t maxInFlightUnits;
 
@@ -228,25 +256,28 @@ struct SparseResolveArgs
     //! would count two fetches of one layer twice.
     SparseHitMiss* hitMiss = nullptr;
 
-    //! Optional 16-byte-aligned device workspace, one stride per row when
-    //! the layout does not fit in the current device's dynamic shared memory.
-    unsigned char* workspace = nullptr;
-    size_t workspaceStride = 0;
-    int resolveThreads = 0;
-    //! Force per-chunk validity tracking on one-chunk multi-position layouts, such as
-    //! diagnostic probes with partial residents or explicit chunk masks.
-    bool trackValidity = false;
+    //! [1] the most entries a row has had in use after a resolve, which each row raises to
+    //! its own count. Null skips it.
+    //!
+    //! Counted in the resolve for the reason the statistics are: a row's use is its distinct
+    //! units, and a unit named twice or a padded position looks to the host like any other.
+    int32_t* peakUse = nullptr;
 };
 
-//! Bytes per row of the probe, eviction and miss arrays including alignment.
-[[nodiscard]] size_t sparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk);
+//! Return the resolve's shared-memory requirement after checking it against the current
+//! device's opt-in limit less the kernel's static shared memory. Used when constructing
+//! the manager and before launching the kernel; also opts the kernel in to that limit.
+//! Prefer a half-full probe table and allow up to two-thirds load if the preferred layout exceeds the limit.
+[[nodiscard]] size_t checkedSparseResolveSharedBytes(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
 
-//! Current context's dynamic shared-memory allowance after static allocations.
-[[nodiscard]] size_t sparseResolveSharedLimitBytes();
-
-//! Choose the CTA width for the actual dynamic shared allocation during Batch setup.
-[[nodiscard]] int sparseResolveThreads(size_t sharedBytes);
+//! The most entries one selection's cache may hold for its resolve to fit the current
+//! device with the given probe width, and at most SparseCacheConfig::kMaxCacheEntries.
+//! Like the launch, it prefers the half-load probe table: the answer is the largest cache
+//! beside that table when one holds the row, and otherwise the largest beside the fallback
+//! table. checkedSparseResolveSharedBytes accepts every count up to it. Zero when no cache
+//! fits beside a row of `selectionWidth` selected and `maxInFlightUnits` in-flight units.
+[[nodiscard]] int32_t sparseResolveMaxCacheEntries(int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
 
 //! Multiprocessors `device` has, which is the one part of the grid sizing below that costs
 //! a driver call and so the one part worth holding on to.
@@ -458,15 +489,12 @@ struct SparseOutIndexArgs
 
     //! [numRows][selectionWidth] the ordinals selected, and the entries the resolve gave
     //! them. Negative in either array means the slot carried no selection.
+    //!
+    //! The write-index path passes no `selected`: its slots are the resolve's in-flight
+    //! array, a row of `selectionWidth` units per request, which names its own live span.
     int32_t const* selected;
     int32_t const* outSlot;
     int32_t selectionWidth;
-
-    //! Row stride of `outSlot`, when it is wider than the part this call reads. Zero means
-    //! `selectionWidth`. The write-index path needs it: its slots come from the resolve's
-    //! in-flight array, whose row is the reservation's headroom, while only the units
-    //! actually in flight -- at most one -- are read out.
-    int32_t outSlotStride = 0;
 
     //! [numRows][outBuffers][selectionWidth] written in full: entry `k` is the index
     //! holding `selected[row][k]` for the buffer, and kBadPageIndex where the selection is
@@ -524,19 +552,95 @@ struct SparseFlushListArgs
 //! Launch the flush-list scan. One CTA per (layer, row).
 void launchSparseFlushList(SparseFlushListArgs const& args, CUstream stream);
 
+//! Staged in place of a row's history when the device holds the row's current value, so a
+//! publish leaves it alone. A history is never negative.
+inline constexpr int32_t kKeepSparseHistory = -1;
+
+//! Advance each row's history watermark by a token count the device holds, and name the
+//! units every life cycle has to write back for it.
+//!
+//! A step that writes several tokens per request and keeps a prefix of them produces the
+//! count kept on the device. The host can then state neither the new history nor the units
+//! it passes, so this reads the count, writes the ranges the flush-list scan reads, and
+//! moves the watermark the resolves read.
+struct SparseHistoryAdvanceArgs
+{
+    //! [numRows] the arena slot each row holds, kNoSparseLease for a row the last publish
+    //! left free.
+    SparseLeaseIndex const* leases;
+    int32_t numRows;
+
+    //! Optional [numInputs] forward-position to Batch-row map, naming members only: a row it
+    //! names twice, or one holding no lease, stops the device. Without it the input is in row
+    //! order, and a row holding no lease is left alone whatever `advance` holds for it.
+    int32_t const* batchRows;
+    int32_t numInputs;
+
+    //! [numInputs] tokens kept, in the same order as batchRows. Zero keeps the current history.
+    int32_t const* advance;
+
+    //! [numRows] history length and capacity, in tokens, as the resolves read them. The
+    //! history is advanced in place. An advance that is negative or passes the row's capacity
+    //! stops the device: the tokens between were never written.
+    int32_t* historyTokens;
+    int32_t const* capacityTokens;
+
+    //! [numLifeCycles] tokens one selection unit holds, zero for a life cycle with no sparse
+    //! fetch path. One token count quantises differently per life cycle.
+    int32_t const* unitTokens;
+    int32_t numLifeCycles;
+
+    //! [numLifeCycles][kFlushRangeFields][numRows] the unit ordinals and tokens each row's
+    //! watermark crossed, in the kFlush* field order: the arrays SparseFlushListArgs::fromUnits
+    //! and toUnits name per life cycle, then the token bounds. Units round down at both ends,
+    //! so a life cycle that includes partial units cannot be advanced here.
+    int32_t* flushRanges;
+};
+
+//! Launch the history advance: one CTA, which checks a map against a shared-memory bitmap of
+//! the rows it has named, so the check costs one pass over the inputs.
+void launchSparseHistoryAdvance(SparseHistoryAdvanceArgs const& args, CUstream stream);
+
+//! Carry the staged histories into the array the resolves read, leaving a row alone where
+//! the stage holds kKeepSparseHistory.
+struct SparseHistoryPublishArgs
+{
+    //! [numRows] a row's history in tokens, or kKeepSparseHistory.
+    int32_t const* staged;
+    //! [numRows] the histories the resolves read.
+    int32_t* historyTokens;
+    int32_t numRows;
+};
+
+//! Launch the history publish. One thread per row.
+void launchSparseHistoryPublish(SparseHistoryPublishArgs const& args, CUstream stream);
+
+//! Precomputed launch parameters for sparseResolveKernel on one life cycle shape.
+struct SparseResolveLaunchPlan
+{
+    int32_t tableSize = 0;
+    size_t sharedBytes = 0;
+    int threads = 0;
+};
+
+//! Validate a resolve shape, opt the current CUDA context into dynamic shared memory,
+//! and precompute the launch parameters for repeated launches on this context.
+[[nodiscard]] SparseResolveLaunchPlan prepareSparseResolveLaunch(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
+
 //! Launch the resolve. One CTA per row; enqueues and returns.
 //!
 //! Rejects shapes that are inconsistent or need more shared memory than the device allows.
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream);
 
-//! Launch a resolve whose CTA width and dynamic shared-memory opt-in were already prepared
-//! in the owning Batch CUDA context during setup.
-void launchPreparedSparseResolve(SparseResolveArgs const& args, CUstream stream);
+//! Launch a resolve with launch parameters prepared in the owning CUDA context during setup.
+void launchPreparedSparseResolve(SparseResolveArgs const& args, SparseResolveLaunchPlan const& plan, CUstream stream);
 
-//! Linear O(Q * K) SMEM open-addressed Fibonacci-hash deduplication of speculative verify
-//! selections `[batch, qLen, topkWidth]` into a per-request union `[batch, qLen * topkWidth]`
-//! (retaining each valid unit ordinal at its earliest flat index, with duplicates/invalid set
-//! to -1) and canonical remap `[batch, qLen, topkWidth]`.
+//! Parameters for open-addressed shared-memory deduplication of speculative verify selections.
+//!
+//! Deduplicates `[batch, qLen, topkWidth]` into `[batch, qLen * topkWidth]` by keeping each
+//! valid unit ordinal at its earliest flat index and setting duplicates and invalid entries to -1.
+//! Writes the canonical flat index of each valid entry into `remap [batch, qLen, topkWidth]`.
 struct MergeVerifySelectionsArgs
 {
     int32_t const* topk = nullptr;
@@ -562,23 +666,22 @@ struct MergeVerifySelectionsArgs
     int64_t strideRK = 0;
 };
 
-//! Dynamic shared memory bytes required per CTA by mergeVerifySelectionsKernel for `width = qLen * topkWidth`.
+//! Return dynamic shared memory bytes per CTA for mergeVerifySelectionsKernel at `width = qLen * topkWidth`.
 [[nodiscard]] size_t mergeVerifySelectionsSmemBytes(int32_t width) noexcept;
 
-//! Current context's dynamic shared-memory allowance for mergeVerifySelectionsKernel.
+//! Return the current context's dynamic shared-memory limit for mergeVerifySelectionsKernel.
 [[nodiscard]] size_t mergeVerifySelectionsSmemLimitBytes();
 
-//! Launch mergeVerifySelectionsKernel (one CTA per request; PDL-enabled).
-//! For shapes needing extended (>48 KiB) dynamic SMEM inside CUDA graph capture, initialize
-//! opt-in first outside capture via `mergeVerifySelectionsSmemLimitBytes()` or an eager launch.
+//! Launch mergeVerifySelectionsKernel with one CTA per request and PDL enabled.
+//! Call mergeVerifySelectionsSmemLimitBytes() or run outside graph capture first when the shape
+//! needs more than 48 KiB of dynamic shared memory during CUDA graph capture.
 void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream);
 
-//! Fused speculative verify deduplication and Batch-row history-unit scatter.
+//! Parameters for fused verify deduplication and Batch-row history-unit scatter.
 //!
-//! Deduplicates `[batch, qLen, topkWidth]` into `remap [batch, qLen, topkWidth]` and directly
-//! writes each live request's history-masked union (`0 <= val < min(maxUnits, historyUnits)`)
-//! into `selectedHistory[batchRow, :selectedWidth]`, clearing inactive/unmapped Batch rows and
-//! any unused tail `[qLen * topkWidth, selectedWidth)` with `-1` in a single PDL-enabled launch.
+//! Deduplicates `[batch, qLen, topkWidth]` into `remap [batch, qLen, topkWidth]`, writes each
+//! live request's history-masked union (`0 <= val < min(maxUnits, historyUnits)`) into
+//! `selectedHistory[batchRow, :selectedWidth]`, and fills inactive rows and trailing slots with -1.
 struct MergeAndSelectVerifyHistoryArgs
 {
     int32_t const* topk = nullptr;
@@ -611,12 +714,12 @@ struct MergeAndSelectVerifyHistoryArgs
     int64_t strideRK = 0;
 };
 
-//! Current context's dynamic shared-memory allowance for mergeAndSelectVerifyHistoryKernel.
+//! Return the current context's dynamic shared-memory limit for mergeAndSelectVerifyHistoryKernel.
 [[nodiscard]] size_t mergeAndSelectVerifyHistorySmemLimitBytes();
 
-//! Launch mergeAndSelectVerifyHistoryKernel (one CTA per Batch row; PDL-enabled).
-//! For shapes needing extended (>48 KiB) dynamic SMEM inside CUDA graph capture, initialize
-//! opt-in first outside capture via `mergeAndSelectVerifyHistorySmemLimitBytes()` or an eager launch.
+//! Launch mergeAndSelectVerifyHistoryKernel with one CTA per Batch row and PDL enabled.
+//! Call mergeAndSelectVerifyHistorySmemLimitBytes() or run outside graph capture first when the
+//! shape needs more than 48 KiB of dynamic shared memory during CUDA graph capture.
 void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& args, CUstream stream);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

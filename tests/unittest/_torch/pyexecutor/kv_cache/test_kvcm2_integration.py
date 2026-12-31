@@ -162,6 +162,38 @@ def test_swa_endpoint_priority(
 
 
 @pytest.mark.cpu_only
+def test_prefix_window_retention() -> None:
+    windows = kv_cache_v2_module._PrefixWindowRetention(block_size=2, rewind_tokens=2)
+    windows._MAX_WINDOWS = 5
+    dropped = []
+
+    def retain(prompt: bytes, reused: int) -> None:
+        cache = Mock(num_committed_tokens=len(prompt))
+        cache.plan_committed_block_drop.return_value = Mock(drop=lambda: dropped.append(prompt))
+        cache._get_committed_prefix_keys.side_effect = lambda counts: [prompt[:n] for n in counts]
+        windows.retain(cache, reused)
+        assert cache._get_committed_prefix_keys.call_count == int(reused // 2 < len(prompt) // 2)
+
+    retain(b"aabb", 0)
+    retain(b"aabbcc", 4)
+    retain(b"aabbcc", 6)
+    retain(b"aabbccx", 6)
+    assert not dropped
+    retain(b"aabbccdd", 6)
+    assert dropped == [b"aabb"]
+
+    # Extend both children of a fork. Only the metadata limit can retire the shared window.
+    retain(b"aabbccee", 6)
+    retain(b"aabbcceeff", 8)
+    retain(b"aabbccddff", 8)
+    assert dropped == [b"aabb"]
+    retain(b"zzzz", 0)
+    assert dropped == [b"aabb", b"aabbcc"]
+    retain(b"aabbccddffgghh", 10)
+    assert dropped == [b"aabb", b"aabbcc", b"aabbccdd"]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rewind,is_dummy,is_draft,prompt,enabled",
     [
@@ -422,7 +454,7 @@ def _make_cache_config_for_test(
     cache_manager = make_host_cache_manager()
     cache_manager.layer_specs = None
     cache_manager._sparse_kv_offload = sparse_kv_offload
-
+    cache_manager._sparse_max_in_flight_tokens = 1
     cache_manager.kv_connector_manager = None
     cache_manager.max_beam_width = 1
     cache_manager.kv_cache_type = kv_cache_type
@@ -6644,6 +6676,8 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     _, host_tier = config.cache_tiers
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
+    assert config.host_mem_backing.numa_node is None
+    assert config.host_mem_backing.allow_remote_numa_fallback is True
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
 
 
@@ -7067,7 +7101,11 @@ def test_sparse_batch_buffers_come_from_a_provisional_config(offload: bool) -> N
         return
     # 17 tokens of 16 and the decode step's one span five pages, padded to eight.
     batch = sparse_batch_shape(
-        config.layers, tokens_per_block=TOKENS_PER_BLOCK, max_batch_size=2, max_blocks_per_seq=8
+        config.layers,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_batch_size=2,
+        max_blocks_per_seq=8,
+        max_in_flight_tokens=1,
     )
     assert batch.num_life_cycles == 2
     assert batch.selection_widths == (1,)
@@ -7089,11 +7127,8 @@ def test_sparse_batch_buffers_come_from_a_provisional_config(offload: bool) -> N
 @pytest.mark.cpu_only
 def test_sparse_startup_rejects_ordinal_overflow_before_sizing() -> None:
     manager = _offload_manager()
+    manager.max_seq_len = 262_143 * 4
     config = _sparse_arena_config(2, False)
-    layer = config.layers[0]
-    assert isinstance(layer, AttentionLayerConfig) and layer.sparse_cache is not None
-    overflow = (layer.sparse_cache.max_unit_ordinal + 1) * 4
-    manager.max_seq_len = overflow
     with (
         patch.object(
             KVCacheManagerV2,
@@ -7103,7 +7138,7 @@ def test_sparse_startup_rejects_ordinal_overflow_before_sizing() -> None:
             )(lambda self, kv_cache_config, *, tokens_per_block, cache_tiers: config),
         ),
         patch.object(kv_cache_v2_module, "sparse_arena_bytes") as size_arena,
-        pytest.raises(ValueError, match=f"max_seq_len={overflow}"),
+        pytest.raises(ValueError, match="max_seq_len=1048572"),
     ):
         manager._get_sparse_arena_bytes(KvCacheConfig(), tokens_per_block=16, max_leases=2)
 
@@ -7115,6 +7150,7 @@ def test_sparse_startup_rejects_ordinal_overflow_before_sizing() -> None:
 @pytest.mark.parametrize("local_overflow", [False, True])
 def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: bool) -> None:
     manager = _offload_manager()
+    manager.max_seq_len = 1_000_000
     manager.mapping = Mapping(world_size=2, rank=0 if local_overflow else 1, tp_size=2)
     config = _sparse_arena_config(2, False)
     # Only the token-sparse rank exceeds the limit; the four-token units fit.
@@ -7123,7 +7159,6 @@ def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: boo
     layer.sparse_cache = SparseCacheConfig(
         num_selected_blocks=2, max_cached_units=4, unit_tokens=1 if local_overflow else 4
     )
-    manager.max_seq_len = layer.sparse_cache.max_unit_ordinal + 1
     config.layers = [layer]
     dist = Mock()
     dist.allreduce.return_value = int(_KVCacheManagerInitStatus.ABORT)
@@ -7192,6 +7227,24 @@ def _gen_init_request(request_id: int, prompt_len: int, max_new_tokens: int):
 
 
 @pytest.mark.cpu_only
+def test_plain_v2_gen_init_leaves_draft_slots_to_first_decode_step() -> None:
+    manager = _gen_init_manager(host_capacity_blocks=None)
+    manager.num_extra_kv_tokens = 1
+    request = _gen_init_request(7, 31, 8)
+    request.py_draft_tokens = [1, 2, 3]
+    cache = Mock(capacity=0)
+    manager.kv_cache_map[7] = cache
+    with (
+        patch.object(manager, "prepare_context_cache", return_value=0),
+        patch.object(manager, "_fill_fresh_kv_pages"),
+        patch.object(manager, "_log_window_crossing"),
+        patch("torch.cuda.Event"),
+    ):
+        assert manager.prepare_disagg_gen_init(request)
+    cache.resize.assert_called_once_with(32, 31)
+
+
+@pytest.mark.cpu_only
 def test_gen_init_reserves_host_history_to_completion() -> None:
     manager = _gen_init_manager(host_capacity_blocks=10)
     reservations = manager._host_history_reservations
@@ -7225,6 +7278,39 @@ def test_gen_init_reserves_host_history_to_completion() -> None:
         # A request whose cache could not be prepared reserves nothing.
         assert not manager.prepare_disagg_gen_init(_gen_init_request(4, 128, 0))
     assert reservations.reserved_blocks == 7
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("prompt_len", "num_extra_kv_tokens", "max_in_flight_tokens", "blocks"),
+    [
+        # Without speculation a step takes one token: 124 prompt and 2 output tokens.
+        (124, 0, 1, 1),
+        # MTP3. The last step starts at history 124 with a token still to generate and
+        # reserves 2D = 6 past it, to 130, beyond the 128 its last token and the drafter's
+        # two extra KV positions reach.
+        (124, 2, 6, 2),
+        (120, 2, 6, 1),
+        # With the overlap scheduler the next step's 1 + D tokens follow before this one
+        # settles: from history 120 to 130.
+        (120, 2, 10, 2),
+    ],
+)
+def test_gen_init_reserves_the_pages_its_last_step_reaches(
+    prompt_len: int, num_extra_kv_tokens: int, max_in_flight_tokens: int, blocks: int
+) -> None:
+    manager = _gen_init_manager(host_capacity_blocks=10)
+    manager.num_extra_kv_tokens = num_extra_kv_tokens
+    manager._sparse_max_in_flight_tokens = max_in_flight_tokens
+    manager._host_history_capacity_blocks = 10
+    request = _gen_init_request(1, prompt_len, 2)
+
+    assert manager.get_request_kv_block_budget(request) == (blocks, 10)
+    with patch.object(KVCacheManagerV2, "_prepare_disagg_gen_init_cache", return_value=True):
+        assert manager.prepare_disagg_gen_init(request)
+    reservations = manager._host_history_reservations
+    assert reservations is not None
+    assert reservations.reserved_blocks == blocks
 
 
 @pytest.mark.cpu_only
@@ -7589,6 +7675,89 @@ def test_sparse_kv_offload_rejects_speculative_decoding() -> None:
             KvCacheConfig(enable_block_reuse=False),
             Mapping(),
             spec_config=MTPDecodingConfig(max_draft_len=1),
+        )
+    # A backend that reads several query tokens per request takes a fixed draft
+    # length, but not a variable one: padding would need more than one dummy.
+    KVCacheManagerV2._check_sparse_kv_offload_config(
+        SparseKvCacheOffloadConfig(),
+        KvCacheConfig(enable_block_reuse=False),
+        Mapping(),
+        spec_config=MTPDecodingConfig(max_draft_len=3),
+        allow_speculation=True,
+    )
+    with pytest.raises(ValueError, match="draft_len_schedule"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(),
+            Mapping(),
+            spec_config=MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 1}),
+            allow_speculation=True,
+            max_batch_size=2,
+        )
+    for cutoff, expected_field in [(1, "max_concurrency"), (2, None)]:
+
+        def check_cutoff():
+            KVCacheManagerV2._check_sparse_kv_offload_config(
+                SparseKvCacheOffloadConfig(),
+                KvCacheConfig(),
+                Mapping(),
+                spec_config=MTPDecodingConfig(max_draft_len=3, max_concurrency=cutoff),
+                allow_speculation=True,
+                max_batch_size=2,
+            )
+
+        if expected_field is None:
+            check_cutoff()
+        else:
+            with pytest.raises(ValueError, match=expected_field):
+                check_cutoff()
+    with pytest.raises(ValueError, match="variable draft length"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(enable_block_reuse=False),
+            Mapping(),
+            spec_config=MTPDecodingConfig(
+                max_draft_len=3, acceptance_rate_window_size=8, acceptance_rate_threshold=0.5
+            ),
+            allow_speculation=True,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config",
+    [
+        # Siblings share a position, and the accepted path is not a prefix of the step.
+        pytest.param(
+            lambda: MTPDecodingConfig(
+                max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2
+            ),
+            id="mtp_dynamic_tree",
+        ),
+        # Vanilla MTP drafts through its own worker and spec metadata.
+        pytest.param(
+            lambda: MTPDecodingConfig(max_draft_len=1, use_mtp_vanilla=True), id="mtp_vanilla"
+        ),
+        # A step also feeds mask tokens past the drafts.
+        pytest.param(
+            lambda: PARDDecodingConfig(max_draft_len=3, speculative_model="draft"), id="pard"
+        ),
+        pytest.param(
+            lambda: Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft"),
+            id="eagle3",
+        ),
+    ],
+)
+def test_sparse_kv_offload_takes_only_linear_mtp_eagle_drafts(spec_config) -> None:
+    # Offload writes a step's tokens at consecutive positions and keeps the prefix the
+    # step accepts, which one-model MTP-Eagle drafting a linear chain guarantees.
+    with pytest.raises(ValueError, match="only with one-model MTP-Eagle drafting a linear chain"):
+        KVCacheManagerV2._check_sparse_kv_offload_config(
+            SparseKvCacheOffloadConfig(),
+            KvCacheConfig(enable_block_reuse=False),
+            Mapping(),
+            spec_config=spec_config(),
+            allow_speculation=True,
         )
 
 
@@ -9370,6 +9539,48 @@ def test_try_commit_generation_blocks_commits_only_materialized_prefix(
     assert list(kv_cache.committed_tokens) == [10, 11, 12, 13]
     assert kv_cache.num_committed_tokens == 14
     assert not kv_cache.commit_is_end
+
+
+# KvCacheTransceiverV2.commit_blocks_for_reuse keeps a received prompt that is not verified
+# as written out of the reuse tree; the decode commit must not publish it either.
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("verified", [False, True])
+def test_try_commit_generation_blocks_publishes_received_prompt_only_if_verified(
+    verified: bool,
+) -> None:
+    request = SimpleNamespace(
+        py_request_id=1,
+        is_dummy_request=False,
+        is_context_only_request=False,
+        is_generation_only_request=True,
+        py_kv_transfer_verified=verified,
+        prompt_len=12,
+        max_beam_num_tokens=15,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        get_tokens_view=lambda beam_id: np.arange(15, dtype=np.int32),
+    )
+    kv_cache = _FakeKVCache(num_committed_tokens=0)
+    manager = _make_publishing_manager(BlockReusePolicy.ALL_REUSABLE)
+    manager.kv_cache_map = {request.py_request_id: kv_cache}
+    manager._augment_tokens_for_block_reuse = Mock(
+        side_effect=lambda tokens, request, start, end: tokens[start:end]
+    )
+
+    manager.try_commit_generation_blocks(request)
+
+    if verified:
+        assert list(kv_cache.committed_tokens) == list(range(14))
+        assert not kv_cache.stopped_committing
+    else:
+        assert kv_cache.committed_tokens is None
+        assert kv_cache.num_committed_tokens == 0
+        # Stopping frees the out-of-window pages that sliding-window layers hold for a commit.
+        assert kv_cache.stopped_committing
+        # The last step takes the same branch, so no commit follows the stop.
+        request.state = LlmRequestState.GENERATION_COMPLETE
+        manager.try_commit_generation_blocks(request)
+        assert kv_cache.committed_tokens is None
+        assert not kv_cache.commit_is_end
 
 
 def test_try_commit_generation_blocks_finalizes_without_new_tokens() -> None:

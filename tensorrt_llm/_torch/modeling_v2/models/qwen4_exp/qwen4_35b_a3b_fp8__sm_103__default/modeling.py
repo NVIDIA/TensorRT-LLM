@@ -99,7 +99,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import weakref
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -115,7 +114,6 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._native import load_family_ops
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
@@ -318,14 +316,8 @@ from ..ops.comm.lamport_tp_sum__tp_sum import build as _lamport_tp_sum_build
 from ..ops.comm.lamport_tp_sum__tp_sum import lamport_tp_sum
 from ..ops.comm.lamport_tp_sum__tp_sum import self_check as _lamport_tp_sum_check
 from ..ops.comm.logits_allgather__lm_head import build as _logits_gather_build
-from ..ops.comm.logits_allgather__lm_head import (
-    build_sharded_fast_sample as _sharded_fast_sample_build,
-)
 from ..ops.comm.logits_allgather__lm_head import logits_allgather
 from ..ops.comm.logits_allgather__lm_head import self_check as _logits_gather_check
-from ..ops.comm.logits_allgather__lm_head import (
-    self_check_sharded_fast_sample as _sharded_fast_sample_check,
-)
 from ..ops.comm.mnnvl_allreduce__tp_sum import mnnvl_tp_sum, mnnvl_workspace_args
 from ..ops.comm.out_proj_tp_sum__tp_sum import build as _out_proj_tp_sum_build
 from ..ops.comm.out_proj_tp_sum__tp_sum import out_proj_tp_sum
@@ -883,49 +875,6 @@ def _logits_gather(core, lm_head):
         )
         return None
     return lg
-
-
-def _sharded_fast_sample(core, lm_head):
-    """Build and collectively self-check `ShardedFastSample` on a single-node 4-rank TP `lm_head`
-    with peer access."""
-    mapping = lm_head.mapping
-    if not (
-        mapping.tp_size == 4
-        and not mapping.enable_attention_dp
-        and mapping.tp_size <= mapping.gpus_per_node
-        and list(mapping.tp_group) == list(core.mapping.tp_group)
-        and lm_head.tp_mode == TensorParallelMode.COLUMN
-        and lm_head.gather_output
-        and lm_head.gather_output_sizes is None
-        and lm_head.padding_size == 0
-        and not lm_head.has_any_quant
-        and lm_head.weight.dtype == torch.bfloat16
-        and lm_head.output_dtype in (None, torch.bfloat16)
-        and 16384 <= lm_head.out_features <= 65536
-        and lm_head.out_features % 64 == 0
-    ):
-        return None
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-
-    dist = Distributed.get(mapping)
-    if not all(dist.tp_allgather(bool(_own_ipc(core)))):
-        logger.warning("sharded_fast_sample: a rank has no peer access; keeping gathered logits")
-        return None
-    try:
-        sfs = _sharded_fast_sample_build(mapping, lm_head.out_features, _LOGITS_GATHER_MAX_ROWS)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"sharded_fast_sample: keeping gathered logits ({exc})")
-        return None
-    checks = dist.tp_allgather(
-        _sharded_fast_sample_check(sfs, _lm_head_stock_gather(lm_head), mapping)
-    )
-    if any(any(c["diffs"]) for c in checks):
-        sfs.unregister()
-        logger.warning(
-            f"sharded_fast_sample: sharded fast sample differed ({checks}); keeping gathered logits"
-        )
-        return None
-    return sfs
 
 
 class _MixedFusedDraftHead:
@@ -7610,9 +7559,6 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             f"expected a bf16 lm_head; the shell built {self.lm_head.weight.dtype}"
         )
         self.logits_processor = _WideningLogitsProcessor()
-        self.sharded_fast_sample = None
-        self._fast_sample_finalizer = None
-        self._sharded_sample_finalizer = None
         # No separate draft checkpoint: the MTP module's weights are the ModelCore's own.
         self.draft_config = None
         self.spec_config = getattr(model_config, "spec_config", None)
@@ -7738,10 +7684,7 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             )
         )
         rows = _target_head_rows(final, attn_metadata, spec_metadata)
-        sharded_sample = self._sharded_fast_sample_takes(rows, spec_metadata)
-        if sharded_sample:
-            logits = self.lm_head(rows, gather_output=False)
-        elif self.spec_worker.key_exchange is not None:
+        if self.spec_worker.key_exchange is not None:
             # This rank's vocabulary shard for a greedy batch (the worker draws the target tokens
             # by argmax in the key exchange); stochastic / temperature-only batches stay on
             # gathered fp32 logits via `_WideningLogitsProcessor`. The worker's shard gate takes
@@ -7778,30 +7721,7 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             draft_model=self.draft_model,
             resource_manager=kwargs.get("resource_manager"),
         )
-        if sharded_sample and isinstance(outputs, dict):
-            outputs["logits_vocab_shard"] = True
         return outputs
-
-    def _sharded_fast_sample_takes(self, rows: torch.Tensor, spec_metadata) -> bool:
-        """Whether this speculative step projects only this rank's bf16 vocab shard and samples
-        target tokens directly via `fast_sample_from_logits` over IPC."""
-        sfs = self.sharded_fast_sample
-        worker = self.spec_worker
-        if sfs is None or worker is None or spec_metadata is None:
-            return False
-        return bool(
-            rows.dim() == 2
-            and 1 <= rows.shape[0] <= sfs.max_rows
-            and (self.lm_head.out_features, self.lm_head.tp_size) == (sfs.shard_cols, sfs.world)
-            and not spec_metadata.is_all_greedy_sample
-            and not getattr(spec_metadata, "temperature_only", False)
-            and not getattr(spec_metadata, "enable_penalty", False)
-            and worker.guided_decoder is None
-            and not worker._can_use_rejection_sampling(spec_metadata)
-            and not getattr(spec_metadata, "watermark_ready", False)
-            and worker._verifies_target_by_argmax()
-            and spec_metadata.advanced_sampling_mode.is_fused
-        )
 
     def load_weights(self, weights, *args, **kwargs):
         # A reload re-derives everything `post_load_weights` builds from the weights.
@@ -7818,27 +7738,11 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
         )
         # The CPU-only load checks build the shell over host weights; they launch nothing.
         if self.lm_head.weight.is_cuda:
-            from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as _sampler_custom
-
-            register_fn = getattr(_sampler_custom, "register_fast_top_k_sampler", None)
-            unregister_fn = getattr(_sampler_custom, "unregister_fast_top_k_sampler", None)
-            if register_fn is not None:
-                ops = load_family_ops(__name__)
-                register_fn(ops.fast_sample_from_logits, ops.fast_sample_warmup)
-                if self._fast_sample_finalizer is None and unregister_fn is not None:
-                    self._fast_sample_finalizer = weakref.finalize(
-                        self, unregister_fn, ops.fast_sample_from_logits
-                    )
             if self.vision_tower is not None:
                 self.vision_tower.warm_up()
             self._load_eager_gemm_kernels()
             if self.logits_processor.vocab_gather is None:
                 self.logits_processor.vocab_gather = _logits_gather(self.model, self.lm_head)
-            if self.spec_worker is not None and self.sharded_fast_sample is None:
-                sfs = _sharded_fast_sample(self.model, self.lm_head)
-                self.sharded_fast_sample = sfs
-                if sfs is not None:
-                    self._sharded_sample_finalizer = weakref.finalize(self, sfs.unregister)
             if (
                 self.spec_worker is not None
                 and getattr(self.spec_worker, "fused_draft_head", None) is None

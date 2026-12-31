@@ -176,7 +176,7 @@ struct SeqBlock
     bool isCommitted() const noexcept
     {
         bool ret = treeBlock != nullptr;
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             // Committed blocks have one canonical beam; publication concerns reusable pages.
             // Request-private state stays uncommitted.
@@ -358,7 +358,12 @@ public:
 
     //! Bound on capacity - history_length: how far capacity may outrun the watermark.
     //!
-    //! The smallest maxInputTokens across sparse fetch paths, or nullopt without one.
+    //! KVCacheManagerConfig::sparseMaxInFlightTokens. Every sparse cache holds a whole
+    //! selection plus the units that many tokens span, which configuration validates, so a
+    //! gap within the bound always finds a cell for each unit in flight.
+    //!
+    //! nullopt when no sparse buffer has a cache, where a bound on in-flight blocks
+    //! describes nothing.
     [[nodiscard]] std::optional<int> maxInputLength() const;
 
     // Convenience: set only capacity.
@@ -541,6 +546,9 @@ public:
 
     // Return the existing key at a complete committed block boundary.
     std::optional<BlockKey> committedPrefixKey(int numTokens) const;
+
+    //! Look up committed block boundaries in input order under one shared API lock.
+    std::vector<std::optional<BlockKey>> committedPrefixKeys(std::vector<int> const& tokenCounts) const;
 
     ReuseScope const& reuseScope() const noexcept
     {
@@ -739,6 +747,8 @@ private:
     void activate();
 
     // Internal helpers.
+    // The caller holds the manager's API lock.
+    std::optional<BlockKey> _committedPrefixKey(int numTokens) const;
     // Turn the per-block cache levels observed while holding the matched pages into logical token
     // counts. Called at the end of _setupForReuse, which collects them in the same walk.
     void _finalizeCachedTokensByLevel(

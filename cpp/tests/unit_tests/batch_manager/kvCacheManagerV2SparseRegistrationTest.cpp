@@ -68,8 +68,7 @@ KVCacheManagerConfig makeSparseHostRegistrationConfig(size_t denseSlotBytes, siz
     layer.layerId = 0;
     layer.buffers.push_back(BufferConfig{.role = "key", .size = denseSlotBytes, .isSparse = false});
     layer.buffers.push_back(BufferConfig{.role = "value", .size = sparseSlotBytes, .isSparse = true});
-    layer.sparseCache
-        = SparseCacheConfig{.numSelectedBlocks = 4, .maxCachedUnits = 8, .unitTokens = 32, .maxInputTokens = 1};
+    layer.sparseCache = SparseCacheConfig{.numSelectedBlocks = 4, .maxCachedUnits = 8, .unitTokens = 32};
     config.layers.emplace_back(std::move(layer));
     return config;
 }

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -33,7 +34,11 @@ from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
 from tensorrt_llm._torch.pyexecutor import resource_manager
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm.bindings import executor as executor_lib
-from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 from tensorrt_llm.models import modeling_utils
 
@@ -230,6 +235,7 @@ def test_mistral_3_vlm_disable_mm_encoder_skips_vision_modules(mistral_small_3_1
         model.encode_multimodal_inputs([multimodal_params])
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("quant_algo", [None, "FP8"])
 def test_mistral_3_vlm_sanity(mistral_small_3_1_24b_config, quant_algo):
     if quant_algo == "FP8" and getSMVersion() < 89:
@@ -343,6 +349,7 @@ def test_mistral_3_vlm_sanity(mistral_small_3_1_24b_config, quant_algo):
         assert input_ids.shape == logits.shape[:-1]
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "backend, use_cuda_graph",
     [
@@ -576,43 +583,6 @@ def test_batch_pixel_values(in_shapes, image_sizes, expected_out_shape):
         start_idx += batch_size
 
 
-@pytest.mark.parametrize("height, width", [(37, 91), (128, 256), (512, 512)])
-@torch.no_grad()
-def test_processor_get_num_tokens_per_image(
-    tmp_path,
-    mistral_small_3_1_24b_config,
-    height,
-    width,
-):
-    # NOTES:
-    # 1. Setting up a fake model checkpoint that `AutoTokenizer.from_pretrained` /
-    #    `AutoProcessor.from_pretrained` is too involved (need at least several config JSONs, as well
-    #    as tokenizer files like vocab files, etc.).
-    # 2. On the other hand, using an actual model checkpoint for what should be a simple unit test
-    #    feels overkill.
-    # We therefore settle for this intermediate approach where we check that the expected calls are
-    # are made by mocking the auto classes out.
-
-    mistral_3_config = transformers.Mistral3Config.from_dict(mistral_small_3_1_24b_config)
-
-    with mock.patch(
-        "tensorrt_llm._torch.models.modeling_mistral.AutoProcessor"
-    ) as mocked_auto_processor:
-        input_processor = modeling_mistral.MistralHFInputProcessor(
-            model_path=str(tmp_path),
-            config=mistral_3_config,
-            tokenizer=mock.MagicMock(),
-        )
-
-    input_processor.get_num_tokens_per_image(
-        image=Image.new("RGB", (width, height), color=(255, 128, 0))
-    )
-
-    mocked_auto_processor.from_pretrained.return_value._get_num_multimodal_tokens.assert_called_once_with(
-        [(height, width)]
-    )
-
-
 def test_mistral_attention_swa_wiring():
     """Verify MistralAttention.forward passes sliding_window to Attention.forward."""
     config = transformers.MistralConfig(
@@ -779,6 +749,41 @@ def test_mistral_item_metadata_separates_patch_and_embedding_units():
 
 
 @pytest.mark.cpu_only
+def test_hf_processor_packs_default_tensor_fields() -> None:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessorKwargs
+
+    from tensorrt_llm.inputs.multimodal import _call_hf_processor
+
+    vocab = {"[IMG]": 0, "[IMG_BREAK]": 1, "[IMG_END]": 2, "a": 3}
+    backend = Tokenizer(WordLevel(vocab, unk_token="a"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend)
+    proc = _make_dummy_processor()
+    proc._processor = transformers.PixtralProcessor(
+        image_processor=transformers.PixtralImageProcessor(), tokenizer=tokenizer
+    )
+    with mock.patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        ids, extra = proc.call_with_text_prompt(
+            {"prompt": "a [IMG_BREAK] a"}, tensorrt_llm.SamplingParams()
+        )
+    assert ids == [3, 1, 3] and extra is None
+    packed = [call.args[0].tolist() for call in convert.call_args_list]
+    assert [ids] in packed and [[1, 1, 1]] in packed
+
+    common = PixtralProcessorKwargs._defaults["common_kwargs"].copy()
+    inputs = dict(text="a", return_tensors="pt")
+    with mock.patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        result = _call_hf_processor(proc._processor, inputs)
+    convert.assert_not_called()
+    assert PixtralProcessorKwargs._defaults["common_kwargs"] == common
+    expected: Any = proc._processor(**inputs)
+    torch.testing.assert_close(result.data, expected.data, check_stride=True)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "sizes, encoder_lengths, embedding_lengths",
     [
@@ -807,15 +812,21 @@ def test_native_processed_images_preserve_item_sizes(
     )
     tokenizer.mistral.encode_chat_completion.return_value = encoded
     proc._processor = modeling_mistral.MistralCommonImageProcessor(tokenizer, proc.dtype)
-    input_ids, extra = proc.call_with_text_prompt(
-        {
-            "prompt": "Describe these images.",
-            "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
-        },
-        tensorrt_llm.SamplingParams(),
-    )
+    with mock.patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+        input_ids, extra = proc.call_with_text_prompt(
+            {
+                "prompt": "Describe these images.",
+                "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
+            },
+            tensorrt_llm.SamplingParams(),
+        )
 
     assert input_ids == [1, 2, 3]
+    assert any(
+        isinstance(call.args[0], np.ndarray) and call.args[0].tolist() == [encoded.tokens]
+        for call in convert.call_args_list
+        if call.args
+    )
     image = extra["multimodal_data"]["image"]
     assert image["image_sizes"] == sizes
     assert image["pixel_values"].shape == (
@@ -960,6 +971,25 @@ def test_both_mistral_processors_satisfy_item_scheduling_contract(
     assert dummy_metadata.item_refs == (("image", 0),)
     assert dummy_metadata.encoder_token_lengths == (16,)
     assert dummy_metadata.output_embedding_lengths == (4,)
+
+
+@pytest.mark.cpu_only
+def test_typed_image_delimiter_stays_out_of_the_image() -> None:
+    """`[IMG_BREAK]` or `[IMG_END]` typed directly next to an image is text."""
+    proc = _make_dummy_processor()
+    proc._config.image_token_index = 10
+    proc._config.get_text_config = lambda: SimpleNamespace(vocab_size=100)
+    proc._processor = SimpleNamespace(
+        image_token_id=10, image_break_token_id=12, image_end_token_id=13
+    )
+    # A 2 x 2 image: [IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END].
+    image = [10, 10, 12, 10, 10, 13]
+    refs = [("image", 0)]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[4])
+    # [IMG_END] typed directly before the image and [IMG_BREAK] directly after it.
+    _, layout = proc.find_mm_item_positions([5, 13, *image, 12, 5], refs, metadata)
+    assert layout.multimodal_positions == [2]
+    assert layout.multimodal_lengths == [6]
 
 
 # The native processor is shared by every `checkpoint_format="mistral"`

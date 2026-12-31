@@ -509,8 +509,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
         gpuGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota), mFixedSlots,
         mNumLocalityDomains);
+    HostMemBackingOptions const sparseHostOptions{
+        .allowRemoteNumaFallback = config.hostMemBacking.allowRemoteNumaFallback,
+        .numaNode = config.hostMemBacking.numaNode};
     mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
-        gpuSlotCounts, mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
+        gpuSlotCounts, mGpuPhysMemAllocator.get(), sparseHostOptions, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)
     {
         if (mFixedSlots[pgIdx])
@@ -3894,7 +3897,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             }
         }
     }
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         TLLM_CHECK_WITH_INFO(goals.size() == numCacheLevels(), "goals.rows must equal numCacheLevels");
         for (CacheLevel level{0}; level < goals.size(); ++level)

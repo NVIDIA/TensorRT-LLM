@@ -100,17 +100,17 @@ struct SparseCacheShape
     int unitsPerPage = 1;
     //! Whether a partially written unit is resident and written back each step.
     bool includePartialUnits = false;
+    //! Whether the resolve needs the long-ordinal probe for this life cycle.
+    bool wideProbe = false;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
-    //! Units a step selects per buffer.
+    //! Units one query selects per buffer.
     int selection = 0;
     //! Layers of this life cycle that carry a sparse cache.
     int layers = 0;
     //! Selections those layers resolve between them. One where each selects for itself,
     //! fewer where several share one, and what the metadata's first dimension counts.
     int groups = 0;
-    int maxInputTokens = 1;
-    int maxInFlightUnits = 0;
 };
 
 //! One sparse buffer of a life cycle, with everything the cache derives from it.
@@ -276,11 +276,11 @@ public:
 
     TypedVec<PoolGroupIndex, PoolGroupDesc> poolGroupDescs() const;
 
-    //! Registration-only readiness fence for hot-level single-domain sparse HostSlotPools.
+    //! Wait until each hot-level sparse host registration range is committed and usable.
     //!
-    //! Checks that every (base_address, size_bytes) range lies inside a current hot-level sparse
-    //! HostSlotPool extent (overflow-safe, Release-checked) and waits until the backing HostMem
-    //! is usable through the commit-unit-rounded tail, propagating fill exceptions verbatim.
+    //! Checks that every `(base_address, size_bytes)` range lies inside an active hot-level
+    //! single-domain sparse HostSlotPool, waits through the commit-unit-rounded tail, and
+    //! propagates fill exceptions verbatim.
     void waitForSparseRegistration(std::vector<std::pair<MemAddress, size_t>> const& ranges) const;
 
     // ---- Cold-page codec for external storage --------------------------------
@@ -522,8 +522,8 @@ public:
     //! populations: the history it caches and everything still in flight. Zero when the life
     //! cycle is not sparse or its fetch path is unconfigured.
     //!
-    //! The reservation follows from this alone, so it is a property of the manager. What it
-    //! leaves above the selection width is the headroom KvCache::maxInputLength() reports.
+    //! The reservation follows from this alone, so it is a property of the manager. It
+    //! covers a full selection beside sparseCacheMaxInFlightUnits() units in flight.
     [[nodiscard]] int sparseCacheMaxUnits(LifeCycleId lifeCycle) const noexcept
     {
         return _sparseCacheShape(lifeCycle).maxUnits;
@@ -542,17 +542,7 @@ public:
     //! whether max_input_length is required.
     [[nodiscard]] bool hasSparseCache() const noexcept
     {
-        return mMaxSparseInputLength.has_value();
-    }
-
-    [[nodiscard]] std::optional<int> maxSparseInputLength() const noexcept
-    {
-        return mMaxSparseInputLength;
-    }
-
-    [[nodiscard]] int maxSparseCapacity() const noexcept
-    {
-        return mMaxSparseCapacity;
+        return std::ranges::any_of(mSparseCacheShape, [](SparseCacheShape const& shape) { return shape.maxUnits > 0; });
     }
 
     //! Selection units carried by one buffer of this life cycle, i.e. tokens_per_block
@@ -561,6 +551,12 @@ public:
     {
         return _sparseCacheShape(lifeCycle).unitsPerPage;
     }
+
+    //! Bound on how far capacity can lead history, in units: what the configured
+    //! sparseMaxInFlightTokens can span. One definition, because the resolve's in-flight
+    //! array, the write indices and the write-back's flush list are bounded by the same
+    //! headroom. Zero when the life cycle has no fetch path.
+    [[nodiscard]] int sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept;
 
     //! Tokens in one selection unit of this life cycle's sparse cache: tokens_per_block
     //! divided by sparseCacheUnitsPerPage.
@@ -736,12 +732,13 @@ private:
     void _restoreGpuMemory(bool zero);
     void _recoverMemoryRelease();
 
-    //! Units a step selects per buffer of this life cycle. The cache must hold a whole
-    //! selection on top of everything in flight, so this is what the in-flight headroom is
-    //! measured against.
+    //! Positions of a request's selection row for this life cycle: one selection for each
+    //! query the request may feed a step. A fetch is handed a row of this width and the
+    //! resolve is sized by it. The cache is not: it must hold one query's selection on top
+    //! of everything in flight, so a row can be wider than the cache has cells.
     [[nodiscard]] int _sparseCacheSelectionWidth(LifeCycleId lifeCycle) const noexcept
     {
-        return _sparseCacheShape(lifeCycle).selection;
+        return _sparseCacheShape(lifeCycle).selection * mConfig.sparseQueriesPerRequest;
     }
 
     //! Layers this life cycle has that carry a sparse cache.
@@ -778,11 +775,6 @@ private:
     //! cell count divided by the expansion. A property of configuration, not of any one
     //! request, which is what lets a batch size its fetch scratch before any member exists.
     [[nodiscard]] int _sparseCacheSubSlotsPerBuffer(LifeCycleId lifeCycle) const noexcept;
-
-    //! Bound on how far capacity can lead history, in units: whatever the cache holds
-    //! beyond a full selection. One definition, because the resolve's in-flight array and
-    //! the write-back's flush list are bounded by the same headroom.
-    [[nodiscard]] int _sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept;
 
     //! This life cycle's sparse buffers, in the order the cache numbers them.
     [[nodiscard]] std::vector<SparseBufferPlan> _sparseBufferPlan(LifeCycleId lifeCycle) const;
@@ -882,8 +874,6 @@ private:
 
     // All indexed by life cycle; see the sparseCache* accessors.
     TypedVec<LifeCycleId, SparseCacheShape> mSparseCacheShape;
-    std::optional<int> mMaxSparseInputLength;
-    int mMaxSparseCapacity = INT32_MAX;
 
     //! Each sparse layer's slot in its life cycle's selection metadata, dense from zero.
     std::unordered_map<LayerId, int> mSelectionSlot;

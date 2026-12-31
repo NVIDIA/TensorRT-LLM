@@ -136,6 +136,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py
   - unittest/_torch/models/test_minimax_m3.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_cache_contract.py
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_routed_experts.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving_cli.py
   - unittest/_torch/modeling_v2/models/beam/test_routing.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
@@ -148,6 +149,7 @@ l0_cpu:
   - unittest/_torch/models/test_minimax_m3_vl_spec_reuse.py
   # l0_h100 and l0_b200 select unittest/_torch/misc with -m "not cpu_only", so this entry is
   # what runs it.
+  - unittest/_torch/misc/test_cute_dsl_file_cache.py
   - unittest/_torch/misc/test_xgrammar_structural_tag.py
   - unittest/_torch/misc/test_grammar_matcher.py
   - unittest/_torch/misc/test_guided_decoder_bitmask.py
@@ -207,6 +209,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py
   - unittest/_torch/visual_gen/sparse_attention
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
+  - unittest/_torch/visual_gen/modeling_v2/test_visual_gen_modeling_v2_conformance.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_transformer.py::test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_unsupported_ce_plan_logs_native_fallback_once
@@ -496,6 +499,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_config.py
   - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_weight_table.py
   - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_steps.py
+  - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__dep16/test_modeling_v2_ergo_admission.py
   - unittest/_torch/modeling_v2/models/ergo/ops/comm/test_modeling_v2_ergo_mnnvl_sum.py
   # The Kimi K3 SM107 targets' cpu_only cases: CuTe DSL hint tables, the FP4 MLA
   # decode plan geometry, each target's constants and model defaults, the routing
@@ -546,3 +550,28 @@ l0_cpu:
   - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
   - thirdparty/test_git_modules.py::test_gitmodules
   - test_e2e.py::test_trtllm_serve_profile_example
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 0
+        lte: 0
+    wildcards:
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: post_merge
+      backend: generic
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/attention -m post_merge
+  - unittest/_torch/disaggregation -m post_merge
+  - unittest/_torch/memory -m post_merge
+  - unittest/_torch/modules/mamba/test_gdn_mtp_replay_selection.py -m post_merge -k "test_v1_"
+  - unittest/_torch/pyexecutor -m post_merge
+  - unittest/_torch/speculative/hw_agnostic/test_sa.py::TestKdaReplaySeedOnDisaggTransfer -m post_merge
+  # Match the pre-merge paths for mixed parameters so CBTS can find both stages.
+  - unittest/_torch/modeling_v2/models/kimi_k31 -m post_merge -k "test_native_dsa_managers_keep_their_page_mapping"
+  - unittest/disaggregated -m post_merge -k "test_python_transceiver_rejects_cpp_mamba_cache_manager or test_gen_admission_diagnostics_preserve_preparation_and_receive_behavior"
+  - unittest/executor --ignore=unittest/executor/test_base_worker.py -m post_merge -k "test_free_resources_ or TestV1PrefixCacheInvalidation"
+  - unittest/executor/test_base_worker.py -m post_merge ISOLATION
+  - unittest/others --ignore=unittest/others/test_cache_transceiver_precheck_config.py -m post_merge -k "test_kv_cache_manager_ctor_kwargs"

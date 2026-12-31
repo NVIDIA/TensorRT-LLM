@@ -103,28 +103,41 @@ void RegionConfig::validate() const
     }
 }
 
-void SparseCacheConfig::validate(int tokensPerBlock) const
+void SparseCacheConfig::validate(int tokensPerBlock, int maxInFlightTokens) const
 {
     TLLM_CHECK_WITH_INFO(!includePartialUnits || !selectionId.has_value(),
         "SparseCacheConfig: partial units require an independent selection per layer");
     TLLM_CHECK_WITH_INFO(numSelectedBlocks > 0 && maxCachedUnits > 0,
         "SparseCacheConfig: numSelectedBlocks and maxCachedUnits must be positive; omit sparse_cache "
         "entirely for a layer with no fetch path");
-    TLLM_CHECK_WITH_INFO(maxInputTokens > 0, "SparseCacheConfig: maxInputTokens must be positive");
     TLLM_CHECK_WITH_INFO(unitTokens > 0 && tokensPerBlock > 0 && tokensPerBlock % unitTokens == 0,
         "SparseCacheConfig: unitTokens must be a divisor of positive tokensPerBlock");
-    TLLM_CHECK_WITH_INFO(maxCachedUnits - numSelectedBlocks >= maxInFlightUnits(),
-        "SparseCacheConfig: maxCachedUnits must exceed numSelectedBlocks by at least %d units in flight",
-        maxInFlightUnits());
+    // A partial unit is in flight from its first token, so the capacity watermark rounds up to
+    // units while history rounds down: a gap of two tokens or more can then span one unit
+    // more than maxInFlightUnits() counts, and write preparation reserves a single unit per
+    // row for such a cache. One token in flight never spans more than that one unit.
+    TLLM_CHECK_WITH_INFO(!includePartialUnits || maxInFlightTokens == 1,
+        "SparseCacheConfig: include_partial_units supports sparse_max_in_flight_tokens=1 only, got %d; a "
+        "longer span can reach one unit more than the cache reserves in flight",
+        maxInFlightTokens);
+    // The cache holds a full selection plus everything in flight, and those populations are
+    // disjoint: selection is below the watermark, in flight is at or above it. A cache any
+    // smaller leaves a step without a cell for a unit it selects or writes.
+    int const inFlightUnits = maxInFlightUnits(maxInFlightTokens, unitTokens);
+    // In 64 bits, so a selection near INT_MAX fails the check instead of wrapping past it.
+    auto const required = static_cast<int64_t>(numSelectedBlocks) + inFlightUnits;
+    TLLM_CHECK_WITH_INFO(maxCachedUnits >= required,
+        "SparseCacheConfig: maxCachedUnits=%d must hold numSelectedBlocks=%d beside the %d units that "
+        "sparse_max_in_flight_tokens=%d can leave in flight",
+        maxCachedUnits, numSelectedBlocks, inFlightUnits, maxInFlightTokens);
     // The arena rounds capacity up to whole pages. Bound it by the largest whole-page
     // capacity the probe supports, without rounding an arbitrarily large input upward.
     int const units = unitsPerPage(tokensPerBlock);
-    int const limit = maxInputTokens == 1 ? kSingleTokenMaxEntries : kMaxCacheEntries;
-    int const maxSupportedUnits = (limit / units) * units;
+    int const maxSupportedUnits = (kMaxCacheEntries / units) * units;
     TLLM_CHECK_WITH_INFO(maxCachedUnits <= maxSupportedUnits,
         "SparseCacheConfig: maxCachedUnits=%d exceeds the supported capacity of %d units for %d units per page "
         "(sparse probe limit %d); reduce gpu_cache_factor or max_cached_units",
-        maxCachedUnits, maxSupportedUnits, units, limit);
+        maxCachedUnits, maxSupportedUnits, units, kMaxCacheEntries);
 }
 
 void AttentionLayerConfig::validate() const
@@ -248,11 +261,11 @@ void _validateSelectionIds(std::vector<LayerConfig> const& layers)
         auto const& first = *it->second;
         if (first.numSelectedBlocks != cache->numSelectedBlocks || first.maxCachedUnits != cache->maxCachedUnits
             || first.unitTokens != cache->unitTokens || first.includePartialUnits != cache->includePartialUnits
-            || first.maxInputTokens != cache->maxInputTokens)
+            || first.wideProbe != cache->wideProbe)
         {
             throw AssertionError(
                 "KVCacheManagerConfig: layers sharing a selection_id must agree on "
-                "num_selected_blocks, max_cached_units, unit_tokens, include_partial_units and max_input_tokens");
+                "num_selected_blocks, max_cached_units, unit_tokens, include_partial_units and wide_probe");
         }
     }
 
@@ -402,6 +415,18 @@ void KVCacheManagerConfig::validate() const
         throw AssertionError("KVCacheManagerConfig: host_sparse_pool_quota must be positive when set");
     }
 
+    // A request takes at least the token a step writes, so a bound below one admits no step.
+    if (sparseMaxInFlightTokens <= 0)
+    {
+        throw AssertionError("KVCacheManagerConfig: sparse_max_in_flight_tokens must be positive");
+    }
+
+    // A request feeds a step at least one query token.
+    if (sparseQueriesPerRequest <= 0)
+    {
+        throw AssertionError("KVCacheManagerConfig: sparse_queries_per_request must be positive");
+    }
+
     // Check for duplicate layer ids.
     std::set<LayerId> seenLayerIds;
     for (auto const& layer : layers)
@@ -446,7 +471,14 @@ void KVCacheManagerConfig::validate() const
                     }
                     if (cfg.sparseCache.has_value())
                     {
-                        cfg.sparseCache->validate(tokensPerBlock);
+                        cfg.sparseCache->validate(tokensPerBlock, sparseMaxInFlightTokens);
+                        auto const width
+                            = static_cast<int64_t>(cfg.sparseCache->numSelectedBlocks) * sparseQueriesPerRequest;
+                        auto const inFlight
+                            = SparseCacheConfig::maxInFlightUnits(sparseMaxInFlightTokens, cfg.sparseCache->unitTokens);
+                        TLLM_CHECK_WITH_INFO(width + inFlight <= SparseCacheConfig::kMaxResolveRow,
+                            "KVCacheManagerConfig: selection width plus in-flight units exceeds the row the probe "
+                            "table can index");
                         int const unitsPerPage = cfg.sparseCache->unitsPerPage(tokensPerBlock);
                         for (auto const& buf : cfg.buffers)
                         {
@@ -466,23 +498,6 @@ void KVCacheManagerConfig::validate() const
     }
 
     _validateSelectionIds(layers);
-
-    std::optional<int> activeSparseInputTokens;
-    for (auto const& layer : layers)
-    {
-        auto const* attn = std::get_if<AttentionLayerConfig>(&layer);
-        if (attn == nullptr || !attn->sparseCache.has_value()
-            || !std::any_of(attn->buffers.begin(), attn->buffers.end(),
-                [](BufferConfig const& b) { return b.isSparse && b.size != 0; }))
-        {
-            continue;
-        }
-        if (activeSparseInputTokens.has_value() && *activeSparseInputTokens != attn->sparseCache->maxInputTokens)
-        {
-            throw AssertionError("KVCacheManagerConfig: active sparse fetch layers must share max_input_tokens");
-        }
-        activeSparseInputTokens = attn->sparseCache->maxInputTokens;
-    }
 
     // SSM-specific validation.
     bool hasSSM = false;

@@ -137,6 +137,16 @@ def test_register_fake(custom_ops):
     assert len(ops_missing_fake_impl) == 0, f"Custom ops missing fake impl: {names}"
 
 
+@pytest.mark.parametrize("rows", [2, 6])
+def test_sm103_low_m_router_sm103_fake(rows):
+    with FakeTensorMode():
+        x = torch.empty((rows, 5120), dtype=torch.bfloat16, device="cuda:0")
+        router = x.new_empty((384, 5120))
+        logits = torch.ops.trtllm.low_m_router_sm103(x, router)
+        assert logits.dtype == torch.float32 and logits.shape == (rows, 384)
+        assert logits.device == x.device and logits.is_contiguous()
+
+
 def test_sm103_fast_shared_fc2_ab_fake():
     with FakeTensorMode():
         hidden = torch.empty((9, 576), dtype=torch.bfloat16, device="cuda:0")

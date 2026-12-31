@@ -17,7 +17,6 @@
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/batch.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
-#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/sparseCacheKernels.h"
@@ -27,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -172,7 +172,7 @@ TEST(KvCacheManagerV2SparseOffloadTest, MergeVerifyColdCaptureRequiresOptInAbove
     ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
-TEST(KvCacheManagerV2SparseOffloadTest, FlushSparseUnitsCoversUnalignedPartialUnitAdvance)
+TEST(KvCacheManagerV2SparseOffloadTest, FetchResolvedPagesSkipsOutIndicesAndUsesPreparedResolve)
 {
     if (!initCudaContext())
     {
@@ -182,109 +182,166 @@ TEST(KvCacheManagerV2SparseOffloadTest, FlushSparseUnitsCoversUnalignedPartialUn
     cudaStream_t stream = nullptr;
     ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
     auto const cuStream = reinterpret_cast<CUstream>(stream);
-    std::vector<IndexTableSpec> const tables
-        = {IndexTableSpec{.buffers = {BufferId{0, "index"}}}, IndexTableSpec{.buffers = {BufferId{0, "value"}}}};
 
-    auto runAdvance = [&](int maxInputTokens, int target, bool expectThrow)
+    constexpr int kTokensPerBlock = 64;
+    constexpr int kUnitTokens = 32;
+    constexpr int kSelectedBlocks = 4;
+    constexpr int kQueriesPerReq = 2;
+    constexpr int kSelectionWidth = kSelectedBlocks * kQueriesPerReq;
+    constexpr int kMaxInFlightTokens = 64;
+    constexpr size_t kBufferBytes = 256;
+
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = kTokensPerBlock;
+    config.sparseMaxInFlightTokens = kMaxInFlightTokens;
+    config.sparseQueriesPerRequest = kQueriesPerReq;
+    config.hostSparsePoolQuota = 16ULL << 20;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{16ULL << 20});
+    config.cacheTiers.emplace_back(HostCacheTierConfig{8ULL << 20});
+
+    for (int layerId : {0, 1})
     {
-        KVCacheManagerConfig config;
-        config.tokensPerBlock = 64;
-        config.hostSparsePoolQuota = 16ULL << 20;
-        config.cacheTiers.emplace_back(GpuCacheTierConfig{16ULL << 20});
-        config.cacheTiers.emplace_back(HostCacheTierConfig{8ULL << 20});
-        config.layers.emplace_back(AttentionLayerConfig{.layerId = 0,
+        config.layers.emplace_back(AttentionLayerConfig{
+            .layerId = layerId,
             .buffers = {BufferConfig{.role = "index", .size = 4096, .isSparse = false},
-                BufferConfig{.role = "value", .size = 4096, .isSparse = true, .sparseWriteBackGranularity = 1}},
-            .sparseCache = SparseCacheConfig{.numSelectedBlocks = 4,
+                BufferConfig{.role = "value", .size = kBufferBytes, .isSparse = true}},
+            .sparseCache = SparseCacheConfig{.numSelectedBlocks = kSelectedBlocks,
                 .maxCachedUnits = 16,
-                .unitTokens = 64,
-                .includePartialUnits = true,
-                .maxInputTokens = maxInputTokens}});
+                .unitTokens = kUnitTokens,
+                .selectionId = 0,
+                .includePartialUnits = false,
+                .wideProbe = true},
+        });
+    }
 
-        auto manager = std::make_shared<KvCacheManager>(std::move(config));
-        auto kvCache = manager->createKvCache();
-        ASSERT_TRUE(kvCache->resume(cuStream));
-        ASSERT_TRUE(kvCache->resize(63, 63));
-        Batch batch(*manager, cuStream, tables, 1, 4, std::nullopt, 2);
-        batch.addKvCache(*kvCache);
-        ASSERT_EQ(batch.resize({target}, {std::nullopt}), std::vector<uint8_t>{1});
-        if (expectThrow)
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto kvCache = manager->createKvCache();
+    ASSERT_TRUE(kvCache->resume(cuStream));
+    ASSERT_TRUE(kvCache->resize(256, 192));
+
+    // Seed each layer's sparse host pages with distinct byte patterns.
+    std::vector<BufferId> const layer0Buffers = {BufferId{0, "value"}};
+    std::vector<BufferId> const layer1Buffers = {BufferId{1, "value"}};
+    LifeCycleId const lcId = manager->getLayerGroupId(0);
+    auto const basePages = kvCache->getBasePageIndices(lcId, BeamIndex{0});
+    ASSERT_GE(basePages.len, 3);
+    int const unitsPerPage = manager->sparseCacheUnitsPerPage(lcId);
+    size_t const unitBytes = kBufferBytes / static_cast<size_t>(unitsPerPage);
+    for (int layerId : {0, 1})
+    {
+        auto const poolBase = manager->getMemPoolBaseAddress(layerId, "value");
+        auto const conv = manager->getPageIndexConverter(layerId, "value");
+        int const stride = manager->getPageStride(layerId, "value");
+        for (int b = 0; b < 3; ++b)
         {
-            EXPECT_THROW(batch.flushSparseUnits({target}), std::runtime_error);
+            int const pageIdx = conv(basePages.ptr[b]).at(0);
+            auto* pagePtr = reinterpret_cast<uint8_t*>(poolBase + static_cast<size_t>(pageIdx) * stride);
+            for (int u = 0; u < unitsPerPage; ++u)
+            {
+                auto const tag = static_cast<uint8_t>(0x10 * (layerId + 1) + b * unitsPerPage + u);
+                std::memset(pagePtr + static_cast<size_t>(u) * unitBytes, tag, unitBytes);
+            }
         }
-        else
-        {
-            EXPECT_NO_THROW(batch.flushSparseUnits({target}));
-            ASSERT_EQ(batch.resize({std::nullopt}, {target}), std::vector<uint8_t>{1});
-        }
-        batch.removeKvCache(*kvCache);
-        kvCache->close();
-        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    }
+
+    std::vector<IndexTableSpec> const tables = {
+        IndexTableSpec{.buffers = {BufferId{0, "index"}, BufferId{1, "index"}}},
+        IndexTableSpec{.buffers = {BufferId{0, "value"}, BufferId{1, "value"}}},
     };
+    Batch batch(*manager, cuStream, tables, 1, 8);
+    batch.addKvCache(*kvCache);
+    batch.publish();
+    batch.waitPublished();
 
-    // unitTokens=64, maxTotalInputTokens=2: 63 -> 65 crosses 2 partial units (within capacity 2),
-    // while 63 -> 129 crosses 3 units (exceeding capacity 2).
-    runAdvance(/*maxInputTokens=*/2, /*target=*/65, /*expectThrow=*/false);
-    runAdvance(/*maxInputTokens=*/66, /*target=*/129, /*expectThrow=*/true);
+    int const maxInFlightUnits = manager->sparseCacheMaxInFlightUnits(lcId);
+    ASSERT_GT(maxInFlightUnits, 1);
+
+    constexpr int32_t kSentinel = 0x55555555;
+    DevI32 dSelected({0, 3, 5, -1, 3, 1, -1, -1});
+    DevI32 dWriteOut(std::vector<int32_t>(static_cast<size_t>(maxInFlightUnits), kSentinel));
+    DevI32 dOut0(std::vector<int32_t>(kSelectionWidth, kSentinel));
+    DevI32 dOut1(std::vector<int32_t>(kSelectionWidth, kSentinel));
+
+    // Capture and replay prepared write-index + resolve + leader/follower fetches in a CUDA graph.
+    captureAndReplay(stream,
+        [&]()
+        {
+            batch.prepareSparseWriteIndices(layer0Buffers, maxInFlightUnits, dWriteOut.ptr, cuStream);
+            batch.resolveSparseSelection(layer0Buffers, dSelected.ptr, kSelectionWidth, cuStream);
+            batch.fetchResolvedPages(layer0Buffers, dSelected.ptr, kSelectionWidth, dOut0.ptr, cuStream, true);
+            batch.fetchResolvedPages(layer1Buffers, dSelected.ptr, kSelectionWidth, dOut1.ptr, cuStream, false);
+        });
+
+    auto const out0 = dOut0.host();
+    auto const out1 = dOut1.host();
+    EXPECT_NE(out0[0], kSentinel);
+    EXPECT_NE(out0[0], kBadPageIndex.value());
+    EXPECT_EQ(out0[1], out0[4]); // Duplicate ordinal resolves to the same cell.
+    EXPECT_EQ(out0[3], kBadPageIndex.value());
+    EXPECT_EQ(out1, std::vector<int32_t>(kSelectionWidth, kSentinel));
+
+    // Verify layer 1's arena cells received the exact host bytes despite skipping out-index scatter.
+    auto const arenaBase0 = batch.getSparseCacheBaseAddress(0, "value");
+    auto const arenaBase1 = batch.getSparseCacheBaseAddress(1, "value");
+    int32_t const layerStrideUnits = manager->sparseCacheMaxUnits(lcId);
+    std::vector<uint8_t> cellBytes0(unitBytes, 0);
+    std::vector<uint8_t> cellBytes1(unitBytes, 0);
+    for (auto [slotIdx, ord] : std::vector<std::pair<int, int>>{{0, 0}, {1, 3}, {2, 5}, {5, 1}})
+    {
+        int32_t const expandedIdx0 = out0[static_cast<size_t>(slotIdx)];
+        int32_t const expandedIdx1 = expandedIdx0 + layerStrideUnits;
+        ASSERT_GE(expandedIdx0, 0);
+        ASSERT_EQ(cudaMemcpy(cellBytes0.data(),
+                      reinterpret_cast<void const*>(arenaBase0 + static_cast<size_t>(expandedIdx0) * unitBytes),
+                      unitBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(cellBytes1.data(),
+                      reinterpret_cast<void const*>(arenaBase1 + static_cast<size_t>(expandedIdx1) * unitBytes),
+                      unitBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        EXPECT_EQ(cellBytes0, std::vector<uint8_t>(unitBytes, static_cast<uint8_t>(0x10 + ord)));
+        EXPECT_EQ(cellBytes1, std::vector<uint8_t>(unitBytes, static_cast<uint8_t>(0x20 + ord)));
+    }
+
+    // Confirm layer 1's actual output indices match the constant arena displacement.
+    batch.fetchResolvedPages(layer1Buffers, dSelected.ptr, kSelectionWidth, dOut1.ptr, cuStream, true);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    auto const out1Written = dOut1.host();
+    for (int slotIdx : {0, 1, 2, 4, 5})
+    {
+        EXPECT_EQ(out1Written[static_cast<size_t>(slotIdx)], out0[static_cast<size_t>(slotIdx)] + layerStrideUnits);
+    }
+    EXPECT_EQ(out1Written[3], kBadPageIndex.value());
+
+    // Null output is allowed only when writeOutIndices is false.
+    EXPECT_NO_THROW(batch.fetchResolvedPages(layer1Buffers, dSelected.ptr, kSelectionWidth, nullptr, cuStream, false));
+    EXPECT_THROW(batch.fetchResolvedPages(layer1Buffers, dSelected.ptr, kSelectionWidth, nullptr, cuStream, true),
+        std::runtime_error);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    batch.removeKvCache(*kvCache);
+    kvCache->close();
     ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
-TEST(KvCacheManagerV2SparseOffloadTest, SparseResolveBoundaryValidityAndConfig)
+TEST(KvCacheManagerV2SparseOffloadTest, PrepareSparseResolveLaunchMatchesCheckedBytes)
 {
-    using V = std::vector<int32_t>;
-    EXPECT_EQ(sparseResolveSharedBytes(8192, 6144, 1, false), 210000U);
-    EXPECT_EQ(sparseResolveSharedBytes(16, 4, 0, false), sparseResolveSharedBytes(16, 4, 0, true));
-    EXPECT_EQ(sparseResolveSharedBytes(16, 4, 1, false), sparseResolveSharedBytes(16, 4, 1, true));
-    EXPECT_LT(sparseResolveSharedBytes(16, 4, 2, false), sparseResolveSharedBytes(16, 4, 2, true));
-
-    auto makeLayer = [](int id, int sel, int cap, int maxIn, size_t bytes)
-    {
-        return AttentionLayerConfig{.layerId = id,
-            .buffers = {BufferConfig{.role = "index", .size = 4096},
-                BufferConfig{.role = "value", .size = bytes, .isSparse = true}},
-            .sparseCache = SparseCacheConfig{
-                .numSelectedBlocks = sel, .maxCachedUnits = cap, .unitTokens = 64, .maxInputTokens = maxIn}};
-    };
-    auto makeConfig = [&](std::vector<LayerConfig> layers)
-    {
-        return KVCacheManagerConfig{.tokensPerBlock = 64,
-            .cacheTiers = {GpuCacheTierConfig{16ULL << 20}, HostCacheTierConfig{8ULL << 20}},
-            .layers = std::move(layers),
-            .hostSparsePoolQuota = 16ULL << 20};
-    };
-    EXPECT_THROW(makeConfig({makeLayer(0, 4, 16, 1, 64), makeLayer(1, 4, 16, 64, 64)}).validate(), AssertionError);
-    EXPECT_NO_THROW(makeConfig({makeLayer(0, 4, 16, 1, 64), makeLayer(1, 4, 16, 64, 0)}).validate());
-
     if (!initCudaContext())
     {
         GTEST_SKIP() << "No CUDA device available";
     }
-    auto const probe = KvCacheIntrospection::sparseResolve({1, 2, 0}, {}, 1, 3, {0}, 1, {1}, {3}, 2, {}, 1, {1, 1, 0});
-    EXPECT_EQ(probe.missCount, (V{1}));
-    EXPECT_EQ(probe.missTotal, (V{1}));
-    EXPECT_EQ(probe.missOrdinal, (V{0}));
-    EXPECT_EQ(probe.missSlot, (V{2}));
-    EXPECT_EQ(probe.missMask, (V{1}));
-    EXPECT_EQ(probe.outSlot, (V{2}));
-    EXPECT_EQ(probe.inFlightSlot, (V{0, 1}));
-    EXPECT_EQ(probe.validChunks, (V{1, 1, 1}));
 
-    cudaStream_t stream = nullptr;
-    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
-    std::vector<IndexTableSpec> const tables
-        = {IndexTableSpec{.buffers = {BufferId{0, "index"}}}, IndexTableSpec{.buffers = {BufferId{0, "value"}}}};
-    auto buildBatch = [&](int sel, int cap, int maxIn)
+    for (bool wideProbe : {false, true})
     {
-        auto mgr = std::make_shared<KvCacheManager>(makeConfig({makeLayer(0, sel, cap, maxIn, 64)}));
-        Batch batch(*mgr, reinterpret_cast<CUstream>(stream), tables, 1, 4);
-    };
-    if (sparseResolveSharedLimitBytes() >= 210000U)
-    {
-        EXPECT_NO_THROW(buildBatch(6144, 8192, 1));
+        int32_t const maxEntries = sparseResolveMaxCacheEntries(2048, 2, wideProbe);
+        ASSERT_GT(maxEntries, 2050);
+        int32_t const entries = std::min(maxEntries, 4096);
+        size_t const expectedBytes = checkedSparseResolveSharedBytes(entries, 2048, 2, wideProbe);
+        auto const plan = prepareSparseResolveLaunch(entries, 2048, 2, wideProbe);
+        EXPECT_GT(plan.tableSize, 0);
+        EXPECT_EQ(plan.sharedBytes, expectedBytes);
+        EXPECT_TRUE(plan.threads == 256 || plan.threads == 512);
     }
-    EXPECT_THROW(buildBatch(10240, 12288, 1), std::runtime_error);
-    EXPECT_NO_THROW(buildBatch(10240, 12288, 2));
-    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 } // namespace

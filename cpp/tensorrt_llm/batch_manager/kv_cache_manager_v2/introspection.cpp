@@ -120,6 +120,20 @@ KvCacheIntrospection::DiscardBackingBytes KvCacheIntrospection::discardBackingBy
     return result;
 }
 
+HostMemBackingConfig KvCacheIntrospection::hostPoolBackingConfig(
+    KvCacheManager& manager, CacheLevel level, PoolGroupIndex pgIdx, PoolIndex poolIdx)
+{
+    auto const lock = manager.lockShared();
+    auto const& pool = manager.storage().poolGroup(level, pgIdx).mPools.at(poolIdx);
+    TLLM_CHECK_WITH_INFO(pool->medium() == CacheTier::HOST_MEM,
+        "KvCacheIntrospection::hostPoolBackingConfig requires a HOST_MEM slot pool");
+    auto const& backing = static_cast<HostSlotPool const&>(*pool).mHostMem.mBacking;
+    return HostMemBackingConfig{
+        .numaNode = backing.numaNode(),
+        .allowRemoteNumaFallback = backing.allowRemoteNumaFallback(),
+    };
+}
+
 KvCacheIntrospection::ActivePageStats KvCacheIntrospection::activePageStats(KvCache const& kvCache)
 {
     auto& storageMgr = kvCache.manager().storage();
@@ -374,7 +388,7 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
     int entriesPerLayer, std::vector<int32_t> const& selected, int selectionWidth,
     std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits, int maxInFlightUnits,
     std::vector<int32_t> const& inactiveRows, int unitChunks, std::vector<int32_t> const& residentValid,
-    std::vector<int32_t> const& unitMask)
+    std::vector<int32_t> const& unitMask, bool wideProbe)
 {
     CUstream const stream = nullptr;
     // Far enough into the clock that every age the probe accepts has a timestamp of its own
@@ -477,19 +491,6 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
     arena.bufferLayer = nullptr;
     arena.layerSelection = nullptr;
 
-    bool hasPartialResident = false;
-    for (size_t i = 0; i < residentValid.size() && !hasPartialResident; ++i)
-    {
-        hasPartialResident = residentOrdinal[i] >= 0 && (residentValid[i] & fullMask) != fullMask;
-    }
-    bool const trackValidity = unitChunks > 1 || hasPartialResident || !unitMask.empty();
-    size_t const needed = selectionWidth > 0
-        ? sparseResolveSharedBytes(entriesPerLayer, selectionWidth, maxInFlightUnits, trackValidity)
-        : 0;
-    size_t const workspaceStride = needed > sparseResolveSharedLimitBytes() ? needed : 0;
-    CudaUniqPtr<> workspace
-        = workspaceStride > 0 ? allocateDeviceMemory(static_cast<size_t>(numRows) * workspaceStride) : nullptr;
-
     // One launch per layer, as a step does: a layer's selection is not known until the
     // previous layer has run. The arrays are therefore layer-major, so each launch sees a
     // contiguous [row][...] slice of its own. Same stream, so the layers stay ordered.
@@ -512,6 +513,7 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
         args.historyTokens = reinterpret_cast<int32_t const*>(history.get());
         args.capacityTokens = reinterpret_cast<int32_t const*>(capacity.get());
         args.unitTokens = 1;
+        args.wideProbe = wideProbe;
         args.inFlightSlot
             = reinterpret_cast<int32_t*>(inFlight.get()) + countOffset * static_cast<size_t>(maxInFlightUnits);
         args.maxInFlightUnits = maxInFlightUnits;
@@ -527,12 +529,6 @@ KvCacheIntrospection::SparseResolveProbe KvCacheIntrospection::sparseResolve(
         args.work.numLists = 1;
         args.missCount = reinterpret_cast<int32_t*>(missCount.get()) + countOffset;
         args.stepAge = reinterpret_cast<int32_t const*>(stepAgeBuffer.get());
-        args.trackValidity = trackValidity;
-        if (workspaceStride > 0)
-        {
-            args.workspace = reinterpret_cast<unsigned char*>(workspace.get());
-            args.workspaceStride = workspaceStride;
-        }
 
         launchSparseResolve(args, stream);
     }

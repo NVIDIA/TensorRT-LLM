@@ -156,6 +156,18 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     cuCheck(cuCtxGetDevice(&device));
     mSmCount = sparseCopyMultiprocessors(device);
 
+    // A resolve block carves its probe index and a request's resident set out of shared
+    // memory, so a cache, a selection or an in-flight span too wide for this device is
+    // refused here, before any request is admitted.
+    for (LifeCycleId lcId{0}; lcId < numLifeCycles(); ++lcId)
+    {
+        if (hasSparseFetchPath(lcId))
+        {
+            (void) checkedSparseResolveSharedBytes(_sparseCacheSubSlotsPerBuffer(lcId) * sparseCacheUnitsPerPage(lcId),
+                _sparseCacheSelectionWidth(lcId), sparseCacheMaxInFlightUnits(lcId), _sparseCacheShape(lcId).wideProbe);
+        }
+    }
+
     mTargetRatioListHot = _currentHotRatio();
     mTargetRatioListCold = _currentColdRatios();
     _resetIterationPeakNumBlocks();
@@ -226,8 +238,6 @@ void KvCacheManager::_computeSparseCacheShape()
 {
     LifeCycleId const numLc = mStorage->numLifeCycles();
     mSparseCacheShape = TypedVec<LifeCycleId, SparseCacheShape>(numLc, SparseCacheShape{});
-    mMaxSparseInputLength.reset();
-    mMaxSparseCapacity = INT32_MAX;
     mSelectionSlot.clear();
     mSparseLayerSelection = TypedVec<LifeCycleId, std::vector<int32_t>>(numLc);
 
@@ -243,8 +253,7 @@ void KvCacheManager::_computeSparseCacheShape()
         {
             continue;
         }
-        if (!attn->sparseCache.has_value()
-            || std::ranges::none_of(attn->buffers, [](auto const& buf) { return buf.isSparse && buf.size != 0; }))
+        if (!attn->sparseCache.has_value())
         {
             continue;
         }
@@ -262,29 +271,35 @@ void KvCacheManager::_computeSparseCacheShape()
         {
             TLLM_CHECK_WITH_INFO(shape.maxUnits == cache.maxCachedUnits && shape.selection == cache.numSelectedBlocks
                     && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits
-                    && shape.maxInputTokens == cache.maxInputTokens,
+                    && shape.wideProbe == cache.wideProbe,
                 "Layers sharing a life cycle must declare the same sparse_cache; they share one arena");
         }
         shape.maxUnits = cache.maxCachedUnits;
         shape.selection = cache.numSelectedBlocks;
         shape.unitsPerPage = unitsPerPage;
         shape.includePartialUnits = cache.includePartialUnits;
-        shape.maxInputTokens = cache.maxInputTokens;
-        shape.maxInFlightUnits = cache.maxInFlightUnits();
-        TLLM_CHECK_WITH_INFO(!mMaxSparseInputLength.has_value() || *mMaxSparseInputLength == cache.maxInputTokens,
-            "Active sparse fetch lifecycles must declare the same max_input_tokens");
-        mMaxSparseInputLength = cache.maxInputTokens;
+        shape.wideProbe = cache.wideProbe;
 
-        int64_t const capacity = static_cast<int64_t>(SparseCacheConfig::kMaxUnitOrdinal + 1) * cache.unitTokens;
-        mMaxSparseCapacity = static_cast<int>(std::min<int64_t>(mMaxSparseCapacity, capacity));
-
-        ++shape.layers;
+        bool layerCounted = false;
         for (auto const& buf : attn->buffers)
         {
-            if (buf.isSparse && buf.size != 0)
+            // A zero-size buffer has no layout and never reaches storage, so the plan below
+            // has no entry for it. Counting it here would size this metadata for a buffer
+            // nothing writes.
+            if (!buf.isSparse || buf.size == 0)
             {
-                ++shape.buffers;
+                continue;
             }
+            ++shape.buffers;
+            if (!layerCounted)
+            {
+                ++shape.layers;
+                layerCounted = true;
+            }
+        }
+        if (!layerCounted)
+        {
+            continue;
         }
 
         // A selection is a life cycle's, because the metadata it indexes is. Layers that
@@ -335,9 +350,21 @@ int KvCacheManager::_sparseCacheSubSlotsPerBuffer(LifeCycleId lifeCycle) const n
     return divUp(maxUnits, sparseCacheUnitsPerPage(lifeCycle));
 }
 
-int KvCacheManager::_sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept
+int KvCacheManager::sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const noexcept
 {
-    return _sparseCacheShape(lifeCycle).maxInFlightUnits;
+    int const unitsPerPage = sparseCacheUnitsPerPage(lifeCycle);
+    int const cells = _sparseCacheSubSlotsPerBuffer(lifeCycle) * unitsPerPage;
+    if (cells <= 0)
+    {
+        return 0;
+    }
+    // Capacity leads history by at most sparseMaxInFlightTokens, and both round down to
+    // units, so this is the most units that gap can span. A cache with partial units rounds
+    // capacity up instead, and its config allows only one token in flight, which spans one
+    // unit. That is the whole of the headroom: everything else the reservation holds is
+    // available to the selection.
+    int const unitTokens = mConfig.tokensPerBlock / unitsPerPage;
+    return SparseCacheConfig::maxInFlightUnits(mConfig.sparseMaxInFlightTokens, unitTokens);
 }
 
 std::vector<SparseBufferPlan> KvCacheManager::_sparseBufferPlan(LifeCycleId lifeCycle) const
