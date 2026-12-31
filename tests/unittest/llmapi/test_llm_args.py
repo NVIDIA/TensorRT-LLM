@@ -3862,7 +3862,6 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                call.args[0] for call in warning.call_args_list)
     with patch.object(llm_args_mod.logger, "warning") as warning:
         KvCacheConfig(**disk,
-                      disk_keep_copy_after_restore=True,
                       disk_bypass_host_on_retained_copy=True,
                       enable_block_reuse=False)
     assert any("disk_bypass_host_on_retained_copy have no effect with "
