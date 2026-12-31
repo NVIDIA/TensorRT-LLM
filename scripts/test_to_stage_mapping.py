@@ -313,7 +313,8 @@ class StageQuery:
                 result.append(test)
         return result
 
-    def _matches_orchestrator(self, stage, allowed):
+    def _matches_orchestrator(self, stage: str,
+                              allowed: set[str | None]) -> bool:
         """A registration without an orchestrator term allows every orchestrator."""
         return None in allowed or self._stage_orchestrators[stage] in allowed
 

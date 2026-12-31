@@ -346,7 +346,7 @@ def test_known_stage_without_tests_is_reported(tmp_path):
     assert 'no tests mapped to: Empty-PyTorch-1' in proc.stderr.decode()
 
 
-def test_queries_match_orchestrator_in_both_directions(tmp_path):
+def test_queries_match_orchestrator_in_both_directions(tmp_path: Path) -> None:
     """A test matches a stage if any registration allows its orchestrator."""
     config = tmp_path / 'stages.json'
     config.write_text(
