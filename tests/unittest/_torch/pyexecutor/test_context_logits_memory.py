@@ -170,7 +170,7 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     fp32_near_tie = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
     fp32_near_tie[0, 1] = 1e-8
     tokens = [3, 10, 0, 0, 4098]
-    oov_tokens = [vocab, -1, 0, vocab + 5, -7]
+    oov_tokens = [vocab, -1, 1, vocab + 5, -7]
     bf16_contig = fp32_strided.to(torch.bfloat16).contiguous()
     bf16_norm = torch.log_softmax(fp32_strided, dim=-1).to(torch.bfloat16).contiguous()
 
@@ -191,6 +191,7 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
         )
         assert ranks is None
         expected = logprobs_mod.reduce_prompt_logprobs(src, oov_tokens, 0, normalized=normalized)
+        assert torch.isfinite(expected[2, 0])
         assert torch.equal(scores.cpu(), expected[:, 0])
 
     # Representative scenarios covering every distinct branch:
