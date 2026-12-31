@@ -276,6 +276,37 @@ def test_out_of_range_and_negative_positions_clamped() -> None:
 
 
 @_requires_sm103
+def test_single_row_identity_table_and_odd_k_tiles_inline_wp() -> None:
+    """1-row table preserves SSMax pos; odd K tiles (split=16 -> 3) cover suffix 4096..6143."""
+    q_o = torch.empty((2, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
+    w_o = torch.empty((2, HEADS), dtype=torch.float32, device="cuda")
+    ks = "x ln_w ln_b eps w ws pos ssmax_s ssmax_b cos_sin weight_scale".split()
+    a = _make_inputs(2, seed=1501, rope=False, max_pos=1)
+    a["pos"] = torch.tensor([127, 511], dtype=torch.int32, device="cuda")
+    a["ssmax_s"].fill_(0.05)
+    args = tuple(a[k] for k in ks) + (q_o, w_o)
+    rq, rw = ml4_ix_q_fused.reference(*args, wp=a["wp"])
+    assert ml4_ix_q_fused(*args, wp=a["wp"])
+    _assert_parity(q_o, w_o, rq, rw)
+
+    b = _make_inputs(2, seed=1601, rope=True)
+    b["x"][:, :4096].zero_()
+    b["wp"][:, :4096].zero_()
+    b_args = tuple(b[k] for k in ks) + (q_o, w_o)
+    rq, rw = ml4_ix_q_fused.reference(*b_args, wp=b["wp"])
+    assert float(rw.abs().max().item()) > 0.0
+    for c in (
+        IxQFusedConfig("l2", 6, 4, False, True, False),
+        IxQFusedConfig("l2", 16, 3, False, False, False),
+        IxQFusedConfig("l2", 16, 3, True, False, False),
+    ):
+        q_o.fill_(float("nan"))
+        w_o.fill_(float("nan"))
+        assert ml4_ix_q_fused(*b_args, wp=b["wp"], cfg=c)
+        _assert_parity(q_o, w_o, rq, rw)
+
+
+@_requires_sm103
 def test_triton_fp8_dg_prologues_and_midm_graph_replay() -> None:
     """Fused Triton LN/V-up FP8 DeepGEMM prologues match reference and capture cleanly at M=24."""
     from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out

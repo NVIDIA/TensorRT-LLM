@@ -256,11 +256,32 @@ def build_symm_pair_exchange(
     dev = torch.device("cuda", dev_idx)
     world = int(mapping.tp_size)
     rank = int(mapping.tp_rank)
+    group = dist.group.WORLD
+    name = getattr(group, "group_name", group)
+
+    def _agree_all(exc: Optional[Exception]) -> bool:
+        flag = torch.tensor([1 if exc is None else 0], dtype=torch.int32, device=dev)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+        if bool(flag.item()):
+            return True
+        logger.warning(
+            f"SymmPairExchange unavailable ({exc or 'peer rank failed setup'}); "
+            "falling back to AllReduce(AUTO)"
+        )
+        return False
+
+    uc_buf, alloc_exc = None, None
     try:
         uc_buf = symm_mem.empty((_spk.PING_PONG, max_rows, world, 4), dtype=torch.int32, device=dev)
         uc_buf.fill_(_spk.SENTINEL_I32)
-        group = dist.group.WORLD
-        name = getattr(group, "group_name", group)
+    except Exception as exc:  # noqa: BLE001
+        alloc_exc = exc
+    if not _agree_all(alloc_exc):
+        return None
+
+    peer_buffers = peer_ptrs = state = rdzv_exc = None
+    mc = 0
+    try:
         handle = symm_mem.rendezvous(uc_buf, group=name)
         peer_buffers = [
             handle.get_buffer(peer, uc_buf.shape, uc_buf.dtype) for peer in range(world)
@@ -273,11 +294,18 @@ def build_symm_pair_exchange(
             mc = int(getattr(handle, "multicast_ptr", 0) or 0)
         except Exception:  # noqa: BLE001
             mc = 0
-        agreed = torch.tensor([1 if mc != 0 else 0], dtype=torch.int32, device=dev)
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-        use_mc = bool(agreed.item())
-        mc_base = mc if use_mc else 0
+    except Exception as exc:  # noqa: BLE001
+        rdzv_exc = exc
+    if not _agree_all(rdzv_exc):
+        return None
 
+    agreed = torch.tensor([1 if mc != 0 else 0], dtype=torch.int32, device=dev)
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
+    use_mc = bool(agreed.item())
+    mc_base = mc if use_mc else 0
+
+    compiled = compiled_fused_step0 = compiled_fused_stepn = compile_exc = None
+    try:
         with torch.cuda.device(dev):
             sym_rows, sym_cols = cute.sym_int(), cute.sym_int()
             sym_stride = cute.sym_int64()
@@ -404,7 +432,8 @@ def build_symm_pair_exchange(
             )
         torch.cuda.synchronize(dev)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"SymmPairExchange unavailable ({exc}); falling back to AllReduce(AUTO)")
+        compile_exc = exc
+    if not _agree_all(compile_exc):
         return None
 
     ex = SymmPairExchange(

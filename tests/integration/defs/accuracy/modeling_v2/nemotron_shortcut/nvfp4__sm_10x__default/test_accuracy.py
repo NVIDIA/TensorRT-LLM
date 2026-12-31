@@ -18,7 +18,24 @@ class TestShortcutNvfp4(ShortcutTextAccuracy):
     MODEL_NAME = "nemotron_shortcut/nvfp4"
 
     def test_gsm8k(self):
-        self.evaluate_gsm8k(tp=4)
+        self.evaluate_gsm8k(tp=4, check_long_context=True)
+
+    @pytest.mark.skip_device_not_contain(["GB200", "GB300"])
+    def test_gsm8k_dep4_mtp2_long_context(self) -> None:
+        # One load verifies DEP4 attention-DP, MTP2 with FP16 GDP replay, breakable
+        # prefill graphs, GSM8K accuracy, acceptance length, and long-context passkey.
+        self.evaluate_gsm8k(
+            tensor_parallel_size=4,
+            moe_tensor_parallel_size=1,
+            moe_expert_parallel_size=4,
+            enable_attention_dp=True,
+            speculative_config=MTPDecodingConfig(max_draft_len=2),
+            enable_iter_perf_stats=True,
+            acceptance_key="ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k",
+            check_long_context=True,
+            prefill_cuda_graph_backend="breakable",
+            prefill_capture_num_tokens=[512, 1024, 2048, 4096],
+        )
 
     @pytest.mark.skip_device_not_contain(["GB200", "GB300"])
     def test_gsm8k_online_eplb(self) -> None:

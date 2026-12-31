@@ -744,7 +744,9 @@ class TritonMarkovLogits(OpWrapper):
         out: torch.Tensor | None = None,
         *,
         softcap: float | None = None,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         if base.ndim != 2 or bias.ndim != 2 or base.shape != bias.shape:
             raise ValueError("base and bias must have matching 2-D shapes [batch, vocab]")
         if base.stride(1) != 1 or not bias.is_contiguous():

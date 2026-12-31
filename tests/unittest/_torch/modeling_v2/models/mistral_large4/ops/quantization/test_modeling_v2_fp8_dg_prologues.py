@@ -38,6 +38,14 @@ def test_fp8_dg_prologues_is_valid_contracts() -> None:
     v_up_fp8_quantize_dg.is_valid(lat, v_b_t)
     with pytest.raises(ValueError):
         v_up_fp8_quantize_dg.is_valid(lat, v_b_t[:, :, :64])
+    with pytest.raises(ValueError):
+        v_up_fp8_quantize_dg.is_valid(lat[:, :, :0], v_b_t[:, :0, :])
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
+        _fp8_dg_prologue_kernels as _pk,
+    )
+
+    assert all(_pk._v_up_launch_config(r, 64)[1] == 64 for r in (1, 4, 32, 128, 256))
+    assert all(512 % _pk._v_up_launch_config(r, 512)[1] == 0 for r in (1, 4, 32, 128, 256))
 
     codes = torch.empty((8, 512), dtype=torch.float8_e4m3fn)
     scale_buf = torch.empty((1, 2 * SCALE_LD_ALIGN), dtype=torch.int32)
@@ -110,3 +118,25 @@ def test_v_up_fp8_quantize_into_cells(cell) -> None:
         atol=0.125,
         rtol=0.125,
     )
+
+
+@_SM103
+@pytest.mark.parametrize("kv", (64, 128))
+def test_v_up_fp8_quantize_short_kv_parity(kv: int) -> None:
+    """Short 64-aligned KV selects BLOCK_K=64 without over-read on both dg and into wrappers."""
+    rows, heads, v_dim = 4, 4, 128
+    g = torch.Generator(device="cuda").manual_seed(700 + kv)
+    lat = (torch.randn((rows, heads, kv), generator=g, device="cuda") * 0.1).to(torch.bfloat16)
+    v_b_t = (torch.randn((heads, kv, v_dim), generator=g, device="cuda") * 0.05).to(torch.bfloat16)
+    got_q, got_s = v_up_fp8_quantize_dg(lat, v_b_t, use_pdl=True)
+    ref_q, ref_s = v_up_fp8_quantize_dg.reference(lat, v_b_t)
+    assert torch.equal(got_s, ref_s)
+    torch.testing.assert_close(got_q.float(), ref_q.float(), atol=0.125, rtol=0.125)
+    codes = torch.zeros((rows, heads * v_dim), dtype=torch.float8_e4m3fn, device="cuda")
+    scale_buf = torch.full((heads // 4, SCALE_LD_ALIGN), 7, dtype=torch.int32, device="cuda")
+    ref_c, ref_sb = v_up_fp8_quantize_into.reference(
+        lat, v_b_t, codes, scale_buf, 0, SCALE_LD_ALIGN
+    )
+    v_up_fp8_quantize_into(lat, v_b_t, codes, scale_buf, 0, SCALE_LD_ALIGN, use_pdl=True)
+    assert torch.equal(scale_buf, ref_sb)
+    torch.testing.assert_close(codes.float(), ref_c.float(), atol=0.125, rtol=0.125)

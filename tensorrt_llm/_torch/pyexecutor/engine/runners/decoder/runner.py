@@ -679,6 +679,7 @@ class DecoderRunner(ScheduledModelRunner):
             prioritize_decode_graphs=self.runtime_hooks.prioritize_decode_graphs,
             stage_decode_inputs=self.runtime_hooks.stage_decode_inputs,
             skip_adp_count_gather=self.runtime_hooks.skip_adp_count_gather,
+            agree_adp_capture_keys=self._config.agree_adp_capture_keys,
             enable_in_graph_sampling=self._config.enable_in_graph_sampling,
             sampling_variants=None if sampling_variants is None else frozenset(sampling_variants),
             # Speculative steps rewrite every input token and position, so
@@ -1147,6 +1148,11 @@ class DecoderRunner(ScheduledModelRunner):
             if context_plan is not None and context_plan.handled:
                 outputs = dict(outputs) if isinstance(outputs, dict) else {"logits": outputs}
                 outputs["context_logits_handled"] = True
+            if isinstance(outputs, dict) and "new_tokens_lens" in outputs:
+                sparse_state = getattr(attn_metadata, "sparse_offload_state", None)
+                if sparse_state is not None:
+                    # Graph replay can select a different metadata object for each batch size.
+                    outputs = {**outputs, "sparse_batch_rows": sparse_state.batch_rows}
             if captures_model_body:
                 return outputs
 

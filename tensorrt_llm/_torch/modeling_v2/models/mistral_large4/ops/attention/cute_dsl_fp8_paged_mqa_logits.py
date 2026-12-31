@@ -693,7 +693,10 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         epi_dtype: torch.dtype = torch.float32,
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
+        *,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         # One schedule row per CTA plus one, and the op launches one CTA per
         # SM. The schedule's producer takes its own SM count, so the two can
         # disagree. Measured on 16 sequences of 9216 keys: a schedule built for

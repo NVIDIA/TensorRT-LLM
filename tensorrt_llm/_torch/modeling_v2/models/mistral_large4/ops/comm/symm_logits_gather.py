@@ -113,11 +113,11 @@ class SymmLogitsGatherSoftcap(OpWrapper):
             spec=dict(world=8, rows=4, shard=204800 // 8, cap=30.0),
         ),
         Cell(
-            why="tp16 C1 target logits (4 rows, multi-node MNNVL)",
+            why="tp16 C1 target logits (4 rows, four-node MNNVL)",
             spec=dict(world=16, rows=4, shard=204800 // 16, cap=30.0),
         ),
         Cell(
-            why="tp16 C1 draft logits (3 rows, multi-node MNNVL)",
+            why="tp16 C1 draft logits (3 rows, four-node MNNVL)",
             spec=dict(world=16, rows=3, shard=204800 // 16, cap=30.0),
         ),
     )

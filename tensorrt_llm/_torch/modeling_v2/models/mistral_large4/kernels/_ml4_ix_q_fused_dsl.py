@@ -880,9 +880,14 @@ def build_dsl():
                         (b_pair & cutlass.Int32(-65536)).bitcast(cutlass.Float32),
                     )
                     t_pre = cutlass.select_(lane < num_tokens, lane, cutlass.Int32(0))
-                    pos_pre = _clamp_pos(positions.load(idx=t_pre), max_pos)
-                    s_pos.store(pos_pre, idx=lane)
-                    lp_pre = _bf16_round(_exact_log_f32(pos_pre))
+                    pos_raw = positions.load(idx=t_pre)
+                    pos_rope = _clamp_pos(pos_raw, max_pos)
+                    s_pos.store(pos_rope, idx=lane)
+                    pos_nonneg = cutlass.select_(
+                        pos_raw < cutlass.Int32(0), cutlass.Int32(0), pos_raw
+                    )
+                    pos_ssmax = cutlass.select_(max_pos == cutlass.Int32(0), pos_nonneg, pos_rope)
+                    lp_pre = _bf16_round(_exact_log_f32(pos_ssmax))
                     s_ss_sc.store(
                         _bf16_round(_add_rn(_bf16_round(_mul_rn(lp_pre, s_h)), b_h)), idx=lane
                     )
@@ -1205,18 +1210,24 @@ def build_dsl():
                     wp_row_base = n_tile * cutlass.Int32(K_IN // 2)
                     wp_steps = my_tiles // 2
                     wp_half = wp_steps // 2
+                    wp_total = (my_tiles + 1) // 2
                     wp_slice_off = rank * cutlass.Int32(my_tiles * (CTA_K // 2))
                     tile_in_pair = lane >> cutlass.Int32(4)
                     vec_in_tile = lane & cutlass.Int32(15)
-                    for r in cutlass.range_constexpr(wp_half, wp_steps):
+                    for r in cutlass.range_constexpr(wp_half, wp_total):
+                        is_odd_tail = my_tiles % 2 == 1 and r == wp_steps
                         if cutlass.const_expr(contig):
+                            lane_off = vec_in_tile if cutlass.const_expr(is_odd_tail) else lane
                             k_word_off = wp_slice_off + (
-                                lane + cutlass.Int32(r * 32)
+                                lane_off + cutlass.Int32(r * 32)
                             ) * cutlass.Int32(4)
                         else:
-                            k_global = rank + (cutlass.Int32(2 * r) + tile_in_pair) * cutlass.Int32(
-                                split
-                            )
+                            if cutlass.const_expr(is_odd_tail):
+                                k_global = rank + cutlass.Int32(2 * r) * cutlass.Int32(split)
+                            else:
+                                k_global = rank + (
+                                    cutlass.Int32(2 * r) + tile_in_pair
+                                ) * cutlass.Int32(split)
                             k_word_off = k_global * cutlass.Int32(
                                 CTA_K // 2
                             ) + vec_in_tile * cutlass.Int32(4)
@@ -1230,7 +1241,13 @@ def build_dsl():
                             wf.append((wi & cutlass.Int32(-65536)).bitcast(cutlass.Float32))
                         for t in cutlass.range_constexpr(max_m):
                             wp_t = wp_acc[t]
-                            if cutlass.Int32(t) < num_tokens:
+                            if cutlass.const_expr(is_odd_tail):
+                                active = (cutlass.Int32(t) < num_tokens) & (
+                                    lane < cutlass.Int32(16)
+                                )
+                            else:
+                                active = cutlass.Int32(t) < num_tokens
+                            if active:
                                 x_v4 = x_words.load(
                                     idx=cutlass.Int32(t * (K_IN // 2)) + k_word_off,
                                     vector_size=4,
