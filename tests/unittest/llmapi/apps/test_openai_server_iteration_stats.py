@@ -273,6 +273,20 @@ def test_iteration_metric_reuses_each_rank_child() -> None:
         assert resolve.call_count == 2
         assert len(gauge._metrics) == 2
 
+    def record_and_check(blocks: int) -> None:
+        collector.log_iteration_stats(
+            {"attentionDpRank": 1, "kvCacheStats": {"freeNumBlocks": blocks}}
+        )
+        sample = b'trtllm_kv_cache_free_blocks{dp_rank="1",model_name="test"}'
+        lines = generate_latest(collector._registry).splitlines()
+        values = [float(line.split()[-1]) for line in lines if line.startswith(sample)]
+        assert values == [blocks]
+
+    gauge.remove("test", "1")
+    record_and_check(2)
+    gauge.clear()
+    record_and_check(3)
+
 
 @pytest.mark.asyncio
 async def test_invalid_iteration_changes_neither_metrics_nor_buffer(tmp_path: Path) -> None:
