@@ -652,15 +652,15 @@ class TestGemma4HFComparison(unittest.TestCase):
             self.assertEqual(logits.shape, (num_seqs, config.vocab_size))
             return seconds, rows
 
+        num_kv_writing_layers = num_layers - num_kv_shared_layers
         for _ in range(warmup_steps):
             _, pruned_rows = run_step(row_pruning=True)
             _, full_rows = run_step(row_pruning=False)
-        num_kv_writing_layers = num_layers - num_kv_shared_layers
-        self.assertEqual(
-            [rows.hidden_states for rows in pruned_rows],
-            [num_tokens] * num_kv_writing_layers + [num_seqs] * num_kv_shared_layers,
-        )
-        self.assertEqual([rows.hidden_states for rows in full_rows], [num_tokens] * num_layers)
+            self.assertEqual(
+                [rows.hidden_states for rows in pruned_rows],
+                [num_tokens] * num_kv_writing_layers + [num_seqs] * num_kv_shared_layers,
+            )
+            self.assertEqual([rows.hidden_states for rows in full_rows], [num_tokens] * num_layers)
 
         pruned_seconds, full_seconds = [], []
         for _ in range(timed_steps):
