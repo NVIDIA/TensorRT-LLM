@@ -358,13 +358,14 @@ def build_attention_metadata_v2(
             metadata_types.append(LinearDraftLengthsMetadata)
             if is_deepseek_v4:
                 metadata_types.append(DeepseekV4DraftMetadata)
-            elif is_dsa or is_qsa:
-                from tensorrt_llm._torch.attention.metadata.draft.sparse import (
-                    DSADraftMetadata,
-                    QSADraftMetadata,
-                )
+            elif is_dsa:
+                from tensorrt_llm._torch.attention.metadata.draft.dsa import DSADraftMetadata
 
-                metadata_types.append(DSADraftMetadata if is_dsa else QSADraftMetadata)
+                metadata_types.append(DSADraftMetadata)
+            elif is_qsa:
+                from tensorrt_llm._torch.attention.metadata.draft.qsa import QSADraftMetadata
+
+                metadata_types.append(QSADraftMetadata)
         elif spec_dec_mode.is_eagle3_one_model():
             # The Eagle3 drafter is a dense model of its own.
             metadata_types.append(
