@@ -747,9 +747,8 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         {
             mKeepCopyAfterRestoreAt[level] = disk->keepCopyAfterRestore;
             mProtectedCopyFractionAt[level] = disk->protectedCopyFraction;
-            mDiskOffloadMinPriorityAt[level] = disk->offloadMinPriority;
-            // Write-through copies pages as they are evicted into the host tier right above this disk tier. Without
-            // one (no host cache, or a KV connector that takes the host tier's place) it would never run.
+            // Write-through and offloadMinPriority operate on pages below a host tier. Without one (no host cache,
+            // or a KV connector that takes the host tier's place) neither applies.
             bool const hostAbove
                 = level.value() >= 1 && cacheTier(CacheLevel{level.value() - 1}) == CacheTier::HOST_MEM;
             if (disk->writeThrough && !hostAbove)
@@ -758,18 +757,26 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     "[kvCacheManagerV2] disk tier %d: write_through needs a host tier right above it; disabled",
                     static_cast<int>(level.value()));
             }
+            if (disk->offloadMinPriority > 0 && !hostAbove)
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] disk tier %d: offload_min_priority needs a host tier right above it; disabled",
+                    static_cast<int>(level.value()));
+            }
+            mDiskOffloadMinPriorityAt[level] = hostAbove ? disk->offloadMinPriority : kPriorityMin;
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
-            if (hostAbove && disk->offloadMinPriority > mColdTierOffloadMinPriority)
+            Priority const effectiveColdMin = std::max(mColdTierOffloadMinPriority, kPriorityMin);
+            if (hostAbove && disk->offloadMinPriority > effectiveColdMin)
             {
-                Priority const promoteTarget = std::min(kPriorityMax, std::max(disk->offloadMinPriority, Priority{50}));
+                Priority const promoteTarget
+                    = std::max(disk->offloadMinPriority, DiskCacheTierConfig::kMinDiskPromoteTargetPriority);
                 mDiskPromoteBelowPriority = std::max(mDiskPromoteBelowPriority, disk->offloadMinPriority);
                 mDiskPromoteTargetPriority = std::max(mDiskPromoteTargetPriority, promoteTarget);
-                mLevels.at(kHotLevel).controller.setFlatPriorityRange(
-                    mColdTierOffloadMinPriority, mDiskPromoteTargetPriority);
+                mLevels.at(kHotLevel).controller.setFlatPriorityRange(effectiveColdMin, mDiskPromoteTargetPriority);
                 mLevels.at(CacheLevel{level.value() - 1})
-                    .controller.setFlatPriorityRange(mColdTierOffloadMinPriority, promoteTarget);
+                    .controller.setFlatPriorityRange(effectiveColdMin, promoteTarget);
             }
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
         }
@@ -3229,8 +3236,7 @@ bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
             if (auto const* disk = std::get_if<DiskAddress>(&address);
                 disk && consumeFailedDiskWrite(disk->fd, disk->pos))
             {
-                TLLM_LOG_WARNING(
-                    "[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
+                TLLM_LOG_WARNING("[kvCacheManagerV2] discarding a disk copy whose write failed");
                 usable = false;
             }
         }
@@ -3635,7 +3641,8 @@ void StorageManager::promoteOnReuseLock(Page& page)
         return;
     }
     Priority const prio = page.priority();
-    if (prio >= mColdTierOffloadMinPriority && prio < mDiskPromoteBelowPriority && prio < mDiskPromoteTargetPriority)
+    Priority const effectiveColdMin = std::max(mColdTierOffloadMinPriority, kPriorityMin);
+    if (prio >= effectiveColdMin && prio < mDiskPromoteBelowPriority)
     {
         TLLM_CHECK_DEBUG(!page.scheduledForEviction() && page.status() == PageStatus::LOCKED);
         updatePriority(page, mDiskPromoteTargetPriority);
@@ -3907,11 +3914,11 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                 }
             }
         });
+    Priority const diskOffloadMinPriority = mDiskOffloadMinPriorityAt.at(lvlId);
     auto isBelowDiskOffloadThreshold = [&](Page const& page) -> bool
     {
-        return cacheTier(lvlId) == CacheTier::DISK && page.cacheLevel < lvlId
-            && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM && page.status() == PageStatus::DROPPABLE
-            && page.priority() < mDiskOffloadMinPriorityAt.at(lvlId);
+        return diskOffloadMinPriority > 0 && page.priority() < diskOffloadMinPriority && page.cacheLevel < lvlId
+            && page.status() == PageStatus::DROPPABLE;
     };
     for (auto& pages : fallenPages)
     {

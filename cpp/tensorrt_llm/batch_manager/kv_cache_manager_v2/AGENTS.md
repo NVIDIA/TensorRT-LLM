@@ -439,7 +439,14 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   unreferenced tail `DROPPABLE` pages by slot position regardless of priority or
   LRU, without offloading them to colder tiers, and erases any retained disk
   copies for destroyed pages; committed chains spanning another level, pool
-  group, or locality domain are kept intact.
+  group, or locality domain are kept intact. Second exception: when a disk tier
+  sits right below a host tier and sets
+  `offloadMinPriority > max(coldTierOffloadMinPriority, 0)`, the eviction queues
+  on the GPU and that host tier flatten priorities in
+  `[max(coldTierOffloadMinPriority, 0), max(offloadMinPriority, 50)]` into a
+  single LRU bucket keyed at the upper bound (GPU uses the largest upper bound
+  across enabled disk tiers); `acceptFallenPages()` still selects by real
+  priority.
 - Hot-tier pool groups are sized by ratio: per-lifecycle demand (from
   `initialPoolRatio`, `typicalStep`, `constraints` or the tuner's averages)
   becomes a byte ratio that splits the GPU quota above the constraint floors in

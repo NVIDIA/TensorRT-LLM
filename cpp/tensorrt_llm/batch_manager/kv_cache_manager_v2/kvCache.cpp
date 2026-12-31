@@ -647,6 +647,17 @@ void KvCache::activate()
 
     {
         auto locks = batchedLockPages(*this, targets);
+        if (mNeverResumed)
+        {
+            auto& storageMgr = mManager->storage();
+            if (storageMgr.hasDiskReusePromotion())
+            {
+                for (auto const& t : targets)
+                {
+                    storageMgr.promoteOnReuseLock(*t.page);
+                }
+            }
+        }
         size_t idx = 0;
         for (auto& t : targets)
         {
@@ -3012,9 +3023,22 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
         if (!reuseTasks.empty())
         {
             auto locks = batchedLockPages(*this, reuseTasks);
+            auto& storageMgr = mManager->storage();
+            bool const canPromote = storageMgr.hasDiskReusePromotion();
+            auto const& lifeCycles = mManager->lifeCycles();
             for (size_t ri = 0; ri < reuseTasks.size(); ++ri)
             {
                 LifeCycleId lc = reuseTasks[ri].lifeCycle;
+                if (canPromote)
+                {
+                    bool const isStale = !lifeCycles.isSsm(lc)
+                        && std::holds_alternative<AttnLifeCycle>(lifeCycles.getLifeCycle(lc))
+                        && _getStaleRange(mHistoryLength, lifeCycles.getLifeCycle(lc)).contains(BlockOrdinal{ord});
+                    if (!isStale)
+                    {
+                        storageMgr.promoteOnReuseLock(*reuseTasks[ri].page);
+                    }
+                }
                 sb.pages[kDefaultBeamIndex][lc] = std::move(locks[ri]);
             }
         }

@@ -114,10 +114,20 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
-    //! Minimum priority to write an unreferenced host page to this disk tier. Pages below this priority skip
-    //! write-through and drop during host eviction. When this value exceeds coldTierOffloadMinPriority, pages in
-    //! [coldTierOffloadMinPriority, offloadMinPriority) share the promoted eviction bucket on GPU and host. The
-    //! manager promotes these pages on their first reuse lock.
+    //! Minimum target priority for pages promoted on reuse lock so promoted pages share the standard
+    //! high-priority retention bucket (50) with other retained/rewind blocks.
+    static constexpr Priority kMinDiskPromoteTargetPriority = 50;
+
+    //! Minimum priority to write an unreferenced page to this disk tier. Requires a host tier right above this disk
+    //! tier; otherwise a warning is logged and the threshold is disabled (treated as 0). Unreferenced pages below this
+    //! priority skip disk write-through and drop instead of writing to disk unless they already have a valid retained
+    //! disk copy (which keeps the no-write path). When this value exceeds max(coldTierOffloadMinPriority, 0), the
+    //! eviction queues on the GPU and the host tier right above map [max(coldTierOffloadMinPriority, 0), P] (both ends
+    //! included, where P = max(offloadMinPriority, kMinDiskPromoteTargetPriority), and GPU uses the largest P across
+    //! enabled disk tiers) into one flat LRU bucket keyed at P so host-only pages compete by recency rather than being
+    //! evicted ahead of older disk-eligible pages. Committed pages in [max(coldTierOffloadMinPriority, 0),
+    //! offloadMinPriority) are promoted to P on a cache's first resume() lock or on a non-stale commit-dedup reuse
+    //! lock (a request replayed via a fresh KvCache that matches the same blocks counts as a reuse lock).
     Priority offloadMinPriority = 0;
 
     [[nodiscard]] CacheTier tier() const noexcept
