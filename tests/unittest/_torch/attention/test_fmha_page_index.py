@@ -66,6 +66,7 @@ def test_phased_fmha_uses_v2_page_index_upper_bound(per_layer: bool, expansion: 
 
 
 @pytest.mark.cpu_only
+@pytest.mark.post_merge
 @pytest.mark.parametrize("kv_factor", [1, 2])
 def test_phased_fmha_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> None:
     calls: list[int] = []

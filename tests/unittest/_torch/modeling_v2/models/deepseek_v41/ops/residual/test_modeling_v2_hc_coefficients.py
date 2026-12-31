@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the coefficient-only Hyper-Connections entries and the low-M trunk helpers.
 
-* `hc_coefficients` (the mixes of a boundary alone), `hc_coefficients_fma` (the one-launch CUDA-core kernel of up to 8
+* `hc_coefficients` (the mixes of a boundary alone), `hc_coefficients_fma` (MMA or FMA for up to 8
   rows) and `hc_lagged_coefficients` (one-launch coefficients of an attention-DP split boundary) against the float64
   `hc_mixes` reference. Band: as `hc_pre_mapping`'s mixes, including the engine's TF32 split-K tactic the autotuner may
   pick (`post`/`pre` rtol 1e-4 + atol 1e-3, `comb` rtol 1e-3 + atol 5e-3).
@@ -14,6 +14,11 @@
 * `hc_lowm.py`: the split-path predicate and the Lamport workspace decision against their restated rules, and the
   un-finalized MoE combine against a float64 reference (fp32 sum of at most top_k + 1 terms, one bf16 rounding).
 """
+
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -99,6 +104,41 @@ def test_fma_cells(cell, certifying):  # noqa: F811
     other = hc_coefficients_fma(*fma_args, release_after_wait=not release)
     for g, o in zip(got, other):
         assert torch.equal(g, o)
+
+
+@_SM103
+def test_tf32_requires_prepared_weight() -> None:
+    res, fn, scale, base, *rest = _inputs(6, 5120, hc_coefficients_fma.CELLS[0])
+    counter = torch.zeros(1, dtype=torch.int32, device=DEV)
+    with pytest.raises(AssertionError, match="TF32-rounded"):
+        hc_coefficients_fma.is_valid(res, fn, counter, scale, base, *rest)
+
+
+@_SM103
+@pytest.mark.parametrize("rows,tf32", [(6, True), (6, False), (8, False)])
+def test_coefficient_pdl_wait(tmp_path: Path, rows: int, tf32: bool) -> None:
+    """Check the generated code because graph replay alone cannot detect a hoisted load."""
+    from _sass_pdl import pre_wait_violations
+
+    env = dict(
+        os.environ,
+        CUTE_DSL_KEEP="ptx,cubin,sass",
+        CUTE_DSL_DUMP_DIR=str(tmp_path),
+        CUTE_DSL_CACHE_DIR=str(tmp_path / "cache"),
+        CUTE_DSL_DISABLE_FILE_CACHING="1",
+        TRTLLM_ENABLE_PDL="1",
+    )
+    code = f"""
+from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
+import torch
+fma._compile({rows}, 5120, 20, torch.cuda.current_device(), {tf32})
+"""
+    subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=1800)
+    (sass,) = tmp_path.glob("*.sass")
+    (ptx,) = tmp_path.glob("*.ptx")
+    assert not pre_wait_violations(sass.read_text(), ptx.read_text())
+    assert "griddepcontrol.launch_dependents" in ptx.read_text()
+    assert ("mma.sync.aligned.m16n8k8" in ptx.read_text()) == tf32
 
 
 def test_fma_refuses_more_than_eight_rows():

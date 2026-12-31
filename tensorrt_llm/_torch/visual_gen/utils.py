@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import functools
 import os
+from collections import OrderedDict
 from enum import IntEnum
 from typing import List, Optional, Tuple
 
@@ -32,7 +32,12 @@ from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 
 
 class Modality(IntEnum):
-    """Row modality of an attention call. The values are the DeCo-Attention kernel tags."""
+    """Row modality of an attention call.
+
+    The values are the DeCo-Attention kernel tags. Negative values mark padding.
+    DeCo key ordering groups valid keys by ascending tag value, so larger values
+    land later in the key sequence (``VISUAL``, then ``TEXT``, ``AUDIO``, ``ACTION``).
+    """
 
     NONE = -1  # Padding.
     VISUAL = 0
@@ -41,11 +46,17 @@ class Modality(IntEnum):
     ACTION = 3
 
 
+_TAGS_CACHE_MAXSIZE = 64
+_TAGS_CACHE: OrderedDict[tuple[tuple[tuple[Modality, int], ...], torch.device], torch.Tensor] = (
+    OrderedDict()
+)
+
+
 def modality_tags(*runs: tuple[Modality, int], device: torch.device | str) -> torch.Tensor:
     """Return int32 tags [S] for the (modality, count) runs.
 
-    Eager calls return a cached tensor (do not write to the result); compiled or captured calls
-    build a new tensor.
+    Eager calls return a cached tensor (do not write to the result); captured calls reuse a warmed
+    cached tensor when present, and compiled or cold captured calls build a new tensor.
     """
     runs = tuple((Modality(modality), count) for modality, count in runs)
     for _, count in runs:
@@ -56,6 +67,9 @@ def modality_tags(*runs: tuple[Modality, int], device: torch.device | str) -> to
         return _build_tags(runs, device)
     device = indexed_device(device)
     if device.type == "cuda" and torch.cuda.current_stream(device).is_capturing():
+        cached = _TAGS_CACHE.get((runs, device))
+        if cached is not None:
+            return cached
         # Build the same non-inference tensor kind as the cached warmup tags so compiled guards match.
         with torch.inference_mode(False):
             return _build_tags(runs, device)
@@ -75,15 +89,47 @@ def _build_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device | s
     return torch.cat(parts) if parts else torch.empty(0, dtype=torch.int32, device=device)
 
 
-@functools.lru_cache(maxsize=64)
 def _cached_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device) -> torch.Tensor:
+    key = (runs, device)
+    tags = _TAGS_CACHE.get(key)
+    if tags is not None:
+        _TAGS_CACHE.move_to_end(key)
+        return tags
     # The row-order cache needs a version counter. Inference tensors do not have one.
     with torch.inference_mode(False):
         tags = _build_tags(runs, device)
     if device.type == "cuda":
         # Other streams can read the cached tags.
         torch.cuda.current_stream(device).synchronize()
+    _TAGS_CACHE[key] = tags
+    if len(_TAGS_CACHE) > _TAGS_CACHE_MAXSIZE:
+        _TAGS_CACHE.popitem(last=False)
     return tags
+
+
+def validate_kernel_tags(
+    token_tags: Modality | torch.Tensor | None,
+    kv_token_tags: Modality | torch.Tensor | None,
+    seq_len: int,
+    seq_len_kv: int,
+    *,
+    cross_attention: bool,
+) -> None:
+    """Validate ``token_tags`` and ``kv_token_tags`` without allocating tag tensors."""
+    if not isinstance(token_tags, (Modality, torch.Tensor)):
+        raise ValueError(f"DeCo-Attention requires token_tags. Got {token_tags!r}.")
+    if (cross_attention or kv_token_tags is not None) and not isinstance(
+        kv_token_tags, (Modality, torch.Tensor)
+    ):
+        raise ValueError(
+            f"DeCo-Attention requires kv_token_tags as a Modality or a tensor. Got {kv_token_tags!r}."
+        )
+    _check_tags("token_tags", token_tags, seq_len)
+    if kv_token_tags is None:
+        if not isinstance(token_tags, Modality) and seq_len != seq_len_kv:
+            raise ValueError("Q and K/V of different lengths need kv_token_tags.")
+        return
+    _check_tags("kv_token_tags", kv_token_tags, seq_len_kv)
 
 
 def kernel_tags(
@@ -103,22 +149,17 @@ def kernel_tags(
       a scalar ``Modality`` on the other side becomes all-``VISUAL`` (zero) tags so that side is
       sampled uniformly as a single modality.
     """
-    if not isinstance(token_tags, (Modality, torch.Tensor)):
-        raise ValueError(f"DeCo-Attention requires token_tags. Got {token_tags!r}.")
-    if (cross_attention or kv_token_tags is not None) and not isinstance(
-        kv_token_tags, (Modality, torch.Tensor)
-    ):
-        raise ValueError(
-            f"DeCo-Attention requires kv_token_tags as a Modality or a tensor. Got {kv_token_tags!r}."
-        )
-    _check_tags("token_tags", token_tags, seq_len)
+    validate_kernel_tags(
+        token_tags,
+        kv_token_tags,
+        seq_len,
+        seq_len_kv,
+        cross_attention=cross_attention,
+    )
     if kv_token_tags is None:
         if isinstance(token_tags, Modality):
             return None, None
-        if seq_len != seq_len_kv:
-            raise ValueError("Q and K/V of different lengths need kv_token_tags.")
         return token_tags, None
-    _check_tags("kv_token_tags", kv_token_tags, seq_len_kv)
     if (
         isinstance(token_tags, Modality)
         and isinstance(kv_token_tags, Modality)

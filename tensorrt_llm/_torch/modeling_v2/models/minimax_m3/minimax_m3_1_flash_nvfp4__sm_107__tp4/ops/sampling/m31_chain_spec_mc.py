@@ -306,6 +306,7 @@ class M31ChainSpecMc(OpWrapper):
         offset,
         workspace=None,
         ctas_per_row=None,
+        window=None,
         **kwargs,
     ) -> None:
         assert draft_probs.dtype == torch.float32 and draft_probs.dim() == 3, (

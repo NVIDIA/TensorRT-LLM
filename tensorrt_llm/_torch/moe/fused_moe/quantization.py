@@ -4271,9 +4271,12 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 "(B12xMoEWrapper, cute_dsl.utils.convert_sf_to_mma_layout). "
                 f"Original import error: {e}") from e
 
-        # ``_SHARED_MOE_OUTPUT_BUF`` lives next to the backend so all MoE
-        # layers across the model share one wrapper-owned output buffer.
-        from .fused_moe_cute_dsl_b12x import _SHARED_MOE_OUTPUT_BUF
+        # Shared cross-layer pools live next to the backend so all matching MoE
+        # layers reuse one static workspace, one dynamic workspace, and one
+        # output buffer.
+        from .fused_moe_cute_dsl_b12x import (_SHARED_B12X_DYNAMIC_WORKSPACE,
+                                              _SHARED_B12X_STATIC_WORKSPACE,
+                                              _SHARED_MOE_OUTPUT_BUF)
 
         quant_config = getattr(module, "quant_config", None)
         is_w4a16_nvfp4 = (quant_config is not None
@@ -4373,34 +4376,85 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # NVFP4 weight tensors are padded for kernel alignment. FlashInfer's
         # CUDA-graph workspace must match the stored tensors.
         b12x_intermediate_size = w2_in_dim
+        use_cuda_graph = getattr(module, "_b12x_use_cuda_graph", False)
+        b12x_max_num_tokens = getattr(module, "_b12x_max_num_tokens",
+                                      module.moe_max_num_tokens)
+        top_k = module.routing_method.experts_per_token
+        activation_str = self._ACTIVATION_MAP[module.activation_type]
+        quant_mode = "w4a16" if is_w4a16_nvfp4 else "nvfp4"
+        device_str = str(module.w3_w1_weight.device)
+
+        ws_key = (
+            num_local_experts,
+            module.num_experts,
+            top_k,
+            module.hidden_size,
+            b12x_intermediate_size,
+            b12x_max_num_tokens,
+            quant_mode,
+            activation_str,
+            device_str,
+        )
+        output_key = (
+            b12x_max_num_tokens,
+            module.hidden_size,
+            torch.bfloat16,
+            device_str,
+        )
+
+        # Pass existing shared CUDA-graph resources before wrapper construction
+        # so later layers and same-layer refits allocate no duplicate buffers.
+        shared_kwargs: dict[str, object] = {}
+        if use_cuda_graph:
+            init_params = inspect.signature(B12xMoEWrapper).parameters
+            shared_static = _SHARED_B12X_STATIC_WORKSPACE.get(ws_key)
+            shared_dynamic = _SHARED_B12X_DYNAMIC_WORKSPACE.get(ws_key)
+            shared_output = _SHARED_MOE_OUTPUT_BUF.get(output_key)
+            if (shared_static is not None
+                    and "shared_static_workspace" in init_params):
+                shared_kwargs["shared_static_workspace"] = shared_static
+            if (shared_dynamic is not None
+                    and "shared_dynamic_workspace" in init_params):
+                shared_kwargs["shared_dynamic_workspace"] = shared_dynamic
+            if shared_output is not None and "shared_output" in init_params:
+                shared_kwargs["shared_output"] = shared_output
 
         wrapper = B12xMoEWrapper(
             num_experts=module.num_experts,
-            top_k=module.routing_method.experts_per_token,
+            top_k=top_k,
             hidden_size=module.hidden_size,
             intermediate_size=b12x_intermediate_size,
-            use_cuda_graph=getattr(module, "_b12x_use_cuda_graph", False),
-            max_num_tokens=module.moe_max_num_tokens,
-            activation=self._ACTIVATION_MAP[module.activation_type],
-            quant_mode="w4a16" if is_w4a16_nvfp4 else "nvfp4",
+            use_cuda_graph=use_cuda_graph,
+            max_num_tokens=b12x_max_num_tokens,
+            activation=activation_str,
+            quant_mode=quant_mode,
+            **shared_kwargs,
         )
 
-        # Replace the wrapper's per-instance output buffer with a shared one
-        # before overwriting ``module.b12x_wrapper`` so a same-layer refit
-        # keeps the existing weak-pool entry and output address alive.
-        # Layers run sequentially on a single stream, and a multi-chunk forward
-        # copies every chunk but the last out of it, the trailing ``torch.cat``
-        # the last (the backend declares ``run_moe_reuses_buffers``), so a
-        # single buffer of the right shape is correct and saves
-        # ``(num_moe_layers - 1) * max_num_tokens * hidden_size * 2`` bytes —
-        # ~2.5 GB on Nemotron-Super-120B with ``max_num_tokens=2048``,
-        # ``hidden=8192``, bf16, 80 MoE layers.
+        # Register the CUDA-graph workspaces and output buffer in the weak pools
+        # before replacing ``module.b12x_wrapper`` so same-layer refit preserves
+        # the live pool entries and buffer addresses. Layers run sequentially on
+        # one stream, so sharing one workspace set and one output buffer across
+        # matching layers avoids duplicate per-layer GPU allocations.
+        static_ws = getattr(wrapper, "_static_workspace", None)
+        if static_ws is not None:
+            shared_static = _SHARED_B12X_STATIC_WORKSPACE.setdefault(
+                ws_key, static_ws)
+            if shared_static is not static_ws:
+                wrapper._static_workspace = shared_static
+
+        dynamic_ws = getattr(wrapper, "_dynamic_workspace", None)
+        if dynamic_ws is not None:
+            shared_dynamic = _SHARED_B12X_DYNAMIC_WORKSPACE.setdefault(
+                ws_key, dynamic_ws)
+            if shared_dynamic is not dynamic_ws:
+                wrapper._dynamic_workspace = shared_dynamic
+
         if wrapper._moe_output is not None:
             buf = wrapper._moe_output
             key = (buf.shape[0], buf.shape[1], buf.dtype, str(buf.device))
             shared = _SHARED_MOE_OUTPUT_BUF.setdefault(key, buf)
             if shared is not buf:
-                # Free the freshly allocated buffer; reuse the existing one.
                 wrapper._moe_output = shared
 
         module.b12x_wrapper = wrapper
