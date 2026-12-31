@@ -4489,6 +4489,91 @@ class TestDeadlockDetection:
 
 
 class TestPEFT:
+    def test_waiting_partial_context_keeps_resident_peft_claim(self):
+        """KV suspension does not release a partially prefilled adapter."""
+        gpu_pages = {0: 8, 1: 8, 2: 16}
+        host_pages = {}
+
+        def grow_generation(req):
+            if sum(gpu_pages.values()) >= 32:
+                return False
+            gpu_pages[req.py_request_id] += 1
+            return True
+
+        def grow_context(req, tokens):
+            request_id = req.py_request_id
+            gpu_pages[request_id] = gpu_pages.get(request_id, 0) + host_pages.pop(request_id, 0)
+            if sum(gpu_pages.values()) + tokens > 32:
+                return False
+            gpu_pages[request_id] += tokens
+            return True
+
+        mgr = make_kv_cache_manager(
+            tokens_per_block=1,
+            try_allocate_generation_fn=grow_generation,
+            resize_context_fn=grow_context,
+            can_evict=True,
+        )
+
+        def suspend(req):
+            request_id = req.py_request_id
+            moved = min(1 - sum(host_pages.values()), gpu_pages.get(request_id, 0))
+            gpu_pages[request_id] = gpu_pages.get(request_id, 0) - moved
+            host_pages[request_id] = host_pages.get(request_id, 0) + moved
+            mgr.kv_cache_map[request_id].is_active = False
+
+        mgr.suspend_request.side_effect = suspend
+        peft = make_peft_cache_manager(max_device_pages=1)
+        peft.is_task_cached_device.side_effect = lambda task_id: task_id == 10
+        sched = make_scheduler(mgr, max_num_tokens=32, peft_cache_manager=peft)
+        first, second = make_gen_request(0), make_gen_request(1)
+        owner = make_ctx_request(2, 9, prompt_len=25, is_first_context_chunk=False, lora_task_id=10)
+        owner.context_current_position = 16
+        waiter = make_ctx_request(3, 1, lora_task_id=20)
+
+        out = sched.schedule_request([first, second, owner], set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+        assert host_pages[2] == 1
+
+        # Completion frees the first decode; the next grows before context admission.
+        del gpu_pages[0]
+        out = sched.schedule_request([second, owner, waiter], set())
+        assert ids(out.generation_requests) == [1]
+        assert sum(gpu_pages.values()) == 25  # Seven free pages cannot cover the owner's nine.
+        assert out.context_requests == []
+
+        del gpu_pages[1]
+        out = sched.schedule_request([owner, waiter], set())
+        assert ids(out.context_requests) == [2]
+        # The owner releases its adapter only when the request finishes.
+        del gpu_pages[2]
+        assert ids(sched.schedule_request([waiter], set()).context_requests) == [3]
+
+    def test_first_token_peft_pressure_keeps_resident_decode_running(self, monkeypatch):
+        """A blocked transfer waits while its resident adapter owner progresses."""
+        monkeypatch.setenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "1")
+        peft = make_peft_cache_manager(max_device_pages=1)
+        peft.is_task_cached_device.side_effect = lambda task_id: task_id == 10
+        sched = make_scheduler(
+            make_kv_cache_manager(), max_batch_size=1, max_num_tokens=1, peft_cache_manager=peft
+        )
+        resident = make_gen_request(0, lora_task_id=10)
+        resident.py_decoding_iter = 1
+        waiters = [make_disagg_request(i, lora_task_id=20 + i) for i in (1, 2)]
+        for req in waiters:
+            req.is_generation_only_request = True
+            req.py_decoding_iter = 0
+
+        for _ in range(2):
+            out = sched.schedule_request([resident, *waiters], set())
+            assert ids(out.generation_requests) == [0]
+            assert out.fitting_disagg_gen_init_requests == []
+
+        # Completion releases the owner's slot; waiting transfers retain arrival order.
+        out = sched.schedule_request(waiters, set())
+        assert ids(out.fitting_disagg_gen_init_requests) == [1]
+
     @pytest.mark.parametrize("resident_id", [1, 99])
     def test_waiting_generation_keeps_resident_peft_claims(self, resident_id):
         mgr = make_kv_cache_manager(

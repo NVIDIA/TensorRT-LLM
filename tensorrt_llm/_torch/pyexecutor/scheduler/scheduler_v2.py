@@ -1635,7 +1635,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Index of each pending context request in requests_list.
         pending_ctx_index: dict[int, int] = {}
 
-        # Pre-claim PEFT pages for terminal requests, resident live decodes and,
+        # Pre-claim PEFT pages for terminal requests, resident started requests and,
         # with GEN preemption, every live decode, including those omitted from this batch.
         # In the overlap executor these requests are no longer scheduled
         # (state outside schedulable range) but their adapters haven't
@@ -1659,7 +1659,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # Paused and displaced decode requests still hold their adapters.
                     budget.pre_claim_peft(req)
                 elif (
-                    (req.request_id in inflight_request_ids or req.is_generation_in_progress_state)
+                    (req.request_id in inflight_request_ids or self._is_started_request(req))
                     and req.lora_task_id is not None
                     and self.peft_cache_manager.is_task_cached_device(req.lora_task_id)
                 ):
@@ -1770,7 +1770,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
-                    break
+                    req_it += 1
+                    continue
 
                 if disagg_gate is not None and disagg_gate.closed:
                     # The KV-transfer budget of this pass is exhausted: the executor's FCFS admission

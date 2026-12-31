@@ -829,7 +829,8 @@ still recompute-pause a victim when needed. Context-path preemption is unchanged
   and attention DP is disabled. Attention-DP pools use immediate recompute-pause
   to avoid withholding reclaim that would restore the decode batch. In a GPU-only
   pool, do not wait: suspension cannot reclaim GPU pages there.
-  This includes `host_cache_size=0`, GPU-only aggregated Helix, and connectors
+  This includes `host_cache_size=0` with no disk or usable remote tier,
+  GPU-only aggregated Helix, and connectors
   whose page-address registration requires a GPU-only pool. Target and draft
   pools are checked separately; a retired remote-only tier no longer permits
   waiting by default.
