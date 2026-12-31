@@ -38,6 +38,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalParams)
+from tensorrt_llm.inputs.tokenization import _tokenize_text
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
@@ -1469,7 +1470,8 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         if sampling_params.truncate_prompt_tokens is not None:
             kwargs = dict(truncation=True,
                           max_length=sampling_params.truncate_prompt_tokens)
-        text_inputs = self.tokenizer(
+        text_inputs = _tokenize_text(
+            self.tokenizer,
             processed_text,
             return_tensors="pt",
             add_special_tokens=sampling_params.add_special_tokens,

@@ -133,7 +133,13 @@ items of the request. The values are added to the item's hash. `inputs` is
 the request as the hashing wrapper holds it before the processor call: the
 prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
-called for audio. The default adds nothing. Qwen-VL adds the resolved
+called for audio. The audio loader keeps the file's sample rate and channels.
+No request option changes them. When the processor identifies items, the
+loader provides `raw_bytes_hash` for encoded audio. The processor receives
+the samples and rate. When you submit an extracted audio track separately,
+its hash uses the samples and sample rate. See [multimodal cache identification](../features/kvcache.md#multimodal-uuid-support-for-cache-identification).
+
+The default hook adds nothing. Qwen-VL adds the resolved
 `do_rescale` setting. The shared video code includes the sampling options
 and source metadata for each clip. Cosmos3-Edge adds the resize bounds
 that `per_image_kwargs` gives an image slot. Nemotron-H adds the size
@@ -332,6 +338,9 @@ declaration, the loader decodes uniform frames and the processor keeps them.
 | `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
 | `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. NumPy scalars give the clip a private scope that prevents KV block and encoder output reuse, while Python numbers allow sharing. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
 
+With a byte limit (`max_decoded_frame_bytes`), the loader rejects
+selections above 32,768 frames. OpenEngine always sets a byte limit.
+
 The media options are caps: the cap lowers the rule's own `num_frames` and
 `max_frames`, so the rule still places the frames, and a cap never adds
 frames. Some other serving engines treat fps as a target; here a target rate
@@ -355,6 +364,50 @@ context, such as the Video-MME evaluator, passes
 where `clip` is the video's position among the request's videos.
 trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
 and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
+
+### Qwen3-VL video normalization and encoder scheduling
+
+Use `vision_gpu_normalize=True` to transfer eligible RGB pixels as `uint8`.
+The vision encoder rescales and normalizes these pixels on the GPU.
+Qwen3-VL accepts RGB PIL frames and NumPy `uint8` frames in HWC order with a
+compatible processor. It checks the original `mm_processor_kwargs` for
+normalization eligibility before it sends pixels to the encoder.
+
+When the executor uses strict protobuf IPC, the frontend normalizes pixels on
+the CPU. The protocol cannot carry the data types in `VisionNormalization`.
+This also applies to a standalone `MultimodalEncoder` with a strict IPC proxy.
+
+Video sampling options preserve eligibility. Set `do_sample_frames`, `fps`,
+`num_frames`, `min_frames`, `max_frames`, or `video_metadata` directly in
+`mm_processor_kwargs` or in its `videos_kwargs` dictionary. Specify each key
+only once. For example, `{"fps": 4.0, "videos_kwargs": {"max_frames": 32}}`
+limits the sample to 32 frames. Other options, including pixel overrides such
+as `do_rescale` or `image_mean`, select host processing.
+
+This B300 example enables `EAGER` on one GPU. The scheduler advances
+encoder work for active requests before it checks the language model's
+token budget. Pass `**video_kwargs` to `LLM`.
+
+```python
+from tensorrt_llm.llmapi import MultimodalConfig
+
+video_kwargs = {
+    "multimodal_config": MultimodalConfig(
+        vision_gpu_normalize=True,
+        encoder_scheduling_policy="EAGER",
+    ),
+    "encoder_max_num_tokens": 98304,
+}
+```
+
+This single-GPU B300 example budgets 98,304 vision tokens before spatial merging.
+Tune `encoder_max_num_tokens` for your video sizes and available memory.
+Set the language model's `max_num_tokens` separately.
+
+The default encoder cache targets 128 MiB per rank. Requests that repeat
+the same media can reuse cached vision embeddings. If each request uses a
+different video, you can set `encoder_cache_max_bytes=0` in
+`MultimodalConfig` to disable cross-request reuse.
 
 ## Onboarding a Model
 

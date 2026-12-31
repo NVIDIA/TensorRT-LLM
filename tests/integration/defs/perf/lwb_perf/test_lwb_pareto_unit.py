@@ -28,6 +28,7 @@ from .pareto_runner import (
     DEFAULT_PARETO_WORKLOADS,
     MODEL_SPECS,
     _allocate_workload_batch,
+    _build_llm_args_kwargs,
     aggregate_module_breakdown_ms,
     classify_submodule_bucket,
     compute_proxy_metrics,
@@ -261,6 +262,41 @@ def test_allocate_workload_batch_cleanup_on_none_allocation(
         assert draft_kv.freed == [ctx_req]
     assert all("materialize_history" not in call for call in kv_gen_fail.calls)
     assert MODEL_SPECS["dsv41"].default_kv_max_tokens >= 2_500_000
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_key", ["qwen4_35b", "dsv41", "kimi31"])
+def test_pareto_sparse_attention_kwargs(
+    model_key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _SparseAttentionConfig:
+        def __init__(self, *, indexer_k_dtype: str) -> None:
+            self.indexer_k_dtype = indexer_k_dtype
+
+    llmapi = types.ModuleType("tensorrt_llm.llmapi")
+    setattr(llmapi, "DeepSeekSparseAttentionConfig", _SparseAttentionConfig)
+    monkeypatch.setitem(sys.modules, llmapi.__name__, llmapi)
+
+    spec = MODEL_SPECS[model_key]
+    kwargs = _build_llm_args_kwargs(
+        spec,
+        model_path=tmp_path,
+        tp_size=spec.default_tp,
+        ep_size=spec.default_ep,
+        cuda_graph_batch_sizes=[1],
+        kv_max_tokens=spec.default_kv_max_tokens,
+    )
+    if model_key == "qwen4_35b":
+        assert "sparse_attention_config" not in kwargs
+    elif model_key == "dsv41":
+        assert kwargs["sparse_attention_config"] == {
+            "algorithm": "csa2",
+            "enable_heuristic_topk": True,
+        }
+    else:
+        config = kwargs["sparse_attention_config"]
+        assert isinstance(config, _SparseAttentionConfig)
+        assert config.indexer_k_dtype == "fp8"
 
 
 @pytest.mark.cpu_only

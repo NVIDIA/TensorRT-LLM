@@ -2426,6 +2426,11 @@ def serve(
                 from tensorrt_llm.grpc.smg.server import launch_smg_server
 
                 _check_context_only_settings(llm_args, warn=True)
+                if media_options:
+                    logger.warning(
+                        "--media_io_kwargs has no effect with --grpc-protocol smg. "
+                        "This route does not load video or audio and decodes "
+                        "images without options.")
                 launch_smg_server(host=host,
                                   port=port,
                                   llm_args=llm_args,
@@ -2456,6 +2461,8 @@ def serve(
                         served_model_name=served_model_name,
                         report_failure=_report_observed_child_failure,
                         enable_load_metrics=openengine_enable_load_metrics,
+                        media_io_kwargs=multimodal_server_config.
+                        media_io_kwargs,
                         metrics_host=openengine_metrics_host,
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,

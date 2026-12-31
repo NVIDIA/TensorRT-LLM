@@ -35,8 +35,10 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
-from tensorrt_llm.inputs.tokenization import MediaTokenizer
+    MultimodalItemPartition, MultimodalParams, _call_hf_processor,
+    split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import (MediaTokenizer, _token_id_array,
+                                              _tokenize_ids, _tokenize_text)
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
@@ -1524,12 +1526,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # 'video_grid_thw'``. ``_install_processor_output_validation_filter``
         # (called from ``__init__``) installs a process-wide filter that drops
         # those keys before the validator sees them.
-        processed = processor(text=[text],
-                              images=images,
-                              videos=videos,
-                              padding=True,
-                              return_tensors='pt',
-                              **proc_kwargs)
+        processed = _call_hf_processor(
+            processor,
+            dict(text=[text],
+                 images=images,
+                 videos=videos,
+                 padding=True,
+                 return_tensors='pt'), proc_kwargs)
         if videos and "second_per_grid_ts" in processed:
             records = proc_kwargs.get("videos_kwargs",
                                       proc_kwargs)["video_metadata"]
@@ -1795,8 +1798,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                     f"but {len(tensors)} {modality} embeddings were given")
         # The pads are added special tokens, so tokenizing one pad per run and
         # repeating its id gives the ids of the fully expanded text.
-        compact_ids = self.tokenizer("".join(pieces),
-                                     return_tensors="pt").input_ids[0].tolist()
+        compact_ids = _tokenize_ids(self.tokenizer, "".join(pieces))
         pad_ids = {
             self.tokenizer.convert_tokens_to_ids(pad)
             for pad in (self._IMAGE_PAD, self._VIDEO_PAD)
@@ -1835,8 +1837,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         ]
         second_per_grid_ts = (torch.tensor(time_scales, dtype=torch.float32)
                               if time_scales else None)
-        mrope_input_ids = torch.tensor(prompt_token_ids,
-                                       dtype=torch.long).unsqueeze(0)
+        mrope_input_ids = torch.as_tensor(_token_id_array(prompt_token_ids),
+                                          dtype=torch.long).unsqueeze(0)
         multimodal_data = {
             "multimodal_embedding": [item.embedding for item in items],
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
@@ -1878,9 +1880,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 text_prompt, sampling_params, adds_no_special_tokens=True)
             if ids is not None:
                 return ids, None
-            input_ids = self.tokenizer(text_prompt,
-                                       return_tensors="pt").input_ids
-            return input_ids[0].to(torch.int32).tolist(), None
+            return _tokenize_ids(self.tokenizer, text_prompt, int32=True), None
 
         processed_inputs = self._preprocess(text_prompt, mm_data,
                                             mm_processor_kwargs)
@@ -3192,7 +3192,8 @@ class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 raise RuntimeError(
                     f"Multimodal embedding {i} hidden size {hidden_size} must match model hidden size {expected_hidden_size}"
                 )
-        input_ids = self.tokenizer(text_prompt,
+        input_ids = _tokenize_text(self.tokenizer,
+                                   text_prompt,
                                    return_tensors="pt").input_ids[0]
 
         image_token_index = self.config.image_token_id

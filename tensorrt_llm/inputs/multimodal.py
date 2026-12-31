@@ -22,9 +22,13 @@ from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
 
 import numpy as np
 import torch
+import transformers as _hf
 from blake3 import blake3 as default_hasher  # noqa: F401
 
 from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm.inputs.tokenization import MediaTokenizer as _MediaTokenizer
+from tensorrt_llm.inputs.tokenization import (_can_defer_tokenization,
+                                              _token_id_array)
 from tensorrt_llm.logger import logger
 
 from .multimodal_data import MEDIA_MODALITIES
@@ -1708,10 +1712,85 @@ def check_mm_embed_cumsum_if_needed(
     )
 
 
+# These processors separate text and media options and keep the batch axis.
+_VERIFIED_PROCESSORS = {
+    cls: cls.__call__
+    for cls in (_hf.Qwen2VLProcessor, _hf.Qwen2_5_VLProcessor,
+                _hf.Qwen3VLProcessor, _hf.Gemma3Processor, _hf.Gemma4Processor,
+                _hf.LlavaNextProcessor, _hf.PixtralProcessor)
+}
+_MEDIA_KEYS = {
+    "images", "videos", "audio", "do_rescale", "do_normalize", "video_metadata",
+    "do_sample_frames"
+}
+_TEXT_KEYS = {"padding"}
+_MERGE_KWARGS = _hf.ProcessorMixin._merge_kwargs
+_MEDIA_CALL = _MediaTokenizer.__call__
+
+
+def _call_hf_processor(processor: _hf.ProcessorMixin,
+                       inputs: dict,
+                       options: dict | None = None) -> _hf.BatchFeature:
+    """Pack text fields for verified CPU calls. Forward all other calls unchanged.
+
+    Args:
+        processor: The Hugging Face processor.
+        inputs: Model arguments with text and return_tensors="pt".
+            Pixtral supplies the tensor option by default.
+        options: Additional processor options without duplicate keys.
+
+    Returns:
+        The processor features with the original media tensors.
+    """
+    options = options or {}
+    keys = inputs.keys() | options.keys()
+    cls = type(processor)
+    # Pixtral has a shared tensor default. The merger updates common defaults
+    # in place. Flat padding also applies to audio.
+    if (cls not in _VERIFIED_PROCESSORS
+            or cls.__call__ is not _VERIFIED_PROCESSORS[cls]
+            or cls._merge_kwargs is not _MERGE_KWARGS
+            or {"__call__", "_merge_kwargs"}.intersection(vars(processor))
+            or "text" not in inputs or inputs.keys() & options.keys() or
+            not keys <= _MEDIA_KEYS | _TEXT_KEYS | {"text", "return_tensors"}
+            or keys >= {"audio", "padding"}
+            or ("return_tensors" in keys if cls is _hf.PixtralProcessor else
+                inputs.get("return_tensors") != "pt")
+            or torch.get_default_device().type != "cpu"):
+        return processor(**inputs, **options)
+
+    # The processor removes return_tensors before the media cache sees text.
+    # Check its backing tokenizer but keep the adapter on the call path.
+    verified: Any = processor
+    tokenizer = verified.tokenizer
+    if isinstance(tokenizer, _MediaTokenizer):
+        if ("__call__" in vars(tokenizer)
+                or type(tokenizer).__call__ is not _MEDIA_CALL):
+            return processor(**inputs, **options)
+        tokenizer = tokenizer._tokenizer
+    if not _can_defer_tokenization(tokenizer):
+        return processor(**inputs, **options)
+
+    kwargs = {**inputs, **options}
+    if "return_tensors" in kwargs:
+        kwargs["common_kwargs"] = {
+            "return_tensors": kwargs.pop("return_tensors")
+        }
+    text_kwargs = {key: kwargs.pop(key) for key in _TEXT_KEYS & keys}
+    text_kwargs["return_tensors"] = None
+    features = processor(**kwargs, text_kwargs=text_kwargs)
+    skip = getattr(features, "skip_tensor_conversion", None) or ()
+    for key in ("input_ids", "attention_mask", "token_type_ids",
+                "mm_token_type_ids"):
+        if key in features and key not in skip:
+            features[key] = _token_id_array(features[key])
+    return features.convert_to_tensors("pt")
+
+
 def _as_cpu_tensor(
         input_ids: Union[torch.Tensor, List[int], np.ndarray]) -> torch.Tensor:
     """Coerce input_ids to a CPU torch.Tensor without copying when possible."""
-    input_ids_tensor = torch.as_tensor(input_ids)
+    input_ids_tensor = torch.as_tensor(_token_id_array(input_ids))
     if input_ids_tensor.device.type != "cpu":
         raise ValueError("prompt_token_ids must be CPU-resident when computing "
                          f"multimodal metadata, got {input_ids_tensor.device}.")

@@ -5,8 +5,21 @@ import copy
 import dataclasses
 import math
 import re
+import weakref
+from collections import OrderedDict
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    overload,
+)
 from typing import Mapping as TypingMapping
 
 import numpy as np
@@ -44,8 +57,11 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    _call_hf_processor,
     _compute_mm_masks,
 )
+from ...inputs.tokenization import _tokenize_text
+from ...inputs.video import video_processor_options
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -424,9 +440,15 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processor_kwargs["input_ids"] = [input_ids]
         else:
             processor_kwargs["text"] = [text]
+        host_kwargs = processor_kwargs
         if normalization:
+            # HF ignores top-level pixel options when videos_kwargs is present. Only the
+            # resolved frame plan and implicit rescaling remain in that scope here.
+            processor_kwargs = processor_kwargs.copy()
+            if videos and "videos_kwargs" in processor_kwargs:
+                processor_kwargs.update(processor_kwargs.pop("videos_kwargs"))
             processor_kwargs.update(do_rescale=False, do_normalize=False)
-        processed = processor(**processor_kwargs)
+        processed = _call_hf_processor(processor, processor_kwargs)
         if normalization:
             if any(
                 modality in normalization and processed[pixel_key].dtype != torch.uint8
@@ -437,16 +459,14 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             ):
                 # The processor returned non-uint8 pixels even with rescale and normalize off, so
                 # the device lookup table cannot be applied. Rerun it with the host settings.
-                processor_kwargs["do_rescale"] = proc_kwargs["do_rescale"]
-                processor_kwargs.pop("do_normalize")
-                return self.processor(**processor_kwargs)
+                return _call_hf_processor(processor, host_kwargs)
             processed["vision_normalization"] = normalization
         return processed
 
     def _get_vision_normalization(
         self, mm_data: dict[str, Any], mm_processor_kwargs: dict[str, Any]
     ) -> dict[str, VisionNormalization]:
-        if not self._vision_gpu_normalize or mm_processor_kwargs:
+        if not self._vision_gpu_normalize or video_processor_options(mm_processor_kwargs):
             return {}
 
         normalization = {}
@@ -597,7 +617,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             )
             return layout.prompt_token_ids, params
 
-        input_ids = self.tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+        input_ids = _tokenize_text(self.tokenizer, text_prompt, return_tensors="pt").input_ids[0]
 
         return _expand_prompt_token_ids_for_mm_handoff(
             input_ids,
@@ -886,6 +906,103 @@ def _triton_pos_embed_interpolate(
     return output
 
 
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
+class _BoundedRotaryPosEmbCache:
+    """Instance-scoped, stream-keyed, byte-bounded LRU cache for ``_rotary_pos_emb_thw``.
+
+    Stored per ``Qwen3VisionModel`` instance via a weakref-backed descriptor so
+    cached tensors do not keep the vision tower alive while preserving
+    ``cache_clear()`` and ``cache_info()``. Keying by the producing CUDA stream
+    prevents cross-stream read-before-write races and eviction hazards when
+    encoder side-stream prefetch runs concurrently with the execution stream.
+    """
+
+    def __init__(
+        self, owner: "Qwen3VisionModel", *, maxsize: int = 1024, max_bytes: int = 64 << 20
+    ) -> None:
+        self._owner = weakref.ref(owner)
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[
+            Tuple[int, int, int, Optional[int]], Tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    @staticmethod
+    def _pair_bytes(pair: Tuple[torch.Tensor, torch.Tensor]) -> int:
+        return pair[0].numel() * pair[0].element_size() + pair[1].numel() * pair[1].element_size()
+
+    def __call__(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        owner = self._owner()
+        if owner is None:
+            raise RuntimeError("Qwen3VisionModel has been garbage-collected")
+        device = owner.device
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        key = (int(t), int(h), int(w), stream)
+        cached = self._entries.get(key)
+        if cached is not None:
+            self._hits += 1
+            self._entries.move_to_end(key)
+            return cached
+        self._misses += 1
+        result = owner._compute_rotary_pos_emb_thw(key[0], key[1], key[2])
+        entry_bytes = self._pair_bytes(result)
+        if entry_bytes <= self._max_bytes:
+            while self._entries and (
+                len(self._entries) >= self._maxsize
+                or self._total_bytes + entry_bytes > self._max_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= self._pair_bytes(evicted)
+            self._entries[key] = result
+            self._total_bytes += entry_bytes
+        return result
+
+    def cache_clear(self) -> None:
+        self._entries.clear()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
+
+
+class _RotaryPosEmbCacheDescriptor:
+    """Descriptor exposing a per-instance :class:`_BoundedRotaryPosEmbCache`."""
+
+    def __init__(self, *, maxsize: int = 1024, max_bytes: int = 64 << 20) -> None:
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> "_RotaryPosEmbCacheDescriptor": ...
+
+    @overload
+    def __get__(self, instance: "Qwen3VisionModel", owner: type) -> "_BoundedRotaryPosEmbCache": ...
+
+    def __get__(
+        self, instance: Optional["Qwen3VisionModel"], owner: type
+    ) -> "_RotaryPosEmbCacheDescriptor | _BoundedRotaryPosEmbCache":
+        if instance is None:
+            return self
+        cache = instance.__dict__.get("_rotary_pos_emb_thw_cache")
+        if cache is None:
+            cache = _BoundedRotaryPosEmbCache(
+                instance, maxsize=self._maxsize, max_bytes=self._max_bytes
+            )
+            instance.__dict__["_rotary_pos_emb_thw_cache"] = cache
+        return cache
+
+
 class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
     encoder_cuda_graph_modality = "vision"
 
@@ -1061,37 +1178,27 @@ class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
 
         return torch.from_numpy(np.stack([hpos_ids, wpos_ids], axis=-1))
 
-    @lru_cache(maxsize=1024)  # noqa: B019
-    def _rotary_pos_emb_thw(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Per-(t, h, w) rotary (cos, sin) pair, cached as device tensors.
+    _rotary_pos_emb_thw = _RotaryPosEmbCacheDescriptor(maxsize=1024, max_bytes=64 << 20)
+
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        super().clear_blocks_cuda_graph(release_nccl_window_owners=release_nccl_window_owners)
+        cache = self.__dict__.get("_rotary_pos_emb_thw_cache")
+        if cache is not None:
+            cache.cache_clear()
+
+    def _compute_rotary_pos_emb_thw(
+        self, t: int, h: int, w: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute one per-(t, h, w) rotary (cos, sin) pair on device.
 
         Gathers from `self.rotary_pos_emb.rotary_cos_sin` (sized to the
         text config's `max_position_embeddings`) -- so no `.cos()` /
-        `.sin()` kernels fire in forward. pos_ids are built CPU-side via
-        `rot_pos_ids` (also lru_cached), the H->D copy happens here on
-        the first miss, and subsequent calls return the cached on-device
-        cos/sin tuple. `rot_pos_emb` over a multi-image grid becomes a
-        list lookup + per-half `torch.cat` -- no transfer, no elementwise
-        trig.
-
-        GPU memory cost (measured on H200, head_dim=72 -> freq_dim=18,
-        cos and sin each cached as (t*h*w, 36) after gather+flatten;
-        per-token = 2 * 36 floats * 4 bytes = 288 B, fp32):
-
-          ============================  =======  =========
-          tile (t, h, w)                tokens   per entry
-          ============================  =======  =========
-          (1, 16, 16)  -- 224**2          256       72 KB
-          (1, 32, 32)  -- 448**2         1024      288 KB
-          (1, 48, 48)  -- 672**2         2304      648 KB
-          (1, 64, 64)  -- 1024**2        4096     1.13 MB
-          (8, 32, 32)  -- 8-frame 448    8192     2.25 MB
-          ============================  =======  =========
-
-        Typical production VLM serving has 10-30 unique tile shapes, so
-        the cache settles around 4-10 MB. `maxsize=1024` is a safety
-        cap; reaching it would require >1024 distinct (t, h, w) and
-        even then LRU evicts.
+        `.sin()` kernels fire in forward. `pos_ids` are built CPU-side via
+        `rot_pos_ids` (also lru_cached), and `_rotary_pos_emb_thw` caches
+        the returned device tensors per instance and producing stream under
+        entry-count and 64 MiB byte caps. `rot_pos_emb` over a multi-image
+        grid becomes a list lookup + per-half `torch.cat` -- no transfer,
+        no elementwise trig.
         """
         pos_ids = self.rot_pos_ids(h, w, self.spatial_merge_size)
         if t > 1:
