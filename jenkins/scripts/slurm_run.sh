@@ -115,7 +115,8 @@ echo "Full Command: $pytestCommand"
 # single-node srun environment.
 # TODO: check if we can take advantage of --export=None arg when execute srun instead
 # of unset them in the script
-if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
+_slurm_num_nodes="${SLURM_JOB_NUM_NODES:-1}"
+if [ "$_slurm_num_nodes" -eq 1 ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "BENCHMARK" ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ]; then
     for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
@@ -131,6 +132,11 @@ if [[ -n "${SANITY_MODE:-}" ]]; then
     export PRTE_ALLOW_RUN_AS_ROOT=1
     export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
     export PMIX_HOSTNAME=mpi-node0
+    if [ "$_slurm_num_nodes" -eq 1 ]; then
+        # Pin single-node OpenMPI TCP transports to loopback on multi-NIC hosts.
+        export OMPI_MCA_btl_tcp_if_include=lo
+        export OMPI_MCA_oob_tcp_if_include=lo
+    fi
 fi
 
 # The install lock in slurm_install.sh lives under $resourcePathNode (/opt/trtllm-fat), so it

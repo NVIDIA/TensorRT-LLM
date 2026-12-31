@@ -119,6 +119,14 @@ _configure_git_auth() {
     set -x
 }
 
+_apt_install() {
+    # Keep host-injected conffiles (such as read-only /etc/ssh/ssh_config) non-interactively.
+    retry_command apt-get install -y \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold \
+        "$@"
+}
+
 _configure_ubuntu_apt_mirror() {
     if [ ! -f /etc/os-release ]; then
         return 0
@@ -132,7 +140,7 @@ _configure_ubuntu_apt_mirror() {
     arch=$(uname -m)
     if [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then
         retry_command apt-get update
-        retry_command apt-get install -y ca-certificates
+        _apt_install ca-certificates
     fi
     if [ "$arch" = "x86_64" ]; then
         repo_url="https://artifactory.nvidia.com/artifactory/ubuntu-remote"
@@ -183,7 +191,7 @@ _install_cuda_compat_if_needed() {
     fi
 
     echo "Host driver CUDA ${driver_cuda} is older than ${toolkit_pkg}; installing ${compat_pkg}"
-    retry_command apt-get install -y "$compat_pkg"
+    _apt_install "$compat_pkg"
 
     local compat_base="${CUDA_COMPAT_BASE_DIR:-/usr/local}"
     local compat_dir="" candidate
@@ -237,7 +245,7 @@ _install_sanity_environment() {
         retry_command apt-get update
     fi
     # Word-splitting is intentional: apt_pkgs is a space-separated package list.
-    retry_command apt-get install -y $apt_pkgs
+    _apt_install $apt_pkgs
     git config --global --add safe.directory "*"
     _configure_git_auth
     if [[ "${SANITY_MODE}" == "package" ]]; then
@@ -250,7 +258,7 @@ _install_sanity_environment() {
             dpkg -i "$cuda_deb"
             rm -f "$cuda_deb"
             retry_command apt-get update
-            retry_command apt-get install -y "${SANITY_CUDA_TOOLKIT_PKG:?SANITY_CUDA_TOOLKIT_PKG is required}"
+            _apt_install "${SANITY_CUDA_TOOLKIT_PKG:?SANITY_CUDA_TOOLKIT_PKG is required}"
             _install_cuda_compat_if_needed "${SANITY_CUDA_TOOLKIT_PKG}"
             if [ -d /usr/local/cuda/bin ]; then
                 export PATH="/usr/local/cuda/bin:$PATH"
@@ -281,6 +289,9 @@ _install_sanity_environment() {
             export PRTE_ALLOW_RUN_AS_ROOT=1
             export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
             export PMIX_HOSTNAME=mpi-node0
+            # Pin single-node OpenMPI TCP transports to loopback on multi-NIC hosts.
+            export OMPI_MCA_btl_tcp_if_include=lo
+            export OMPI_MCA_oob_tcp_if_include=lo
             cd "$1/tests/unittest"
             python3 check_pip_install.py --wheel_path "$2"
         ' _ "$llmSrcNode" "$sanityWheelFile"
@@ -357,7 +368,7 @@ slurm_install_setup() {
                 export DEBIAN_FRONTEND=noninteractive
                 _configure_ubuntu_apt_mirror
                 retry_command apt-get update
-                retry_command apt-get install -y curl ca-certificates
+                _apt_install curl ca-certificates
                 _sanity_apt_ready=1
             fi
             # Download the artifact idempotently with retry: each attempt writes to the tmp path, and
@@ -377,7 +388,7 @@ slurm_install_setup() {
             else
                 which python3
                 python3 --version
-                retry_command apt-get install -y libffi-dev
+                _apt_install libffi-dev
                 if [[ "${pytestCommand:-}" == *--run-ray* ]]; then
                     retry_command --timeout 2700 pip3 install --retries 10 "ray[default]==2.55.1"
                 fi

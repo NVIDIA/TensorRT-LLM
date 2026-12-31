@@ -2030,7 +2030,9 @@ def test_slurm_install_cuda_compat_activation(
         assert not conf_file.exists()
         assert not ldconfig_log.exists()
     elif expect_rc == 0:
-        assert apt_log.read_text(encoding="utf-8").splitlines() == ["install -y cuda-compat-13-5"]
+        assert apt_log.read_text(encoding="utf-8").splitlines() == [
+            "install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold cuda-compat-13-5"
+        ]
         assert conf_file.read_text(encoding="utf-8").strip() == str(compat_dir)
         assert "" in ldconfig_log.read_text(encoding="utf-8").splitlines()
     else:
