@@ -17,7 +17,6 @@ import glob
 import json
 import multiprocessing
 import os
-import pickle
 import re
 import threading
 import time
@@ -27,6 +26,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pickle import UnpicklingError  # nosec B403
 from typing import Any, Callable, List
 
 import safetensors
@@ -1400,7 +1400,7 @@ class HfWeightLoader(BaseWeightLoader):
                               weights_only=True,
                               map_location='cpu',
                               mmap=False)
-        except (pickle.UnpicklingError, RuntimeError) as error:
+        except (UnpicklingError, RuntimeError) as error:
             if zipfile.is_zipfile(file):
                 raise
             raise ModelLoadError(
