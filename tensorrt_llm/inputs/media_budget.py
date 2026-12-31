@@ -117,16 +117,21 @@ class _DecodedMediaBudget:
 
     def charge_attachment(self, size: int, limit: int) -> int:
         with self._condition:
-            total = self._attachments + size
-            if self._cancelled:
-                raise ValueError("decoded media loading was cancelled")
-            if total <= limit:
+            while True:
+                if self._cancelled:
+                    raise ValueError("decoded media loading was cancelled")
+                total = self._attachments + size
+                if total > limit:
+                    return total
                 retained = self._retained + self._reserved_retained + size
-                if retained > self._limit:
+                if retained > self._limit or self._retained + size > self._peak_limit:
                     raise self._limit_error(retained)
-                self._attachments = total
-                self._used += size
-                self._retained += size
+                if self._used + size <= self._peak_limit:
+                    break
+                self._condition.wait()
+            self._attachments = total
+            self._used += size
+            self._retained += size
             return total
 
     def reserve(self, peak_bytes: int, retained_bytes: int) -> _DecodedMediaReservation:

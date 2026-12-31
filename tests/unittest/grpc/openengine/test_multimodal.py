@@ -1050,6 +1050,19 @@ def test_video_cancellation_stops_between_frame_operations(cancel_during, monkey
     assert (budget._used, budget._retained, budget._reserved_retained) == (0, 0, 0)
 
 
+def test_attachment_waits_for_image_peak(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = media_budget._DecodedMediaBudget(262144, peak_limit=524288)
+    image = budget.reserve(524288, 196608)
+
+    def settle_image() -> None:
+        assert budget._used == budget.peak_limit
+        image.commit(196608)
+
+    monkeypatch.setattr(budget._condition, "wait", settle_image)
+    assert budget.charge_attachment(65536, 65536) == 65536
+    assert budget._used == budget._retained == 262144
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_video_peak_reservation_waits_for_settlement_or_cancellation(cancel, monkeypatch):
     budget = media_budget._DecodedMediaBudget(20, peak_limit=20)
