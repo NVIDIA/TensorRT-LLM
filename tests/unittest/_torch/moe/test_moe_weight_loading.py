@@ -766,8 +766,10 @@ class _B12xRefitCase:
                     )
         return weights
 
-    def layer(self, seed: int) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
-        """Do a full load of the checkpoint for ``seed`` into a new layer."""
+    def layer(
+        self, weights: dict[str, torch.Tensor]
+    ) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
+        """Do a full load of ``weights`` into a new layer."""
         w4a16 = self.quant_algo == QuantAlgo.W4A16_NVFP4
         leaf_cls = FlashinferCutedslW4a16Nvfp4Impl if w4a16 else FlashinferCutedslNvfp4Impl
         layer = leaf_cls(
@@ -782,7 +784,7 @@ class _B12xRefitCase:
                 use_cuda_graph=True,
             ),
         ).cuda()
-        layer.load_weights([self.checkpoint(seed)])
+        layer.load_weights([dict(weights)])
         layer.post_load_weights()
         return layer
 
@@ -820,12 +822,15 @@ class _B12xRefitCase:
 )
 @torch.inference_mode()
 def test_b12x_refit_updates_captured_graph(quant_algo: QuantAlgo, intermediate: int) -> None:
-    """A graph that was captured before a refit gives the output of a new load."""
+    """A graph that was captured before the refits gives the output of a new load.
+
+    Two full refits use different weights. The last refit sends only the FC2
+    weight and block scales of one expert.
+    """
     case = _B12xRefitCase(quant_algo, intermediate)
     ctx = case.run_context()
-    expected = case.layer(seed=1).run_moe(ctx).clone()
-
-    layer = case.layer(seed=0)
+    weights = case.checkpoint(seed=0)
+    layer = case.layer(weights)
     old_output = layer.run_moe(ctx).clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -835,16 +840,20 @@ def test_b12x_refit_updates_captured_graph(quant_algo: QuantAlgo, intermediate: 
         assert wrapper._weight_views.legacy_materialized
         assert wrapper._weight_views._padded_w13_sf_storage is not None
 
-    # A leaked cache eviction hook is a weak reference to a live tensor.
+    other = case.checkpoint(seed=3)
+    one_expert = {key: other[key] for key in ("0.w2.weight", "0.w2.weight_scale")}
     hooks = []
-    for _ in range(2):
-        refit_moe_in_buckets(layer, [case.checkpoint(seed=1)])
-        hooks.append({name: weakref.getweakrefcount(t) for name, t in live.items()})
-        graph_output.zero_()
+    for update in (case.checkpoint(seed=1), case.checkpoint(seed=2), one_expert):
+        weights = {**weights, **update}
+        expected = case.layer(weights).run_moe(ctx).clone()
+        assert torch.isfinite(expected).all() and not torch.equal(old_output, expected)
+
+        refit_moe_in_buckets(layer, [update])
         graph.replay()
         assert torch.equal(graph_output, expected)
-    assert hooks[0] == hooks[1]
-
-    assert layer.b12x_wrapper is wrapper and layer._b12x_weights is live
-    assert torch.isfinite(expected).all() and not torch.equal(old_output, expected)
-    assert torch.equal(layer.run_moe(ctx), expected)
+        assert torch.equal(layer.run_moe(ctx), expected)
+        assert layer.b12x_wrapper is wrapper and layer._b12x_weights is live
+        old_output = expected
+        # A leaked cache eviction hook is a weak reference to a live tensor.
+        hooks.append({name: weakref.getweakrefcount(t) for name, t in live.items()})
+    assert hooks[0] == hooks[1] == hooks[2]
