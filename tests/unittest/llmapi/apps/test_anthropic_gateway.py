@@ -29,8 +29,11 @@ import collections
 import importlib.util
 import json
 import time
+from http.client import HTTPResponse
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -166,6 +169,55 @@ def test_batch_results_ndjson_is_relayed_without_an_injected_event():
     assert status == "200"
     assert relayed == response
     assert gateway.SSE_ROTATED not in relayed
+
+
+def _response_body(wire: bytes) -> bytes:
+    response = HTTPResponse(Mock(makefile=lambda *_: BytesIO(wire)))
+    response.begin()
+    return response.read()
+
+
+@pytest.mark.parametrize("framing", ["chunked", "sized", "close"])
+def test_relay_discards_incomplete_sse_event_before_rotation_error(framing: str) -> None:
+    complete = b'event: ping\ndata: {"type":"ping"}\n\n'
+    partial = b'event: content_block_delta\ndata: {"type":"con'
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+    if framing == "chunked":
+        head += b"Transfer-Encoding: chunked\r\n\r\n"
+        first = gateway.chunk_frame(complete)
+        last = b"%x\r\n" % (len(partial) + 10) + partial
+    else:
+        if framing == "sized":
+            head += b"Content-Length: %d\r\n" % (len(complete) + len(partial) + 10)
+        head += b"\r\n"
+        first, last = complete, partial
+
+    status, wire = relay_response(head, first + last[:8], last[8:])
+
+    assert status == "200!"
+    assert _response_body(wire) == complete + gateway.SSE_ROTATED
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n", b"\r"])
+def test_relay_emits_complete_sse_events_before_eof(eol: bytes) -> None:
+    payload = eol.join([b"event: message_stop", b'data: {"type":"message_stop"}', b"", b""])
+    writer = RecordingWriter()
+    tracker = gateway.SseTracker()
+
+    head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    heartbeat = b": keep-alive" + eol
+    end = b"0\r\n\r\n"
+
+    async def relay_one_byte_at_a_time() -> None:
+        await gateway.emit_sse_payload(writer, tracker, heartbeat)
+        assert _response_body(head + writer.data + end) == heartbeat
+        for value in payload:
+            await gateway.emit_sse_payload(writer, tracker, bytes([value]))
+
+    asyncio.run(relay_one_byte_at_a_time())
+
+    assert tracker.terminal
+    assert _response_body(head + writer.data + end) == heartbeat + payload
 
 
 @pytest.mark.parametrize("path", ANTHROPIC_PATHS)
