@@ -6,7 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Switch worker profiles during disaggregated serving
 
 A profile names a configuration that one worker can activate without reloading the model.
-A worker includes all the ranks behind one HTTP endpoint.
+A worker includes all the ranks behind one HTTP or OpenEngine endpoint.
+For external routing, see [Control one OpenEngine worker](#control-one-openengine-worker).
 The coordinator can switch that worker's attention layout, change its scheduler batch limit or move it between the context and generation pools.
 
 For example, start with one context worker and two generation workers.
@@ -15,7 +16,7 @@ The other generation worker can continue to serve requests during the switch.
 
 ## Requirements
 
-- Use the [native disaggregated server](disagg-serving.md) with static worker addresses and one HTTP frontend per worker.
+- Use one frontend per worker. For [native disaggregated serving](disagg-serving.md), use static worker addresses and the HTTP coordinator.
 - Use DeepSeek-V4.1 with two ranks, a complete decoder and a KV cache transceiver.
 - Keep the model, tokenizer, physical ranks, expert placement, token budget, KV configuration and CUDA graph settings identical across profiles.
 - Use the KV cache V2 scheduler to change `max_batch_size`. The initial limit sets the upper bound.
@@ -87,6 +88,69 @@ Allow memory for the extra graphs and packed output projection shards.
 The runners share the KV allocation, Engram tables and resident expert weights.
 The current TEP2 path presents the same token rows to the expert dispatcher on both ranks, which can increase MoE work.
 A switch drains the worker and refreshes KV peer metadata. It does not migrate active requests.
+
+## Control one OpenEngine worker
+
+Use the generation profile pair above with one local OpenEngine executor.
+Set `TRTLLM_RUNTIME_CONTROL_API_KEY` on the worker and control client.
+Keep the listener on a trusted network. The signature authenticates requests, but the listener uses plaintext gRPC.
+Leave `--openengine-enable-load-metrics` and KV events disabled for DEP2/TEP2.
+
+```bash
+trtllm-serve serve "$MODEL" --grpc --grpc-protocol openengine --host 127.0.0.1 \
+  --port 18112 --server_role GENERATION --num_serve_frontends 1 --config gen.yaml
+```
+
+The TRT-LLM extension `trtllm.openengine.v1.WorkerProfileControl` shares the OpenEngine port.
+Only workers with configured profiles register it.
+Check `GetServerInfo().extra["trtllm_worker_profile_control"]` to discover support.
+Sign each call with `POST`, the full RPC path and the deterministic protobuf bytes before gRPC framing.
+
+Withdraw the worker from routing before you run this example.
+The server drains admitted streams and waits for the executor to verify all rank receipts.
+
+```python
+import os
+from uuid import uuid4
+
+import grpc
+
+from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2 as pb
+from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2_grpc
+from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
+
+key = os.environ["TRTLLM_RUNTIME_CONTROL_API_KEY"]
+
+def call(stub, method, request):
+    path = f"/trtllm.openengine.v1.WorkerProfileControl/{method}"
+    headers = build_runtime_control_auth_headers(
+        key, "POST", path, request.SerializeToString(deterministic=True)
+    )
+    return getattr(stub, method)(request, metadata=tuple(headers.items()), timeout=90)
+
+with grpc.insecure_channel("127.0.0.1:18112") as channel:
+    stub = worker_profile_pb2_grpc.WorkerProfileControlStub(channel)
+    before = call(stub, "GetWorkerProfile", pb.GetWorkerProfileRequest())
+    command = pb.SwitchWorkerProfileRequest(
+        worker_id=before.worker_id,
+        expected_epoch=before.profile_epoch,
+        operation_id=uuid4().hex,
+        target_profile="gen-tep2",
+    )
+    result = call(stub, "SwitchWorkerProfile", command)
+    print(result.worker, result.receipts)
+    current = call(stub, "GetWorkerProfile", pb.GetWorkerProfileRequest())
+    assert current == result.worker and current.state == "ACTIVE"
+    assignment = f"{current.worker_id}/{current.profile_epoch}"
+```
+
+Send `("x-trtllm-worker-profile", assignment)` in the gRPC metadata of every `Generate` call to this worker.
+Use the matching disaggregated phase. Target only ranks below `current.data_parallel_size`.
+After a lost reply, retry the same command with a fresh signature. A retry returns the original operation result.
+A switch to the active profile preserves the epoch and returns no receipts.
+Keep the worker offline if the outcome is uncertain or the state is `FAILED`.
+Refresh the worker identity, epoch, role, DP ranks and load before restoring routes.
+Dynamo sidecar routing needs separate integration to perform these steps.
 
 ## Start the workers and coordinator
 

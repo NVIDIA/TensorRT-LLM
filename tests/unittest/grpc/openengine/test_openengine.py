@@ -171,7 +171,10 @@ def test_stop_drains_both_media_pools_even_if_shutdown_fails(
             drain_started.set()
             await allow_drain.wait()
 
-        server._inference = SimpleNamespace(drain_encoder_cleanup=drain_encoder_cleanup)
+        profiles = SimpleNamespace(wait_for_switch=AsyncMock())
+        server._inference = SimpleNamespace(
+            drain_encoder_cleanup=drain_encoder_cleanup, worker_profiles=profiles
+        )
         server._metrics = SimpleNamespace(
             stop=AsyncMock(side_effect=RuntimeError("metrics failed") if fail_metrics else None)
         )
@@ -227,6 +230,7 @@ def test_stop_drains_both_media_pools_even_if_shutdown_fails(
             if media_session is not None:
                 await media_session.close()
         assert server._stopping
+        profiles.wait_for_switch.assert_awaited_once()
         server._metrics.stop.assert_awaited_once()
         server._health.enter_graceful_shutdown.assert_awaited_once()
         for pool in pools:

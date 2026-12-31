@@ -256,6 +256,9 @@ worker's address and request id, which only a `KvSessionRef` carries.
 arrives leaves its KV blocks held on the context worker until that process
 exits.
 
+A local worker with named profiles also exposes the signed TRT-LLM `WorkerProfileControl` extension.
+See [Control one OpenEngine worker](../../../docs/source/features/worker-profiles.md#control-one-openengine-worker) for startup, RPCs, request metadata and routing responsibilities.
+
 OpenEngine and SMG are independent protocol integrations. This integration does not make a replacement or convergence decision between them.
 
 ## KV event discovery and routing load

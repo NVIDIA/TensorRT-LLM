@@ -790,6 +790,32 @@ def _refuse_dense_dwdp_on_generation_servers(
                 "settings.")
 
 
+def _prepare_worker_profiles(worker_profiles: WorkerProfiles,
+                             server_role: ServerRole, llm_args: dict,
+                             runtime_control_api_key: Optional[str]):
+    """Prepare the resident layouts before creating either serving frontend."""
+    from tensorrt_llm.executor.zmq_wire.transport import get_zmq_wire_mode
+    if get_zmq_wire_mode() == "strict":
+        raise ValueError(
+            "Worker assignments require the native request envelope")
+    runtime_control_api_key = runtime_control_api_key or envs.TRTLLM_RUNTIME_CONTROL_API_KEY
+    if not runtime_control_api_key:
+        raise ValueError(
+            "Worker profiles require TRTLLM_RUNTIME_CONTROL_API_KEY")
+    prepared_profiles = _resolve_worker_profiles(worker_profiles, server_role,
+                                                 llm_args)
+    if any(not profile.enable_attention_dp for profile in prepared_profiles):
+        # Always load the full-head weights. If the initial profile is TP,
+        # select its prepared runner before the frontend opens admission.
+        llm_args["enable_attention_dp"] = True
+        llm_args["env_overrides"] = {
+            **(llm_args.get("env_overrides") or {}),
+            ATTENTION_LAYOUT_START:
+            "DEP2" if prepared_profiles[0].enable_attention_dp else "TEP2",
+        }
+    return prepared_profiles, runtime_control_api_key
+
+
 def _set_rank_info_auth_key(llm_args: dict,
                             key: bytes | None,
                             *,
@@ -887,26 +913,8 @@ def launch_server(
             raise ValueError(
                 "Profiles require a single frontend with static worker discovery"
             )
-        from tensorrt_llm.executor.zmq_wire.transport import get_zmq_wire_mode
-        if get_zmq_wire_mode() == "strict":
-            raise ValueError(
-                "Worker assignments require the native request envelope")
-        runtime_control_api_key = runtime_control_api_key or envs.TRTLLM_RUNTIME_CONTROL_API_KEY
-        if not runtime_control_api_key:
-            raise ValueError(
-                "Worker profiles require TRTLLM_RUNTIME_CONTROL_API_KEY")
-        prepared_profiles = _resolve_worker_profiles(worker_profiles,
-                                                     server_role, llm_args)
-        if any(not profile.enable_attention_dp
-               for profile in prepared_profiles):
-            # Always load the full-head weights. If the initial profile is TP,
-            # select its prepared runner before the frontend opens admission.
-            llm_args["enable_attention_dp"] = True
-            llm_args["env_overrides"] = {
-                **(llm_args.get("env_overrides") or {}),
-                ATTENTION_LAYOUT_START:
-                "DEP2" if prepared_profiles[0].enable_attention_dp else "TEP2",
-            }
+        prepared_profiles, runtime_control_api_key = _prepare_worker_profiles(
+            worker_profiles, server_role, llm_args, runtime_control_api_key)
 
     # Publish an explicit serving role before constructing/spawning the model.
     # Remote-tail context workers use it to omit generation-only weights.
@@ -2231,8 +2239,10 @@ def serve(
         llm_args_extra_dict = dict(raw_llm_args_extra_dict)
         worker_profiles = pop_worker_profiles(llm_args_extra_dict,
                                               extra_llm_api_options)
-        if worker_profiles is not None and grpc:
-            raise ConfigInputError("Worker profiles require HTTP serving")
+        if worker_profiles is not None and grpc and (
+                grpc_protocol != "openengine" or engine_endpoint is not None):
+            raise ConfigInputError(
+                "gRPC worker profiles require a local OpenEngine executor")
         extra_allow_request_chat_template = _pop_bool_config_option(
             llm_args_extra_dict, "allow_request_chat_template")
         allow_request_chat_template = (allow_request_chat_template
@@ -2503,6 +2513,20 @@ def serve(
                     "ServerRole.VISUAL_GEN is served by VisualGenServer; omit "
                     "--server_role VISUAL_GEN when serving an LLM or launch a "
                     "VisualGen model.")
+        prepared_profiles = None
+        profile_key = None
+        if grpc and worker_profiles is not None:
+            if llm_args.get("num_serve_frontends", 1) != 1:
+                raise ConfigInputError(
+                    "Worker profiles require a single OpenEngine frontend")
+            prepared_profiles, profile_key = _prepare_worker_profiles(
+                worker_profiles, server_role, llm_args, runtime_control_api_key)
+            if any(not p.enable_attention_dp for p in prepared_profiles) and (
+                    openengine_enable_load_metrics
+                    or _kv_events_enabled(llm_args.get("kv_cache_config"))):
+                raise ConfigInputError(
+                    "DEP2/TEP2 switching requires KV events and OpenEngine KV load reporting to be disabled"
+                )
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
         if grpc:
@@ -2515,8 +2539,9 @@ def serve(
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
             # Check for unsupported arguments that are silently ignored in gRPC mode
-            allow_remote_openengine_role = (engine_endpoint is not None
-                                            and grpc_protocol == "openengine")
+            allow_openengine_role = (grpc_protocol == "openengine"
+                                     and (engine_endpoint is not None
+                                          or prepared_profiles is not None))
             unsupported_args = {
                 "tool_parser":
                 tool_parser,
@@ -2532,7 +2557,7 @@ def serve(
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
-                None if allow_remote_openengine_role else server_role,
+                None if allow_openengine_role else server_role,
                 "disagg_cluster_config":
                 disagg_cluster_config,
             }
@@ -2542,7 +2567,7 @@ def serve(
                         f"Argument '{name}' is not supported when running in gRPC mode. "
                         f"The gRPC server is designed for use with external routers that handle "
                         f"these features (e.g., tool parsing, chat templates).")
-            if allow_remote_openengine_role and server_role is not None:
+            if allow_openengine_role and server_role is not None:
                 role = server_role.name.lower()
                 os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
                 llm_args = {
@@ -2553,9 +2578,12 @@ def serve(
                         role,
                     },
                 }
-            if internal_disagg_auth_key is not None:
+            if internal_disagg_auth_key is not None or prepared_profiles is not None:
                 _set_rank_info_auth_key(
-                    llm_args, internal_disagg_auth_key.encode("utf-8"))
+                    llm_args,
+                    internal_disagg_auth_key.encode("utf-8")
+                    if internal_disagg_auth_key is not None else None,
+                    worker_profiles=prepared_profiles is not None)
             if grpc_protocol == "smg":
                 if find_spec("smg_grpc_proto") is None:
                     raise ConfigInputError(
@@ -2606,7 +2634,9 @@ def serve(
                         metrics_host=openengine_metrics_host,
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
-                        subagent_affinity_auth_key=internal_disagg_auth_key)
+                        subagent_affinity_auth_key=internal_disagg_auth_key,
+                        worker_profiles=prepared_profiles,
+                        runtime_control_api_key=profile_key)
         else:
             if engine_endpoint is not None:
                 try:

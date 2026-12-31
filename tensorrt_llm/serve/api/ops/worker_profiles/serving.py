@@ -25,7 +25,7 @@ def _remember(operations, key, command, task):
 
 
 class WorkerProfileServing:
-    """All state transitions and HTTP admission run on the serving event loop."""
+    """All state transitions and request admission run on the serving event loop."""
 
     def __init__(self, profiles: list[ExecutionProfile], activate, timeout=30.0, publish=None):
         self.worker_id = uuid4().hex
@@ -40,6 +40,38 @@ class WorkerProfileServing:
         self._idle = asyncio.Event()
         self._idle.set()
         self._inflight = 0
+
+    @classmethod
+    def for_llm(cls, llm, profiles, publish=None):
+        def activate(target, epoch, timeout):
+            (receipts,) = llm._collective_rpc(
+                "switch_worker_profile", (target.name, epoch, timeout)
+            )
+            return receipts
+
+        def committed(target):
+            # Refresh the generation-first endpoint before reopening admission.
+            llm._disaggregated_params = None
+            if publish is not None:
+                publish(target)
+
+        worker = cls(profiles, activate, publish=committed)
+        llm._collective_rpc("configure_worker_profiles", (profiles, worker.worker_id))
+        if not worker.current.enable_attention_dp:
+            llm._disaggregated_params = None
+        return worker
+
+    def admit(self, assignment: str | None) -> bool:
+        if self.state != "ACTIVE" or assignment != self.assignment:
+            return False
+        self._inflight += 1
+        self._idle.clear()
+        return True
+
+    def release(self) -> None:
+        self._inflight -= 1
+        if not self._inflight:
+            self._idle.set()
 
     @property
     def assignment(self):
@@ -78,6 +110,12 @@ class WorkerProfileServing:
         _remember(self._operations, command.operation_id, command, task)
         return await asyncio.shield(task)
 
+    async def wait_for_switch(self):
+        """Keep the executor alive if the RPC disconnected during activation."""
+        pending = [task for _, task in self._operations.values() if not task.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def _run(self, command, target):
         result = {"operation_id": command.operation_id, "target_profile": target.name}
         if target != self.current:
@@ -85,7 +123,7 @@ class WorkerProfileServing:
                 await asyncio.wait_for(self._idle.wait(), self._timeout)
             except asyncio.TimeoutError:
                 self.state = "ACTIVE"
-                return dict(result, **self.info(), error="HTTP drain timed out")
+                return dict(result, **self.info(), error="Request drain timed out")
             self.state = "SWITCHING"
             try:
                 receipts = await asyncio.to_thread(

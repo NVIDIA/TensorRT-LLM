@@ -2221,3 +2221,195 @@ def test_generate_worker_event_loop_error_reports_internal() -> None:
 
     asyncio.run(run())
     assert outcomes == [("aggregated", "engine_error")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.threadleak(enabled=False)
+async def test_worker_profile_control_drains_and_fences_generate():
+    from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2 as pb
+    from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2_grpc
+    from tensorrt_llm.grpc.openengine.server import OpenEngineServer
+    from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
+    from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
+
+    profiles = [
+        ExecutionProfile(name, "CONTEXT", adp, 8, 1024)
+        for name, adp in (("dep", True), ("tep", False))
+    ]
+    started, finish = asyncio.Event(), asyncio.Event()
+    activations = []
+
+    class StreamingHandle(_FakeResultHandle):
+        async def __aiter__(self):
+            started.set()
+            await finish.wait()
+            async for result in super().__aiter__():
+                yield result
+
+    def collective(method, args):
+        if method == "configure_worker_profiles":
+            assert args[0] == profiles
+            return [None]
+        assert method == "switch_worker_profile"
+        name, epoch, _ = args
+        activations.append((name, epoch))
+        if name == "dep":
+            raise RuntimeError("uncertain rank commit")
+        return [
+            [
+                dict(
+                    rank=i,
+                    epoch=epoch,
+                    profile_name=name,
+                    role="CONTEXT",
+                    enable_attention_dp=False,
+                    attention_tp=2,
+                    attention_dp_rank=0,
+                )
+                for i in range(2)
+            ]
+        ]
+
+    llm = _FakeLlm([])
+    llm.args = _fake_llm_args(
+        tensor_parallel_size=2,
+        enable_attention_dp=True,
+        cache_transceiver_config=SimpleNamespace(backend="NIXL"),
+    )
+    llm.check_health = lambda: True
+    llm._collective_rpc = collective
+    handoff = oe_disagg.DisaggregatedParams(
+        request_type="context_only",
+        ctx_request_id=99,
+        ctx_info_endpoint="tcp://1.2.3.4:5555",
+        first_gen_tokens=[10],
+    )
+    output = SimpleNamespace(
+        index=0,
+        token_ids=[10],
+        text="A",
+        logprobs=[],
+        finish_reason="length",
+        stop_reason=None,
+        disaggregated_params=handoff,
+    )
+    llm.result_handle = StreamingHandle(
+        [SimpleNamespace(prompt_token_ids=[1], outputs=[output], cached_tokens=0, error=None)]
+    )
+    server = OpenEngineServer(
+        "127.0.0.1",
+        0,
+        llm,
+        "model",
+        worker_profiles=profiles,
+        runtime_control_api_key="test-control",
+    )
+    await server.start()
+
+    def signed(method, request):
+        headers = build_runtime_control_auth_headers(
+            "test-control",
+            "POST",
+            f"/trtllm.openengine.v1.WorkerProfileControl/{method}",
+            request.SerializeToString(deterministic=True),
+        )
+        return tuple(headers.items())
+
+    async def rejected(call, code):
+        with pytest.raises(grpc.aio.AioRpcError) as error:
+            await call
+        assert error.value.code() == code
+
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+            rpc = worker_profile_pb2_grpc.WorkerProfileControlStub(channel)
+            control = openengine_pb2_grpc.ControlStub(channel)
+            inference = openengine_pb2_grpc.InferenceStub(channel)
+            query = pb.GetWorkerProfileRequest()
+
+            def get():
+                return rpc.GetWorkerProfile(
+                    query, metadata=signed("GetWorkerProfile", query), timeout=5
+                )
+
+            def switch(req):
+                return rpc.SwitchWorkerProfile(
+                    req, metadata=signed("SwitchWorkerProfile", req), timeout=5
+                )
+
+            await rejected(rpc.GetWorkerProfile(query), grpc.StatusCode.UNAUTHENTICATED)
+            signature = signed("GetWorkerProfile", query)
+            initial = await rpc.GetWorkerProfile(query, metadata=signature)
+            await rejected(
+                rpc.GetWorkerProfile(query, metadata=signature), grpc.StatusCode.UNAUTHENTICATED
+            )
+            assert initial.data_parallel_size == 2 and initial.active_profile == "dep"
+            cmd = pb.SwitchWorkerProfileRequest(
+                worker_id=initial.worker_id, target_profile="tep", operation_id="op"
+            )
+            await rejected(switch(cmd), grpc.StatusCode.INVALID_ARGUMENT)
+            cmd.expected_epoch = 0
+            await rejected(rpc.SwitchWorkerProfile(cmd), grpc.StatusCode.UNAUTHENTICATED)
+            request = generation_pb2.GenerateRequest(
+                request_id="ctx",
+                model="model",
+                prompt="hi",
+                stopping=generation_pb2.StoppingOptions(max_tokens=1),
+            )
+            request.extra.update({"request_type": "context_only"})
+            old = (("x-trtllm-worker-profile", f"{initial.worker_id}/0"),)
+            stream = inference.Generate(request, metadata=old, timeout=10)
+            await asyncio.wait_for(started.wait(), 5)
+            assert llm.generate_kwargs["disaggregated_params"].worker_assignment == old[0][1]
+            pending = switch(cmd)
+            async with asyncio.timeout(5):
+                while (await get()).state != "DRAINING":
+                    await asyncio.sleep(0.01)
+            assert not activations
+            await rejected(
+                inference.Generate(request, metadata=old).read(),
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+            pending.cancel()
+            finish.set()
+            assert [r.WhichOneof("event") async for r in stream][-1] == "prefill_ready"
+            result = await switch(cmd)
+            assert activations == [("tep", 1)]
+            assert result.worker == await get()
+            assert result.worker.profile_epoch == 1 and result.worker.data_parallel_size == 1
+            assert [(r.rank, r.epoch, r.attention_tp) for r in result.receipts] == [
+                (0, 1, 2),
+                (1, 1, 2),
+            ]
+            assert await switch(cmd) == result
+            info = await control.GetServerInfo(server_pb2.GetServerInfoRequest())
+            assert info.parallelism.data_parallel_size == 1
+            assert info.engine_role == server_pb2.ENGINE_ROLE_PREFILL
+            await rejected(
+                inference.Generate(request, metadata=old).read(),
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+            new = (("x-trtllm-worker-profile", f"{initial.worker_id}/1"),)
+            await rejected(
+                inference.Generate(
+                    request, metadata=new + (("openengine-target-dp-rank", "1"),)
+                ).read(),
+                grpc.StatusCode.INVALID_ARGUMENT,
+            )
+            resumed = inference.Generate(request, metadata=new, timeout=5)
+            assert [r.WhichOneof("event") async for r in resumed][-1] == "prefill_ready"
+            assert llm.generate_kwargs["disaggregated_params"].worker_assignment == new[0][1]
+            cmd.target_profile = "dep"
+            await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
+            cmd.operation_id = "next"
+            await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
+            cmd.expected_epoch = 1
+            await rejected(switch(cmd), grpc.StatusCode.INTERNAL)
+            assert (await get()).state == "FAILED"
+            await rejected(
+                inference.Generate(request, metadata=new).read(),
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+    finally:
+        finish.set()
+        await server.stop(grace=0)

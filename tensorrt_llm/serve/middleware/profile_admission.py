@@ -23,16 +23,12 @@ class ProfileAdmission:
             return await self.app(scope, receive, send)
         worker = self.worker
         assignment = Headers(scope=scope).get("x-trtllm-worker-profile")
-        if worker.state != "ACTIVE" or assignment != worker.assignment:
+        if not worker.admit(assignment):
             response = JSONResponse({"error": "Stale or unavailable worker profile"}, 409)
             return await response(scope, receive, send)
         token = worker_assignment.set(assignment)
-        worker._inflight += 1
-        worker._idle.clear()
         try:
             await self.app(scope, receive, send)
         finally:
             worker_assignment.reset(token)
-            worker._inflight -= 1
-            if not worker._inflight:
-                worker._idle.set()
+            worker.release()

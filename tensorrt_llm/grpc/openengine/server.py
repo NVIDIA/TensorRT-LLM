@@ -30,6 +30,7 @@ from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm.commands.serve_cli._net import _listener_address_family
 from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
 from tensorrt_llm.inputs.media_io import _close_aiohttp_session
+from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._frontend_processes import (
     FrontendStartupCancelled,
@@ -42,7 +43,7 @@ from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
 from ._reload_connection import publish_reload_connection
-from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
+from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc, worker_profile_pb2_grpc
 from .capabilities import remote_engine_capabilities, resolve_kv_transfer_backend
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
@@ -109,6 +110,8 @@ class OpenEngineServer:
         llm: Initialized TensorRT-LLM LLM instance.
         model: Model name accepted by Generate requests.
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
+        worker_profiles: Validated profiles for one local disaggregated worker.
+        runtime_control_api_key: Key for signed profile queries and switches.
         max_media_preparations: Concurrent media preparation requests. Defaults to
             TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT, or four when unset.
     """
@@ -123,10 +126,27 @@ class OpenEngineServer:
         frontend: FrontendClient | None = None,
         instance_id: str | None = None,
         subagent_affinity_auth_key: str | None = None,
+        worker_profiles: list[ExecutionProfile] | None = None,
+        runtime_control_api_key: str | None = None,
         max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
         media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
+        profile_control = None
+        if worker_profiles is not None:
+            if not runtime_control_api_key:
+                raise ValueError("Worker profile control requires authentication")
+            if frontend is not None or remote_engine_capabilities(llm) is not None:
+                raise ValueError("Worker profiles require one frontend and a local executor")
+            from tensorrt_llm.serve.api.ops.worker_profiles.serving import WorkerProfileServing
+
+            from .worker_profile import WorkerProfileControl
+
+            profile_control = WorkerProfileControl(
+                WorkerProfileServing.for_llm(llm, worker_profiles),
+                runtime_control_api_key,
+                llm.args.tensor_parallel_size,
+            )
         if remote_engine_capabilities(llm) is not None:
             if events_config(llm) is not None:
                 raise ValueError(
@@ -154,6 +174,10 @@ class OpenEngineServer:
         options = list(_SERVER_OPTIONS)
         options.append(("grpc.so_reuseport", 1 if frontend is not None else 0))
         self._server = grpc.aio.server(options=options)
+        if profile_control is not None:
+            worker_profile_pb2_grpc.add_WorkerProfileControlServicer_to_server(
+                profile_control, self._server
+            )
         self._input_executor = ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="openengine_input"
         )
@@ -174,6 +198,7 @@ class OpenEngineServer:
             media_executor=self._media_executor,
             media_io_kwargs=media_io_kwargs,
             max_media_preparations=max_media_preparations,
+            worker_profiles=profile_control.worker if profile_control is not None else None,
         )
         openengine_pb2_grpc.add_InferenceServicer_to_server(inference, self._server)
         self._inference = inference
@@ -263,7 +288,12 @@ class OpenEngineServer:
                     self._fatal_engine_failure = True
             if self._stopping:
                 return
-            ready = ready and not self._fatal_engine_failure
+            profiles = self._inference.worker_profiles
+            ready = (
+                ready
+                and not self._fatal_engine_failure
+                and (profiles is None or profiles.state == "ACTIVE")
+            )
             if ready != self._inference_serving:
                 self._inference_serving = ready
                 await self._health.set(
@@ -335,6 +365,8 @@ class OpenEngineServer:
                 await self._server.stop(grace=grace)
             finally:
                 await self._inference.drain_encoder_cleanup()
+                if self._inference.worker_profiles is not None:
+                    await self._inference.worker_profiles.wait_for_switch()
         finally:
             try:
                 if self._metrics is not None:
@@ -381,6 +413,8 @@ def launch_server(
     metrics_host: str | None = None,
     metrics_port: int = 8001,
     media_io_kwargs: dict[str, Any] | None = None,
+    worker_profiles: list[ExecutionProfile] | None = None,
+    runtime_control_api_key: str | None = None,
 ) -> None:
     """Launch the dedicated OpenEngine gRPC server.
 
@@ -392,6 +426,8 @@ def launch_server(
         report_failure: Records a child exit before startup readiness.
         enable_load_metrics: Enable scheduler-owned routing-load snapshots, independently of KV events.
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
+        worker_profiles: Validated profiles for one local disaggregated worker.
+        runtime_control_api_key: Key for signed profile queries and switches.
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus.
         media_io_kwargs: Server defaults for media decoding.
@@ -600,6 +636,8 @@ def launch_server(
                 instance_id=instance_id,
                 media_io_kwargs=media_io_kwargs,
                 subagent_affinity_auth_key=subagent_affinity_auth_key,
+                worker_profiles=worker_profiles,
+                runtime_control_api_key=runtime_control_api_key,
                 metrics=metrics,
             )
             _disable_gc_if_requested()

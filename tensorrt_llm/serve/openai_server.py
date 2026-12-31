@@ -1321,25 +1321,12 @@ class OpenAIServer:
                 raise ValueError(
                     "Worker profile control requires authentication")
 
-            def activate(target, epoch, timeout):
-                receipts, = self.generator._collective_rpc(
-                    "switch_worker_profile", (target.name, epoch, timeout))
-                return receipts
-
             def publish(target):
-                # Invalidate the generation-first endpoint on the serving
-                # event loop before opening admission for the new layout.
-                self.generator._disaggregated_params = None
                 self.server_role = ServerRole[target.role]
 
-            self.worker_profiles = WorkerProfileServing(worker_profiles,
-                                                        activate,
-                                                        publish=publish)
-            self.generator._collective_rpc(
-                "configure_worker_profiles",
-                (worker_profiles, self.worker_profiles.worker_id))
-            if not worker_profiles[0].enable_attention_dp:
-                self.generator._disaggregated_params = None
+            self.worker_profiles = WorkerProfileServing.for_llm(self.generator,
+                                                                worker_profiles,
+                                                                publish=publish)
             app.state.ops_serving_worker_profiles = self.worker_profiles
             app.state.profile_admission = self.worker_profiles
             app.state.profile_auth = self._require_runtime_control_auth

@@ -517,3 +517,67 @@ def test_grpc_cli_propagates_rank_info_key(tmp_path, monkeypatch, protocol, key,
         assert transceiver._rank_info_auth_key == key.encode()
         assert "_rank_info_auth_key" not in transceiver.model_dump()
     assert "internal_request_auth_key" not in llm_args
+
+
+@pytest.mark.parametrize("initial_adp", [False, True])
+def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp):
+    import yaml
+
+    from tensorrt_llm.llmapi.worker_profiles import ATTENTION_LAYOUT_START
+
+    args = dict(
+        tensor_parallel_size=2,
+        moe_expert_parallel_size=2,
+        gpus_per_node=2,
+        modeling_v2="off",
+        disable_mm_encoder=True,
+        max_num_tokens=1024,
+        max_batch_size=32,
+        kv_cache_config=dict(use_kv_cache_manager_v2=True, enable_block_reuse=False),
+        cache_transceiver_config=dict(backend="NIXL", transceiver_runtime="PYTHON"),
+    )
+    config = tmp_path / "profiles.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            dict(
+                args,
+                enable_attention_dp=initial_adp,
+                profile_name="one",
+                alternative=[
+                    dict(
+                        profile_name="two", llm_args=dict(args, enable_attention_dp=not initial_adp)
+                    )
+                ],
+            )
+        )
+    )
+    launch = mock.Mock()
+    monkeypatch.setitem(
+        sys.modules, "tensorrt_llm.grpc.openengine.server", SimpleNamespace(launch_server=launch)
+    )
+    monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda _: False)
+    monkeypatch.setattr(serve, "device_count", lambda: 2)
+    monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", "test-control")
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    cli = [
+        "dummy/model",
+        "--config",
+        str(config),
+        "--server_role",
+        "CONTEXT",
+        "--grpc",
+        "--grpc-protocol",
+        "openengine",
+    ]
+    serve.main(args=cli, standalone_mode=False)
+    kwargs = launch.call_args.kwargs
+    assert [p.enable_attention_dp for p in kwargs["worker_profiles"]] == [
+        initial_adp,
+        not initial_adp,
+    ]
+    assert kwargs["runtime_control_api_key"] == "test-control"
+    prepared = kwargs["llm_args"]
+    assert prepared["enable_attention_dp"]
+    assert prepared["env_overrides"][ATTENTION_LAYOUT_START] == ("DEP2" if initial_adp else "TEP2")
+    assert prepared["cache_transceiver_config"]._track_profile_writers
+    assert "runtime_control_api_key" not in prepared

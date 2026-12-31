@@ -150,6 +150,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         self._llm = llm
         self._model = model
         self._inference = inference
+        self._profiles = getattr(inference, "worker_profiles", None)
         self._kv_transfer_backend = kv_transfer_backend
         self._probe: Optional[asyncio.Future] = None
         self._load_snapshot: dict = {}
@@ -201,7 +202,9 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
     async def _engine_facts(self, context: grpc.aio.ServicerContext) -> OpenEngineFacts:
         try:
-            return resolve_engine_facts(self._llm)
+            return resolve_engine_facts(
+                self._llm, self._profiles.current if self._profiles else None
+            )
         except RemoteCapabilitiesUnavailable as error:
             await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             raise
@@ -232,6 +235,10 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     ) -> server_pb2.ServerInfo:
         facts = await self._engine_facts(context)
         kv_transfer_backend = self._live_kv_transfer_backend(facts)
+        profiles = self._profiles
+        if profiles is not None and profiles.state != "ACTIVE":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "Worker profile is not active")
+        epoch = profiles.epoch if profiles is not None else None
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
@@ -246,6 +253,14 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             minimum_client_revision=MINIMUM_CLIENT_REVISION,
             schema_release=SCHEMA_RELEASE,
         )
+
+        if profiles is not None:
+            info.engine_role = (
+                server_pb2.ENGINE_ROLE_PREFILL
+                if profiles.current.role == "CONTEXT"
+                else server_pb2.ENGINE_ROLE_DECODE
+            )
+            info.extra.update({"trtllm_worker_profile_control": True})
 
         parallelism = server_pb2.ParallelismInfo()
         for field, value in (
@@ -350,6 +365,10 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                     "Per-rank KV capacity is unavailable",
                 )
 
+        if profiles is not None and (profiles.state != "ACTIVE" or profiles.epoch != epoch):
+            await context.abort(
+                grpc.StatusCode.UNAVAILABLE, "Worker profile changed during discovery"
+            )
         return info
 
     async def GetModelInfo(
@@ -432,6 +451,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         request: server_pb2.GetLoadRequest,
         context: grpc.aio.ServicerContext,
     ) -> server_pb2.LoadInfo:
+        if self._profiles is not None and self._profiles.state != "ACTIVE":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "Worker profile is not active")
         snapshot = await self._get_kv_cache_load() if self._load_reporting_enabled else {}
         if self._load_reporting_enabled and not snapshot.get("ranks"):
             detail = (
@@ -441,7 +462,9 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
             await context.abort(grpc.StatusCode.UNAVAILABLE, detail)
         try:
-            facts_for_load = resolve_engine_facts(self._llm)
+            facts_for_load = resolve_engine_facts(
+                self._llm, self._profiles.current if self._profiles else None
+            )
             is_remote = facts_for_load.remote is not None
             logical_dp_size = facts_for_load.routable_dp_size or data_parallel_size(self._llm)
         except RemoteCapabilitiesUnavailable:
@@ -529,6 +552,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         ]
 
         model_ready = self._engine_is_healthy()
+        if self._profiles is not None:
+            model_ready = model_ready and self._profiles.state == "ACTIVE"
         if self._frontend is not None:
             try:
                 status = await self._frontend.request("status")
@@ -596,6 +621,16 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     async def _run_inference_probe(self, model: str) -> lifecycle_pb2.HealthCheck:
         from tensorrt_llm.sampling_params import SamplingParams
 
+        if self._profiles is not None:
+            return lifecycle_pb2.HealthCheck(
+                name="inference_probe",
+                state=(
+                    lifecycle_pb2.HEALTH_STATE_READY
+                    if self._profiles.state == "ACTIVE"
+                    else lifecycle_pb2.HEALTH_STATE_NOT_READY
+                ),
+                message="probe not applicable: profiled workers require a disaggregated request",
+            )
         if getattr(self._inference, "encoder_role", "") == "encode":
             return lifecycle_pb2.HealthCheck(
                 name="inference_probe",
