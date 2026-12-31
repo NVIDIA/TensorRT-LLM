@@ -20,7 +20,8 @@ def bind_tp_attention_weights(tp: nn.Module, full: nn.Module) -> None:
     """
     size, rank = tp.mapping.tp_size, tp.mapping.tp_rank
     if (
-        size != 2
+        size < 2
+        or not 0 <= rank < size
         or full.mapping.tp_size != 1
         or tp.layout != full.layout
         or tp.layer != full.layer
@@ -29,7 +30,7 @@ def bind_tp_attention_weights(tp: nn.Module, full: nn.Module) -> None:
         or tp.n_local_groups * size != full.n_local_groups
         or tp.o_b_proj.all_reduce is None
     ):
-        raise ValueError("Expected matching full-head and TP2 CSA2 layers")
+        raise ValueError("Expected matching full-head and TP CSA2 layers")
     source = dict(full.named_parameters())
     target = dict(tp.named_parameters())
     if source.keys() != target.keys():
@@ -47,7 +48,7 @@ def bind_tp_attention_weights(tp: nn.Module, full: nn.Module) -> None:
             if not linear.quant_method.use_cutlass or linear.weight_scale.ndim != 1:
                 raise ValueError("Expected packed CUTLASS MXFP8 scales")
         if tp.wq_b.weight.shape[0] % 128 or tp.o_b_proj.weight.shape[1] % 128:
-            raise ValueError("CSA2 TP2 shards must end on complete 128x4 scale tiles")
+            raise ValueError("CSA2 TP shards must end on complete 128x4 scale tiles")
         if full.o_a_proj_scale is None or full.o_a_proj_scale.shape[0] != full.n_local_groups:
             raise ValueError("Missing per-group CSA2 O-A scales")
 

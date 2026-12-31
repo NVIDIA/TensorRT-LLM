@@ -17,7 +17,7 @@ The other generation worker can continue to serve requests during the switch.
 ## Requirements
 
 - Use one frontend per worker. For [native disaggregated serving](disagg-serving.md), use static worker addresses and the HTTP coordinator.
-- Use DeepSeek-V4.1 with two ranks, a complete decoder and a KV cache transceiver.
+- Use DeepSeek-V4.1 with a complete decoder and a KV cache transceiver.
 - Keep the model, tokenizer, physical ranks, expert placement, token budget, KV configuration and CUDA graph settings identical across profiles.
 - Use the KV cache V2 scheduler to change `max_batch_size`. The initial limit sets the upper bound.
 - Keep checkpoint mode, strict ZMQ wire mode and dynamic discovery disabled.
@@ -79,14 +79,28 @@ Both profiles keep the startup role. You can also start with TEP2 by reversing t
 To change role and layout together, include `role` on the alternative.
 Check `enable_attention_dp` on the selected worker and the head count and DP rank in each layout change receipt.
 
-Use the native decoder (`modeling_v2: "off"`), TP2/EP2, PP1/CP1, a replicated LM head, KV cache V2 without block reuse and the Python NIXL transceiver without pipelined transfers.
+Use the native decoder (`modeling_v2: "off"`), PP1/CP1 and a replicated LM head.
+Set equal TP and EP sizes greater than one. The attention heads, output groups and Engram heads must divide evenly across those ranks.
+Use KV cache V2 without block reuse and the Python NIXL transceiver without pipelined transfers.
+
+For DEP8 and TEP8, start with a working eight-rank configuration.
+Set `tensor_parallel_size` and `moe_expert_parallel_size` to 8 in both profiles.
+Use `gen-dep8` and `gen-tep8` as the profile names in the example and the switch client.
+A successful layout change returns eight receipts. Check attention TP 8 and DP rank 0 on every TEP8 receipt.
+On return to DEP8, check attention TP 1 and DP ranks 0 through 7.
+
+Use the same `max_num_tokens` in both profiles.
+Decode startup can schedule synthetic context requests for KV sizing.
+With ordinary chunked prefill, allow at least one effective chunk per step.
+For example, a budget of 256 tokens covers a 128-token chunk. The batch size alone does not determine this budget.
+
 Disable KV load routing, speculative decoding, LoRA, in-graph sampling, torch.compile and prefill graphs.
 Run the same software revision on both sides of the KV transfer.
 
 Startup prepares both attention runners and warms both sets of decode graphs before serving.
 Allow memory for the extra graphs and packed output projection shards.
 The runners share the KV allocation, Engram tables and resident expert weights.
-The current TEP2 path presents the same token rows to the expert dispatcher on both ranks, which can increase MoE work.
+The TEP path presents the same token rows to the expert dispatcher on all ranks, which can increase MoE work.
 A switch drains the worker and refreshes KV peer metadata. It does not migrate active requests.
 
 ## Control one OpenEngine worker
@@ -94,7 +108,8 @@ A switch drains the worker and refreshes KV peer metadata. It does not migrate a
 Use the generation profile pair above with one local OpenEngine executor.
 Set `TRTLLM_RUNTIME_CONTROL_API_KEY` on the worker and control client.
 Keep the listener on a trusted network. The signature authenticates requests, but the listener uses plaintext gRPC.
-Leave `--openengine-enable-load-metrics` and KV events disabled for DEP2/TEP2.
+Leave `--openengine-enable-load-metrics` and KV events disabled on workers that switch layouts.
+A fixed prefill peer can use `--server_role CONTEXT` without profiles. Its KV routing settings are independent.
 
 ```bash
 trtllm-serve serve "$MODEL" --grpc --grpc-protocol openengine --host 127.0.0.1 \

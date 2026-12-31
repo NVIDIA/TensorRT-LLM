@@ -19,7 +19,10 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.py_executor_creator import _snapshot_ctx_chunk_config
+from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
+    _snapshot_ctx_chunk_config,
+    _validate_context_profile_budget,
+)
 from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -39,6 +42,16 @@ NO_RECORDS = Mock(
 RECURRENT = Mock(
     spec=KVCacheManagerV2, records_branch_snapshots=False, chunks_at_snapshot_points=True
 )
+
+
+def test_context_profile_budget_uses_effective_chunk_policy() -> None:
+    with pytest.raises(ValueError, match="max_num_tokens=25 and chunk_unit_size=128"):
+        _validate_context_profile_budget(NO_RECORDS, (FCFS, 128), 25)
+    _validate_context_profile_budget(NO_RECORDS, (FCFS, 128), 128)
+    _validate_context_profile_budget(NO_RECORDS, None, 25)
+    _validate_context_profile_budget(None, (FCFS, 128), 25)
+    forced = _snapshot_ctx_chunk_config((FCFS, 128), RECORDS, 128)
+    _validate_context_profile_budget(RECORDS, forced, 25)
 
 
 @pytest.mark.parametrize(

@@ -257,6 +257,10 @@ arrives, the context worker can retain KV until its transport times out
 and completes cleanup. Without a timeout, the blocks can remain held until
 the worker exits.
 
+For a dedicated local worker, set `--server_role CONTEXT` or `--server_role GENERATION`.
+The server reports this role in `GetServerInfo` and accepts only the matching phase.
+Omit the flag to keep per-request routing on a local worker without profiles.
+
 A local worker with named profiles also exposes the signed TRT-LLM `WorkerProfileControl` extension.
 By default, every request must specify its worker and epoch.
 With `--openengine-worker-routing engine`, a fixed-role worker presents one logical route across layouts.

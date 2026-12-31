@@ -233,9 +233,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             return facts.disagg_transfer_backend
         return self._kv_transfer_backend
 
-    @staticmethod
-    def _resolve_engine_role(encoder_role: str, facts: OpenEngineFacts) -> server_pb2.EngineRole:
-        if encoder_role == "encode":
+    def _resolve_engine_role(self, facts: OpenEngineFacts) -> server_pb2.EngineRole:
+        role = getattr(self._inference, "worker_role", None)
+        if role == "CONTEXT":
+            return server_pb2.ENGINE_ROLE_PREFILL
+        if role == "GENERATION":
+            return server_pb2.ENGINE_ROLE_DECODE
+        if getattr(self._inference, "encoder_role", "") == "encode":
             return server_pb2.ENGINE_ROLE_ENCODER
         if facts.remote is not None and facts.disagg_supported:
             supports_ctx = facts.supports_disagg_request_type("context_only")
@@ -260,11 +264,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
-            # P/D phases remain per request for dual-phase workers; single-phase
-            # remote disagg engines and encoders advertise their dedicated role.
-            engine_role=self._resolve_engine_role(
-                getattr(self._inference, "encoder_role", ""), facts
-            ),
+            engine_role=self._resolve_engine_role(facts),
             instance_id=self._instance_id,
             supported_models=[self._model],
             schema_revision=SCHEMA_REVISION,
@@ -273,11 +273,6 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         )
 
         if profiles is not None:
-            info.engine_role = (
-                server_pb2.ENGINE_ROLE_PREFILL
-                if profiles.current.role == "CONTEXT"
-                else server_pb2.ENGINE_ROLE_DECODE
-            )
             info.extra.update({"trtllm_worker_profile_control": True})
 
         parallelism = server_pb2.ParallelismInfo()
@@ -643,15 +638,15 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     async def _run_inference_probe(self, model: str) -> lifecycle_pb2.HealthCheck:
         from tensorrt_llm.sampling_params import SamplingParams
 
-        if self._profiles is not None:
+        if getattr(self._inference, "worker_role", None) is not None:
             return lifecycle_pb2.HealthCheck(
                 name="inference_probe",
                 state=(
                     lifecycle_pb2.HEALTH_STATE_READY
-                    if self._profiles.state == "ACTIVE"
+                    if self._profiles is None or self._profiles.state == "ACTIVE"
                     else lifecycle_pb2.HEALTH_STATE_NOT_READY
                 ),
-                message="probe not applicable: profiled workers require a disaggregated request",
+                message="probe not applicable: this worker requires a disaggregated request",
             )
         if getattr(self._inference, "encoder_role", "") == "encode":
             return lifecycle_pb2.HealthCheck(

@@ -519,16 +519,41 @@ def test_grpc_cli_propagates_rank_info_key(tmp_path, monkeypatch, protocol, key,
     assert "internal_request_auth_key" not in llm_args
 
 
-@pytest.mark.parametrize("initial_adp,engine_routing", [(False, True), (True, False), (True, True)])
-def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp, engine_routing):
+@pytest.mark.parametrize("role", ["CONTEXT", "GENERATION"])
+def test_openengine_fixed_role_launch(tmp_path, monkeypatch, role):
+    config = tmp_path / "fixed.yaml"
+    config.write_text("cache_transceiver_config:\n  backend: NIXL\n")
+    launch = mock.Mock()
+    monkeypatch.setitem(
+        sys.modules, "tensorrt_llm.grpc.openengine.server", SimpleNamespace(launch_server=launch)
+    )
+    monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda _: False)
+    monkeypatch.setattr(serve, "device_count", lambda: 1)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "unset")
+    cli = ["dummy/model", "--config", str(config), "--grpc", "--grpc-protocol"]
+    serve.main(args=[*cli, "openengine", "--server_role", role], standalone_mode=False)
+    kwargs = launch.call_args.kwargs
+    assert kwargs["fixed_role"] == role
+    assert kwargs["worker_profiles"] is None
+    assert kwargs["llm_args"]["env_overrides"]["TRTLLM_DISAGG_ROLE"] == role.lower()
+    assert os.environ["TRTLLM_DISAGG_ROLE"] == role.lower()
+    with pytest.raises(ValueError, match="server_role"):
+        serve.main(args=[*cli, "smg", "--server_role", role], standalone_mode=False)
+    launch.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "initial_adp,engine_routing,size", [(False, True, 8), (True, False, 2), (True, True, 8)]
+)
+def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp, engine_routing, size):
     import yaml
 
     from tensorrt_llm.llmapi.worker_profiles import ATTENTION_LAYOUT_START
 
     args = dict(
-        tensor_parallel_size=2,
-        moe_expert_parallel_size=2,
-        gpus_per_node=2,
+        tensor_parallel_size=size,
+        moe_expert_parallel_size=size,
+        gpus_per_node=size,
         modeling_v2="off",
         disable_mm_encoder=True,
         max_num_tokens=1024,
@@ -556,15 +581,16 @@ def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp, en
         sys.modules, "tensorrt_llm.grpc.openengine.server", SimpleNamespace(launch_server=launch)
     )
     monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda _: False)
-    monkeypatch.setattr(serve, "device_count", lambda: 2)
+    monkeypatch.setattr(serve, "device_count", lambda: size)
     monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", "test-control")
+    role = "GENERATION" if engine_routing else "CONTEXT"
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     cli = [
         "dummy/model",
         "--config",
         str(config),
         "--server_role",
-        "CONTEXT",
+        role,
         "--grpc",
         "--grpc-protocol",
         "openengine",
@@ -581,7 +607,9 @@ def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp, en
     assert kwargs["runtime_control_api_key"] == "test-control"
     prepared = kwargs["llm_args"]
     assert prepared["enable_attention_dp"]
-    assert prepared["env_overrides"][ATTENTION_LAYOUT_START] == ("DEP2" if initial_adp else "TEP2")
+    assert kwargs["fixed_role"] is None
+    layout = "DEP" if initial_adp else "TEP"
+    assert prepared["env_overrides"][ATTENTION_LAYOUT_START] == f"{layout}{size}"
     assert prepared["cache_transceiver_config"]._track_profile_writers
     assert "runtime_control_api_key" not in prepared
 
@@ -589,7 +617,7 @@ def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp, en
         with pytest.raises(ValueError, match="KV events"):
             serve.main(args=[*cli, "--openengine-enable-load-metrics"], standalone_mode=False)
         data = yaml.safe_load(config.read_text())
-        data["alternative"][0]["role"] = "GENERATION"
+        data["alternative"][0]["role"] = "CONTEXT"
         config.write_text(yaml.safe_dump(data))
         with pytest.raises(ValueError, match="fixed CONTEXT or GENERATION"):
             serve.main(args=cli, standalone_mode=False)

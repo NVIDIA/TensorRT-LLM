@@ -1021,6 +1021,36 @@ def test_attention_dp_loads_full_projection_weights(rank, quantization):
 
 
 @skip_pre_blackwell
+@torch.inference_mode()
+def test_bind_tp8_attention_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare all eight resident TP shards with the checkpoint loader on one GPU."""
+    from tensorrt_llm.mapping import Mapping
+
+    # This test only loads weights. Avoid allocating the eight-device IPC workspace.
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.get_allreduce_workspace", lambda _: None
+    )
+    full, checkpoint = _native_model(attention_heads=16, num_groups=8)
+    for key in ("wq_b.weight_scale_inv", "wo_b.weight_scale_inv", "wo_a.weight_scale_inv"):
+        checkpoint[key].random_(121, 125)
+    full.load_hf_weights(checkpoint)
+    for rank in range(8):
+        tp, _ = _native_model(
+            mapping=Mapping(world_size=8, tp_size=8, rank=rank), attention_heads=16, num_groups=8
+        )
+        tp.load_hf_weights(checkpoint)
+        expected = dict(tp.named_parameters())
+        expected_scale = tp.o_a_proj_scale
+        bind_tp_attention_weights(tp, full)
+        for name, value in tp.named_parameters():
+            assert torch.equal(value.view(torch.uint8), expected[name].view(torch.uint8)), (
+                rank,
+                name,
+            )
+        assert torch.equal(tp.o_a_proj_scale, expected_scale)
+
+
+@skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("q_lora_rank", [128, 1280])
 @torch.inference_mode()

@@ -34,6 +34,7 @@ from tensorrt_llm.executor.utils import RequestError, RequestRejectedError  # no
 from tensorrt_llm.executor.worker import GenerationExecutorWorker  # noqa: E402
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     generation_pb2,
+    lifecycle_pb2,
     model_pb2,
     openengine_pb2_grpc,
     server_pb2,
@@ -1439,6 +1440,31 @@ def test_generate_rejects_invalid_target_dp_rank(value: str, enable_attention_dp
     assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role,expected",
+    [("CONTEXT", server_pb2.ENGINE_ROLE_PREFILL), ("GENERATION", server_pb2.ENGINE_ROLE_DECODE)],
+)
+async def test_fixed_worker_role_without_profiles(role: str, expected: int) -> None:
+    llm = _FakeLlm([])
+    llm.check_health = lambda: True
+    inference = OpenEngineInferenceServicer(llm, "test-model", fixed_role=role)
+    control = OpenEngineControlServicer(llm, "test-model", inference, kv_transfer_backend="NIXL")
+    info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
+    assert info.engine_role == expected
+    assert "trtllm_worker_profile_control" not in info.extra
+    health = await control.Health(
+        lifecycle_pb2.HealthRequest(include_inference_probe=True), FakeServicerContext()
+    )
+    assert health.state == lifecycle_pb2.HEALTH_STATE_READY
+    request = generation_pb2.GenerateRequest(request_id="agg", model="test-model", prompt="hi")
+    with pytest.raises(AbortError) as error:
+        async for _ in inference.Generate(request, FakeServicerContext()):
+            pass
+    assert error.value.code == grpc.StatusCode.INVALID_ARGUMENT
+    assert llm.generate_kwargs is None
+
+
 def test_generate_context_only_ends_at_prefill_ready() -> None:
     """A context request terminates with PrefillReady and no `finished` event.
 
@@ -1499,7 +1525,9 @@ def test_generate_context_only_ends_at_prefill_ready() -> None:
     metrics = SimpleNamespace(
         record_outcome=lambda *args: outcomes.append(args), record_result=lambda _: None
     )
-    servicer = OpenEngineInferenceServicer(_FakeLlm(results), model="test-model", metrics=metrics)
+    servicer = OpenEngineInferenceServicer(
+        _FakeLlm(results), model="test-model", metrics=metrics, fixed_role="CONTEXT"
+    )
     request = generation_pb2.GenerateRequest(
         request_id="request-ctx",
         model="test-model",
@@ -2227,9 +2255,10 @@ def test_generate_worker_event_loop_error_reports_internal() -> None:
 @pytest.mark.asyncio
 @pytest.mark.threadleak(enabled=False)
 @pytest.mark.parametrize(
-    "engine_routing,role", [(False, "CONTEXT"), (True, "CONTEXT"), (True, "GENERATION")]
+    "engine_routing,role,size",
+    [(False, "CONTEXT", 2), (True, "CONTEXT", 2), (True, "GENERATION", 8)],
 )
-async def test_worker_profile_control_drains_and_fences_generate(engine_routing, role):
+async def test_worker_profile_control_drains_and_fences_generate(engine_routing, role, size):
     from threading import Event
 
     from grpc_health.v1 import health_pb2
@@ -2277,16 +2306,16 @@ async def test_worker_profile_control_drains_and_fences_generate(engine_routing,
                     profile_name=name,
                     role=role,
                     enable_attention_dp=name == "dep",
-                    attention_tp=1 if name == "dep" else 2,
+                    attention_tp=1 if name == "dep" else size,
                     attention_dp_rank=i if name == "dep" else 0,
                 )
-                for i in range(2)
+                for i in range(size)
             ]
         ]
 
     llm = _FakeLlm([])
     llm.args = _fake_llm_args(
-        tensor_parallel_size=2,
+        tensor_parallel_size=size,
         enable_attention_dp=True,
         cache_transceiver_config=SimpleNamespace(backend="NIXL"),
     )
@@ -2359,7 +2388,7 @@ async def test_worker_profile_control_drains_and_fences_generate(engine_routing,
             await rejected(
                 rpc.GetWorkerProfile(query, metadata=signature), grpc.StatusCode.UNAUTHENTICATED
             )
-            assert initial.data_parallel_size == 2 and initial.active_profile == "dep"
+            assert initial.data_parallel_size == size and initial.active_profile == "dep"
             cmd = pb.SwitchWorkerProfileRequest(
                 worker_id=initial.worker_id, target_profile="tep", operation_id="op"
             )
@@ -2380,7 +2409,7 @@ async def test_worker_profile_control_drains_and_fences_generate(engine_routing,
             old = (("x-trtllm-worker-profile", f"{initial.worker_id}/0"),)
             info_req = server_pb2.GetServerInfoRequest()
             before = await control.GetServerInfo(info_req)
-            assert before.parallelism.data_parallel_size == (1 if engine_routing else 2)
+            assert before.parallelism.data_parallel_size == (1 if engine_routing else size)
             assert before.capacity.max_running_requests == (4 if engine_routing else 8)
             assert before.extra["trtllm_supports_dp_rank_targeting"] is (not engine_routing)
 
@@ -2447,8 +2476,7 @@ async def test_worker_profile_control_drains_and_fences_generate(engine_routing,
             assert result.worker == await get()
             assert result.worker.profile_epoch == 1 and result.worker.data_parallel_size == 1
             assert [(r.rank, r.epoch, r.attention_tp) for r in result.receipts] == [
-                (0, 1, 2),
-                (1, 1, 2),
+                (rank, 1, size) for rank in range(size)
             ]
             assert await switch(cmd) == result
             info = await control.GetServerInfo(server_pb2.GetServerInfoRequest())
@@ -2480,7 +2508,8 @@ async def test_worker_profile_control_drains_and_fences_generate(engine_routing,
             await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
             cmd.expected_epoch = 1
             restored = await switch(cmd)
-            assert restored.worker.profile_epoch == 2 and restored.worker.data_parallel_size == 2
+            assert restored.worker.profile_epoch == 2 and restored.worker.data_parallel_size == size
+            assert [r.attention_dp_rank for r in restored.receipts] == list(range(size))
             assert await control.GetServerInfo(info_req) == before
             cmd.target_profile = "tep"
             cmd.expected_epoch = 2

@@ -480,8 +480,8 @@ def _resolve_worker_profiles(profiles: WorkerProfiles, role: ServerRole,
            for p in resolved):
         kv = primary.kv_cache_config
         xfer = primary.cache_transceiver_config
-        if (primary.tensor_parallel_size != 2
-                or primary.moe_expert_parallel_size != 2
+        tp_size = primary.tensor_parallel_size
+        if (tp_size < 2 or primary.moe_expert_parallel_size != tp_size
                 or primary.pipeline_parallel_size != 1
                 or primary.context_parallel_size != 1
                 or primary.enable_lm_head_tp_in_adp
@@ -496,13 +496,13 @@ def _resolve_worker_profiles(profiles: WorkerProfiles, role: ServerRole,
                 or xfer.backend != "NIXL"
                 or xfer.transceiver_runtime != "PYTHON"):
             raise ValueError(
-                "Changing enable_attention_dp requires native DSV4.1 TP2/EP2, PP1/CP1, "
+                "Changing enable_attention_dp requires native DSV4.1 with TP = EP > 1, PP1/CP1, "
                 "a replicated LM head, Python NIXL and KVCacheV2 without block reuse, "
                 "speculation, LoRA, in-graph sampling, torch.compile or prefill graphs"
             )
     elif not primary.enable_attention_dp:
         raise ValueError(
-            "A TEP2 worker needs a DEP2 alternative to prepare both layouts")
+            "A TEP worker needs a DEP alternative to prepare both layouts")
     return resolved
 
 
@@ -736,9 +736,9 @@ def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     Dense DWDP (``dwdp_config.enable_dense``) gathers dense weights for every
     covered layer in every forward, including decode steps, so it targets
     context servers. :func:`_serving_role` reads the role from
-    ``TRTLLM_DISAGG_ROLE``. ``launch_server`` and external gRPC servers publish
-    it from ``--server_role``; the disaggregated MPI worker publishes it from
-    the server type; a local gRPC server keeps its environment value. A server
+    ``TRTLLM_DISAGG_ROLE``. HTTP and OpenEngine servers publish the explicit
+    ``--server_role`` when supplied. The disaggregated MPI worker publishes
+    the role from the server type. Other servers keep the environment value. A server
     without the context role logs a warning naming the remedy. This check runs
     before the LLM builds, so a refused launch fails before model loading.
 
@@ -806,11 +806,12 @@ def _prepare_worker_profiles(worker_profiles: WorkerProfiles,
     if any(not profile.enable_attention_dp for profile in prepared_profiles):
         # Always load the full-head weights. If the initial profile is TP,
         # select its prepared runner before the frontend opens admission.
+        layout = "DEP" if prepared_profiles[0].enable_attention_dp else "TEP"
         llm_args["enable_attention_dp"] = True
         llm_args["env_overrides"] = {
             **(llm_args.get("env_overrides") or {}),
             ATTENTION_LAYOUT_START:
-            "DEP2" if prepared_profiles[0].enable_attention_dp else "TEP2",
+            f"{layout}{llm_args['tensor_parallel_size']}",
         }
     return prepared_profiles, runtime_control_api_key
 
@@ -2546,7 +2547,7 @@ def serve(
             elif kv_routing_enabled and any(not p.enable_attention_dp
                                             for p in prepared_profiles):
                 raise ConfigInputError(
-                    "DEP2/TEP2 switching requires KV events and OpenEngine KV load reporting to be disabled"
+                    "DEP/TEP switching requires KV events and OpenEngine KV load reporting to be disabled"
                 )
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
@@ -2561,8 +2562,8 @@ def serve(
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
             # Check for unsupported arguments that are silently ignored in gRPC mode
             allow_openengine_role = (grpc_protocol == "openengine"
-                                     and (engine_endpoint is not None
-                                          or prepared_profiles is not None))
+                                     and server_role in (ServerRole.CONTEXT,
+                                                         ServerRole.GENERATION))
             unsupported_args = {
                 "tool_parser":
                 tool_parser,
@@ -2588,7 +2589,10 @@ def serve(
                         f"Argument '{name}' is not supported when running in gRPC mode. "
                         f"The gRPC server is designed for use with external routers that handle "
                         f"these features (e.g., tool parsing, chat templates).")
-            if allow_openengine_role and server_role is not None:
+            fixed_role = None
+            if isinstance(server_role, ServerRole):
+                if engine_endpoint is None and prepared_profiles is None:
+                    fixed_role = server_role.name
                 role = server_role.name.lower()
                 os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
                 llm_args = {
@@ -2657,6 +2661,7 @@ def serve(
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key,
                         worker_profiles=prepared_profiles,
+                        fixed_role=fixed_role,
                         runtime_control_api_key=profile_key,
                         engine_managed_routing=engine_managed_routing)
         else:

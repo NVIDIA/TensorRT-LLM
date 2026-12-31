@@ -13,7 +13,7 @@ import yaml
 from tensorrt_llm._errors import ConfigInputError
 
 # Forwarded to every MPI child through LlmArgs.env_overrides. Both initial
-# layouts load the full-head checkpoint and prepare the TP2 shards from it.
+# layouts load the full-head checkpoint and prepare the TP shards from it.
 ATTENTION_LAYOUT_START = "TRTLLM_WORKER_INITIAL_ATTENTION_LAYOUT"
 
 # Captured when converting the HTTP request into the internal request envelope.

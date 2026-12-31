@@ -221,7 +221,7 @@ class DisaggTransferCoordinator:
         self._started_gen_receives: dict[int, LlmRequest] = {}
 
     def set_attention_layout(self, adp: bool) -> None:
-        """After drain, TP2 ranks must agree on receive order before posting."""
+        """After drain, TP ranks must agree on receive order before posting."""
         self._enable_attention_dp = adp
         self._post_ready_gen_receives_first = self._is_kv_manager_v2 and adp
 

@@ -2047,7 +2047,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         )
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
-            # The resident EP dispatcher sees the same rows on both ranks
+            # The resident EP dispatcher sees the same rows on all ranks
             # after the O-B all-reduce. Keep TP attention metadata unchanged.
             moe_rank_num_tokens=[num_rows] * self.mapping.tp_size
             if self._profile_tp_attention
@@ -5035,12 +5035,16 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
         if (
             not mapping.enable_attention_dp
             or mapping.enable_lm_head_tp_in_adp
-            or mapping.moe_ep_size != 2
+            or mapping.tp_size < 2
+            or mapping.moe_ep_size != mapping.tp_size
+            or tp_mapping.enable_attention_dp
+            or tp_mapping.tp_group != mapping.tp_group
+            or tp_mapping.tp_rank != mapping.tp_rank
             or core.disagg_context_only
             or core.disagg_remote_tail_replay
             or not core.use_engram
         ):
-            raise ValueError("Layout profiles require a complete DEP2 decoder with a full LM head")
+            raise ValueError("Layout profiles require a complete DEP decoder with a full LM head")
         tp_config = self.model_config.copy_with(mapping=tp_mapping)
         layers = tuple(self._post_load_decoder_layers())
         dep = tuple(layer.self_attn for layer in layers)
@@ -5052,7 +5056,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             or e.tp_rank != mapping.tp_rank
             for e in engrams
         ):
-            raise ValueError("TEP2 requires the same Engram head ownership on both layouts")
+            raise ValueError("TEP requires the same Engram head ownership on both layouts")
         tp = []
         # Reuse the model's RoPE cache. YaRN constructs constants via NumPy
         # on a cache miss, so leave the default construction device on CPU.

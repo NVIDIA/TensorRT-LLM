@@ -110,6 +110,7 @@ class OpenEngineServer:
         llm: Initialized TensorRT-LLM LLM instance.
         model: Model name accepted by Generate requests.
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
+        fixed_role: Dedicated local CONTEXT or GENERATION role without profiles.
         worker_profiles: Validated profiles for one local disaggregated worker.
         runtime_control_api_key: Key for signed profile queries and switches.
         engine_managed_routing: Let the engine place requests for the profiled worker.
@@ -127,6 +128,7 @@ class OpenEngineServer:
         frontend: FrontendClient | None = None,
         instance_id: str | None = None,
         subagent_affinity_auth_key: str | None = None,
+        fixed_role: str | None = None,
         worker_profiles: list[ExecutionProfile] | None = None,
         runtime_control_api_key: str | None = None,
         engine_managed_routing: bool = False,
@@ -135,6 +137,17 @@ class OpenEngineServer:
         media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
         remote = remote_engine_capabilities(llm)
+        if fixed_role is not None:
+            if fixed_role not in ("CONTEXT", "GENERATION"):
+                raise ValueError("A fixed worker role must be CONTEXT or GENERATION")
+            if (
+                remote is not None
+                or worker_profiles is not None
+                or getattr(llm.args, "mm_encoder_only", False)
+            ):
+                raise ValueError(
+                    "A fixed role requires a local language model without worker profiles"
+                )
         if engine_managed_routing:
             kv_events = getattr(
                 getattr(llm.args, "kv_cache_config", None), "kv_events_config", None
@@ -210,6 +223,7 @@ class OpenEngineServer:
             media_executor=self._media_executor,
             media_io_kwargs=media_io_kwargs,
             max_media_preparations=max_media_preparations,
+            fixed_role=fixed_role,
             worker_profiles=profile_control.worker if profile_control is not None else None,
             engine_managed_routing=engine_managed_routing,
         )
@@ -435,6 +449,7 @@ def launch_server(
     worker_profiles: list[ExecutionProfile] | None = None,
     runtime_control_api_key: str | None = None,
     engine_managed_routing: bool = False,
+    fixed_role: str | None = None,
 ) -> None:
     """Launch the dedicated OpenEngine gRPC server.
 
@@ -446,6 +461,7 @@ def launch_server(
         report_failure: Records a child exit before startup readiness.
         enable_load_metrics: Enable scheduler-owned routing-load snapshots, independently of KV events.
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
+        fixed_role: Dedicated local CONTEXT or GENERATION role without profiles.
         worker_profiles: Validated profiles for one local disaggregated worker.
         runtime_control_api_key: Key for signed profile queries and switches.
         engine_managed_routing: Let the engine place requests for the profiled worker.
@@ -657,6 +673,7 @@ def launch_server(
                 instance_id=instance_id,
                 media_io_kwargs=media_io_kwargs,
                 subagent_affinity_auth_key=subagent_affinity_auth_key,
+                fixed_role=fixed_role,
                 worker_profiles=worker_profiles,
                 runtime_control_api_key=runtime_control_api_key,
                 engine_managed_routing=engine_managed_routing,

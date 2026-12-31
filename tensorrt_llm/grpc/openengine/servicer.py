@@ -337,11 +337,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         worker_profiles: "WorkerProfileServing | None" = None,
         media_io_kwargs: dict[str, Any] | None = None,
         engine_managed_routing: bool = False,
+        fixed_role: str | None = None,
     ) -> None:
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
         self.worker_profiles = worker_profiles
+        self._fixed_role = fixed_role
         self.engine_managed_routing = engine_managed_routing
         self._input_executor = input_executor
         self._media_executor = media_executor
@@ -418,6 +420,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
     def supported_media_modalities(self) -> frozenset[str]:
         """Cached media modalities."""
         return self._media_capabilities.modalities
+
+    @property
+    def worker_role(self) -> str | None:
+        """Return the dedicated local role, or None for per-request routing."""
+        if self.worker_profiles is not None:
+            return self.worker_profiles.current.role
+        return self._fixed_role
 
     def active_request_count(self) -> int:
         """Requests accepted and not yet completed."""
@@ -622,12 +631,14 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             disaggregated_params = disaggregated_params_from_request(
                 request, is_remote=facts.remote is not None
             )
-            if profiles is not None:
-                phase = "context_only" if profiles.current.role == "CONTEXT" else "generation_only"
+            role = self.worker_role
+            if role is not None:
+                phase = "context_only" if role == "CONTEXT" else "generation_only"
                 if disaggregated_params is None or disaggregated_params.request_type != phase:
                     raise ValueError("Request does not match the active worker role")
-                # Admission pins the epoch until Generate releases the stream.
-                disaggregated_params.worker_assignment = profiles.assignment
+                if profiles is not None:
+                    # Admission pins the epoch until Generate releases the stream.
+                    disaggregated_params.worker_assignment = profiles.assignment
             is_prefill = (
                 disaggregated_params is not None
                 and disaggregated_params.request_type == "context_only"

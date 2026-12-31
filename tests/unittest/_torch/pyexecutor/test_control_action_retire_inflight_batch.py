@@ -257,8 +257,13 @@ class TestHandleControlRequest:
         assert ex._role_switch_result.result(timeout=0) is None
         assert not ex.control_requests
 
-    @pytest.mark.parametrize("matching", [False, True])
-    def test_profile_switch_requires_matching_rank_receipts(self, monkeypatch, cuda_sync, matching):
+    @pytest.mark.parametrize(
+        "size,adp,mismatch",
+        [(2, True, "profile_name"), (2, True, None), (8, False, None), (8, False, "attention_tp")],
+    )
+    def test_profile_switch_requires_matching_rank_receipts(
+        self, monkeypatch, cuda_sync, size, adp, mismatch
+    ):
         from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
         from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
 
@@ -289,11 +294,23 @@ class TestHandleControlRequest:
 
         def gather(item):
             if isinstance(item, dict):
-                return [item, dict(item, rank=1, profile_name="gen" if matching else "wrong")]
-            return [item, item]
+                receipts = [dict(item, rank=i) for i in range(size)]
+                if mismatch == "profile_name":
+                    receipts[-1]["profile_name"] = "wrong"
+                elif mismatch == "attention_tp":
+                    receipts[-1]["attention_tp"] = 2
+                return receipts
+            return [item] * size
 
-        ex.dist = SimpleNamespace(rank=0, world_size=2, tp_allgather=gather)
-        target = ExecutionProfile("gen", "GENERATION", True, 32, 1024)
+        def activate(adp, epoch):
+            ex.enable_attention_dp = adp
+            return dict(
+                attention_tp=size, attention_heads=8, attention_dp_rank=0, context_endpoint="ctx"
+            )
+
+        ex.dist = SimpleNamespace(rank=0, world_size=size, tp_size=size, tp_allgather=gather)
+        monkeypatch.setattr(ex, "_change_attention_layout", activate, raising=False)
+        target = ExecutionProfile("gen", "GENERATION", adp, 32, 1024)
         ex.control_requests[0].role_switch = (target, 1, True)
         # The final batch can publish a write after the first idle vote.
         transport.is_forward_hot_reload_idle.side_effect = [True, False, True, True]
@@ -301,12 +318,20 @@ class TestHandleControlRequest:
         assert not ex._role_switch_result.done()
         transport.prepare_profile_switch.assert_not_called()
         assert ex.scheduler.max_num_requests == 64
+        if mismatch == "attention_tp":
+            with pytest.raises(RuntimeError, match="Inconsistent attention activation"):
+                ex._handle_control_request()
+            transport.publish_attention_endpoint.assert_not_called()
+            transport.finish_profile_switch.assert_not_called()
+            return
         ex._handle_control_request()
         transport.prepare_profile_switch.assert_called_once()
         assert 0 < transport.prepare_profile_switch.call_args.args[0] <= 60
-        if matching:
+        if mismatch is None:
             transport.finish_profile_switch.assert_called_once()
-            assert len(ex._role_switch_result.result(timeout=0)) == 2
+            assert len(ex._role_switch_result.result(timeout=0)) == size
+            if not target.enable_attention_dp:
+                transport.publish_attention_endpoint.assert_called_once_with("ctx")
             assert ex.scheduler.max_num_requests == 32
         else:
             transport.finish_profile_switch.assert_not_called()

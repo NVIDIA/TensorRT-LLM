@@ -10513,12 +10513,12 @@ class PyExecutor:
         model = getattr(self.model_engine.model, "_orig_mod",
                         self.model_engine.model)
         if (self.dist.rank != 0 or self.dist.world_size != self.dist.tp_size
-                or self.dist.tp_size != 2 or not self.enable_attention_dp
+                or self.dist.tp_size < 2 or not self.enable_attention_dp
                 or self.kv_cache_transceiver is None
                 or self.kv_connector_manager is not None
                 or not callable(getattr(model, "prepare_role_switch", None))):
             raise RuntimeError(
-                "Worker profiles require a resident DSV4.1 DEP2 transceiver.")
+                "Worker profiles require a resident DSV4.1 DEP transceiver.")
         initial = profiles[0]
         if any(not p.enable_attention_dp for p in profiles):
             from ..attention.backends.sparse.csa2.cache_manager import \
@@ -10532,7 +10532,7 @@ class PyExecutor:
                     or self._kv_load_tracker.enabled
                     or self.kv_cache_transceiver.pipeline_transfer_enabled):
                 raise ValueError(
-                    "TEP2 requires both runners, replicated CSA2 KV, "
+                    "TEP requires both runners, replicated CSA2 KV, "
                     "no reuse or KV load routing, and non-pipelined NIXL")
         for profile in profiles:
             if (profile.max_num_tokens != initial.max_num_tokens or
@@ -10554,8 +10554,7 @@ class PyExecutor:
 
         if not initial.enable_attention_dp:
             if self.switch_worker_profile(initial.name, 0, 30.0) is None:
-                raise RuntimeError(
-                    "Could not activate the initial TEP2 profile")
+                raise RuntimeError("Could not activate the initial TEP profile")
 
     def switch_worker_profile(self, name: str, epoch: int, timeout: float):
         if type(epoch) is not int or not math.isfinite(timeout) or timeout <= 0:
@@ -10700,14 +10699,14 @@ class PyExecutor:
         if change_layout or any("attention_tp" in r for r in receipts):
             # Once the executor changes collective order, all ranks must either
             # use the new layout or fail together before another iteration.
+            expected_tp = 1 if target.enable_attention_dp else self.dist.tp_size
             if (len(receipts) != self.dist.world_size
                     or not receipts[0].get("context_endpoint")
                     or len({r.get("attention_heads")
                             for r in receipts}) != 1
                     or any("error" in r or r.get("rank") != rank or r.get(
                         "enable_attention_dp") != target.enable_attention_dp
-                           or r.get("attention_tp") !=
-                           (1 if target.enable_attention_dp else 2)
+                           or r.get("attention_tp") != expected_tp
                            or r.get("attention_dp_rank") !=
                            (rank if target.enable_attention_dp else 0)
                            for rank, r in enumerate(receipts))):
