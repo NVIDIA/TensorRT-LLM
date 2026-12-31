@@ -186,14 +186,32 @@ def _tensor_byte_range(buf: torch.Tensor) -> tuple[int, int, int]:
     """Return ``(storage_ptr, start_byte, end_byte)`` spanning ``buf``."""
     storage_ptr = int(buf.untyped_storage().data_ptr())
     elem_bytes = buf.element_size()
-    start = storage_ptr + int(buf.storage_offset()) * elem_bytes
+    lo_off = int(buf.storage_offset())
     if buf.numel() == 0:
-        return (storage_ptr, start, start)
-    span_elems = 1
+        pos = storage_ptr + lo_off * elem_bytes
+        return (storage_ptr, pos, pos)
+    hi_off = lo_off
     for dim, stride in zip(buf.shape, buf.stride()):
         if dim > 1:
-            span_elems += (int(dim) - 1) * abs(int(stride))
-    return (storage_ptr, start, start + span_elems * elem_bytes)
+            delta = (int(dim) - 1) * int(stride)
+            if delta >= 0:
+                hi_off += delta
+            else:
+                lo_off += delta
+    return (
+        storage_ptr,
+        storage_ptr + lo_off * elem_bytes,
+        storage_ptr + (hi_off + 1) * elem_bytes,
+    )
+
+
+def _tensors_overlap_bytes(a: Optional[torch.Tensor], b: Optional[torch.Tensor]) -> bool:
+    """Return True when ``a`` and ``b`` overlap in the same storage."""
+    if a is None or b is None or a.device != b.device:
+        return False
+    a_sptr, a_lo, a_hi = _tensor_byte_range(a)
+    b_sptr, b_lo, b_hi = _tensor_byte_range(b)
+    return a_sptr == b_sptr and a_lo < b_hi and b_lo < a_hi
 
 
 class _DSAStagingSlot:
@@ -578,6 +596,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         _dsa_state_owner_id: Optional[int]
         _dsa_host_ix_ref: Optional[weakref.ref[torch.Tensor]]
         _dsa_host_ix_populated_rows: Optional[int]
+        _dsa_writer_state: Optional[list]
 
     # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
     mixed_precision_block_offsets_redirect: ClassVar[bool] = False
@@ -971,6 +990,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self._dsa_table_pool = None
             self._dsa_host_ix_ref = None
             self._dsa_host_ix_populated_rows = None
+            self._dsa_writer_state = None
         self._dsa_state_owner_id = id(self)
 
     def _get_local_host_ix_populated_rows(self, host_ix: torch.Tensor) -> Optional[int]:
@@ -986,11 +1006,24 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._dsa_host_ix_ref = weakref.ref(host_ix)
         self._dsa_host_ix_populated_rows = rows
 
-    def _mark_local_host_ix_extent_unknown(self) -> None:
-        if self._owns_local_state():
-            self._dsa_host_ix_populated_rows = None
-        else:
+    def _mark_local_host_ix_extent_unknown(
+        self,
+        *,
+        written_tensors: Optional[tuple[Optional[torch.Tensor], ...]] = None,
+    ) -> None:
+        if not self._owns_local_state():
             self._detach_inherited_local_state()
+            return
+        if written_tensors is None:
+            self._dsa_host_ix_populated_rows = None
+            return
+        ref = getattr(self, "_dsa_host_ix_ref", None)
+        tracked = ref() if ref is not None else None
+        if tracked is None:
+            self._dsa_host_ix_populated_rows = None
+            return
+        if any(_tensors_overlap_bytes(tracked, tensor) for tensor in written_tensors):
+            self._dsa_host_ix_populated_rows = None
 
     def _get_copy_state(
         self, *, create: bool = False, owner: Optional[object] = None
@@ -1055,10 +1088,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 cls._on_owner_storages_released(obj, storage_ptrs)
             elif storage_ptrs is None:
                 cls._invalidate_shadows_for_owner(owner_id)
-                cls._queue_forget_writer_owner(owner_id)
             else:
                 cls._invalidate_shadows_for_storages(storage_ptrs)
-                cls._queue_forget_writer_storages(storage_ptrs)
 
         register_hook(_on_release)
         setattr(owner, "_dsa_release_hook_registered", True)
@@ -1114,6 +1145,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         ]
         storage_ptrs = {int(v.untyped_storage().data_ptr()) for v in views}
         seen_owners: set[int] = set()
+        writer_candidates: list[object] = []
         for candidate in (
             table_pool,
             getattr(self, "cuda_graph_buffers", None),
@@ -1121,12 +1153,15 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             if candidate is None or id(candidate) in seen_owners:
                 continue
             seen_owners.add(id(candidate))
+            writer_candidates.append(candidate)
             pool_state: Optional[_DSACopyState] = getattr(candidate, "_dsa_copy_state", None)
             if pool_state is not None:
                 pool_state.copies.forget_tensors(views)
                 for v in views:
                     pool_state.clear_clamped(v)
         if owns_local:
+            if id(self) not in seen_owners:
+                writer_candidates.append(self)
             local_state: Optional[_DSACopyState] = getattr(self, "_dsa_copy_state", None)
             if local_state is not None:
                 local_state.clear()
@@ -1146,7 +1181,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             or getattr(self, "cuda_graph_buffers", None) is not None
         ):
             self._invalidate_shadows_for_storages(storage_ptrs)
-            self._queue_forget_writer_storages(storage_ptrs)
+            for candidate in writer_candidates:
+                self._queue_forget_writer_for_owner(candidate, storage_ptrs)
 
     def _copy_clamped_rows(
         self,
@@ -1320,6 +1356,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 indexer_params = Indexer.build_indexer_params(self)
                 self._snapshot_draft_host_copies = True
                 try:
+                    self._mark_local_host_ix_extent_unknown(
+                        written_tensors=(
+                            self.host_indexer_k_cache_block_offsets,
+                            self.host_slot_mapping_fp8,
+                            self.host_slot_mapping_scale,
+                        )
+                    )
                     self.prepare_for_indexer_k_cache()
                     self._refresh_expanded_block_table()
                     Indexer.recompute_slot_mappings(self, indexer_params=indexer_params)
@@ -2315,7 +2358,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             has_overlap = False
             is_proven_private = False
         force_rebuild = (not is_exclusive) or (not is_byte_preserving) or has_overlap
-        self._mark_local_host_ix_extent_unknown()
+        self._mark_local_host_ix_extent_unknown(
+            written_tensors=(self.host_indexer_k_cache_block_offsets,)
+        )
         if dev_bt is not None and dev_ix is not None:
             self._invalidate_shadows_for_storages(
                 {
@@ -2344,6 +2389,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         offsets_dst = dev_ix[: self.num_seqs]
         offsets_src = self.host_indexer_k_cache_block_offsets[: self.num_seqs]
         queued_write = False
+        upload_exc = False
         try:
             if getattr(self, "_snapshot_draft_host_copies", False):
                 state = self._get_copy_state(create=False, owner=table_owner)
@@ -2413,9 +2459,22 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                     force=force_rebuild,
                     owner=table_owner,
                 )
+        except BaseException:
+            upload_exc = True
+            err_state = self._get_copy_state(create=False, owner=table_owner)
+            if err_state is not None:
+                err_state.copies.invalidate(dev_ix)
+                err_state.clear_clamped(dev_ix)
+            raise
         finally:
             if queued_write and not is_proven_private and dev_bt is not None and dev_ix is not None:
-                self._record_writer_access(table_owner, dev_bt, dev_ix)
+                if upload_exc:
+                    try:
+                        self._record_writer_access(table_owner, dev_bt, dev_ix)
+                    except Exception:
+                        pass
+                else:
+                    self._record_writer_access(table_owner, dev_bt, dev_ix)
         return pool_indices
 
     def set_skip_topk(self, skip: bool) -> None:
@@ -2908,11 +2967,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     _BULK_DIRTY_ROWS_THRESHOLD: ClassVar[int] = 16
     _use_incremental_ix_bt_shadow: ClassVar[bool] = True
     # Storage writer tracker for cross-owner overlap detection and cross-stream ordering:
-    # storage_ptr -> {owner_id: (start_byte, end_byte, owner_ref, last_event, last_stream_handle)}
+    # storage_ptr -> {owner_id: (start_byte, end_byte, owner_ref, pending_events, gen, retired)}
     _STORAGE_WRITER_LOCK: ClassVar[threading.Lock] = threading.Lock()
     _STORAGE_WRITER_REGISTRY: ClassVar[dict] = {}
     _STORAGE_WRITER_FINALIZERS: ClassVar[dict] = {}
-    _PENDING_WRITER_OWNER_RETIREMENTS: ClassVar[deque[tuple[object, object]]] = deque()
+    _STORAGE_WRITER_GEN: ClassVar[int] = 0
+    _RETIRED_WRITER_PTRS: ClassVar[set[int]] = set()
+    _PENDING_WRITER_OWNER_RETIREMENTS: ClassVar[deque[tuple[int, object]]] = deque()
 
     @classmethod
     def _detach_shadow_finalizers(cls, shadow: Optional[dict]) -> None:
@@ -2970,55 +3031,148 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             if key[1] == owner_id:
                 cls._pop_global_ix_bt_shadow(key)
 
+    @staticmethod
+    def _live_writer_events(
+        events: tuple[tuple[torch.cuda.Event, int], ...],
+    ) -> tuple[tuple[torch.cuda.Event, int], ...]:
+        if not events:
+            return ()
+        return tuple((ev, sh) for ev, sh in events if not ev.query())
+
     @classmethod
     def _retire_writer_owner(cls, owner_id: int, token: object) -> None:
         """Queue an owner ID for lock-free cleanup from a GC finalizer."""
         cls._PENDING_WRITER_OWNER_RETIREMENTS.append((owner_id, token))
 
     @classmethod
-    def _queue_forget_writer_owner(cls, owner_id: int) -> None:
-        """Queue unconditional owner cleanup without acquiring ``_STORAGE_WRITER_LOCK``."""
-        cls._PENDING_WRITER_OWNER_RETIREMENTS.append((owner_id, None))
+    def _queue_forget_writer_for_owner(
+        cls, owner: object, storage_ptrs: Optional[set[int]] = None
+    ) -> None:
+        """Queue one-shot lock-free cleanup only for storages this owner registered."""
+        if isinstance(owner, DSAtrtllmAttentionMetadata) and not owner._owns_local_state():
+            return
+        wstate = getattr(owner, "_dsa_writer_state", None)
+        if wstate is None:
+            return
+        owner_id = id(owner)
+        last_gen, retired_gen, ptr_gens, retired_ptr_gens = wstate
+        if storage_ptrs is None:
+            if last_gen > retired_gen:
+                wstate[1] = last_gen
+                retired_ptr_gens.update(ptr_gens)
+                cls._PENDING_WRITER_OWNER_RETIREMENTS.append((owner_id, ("owner", last_gen)))
+            return
+        pending_pairs: list[tuple[int, int]] = []
+        for sptr in storage_ptrs:
+            pgen = ptr_gens.get(sptr, 0)
+            if pgen > retired_gen and pgen > retired_ptr_gens.get(sptr, 0):
+                retired_ptr_gens[sptr] = pgen
+                pending_pairs.append((sptr, pgen))
+        if pending_pairs:
+            cls._PENDING_WRITER_OWNER_RETIREMENTS.append(
+                (owner_id, ("storages", tuple(pending_pairs)))
+            )
 
     @classmethod
-    def _queue_forget_writer_storages(cls, storage_ptrs: set[int]) -> None:
-        """Queue storage cleanup without acquiring ``_STORAGE_WRITER_LOCK``."""
-        if storage_ptrs:
-            cls._PENDING_WRITER_OWNER_RETIREMENTS.append(("storages", frozenset(storage_ptrs)))
-
-    @classmethod
-    def _remove_writer_owner_locked(cls, owner_id: int) -> None:
-        empty_ptrs = []
-        for sptr, owners in cls._STORAGE_WRITER_REGISTRY.items():
-            owners.pop(owner_id, None)
-            if not owners:
-                empty_ptrs.append(sptr)
-        for sptr in empty_ptrs:
+    def _retire_writer_storage_locked(
+        cls,
+        sptr: int,
+        owner_id: int,
+        *,
+        max_gen: Optional[int],
+    ) -> bool:
+        """Retire ``owner_id`` at ``sptr`` up to ``max_gen``; return True if still retained."""
+        owners = cls._STORAGE_WRITER_REGISTRY.get(sptr)
+        if not owners:
+            return False
+        entry = owners.get(owner_id)
+        if entry is None:
+            return False
+        lo, hi, o_ref, o_events, o_gen, _o_retired = entry
+        if max_gen is not None and o_gen > max_gen:
+            return True
+        live_events = cls._live_writer_events(o_events)
+        if live_events:
+            owners[owner_id] = (lo, hi, o_ref, live_events, o_gen, True)
+            cls._RETIRED_WRITER_PTRS.add(sptr)
+            return True
+        owners.pop(owner_id, None)
+        if not owners:
             cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+            cls._RETIRED_WRITER_PTRS.discard(sptr)
+        return False
+
+    @classmethod
+    def _retire_writer_owner_locked(
+        cls,
+        owner_id: int,
+        *,
+        max_gen: Optional[int],
+    ) -> bool:
+        """Retire all entries of ``owner_id`` up to ``max_gen``; return True if any remain."""
+        still_retained = False
+        for sptr in list(cls._STORAGE_WRITER_REGISTRY):
+            if cls._retire_writer_storage_locked(sptr, owner_id, max_gen=max_gen):
+                still_retained = True
+        return still_retained
+
+    @classmethod
+    def _prune_retired_writer_ptrs_locked(cls) -> None:
+        if not cls._RETIRED_WRITER_PTRS:
+            return
+        for sptr in list(cls._RETIRED_WRITER_PTRS):
+            owners = cls._STORAGE_WRITER_REGISTRY.get(sptr)
+            if not owners:
+                cls._RETIRED_WRITER_PTRS.discard(sptr)
+                continue
+            any_retired = False
+            for oid, entry in list(owners.items()):
+                lo, hi, o_ref, o_events, o_gen, o_retired = entry
+                if not o_retired and o_ref() is not None:
+                    continue
+                live_events = cls._live_writer_events(o_events)
+                if live_events:
+                    owners[oid] = (lo, hi, o_ref, live_events, o_gen, True)
+                    any_retired = True
+                else:
+                    owners.pop(oid, None)
+            if not owners:
+                cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+                cls._RETIRED_WRITER_PTRS.discard(sptr)
+            elif not any_retired:
+                cls._RETIRED_WRITER_PTRS.discard(sptr)
 
     @classmethod
     def _drain_retired_writer_owners_locked(cls) -> None:
         while True:
             try:
-                key, payload = cls._PENDING_WRITER_OWNER_RETIREMENTS.popleft()
+                owner_id, payload = cls._PENDING_WRITER_OWNER_RETIREMENTS.popleft()
             except IndexError:
-                return
-            if key == "storages":
-                for sptr in payload:  # type: ignore[union-attr]
-                    cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+                break
+            if isinstance(payload, tuple) and len(payload) == 2 and payload[0] == "owner":
+                max_gen = int(payload[1])
+                still_live = cls._retire_writer_owner_locked(owner_id, max_gen=max_gen)
+                if not still_live:
+                    entry = cls._STORAGE_WRITER_FINALIZERS.get(owner_id)
+                    if entry is not None:
+                        obj = entry[2]()
+                        wstate = (
+                            getattr(obj, "_dsa_writer_state", None) if obj is not None else None
+                        )
+                        if obj is None or wstate is None or wstate[0] <= max_gen:
+                            cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
+                            entry[1].detach()
                 continue
-            owner_id = int(key)  # type: ignore[arg-type]
+            if isinstance(payload, tuple) and len(payload) == 2 and payload[0] == "storages":
+                for sptr, pgen in payload[1]:
+                    cls._retire_writer_storage_locked(int(sptr), owner_id, max_gen=int(pgen))
+                continue
             entry = cls._STORAGE_WRITER_FINALIZERS.get(owner_id)
-            if payload is None:
-                if entry is not None:
-                    cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
-                    entry[1].detach()
-                cls._remove_writer_owner_locked(owner_id)
-                continue
             if entry is None or entry[0] is not payload:
                 continue
             cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
-            cls._remove_writer_owner_locked(owner_id)
+            cls._retire_writer_owner_locked(owner_id, max_gen=None)
+        cls._prune_retired_writer_ptrs_locked()
 
     @classmethod
     def _forget_writer_owner(cls, owner_id: int) -> None:
@@ -3027,7 +3181,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             entry = cls._STORAGE_WRITER_FINALIZERS.pop(owner_id, None)
             if entry is not None:
                 entry[1].detach()
-            cls._remove_writer_owner_locked(owner_id)
+            cls._retire_writer_owner_locked(owner_id, max_gen=None)
 
     @classmethod
     def _forget_writer_storages(cls, storage_ptrs: Optional[set[int]]) -> None:
@@ -3036,12 +3190,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             if storage_ptrs is None:
                 cls._PENDING_WRITER_OWNER_RETIREMENTS.clear()
                 cls._STORAGE_WRITER_REGISTRY.clear()
+                cls._RETIRED_WRITER_PTRS.clear()
+                cls._STORAGE_WRITER_GEN = 0
                 for entry in cls._STORAGE_WRITER_FINALIZERS.values():
                     entry[1].detach()
                 cls._STORAGE_WRITER_FINALIZERS.clear()
                 return
             for sptr in storage_ptrs:
-                cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+                owners = cls._STORAGE_WRITER_REGISTRY.get(sptr)
+                if not owners:
+                    continue
+                for oid in list(owners):
+                    cls._retire_writer_storage_locked(sptr, oid, max_gen=None)
 
     @classmethod
     def _on_owner_storages_released(
@@ -3063,10 +3223,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                     ring.clear()
                 rings.clear()
             cls._invalidate_shadows_for_owner(id(owner))
-            cls._queue_forget_writer_owner(id(owner))
+            cls._queue_forget_writer_for_owner(owner, None)
         else:
             cls._invalidate_shadows_for_storages(storage_ptrs)
-            cls._queue_forget_writer_storages(storage_ptrs)
+            cls._queue_forget_writer_for_owner(owner, storage_ptrs)
 
     @classmethod
     def _get_owner_staging_ring(
@@ -3194,12 +3354,19 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 for other_id, entry in list(owners.items()):
                     if other_id == owner_id:
                         continue
-                    o_lo, o_hi, o_ref, _o_ev, _o_sh = entry
-                    if o_ref() is None:
-                        owners.pop(other_id, None)
-                        continue
+                    o_lo, o_hi, o_ref, o_events, o_gen, o_retired = entry
+                    if o_retired or o_ref() is None:
+                        live_events = cls._live_writer_events(o_events)
+                        if not live_events:
+                            owners.pop(other_id, None)
+                            continue
+                        owners[other_id] = (o_lo, o_hi, o_ref, live_events, o_gen, True)
+                        cls._RETIRED_WRITER_PTRS.add(sptr)
                     if lo < o_hi and o_lo < hi:
                         return True
+                if not owners:
+                    cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+                    cls._RETIRED_WRITER_PTRS.discard(sptr)
         return False
 
     @classmethod
@@ -3210,13 +3377,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         dev_ix: torch.Tensor,
         *,
         has_overlap: bool,
-    ) -> None:
+    ) -> bool:
         owner_id = id(owner)
         bt_sptr, bt_lo, bt_hi = _tensor_byte_range(dev_bt)
         ix_sptr, ix_lo, ix_hi = _tensor_byte_range(dev_ix)
         events_to_wait: list[torch.cuda.Event] = []
         seen_event_ids: set[int] = set()
         other_owners: list[object] = []
+        found_other_overlap = False
         capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         cur_stream = (
             torch.cuda.current_stream(dev_bt.device) if dev_bt.is_cuda and not capturing else None
@@ -3229,42 +3397,48 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 if not owners:
                     continue
                 for other_id, entry in list(owners.items()):
-                    o_lo, o_hi, o_ref, o_ev, o_sh = entry
+                    o_lo, o_hi, o_ref, o_events, o_gen, o_retired = entry
                     other_obj = o_ref()
-                    if other_obj is None:
-                        owners.pop(other_id, None)
-                        continue
+                    if o_retired or other_obj is None:
+                        live_events = cls._live_writer_events(o_events)
+                        if not live_events:
+                            owners.pop(other_id, None)
+                            continue
+                        owners[other_id] = (o_lo, o_hi, o_ref, live_events, o_gen, True)
+                        cls._RETIRED_WRITER_PTRS.add(sptr)
+                        o_events = live_events
                     if not (lo < o_hi and o_lo < hi):
                         continue
-                    if other_id == owner_id:
-                        if (
-                            o_ev is not None
-                            and cur_stream is not None
-                            and o_sh is not None
-                            and o_sh != cur_stream_handle
-                            and id(o_ev) not in seen_event_ids
-                        ):
-                            seen_event_ids.add(id(o_ev))
-                            events_to_wait.append(o_ev)
+                    if other_id == owner_id and other_obj is owner:
+                        if cur_stream is not None:
+                            for o_ev, o_sh in o_events:
+                                if o_sh != cur_stream_handle and id(o_ev) not in seen_event_ids:
+                                    seen_event_ids.add(id(o_ev))
+                                    events_to_wait.append(o_ev)
                     else:
-                        if (
-                            o_ev is not None
-                            and cur_stream is not None
-                            and id(o_ev) not in seen_event_ids
-                        ):
-                            seen_event_ids.add(id(o_ev))
-                            events_to_wait.append(o_ev)
-                        other_owners.append(other_obj)
+                        found_other_overlap = True
+                        if cur_stream is not None:
+                            for o_ev, _o_sh in o_events:
+                                if id(o_ev) not in seen_event_ids:
+                                    seen_event_ids.add(id(o_ev))
+                                    events_to_wait.append(o_ev)
+                        if other_obj is not None:
+                            other_owners.append(other_obj)
+                if not owners:
+                    cls._STORAGE_WRITER_REGISTRY.pop(sptr, None)
+                    cls._RETIRED_WRITER_PTRS.discard(sptr)
         if cur_stream is not None:
             for ev in events_to_wait:
                 cur_stream.wait_event(ev)
-        if has_overlap or other_owners:
+        if has_overlap or found_other_overlap:
             storage_ptrs = {bt_sptr, ix_sptr}
             cls._invalidate_shadows_for_storages(storage_ptrs)
             for other_obj in other_owners:
                 other_state: Optional[_DSACopyState] = getattr(other_obj, "_dsa_copy_state", None)
                 if other_state is not None:
                     other_state.forget_storages(storage_ptrs)
+            return True
+        return False
 
     @classmethod
     def _record_writer_access(
@@ -3273,6 +3447,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         dev_bt: torch.Tensor,
         dev_ix: torch.Tensor,
     ) -> None:
+        if isinstance(owner, DSAtrtllmAttentionMetadata) and not owner._owns_local_state():
+            owner._detach_inherited_local_state()
+        cls._ensure_owner_release_hook(owner)
         owner_id = id(owner)
         bt_sptr, bt_lo, bt_hi = _tensor_byte_range(dev_bt)
         ix_sptr, ix_lo, ix_hi = _tensor_byte_range(dev_ix)
@@ -3290,20 +3467,46 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         owner_ref = weakref.ref(owner)
         with cls._STORAGE_WRITER_LOCK:
             cls._drain_retired_writer_owners_locked()
+            cls._STORAGE_WRITER_GEN += 1
+            gen = cls._STORAGE_WRITER_GEN
             existing = cls._STORAGE_WRITER_FINALIZERS.get(owner_id)
             if existing is None or existing[2]() is not owner:
                 if existing is not None:
                     existing[1].detach()
-                    cls._remove_writer_owner_locked(owner_id)
+                    cls._retire_writer_owner_locked(owner_id, max_gen=None)
                 token = object()
                 cls._STORAGE_WRITER_FINALIZERS[owner_id] = (
                     token,
                     weakref.finalize(owner, cls._retire_writer_owner, owner_id, token),
                     owner_ref,
                 )
+            wstate = getattr(owner, "_dsa_writer_state", None)
+            if wstate is None:
+                wstate = [gen, 0, {}, {}]
+                setattr(owner, "_dsa_writer_state", wstate)
+                if isinstance(owner, DSAtrtllmAttentionMetadata):
+                    owner._dsa_state_owner_id = owner_id
+            else:
+                wstate[0] = gen
+            ptr_gens: dict[int, int] = wstate[2]
             for sptr, lo, hi in ((bt_sptr, bt_lo, bt_hi), (ix_sptr, ix_lo, ix_hi)):
+                ptr_gens[sptr] = gen
                 owners = cls._STORAGE_WRITER_REGISTRY.setdefault(sptr, {})
-                owners[owner_id] = (lo, hi, owner_ref, ev, stream_handle)
+                prev = owners.get(owner_id)
+                prev_live: tuple[tuple[torch.cuda.Event, int], ...] = ()
+                if prev is not None:
+                    p_lo, p_hi, _p_ref, p_events, _p_gen, _p_retired = prev
+                    prev_live = cls._live_writer_events(p_events)
+                    if prev_live:
+                        lo = min(lo, p_lo)
+                        hi = max(hi, p_hi)
+                if ev is not None and stream_handle is not None:
+                    merged_events = tuple(
+                        (pev, psh) for pev, psh in prev_live if psh != stream_handle
+                    ) + ((ev, stream_handle),)
+                else:
+                    merged_events = prev_live
+                owners[owner_id] = (lo, hi, owner_ref, merged_events, gen, False)
 
     @classmethod
     def _lookup_valid_ix_bt_shadow(
@@ -3349,6 +3552,36 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         return shadow
 
     @classmethod
+    def _publish_global_ix_bt_shadow(
+        cls,
+        shadow: dict,
+        cache_manager: object,
+        table_owner: object,
+    ) -> None:
+        """Publish ``shadow`` into ``_GLOBAL_IX_BT_SHADOWS`` while enforcing the entry cap."""
+        key = shadow["key"]
+        cls._pop_global_ix_bt_shadow(key)
+        mgr_id = id(cache_manager)
+        owner_id = id(table_owner)
+        for old_key in list(cls._GLOBAL_IX_BT_SHADOWS):
+            if old_key[0] == mgr_id and old_key[1] == owner_id:
+                cls._pop_global_ix_bt_shadow(old_key)
+        if len(cls._GLOBAL_IX_BT_SHADOWS) >= cls._MAX_GLOBAL_SHADOWS:
+            dead_keys = [
+                k
+                for k, v in cls._GLOBAL_IX_BT_SHADOWS.items()
+                if v["mgr_ref"]() is None or v["pool_ref"]() is None
+            ]
+            for dk in dead_keys:
+                cls._pop_global_ix_bt_shadow(dk)
+            while len(cls._GLOBAL_IX_BT_SHADOWS) >= cls._MAX_GLOBAL_SHADOWS:
+                cls._pop_global_ix_bt_shadow(next(iter(cls._GLOBAL_IX_BT_SHADOWS)))
+        cls._GLOBAL_IX_BT_SHADOWS[key] = shadow
+        fin_mgr = weakref.finalize(cache_manager, cls._pop_global_ix_bt_shadow, key)
+        fin_pool = weakref.finalize(table_owner, cls._pop_global_ix_bt_shadow, key)
+        shadow["finalizers"] = (fin_mgr, fin_pool)
+
+    @classmethod
     def _get_or_create_ix_bt_shadow(
         cls,
         cache_manager: object,
@@ -3359,6 +3592,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         *,
         num_blocks_total: int,
         page_scale: int,
+        existing_shadow: Optional[dict] = None,
+        publish: bool = True,
     ) -> tuple[dict, bool]:
         """Return ``(shadow, created_fresh)`` tracking ``block_table`` and indexer offsets."""
         key = (
@@ -3376,33 +3611,23 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         ix_storage_ptr = int(ix_storage.data_ptr())
         bt_storage_nbytes = int(bt_storage.nbytes())
         ix_storage_nbytes = int(ix_storage.nbytes())
-        shadow = cls._lookup_valid_ix_bt_shadow(
-            cache_manager,
-            table_owner,
-            dev_bt,
-            dev_ix,
-            num_blocks_total=num_blocks_total,
-            page_scale=page_scale,
+        shadow = (
+            existing_shadow
+            if existing_shadow is not None
+            else (
+                cls._lookup_valid_ix_bt_shadow(
+                    cache_manager,
+                    table_owner,
+                    dev_bt,
+                    dev_ix,
+                    num_blocks_total=num_blocks_total,
+                    page_scale=page_scale,
+                )
+                if publish
+                else None
+            )
         )
         if shadow is None:
-            cls._pop_global_ix_bt_shadow(key)
-            # Evict any superseded shadow belonging to the same (manager, owner) pair
-            # when tensors were replaced or view height changed.
-            mgr_id = id(cache_manager)
-            owner_id = id(table_owner)
-            for old_key in list(cls._GLOBAL_IX_BT_SHADOWS):
-                if old_key[0] == mgr_id and old_key[1] == owner_id:
-                    cls._pop_global_ix_bt_shadow(old_key)
-            if len(cls._GLOBAL_IX_BT_SHADOWS) >= cls._MAX_GLOBAL_SHADOWS:
-                dead_keys = [
-                    k
-                    for k, v in cls._GLOBAL_IX_BT_SHADOWS.items()
-                    if v["mgr_ref"]() is None or v["pool_ref"]() is None
-                ]
-                for dk in dead_keys:
-                    cls._pop_global_ix_bt_shadow(dk)
-                while len(cls._GLOBAL_IX_BT_SHADOWS) >= cls._MAX_GLOBAL_SHADOWS:
-                    cls._pop_global_ix_bt_shadow(next(iter(cls._GLOBAL_IX_BT_SHADOWS)))
             alloc_cap = max(cap, cur_dev_rows)
             with torch.inference_mode(False):
                 bt_t = torch.full((alloc_cap, cols), -1, dtype=dev_bt.dtype, device="cpu")
@@ -3434,12 +3659,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 "rows_state": [None] * alloc_cap,
                 "finalizers": (),
             }
-            cls._GLOBAL_IX_BT_SHADOWS[key] = shadow
-            dev_ix.zero_()
-            dev_bt.fill_(-1)
-            fin_mgr = weakref.finalize(cache_manager, cls._pop_global_ix_bt_shadow, key)
-            fin_pool = weakref.finalize(table_owner, cls._pop_global_ix_bt_shadow, key)
-            shadow["finalizers"] = (fin_mgr, fin_pool)
+            if publish:
+                dev_ix.zero_()
+                dev_bt.fill_(-1)
+                cls._publish_global_ix_bt_shadow(shadow, cache_manager, table_owner)
             return shadow, True
 
         if shadow["cap"] < cap:
@@ -3663,10 +3886,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # Order pending producer writes before updating or verifying reused prefixes.
         if device_copy.is_open():
             device_copy.barrier()
+        invalidated_overlap = False
         if not is_proven_private:
-            self._order_and_invalidate_overlapping_writers(
+            invalidated_overlap = self._order_and_invalidate_overlapping_writers(
                 table_owner, dev_bt, dev_ix, has_overlap=False
             )
+        if existing_shadow is not None and invalidated_overlap:
+            return False
         copy_state = self._get_copy_state(create=False, owner=table_owner)
         if copy_state is not None:
             copy_state.copies.invalidate(dev_bt)
@@ -3681,9 +3907,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             min_cap,
             num_blocks_total=num_blocks_i,
             page_scale=scale_i,
+            existing_shadow=existing_shadow,
+            publish=False,
         )
-        if copy_state is not None:
-            copy_state.record_clamped(dev_ix)
 
         sh_bt_np = shadow["bt_np"]
         sh_ix_np = shadow["ix_np"]
@@ -3757,8 +3983,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
         # Submit all uploads and shrink fills before publishing rows_state;
         # on any error, keep queued sources event-protected and invalidate state.
-        wrote_gpu = created_fresh
+        table_storage_ptrs = {
+            int(dev_bt.untyped_storage().data_ptr()),
+            int(dev_ix.untyped_storage().data_ptr()),
+        }
+        use_runtime_2d = None if table_owner is not self else False
+        wrote_gpu = False
+        recorded_writer = False
         try:
+            if created_fresh:
+                wrote_gpu = True
+                dev_ix.zero_()
+                dev_bt.fill_(-1)
             if need_bt_elems > 0 or need_ix_elems > 0:
                 ring = self._get_owner_staging_ring(table_owner, dev_bt, dev_ix)
                 with ring.checkout(dev_bt.device) as slot:
@@ -3785,6 +4021,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                             dev_ix[:num_seqs, :bulk_ix_w],
                             stage_ix,
                             site=CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+                            use_runtime_2d=use_runtime_2d,
                         )
                     elif n_dirty_ix > 0:
                         for s, (kind, row_i, n_bt, n_ix, p_bt, p_ix) in enumerate(actions):
@@ -3847,6 +4084,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                             dev_bt[:num_seqs, :bulk_bt_w],
                             stage_bt,
                             site=CopySite.DSA_BLOCK_TABLE,
+                            use_runtime_2d=use_runtime_2d,
                         )
                     elif n_dirty_bt > 0:
                         for s, (kind, row_i, n_bt, _n_ix, p_bt, _p_ix) in enumerate(actions):
@@ -3916,15 +4154,24 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                     wrote_gpu = True
                     dev_bt[num_seqs:clr_hi_row, :clr_max_bt].fill_(-1)
                     sh_bt_np[num_seqs:clr_hi_row, :clr_max_bt] = -1
+
+            if wrote_gpu and not is_proven_private:
+                recorded_writer = True
+                self._record_writer_access(table_owner, dev_bt, dev_ix)
         except BaseException:
             self._mark_local_host_ix_extent_unknown()
-            if wrote_gpu and not is_proven_private:
-                self._record_writer_access(table_owner, dev_bt, dev_ix)
-            self._pop_global_ix_bt_shadow(shadow["key"])
+            self._invalidate_shadows_for_storages(table_storage_ptrs)
+            if self._GLOBAL_IX_BT_SHADOWS.get(shadow["key"]) is shadow:
+                self._pop_global_ix_bt_shadow(shadow["key"])
             if copy_state is not None:
                 copy_state.copies.invalidate(dev_bt)
                 copy_state.copies.invalidate(dev_ix)
                 copy_state.clear_clamped(dev_ix)
+            if wrote_gpu and not is_proven_private and not recorded_writer:
+                try:
+                    self._record_writer_access(table_owner, dev_bt, dev_ix)
+                except Exception:
+                    pass
             raise
 
         # Commit shadow state only after every upload and cleanup op has been accepted.
@@ -3935,8 +4182,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         shadow["populated_rows"] = num_seqs
         shadow["last_host_ix_ref"] = weakref.ref(self_host_ix)
         self._set_local_host_ix_populated_rows(self_host_ix, num_seqs)
-        if wrote_gpu and not is_proven_private:
-            self._record_writer_access(table_owner, dev_bt, dev_ix)
+        if created_fresh:
+            self._publish_global_ix_bt_shadow(shadow, cache_manager, table_owner)
+        if copy_state is not None:
+            copy_state.record_clamped(dev_ix)
 
         # Report reused prefixes through the two named CopySites after pending writes land
         # so TLLM_DEVICE_COPY_CHECK=1 (or an active copier) validates skipped device pages.
@@ -4068,6 +4317,28 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if state is not None:
             state.copies.invalidate(self.block_table)
 
+        def _emit_primary_h2d(
+            src_bt: torch.Tensor, *, site: Optional[object], use_rt_2d: Optional[bool]
+        ) -> None:
+            try:
+                _async_h2d_copy(dst, src_bt, site=site, use_runtime_2d=use_rt_2d)
+            except BaseException:
+                if dev_bt is not None and dev_ix is not None:
+                    self._invalidate_shadows_for_storages(
+                        {
+                            int(dev_bt.untyped_storage().data_ptr()),
+                            int(dev_ix.untyped_storage().data_ptr()),
+                        }
+                    )
+                if state is not None:
+                    state.copies.invalidate(self.block_table)
+                if not is_proven_private and dev_bt is not None and dev_ix is not None:
+                    try:
+                        self._record_writer_access(table_owner, dev_bt, dev_ix)
+                    except Exception:
+                        pass
+                raise
+
         # pool_indices already has correct values; set padding to -1 in a contiguous
         # host view from the owner-scoped staging ring (or a private per-call source).
         n_elems = int(self.num_seqs) * max_blocks_used
@@ -4081,7 +4352,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 if device_copy.is_open():
                     device_copy.barrier()
                 slot.submitted = True
-                _async_h2d_copy(dst, host_bt, site=CopySite.DSA_BLOCK_TABLE)
+                _emit_primary_h2d(
+                    host_bt,
+                    site=CopySite.DSA_BLOCK_TABLE,
+                    use_rt_2d=(None if table_owner is not self else False),
+                )
         else:
             pin = bool(self.block_table.is_cuda and prefer_pinned())
             with torch.inference_mode(False):
@@ -4099,7 +4374,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             # Draft snapshots stay eager (site=None) so target CopySite.DSA_BLOCK_TABLE packs
             # and draft copy recorders remain untouched.
             bt_site = None if is_draft_snapshot else CopySite.DSA_BLOCK_TABLE
-            _async_h2d_copy(dst, host_bt, site=bt_site, use_runtime_2d=False)
+            _emit_primary_h2d(host_bt, site=bt_site, use_rt_2d=False)
         if not is_proven_private and dev_bt is not None and dev_ix is not None:
             self._record_writer_access(table_owner, dev_bt, dev_ix)
 

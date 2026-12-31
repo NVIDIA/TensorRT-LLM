@@ -67,6 +67,8 @@ class DSAtrtllmAttentionMetadata(_BaseDSAMetadata):
     _STORAGE_WRITER_LOCK = threading.Lock()
     _STORAGE_WRITER_REGISTRY = {}
     _STORAGE_WRITER_FINALIZERS = {}
+    _STORAGE_WRITER_GEN = 0
+    _RETIRED_WRITER_PTRS = set()
     _PENDING_WRITER_OWNER_RETIREMENTS = deque()
 
 
@@ -76,6 +78,8 @@ def _isolate_global_staging_state():
     DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS = {}
     DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY = {}
     DSAtrtllmAttentionMetadata._STORAGE_WRITER_FINALIZERS = {}
+    DSAtrtllmAttentionMetadata._STORAGE_WRITER_GEN = 0
+    DSAtrtllmAttentionMetadata._RETIRED_WRITER_PTRS = set()
     DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS = deque()
     try:
         yield
@@ -163,6 +167,7 @@ class _DummyPool:
     _dsa_staging_rings: dict[tuple[int, torch.dtype, torch.dtype], _DSAStagingRing]
     _dsa_preserving_storages: set[tuple[int, int]]
     _dsa_private_storages: set[tuple[int, int]]
+    _dsa_writer_state: list
 
 
 def _make_metadata(
@@ -1823,3 +1828,273 @@ def test_shallow_clone_isolation_weakref_mirror_bounded_tail_and_exact_cap():
     md_big.prepare_for_indexer_k_cache()
     assert int(md_big.host_indexer_k_cache_block_offsets[10, 0].item()) == 0
     assert md_big._dsa_host_ix_populated_rows == 2
+
+
+def test_writer_retirement_shadow_eviction_double_failure_draft_mirror_and_local_ring():
+    cm = _DummyCacheManager(max_requests=32, max_cols=8, tokens_per_block=64, page_scale=2)
+    cm.set_request_blocks(1, 0, [5, 6])
+    cm.set_request_blocks(2, 1, [7, 8])
+
+    # (1) Private tables never enqueue writer retirement records; registered owners are one-shot.
+    priv_pool = Buffers()
+    priv_md = _make_metadata(cm, priv_pool, max_num_sequences=4, max_cols=8)
+    _set_batch(priv_md, [1], [64], [1])
+    for _ in range(32):
+        priv_md._record_table_storage(
+            priv_pool, priv_md.block_table, byte_preserving=True, private=True
+        )
+        priv_md._record_table_storage(
+            priv_pool, priv_md.indexer_k_cache_block_offsets, byte_preserving=True, private=True
+        )
+        priv_md.prepare_for_indexer_k_cache()
+        priv_md.forget_copy_records()
+        priv_pool.clear_all()
+    assert len(DSAtrtllmAttentionMetadata._PENDING_WRITER_OWNER_RETIREMENTS) == 0
+    assert DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY == {}
+
+    # (2) Sleep-capable non-private pool attaches release hook on first writer, cleans up on
+    # clear_all(), retains in-flight events across clear/dead-owner/narrowing, and preserves
+    # aliased or newer registrations at the same storage address.
+    class _FakeStream:
+        def __init__(self, handle: int):
+            self.cuda_stream = handle
+            self.waited: list[object] = []
+
+        def wait_event(self, ev: object) -> None:
+            self.waited.append(ev)
+
+    sleep_pool = Buffers()
+    other_pool = Buffers()
+    events_created: list[_FakeEvent] = []
+    stream_a = _FakeStream(11)
+    stream_b = _FakeStream(22)
+    cur_stream = [stream_a]
+
+    def _new_ev():
+        ev = _FakeEvent(ready_on_query=False)
+        events_created.append(ev)
+        return ev
+
+    with (
+        patch.object(torch.Tensor, "is_cuda", property(lambda _s: True)),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(torch.cuda, "current_stream", side_effect=lambda _d=None: cur_stream[0]),
+        patch.object(torch.cuda, "Event", side_effect=_new_ev),
+    ):
+        for _ in range(8):
+            bt_i = torch.full((4, 8), -1, dtype=torch.int32)
+            ix_i = torch.zeros((4, 8), dtype=torch.int32)
+            DSAtrtllmAttentionMetadata._record_writer_access(sleep_pool, bt_i, ix_i)
+            events_created[-1].ready = True
+            sleep_pool.clear_all()
+            sleep_pool.clear_all()  # one-shot: duplicate clear queues nothing
+        # Drain via a lookup on a disjoint tensor: all 8 cleared registrations are gone.
+        probe_bt = torch.full((2, 4), -1, dtype=torch.int32)
+        probe_ix = torch.zeros((2, 4), dtype=torch.int32)
+        assert not DSAtrtllmAttentionMetadata._has_other_writer_overlap(
+            other_pool, probe_bt, probe_ix
+        )
+        assert DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY == {}
+
+        # Narrowing 4-row -> 1-row while 4-row event is in-flight keeps rows 1..3 covered,
+        # and retiring sleep_pool neither drops its in-flight event nor drops other_pool's event.
+        shared_bt = torch.full((4, 8), -1, dtype=torch.int32)
+        shared_ix = torch.zeros((4, 8), dtype=torch.int32)
+        DSAtrtllmAttentionMetadata._record_writer_access(sleep_pool, shared_bt, shared_ix)
+        DSAtrtllmAttentionMetadata._record_writer_access(sleep_pool, shared_bt[:1], shared_ix[:1])
+        ev_narrow = events_created[-1]
+        assert DSAtrtllmAttentionMetadata._has_other_writer_overlap(
+            other_pool, shared_bt[2:4], shared_ix[2:4]
+        )
+        DSAtrtllmAttentionMetadata._record_writer_access(other_pool, shared_bt, shared_ix)
+        ev_other = events_created[-1]
+        sleep_pool.clear_all()  # queues sleep_pool retirement only; must not delete ev_other
+        cur_stream[0] = stream_b
+        # Even after sleep_pool clears, in-flight ev_narrow and live ev_other are both waited on.
+        assert DSAtrtllmAttentionMetadata._order_and_invalidate_overlapping_writers(
+            _DummyPool(), shared_bt[2:4], shared_ix[2:4], has_overlap=False
+        )
+        assert ev_narrow in stream_b.waited and ev_other in stream_b.waited
+        # Once ev_narrow completes, retired sleep_pool entry is pruned while other_pool stays.
+        ev_narrow.ready = True
+        assert DSAtrtllmAttentionMetadata._has_other_writer_overlap(
+            _DummyPool(), shared_bt, shared_ix
+        )
+        bt_ptr = int(shared_bt.untyped_storage().data_ptr())
+        assert id(sleep_pool) not in DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY[bt_ptr]
+        assert id(other_pool) in DSAtrtllmAttentionMetadata._STORAGE_WRITER_REGISTRY[bt_ptr]
+
+    # (3) Disjoint 65th-owner eviction between classification and completion keeps live IDs
+    # and delayed publication strictly enforces _MAX_GLOBAL_SHADOWS.
+    evict_pool = _DummyPool()
+    evict_md = _make_metadata(cm, evict_pool, max_num_sequences=4, max_cols=8)
+    _set_batch(evict_md, [1], [64], [1])
+    evict_md.prepare_for_indexer_k_cache()
+    assert evict_md.block_table[0, :2].tolist() == [5, 6]
+    assert evict_md.indexer_k_cache_block_offsets[0, :2].tolist() == [10, 12]
+
+    orig_barrier = device_copy.barrier
+    filler_refs: list[tuple[object, torch.Tensor, torch.Tensor]] = []
+
+    def _evict_during_prepare(*args, **kwargs):
+        for _ in range(DSAtrtllmAttentionMetadata._MAX_GLOBAL_SHADOWS):
+            p = _DummyPool()
+            bt_f = torch.full((2, 4), -1, dtype=torch.int32)
+            ix_f = torch.zeros((2, 4), dtype=torch.int32)
+            filler_refs.append((p, bt_f, ix_f))
+            DSAtrtllmAttentionMetadata._get_or_create_ix_bt_shadow(
+                cm, p, bt_f, ix_f, 2, num_blocks_total=1000, page_scale=2
+            )
+        return orig_barrier(*args, **kwargs)
+
+    with (
+        patch.object(device_copy, "is_open", return_value=True),
+        patch.object(device_copy, "barrier", side_effect=_evict_during_prepare),
+    ):
+        evict_md.prepare_for_indexer_k_cache()
+    assert evict_md.block_table[0, :2].tolist() == [5, 6]
+    assert evict_md.indexer_k_cache_block_offsets[0, :2].tolist() == [10, 12]
+    assert (
+        len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS)
+        <= DSAtrtllmAttentionMetadata._MAX_GLOBAL_SHADOWS
+    )
+    # Next prepare publishes cleanly without exceeding the 64-entry cap.
+    evict_md.prepare_for_indexer_k_cache()
+    assert (
+        len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS)
+        == DSAtrtllmAttentionMetadata._MAX_GLOBAL_SHADOWS
+    )
+
+    # (4) Double failure (primary upload + writer event record) preserves original exception
+    # and invalidates shadow so the retry rebuilds both tables completely.
+    fail_pool = _DummyPool()
+    fail_md = _make_metadata(cm, fail_pool, max_num_sequences=4, max_cols=8)
+    _set_batch(fail_md, [1], [64], [1])
+    fail_md.prepare_for_indexer_k_cache()
+    cm.set_request_blocks(1, 0, [15, 16])
+    real_h2d = dsa_metadata._async_h2d_copy
+
+    def _fail_primary(dst, src, **kwargs):
+        if kwargs.get("site") is CopySite.DSA_BLOCK_TABLE:
+            raise RuntimeError("primary upload boom")
+        return real_h2d(dst, src, **kwargs)
+
+    with (
+        patch.object(dsa_metadata, "_async_h2d_copy", side_effect=_fail_primary),
+        patch.object(
+            DSAtrtllmAttentionMetadata,
+            "_record_writer_access",
+            side_effect=RuntimeError("event record boom"),
+        ),
+        pytest.raises(RuntimeError, match="primary upload boom"),
+    ):
+        fail_md.prepare_for_indexer_k_cache()
+    fail_md.prepare_for_indexer_k_cache()
+    assert fail_md.block_table[0, :2].tolist() == [15, 16]
+    assert fail_md.indexer_k_cache_block_offsets[0, :2].tolist() == [30, 32]
+
+    # (5) Native draft host-tensor swap preserves target host_ix extent when disjoint from all
+    # three draft host outputs, and invalidates before writing when any output aliases it.
+    cm.set_request_blocks(1, 0, [5, 6])
+    draft_pool = _DummyPool()
+    target_md = _make_metadata(cm, draft_pool, max_num_sequences=16, max_cols=8)
+    _set_batch(target_md, [1], [64], [1])
+    target_md.prepare_for_indexer_k_cache()
+    assert target_md._dsa_host_ix_populated_rows == 1
+    target_host_ix = target_md.host_indexer_k_cache_block_offsets
+    target_host_ix[10, 0] = 555
+
+    # Disjoint draft swap: target extent stays 1, untouched row 10 is not rewritten,
+    # and clean target prepare issues zero device writes.
+    target_md.host_indexer_k_cache_block_offsets = torch.zeros_like(target_host_ix)
+    target_md.host_slot_mapping_fp8 = torch.zeros(16, dtype=torch.int64)
+    target_md.host_slot_mapping_scale = torch.zeros(16, dtype=torch.int64)
+    target_md._snapshot_draft_host_copies = True
+    target_md._mark_local_host_ix_extent_unknown(
+        written_tensors=(
+            target_md.host_indexer_k_cache_block_offsets,
+            target_md.host_slot_mapping_fp8,
+            target_md.host_slot_mapping_scale,
+        )
+    )
+    target_md._update_indexer_k_cache_block_offsets()
+    target_md._snapshot_draft_host_copies = False
+    target_md.host_indexer_k_cache_block_offsets = target_host_ix
+    assert target_md._dsa_host_ix_populated_rows == 1
+    draft_dev_copies: list[object] = []
+    real_dc_copy = device_copy.copy
+
+    def _spy_dc(site, dst, src, **kwargs):
+        if not kwargs.get("unchanged", False):
+            draft_dev_copies.append(site)
+        return real_dc_copy(site, dst, src, **kwargs)
+
+    with patch.object(device_copy, "copy", side_effect=_spy_dc):
+        target_md.prepare_for_indexer_k_cache()
+    assert int(target_host_ix[10, 0].item()) == 555
+    assert (
+        len(draft_dev_copies) == 2
+    )  # rebuilds device tables only because fallback invalidated shadow
+    draft_dev_copies.clear()
+    # Second clean target prepare after a disjoint swap where draft targets separate device tables:
+    target_dev_bt = target_md.block_table
+    target_dev_ix = target_md.indexer_k_cache_block_offsets
+    target_md.block_table = torch.full_like(target_dev_bt, -1)
+    target_md.indexer_k_cache_block_offsets = torch.zeros_like(target_dev_ix)
+    target_md.host_indexer_k_cache_block_offsets = torch.zeros_like(target_host_ix)
+    target_md._snapshot_draft_host_copies = True
+    target_md._mark_local_host_ix_extent_unknown(
+        written_tensors=(
+            target_md.host_indexer_k_cache_block_offsets,
+            target_md.host_slot_mapping_fp8,
+            target_md.host_slot_mapping_scale,
+        )
+    )
+    target_md._update_indexer_k_cache_block_offsets()
+    target_md._snapshot_draft_host_copies = False
+    target_md.block_table = target_dev_bt
+    target_md.indexer_k_cache_block_offsets = target_dev_ix
+    target_md.host_indexer_k_cache_block_offsets = target_host_ix
+    target_host_ix[10, 0] = 555
+    with patch.object(device_copy, "copy", side_effect=_spy_dc):
+        target_md.prepare_for_indexer_k_cache()
+    assert draft_dev_copies == []
+    assert int(target_host_ix[10, 0].item()) == 555
+
+    # Aliased draft slot output (shares storage with target_host_ix): invalidates before writing
+    # and rebuilds the host mirror without issuing extra device writes.
+    aliased_fp8 = target_host_ix.view(-1)[:8]
+    target_md._mark_local_host_ix_extent_unknown(
+        written_tensors=(torch.zeros_like(target_host_ix), aliased_fp8, torch.zeros(8))
+    )
+    assert target_md._dsa_host_ix_populated_rows is None
+    with patch.object(device_copy, "copy", side_effect=_spy_dc):
+        target_md.prepare_for_indexer_k_cache()
+    assert draft_dev_copies == []
+    assert int(target_host_ix[10, 0].item()) == 0
+
+    # (6) Metadata-owned staging ring (table_owner is self) disables raw cudaMemcpy2DAsync on
+    # both incremental bulk operands and full primary upload so PyTorch tracks source lifetimes.
+    local_md = _make_metadata(cm, None, max_num_sequences=4, max_cols=8)
+    _set_batch(local_md, [1, 2], [64, 64], [1, 1])
+    rt2d_flags: list[tuple[object, object]] = []
+
+    def _spy_rt2d(dst, src, **kwargs):
+        rt2d_flags.append((kwargs.get("site"), kwargs.get("use_runtime_2d")))
+        return real_h2d(dst, src, **kwargs)
+
+    with (
+        patch.object(dsa_metadata, "_async_h2d_copy", side_effect=_spy_rt2d),
+        patch.object(
+            dsa_metadata,
+            "_cuda_memcpy_2d_h2d_async",
+            side_effect=AssertionError("metadata-owned ring must not call cudaMemcpy2DAsync"),
+        ),
+        patch.object(DSAtrtllmAttentionMetadata, "_BULK_DIRTY_ROWS_THRESHOLD", 1),
+    ):
+        local_md.prepare_for_indexer_k_cache()
+        with patch.object(DSAtrtllmAttentionMetadata, "_use_incremental_ix_bt_shadow", False):
+            local_md.prepare_for_indexer_k_cache()
+    assert len(rt2d_flags) == 3
+    assert all(flag is False for _, flag in rt2d_flags)
