@@ -23,7 +23,9 @@ def _resolve_flash_attn() -> tuple[Any, Any]:
     except (ImportError, OSError, AttributeError):
         varlen_fwd = None
     try:
-        from flash_attn.flash_attn_interface import flash_attn_varlen_func
+        from flash_attn.flash_attn_interface import (
+            flash_attn_varlen_func,  # pyrefly: ignore[missing-import]
+        )
     except (ImportError, OSError, AttributeError):
         flash_attn_varlen_func = None
     return varlen_fwd, flash_attn_varlen_func
@@ -39,7 +41,9 @@ def text_causal_attention_available() -> bool:
 def _get_flash_attn_varlen_fn():
     _, fn = _resolve_flash_attn()
     if fn is None:
-        from flash_attn.flash_attn_interface import flash_attn_varlen_func
+        from flash_attn.flash_attn_interface import (
+            flash_attn_varlen_func,  # pyrefly: ignore[missing-import]
+        )
 
         return flash_attn_varlen_func
     return fn
@@ -199,7 +203,9 @@ class TextCausalAttention(OpWrapper):
     def __call__(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, offsets: torch.Tensor
     ) -> torch.Tensor:
-        from flash_attn.flash_attn_interface import flash_attn_varlen_func
+        from flash_attn.flash_attn_interface import (
+            flash_attn_varlen_func,  # pyrefly: ignore[missing-import]
+        )
 
         return flash_attn_varlen_func(
             q,

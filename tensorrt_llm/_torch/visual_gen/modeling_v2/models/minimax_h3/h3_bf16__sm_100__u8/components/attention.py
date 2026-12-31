@@ -28,7 +28,7 @@ from ...components.norm import PerHeadRMSNorm
 from ...ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ...ops.vsa import H3VSAMetadata
 from ..kernels.dit_attn_ce_scatter import h3_ulysses_qkv_dit_attn_out_p2p
-from ..ops.dit_attn_cute import pr24441_2cta_attn_enabled
+from ..ops.dit_attn_cute import two_cta_dit_attn_enabled
 from ..ops.qkv_qk_rope import (
     h3_qkv_qk_norm_rope,
     h3_qkv_qk_norm_rope_p2p,
@@ -181,8 +181,8 @@ class MiniMaxH3Attention(nn.Module):
             and bool(get_target_policy().default_ulysses_fused_qkv_fmha_out_p2p)
         )
         # 2-CTA CuTe-DSL attention inside the fused Ulysses-8 P2P custom op.
-        self._ulysses_pr24441_2cta_p2p = (
-            pr24441_2cta_attn_enabled()
+        self._ulysses_two_cta_p2p = (
+            two_cta_dit_attn_enabled()
             and self._ulysses_fused_qkv_p2p
             and isinstance(inner, H3DenseAttention)
             and inner.backend in ("FLASHINFER", "CUTEDSL")
@@ -350,7 +350,7 @@ class MiniMaxH3Attention(nn.Module):
             s_total = sum(shard_rows)
         else:
             s_total = -1
-        if self._ulysses_pr24441_2cta_p2p and key_padding_mask is None:
+        if self._ulysses_two_cta_p2p and key_padding_mask is None:
             eff_valid_seq = -1 if valid_seq_len is None else valid_seq_len
             out_4d = h3_ulysses_qkv_dit_attn_out_p2p(
                 hidden_states.reshape(local_rows, hidden_states.shape[-1]),

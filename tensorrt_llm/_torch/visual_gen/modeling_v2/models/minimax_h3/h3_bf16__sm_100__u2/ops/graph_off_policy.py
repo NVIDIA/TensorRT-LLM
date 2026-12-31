@@ -44,8 +44,6 @@ def require_graph_off_config(config) -> None:
         raise RuntimeError("graph-off target requires a DiffusionPipelineConfig")
     if config.cuda_graph.enable:
         raise RuntimeError("CUDA Graph runners are forbidden in this target")
-    if config.torch_compile.enable_autotune:
-        raise RuntimeError("runtime autotuning is forbidden: its profiler can capture CUDA Graphs")
     if not config.torch_compile.enable:
         raise RuntimeError("graph-off target retains torch.compile")
     if config.torch_compile.enable_fullgraph:

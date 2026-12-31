@@ -20,7 +20,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 import torch
 import torch.nn as nn
@@ -30,6 +30,7 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.utils import Modality
+from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig, VCQuantAttentionConfig
 
@@ -64,6 +65,36 @@ from .rank_local_projections import can_unembed_local_rows, embed_local_rows, un
 from .sequence_sharder import H3SequenceSharder, shard_dit_inputs, shard_refiner_inputs
 
 MINIMAX_H3_MODALITY_NUM = 3
+ADALN_PLAN_MAX_BYTES = 1024 * 1024 * 1024
+_TPlan = TypeVar("_TPlan")
+
+
+def build_adaln_plan_with_budget(
+    *,
+    num_blocks: int,
+    total_timesteps: int,
+    hidden_size: int,
+    build_fn: Callable[[], _TPlan],
+    max_bytes: int = ADALN_PLAN_MAX_BYTES,
+) -> Optional[_TPlan]:
+    """Run ``build_fn`` only within the AdaLN byte budget and fall back to per-step AdaLN on OOM."""
+    estimated_bytes = (
+        int(num_blocks)
+        * int(total_timesteps)
+        * MINIMAX_H3_MODALITY_NUM
+        * (6 * int(hidden_size))
+        * 2
+    )
+    if estimated_bytes > int(max_bytes):
+        return None
+    try:
+        return build_fn()
+    except torch.cuda.OutOfMemoryError:
+        logger.warning_once(
+            "MiniMax-H3 AdaLN plan build ran out of GPU memory; falling back to per-step AdaLN.",
+            key="minimax_h3_adaln_plan_oom",
+        )
+        return None
 
 
 def takes_key_padding_mask(attention_config: AttentionConfig) -> bool:
@@ -1181,12 +1212,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             return None
 
         mod_cols = 6 * self.config.hidden_size
-        # Bound cross-step modulation plan memory (50 blocks * 97 rows * 3 * 6 * 5376 BF16 ~= 895 MiB).
-        estimated_bytes = len(raw_blocks) * total_t * MINIMAX_H3_MODALITY_NUM * mod_cols * 2
-        if estimated_bytes > 1024 * 1024 * 1024:
-            return None
 
-        try:
+        def _build() -> list[MiniMaxH3StepAdaLN]:
             per_step_temb = [
                 self.time_embedder(self.time_proj(ts).to(self.time_embedder.linear_1.weight.dtype))
                 for ts in unique_timesteps_per_step
@@ -1227,8 +1254,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     )
                 )
             return plan
-        except torch.cuda.OutOfMemoryError:
-            return None
+
+        return build_adaln_plan_with_budget(
+            num_blocks=len(raw_blocks),
+            total_timesteps=total_t,
+            hidden_size=self.config.hidden_size,
+            build_fn=_build,
+        )
 
     def _validate_layout(
         self,

@@ -30,6 +30,7 @@ import torch.distributed as dist
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from ..ops.dit_attn import OVERLAP_MIN_LOCAL_ROWS
 from ..ops.linear import register_h3_tunable_tactics
 from ..ops.ulysses_qkv import (
     H3UlyssesTokenShard,
@@ -343,6 +344,18 @@ def plan_hetero_token_rows(
             tiles[best_swap[1]] += 1
 
     rows = tuple(_rows_for_rank(r, tiles[r]) for r in range(world_size))
+    if min(rows) < OVERLAP_MIN_LOCAL_ROWS:
+        rows = tuple(m_unif_ref for _ in range(world_size))
+        return rows, {
+            "align": align,
+            "swiglu_tile_m": int(swiglu_tile_m),
+            "damping": round(d, 4),
+            "s_padded": unif_s_padded,
+            "spread_pct": round(spread_pct, 4),
+            "predicted_gain_pct": 0.0,
+            "used_uniform_fallback": True,
+            "reason": "below_overlap_min_local_rows",
+        }
     cand_max_cost = max(rank_cost(r, rows[r]) for r in range(world_size))
     predicted_gain_pct = ((unif_max_cost - cand_max_cost) / max(unif_max_cost, 1e-12)) * 100.0
 

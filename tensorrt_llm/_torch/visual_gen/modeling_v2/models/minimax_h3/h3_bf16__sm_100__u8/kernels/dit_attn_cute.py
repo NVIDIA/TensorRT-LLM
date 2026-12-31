@@ -2800,6 +2800,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 mPeerOffsets,
                 tid - ROW_THREADS,
             )
+        cute.arch.fence_proxy("async.shared", space="cta")
 
     @cute.jit
     def pass1_tile_body_p2p(
@@ -3452,6 +3453,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 mPeerOffsets,
                 tid - ROW_THREADS,
             )
+        cute.arch.fence_proxy("async.shared", space="cta")
 
     @cute.jit
     def pass1_ragged_tile_body_p2p(

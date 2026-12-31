@@ -643,6 +643,25 @@ class H3VaeFlashAttention4(OpWrapper):
         assert q.shape[3] == k.shape[3] == v.shape[3] and q.shape[3] in (64, 128)
 
 
+def _vae_attn_sdpa_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    softmax_scale: float | None = None,
+    prescaled_q: bool = False,
+) -> torch.Tensor:
+    scale = (1.0 / math.sqrt(q.shape[-1])) if softmax_scale is None else float(softmax_scale)
+    eff_scale = math.log(2.0) if prescaled_q else float(scale)
+    qh = q.transpose(1, 2).float()
+    kh = k.transpose(1, 2).float()
+    vh = v.transpose(1, 2).float()
+    out = F.scaled_dot_product_attention(
+        qh, kh, vh, attn_mask=None, dropout_p=0.0, is_causal=False, scale=eff_scale
+    )
+    return out.transpose(1, 2).contiguous().to(q.dtype)
+
+
 class H3VaeAttnCute(OpWrapper):
     """SM100 CuTe-DSL D=64 dense BSHD attention (1-CTA / 2-CTA, online / bounded-QK, hybrid FMA+SFU)."""
 
@@ -713,7 +732,11 @@ class H3VaeAttnCute(OpWrapper):
         poly_mode: str = "v2_deg3",
         prescaled_q: bool = False,
     ) -> torch.Tensor:
-        del two_cta, bounded_qk, legacy_2cta, persistent
+        del two_cta, legacy_2cta
+        if not persistent or not bounded_qk:
+            return _vae_attn_sdpa_reference(
+                q, k, v, softmax_scale=softmax_scale, prescaled_q=prescaled_q
+            )
         return apply_vae_attn_persistent_cute(
             q,
             k,
@@ -742,17 +765,9 @@ class H3VaeAttnCute(OpWrapper):
         prescaled_q: bool = False,
     ) -> torch.Tensor:
         del two_cta, bounded_qk, fma_pairs, legacy_2cta, persistent, poly_mode
-        scale = (1.0 / math.sqrt(q.shape[-1])) if softmax_scale is None else float(softmax_scale)
-        # Match _vae_cudnn_sdpa_fallback verbatim: when q was prescaled upstream by
-        # softmax_scale * log2(e), multiplying by ln(2) restores exact softmax_scale dot products.
-        eff_scale = math.log(2.0) if prescaled_q else float(scale)
-        qh = q.transpose(1, 2).float()
-        kh = k.transpose(1, 2).float()
-        vh = v.transpose(1, 2).float()
-        out = F.scaled_dot_product_attention(
-            qh, kh, vh, attn_mask=None, dropout_p=0.0, is_causal=False, scale=eff_scale
+        return _vae_attn_sdpa_reference(
+            q, k, v, softmax_scale=softmax_scale, prescaled_q=prescaled_q
         )
-        return out.transpose(1, 2).contiguous().to(q.dtype)
 
     def is_valid(
         self,

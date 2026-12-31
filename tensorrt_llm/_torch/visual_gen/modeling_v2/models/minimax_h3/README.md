@@ -15,12 +15,16 @@ python examples/visual_gen/models/minimax_h3.py \
     --visual_gen_args examples/visual_gen/configs/minimax-h3-bf16-1gpu.yaml
 ```
 
-| Checkpoint | V2 target | Denoising schedule |
+| Checkpoint | V2 target | Selection and denoising schedule |
 | --- | --- | --- |
-| Base H3 | [h3_pipeline/](h3_pipeline/) supports BF16, FP8, block-scaled FP8 and NVFP4. | The default 50 sigma points include zero and give 49 updates. |
+| Base H3 (general) | [h3_pipeline/](h3_pipeline/) supports BF16, FP8, block-scaled FP8, NVFP4, and other GPU architectures or backends. | The default 50 sigma points include zero and give 49 updates. |
+| Base H3 (1x SM100 BF16 CUTEDSL) | [h3_bf16__sm_100__u1/](h3_bf16__sm_100__u1/) | Selected for 1-GPU SM100 (`sm_100`) dense BF16 `CUTEDSL` with `cuda_graph.enable=false` and `torch_compile.enable=true`. |
+| Base H3 (2x SM100 BF16 CUTEDSL) | [h3_bf16__sm_100__u2/](h3_bf16__sm_100__u2/) | Selected for 2-GPU SM100 dense BF16 `CUTEDSL` with `ulysses_size=2`, `parallel_vae_size` in `{1, 2}`, and `text_encoder_tp_size=1`. |
+| Base H3 (4x SM100 BF16 CUTEDSL) | [h3_bf16__sm_100__u4/](h3_bf16__sm_100__u4/) | Selected for 4-GPU SM100 dense BF16 `CUTEDSL` with `ulysses_size=4`, `parallel_vae_size` in `{1, 4}`, and `text_encoder_tp_size=1`. |
+| Base H3 (8x SM100 BF16 CUTEDSL) | [h3_bf16__sm_100__u8/](h3_bf16__sm_100__u8/) | Selected for 8-GPU SM100 dense BF16 `CUTEDSL` with `ulysses_size=8`, `parallel_vae_size=8`, and `text_encoder_tp_size=4`. |
 | FastH3 | [fasth3/](fasth3/) uses the checkpoint's learned compression gate and video sparse attention. | The released eight-step checkpoint supplies nine sigma points. |
 
-The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json`. A `fasth3-` schema selects FastH3, and an ordinary base checkpoint selects the base pipeline. Each worker logs its target in `AutoPipeline: Creating`.
+The [H3 router](pipeline_registry.py) checks `fastvideo_inference.json` first for FastH3, then matches the SM100 BF16 `CUTEDSL` targets above (SM103 stays on `h3_pipeline`), and falls back to `h3_pipeline`. Each worker logs its target in `AutoPipeline: Creating`. The four SM100 targets disable `torch_compile.enable_autotune` on their internal config copy and log an INFO notice when doing so. On `u4` and `u8`, peer-write workspaces size slots for the cross-host packed-row budget (about 115k rows) with an automatic smaller-slot retry on allocation pressure and NCCL fallback beyond slot capacity. Multi-GPU SM100 targets calibrate per-GPU load balancing once at startup against the host's hardware clocks, so outputs for a fixed seed stay deterministic within a running server while differing up to BF16 diffusion sensitivity across distinct physical nodes.
 
 ## Attention and parallelism
 

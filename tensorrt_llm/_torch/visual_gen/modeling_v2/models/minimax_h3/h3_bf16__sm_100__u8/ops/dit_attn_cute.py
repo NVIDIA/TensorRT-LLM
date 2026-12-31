@@ -61,8 +61,8 @@ _MIN_KEY_ROWS_TO_SPLIT = 4 * N + 1
 _TAIL_KEY_SPLITS = 16
 
 
-def pr24441_2cta_attn_enabled() -> bool:
-    return bool(get_target_policy().default_pr24441_2cta_attn)
+def two_cta_dit_attn_enabled() -> bool:
+    return bool(get_target_policy().default_two_cta_dit_attn)
 
 
 def resolve_ce_tail_heads(heads: int, *, tail_heads: int | None = None) -> int:
@@ -1053,7 +1053,7 @@ __all__ = [
     "get_compile_stats",
     "get_default_dit_attn_cute_cache",
     "h3_dit_attn_cute",
-    "pr24441_2cta_attn_enabled",
+    "two_cta_dit_attn_enabled",
     "r5_tail_split_main_rows",
     "reset_compile_stats",
     "resolve_ce_tail_heads",

@@ -44,10 +44,13 @@ from ...components.transformer import (
     MiniMaxH3StaticContext,
     MiniMaxH3StepAdaLN,
     MiniMaxH3TransformerOutput,
+    build_adaln_plan_with_budget,
 )
 from ...components.transformer import (
     MiniMaxH3Transformer3DModel as _StockMiniMaxH3Transformer3DModel,
 )
+from ...kernels.step_boundary_triton import IS_TRITON_AVAILABLE as _IS_SB_TRITON_AVAILABLE
+from ...kernels.step_boundary_triton import h3_fused_proj_in_fp32_to_bf16
 from ...ops.vsa import H3VSAMetadata
 from ...weights import load_transformer_weights, map_runtime_lora_names
 from ..kernels.fused_adaln import h3_adaln_supported
@@ -1304,6 +1307,39 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         if total_t == 0:
             return None
 
+        def _build() -> list[MiniMaxH3StepAdaLN]:
+            return self._build_adaln_plan_impl(
+                raw_blocks,
+                raw_norm_out,
+                unique_timesteps_per_step,
+                counts,
+                total_t,
+                all_unique_timesteps=all_unique_timesteps,
+                precomputed_temb=precomputed_temb,
+                stream=stream,
+                mode=mode,
+            )
+
+        return build_adaln_plan_with_budget(
+            num_blocks=len(raw_blocks),
+            total_timesteps=total_t,
+            hidden_size=self.config.hidden_size,
+            build_fn=_build,
+        )
+
+    def _build_adaln_plan_impl(
+        self,
+        raw_blocks: list[nn.Module],
+        raw_norm_out: nn.Module,
+        unique_timesteps_per_step: list[torch.Tensor],
+        counts: list[int],
+        total_t: int,
+        *,
+        all_unique_timesteps: Optional[torch.Tensor] = None,
+        precomputed_temb: Optional[tuple[list[torch.Tensor], torch.Tensor]] = None,
+        stream: Optional[torch.cuda.Stream] = None,
+        mode: Optional[str] = None,
+    ) -> list[MiniMaxH3StepAdaLN]:
         resolved_mode = self._resolve_adaln_plan_mode(mode, default=self._adaln_plan_mode)
         use_fast_launch = resolved_mode == "bit_exact_time_proj_batch_norm"
 
@@ -1681,14 +1717,51 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
                             a_slice = a_slice.contiguous()
                         if a_slice.dtype != self._projection_act_dtype:
                             a_slice = a_slice.to(self._projection_act_dtype)
-                        packed_hidden_states[:, dst_lo:dst_hi].copy_(self.audio_proj_in(a_slice))
+                        dst_slice = packed_hidden_states[:, dst_lo:dst_hi]
+                        if (
+                            _IS_SB_TRITON_AVAILABLE
+                            and not torch.is_grad_enabled()
+                            and dst_slice.dtype == torch.bfloat16
+                            and isinstance(self.audio_proj_in, Linear)
+                            and not self.audio_proj_in.has_any_quant
+                            and self.audio_proj_in.weight is not None
+                            and self.audio_proj_in.weight.is_cuda
+                            and self.audio_proj_in.weight.dtype == torch.float32
+                            and a_slice.is_cuda
+                            and a_slice.dtype == torch.float32
+                        ):
+                            h3_fused_proj_in_fp32_to_bf16(
+                                a_slice,
+                                self.audio_proj_in.weight,
+                                self.audio_proj_in.bias,
+                                dst_slice,
+                            )
+                        else:
+                            dst_slice.copy_(self.audio_proj_in(a_slice))
                     elif kind == "video":
                         v_slice = hidden_states[:, src_lo:src_hi]
                         if batch_size > 1 and not v_slice.is_contiguous():
                             v_slice = v_slice.contiguous()
                         if v_slice.dtype != self._projection_act_dtype:
                             v_slice = v_slice.to(self._projection_act_dtype)
-                        packed_hidden_states[:, dst_lo:dst_hi].copy_(self.proj_in(v_slice))
+                        dst_slice = packed_hidden_states[:, dst_lo:dst_hi]
+                        if (
+                            _IS_SB_TRITON_AVAILABLE
+                            and not torch.is_grad_enabled()
+                            and dst_slice.dtype == torch.bfloat16
+                            and isinstance(self.proj_in, Linear)
+                            and not self.proj_in.has_any_quant
+                            and self.proj_in.weight is not None
+                            and self.proj_in.weight.is_cuda
+                            and self.proj_in.weight.dtype == torch.float32
+                            and v_slice.is_cuda
+                            and v_slice.dtype == torch.float32
+                        ):
+                            h3_fused_proj_in_fp32_to_bf16(
+                                v_slice, self.proj_in.weight, self.proj_in.bias, dst_slice
+                            )
+                        else:
+                            dst_slice.copy_(self.proj_in(v_slice))
                     else:
                         packed_hidden_states[:, dst_lo:dst_hi].zero_()
         else:

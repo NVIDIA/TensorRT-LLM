@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,15 +15,20 @@ import torch.distributed as dist
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import packing
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.tiled_vae import (
+    estimate_distributed_vae_wave_peak_bytes,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4 import (
     pipeline as u4_pipe_mod,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.components import (
+    sequence_sharder as u4_sharder,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels import (
     ulysses_p2p_scatter,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels.dit_attn_cute import (
-    _MAX_STATIC_PASS2_SKIP_KV_LEN,
-    _can_skip_pass2_for_layer,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.ops.dit_attn import (
+    OVERLAP_MIN_LOCAL_ROWS,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.pipeline import (
     MiniMaxH3Bf16Sm100U4Pipeline,
@@ -94,10 +101,10 @@ def test_u4_single_thread_cpu_ops_and_cached_packing() -> None:
         torch.set_num_threads(orig)
 
 
-def test_u4_runtime_state_isolation_lifecycle_and_cleanup() -> None:
+def test_u4_runtime_state_isolation_lifecycle_and_finalizer_gc() -> None:
     assert get_u4_runtime_state() is None
     st_a, st_b = U4RuntimeState(), U4RuntimeState()
-    st_a.layer_force_flashinfer.add(3)
+    st_a.enabled_hetero_token_groups.add("ulysses")
     with u4_runtime_state_context(st_a):
         assert get_u4_runtime_state() is st_a
         assert get_active_flashinfer_cute_state() is st_a.flashinfer_state
@@ -107,7 +114,12 @@ def test_u4_runtime_state_isolation_lifecycle_and_cleanup() -> None:
         assert get_u4_runtime_state() is st_a
     assert get_u4_runtime_state() is None
     st_a.cleanup()
-    assert not st_a.layer_force_flashinfer
+    assert not st_a.enabled_hetero_token_groups
+
+    ref_a = weakref.ref(st_a)
+    del st_a
+    gc.collect()
+    assert ref_a() is None
 
     seen: list[object] = []
     pipe = MiniMaxH3Bf16Sm100U4Pipeline.__new__(MiniMaxH3Bf16Sm100U4Pipeline)
@@ -124,6 +136,39 @@ def test_u4_runtime_state_isolation_lifecycle_and_cleanup() -> None:
     assert get_u4_runtime_state() is None
 
 
+def test_u4_plan_hetero_token_rows_respects_overlap_floor() -> None:
+    rows, _meta = u4_sharder.plan_hetero_token_rows(1344, 4, [10.3, 10.3, 10.0, 12.0])
+    assert sum(rows) == 1344
+    assert min(rows) >= OVERLAP_MIN_LOCAL_ROWS
+
+
+def test_u4_distributed_vae_peak_bytes_estimate() -> None:
+    base_kwargs = dict(
+        per_tile_peak_bytes=1e8,
+        batch=1,
+        out_channels=3,
+        kept_frames=16,
+        tile_out_h=512,
+        tile_out_w=512,
+        out_frames=121,
+        out_h=768,
+        out_w=1280,
+        world_size=4,
+        dtype_bytes=2,
+    )
+    peak_w1_r1 = estimate_distributed_vae_wave_peak_bytes(
+        max_wave_tiles=1, is_rank0_gather=False, **base_kwargs
+    )
+    peak_w2_r1 = estimate_distributed_vae_wave_peak_bytes(
+        max_wave_tiles=2, is_rank0_gather=False, **base_kwargs
+    )
+    peak_w2_r0 = estimate_distributed_vae_wave_peak_bytes(
+        max_wave_tiles=2, is_rank0_gather=True, **base_kwargs
+    )
+    assert peak_w2_r1 > peak_w1_r1
+    assert peak_w2_r0 > peak_w2_r1
+
+
 def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> None:
     class _FakePinnedMod:
         def __init__(self) -> None:
@@ -135,7 +180,6 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
     st = U4RuntimeState()
     pinned_mod = _FakePinnedMod()
     st.groups["ulysses"] = object()  # type: ignore[assignment]
-    st.layer_norm_prod_bounds[0] = 100.0
     st.pinned_modules[1] = pinned_mod
     st.tracked_pinned_linears.add(pinned_mod)
     st.enabled_hetero_token_groups.add("ulysses")
@@ -147,7 +191,6 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
     with patch.object(torch.cuda, "tunable", fake_tun, create=True):
         st.cleanup(preserve_topology=True)
     assert "ulysses" in st.groups
-    assert st.layer_norm_prod_bounds[0] == 100.0
     assert pinned_mod.cleared == 1
     assert st.pinned_modules.get(1) is pinned_mod
     assert pinned_mod in st.tracked_pinned_linears
@@ -159,15 +202,9 @@ def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> Non
     fake_tun.tuning_enable.assert_called_once_with(False)
     fake_tun.set_filename.assert_called_once_with("orig.csv", False)
 
-    with u4_runtime_state_context(st):
-        assert _can_skip_pass2_for_layer(0, 38144) is True
-        assert _can_skip_pass2_for_layer(0, _MAX_STATIC_PASS2_SKIP_KV_LEN + 1) is False
-        assert _can_skip_pass2_for_layer(-1, 38144) is False
-
     st.cleanup(preserve_topology=False)
     assert pinned_mod.cleared == 2
     assert not st.groups
-    assert not st.layer_norm_prod_bounds
     assert not st.pinned_modules
     assert not st.tracked_pinned_linears
     assert not st.enabled_hetero_token_groups

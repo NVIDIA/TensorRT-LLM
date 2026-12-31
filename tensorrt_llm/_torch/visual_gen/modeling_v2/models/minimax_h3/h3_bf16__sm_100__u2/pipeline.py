@@ -10,6 +10,7 @@ import gc
 import math
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Optional
@@ -27,6 +28,8 @@ from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ..components.linear import TensorParallelSubgroup
+from ..components.text_encoder import encode_text_tokens
+from ..ops.text_attention import text_causal_attention_available
 from ..ops.vsa import build_h3_vsa_metadata
 from ..packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -299,6 +302,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             and device.type == "cuda"
             and self.workflow != "ref2va"
             and "text_encoder" not in offloaded
+            and text_causal_attention_available()
         ):
             logger.info(
                 "MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1 "
@@ -333,16 +337,43 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                     "MiniMax-H3 swapping fused 50-layer text encoder to HF Qwen3-VL "
                     "for vision-conditioned request."
                 )
-                self.text_encoder = None
-                if self.device.type == "cuda":
-                    torch.cuda.empty_cache()
-                self.text_encoder = super()._load_text_encoder(
-                    checkpoint_dir,
-                    self.device,
-                    self.offloader.requested_components(),
-                )
-                self._text_encoder_is_fused = False
-                return super()._encode_text_tokens(token_ids, vision_inputs)
+                old_encoder = self.text_encoder
+                candidate = None
+                try:
+                    if old_encoder is not None:
+                        old_encoder.to("cpu")
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    candidate = super()._load_text_encoder(
+                        checkpoint_dir,
+                        self.device,
+                        self.offloader.requested_components(),
+                    )
+                    embeds = encode_text_tokens(
+                        candidate,
+                        self.processor,
+                        token_ids,
+                        vision_inputs,
+                        device=self.device,
+                        dtype=self.dtype,
+                        offloader=self.offloader,
+                    )
+                    self.text_encoder = candidate
+                    self._text_encoder_is_fused = False
+                except BaseException as error:
+                    candidate = None
+                    self.offloader.release_call_traceback(error)
+                    gc.collect()
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    if (
+                        old_encoder is not None
+                        and "text_encoder" not in self.offloader.requested_components()
+                        and self.text_encoder is old_encoder
+                    ):
+                        old_encoder.to(self.device)
+                    raise
+                return embeds
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
                 return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
@@ -1210,6 +1241,8 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                     else:
                         audio_result = raw_audio
             except BaseException as exc:  # noqa: BLE001
+                if exc.__traceback__ is not None:
+                    traceback.clear_frames(exc.__traceback__)
                 audio_exc.append(exc)
             finally:
                 with torch.cuda.device(self.device):

@@ -20,7 +20,6 @@ class U1RuntimeState:
             tuple[tuple[tuple[float, ...], ...], str, int | None],
             tuple[torch.Tensor, tuple[torch.Tensor, ...]],
         ] = {}
-        self.adaln_plan_cache: dict[tuple[Any, ...], list[Any]] = {}
         self.gpu_lut_cache: dict[
             tuple[int, tuple[int, ...], tuple[int, ...], str],
             tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -51,7 +50,6 @@ class U1RuntimeState:
             cache.cleanup()
         self.dit_attn_caches.clear()
         self.t2va_unique_ts_dev_cache.clear()
-        self.adaln_plan_cache.clear()
         self.gpu_lut_cache.clear()
         self.temporal_clips_lut_cache.clear()
         self.t2va_gpu_geometry_cache.clear()

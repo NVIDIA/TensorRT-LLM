@@ -179,8 +179,10 @@ def to_out_cute_shape_ok(weight_shape: tuple[int, ...], in_features: int) -> boo
 if _CUTE_DSL_AVAILABLE and cute is not None:
     from .u2_comm_sync_cute import (
         _fence_proxy_async_global,
+        _globaltimer_u64,
         _ld_acquire_sys_s32,
         _nanosleep_u32,
+        _trap_gpu,
         _warp_sync_all,
     )
 
@@ -1716,8 +1718,11 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
                     if need_poll != cutlass.Int32(0):
                         if cute.arch.lane_idx() == cutlass.Int32(0):
                             sig_addr = sig_base_addr + cutlass.Int64(slab_id) * cutlass.Int64(4)
+                            t0_ns = _globaltimer_u64()
                             obs = _ld_acquire_sys_s32(sig_addr)
                             while (obs - target_seq) < cutlass.Int32(0):
+                                if (_globaltimer_u64() - t0_ns) > cutlass.Int64(600_000_000_000):
+                                    _trap_gpu()
                                 _nanosleep_u32(cutlass.Int32(64))
                                 obs = _ld_acquire_sys_s32(sig_addr)
                         _warp_sync_all()

@@ -17,7 +17,6 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
-from collections import OrderedDict
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -42,6 +41,7 @@ from ...components.transformer import (
     MiniMaxH3StaticContext,
     MiniMaxH3StepAdaLN,
     MiniMaxH3TransformerOutput,
+    build_adaln_plan_with_budget,
 )
 from ...components.transformer import (
     MiniMaxH3Transformer3DModel as _StockMiniMaxH3Transformer3DModel,
@@ -72,15 +72,6 @@ from .sequence_sharder import (
 
 MINIMAX_H3_MODALITY_NUM = 3
 _DEFAULT_REFINER_LOCAL_MAX_SEQ = 2048
-_DEFAULT_ADALN_CACHE_MAX_ENTRIES = 4
-
-
-def _pre_adaln_cache_enabled() -> bool:
-    return pre_refiner_opt_enabled()
-
-
-def _pre_adaln_cache_max_entries() -> int:
-    return _DEFAULT_ADALN_CACHE_MAX_ENTRIES
 
 
 def takes_key_padding_mask(attention_config: AttentionConfig) -> bool:
@@ -902,59 +893,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
             hidden_size, audio_in_channels, bias=True, **fp32_linear_kwargs
         )
 
-        self._adaln_plan_cache: OrderedDict[tuple, list[MiniMaxH3StepAdaLN]] = OrderedDict()
-        self._adaln_cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "evictions": 0}
         self.apply_quant_config_exclude_modules()
-
-    def clear_adaln_cache(self) -> None:
-        """Release cached schedule-keyed AdaLN modulation tables."""
-        cache = getattr(self, "_adaln_plan_cache", None)
-        if cache is not None:
-            cache.clear()
-
-    def adaln_cache_stats(self) -> dict[str, int]:
-        """Return a snapshot of AdaLN schedule-cache counters and occupancy."""
-        stats = getattr(self, "_adaln_cache_stats", None) or {
-            "hits": 0,
-            "misses": 0,
-            "evictions": 0,
-        }
-        cache = getattr(self, "_adaln_plan_cache", None)
-        return {
-            "hits": int(stats["hits"]),
-            "misses": int(stats["misses"]),
-            "evictions": int(stats["evictions"]),
-            "entries": len(cache) if cache is not None else 0,
-        }
-
-    def _adaln_weight_signature(
-        self,
-        raw_blocks: list[nn.Module],
-        raw_norm_out: nn.Module,
-    ) -> Optional[tuple]:
-        """Fingerprint every weight tensor read by ``prepare_adaln_plan()``.
-
-        Tracks ``(data_ptr, shape, dtype, device, _version)`` so weight reloads,
-        device/dtype casts, LoRA in-place fusion/unfusion, and sleep/wake cycles
-        cannot return stale cached AdaLN tables.
-        """
-        sig: list[tuple] = []
-        modules: list[nn.Module] = [self.time_embedder, raw_norm_out.linear]
-        for rb in raw_blocks:
-            modules.append(rb.adaln_proj.linear)
-        for mod in modules:
-            for name, param in mod.named_parameters():
-                sig.append(
-                    (
-                        name,
-                        int(param.data_ptr()),
-                        tuple(param.shape),
-                        param.dtype,
-                        param.device,
-                        _tensor_version(param),
-                    )
-                )
-        return tuple(sig) if sig else None
 
     def apply_quant_config_exclude_modules(self) -> None:
         quant_config = self.model_config.quant_config
@@ -1264,114 +1203,56 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         if total_t == 0:
             return None
 
-        max_cache_entries = _pre_adaln_cache_max_entries()
-        cache_key: Optional[tuple] = None
-        if _pre_adaln_cache_enabled() and max_cache_entries > 0 and not torch.is_grad_enabled():
-            ts_dtype = unique_timesteps_per_step[0].dtype
-            ts_device = unique_timesteps_per_step[0].device
-            uniform_ts = ts_dtype == torch.float32 and all(
-                ts.dtype == ts_dtype and ts.device == ts_device for ts in unique_timesteps_per_step
-            )
-            resolved_schedule_key: Optional[tuple[tuple[int, ...], ...]] = None
-            if uniform_ts:
-                if schedule_key is not None:
-                    if (
-                        isinstance(schedule_key, tuple)
-                        and len(schedule_key) == len(unique_timesteps_per_step)
-                        and all(
-                            isinstance(step_k, tuple) and len(step_k) == count
-                            for step_k, count in zip(schedule_key, counts, strict=True)
-                        )
-                    ):
-                        resolved_schedule_key = schedule_key
-                elif ts_device.type == "cpu":
-                    resolved_schedule_key = tuple(
-                        tuple(
-                            int(v)
-                            for v in ts.detach().contiguous().reshape(-1).view(torch.int32).tolist()
-                        )
-                        for ts in unique_timesteps_per_step
-                    )
-            if resolved_schedule_key is not None:
-                weight_sig = self._adaln_weight_signature(raw_blocks, raw_norm_out)
-                if weight_sig is not None:
-                    time_proj_sig = (
-                        int(getattr(self.time_proj, "num_channels", 0)),
-                        bool(getattr(self.time_proj, "flip_sin_to_cos", False)),
-                        float(getattr(self.time_proj, "downscale_freq_shift", 0.0)),
-                        float(getattr(self.time_proj, "scale", 1.0)),
-                    )
-                    cache_key = (
-                        resolved_schedule_key,
-                        ts_dtype,
-                        ts_device,
-                        int(self.config.hidden_size),
-                        len(raw_blocks),
-                        time_proj_sig,
-                        weight_sig,
-                    )
-                    cache = getattr(self, "_adaln_plan_cache", None)
-                    stats = getattr(self, "_adaln_cache_stats", None)
-                    if cache is not None and cache_key in cache:
-                        cache.move_to_end(cache_key)
-                        if stats is not None:
-                            stats["hits"] += 1
-                        return cache[cache_key]
+        del schedule_key
 
-        all_ts = torch.cat(unique_timesteps_per_step, dim=0)
-        all_tproj = self.time_proj(all_ts).to(self.time_embedder.linear_1.weight.dtype)
-        per_step_tproj = all_tproj.split(counts, dim=0)
-        per_step_temb = [self.time_embedder(tp) for tp in per_step_tproj]
-        all_temb = torch.cat(per_step_temb, dim=0)
-        all_silu_fp32 = F.silu(all_temb)
-        silu_by_dtype: dict[torch.dtype, torch.Tensor] = {}
+        def _compute_plan() -> list[MiniMaxH3StepAdaLN]:
+            all_ts = torch.cat(unique_timesteps_per_step, dim=0)
+            all_tproj = self.time_proj(all_ts).to(self.time_embedder.linear_1.weight.dtype)
+            per_step_tproj = all_tproj.split(counts, dim=0)
+            per_step_temb = [self.time_embedder(tp) for tp in per_step_tproj]
+            all_temb = torch.cat(per_step_temb, dim=0)
+            all_silu_fp32 = F.silu(all_temb)
+            silu_by_dtype: dict[torch.dtype, torch.Tensor] = {}
 
-        def _silu_for(dtype: torch.dtype) -> torch.Tensor:
-            cached = silu_by_dtype.get(dtype)
-            if cached is None:
-                cached = all_silu_fp32.to(dtype)
-                silu_by_dtype[dtype] = cached
-            return cached
+            def _silu_for(dtype: torch.dtype) -> torch.Tensor:
+                cached = silu_by_dtype.get(dtype)
+                if cached is None:
+                    cached = all_silu_fp32.to(dtype)
+                    silu_by_dtype[dtype] = cached
+                return cached
 
-        mod_cols = 6 * self.config.hidden_size
-        mod_counts = [n_t * MINIMAX_H3_MODALITY_NUM for n_t in counts]
-        all_block_splits = [
-            raw_block.adaln_proj.linear(_silu_for(raw_block.adaln_proj.linear.dtype))
-            .reshape(total_t * MINIMAX_H3_MODALITY_NUM, mod_cols)
-            .split(mod_counts, dim=0)
-            for raw_block in raw_blocks
-        ]
-        per_step_norm_out_mod = [
-            raw_norm_out.linear(silu_step)
-            for silu_step in _silu_for(raw_norm_out.linear.dtype).split(counts, dim=0)
-        ]
+            mod_cols = 6 * self.config.hidden_size
+            mod_counts = [n_t * MINIMAX_H3_MODALITY_NUM for n_t in counts]
+            all_block_splits = [
+                raw_block.adaln_proj.linear(_silu_for(raw_block.adaln_proj.linear.dtype))
+                .reshape(total_t * MINIMAX_H3_MODALITY_NUM, mod_cols)
+                .split(mod_counts, dim=0)
+                for raw_block in raw_blocks
+            ]
+            per_step_norm_out_mod = [
+                raw_norm_out.linear(silu_step)
+                for silu_step in _silu_for(raw_norm_out.linear.dtype).split(counts, dim=0)
+            ]
+            return [
+                MiniMaxH3StepAdaLN(
+                    temb=temb,
+                    block_mods=block_mods,
+                    norm_out_mod=nmod,
+                )
+                for temb, block_mods, nmod in zip(
+                    per_step_temb,
+                    zip(*all_block_splits, strict=True),
+                    per_step_norm_out_mod,
+                    strict=True,
+                )
+            ]
 
-        plan = [
-            MiniMaxH3StepAdaLN(
-                temb=temb,
-                block_mods=block_mods,
-                norm_out_mod=nmod,
-            )
-            for temb, block_mods, nmod in zip(
-                per_step_temb,
-                zip(*all_block_splits, strict=True),
-                per_step_norm_out_mod,
-                strict=True,
-            )
-        ]
-        if cache_key is not None:
-            cache = getattr(self, "_adaln_plan_cache", None)
-            stats = getattr(self, "_adaln_cache_stats", None)
-            if cache is not None:
-                cache[cache_key] = plan
-                cache.move_to_end(cache_key)
-                if stats is not None:
-                    stats["misses"] += 1
-                while len(cache) > max_cache_entries:
-                    cache.popitem(last=False)
-                    if stats is not None:
-                        stats["evictions"] += 1
-        return plan
+        return build_adaln_plan_with_budget(
+            num_blocks=len(raw_blocks),
+            total_timesteps=total_t,
+            hidden_size=self.config.hidden_size,
+            build_fn=_compute_plan,
+        )
 
     def _validate_layout(
         self,
@@ -1986,11 +1867,9 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         )
 
     def load_weights(self, weights: dict[str, torch.Tensor]) -> None:
-        self.clear_adaln_cache()
         load_transformer_weights(self, weights)
 
     def post_load_weights(self) -> None:
-        self.clear_adaln_cache()
         for module in self.modules():
             if isinstance(module, Linear):
                 module.post_load_weights()

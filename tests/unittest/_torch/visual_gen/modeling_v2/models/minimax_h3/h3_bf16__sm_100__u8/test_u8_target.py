@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-import json
+import gc
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,14 +15,21 @@ import torch._inductor.config as inductor_cfg
 import torch.distributed as dist
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import pipeline_registry as reg
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8 import (
     pipeline as u8_pipe_mod,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8._te_cpp_ext import (
-    ConsolidatedTextEncoderRunner,
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.components import (
+    sequence_sharder as u8_sharder,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.configs.seg1_lut import (
+    SEG1_LUT_DATA,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
     ulysses_p2p_scatter as u8_scatter,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels.fmha_delegation import (
+    fmha_delegation_warmup_cal_enabled,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.ops.graph_off_policy import (
     graph_off_execution_context,
@@ -33,7 +41,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.pipeline import (
     H3Bf16Sm100U8Pipeline,
-    matches_u8_config,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.policy import (
     TARGET_POLICY,
@@ -45,6 +52,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.text_encoder_tp import (
     MiniMaxH3TensorParallelTextEncoder,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+    MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.sdpa_flashinfer_cute import (
     get_active_flashinfer_cute_state,
@@ -61,7 +71,7 @@ from tensorrt_llm.visual_gen.args import (
 pytestmark = pytest.mark.cpu_only
 
 
-def test_u8_pipeline_subclasses_family_base_and_matches_real_pydantic_config() -> None:
+def test_u8_pipeline_subclasses_family_base_and_routes_real_pydantic_config() -> None:
     assert H3Bf16Sm100U8Pipeline.__bases__ == (H3PipelineBase,)
     cfg = DiffusionPipelineConfig(
         device="cuda",
@@ -82,7 +92,12 @@ def test_u8_pipeline_subclasses_family_base_and_matches_real_pydantic_config() -
             )
         },
     )
-    assert matches_u8_config(cfg) is True
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
+        patch.object(reg, "get_sm_version", return_value=100),
+    ):
+        assert reg.route(cfg, checkpoint_dir=None) is H3Bf16Sm100U8Pipeline
 
     bad_split = cfg.model_copy(
         update={
@@ -94,18 +109,28 @@ def test_u8_pipeline_subclasses_family_base_and_matches_real_pydantic_config() -
             )
         }
     )
-    assert matches_u8_config(bad_split) is False
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
+        patch.object(reg, "get_sm_version", return_value=100),
+    ):
+        assert reg.route(bad_split, checkpoint_dir=None) is MiniMaxH3Pipeline
 
     norm = H3Bf16Sm100U8Pipeline._normalize_pipeline_config(cfg)
     assert norm.attention.backend == "FLASHINFER"
     assert norm.torch_compile.enable_autotune is False
 
 
-def test_u8_target_policy_isolation_wake_up_and_ext_lut() -> None:
+def test_u8_target_policy_isolation_builtin_lut_and_startup_locked_cal() -> None:
     assert get_target_policy() == DEFAULT_TARGET_POLICY
     with target_policy_context(TARGET_POLICY):
         assert get_target_policy() == TARGET_POLICY
+        assert u8_sharder.warmup_cal_enabled() is False
+        assert fmha_delegation_warmup_cal_enabled() is False
+        lut, _gaps = u8_sharder._load_builtin_seg1_lut_and_gaps()
+        assert lut is not None and len(lut) > 0
     assert get_target_policy() == DEFAULT_TARGET_POLICY
+    assert SEG1_LUT_DATA
 
     seen: list[object] = []
     pipe = H3Bf16Sm100U8Pipeline.__new__(H3Bf16Sm100U8Pipeline)
@@ -114,39 +139,8 @@ def test_u8_target_policy_isolation_wake_up_and_ext_lut() -> None:
     assert seen == [TARGET_POLICY]
     assert get_target_policy() == DEFAULT_TARGET_POLICY
 
-    assert TARGET_POLICY.seg1_lut_path is not None and TARGET_POLICY.seg1_lut_path.is_file()
-    lut = json.loads(TARGET_POLICY.seg1_lut_path.read_text())
-    assert lut
 
-
-def test_u8_te_cpp_runner_accepts_encoder_without_p2p_ar() -> None:
-    fake_layer = SimpleNamespace(
-        n_q=32,
-        n_kv=8,
-        dim=128,
-        rotary_dim=128,
-        eps=1e-6,
-        theta=1e6,
-        rope_factor=1.0,
-        rope_low=1.0,
-        rope_high=4.0,
-        rope_attention_factor=1.0,
-        ff_slice=slice(0, 3072),
-        _fp32_tp_partials=True,
-        _attn_replicated=True,
-    )
-    fake_encoder = SimpleNamespace(
-        layers=[fake_layer],
-        embedding=SimpleNamespace(device=torch.device("cuda", 0)),
-        hidden_size=4096,
-        mapping=SimpleNamespace(tp_size=1),
-        reduce=None,
-    )
-    with pytest.raises(RuntimeError, match="fp32_partials requires tp_size > 1"):
-        ConsolidatedTextEncoderRunner(fake_encoder)
-
-
-def test_u8_runtime_state_and_graph_off_context_isolation() -> None:
+def test_u8_runtime_state_graph_off_context_and_finalizer_gc() -> None:
     assert get_u8_runtime_state() is None
     st_a, st_b = U8RuntimeState(), U8RuntimeState()
     st_a.registered_to_out_rows.add(1024)
@@ -159,6 +153,11 @@ def test_u8_runtime_state_and_graph_off_context_isolation() -> None:
     assert get_u8_runtime_state() is None
     st_a.cleanup()
     assert not st_a.registered_to_out_rows
+
+    ref_a = weakref.ref(st_a)
+    del st_a
+    gc.collect()
+    assert ref_a() is None
 
     orig_cg = inductor_cfg.triton.cudagraphs
     with graph_off_execution_context():
@@ -206,15 +205,13 @@ def test_u8_runtime_state_cleanup_handles_tuple_workspace_keys_and_tunable_resto
     assert not st.groups
 
 
-def test_u8_text_encoder_cleanup_drops_cpp_runner_and_sleep_drains_first() -> None:
+def test_u8_text_encoder_cleanup_and_sleep_drains_first() -> None:
     enc = MiniMaxH3TensorParallelTextEncoder.__new__(MiniMaxH3TensorParallelTextEncoder)
     enc.embedding = torch.zeros(1)
     enc._graphs = {}
     enc._graph_pool = None
     enc._graph_stream = None
     enc._graph_weight_ptr = None
-    runner = MagicMock()
-    enc._cpp_runner = runner
     layer = SimpleNamespace(_invalidate_fast_cache=MagicMock())
     enc.layers = [layer]  # type: ignore[assignment]
     enc._positions_cache = None
@@ -223,8 +220,6 @@ def test_u8_text_encoder_cleanup_drops_cpp_runner_and_sleep_drains_first() -> No
     enc._fast_workspaces = {}
 
     enc.cleanup()
-    runner.reset_workspaces.assert_called_once()
-    assert enc._cpp_runner is None
     assert enc._offsets_pinned_pool is None
     layer._invalidate_fast_cache.assert_called_once()
 
@@ -385,3 +380,24 @@ def test_u8_text_encoder_graph_off_forward_no_removed_graph_attrs() -> None:
     enc._offsets_pinned_slot = 0
     out = enc.encode(torch.tensor([[1, 2]], dtype=torch.long))
     assert out.shape == (1, 2, 4)
+
+
+def test_u8_ensure_runtime_state_ephemeral_gc_finalizer() -> None:
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.runtime_state import (
+        ensure_u8_runtime_state,
+        get_u8_runtime_state,
+    )
+
+    assert get_u8_runtime_state() is None
+    st = ensure_u8_runtime_state()
+    destroyed: list[str] = []
+    st.cublaslt_plan_cache["k"] = SimpleNamespace(destroy=lambda: destroyed.append("plan"))
+    st.workspaces["w"] = object()
+    ref = weakref.ref(st)
+    del st
+    gc.collect()
+    assert ref() is None
+    assert destroyed == ["plan"]

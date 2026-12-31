@@ -222,13 +222,14 @@ def test_u8_vae_attention_cells_cuda(cell) -> None:
     torch.manual_seed(5)
     dev = torch.device("cuda")
     b, s, h, d = cell.spec["batch"], cell.spec["seq"], cell.spec["heads"], cell.spec["dim"]
-    q = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    k = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    v = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
+    q = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 2.0
+    k = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 2.0
+    v = torch.randn(b, s, h, d, device=dev, dtype=torch.float16)
     vae.h3_vae_attention.is_valid(q, k, v)
-    torch.testing.assert_close(
-        vae.h3_vae_attention(q, k, v), vae.h3_vae_attention.reference(q, k, v), atol=2e-2, rtol=2e-2
-    )
+    out = vae.h3_vae_attention(q, k, v).float()
+    ref = vae.h3_vae_attention.reference(q, k, v).float()
+    assert out.shape == ref.shape
+    assert ((out - ref).norm() / ref.norm()).item() < 2e-2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")

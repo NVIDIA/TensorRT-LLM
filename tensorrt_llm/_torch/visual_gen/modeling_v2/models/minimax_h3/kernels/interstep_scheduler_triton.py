@@ -14,7 +14,6 @@
 # limitations under the License.
 
 # Target-local kernel: u8 sharded-sequence fused inter-step Euler update and finite/nonzero flag reduction.
-# Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
 """Fused MiniMax-H3 inter-step FP32 scheduler update and finite/nonzero checks (Triton).
 
@@ -29,7 +28,7 @@ with a single Triton launch covering both video and audio streams in FP32 and wr
 per-step validity flags ``[v_not_fin, a_not_fin, v_nz, a_nz]`` directly into a pre-allocated
 ``[total_steps, 4]`` ``int32`` device buffer.
 
-Exact FP32 schedule semantics:
+FP32 schedule update (Triton may contract arithmetic into FMAs):
   - ``sigma_t = float32(1.0) - float32(timestep)`` is kept distinct from ``sigma`` (matching
     ``MiniMaxH3Scheduler.step`` because ``1 - (1 - sigma)`` differs from ``sigma`` in float32
     for ``sigma < 0.5``).

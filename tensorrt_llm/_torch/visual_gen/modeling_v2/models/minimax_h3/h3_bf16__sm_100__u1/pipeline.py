@@ -256,6 +256,7 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
                             if runtime is None:
                                 self.text_encoder = candidate
                     except BaseException as error:
+                        candidate = None
                         selected = (
                             runtime.components["text_encoder"] if runtime else self.text_encoder
                         )
@@ -562,10 +563,9 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             list[tuple[torch.Tensor, torch.Tensor]],
             dict[int, tuple[torch.Tensor, torch.Tensor]],
             dict[int, tuple[torch.Tensor, int, int]],
-            tuple[tuple[float, ...], ...],
         ]
     ]:
-        """Build per-step ``(unique_ts, ts_idx_i32)``, ``adaln_i32``, and CPU ``schedule_key``."""
+        """Build per-step ``(unique_ts, ts_idx_i32)`` and ``adaln_i32`` on device."""
         if preextracted_schedules is not None:
             video_ts_cpu, audio_ts_cpu = preextracted_schedules
         else:
@@ -581,7 +581,7 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         if specs is None:
             return None
         if not specs:
-            return [], {}, {}, ()
+            return [], {}, {}
 
         schedule_key: tuple[tuple[float, ...], ...] = tuple(
             tuple(float(np.float32(val)) for val in u_vals) for u_vals, _, _ in specs
@@ -642,7 +642,6 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             row_timestep_plan,
             precomputed_adaln_by_ts_idx,
             prevalidated_ts_idx_bounds,
-            schedule_key,
         )
 
     def _forward(
@@ -968,7 +967,6 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         precomputed_adaln_by_ts_idx: Optional[dict[int, tuple[torch.Tensor, torch.Tensor]]] = None
         prevalidated_ts_idx_bounds: Optional[dict[int, tuple[torch.Tensor, int, int]]] = None
         row_timestep_plan_cpu: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None
-        t2va_schedule_key: Optional[tuple[tuple[float, ...], ...]] = None
         if proven_t2va_counts is not None:
             gpu_plan = self._build_t2va_gpu_timestep_plan(
                 token_tags,
@@ -985,7 +983,6 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
                     row_timestep_plan,
                     precomputed_adaln_by_ts_idx,
                     prevalidated_ts_idx_bounds,
-                    t2va_schedule_key,
                 ) = gpu_plan
             else:
                 assert text_token_tags_cpu is not None
@@ -1055,15 +1052,8 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
                         cpu_timestep_plan=row_timestep_plan_cpu,
                     )
             if prepare_adaln_plan is not None:
-                if t2va_schedule_key is not None:
-                    sched_key = t2va_schedule_key
-                elif row_timestep_plan_cpu is not None:
-                    sched_key = tuple(tuple(ts.tolist()) for ts, _ in row_timestep_plan_cpu)
-                else:
-                    sched_key = None
                 adaln_plan = prepare_adaln_plan(
-                    [unique_timesteps for unique_timesteps, _ in row_timestep_plan],
-                    schedule_key=sched_key,
+                    [unique_timesteps for unique_timesteps, _ in row_timestep_plan]
                 )
         condition_rows = layout.num_condition_video_rows
         condition_prefix = latents[:condition_rows][None]
@@ -1243,6 +1233,14 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             else torch.cat((condition_prefix, generated_latents), dim=1)[0]
         )
         audio_latents = extra_latents["audio"][0]
+        if deferred_step_check_kind is not None:
+            assert deferred_step_check_done is not None
+            assert deferred_step_check_pin is not None
+            deferred_step_check_done.synchronize()
+            if deferred_step_check_kind == "flags":
+                _validate_step_check_flags(deferred_step_check_pin.tolist(), step_check_indices)
+            else:
+                _validate_step_check_tensors(step_check_tensors, deferred_step_check_pin.tolist())
         timer.mark_post_start()
         video, audio = self.decode_latents(
             latents,
@@ -1258,14 +1256,6 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             },
         )
         timer.mark_end()
-        if deferred_step_check_kind is not None:
-            assert deferred_step_check_done is not None
-            assert deferred_step_check_pin is not None
-            deferred_step_check_done.synchronize()
-            if deferred_step_check_kind == "flags":
-                _validate_step_check_flags(deferred_step_check_pin.tolist(), step_check_indices)
-            else:
-                _validate_step_check_tensors(step_check_tensors, deferred_step_check_pin.tolist())
         logger.info(f"MiniMax-H3 inference completed in {time.time() - pipeline_start:.2f}s")
         return timer.fill(
             PipelineOutput(

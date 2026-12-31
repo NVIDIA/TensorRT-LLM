@@ -37,8 +37,9 @@ KF_VAE_SDPA_HEAD_DIM = 64
 KF_VAE_SDPA_MAX_SEQ_LEN = 16 * 256
 
 _CUTE_DSL_AVAILABLE = False
-cute = None
-dsl_user_op = None
+cutlass: Any = None
+cute: Any = None
+dsl_user_op: Any = None
 if IS_CUTLASS_DSL_AVAILABLE:
     try:
         import cutlass
@@ -60,7 +61,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
     except ImportError:  # pragma: no cover - CPU/login environments without CuTe-DSL
         _CUTE_DSL_AVAILABLE = False
 
-if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
+if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user_op is not None:
     # --- shared constants (kf-O-VAE4-SDPA R1) ---
     QUERY_TILE = 256
     LOCAL_ROWS = 128
@@ -767,6 +768,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         query_tile,
         head,
         batch,
+        is_last_task: cutlass.Boolean = cutlass.Boolean(True),
     ):
         """2-stage overlapped precise FP32-residual repair body using all 256 TMEM cols.
 
@@ -883,7 +885,8 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         else:
             tmem.wait_for_alloc()
             pool = utils.TmemBufferPool(tmem.retrieve_ptr(), _PREC_TMEM_COLS)
-            tmem.relinquish_alloc_permit()
+            if is_last_task:
+                tmem.relinquish_alloc_permit()
             s_shape = qk.partition_shape_C((QUERY_TILE, KEY_TILE))
             p_shape = pv.partition_shape_A((QUERY_TILE, KEY_TILE))
             o_shape = pv.partition_shape_C((QUERY_TILE, HEAD_DIM))
@@ -2078,6 +2081,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 query_tile,
                 head,
                 batch,
+                idx + worker_count >= n_tasks,
             )
 
     class _VaeSdpaD64Launcher:

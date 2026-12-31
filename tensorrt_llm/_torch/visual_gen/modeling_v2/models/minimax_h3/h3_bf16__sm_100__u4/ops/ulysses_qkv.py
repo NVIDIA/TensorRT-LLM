@@ -80,6 +80,10 @@ def set_active_ulysses_token_shard(
         )
     if any(r <= 0 for r in rows_tuple):
         raise ValueError(f"All rank row counts must be positive, got {rows_tuple}.")
+    if len(set(rows_tuple)) > 1 and min(rows_tuple) < 256:
+        raise ValueError(
+            f"Uneven Ulysses-4 token shard requires all ranks >= 256 rows, got {rows_tuple}."
+        )
 
     state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else -1

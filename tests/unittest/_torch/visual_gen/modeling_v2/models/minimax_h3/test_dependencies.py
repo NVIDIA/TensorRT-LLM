@@ -54,6 +54,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE",
     f"{_TORCH}.distributed.AllReduce",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
+    f"{_TORCH}.flashinfer_utils.get_env_enable_pdl",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
     f"{_TORCH}.utils.last_positive_power_of_2",
     f"{_V2}._native.load_native_op",

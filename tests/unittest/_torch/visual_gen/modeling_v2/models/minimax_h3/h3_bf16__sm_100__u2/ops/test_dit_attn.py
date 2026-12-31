@@ -135,3 +135,18 @@ def test_u2_dit_attn_hybrid_poly_sfu_cells_cuda(cell) -> None:
         qh, kh, v, valid_seq_len=valid_seq_len
     )
     torch.testing.assert_close(out_ext[:, :tokens], ref_ext[:, :tokens], atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+def test_u2_dit_attn_cute_multi_wave_pass2_retry_cuda() -> None:
+    torch.manual_seed(11)
+    dev = torch.device("cuda")
+    # 28 heads * (4096 / 256) = 448 tile clusters > SM/2 clusters on SM100, forcing Pass-2 loops.
+    q = torch.randn(1, 4096, 28, 128, device=dev, dtype=torch.bfloat16) * 20.0
+    k = torch.randn(1, 4096, 28, 128, device=dev, dtype=torch.bfloat16) * 20.0
+    v = torch.randn(1, 4096, 28, 128, device=dev, dtype=torch.bfloat16)
+    dit_attn.h3_dit_attn_cute.is_valid(q, k, v)
+    out = dit_attn.h3_dit_attn_cute(q, k, v)
+    assert torch.isfinite(out).all()
+    ref = dit_attn.h3_dit_attn_cute.reference(q, k, v)
+    assert ((out.float() - ref.float()).norm() / ref.float().norm()).item() < 2e-2

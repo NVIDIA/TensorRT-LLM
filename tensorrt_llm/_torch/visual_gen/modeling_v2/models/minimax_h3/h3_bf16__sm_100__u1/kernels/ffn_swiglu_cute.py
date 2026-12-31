@@ -1088,6 +1088,9 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
                 if is_store_warp:
                     cute.arch.cp_async_bulk_wait_group(0, read=False)
+                pipeline.NamedBarrier(
+                    barrier_id=6, num_threads=32 * len(self.epilogue_warp_id)
+                ).arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 

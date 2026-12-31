@@ -4,16 +4,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from .ops.target_policy import H3TargetPolicy
-
-CONFIGS_DIR = Path(__file__).resolve().parent / "configs"
 
 TARGET_POLICY = H3TargetPolicy(
     name="h3_bf16__sm_100__u8",
-    seg1_lut_path=CONFIGS_DIR / "seg1_lut.json",
-    cublaslt_pin_config_path=CONFIGS_DIR / "cublaslt_pinned_bf16_config.json",
+    seg1_lut_path=None,
+    cublaslt_pin_config_path=None,
     default_seg1_lut=True,
     default_cublaslt_pin_down=True,
     default_cublaslt_pin_out=True,
@@ -23,7 +19,7 @@ TARGET_POLICY = H3TargetPolicy(
     default_te_fp32_partials=True,
     default_asym_shard=True,
     default_step44_prewarm_all=True,
-    default_pr24441_2cta_attn=True,
+    default_two_cta_dit_attn=True,
     default_vae_ffn_down_fused=True,
     default_vae_tile_rebalance=True,
     default_ulysses_fused_qkv_fmha_out_p2p=True,

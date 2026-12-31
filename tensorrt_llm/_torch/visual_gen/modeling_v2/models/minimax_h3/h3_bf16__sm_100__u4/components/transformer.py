@@ -43,6 +43,7 @@ from ...components.transformer import (
     MiniMaxH3StaticContext,
     MiniMaxH3StepAdaLN,
     MiniMaxH3TransformerOutput,
+    build_adaln_plan_with_budget,
 )
 from ...components.transformer import (
     MiniMaxH3Transformer3DModel as _StockMiniMaxH3Transformer3DModel,
@@ -57,9 +58,9 @@ from ..ops.adaln import h3_adaln_supported, step_boundary_fp32_pack_enabled
 from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.adaln import norm_mod_fp32_in as h3_norm_mod_fp32_in
 from ..ops.adaln import norm_mod_pack_fp32 as h3_norm_mod_pack_fp32
+from ..ops.dit_attn import OVERLAP_MIN_LOCAL_ROWS
 from ..ops.linear import register_h3_tunable_tactics
 from ..ops.ulysses_qkv import get_active_ulysses_token_shard
-from .adaln_plan_cache import get_adaln_plan_cache, invalidate_adaln_plan_cache
 from .attention import MiniMaxH3Attention, _dense_attention_model_config
 from .dense_attention import _small_dense_sdpa, key_padding, warm_small_dense_sdpa
 from .linear import Linear
@@ -1433,9 +1434,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         Because each step's modulation depends only on the deterministic schedule in
         ``row_timestep_plan``, running one batched GEMM per block over all unique
         step timesteps reads the ~26 GB of AdaLN weights once instead of once per
-        denoising step. Immutable tables are cached by ``(schedule, model_state,
-        dtype, device)`` via ``adaln_plan_cache`` while keeping request-specific
-        row indices and dynamic fallback intact. Quantized linear layers fall back
+        denoising step. Quantized linear layers fall back
         to per-step projection so per-step dynamic quantization scales are unchanged.
         """
         if not unique_timesteps_per_step or not self.transformer_blocks:
@@ -1503,13 +1502,12 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
                 )
             ]
 
-        return get_adaln_plan_cache(self).get_or_compute(
-            self,
-            unique_timesteps_per_step,
-            _compute_plan,
-            schedule_key=schedule_key,
-            raw_blocks=raw_blocks,
-            raw_norm_out=raw_norm_out,
+        del schedule_key
+        return build_adaln_plan_with_budget(
+            num_blocks=len(raw_blocks),
+            total_timesteps=total_t,
+            hidden_size=self.config.hidden_size,
+            build_fn=_compute_plan,
         )
 
     def _validate_layout(
@@ -1931,7 +1929,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
             and _trunk_bf16_entry
             and packed_hidden_states.ndim == 3
             and packed_hidden_states.shape[0] == 1
-            and packed_hidden_states.shape[1] >= 256
+            and packed_hidden_states.shape[1] >= OVERLAP_MIN_LOCAL_ROWS
             and not (torch.is_grad_enabled() and packed_hidden_states.requires_grad)
             and n_blocks > 0
             and all_opaque_overlap
@@ -1945,7 +1943,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         mark_seq_dynamic = (
             packed_hidden_states.is_cuda
             and packed_hidden_states.ndim == 3
-            and packed_hidden_states.shape[1] >= 256
+            and packed_hidden_states.shape[1] >= OVERLAP_MIN_LOCAL_ROWS
             and self.sharder.size > 1
             and not torch.compiler.is_compiling()
         )
@@ -2110,7 +2108,6 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
 
     def load_weights(self, weights: dict[str, torch.Tensor]) -> None:
         load_transformer_weights(self, weights)
-        invalidate_adaln_plan_cache(self)
 
     def post_load_weights(self) -> None:
         for module in self.modules():
@@ -2126,4 +2123,3 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
             if not module.has_any_quant:
                 module.to(torch.float32)
         self.time_embedder.to(torch.float32)
-        invalidate_adaln_plan_cache(self)

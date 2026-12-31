@@ -896,6 +896,7 @@ class CachedPlan:
         "spec",
         "waves_count",
         "fallback_to_stock",
+        "fallback_reason",
         "pad_to_m",
         "_x_pad_buf",
     )
@@ -919,6 +920,7 @@ class CachedPlan:
         spec: AlgoSpec | None = None,
         waves_count: float = 0.0,
         fallback_to_stock: bool = False,
+        fallback_reason: str | None = None,
         beta_val: float = 0.0,
         pad_to_m: int | None = None,
         x_pad_buf: torch.Tensor | None = None,
@@ -946,6 +948,7 @@ class CachedPlan:
         self.spec = spec
         self.waves_count = float(waves_count)
         self.fallback_to_stock = bool(fallback_to_stock)
+        self.fallback_reason = fallback_reason
         self._x_pad_buf = x_pad_buf
 
     def _prepare_input(self, x2d: torch.Tensor) -> torch.Tensor:
@@ -1051,7 +1054,7 @@ class CachedPlan:
             self.c_desc = None
 
 
-def build_plan_for_spec(
+def build_plan_for_spec_with_reason(
     *,
     m: int,
     n: int,
@@ -1062,14 +1065,17 @@ def build_plan_for_spec(
     beta_val: float = 0.0,
     raw_algo: CublasLtMatmulAlgo | None = None,
     pad_to_m: int | None = None,
-) -> CachedPlan | None:
-    """Validate ``spec`` via ``cublasLtMatmulAlgoCheck`` and construct a ``CachedPlan``."""
+) -> tuple[CachedPlan | None, str | None]:
+    """Validate ``spec`` via ``cublasLtMatmulAlgoCheck`` and return ``(plan, failure_reason)``."""
     lib = get_cublaslt_lib()
     if lib is None:
-        return None
+        return None, "libcublasLt unavailable"
     dev_idx = device.index if isinstance(device, torch.device) else int(device)
     if dev_idx is None:
         dev_idx = torch.cuda.current_device()
+    cfg_ver = load_pinned_config().get("cublaslt_version")
+    dev_name = torch.cuda.get_device_name(dev_idx) if torch.cuda.is_available() else "unknown"
+    ver_ctx = f"runtime_cublaslt={lib.version} config_cublaslt={cfg_ver} device={dev_name}"
     eff_pad = int(pad_to_m) if (pad_to_m is not None and int(pad_to_m) > int(m)) else None
     exec_m = eff_pad if eff_pad is not None else int(m)
     ws_limit = _get_workspace_bytes() if max_workspace_bytes is None else int(max_workspace_bytes)
@@ -1079,7 +1085,7 @@ def build_plan_for_spec(
     algo = raw_algo if raw_algo is not None else lib.init_algo_from_spec(handle, spec)
     if algo is None:
         _destroy_descriptors(lib, matmul_desc, a_desc, b_desc, c_desc)
-        return None
+        return None, f"AlgoInit rejected {spec.tactic_name} ({ver_ctx})"
 
     check_res = CublasLtMatmulHeuristicResult()
     st = lib.cdll.cublasLtMatmulAlgoCheck(
@@ -1094,11 +1100,17 @@ def build_plan_for_spec(
     )
     if st != CUBLAS_STATUS_SUCCESS or check_res.state != CUBLAS_STATUS_SUCCESS:
         _destroy_descriptors(lib, matmul_desc, a_desc, b_desc, c_desc)
-        return None
+        return (
+            None,
+            f"AlgoCheck rejected {spec.tactic_name} (status={st}, state={check_res.state}, {ver_ctx})",
+        )
     req_ws = int(check_res.workspaceSize)
     if req_ws > ws_limit:
         _destroy_descriptors(lib, matmul_desc, a_desc, b_desc, c_desc)
-        return None
+        return (
+            None,
+            f"workspace {req_ws} exceeds limit {ws_limit} for {spec.tactic_name} ({ver_ctx})",
+        )
 
     ws_ptr, ws_size = _get_device_workspace(dev_idx, req_ws)
     decoded_spec = lib.read_algo_spec(algo)
@@ -1127,11 +1139,38 @@ def build_plan_for_spec(
         beta_val=beta_val,
         pad_to_m=eff_pad,
         x_pad_buf=x_pad_buf,
+    ), None
+
+
+def build_plan_for_spec(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    spec: AlgoSpec,
+    device: torch.device | int = 0,
+    max_workspace_bytes: int | None = None,
+    beta_val: float = 0.0,
+    raw_algo: CublasLtMatmulAlgo | None = None,
+    pad_to_m: int | None = None,
+) -> CachedPlan | None:
+    """Validate ``spec`` via ``cublasLtMatmulAlgoCheck`` and construct a ``CachedPlan``."""
+    plan, _ = build_plan_for_spec_with_reason(
+        m=m,
+        n=n,
+        k=k,
+        spec=spec,
+        device=device,
+        max_workspace_bytes=max_workspace_bytes,
+        beta_val=beta_val,
+        raw_algo=raw_algo,
+        pad_to_m=pad_to_m,
     )
+    return plan
 
 
 # ---------------------------------------------------------------------------
-# Pinned tactic lookup table (JSON config)
+# Pinned tactic lookup table (built-in Python table + optional JSON override)
 # ---------------------------------------------------------------------------
 def _resolve_config_path() -> Path | None:
     return get_target_policy().cublaslt_pin_config_path
@@ -1155,13 +1194,18 @@ def _load_pinned_config_cached(cfg_path_str: str) -> dict[str, Any]:
 
 
 def load_pinned_config(path: str | Path | None = None, *, force: bool = False) -> dict[str, Any]:
-    """Load the JSON pinned-tactic table (cached per resolved path unless ``force=True``)."""
+    """Load the pinned-tactic table from an explicit JSON path or the built-in SM100 table."""
     if force:
         _load_pinned_config_cached.cache_clear()
     cfg_path = Path(path) if path is not None else _resolve_config_path()
-    if cfg_path is None:
-        return {}
-    return _load_pinned_config_cached(str(cfg_path))
+    if cfg_path is not None:
+        return _load_pinned_config_cached(str(cfg_path))
+    pol = get_target_policy()
+    if pol.default_cublaslt_pin_down or pol.default_cublaslt_pin_out:
+        from ..configs.cublaslt_pinned_bf16_config import CUBLASLT_PINNED_BF16_CONFIG
+
+        return CUBLASLT_PINNED_BF16_CONFIG
+    return {}
 
 
 def clear_plan_cache() -> None:
@@ -1307,8 +1351,9 @@ def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
         return plan
 
     route = resolve_pinned_route(m, n, k)
+    fallback_reason: str | None = None
     if route.spec is not None:
-        built = build_plan_for_spec(
+        built, fallback_reason = build_plan_for_spec_with_reason(
             m=m, n=n, k=k, spec=route.spec, device=dev_idx, pad_to_m=route.pad_to_m
         )
         if built is not None:
@@ -1316,7 +1361,7 @@ def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
             return built
         _trtllm_logger.warning(
             f"cublaslt_pinned_bf16: pinned spec {route.spec.tactic_name} "
-            f"(pad_to_m={route.pad_to_m}) failed AlgoCheck for (M={m}, N={n}, K={k}); "
+            f"(pad_to_m={route.pad_to_m}) failed for (M={m}, N={n}, K={k}): {fallback_reason}; "
             "falling back to stock F.linear."
         )
     elif route.pad_to_m is not None:
@@ -1336,7 +1381,15 @@ def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
         state.cublaslt_plan_cache[key] = plan
         return plan
 
-    plan = CachedPlan(lib=None, device_index=dev_idx, m=m, n=n, k=k, fallback_to_stock=True)
+    plan = CachedPlan(
+        lib=None,
+        device_index=dev_idx,
+        m=m,
+        n=n,
+        k=k,
+        fallback_to_stock=True,
+        fallback_reason=fallback_reason,
+    )
     state.cublaslt_plan_cache[key] = plan
     return plan
 

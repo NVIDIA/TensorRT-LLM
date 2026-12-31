@@ -26,6 +26,7 @@ from ..components.transformer import (
     _detect_contiguous_pack_layout,
     _supports_xblk_adaln,
     _tensor_version,
+    build_adaln_plan_with_budget,
 )
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import gate_res_norm_mod_ext as h3_gate_res_norm_mod_ext
@@ -57,68 +58,15 @@ try:
 except ImportError:
     _IS_TRITON_AVAILABLE = False
 
-_ADALN_PLAN_CACHE_MAX = 8
-
-
-def clear_u1_adaln_plan_cache() -> None:
-    """Release cached cross-request GPU AdaLN plan tensors for the active ``U1RuntimeState``."""
-    from .runtime_state import get_u1_runtime_state
-
-    state = get_u1_runtime_state()
-    if state is not None:
-        state.adaln_plan_cache.clear()
-
-
-def _uses_tf32_matmul() -> bool:
-    """Match PyTorch's active FP32 matmul precision policy (TF32 vs IEEE FP32)."""
-    try:
-        fp32_prec = getattr(torch.backends.cuda.matmul, "fp32_precision", None)
-        if isinstance(fp32_prec, str):
-            if fp32_prec == "tf32":
-                return True
-            if fp32_prec == "ieee":
-                return False
-    except (AttributeError, RuntimeError):
-        pass
-    return bool(torch.backends.cuda.matmul.allow_tf32)
-
-
-def _adaln_weight_fingerprint(transformer: Any) -> tuple[Any, ...]:
-    """CPU-only fingerprint of all weights consumed by ``prepare_adaln_plan``."""
-    raw_blocks = [getattr(block, "_orig_mod", block) for block in transformer.transformer_blocks]
-    raw_norm_out = getattr(transformer.norm_out, "_orig_mod", transformer.norm_out)
-    time_embedder = transformer.time_embedder
-
-    def _tensor_fp(tensor: Any) -> Any:
-        return None if tensor is None else (tensor.data_ptr(), tensor._version, tensor.dtype)
-
-    parts: list[Any] = [
-        id(transformer),
-        _uses_tf32_matmul(),
-        torch.get_float32_matmul_precision(),
-        _tensor_fp(time_embedder.linear_1.weight),
-        _tensor_fp(getattr(time_embedder.linear_1, "bias", None)),
-        _tensor_fp(time_embedder.linear_2.weight),
-        _tensor_fp(getattr(time_embedder.linear_2, "bias", None)),
-        _tensor_fp(raw_norm_out.linear.weight),
-        _tensor_fp(getattr(raw_norm_out.linear, "bias", None)),
-    ]
-    for block in raw_blocks:
-        linear = block.adaln_proj.linear
-        parts.append((_tensor_fp(linear.weight), _tensor_fp(getattr(linear, "bias", None))))
-    return tuple(parts)
-
 
 def h3_prepare_adaln_plan_fast(
     transformer: Any,
     unique_timesteps_per_step: list[torch.Tensor],
     *,
-    schedule_key: tuple[Any, ...] | None = None,
-    use_cache: bool = True,
     batched: bool = False,
     step_adaln_cls: type | None = MiniMaxH3StepAdaLN,
 ) -> list[Any] | None:
-    """Fast ``prepare_adaln_plan`` with zero-sync cross-request cache."""
+    """Build cross-step AdaLN modulation tensors within the 1 GiB budget with OOM fallback."""
     if not unique_timesteps_per_step or not transformer.transformer_blocks:
         return None
     raw_blocks = [getattr(block, "_orig_mod", block) for block in transformer.transformer_blocks]
@@ -133,27 +81,38 @@ def h3_prepare_adaln_plan_fast(
         return None
 
     counts = [int(ts.shape[0]) for ts in unique_timesteps_per_step]
-    if sum(counts) == 0:
+    total_t = sum(counts)
+    if total_t == 0:
         return None
 
-    cache_key = None
-    _plan_cache = None
-    if use_cache and schedule_key is not None:
-        dev = unique_timesteps_per_step[0].device
-        cache_key = (
-            schedule_key,
-            str(dev),
-            bool(batched),
-            _adaln_weight_fingerprint(transformer),
+    def _build() -> list[Any]:
+        return _build_u1_adaln_plan(
+            transformer,
+            raw_blocks,
+            raw_norm_out,
+            unique_timesteps_per_step,
+            counts,
+            batched,
+            step_adaln_cls,
         )
-        from .runtime_state import get_u1_runtime_state
 
-        _u1_state = get_u1_runtime_state()
-        _plan_cache = _u1_state.adaln_plan_cache if _u1_state is not None else None
-        cached_plan = _plan_cache.get(cache_key) if _plan_cache is not None else None
-        if cached_plan is not None:
-            return cached_plan
+    return build_adaln_plan_with_budget(
+        num_blocks=len(raw_blocks),
+        total_timesteps=total_t,
+        hidden_size=transformer.config.hidden_size,
+        build_fn=_build,
+    )
 
+
+def _build_u1_adaln_plan(
+    transformer: Any,
+    raw_blocks: list[Any],
+    raw_norm_out: Any,
+    unique_timesteps_per_step: list[torch.Tensor],
+    counts: list[int],
+    batched: bool,
+    step_adaln_cls: type | None,
+) -> list[Any]:
     all_ts = (
         unique_timesteps_per_step[0]
         if len(unique_timesteps_per_step) == 1
@@ -225,11 +184,6 @@ def h3_prepare_adaln_plan_fast(
             )
         ]
 
-    if cache_key is not None:
-        if _plan_cache is not None:
-            if len(_plan_cache) >= _ADALN_PLAN_CACHE_MAX:
-                _plan_cache.pop(next(iter(_plan_cache)))
-            _plan_cache[cache_key] = plan
     return plan
 
 
@@ -758,15 +712,11 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
     def prepare_adaln_plan(
         self,
         unique_timesteps_per_step: list[torch.Tensor],
-        *,
-        schedule_key: tuple[tuple[float, ...], ...] | None = None,
     ) -> Optional[list[MiniMaxH3StepAdaLN]]:
         try:
             return h3_prepare_adaln_plan_fast(
                 self,
                 unique_timesteps_per_step,
-                schedule_key=schedule_key,
-                use_cache=True,
                 batched=False,
                 step_adaln_cls=MiniMaxH3StepAdaLN,
             )

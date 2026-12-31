@@ -54,20 +54,6 @@ class U4RuntimeState:
         self.last_resolved_token_rows: dict[str, tuple[int, ...]] = {}
         self.enabled_hetero_token_groups: set[str] = set()
 
-        # DiT attention per-layer norm certification & warmup retry state
-        self.certified_ones_cache: dict[tuple[int, int], torch.Tensor] = {}
-        self.dit_attn_workspace_cache: Any = None
-        self.dit_attn_split_cert_workspace_cache: Any = None
-        self.layer_norm_prod_bounds: dict[int, float] = {}
-        self.layer_naive_norm_prod_bounds: dict[int, float] = {}
-        self.layer_rope_norm_prod_bounds: dict[int, float] = {}
-        self.layer_head_norm_prod_bounds: dict[int, tuple[float, ...]] = {}
-        self.layer_cert_audit: dict[int, dict[str, Any]] = {}
-        self.layer_force_flashinfer: set[int] = set()
-        self.warmup_retry_buf: dict[int, torch.Tensor] = {}
-        self.runtime_retry_counters: dict[int, Any] = {}
-        self.runtime_retry_log_seq: dict[int, int] = {}
-
         # Linear & VAE cuBLASLt handles, workspaces, pinned modules, and caches
         self.registered_to_out_rows: set[int] = set()
         self.registered_gemm_shapes: dict[tuple[int, int, int], str] = {}
@@ -157,29 +143,6 @@ class U4RuntimeState:
         self.last_resolved_token_rows.clear()
         if not preserve_topology:
             self.enabled_hetero_token_groups.clear()
-        self.certified_ones_cache.clear()
-        if self.dit_attn_workspace_cache is not None:
-            self.dit_attn_workspace_cache.workspaces.clear()
-            self.dit_attn_workspace_cache.last_flags = None
-            self.dit_attn_workspace_cache.last_certified = None
-            self.dit_attn_workspace_cache = None
-        if self.dit_attn_split_cert_workspace_cache is not None:
-            self.dit_attn_split_cert_workspace_cache.workspaces.clear()
-            self.dit_attn_split_cert_workspace_cache.last_flags0 = None
-            self.dit_attn_split_cert_workspace_cache.last_flags1 = None
-            self.dit_attn_split_cert_workspace_cache.last_certified0 = None
-            self.dit_attn_split_cert_workspace_cache.last_certified1 = None
-            self.dit_attn_split_cert_workspace_cache = None
-        if not preserve_topology:
-            self.layer_norm_prod_bounds.clear()
-            self.layer_naive_norm_prod_bounds.clear()
-            self.layer_rope_norm_prod_bounds.clear()
-            self.layer_head_norm_prod_bounds.clear()
-            self.layer_cert_audit.clear()
-            self.layer_force_flashinfer.clear()
-        self.warmup_retry_buf.clear()
-        self.runtime_retry_counters.clear()
-        self.runtime_retry_log_seq.clear()
         self.registered_to_out_rows.clear()
         self.registered_gemm_shapes.clear()
         self.cublaslt_handles.clear()
@@ -203,12 +166,43 @@ def get_u4_runtime_state() -> U4RuntimeState | None:
     return _ACTIVE_U4_STATE.get()
 
 
+def _finalize_u4_resources(
+    flashinfer_state: FlashInferCuteState,
+    cublaslt_handles: dict[int, ctypes.c_void_p],
+    workspaces: dict[str, Any],
+    splitkv_scratch_cache: dict[int, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]],
+    cublaslt_workspaces: dict[int, torch.Tensor],
+) -> None:
+    if cublaslt_handles:
+        from .ops.vae_linear import _load_cublaslt
+
+        lib = _load_cublaslt()
+        if lib is not None and hasattr(lib, "cublasLtDestroy"):
+            for hdl in list(cublaslt_handles.values()):
+                if hdl and getattr(hdl, "value", None):
+                    with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
+                        lib.cublasLtDestroy(hdl)
+        cublaslt_handles.clear()
+    flashinfer_state.cleanup()
+    workspaces.clear()
+    splitkv_scratch_cache.clear()
+    cublaslt_workspaces.clear()
+
+
 def ensure_u4_runtime_state() -> U4RuntimeState:
     """Return the active ``U4RuntimeState``, or an ephemeral GC-cleaned instance when outside a pipeline context."""
     state = _ACTIVE_U4_STATE.get()
     if state is None:
         state = U4RuntimeState()
-        weakref.finalize(state, state.cleanup)
+        weakref.finalize(
+            state,
+            _finalize_u4_resources,
+            state.flashinfer_state,
+            state.cublaslt_handles,
+            state.workspaces,
+            state.splitkv_scratch_cache,
+            state.cublaslt_workspaces,
+        )
     return state
 
 

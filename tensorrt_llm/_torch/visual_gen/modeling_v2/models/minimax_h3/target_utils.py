@@ -15,6 +15,7 @@ import torch.distributed as dist
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm.logger import logger
 
 
 def normalize_bf16_sm100_config(
@@ -36,9 +37,19 @@ def normalize_bf16_sm100_config(
         and getattr(attn, "sparse_attention_config", None) is None
     ):
         cfg.attention = attn.model_copy(update={"backend": internal_backend})
+    rewrote_backend = (
+        attn is not None
+        and str(getattr(attn, "backend", "") or "").upper() == "CUTEDSL"
+        and getattr(attn, "quant_attention_config", None) is None
+        and getattr(attn, "sparse_attention_config", None) is None
+    )
     tc = getattr(cfg, "torch_compile", None)
     if tc is not None and getattr(tc, "enable_autotune", False):
         cfg.torch_compile = tc.model_copy(update={"enable_autotune": False})
+        logger.info(
+            "MiniMax-H3 SM100 target disables torch_compile.enable_autotune on normalized config%s.",
+            f" (internal attention adapter={internal_backend})" if rewrote_backend else "",
+        )
     if getattr(cfg, "model_configs", None):
         new_mc = dict(cfg.model_configs)
         for key, value in new_mc.items():
@@ -198,10 +209,6 @@ def is_dense_cutedsl_bf16_graph_off(config: Any) -> bool:
     elif not str(dev).strip().lower().startswith("cuda"):
         return False
 
-    target_arch = getattr(config, "target_arch", None)
-    if target_arch is not None and not is_sm100_target_arch(target_arch):
-        return False
-
     extra_attrs = getattr(config, "extra_attrs", None) or {}
     if isinstance(extra_attrs, dict):
         if extra_attrs.get("workflow", "fl2va") == "ref2va":
@@ -225,8 +232,6 @@ def is_dense_cutedsl_bf16_graph_off(config: Any) -> bool:
 
     cpu_offload = getattr(config, "cpu_offload_config", None)
     if cpu_offload is not None and bool(getattr(cpu_offload, "enable", False)):
-        return False
-    if bool(getattr(config, "cpu_offload", False)):
         return False
 
     try:

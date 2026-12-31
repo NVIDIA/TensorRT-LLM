@@ -21,7 +21,7 @@ from ...components.attention_adapters import PADDED_ATTENTION, key_padding
 from ...ops.sdpa import h3_flashinfer_cute_dsl_sdpa
 from ..kernels.bookend_ops import pre_refiner_fast_sdpa_enabled, pre_refiner_sdpa_max_seq
 from ..ops.dit_attn_cute import can_dispatch as can_dispatch_dit_attn_cute
-from ..ops.dit_attn_cute import minimax_h3_v2_dit_attn_cute, pr24441_2cta_attn_enabled
+from ..ops.dit_attn_cute import minimax_h3_v2_dit_attn_cute, two_cta_dit_attn_enabled
 
 __all__ = [
     "H3DenseAttention",
@@ -57,7 +57,9 @@ def _should_use_short_sdpa(seq_len: int, use_no_cudnn: bool) -> bool:
 @lru_cache(maxsize=1)
 def _get_flash_attn_func():
     try:
-        from flash_attn.flash_attn_interface import flash_attn_func
+        from flash_attn.flash_attn_interface import (
+            flash_attn_func,  # pyrefly: ignore[missing-import]
+        )
 
         return flash_attn_func
     except (ImportError, OSError, AttributeError):
@@ -181,20 +183,20 @@ class H3DenseAttention:
         self.supports_return_unpadded = backend == "VANILLA" or (
             backend == "FLASHINFER" and self.recipe is None
         )
-        self._pr24441_2cta_enabled = bool(
+        self._two_cta_dit_attn_enabled = bool(
             self.recipe is None
             and backend in ("FLASHINFER", "CUTEDSL")
-            and pr24441_2cta_attn_enabled()
+            and two_cta_dit_attn_enabled()
         )
 
     @staticmethod
     def support_fused_qkv() -> bool:
         return False
 
-    def _maybe_pr24441_dense(
+    def _maybe_two_cta_dit_attn_dense(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
     ) -> torch.Tensor | None:
-        if self._pr24441_2cta_enabled and can_dispatch_dit_attn_cute(q, k, v, scale=self.scale):
+        if self._two_cta_dit_attn_enabled and can_dispatch_dit_attn_cute(q, k, v, scale=self.scale):
             return minimax_h3_v2_dit_attn_cute(q, k, v)
         return None
 
@@ -312,7 +314,7 @@ class H3DenseAttention:
                     vt = v[:, :valid_seq_len, :, :]
                     if _should_use_short_sdpa(valid_seq_len, use_no_cudnn):
                         return no_jit_dense_sdpa(qt, kt, vt, self.scale)
-                    pr_out = self._maybe_pr24441_dense(qt, kt, vt)
+                    pr_out = self._maybe_two_cta_dit_attn_dense(qt, kt, vt)
                     if pr_out is not None:
                         return pr_out
                     if h3_flashinfer_cute_dsl_sdpa.can_use(qt, kt, vt):
@@ -337,7 +339,7 @@ class H3DenseAttention:
                     if _should_use_short_sdpa(valid_seq_len, use_no_cudnn):
                         out = no_jit_dense_sdpa(qt, kt, vt, self.scale)
                     else:
-                        pr_out = self._maybe_pr24441_dense(qt, kt, vt)
+                        pr_out = self._maybe_two_cta_dit_attn_dense(qt, kt, vt)
                         if pr_out is not None:
                             out = pr_out
                         elif h3_flashinfer_cute_dsl_sdpa.can_use(qt, kt, vt):
@@ -357,7 +359,7 @@ class H3DenseAttention:
                     return F.pad(out, (0, 0, 0, 0, 0, seq_len - valid_seq_len))
             if _should_use_short_sdpa(int(q.shape[1]), use_no_cudnn):
                 return no_jit_dense_sdpa(q, k, v, self.scale)
-            pr_out = self._maybe_pr24441_dense(q, k, v)
+            pr_out = self._maybe_two_cta_dit_attn_dense(q, k, v)
             if pr_out is not None:
                 return pr_out
             if h3_flashinfer_cute_dsl_sdpa.can_use(q, k, v):

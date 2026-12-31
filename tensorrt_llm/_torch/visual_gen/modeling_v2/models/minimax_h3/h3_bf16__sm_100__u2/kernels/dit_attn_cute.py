@@ -162,6 +162,20 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         )
 
     @dsl_user_op
+    def mbarrier_inval(ptr, *, loc=None, ip=None):
+        llvm.inline_asm(
+            None,
+            [ptr.toint(loc=loc, ip=ip).ir_value()],
+            "mbarrier.inval.shared::cta.b64 [$0];",
+            "r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
     def normal_exp2_pair(x, y, *, loc=None, ip=None):
         # The head norm test bounds both exponents to [-120, 120].
         f32 = Float32.mlir_type
@@ -1360,6 +1374,19 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     )
                     pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=False)
                     pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
+                    if warp == 8:
+                        with cute.arch.elect_one():
+                            for i in cutlass.range_constexpr(2):
+                                mbarrier_inval(q_ready + i)
+                                mbarrier_inval(score_ready + i)
+                                mbarrier_inval(score_free + i)
+                                mbarrier_inval(prob_ready + i)
+                                mbarrier_inval(out_ready + i)
+                            for i in cutlass.range_constexpr(KV_STAGES):
+                                mbarrier_inval(k_ready + i)
+                                mbarrier_inval(k_empty + i)
+                                mbarrier_inval(v_ready + i)
+                                mbarrier_inval(v_empty + i)
         else:
             cute.arch.setmaxregister_increase(232)
             load_score = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(N)), Float32)

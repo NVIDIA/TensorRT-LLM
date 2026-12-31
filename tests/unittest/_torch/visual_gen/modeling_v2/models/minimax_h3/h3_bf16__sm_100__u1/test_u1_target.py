@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +11,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1 import (
+    pipeline as u1_pipe_mod,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.pipeline import (
     MiniMaxH3Bf16Sm100U1Pipeline,
     _validate_step_check_flags,
@@ -58,7 +62,7 @@ def test_u1_t2va_timestep_plan_specs_and_step_check_flags() -> None:
 def test_u1_runtime_state_isolation_lifecycle_and_cleanup() -> None:
     assert get_u1_runtime_state() is None
     st_a, st_b = U1RuntimeState(), U1RuntimeState()
-    st_a.adaln_plan_cache[("k",)] = ["v"]
+    st_a.t2va_unique_ts_dev_cache[("k",)] = (torch.zeros(1), (torch.zeros(1),))
     with u1_runtime_state_context(st_a):
         assert get_u1_runtime_state() is st_a
         with u1_runtime_state_context(st_b):
@@ -66,7 +70,7 @@ def test_u1_runtime_state_isolation_lifecycle_and_cleanup() -> None:
         assert get_u1_runtime_state() is st_a
     assert get_u1_runtime_state() is None
     st_a.cleanup()
-    assert not st_a.adaln_plan_cache
+    assert not st_a.t2va_unique_ts_dev_cache
 
     seen: list[object] = []
     pipe = MiniMaxH3Bf16Sm100U1Pipeline.__new__(MiniMaxH3Bf16Sm100U1Pipeline)
@@ -89,6 +93,59 @@ def test_u1_runtime_state_isolation_lifecycle_and_cleanup() -> None:
         )
     assert seen == [st_b, st_b]
     assert get_u1_runtime_state() is None
+
+
+def test_u1_vision_fallback_releases_failed_candidate_before_restore() -> None:
+    class _FakeEncoder:
+        def __init__(self) -> None:
+            self.devices: list[object] = []
+            self._text_encoder_is_fused: bool = False
+
+        def to(self, dev: object) -> _FakeEncoder:
+            self.devices.append(dev)
+            return self
+
+    import traceback
+    from contextlib import nullcontext
+
+    old_enc = _FakeEncoder()
+    old_enc._text_encoder_is_fused = True
+    cand_refs: list[weakref.ref[_FakeEncoder]] = []
+
+    def _load_candidate(*_args, **_kwargs) -> _FakeEncoder:
+        cand = _FakeEncoder()
+        cand_refs.append(weakref.ref(cand))
+        return cand
+
+    pipe = MiniMaxH3Bf16Sm100U1Pipeline.__new__(MiniMaxH3Bf16Sm100U1Pipeline)
+    pipe._runtime_state = U1RuntimeState()
+    pipe._device = torch.device("cpu")
+    pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.bfloat16)
+    pipe.processor = object()
+    pipe.text_encoder = old_enc
+    pipe._text_encoder_is_fused = True
+    pipe._text_encoder_checkpoint_dir = "/tmp/ckpt"
+    pipe.offloader = SimpleNamespace(
+        offload_pipeline=None,
+        requested_components=lambda: set(),
+        replacing_component=lambda _name, _comp: nullcontext(),
+        release_call_traceback=lambda err: traceback.clear_frames(err.__traceback__),
+    )
+
+    def _fail_encode(*_args, **_kwargs):
+        raise RuntimeError("encode boom")
+
+    with (
+        patch.object(H3PipelineBase, "_load_text_encoder", new=_load_candidate),
+        patch.object(u1_pipe_mod, "encode_text_tokens", new=_fail_encode),
+    ):
+        with pytest.raises(RuntimeError, match="encode boom"):
+            pipe._encode_text_tokens([1, 2], {"pixel_values": torch.zeros(1)})
+
+    assert len(cand_refs) == 1 and cand_refs[0]() is None
+    assert pipe.text_encoder is old_enc
+    assert pipe._text_encoder_is_fused is True
+    assert old_enc.devices == ["cpu", torch.device("cpu")]
 
 
 def test_u1_sleep_clears_caches_only_after_drain() -> None:

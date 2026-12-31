@@ -38,7 +38,7 @@ class H3TargetPolicy:
     default_te_fp32_partials: bool = False
     default_asym_shard: bool = False
     default_step44_prewarm_all: bool = False
-    default_pr24441_2cta_attn: bool = False
+    default_two_cta_dit_attn: bool = False
     default_vae_ffn_down_fused: bool = False
     default_vae_tile_rebalance: bool = False
     default_ulysses_fused_qkv_fmha_out_p2p: bool = False

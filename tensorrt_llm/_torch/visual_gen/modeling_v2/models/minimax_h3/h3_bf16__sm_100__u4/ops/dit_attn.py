@@ -9,9 +9,8 @@ from ...kernels.sdpa_flashinfer_cute import (
 )
 from ..kernels.dit_attn_cute import (
     can_use_dit_attn_cute,
-    finalize_dit_attn_warmup_routing,
+    dit_attn_cute_available,
     prewarm_dit_attn_cute,
-    register_dit_attn_layer_norm_bounds,
     run_dit_attn_cute,
 )
 from ..kernels.qkv_qk_rope_p2p_cute import prewarm_qkv_qk_rope_p2p_cute, reset_qkv_p2p_compile_state
@@ -37,15 +36,14 @@ __all__ = [
     "NUM_HEADS",
     "OVERLAP_MIN_LOCAL_ROWS",
     "can_use_dit_attn_cute",
+    "dit_attn_cute_available",
     "end_closed_loop_window_step",
-    "finalize_dit_attn_warmup_routing",
     "flashinfer_cute_dsl_sdpa_available",
     "flush_closed_loop_window_timing",
     "get_ulysses_p2p_workspace",
     "prewarm_dit_attn_cute",
     "prewarm_p2p_output_overlap_kernels",
     "prewarm_qkv_qk_rope_p2p_cute",
-    "register_dit_attn_layer_norm_bounds",
     "reset_qkv_p2p_compile_state",
     "resolve_out_overlap_tail_config",
     "run_dit_attn_cute",

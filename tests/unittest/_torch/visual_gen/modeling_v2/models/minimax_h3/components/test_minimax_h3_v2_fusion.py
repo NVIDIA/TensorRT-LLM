@@ -612,3 +612,44 @@ def test_h3_transformer_propagates_step_context_and_cuda_graph_extra_keys(
         ("refiner", "quant", None),
         ("trunk", "quant", None),
     ]
+
+
+def test_adaln_plan_budget_and_oom_fallback_return_none() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
+        ADALN_PLAN_MAX_BYTES,
+        build_adaln_plan_with_budget,
+    )
+
+    called = 0
+
+    def _should_not_run() -> list[int]:
+        nonlocal called
+        called += 1
+        return [1]
+
+    # Over 1 GiB budget returns None without invoking build_fn.
+    over_timesteps = (ADALN_PLAN_MAX_BYTES // (50 * 6 * 3584 * 2)) + 10
+    assert (
+        build_adaln_plan_with_budget(
+            num_blocks=50,
+            total_timesteps=over_timesteps,
+            hidden_size=3584,
+            build_fn=_should_not_run,
+        )
+        is None
+    )
+    assert called == 0
+
+    # CUDA OOM during build returns None cleanly.
+    def _raise_oom() -> list[int]:
+        raise torch.cuda.OutOfMemoryError("simulated oom")
+
+    assert (
+        build_adaln_plan_with_budget(
+            num_blocks=2,
+            total_timesteps=4,
+            hidden_size=64,
+            build_fn=_raise_oom,
+        )
+        is None
+    )

@@ -108,7 +108,7 @@ _DEFAULT_CE_VF_BONUS_MS = 0.015  # Empirical V/f headroom bonus at k=4 under 120
 _DEFAULT_CE_LAUNCH_OVERHEAD_MS = 0.008  # Second FlashInfer launch + CE event overhead
 
 # Zero-feedback uniform-work real-denoise warmup calibration defaults.
-_DEFAULT_WARMUP_CAL_ENABLE = True
+_DEFAULT_WARMUP_CAL_ENABLE = False
 _DEFAULT_WARMUP_CAL_POWERCAP_ALPHA = 0.40
 _DEFAULT_HOT_OUT_SCATTER_MS = (
     0.095  # Empirical Stage-3 pure out-scatter on straggler (0.094..0.100 ms)
@@ -2054,9 +2054,9 @@ def prewarm_fmha_delegation_for_locked_group(
     heads_per_rank = num_heads // world_size
     num_sms = _get_agreed_group_sm_count(group, key_name, device)
 
-    from ..ops.dit_attn_cute import pr24441_2cta_attn_enabled
+    from ..ops.dit_attn_cute import two_cta_dit_attn_enabled
 
-    if r5_ragged_p2p_deleg_enabled() and pr24441_2cta_attn_enabled():
+    if r5_ragged_p2p_deleg_enabled() and two_cta_dit_attn_enabled():
         try:
             from .dit_attn_cute import lock_warmup_pass2_active_blocks
             from .ulysses_p2p_scatter import get_registered_group

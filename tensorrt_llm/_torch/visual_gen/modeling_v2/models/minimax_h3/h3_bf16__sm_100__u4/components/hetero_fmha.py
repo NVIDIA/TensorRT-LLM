@@ -52,15 +52,14 @@ from ..ops.dit_attn import (
     NUM_HEADS,
     H3RuntimeLayerFmhaPlan,
     can_use_dit_attn_cute,
+    dit_attn_cute_available,
     end_closed_loop_window_step,
-    finalize_dit_attn_warmup_routing,
     flashinfer_cute_dsl_sdpa_available,
     flush_closed_loop_window_timing,
     get_ulysses_p2p_workspace,
     prewarm_dit_attn_cute,
     prewarm_p2p_output_overlap_kernels,
     prewarm_qkv_qk_rope_p2p_cute,
-    register_dit_attn_layer_norm_bounds,
     resolve_out_overlap_tail_config,
     run_dit_attn_cute,
     set_runtime_fmha_plans,
@@ -1307,8 +1306,6 @@ class H3ClosedLoopController:
                     self._warmup_completed = True
                     self._converged_streak += 1
                     self._converged_this_request = True
-                    if apply_runtime:
-                        finalize_dit_attn_warmup_routing(self.group, self.device)
                 elif rolled_back:
                     self._converged_streak += 1
                     self._converged_this_request = True
@@ -2092,8 +2089,6 @@ class H3ClosedLoopController:
             self._warmup_completed = True
             self._converged_streak += 1
             self._converged_this_request = True
-            if apply_runtime:
-                finalize_dit_attn_warmup_routing(self.group, self.device)
         else:
             discrete_optimum_settled = (
                 bool(pb_eval) and (not updated_b) and (v_b_meas_ema_err < self.ema_agree_tol)
@@ -2392,15 +2387,7 @@ def prewarm_hetero_fmha(
             k_w = torch.zeros_like(q_w)
             v_w = torch.zeros_like(q_w)
             if dit_attn_cute_warmed and can_use_dit_attn_cute(q_w, k_w, v_w, eff_scale):
-                _ = run_dit_attn_cute(
-                    q_w,
-                    k_w,
-                    v_w,
-                    eff_scale,
-                    skip_norm_check=True,
-                    skip_pass2=True,
-                )
-            _ = h3_flashinfer_cute_dsl_sdpa(q_w, k_w, v_w, eff_scale)
+                _ = run_dit_attn_cute(q_w, k_w, v_w, eff_scale)
             del q_w, k_w, v_w
 
     ovl_counts = prewarm_p2p_output_overlap_kernels(
@@ -2431,8 +2418,8 @@ def _can_calibrate_transformer(transformer: Any) -> tuple[bool, str]:
     """Validate all static preconditions before running 4-GPU FMHA calibration."""
     if not torch.cuda.is_available() or get_sm_version() != 100:
         return False, "requires SM100+ CUDA GPU"
-    if not flashinfer_cute_dsl_sdpa_available():
-        return False, "FlashInfer CuTe-DSL SDPA unavailable"
+    if not (dit_attn_cute_available() or flashinfer_cute_dsl_sdpa_available()):
+        return False, "CuTe/FlashInfer SM100 SDPA unavailable"
 
     sharder = getattr(transformer, "sharder", None)
     if sharder is None or getattr(sharder, "size", 1) != _DEFAULT_WORLD_SIZE:
@@ -2516,8 +2503,6 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
         device = torch.device("cuda", torch.cuda.current_device())
     if device.type != "cuda":
         return _finish({"enabled": False, "reason": f"transformer is on {device}, expected CUDA"})
-
-    register_dit_attn_layer_norm_bounds(blocks, device, rank=rank)
 
     seq_len = int(_DEFAULT_CALIB_SEQ_LEN)
     min_spread = float(_DEFAULT_MIN_SPREAD)
@@ -2607,18 +2592,10 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
                 torch.mm(x_ff, w_down_t, out=o_k)
 
             use_dit_attn_cute_probe = can_use_dit_attn_cute(q, k, v, scale)
-            probe_skip_pass2 = True
 
             def _run_fmha_probe(q=q, k=k, v=v) -> torch.Tensor:
                 if use_dit_attn_cute_probe:
-                    return run_dit_attn_cute(
-                        q,
-                        k,
-                        v,
-                        scale,
-                        skip_norm_check=True,
-                        skip_pass2=probe_skip_pass2,
-                    )
+                    return run_dit_attn_cute(q, k, v, scale)
                 return h3_flashinfer_cute_dsl_sdpa(q, k, v, scale)
 
             # Prime active FMHA CuTe-DSL JIT + cuBLASLt handles before starting the thermal clock.
@@ -2752,7 +2729,7 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
     )
     speeds = [1.0 / t for t in blended_ms]
     spread_pct = (max(speeds) - min(speeds)) / statistics.fmean(speeds) * 100.0
-    closed_loop_enabled = True
+    closed_loop_enabled = False
     if ovl_enabled:
         startup_pb_damp = min(1.0, max(0.05, float(_DEFAULT_CLOSED_LOOP_PHASE_B_DAMPING)))
         raw_sb = [1.0 / max(1e-6, float(t)) for t in blended_ms]
@@ -2792,8 +2769,10 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
             ctrl.set_current_plans(frac_plans)
             transformer._closed_loop_controller = ctrl
 
-            prewarm_h_range: set[int] = set(
-                range(_DEFAULT_CLOSED_LOOP_MIN_HEADS, _DEFAULT_CLOSED_LOOP_MAX_HEADS + 1)
+            prewarm_h_range: set[int] = (
+                set(range(_DEFAULT_CLOSED_LOOP_MIN_HEADS, _DEFAULT_CLOSED_LOOP_MAX_HEADS + 1))
+                if closed_loop_enabled
+                else set()
             )
             for p in frac_plans:
                 if p.local_h_int > 0:

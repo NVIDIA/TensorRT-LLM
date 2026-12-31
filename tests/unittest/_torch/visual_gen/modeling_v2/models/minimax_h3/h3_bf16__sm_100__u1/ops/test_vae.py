@@ -84,13 +84,14 @@ def test_u1_vae_attn_cells_cuda(cell) -> None:
     torch.manual_seed(1)
     dev = torch.device("cuda")
     batch, seq = cell.spec["batch"], cell.spec["seq"]
-    q = torch.randn(batch, seq, 32, 64, device=dev, dtype=torch.float16) * 0.2
-    k = torch.randn(batch, seq, 32, 64, device=dev, dtype=torch.float16) * 0.2
-    v = torch.randn(batch, seq, 32, 64, device=dev, dtype=torch.float16) * 0.2
+    q = torch.randn(batch, seq, 32, 64, device=dev, dtype=torch.float16) * 2.0
+    k = torch.randn(batch, seq, 32, 64, device=dev, dtype=torch.float16) * 2.0
+    v = torch.randn(batch, seq, 32, 64, device=dev, dtype=torch.float16)
     vae.h3_vae_attn.is_valid(q, k, v)
-    torch.testing.assert_close(
-        vae.h3_vae_attn(q, k, v), vae.h3_vae_attn.reference(q, k, v), atol=2e-2, rtol=2e-2
-    )
+    out = vae.h3_vae_attn(q, k, v).float()
+    ref = vae.h3_vae_attn.reference(q, k, v).float()
+    assert out.shape == ref.shape
+    assert ((out - ref).norm() / ref.norm()).item() < 1e-2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
@@ -99,15 +100,15 @@ def test_u1_vae_ffn_swiglu_cells_cuda(cell) -> None:
     torch.manual_seed(2)
     dev = torch.device("cuda")
     rows, k_dim, i_dim = cell.spec["rows"], cell.spec["k_dim"], cell.spec["i_dim"]
-    x = torch.randn(1, rows, k_dim, device=dev, dtype=torch.float16) * 0.1
+    x = torch.randn(1, rows, k_dim, device=dev, dtype=torch.float16)
     w = torch.randn(2 * i_dim, k_dim, device=dev, dtype=torch.float16) * 0.02
-    b = torch.randn(2 * i_dim, device=dev, dtype=torch.float16) * 0.01
+    b = torch.randn(2 * i_dim, device=dev, dtype=torch.float16) * 0.5
     vffn_mod._compiled.clear()
     vae.h3_vae_ffn_swiglu.is_valid(x, w, b, gate_first=False)
     out = vae.h3_vae_ffn_swiglu(x, w, b, gate_first=False)
     assert len(vffn_mod._compiled) > 0
     ref = vae.h3_vae_ffn_swiglu.reference(x, w, b, gate_first=False)
-    torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+    assert ((out.float() - ref.float()).norm() / ref.float().norm()).item() < 1e-2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
@@ -116,17 +117,17 @@ def test_u1_vae_gemm_res_norm_cells_cuda(cell) -> None:
     torch.manual_seed(3)
     dev = torch.device("cuda")
     rows, k_dim, n_dim = cell.spec["rows"], cell.spec["k_dim"], cell.spec["n_dim"]
-    inp = torch.randn(1, rows, k_dim, device=dev, dtype=torch.float16) * 0.1
+    inp = torch.randn(1, rows, k_dim, device=dev, dtype=torch.float16)
     w = torch.randn(n_dim, k_dim, device=dev, dtype=torch.float16) * 0.02
-    b = torch.randn(n_dim, device=dev, dtype=torch.float16) * 0.01
-    res = torch.randn(1, rows, n_dim, device=dev, dtype=torch.float32) * 0.1
-    scale = torch.ones(n_dim, device=dev, dtype=torch.float32) * 0.5
-    nw = torch.ones(n_dim, device=dev, dtype=torch.float32)
+    b = torch.randn(n_dim, device=dev, dtype=torch.float16) * 0.5
+    res = torch.randn(1, rows, n_dim, device=dev, dtype=torch.float32)
+    scale = torch.linspace(0.25, 1.75, n_dim, device=dev, dtype=torch.float32)
+    nw = torch.linspace(0.75, 1.25, n_dim, device=dev, dtype=torch.float32)
     vae.h3_vae_gemm_res_norm.is_valid(inp, w, b, res, scale, nw, 1e-6)
     out, normed = vae.h3_vae_gemm_res_norm(inp, w, b, res, scale, nw, 1e-6)
     out_r, normed_r = vae.h3_vae_gemm_res_norm.reference(inp, w, b, res, scale, nw, 1e-6)
-    torch.testing.assert_close(out, out_r, atol=3e-2, rtol=3e-2)
-    torch.testing.assert_close(normed, normed_r, atol=2e-2, rtol=2e-2)
+    assert ((out.float() - out_r.float()).norm() / out_r.float().norm()).item() < 1e-2
+    assert ((normed.float() - normed_r.float()).norm() / normed_r.float().norm()).item() < 1e-2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
@@ -135,15 +136,15 @@ def test_u1_vae_gemm_res_add_cells_cuda(cell) -> None:
     torch.manual_seed(4)
     dev = torch.device("cuda")
     rows, k_dim, n_dim = cell.spec["rows"], cell.spec["k_dim"], cell.spec["n_dim"]
-    inp = torch.randn(1, rows, k_dim, device=dev, dtype=torch.float16) * 0.1
+    inp = torch.randn(1, rows, k_dim, device=dev, dtype=torch.float16)
     w = torch.randn(n_dim, k_dim, device=dev, dtype=torch.float16) * 0.02
-    b = torch.randn(n_dim, device=dev, dtype=torch.float16) * 0.01
-    res = torch.randn(1, rows, n_dim, device=dev, dtype=torch.float32) * 0.1
-    scale = torch.ones(n_dim, device=dev, dtype=torch.float32) * 0.5
+    b = torch.randn(n_dim, device=dev, dtype=torch.float16) * 0.5
+    res = torch.randn(1, rows, n_dim, device=dev, dtype=torch.float32)
+    scale = torch.linspace(0.25, 1.75, n_dim, device=dev, dtype=torch.float32)
     vae.h3_vae_gemm_res_add.is_valid(inp, w, b, res, scale)
     out = vae.h3_vae_gemm_res_add(inp, w, b, res, scale)
     ref = vae.h3_vae_gemm_res_add.reference(inp, w, b, res, scale)
-    torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+    assert ((out.float() - ref.float()).norm() / ref.float().norm()).item() < 1e-2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")

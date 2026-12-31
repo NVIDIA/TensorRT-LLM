@@ -33,6 +33,11 @@ from diffusers import AutoencoderKLMiniMaxH3
 
 from tensorrt_llm.logger import logger
 
+from ...components.tiled_vae import (
+    TILE_DECODE_MEMORY_FRACTION,
+    available_device_bytes,
+    estimate_distributed_vae_wave_peak_bytes,
+)
 from ..ops.target_policy import get_target_policy
 from ..ops.vae import (
     cleanup_vae_attention_caches,
@@ -43,8 +48,6 @@ from ..ops.vae import (
     vae_rmsnorm_mode_name,
 )
 
-# Share of the memory available at decode time that the tiles of one decoder call may occupy.
-TILE_DECODE_MEMORY_FRACTION = 0.75
 _VAE_STITCH_LUT_CACHE_MAX = 16
 
 
@@ -81,12 +84,6 @@ def _compute_effective_ms_per_tile(
 ) -> tuple[list[float], str]:
     del hot_sm_clocks_mhz, rate_source, clock_weight
     return [float(t) for t in measured_ms_per_tile], "measured"
-
-
-def available_device_bytes(device: torch.device) -> int:
-    """Memory a decoder call can grow into: free on the device plus idle blocks the allocator holds."""
-    free, _ = torch.cuda.mem_get_info(device)
-    return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
 
 
 def _plan_distributed_waves(slots: int, max_wave: int) -> tuple[int, ...]:
@@ -895,6 +892,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         audio_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None,
         *,
         hot_sm_clock_mhz: float | None = None,
+        aborted: bool = False,
     ) -> tuple[int, ...] | None:
         """All-gather steady-state per-rank VAE timings & hot SM clocks, solve minimax counts, and pre-capture graphs.
 
@@ -956,13 +954,22 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 )
 
         local_stats = torch.tensor(
-            [local_ms_per_tile, ag_ms, stitch_ms, audio_ms, local_hot_clk_mhz, local_mem_cap],
+            [
+                local_ms_per_tile,
+                ag_ms,
+                stitch_ms,
+                -1.0 if aborted else audio_ms,
+                local_hot_clk_mhz,
+                local_mem_cap,
+            ],
             dtype=torch.float32,
             device=device,
         )
         gathered_stats = torch.empty((world_size, 6), dtype=torch.float32, device=device)
         dist.all_gather_into_tensor(gathered_stats, local_stats, group=group)
         stats_cpu = gathered_stats.cpu().tolist()
+        if any(float(row[3]) < 0.0 for row in stats_cpu):
+            return None
 
         ms_per_tile_meas = [float(row[0]) for row in stats_cpu]
         mem_caps_all = [int(row[5]) for row in stats_cpu]
@@ -1175,6 +1182,39 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 slots = max(custom_counts)
                 wave_plan = (slots,)
                 rank_tile_counts_key = custom_counts
+
+        if z_work.device.type == "cuda" and self._decode_bytes_per_latent is not None:
+            max_wave_tiles = (
+                max(len(t) for t in owner_tiles) * batch
+                if len(wave_plan) == 1
+                else max(wave_plan) * batch
+            )
+            per_tile_peak = self._decode_bytes_per_latent * float(
+                c_lat * t_clip_lat * h_lat * w_lat
+            )
+            dtype_bytes = 2 if torch.is_autocast_enabled() else z_work.element_size()
+            est_peak = estimate_distributed_vae_wave_peak_bytes(
+                max_wave_tiles=max_wave_tiles,
+                per_tile_peak_bytes=per_tile_peak,
+                batch=batch,
+                out_channels=int(self.config.out_channels),
+                kept_frames=int(l_main + l_ov),
+                tile_out_h=int(h_lat * self.spatial_compression_ratio),
+                tile_out_w=int(w_lat * self.spatial_compression_ratio),
+                out_frames=int((num_chunks + int(token_drop > 0)) * chunk_num_frames),
+                out_h=int(z_work.shape[-2] * self.spatial_compression_ratio),
+                out_w=int(z_work.shape[-1] * self.spatial_compression_ratio),
+                world_size=world_size,
+                dtype_bytes=dtype_bytes,
+                is_rank0_gather=(rank == 0 or not bool(getattr(self, "_rank0_only_output", False))),
+            )
+            fits = int(
+                est_peak <= int(available_device_bytes(z_work.device) * TILE_DECODE_MEMORY_FRACTION)
+            )
+            fits_t = torch.tensor([fits], dtype=torch.int32, device=z_work.device)
+            dist.all_reduce(fits_t, op=dist.ReduceOp.MIN, group=group)
+            if int(fits_t.item()) == 0:
+                return super()._decode(z)
 
         do_calib = (
             len(wave_plan) == 1

@@ -1178,6 +1178,9 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                         clc_pipeline, clc_state, clc_response_ptr, cta_offset_x, cta_offset_y
                     )
 
+                pipeline.NamedBarrier(
+                    barrier_id=2, num_threads=32 * len(self.epilogue_warp_id)
+                ).arrive_and_wait()
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 

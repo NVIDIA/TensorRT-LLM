@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import contextvars
+import gc
 import time
+import traceback
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from datetime import timedelta
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import torch
@@ -17,6 +19,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from diffusers import MiniMaxH3Scheduler
 from PIL import Image
+from torch.distributed.constants import default_pg_timeout
 from transformers import AutoConfig
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
@@ -26,7 +29,15 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
+from ..components.text_encoder import encode_text_tokens
+from ..kernels.interstep_scheduler_triton import (
+    H3InterstepSchedule,
+    build_interstep_schedule,
+    fused_interstep_scheduler_step,
+    schedule_matches_scheduler,
+)
 from ..ops.sdpa import cleanup_flashinfer_cute_sdpa_caches
+from ..ops.text_attention import text_causal_attention_available
 from ..ops.vsa import build_h3_vsa_metadata
 from ..packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -45,11 +56,6 @@ from ..target_utils import (
     normalize_bf16_sm100_config,
     setup_text_encoder_tp_group,
     single_thread_cpu_ops,
-)
-from .components.adaln_plan_cache import (
-    build_adaln_schedule_key,
-    compute_present_segments,
-    invalidate_adaln_plan_cache,
 )
 from .components.dense_attention import PADDED_ATTENTION, warm_small_dense_sdpa
 from .components.hetero_fmha import calibrate_and_apply_hetero_fmha
@@ -135,6 +141,16 @@ _SM100_U4_TE_WARM_LENGTHS = (
 def _graph_off_compile_options() -> dict[str, bool]:
     """Return per-call torch.compile graph-off options without mutating global Inductor config."""
     return dict(_GRAPH_OFF_COMPILE_OPTIONS)
+
+
+@dataclass
+class _FusedInterstepState:
+    video_schedule: H3InterstepSchedule
+    audio_schedule: H3InterstepSchedule
+    step_flags: torch.Tensor
+    pending_step_index: int | None = None
+    next_step_index: int = 0
+    steps_recorded: int = 0
 
 
 class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
@@ -270,7 +286,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         gloo_pg = None
         local_ok = 0
         try:
-            gloo_pg = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
+            gloo_pg = dist.new_group(backend="gloo", timeout=default_pg_timeout)
             local_ok = 1 if gloo_pg is not None else 0
         except (RuntimeError, OSError, ValueError) as exc:
             logger.info(
@@ -412,7 +428,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 self.text_encoder, "cleanup"
             ):
                 self.text_encoder.cleanup(clear_compiled=False)
-            invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
             self._audio_decode_stream = None
@@ -454,7 +469,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 self.text_encoder, "cleanup"
             ):
                 self.text_encoder.cleanup(clear_compiled=True)
-            invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
             cleanup_ulysses_p2p_workspaces()
@@ -506,7 +520,12 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         if self._uses_tensor_parallel_text_encoder:
             self._text_encoder_is_fused = True
             return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
-        if device.type == "cuda" and self.workflow != "ref2va" and "text_encoder" not in offloaded:
+        if (
+            device.type == "cuda"
+            and self.workflow != "ref2va"
+            and "text_encoder" not in offloaded
+            and text_causal_attention_available()
+        ):
             logger.info("MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1")
             self._text_encoder_is_fused = True
             return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
@@ -710,16 +729,43 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                         "MiniMax-H3 fused text encoder cannot fall back to vision inputs "
                         "without a checkpoint directory."
                     )
-                self.text_encoder = None
-                if self.device.type == "cuda":
-                    torch.cuda.empty_cache()
-                self.text_encoder = super()._load_text_encoder(
-                    checkpoint_dir,
-                    self.device,
-                    self.offloader.requested_components(),
-                )
-                self._text_encoder_is_fused = False
-                return super()._encode_text_tokens(token_ids, vision_inputs)
+                old_encoder = self.text_encoder
+                candidate = None
+                try:
+                    if old_encoder is not None:
+                        old_encoder.to("cpu")
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    candidate = super()._load_text_encoder(
+                        checkpoint_dir,
+                        self.device,
+                        self.offloader.requested_components(),
+                    )
+                    embeds = encode_text_tokens(
+                        candidate,
+                        self.processor,
+                        token_ids,
+                        vision_inputs,
+                        device=self.device,
+                        dtype=self.dtype,
+                        offloader=self.offloader,
+                    )
+                    self.text_encoder = candidate
+                    self._text_encoder_is_fused = False
+                except BaseException as error:
+                    candidate = None
+                    self.offloader.release_call_traceback(error)
+                    gc.collect()
+                    if self.device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    if (
+                        old_encoder is not None
+                        and "text_encoder" not in self.offloader.requested_components()
+                        and self.text_encoder is old_encoder
+                    ):
+                        old_encoder.to(self.device)
+                    raise
+                return embeds
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
                 return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
@@ -734,8 +780,113 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
     def _set_timesteps_cpu(self, num_inference_steps: int) -> None:
         self.scheduler.set_timesteps(num_inference_steps, device="cpu")
         self.audio_scheduler.set_timesteps(num_inference_steps, device="cpu")
-        self._video_timesteps_cpu = self.scheduler.timesteps.tolist()
-        self._audio_timesteps_cpu = self.audio_scheduler.timesteps.tolist()
+        video_ts_cpu_t = self.scheduler.timesteps
+        audio_ts_cpu_t = self.audio_scheduler.timesteps
+        video_sigmas_cpu_t = (
+            self.scheduler.sigmas
+            if hasattr(self.scheduler, "sigmas") and isinstance(self.scheduler.sigmas, torch.Tensor)
+            else None
+        )
+        audio_sigmas_cpu_t = (
+            self.audio_scheduler.sigmas
+            if hasattr(self.audio_scheduler, "sigmas")
+            and isinstance(self.audio_scheduler.sigmas, torch.Tensor)
+            else None
+        )
+        self._video_timesteps_cpu = video_ts_cpu_t.tolist()
+        self._audio_timesteps_cpu = audio_ts_cpu_t.tolist()
+        self._video_interstep_schedule = build_interstep_schedule(
+            self.scheduler,
+            timesteps_cpu=video_ts_cpu_t,
+            sigmas_cpu=video_sigmas_cpu_t,
+        )
+        self._audio_interstep_schedule = build_interstep_schedule(
+            self.audio_scheduler,
+            timesteps_cpu=audio_ts_cpu_t,
+            sigmas_cpu=audio_sigmas_cpu_t,
+        )
+
+    def _scheduler_step(
+        self,
+        latents,
+        extra_stream_latents,
+        noise_pred,
+        extra_noise_preds,
+        timestep,
+        scheduler,
+        extra_stream_schedulers,
+        scheduler_step_kwargs=None,
+        extra_stream_timesteps=None,
+    ):
+        """Fuse video/audio FP32 scheduler update and validity checks into one Triton launch."""
+        state = getattr(self, "_active_interstep_state", None)
+        if state is not None and state.pending_step_index is not None:
+            step_idx = state.pending_step_index
+            audio_sched = extra_stream_schedulers.get("audio") if extra_stream_schedulers else None
+            audio_lat = extra_stream_latents.get("audio") if extra_stream_latents else None
+            audio_noise = extra_noise_preds.get("audio") if extra_noise_preds else None
+            can_fuse = (
+                not scheduler_step_kwargs
+                and scheduler is self.scheduler
+                and audio_sched is self.audio_scheduler
+                and len(extra_stream_schedulers or {}) == 1
+                and len(extra_noise_preds or {}) == 1
+                and step_idx == state.next_step_index
+                and 0 <= step_idx < state.video_schedule.num_steps
+                and latents.device.type == "cuda"
+                and latents.dtype == torch.float32
+                and noise_pred.dtype == torch.float32
+                and audio_lat is not None
+                and audio_noise is not None
+                and audio_lat.device == latents.device
+                and audio_lat.dtype == torch.float32
+                and audio_noise.dtype == torch.float32
+            )
+            if can_fuse:
+                t_start = time.time()
+                next_video, next_audio = fused_interstep_scheduler_step(
+                    latents,
+                    noise_pred,
+                    state.video_schedule,
+                    step_idx,
+                    audio_sample=audio_lat,
+                    audio_velocity=audio_noise,
+                    audio_schedule=state.audio_schedule,
+                    step_flags=state.step_flags,
+                    inplace=True,
+                )
+                extra_stream_latents["audio"] = next_audio
+                scheduler._step_index = step_idx + 1
+                audio_sched._step_index = step_idx + 1
+                state.pending_step_index = None
+                state.next_step_index = step_idx + 1
+                state.steps_recorded = max(state.steps_recorded, step_idx + 1)
+                return next_video, extra_stream_latents, time.time() - t_start
+            state.pending_step_index = None
+            state.next_step_index = step_idx + 1
+            state.steps_recorded = max(state.steps_recorded, step_idx + 1)
+            if 0 <= step_idx < state.step_flags.shape[0]:
+                if noise_pred.numel() > 0:
+                    state.step_flags[step_idx, 0] = (~torch.isfinite(noise_pred).all()).to(
+                        torch.int32
+                    )
+                    state.step_flags[step_idx, 2] = noise_pred.any().to(torch.int32)
+                if audio_noise is not None and audio_noise.numel() > 0:
+                    state.step_flags[step_idx, 1] = (~torch.isfinite(audio_noise).all()).to(
+                        torch.int32
+                    )
+                    state.step_flags[step_idx, 3] = audio_noise.any().to(torch.int32)
+        return super()._scheduler_step(
+            latents,
+            extra_stream_latents,
+            noise_pred,
+            extra_noise_preds,
+            timestep,
+            scheduler,
+            extra_stream_schedulers,
+            scheduler_step_kwargs=scheduler_step_kwargs,
+            extra_stream_timesteps=extra_stream_timesteps,
+        )
 
     def _collect_scheduler_h2d_entries(
         self,
@@ -1247,24 +1398,36 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                     denoise_done = torch.cuda.Event(enable_timing=True)
                     denoise_done.record(primary_stream)
 
+                audio_exc_early: list[BaseException] = []
+
                 def _launch_audio_concurrent() -> None:
                     nonlocal audio_launched, audio_result_early, audio_done
                     if audio_launched:
                         return
                     audio_launched = True
                     assert audio_stream is not None and denoise_done is not None
-                    audio_stream.wait_event(denoise_done)
-                    audio_latents.record_stream(audio_stream)
-                    with (
-                        torch.cuda.stream(audio_stream),
-                        torch.autocast(device_type="cuda", enabled=False),
-                    ):
-                        audio_raw = audio_fn(audio_latents)
-                        audio_result_early = audio_raw.contiguous().clone()
-                    audio_done = torch.cuda.Event(enable_timing=True)
-                    audio_done.record(audio_stream)
-                    if isinstance(audio_result_early, torch.Tensor) and audio_result_early.is_cuda:
-                        audio_result_early.record_stream(primary_stream)
+                    try:
+                        audio_stream.wait_event(denoise_done)
+                        audio_latents.record_stream(audio_stream)
+                        with (
+                            torch.cuda.stream(audio_stream),
+                            torch.autocast(device_type="cuda", enabled=False),
+                        ):
+                            audio_raw = audio_fn(audio_latents)
+                            audio_result_early = audio_raw.contiguous().clone()
+                        audio_done = torch.cuda.Event(enable_timing=True)
+                        audio_done.record(audio_stream)
+                        if (
+                            isinstance(audio_result_early, torch.Tensor)
+                            and audio_result_early.is_cuda
+                        ):
+                            audio_result_early.record_stream(primary_stream)
+                    except Exception as exc:
+                        if exc.__traceback__ is not None:
+                            traceback.clear_frames(exc.__traceback__)
+                        audio_exc_early.append(exc)
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
 
                 overlap_ctx_early = (
                     self.vae.audio_overlap_context(
@@ -1286,6 +1449,8 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 finally:
                     if group_rank == 0 and audio_done is not None:
                         primary_stream.wait_event(audio_done)
+                if audio_exc_early:
+                    raise audio_exc_early[0]
                 return video_result, audio_result_early
 
             overlap_ctx = (
@@ -1424,6 +1589,10 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         references: Optional[list] = None,
         output_type: Literal["pt", "latent"] = "pt",
     ) -> PipelineOutput:
+        if output_type not in ("pt", "latent"):
+            raise ValueError(
+                f"MiniMax-H3 output_type must be 'pt' or 'latent', got {output_type!r}."
+            )
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
@@ -1671,20 +1840,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                         unique_ts_list = [
                             unique_timesteps for unique_timesteps, _ in row_timestep_plan
                         ]
-                        adaln_schedule_key = build_adaln_schedule_key(
-                            video_timesteps=video_ts_cpu,
-                            audio_timesteps=audio_ts_cpu,
-                            present_segments=compute_present_segments(layout),
-                            condition_video_noise_aug=MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                            condition_audio_timestep=1.0,
-                            unique_timesteps_per_step=unique_ts_list,
-                        )
-                        try:
-                            adaln_plan = prepare_adaln_plan(
-                                unique_ts_list, schedule_key=adaln_schedule_key
-                            )
-                        except TypeError:
-                            adaln_plan = prepare_adaln_plan(unique_ts_list)
+                        adaln_plan = prepare_adaln_plan(unique_ts_list)
                     condition_rows = layout.num_condition_video_rows
                     audio_condition_rows = layout.num_condition_audio_rows
                     if (
@@ -1804,6 +1960,38 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             if sharded_plan is not None
             else None
         )
+        fused_interstep_state: Optional[_FusedInterstepState] = None
+        if (
+            self.device.type == "cuda"
+            and latents.dtype == torch.float32
+            and audio_latents.dtype == torch.float32
+            and getattr(self.scheduler, "_step_index", None) is None
+            and getattr(self.audio_scheduler, "_step_index", None) is None
+            and (getattr(self.scheduler, "_begin_index", None) or 0) == 0
+            and (getattr(self.audio_scheduler, "_begin_index", None) or 0) == 0
+            and not (
+                getattr(self, "cache_accelerator", None) and self.cache_accelerator.is_enabled()
+            )
+        ):
+            v_sched = getattr(self, "_video_interstep_schedule", None)
+            if not schedule_matches_scheduler(v_sched, self.scheduler):
+                v_sched = build_interstep_schedule(self.scheduler)
+            a_sched = getattr(self, "_audio_interstep_schedule", None)
+            if not schedule_matches_scheduler(a_sched, self.audio_scheduler):
+                a_sched = build_interstep_schedule(self.audio_scheduler)
+            if (
+                v_sched is not None
+                and a_sched is not None
+                and v_sched.num_steps == a_sched.num_steps
+                and v_sched.num_steps > 0
+            ):
+                fused_interstep_state = _FusedInterstepState(
+                    video_schedule=v_sched,
+                    audio_schedule=a_sched,
+                    step_flags=torch.zeros(
+                        (v_sched.num_steps, 4), dtype=torch.int32, device=self.device
+                    ),
+                )
 
         def forward_fn(
             video_latents: torch.Tensor,
@@ -1837,6 +2025,16 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 if adaln_plan is not None:
                     transformer_kwargs["precomputed_adaln"] = adaln_plan[index]
                 video_gen, audio_gen = self.transformer(**transformer_kwargs)
+                if fused_interstep_state is not None:
+                    fused_interstep_state.pending_step_index = index
+                    return (
+                        video_gen if video_gen.dtype == torch.float32 else video_gen.float(),
+                        {
+                            "audio": audio_gen
+                            if audio_gen.dtype == torch.float32
+                            else audio_gen.float()
+                        },
+                    )
                 assert false_scalar is not None
                 v_not_fin = (
                     ~torch.isfinite(video_gen).all() if video_gen.numel() > 0 else false_scalar
@@ -1948,6 +2146,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             )
 
         timer.mark_denoise_start()
+        self._active_interstep_state = fused_interstep_state
         try:
             with self.offloader.context_if_requested("transformer"):
                 generated_latents, extra_latents = self.denoise(
@@ -1960,10 +2159,19 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                     extra_stream_timesteps={"audio": self.audio_scheduler.timesteps},
                 )
             if sharded_plan is not None:
-                # Pipeline the tiny 784-byte check all_reduce and the 14.5 MB final latent
-                # gather asynchronously on the current stream before the single host sync.
                 reduced_flags = None
-                if step_check_tensors:
+                use_fused_flags = (
+                    fused_interstep_state is not None and fused_interstep_state.steps_recorded > 0
+                )
+                if use_fused_flags:
+                    assert fused_interstep_state is not None
+                    reduced_flags = fused_interstep_state.step_flags[
+                        : fused_interstep_state.steps_recorded
+                    ]
+                    dist.all_reduce(
+                        reduced_flags, op=dist.ReduceOp.SUM, group=sharded_plan.sharder.group
+                    )
+                elif step_check_tensors:
                     reduced_flags = torch.stack([f for _, f in step_check_tensors]).to(torch.int32)
                     dist.all_reduce(
                         reduced_flags, op=dist.ReduceOp.SUM, group=sharded_plan.sharder.group
@@ -1978,8 +2186,13 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                     cl_ctrl.flush_pending_window()
                 if reduced_flags is not None:
                     check_results = reduced_flags.tolist()
-                    for (step_idx, _), (v_nf, a_nf, v_nz, a_nz) in zip(
-                        step_check_tensors, check_results, strict=True
+                    step_idx_iter = (
+                        range(fused_interstep_state.steps_recorded)
+                        if use_fused_flags and fused_interstep_state is not None
+                        else [s_idx for s_idx, _ in step_check_tensors]
+                    )
+                    for step_idx, (v_nf, a_nf, v_nz, a_nz) in zip(
+                        step_idx_iter, check_results, strict=True
                     ):
                         if v_nf:
                             raise RuntimeError(
@@ -2002,6 +2215,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                                 "this decodes to a blank output, so the result is rejected."
                             )
         finally:
+            self._active_interstep_state = None
             used_sharded_interstep = sharded_plan is not None
             adaln_plan = None
             sharded_plan = None
@@ -2030,23 +2244,21 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                         f"MiniMax-H3 audio velocity is all zeros at denoising step {step_idx}; "
                         "this decodes to a blank output, so the result is rejected."
                     )
+        if output_type == "latent":
+            timer.mark_post_start()
+            timer.mark_end()
+            return timer.fill(
+                PipelineOutput(
+                    video=generated_latents,
+                    audio=extra_latents["audio"],
+                )
+            )
         latents = (
             generated_latents[0]
             if condition_rows == 0
             else torch.cat((condition_prefix, generated_latents), dim=1)[0]
         )
         audio_latents = extra_latents["audio"][0]
-        if output_type == "latent":
-            timer.mark_post_start()
-            timer.mark_end()
-            return timer.fill(
-                PipelineOutput(
-                    video=latents[layout.num_condition_video_rows :],
-                    audio=audio_latents,
-                    frame_rate=float(MINIMAX_H3_FPS),
-                    audio_sample_rate=int(self.audio_vae.config.sampling_rate),
-                )
-            )
         timer.mark_post_start()
         video, audio = self.decode_latents(
             latents,

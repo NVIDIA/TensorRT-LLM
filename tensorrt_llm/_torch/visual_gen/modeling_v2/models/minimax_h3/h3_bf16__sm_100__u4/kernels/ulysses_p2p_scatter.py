@@ -73,10 +73,11 @@ PRODUCER_NORM_TAIL_BYTES = (
 )
 PRODUCER_NORM_MAX_HEADS = 20
 PRODUCER_NORM_MAX_M_TILES = 128
-_DEFAULT_QKV_SLOT_BYTES = (
-    608 * 1024 * 1024
-)  # 608 MiB/slot (covers W=4 frac-Q h_shared<=6 up to S<=42,000)
-_DEFAULT_OUT_SLOT_BYTES = 192 * 1024 * 1024  # 192 MiB/slot (covers M_max <= 14,043 at H=56, D=128)
+_FALLBACK_QKV_SLOT_BYTES = 608 * 1024 * 1024
+_FALLBACK_OUT_SLOT_BYTES = 192 * 1024 * 1024
+_CROSS_HOST_PACKED_ROWS_BUDGET = 115_200
+_DEFAULT_QKV_SLOT_BYTES = 3 * 15 * 256 * _CROSS_HOST_PACKED_ROWS_BUDGET + PRODUCER_NORM_TAIL_BYTES
+_DEFAULT_OUT_SLOT_BYTES = ((_CROSS_HOST_PACKED_ROWS_BUDGET + 3) // 4 + 1024) * 56 * 256
 _DEFAULT_TIMEOUT_MS = 600_000  # 10 min hang detector (tolerates cross-rank torch.compile skew)
 _REQUIRED_CHANNELS = 4  # channels 0,1 for QKV double-buffer; channels 2,3 for O double-buffer
 _MARKER_BYTES = 8
@@ -805,6 +806,9 @@ def _try_create_workspace(
     device: torch.device,
     req_qkv_bytes: int,
     req_out_bytes: int,
+    *,
+    default_qkv_bytes: int = _DEFAULT_QKV_SLOT_BYTES,
+    default_out_bytes: int = _DEFAULT_OUT_SLOT_BYTES,
 ) -> _UlyssesP2PWorkspace | None:
     """Collectively probe, allocate, rendezvous, and verify a P2P workspace for ``group``."""
     group_name = group.group_name
@@ -820,12 +824,12 @@ def _try_create_workspace(
         paired_qkv = req_out_bytes * 3 if req_out_bytes > 0 else 0
         qkv_req = _align_up(
             max(
-                _DEFAULT_QKV_SLOT_BYTES,
+                default_qkv_bytes,
                 req_qkv_bytes + PRODUCER_NORM_TAIL_BYTES,
                 (paired_qkv + PRODUCER_NORM_TAIL_BYTES) if paired_qkv > 0 else 0,
             )
         )
-        out_req = _align_up(max(_DEFAULT_OUT_SLOT_BYTES, req_out_bytes, paired_out))
+        out_req = _align_up(max(default_out_bytes, req_out_bytes, paired_out))
 
         if not _TRITON_AVAILABLE and not _CUTE_DSL_AVAILABLE:
             detail = "neither triton nor CuTe-DSL is available"
@@ -1107,6 +1111,16 @@ def _get_workspace(
     if group is None:
         return None
     created = _try_create_workspace(group, device, req_qkv_bytes, req_out_bytes)
+    if created is None and device.type == "cuda":
+        torch.cuda.empty_cache()
+        created = _try_create_workspace(
+            group,
+            device,
+            req_qkv_bytes,
+            req_out_bytes,
+            default_qkv_bytes=_FALLBACK_QKV_SLOT_BYTES,
+            default_out_bytes=_FALLBACK_OUT_SLOT_BYTES,
+        )
     if created is None:
         state.workspaces[group_name] = _UNAVAILABLE
         return None

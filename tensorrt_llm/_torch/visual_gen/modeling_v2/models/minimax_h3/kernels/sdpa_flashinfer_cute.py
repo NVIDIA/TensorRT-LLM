@@ -12,12 +12,13 @@ from typing import Any, Iterator
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from tensorrt_llm._utils import get_sm_version
 
 FLASHINFER_CUTE_HEAD_DIM = 128
 FLASHINFER_CUTE_MIN_SEQ_LEN = 64
-_WORKSPACE_BYTES = 256 * 1024 * 1024  # 256 MiB per device
+_WORKSPACE_BYTES = 256 * 1024 * 1024
+_MAX_PLAN_CACHE_ENTRIES = 4  # 256 MiB per device
 
 
 class FlashInferCuteState:
@@ -140,6 +141,7 @@ def _get_fi_wrapper(
     if target is not None:
         entry = target.cache.get(key)
         if entry is not None:
+            target.cache[key] = target.cache.pop(key)
             return entry[0], entry[1], entry[2], None
 
     with torch.cuda.device(device), torch.inference_mode(False):
@@ -190,6 +192,8 @@ def _get_fi_wrapper(
         except TypeError:
             wrapper.plan(qo_indptr_gpu, kv_indptr_gpu, **plan_kwargs)
         if target is not None:
+            while len(target.cache) >= _MAX_PLAN_CACHE_ENTRIES:
+                target.cache.pop(next(iter(target.cache)))
             target.cache[key] = (
                 wrapper,
                 qo_indptr_gpu,
@@ -234,6 +238,7 @@ def _get_fi_ragged_wrapper(
     if target is not None:
         entry = target.ragged_cache.get(key)
         if entry is not None:
+            target.ragged_cache[key] = target.ragged_cache.pop(key)
             return entry[0], None
 
     with torch.cuda.device(device), torch.inference_mode(False):
@@ -276,6 +281,8 @@ def _get_fi_ragged_wrapper(
             wrapper.plan(qo_gpu_owned, kv_gpu_owned, **plan_kwargs)
 
         if target is not None:
+            while len(target.ragged_cache) >= _MAX_PLAN_CACHE_ENTRIES:
+                target.ragged_cache.pop(next(iter(target.ragged_cache)))
             target.ragged_cache[key] = (
                 wrapper,
                 qo_gpu_owned,
@@ -357,7 +364,7 @@ def run_flashinfer_cute_dsl_sdpa_ragged(
         qc = q_rag if q_rag.is_contiguous() else q_rag.contiguous()
         kc = k_rag if k_rag.is_contiguous() else k_rag.contiguous()
         vc = v_rag if v_rag.is_contiguous() else v_rag.contiguous()
-        out = wrapper.run(qc, kc, vc)
+        out = wrapper.run(qc, kc, vc, enable_pdl=get_env_enable_pdl())
         if _transient_ws is not None:
             torch.cuda.current_stream(q_rag.device).synchronize()
         return out
@@ -412,7 +419,7 @@ def run_flashinfer_cute_dsl_sdpa_asym(
             if v.is_contiguous()
             else v.contiguous().view(batch * seq_len_kv, num_heads, head_dim)
         )
-        out = wrapper.run(q_rag, k_rag, v_rag)
+        out = wrapper.run(q_rag, k_rag, v_rag, enable_pdl=get_env_enable_pdl())
         if _transient_ws is not None:
             torch.cuda.current_stream(q.device).synchronize()
         return out.view(batch, seq_len_q, num_heads, head_dim)
@@ -474,7 +481,7 @@ def run_flashinfer_cute_dsl_sdpa_qkv(
             if v.is_contiguous()
             else v.contiguous().view(batch * seq_len_kv, num_heads, head_dim)
         )
-        out = wrapper.run(q_rag, k_rag, v_rag)
+        out = wrapper.run(q_rag, k_rag, v_rag, enable_pdl=get_env_enable_pdl())
         if _transient_ws is not None:
             torch.cuda.current_stream(q.device).synchronize()
         return out.view(batch, seq_len_q, num_heads, head_dim)

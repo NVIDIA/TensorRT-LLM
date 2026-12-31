@@ -47,7 +47,6 @@ from ...kernels.qkv_qk_rope_cute import (
     qkv_qk_rope_cute,
 )
 from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
-from .dit_attn_cute import needs_layer_wide_runtime_poly_cert, producer_norm_cert_env_enabled
 from .ulysses_p2p_scatter import (
     _DEFAULT_TIMEOUT_MS,
     PRODUCER_NORM_MAX_HEADS,
@@ -1406,17 +1405,8 @@ def prewarm_qkv_qk_rope_p2p_cute(
             heads_first=False,
             world_size=ws_int,
             tail_heads=int(tail_heads),
-            emit_norm_max=False,
+            emit_norm_max=(ws_int == 4),
         )
-        if ws_int == 4 and producer_norm_cert_env_enabled():
-            _get_compiled(
-                device,
-                int(me_rank),
-                heads_first=False,
-                world_size=4,
-                tail_heads=int(tail_heads),
-                emit_norm_max=True,
-            )
     return len(_cache)
 
 
@@ -1716,17 +1706,7 @@ def _run_qkv_qk_rope_p2p_split_impl(
         want_emit_norm = (
             bool(emit_norm_max)
             if emit_norm_max is not None
-            else (
-                producer_norm_cert_env_enabled()
-                and layer_idx >= 0
-                and eff_s_valid > 0
-                and needs_layer_wide_runtime_poly_cert(
-                    layer_idx,
-                    eff_s_valid,
-                    total_heads=NUM_HEADS,
-                    device=x.device,
-                )
-            )
+            else (world_size == 4 and eff_s_valid > 0)
         )
         use_emit_norm = bool(
             want_emit_norm

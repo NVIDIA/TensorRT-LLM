@@ -27,14 +27,13 @@ except (ImportError, OSError):
     tl = None  # type: ignore[assignment]
     _TRITON_AVAILABLE = False
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.activation.swiglu import swiglu
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.logger import logger
 
 from ..kernels.text_qk_norm_rope import text_qk_norm_rope_kernel
 from ..kernels.text_swiglu import text_swiglu_kernel
@@ -342,10 +341,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             _TextBlock(text_config, mapping, device, attn_replicated=self._attn_replicated)
             for _ in range(target_layer)
         )
-        self._cpp_runner: Any = None
-        self._cpp_runner_failed: bool = False
-        self._cpp_runner_error: str | None = None
-        self._cpp_runner_logged: bool = False
         self._active_dispatch_mode: str = "incumbent"
         self._positions_cache: torch.Tensor | None = None
         self._offsets_cache: dict[int, torch.Tensor] = {}
@@ -365,12 +360,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             "active_mode": self._active_dispatch_mode,
             "strided_qkv": True,
             "attn_replicated": bool(self._attn_replicated),
-            "cpp_runner_initialized": self._cpp_runner is not None,
-            "cpp_runner_failed": self._cpp_runner_failed,
-            "cpp_runner_error": self._cpp_runner_error,
         }
-        if self._cpp_runner is not None:
-            info["cpp_runner_stats"] = self._cpp_runner.stats()
         return info
 
     def cleanup(self) -> None:
@@ -378,9 +368,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         dev = self.embedding.device
         if dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.current_stream(dev).synchronize()
-        if self._cpp_runner is not None:
-            self._cpp_runner.reset_workspaces()
-            self._cpp_runner = None
         for layer in self.layers:
             if hasattr(layer, "_invalidate_fast_cache"):
                 layer._invalidate_fast_cache()
@@ -421,10 +408,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         self.embedding[len(rows) :].zero_()
         for i, layer in enumerate(self.layers):
             layer.load_weights(weights, f"layers.{i}.")
-        self._cpp_runner = None
-        self._cpp_runner_failed = False
-        self._cpp_runner_error = None
-        self._cpp_runner_logged = False
         self._fast_norm_fns = None
 
     def _ensure_fast_norm_fns(self, device: torch.device) -> tuple[Any, Any] | None:
@@ -433,7 +416,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         if not IS_FLASHINFER_AVAILABLE or device.type != "cuda":
             return None
         try:
-            from flashinfer.norm import _use_cuda_norm, device_support_pdl
+            from flashinfer.norm import _use_cuda_norm
             from flashinfer.norm.kernels.fused_add_rmsnorm import (
                 _get_compiled_fused_add_rmsnorm_kernel,
             )
@@ -445,7 +428,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
             if _use_cuda_norm(device):
                 return None
-            enable_pdl = device_support_pdl(device)
+            enable_pdl = get_env_enable_pdl()
             dtype_str = _torch_dtype_to_str(torch.bfloat16)
             sm_version = get_sm_version(device)
             rmsnorm_fn = _get_compiled_rmsnorm_kernel(
@@ -701,34 +684,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
         return hidden_view + residual_view
 
-    def _try_get_cpp_runner(self, *, strict: bool, strided_qkv: bool) -> Any:
-        if self._cpp_runner is not None:
-            if self._cpp_runner.matches_encoder(self):
-                return self._cpp_runner
-            self._cpp_runner = None
-        if self._cpp_runner_failed and not strict:
-            return None
-        try:
-            from ._te_cpp_ext import ConsolidatedTextEncoderRunner
-
-            runner = ConsolidatedTextEncoderRunner(self, strided_qkv=strided_qkv)
-            self._cpp_runner = runner
-            self._cpp_runner_failed = False
-            self._cpp_runner_error = None
-            return runner
-        except (ImportError, OSError, RuntimeError) as exc:
-            self._cpp_runner_failed = True
-            self._cpp_runner_error = f"{type(exc).__name__}: {exc}"
-            if strict:
-                raise RuntimeError(
-                    f"ConsolidatedTextEncoderRunner failed to initialize: {self._cpp_runner_error}"
-                ) from exc
-            logger.warning(
-                "H3 TextEncoder C++ runner unavailable (%s); falling back to python_fast.",
-                self._cpp_runner_error,
-            )
-            return None
-
     def _forward_layers(
         self,
         input_ids: torch.Tensor,
@@ -746,7 +701,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             reduce = self.reduce
 
         strided_qkv = True
-        seq_len = int(x.shape[0])
         in_cuda_graph_mode = x.is_cuda and torch.cuda.is_current_stream_capturing()
         can_consolidate = (
             not in_cuda_graph_mode
@@ -754,27 +708,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             and len(self.layers) > 0
             and all(type(block) is _TextBlock for block in self.layers)
         )
-
-        if can_consolidate:
-            within_compact_norm = seq_len * self.hidden_size <= _COMPACT_NORM_MAX_ELEMS
-            if within_compact_norm:
-                runner = self._try_get_cpp_runner(strict=False, strided_qkv=strided_qkv)
-                if runner is not None:
-                    self._active_dispatch_mode = "cpp"
-                    if not self._cpp_runner_logged:
-                        self._cpp_runner_logged = True
-                        if self.mapping.tp_rank == 0:
-                            runner_stats = runner.stats()
-                            logger.info(
-                                f"H3TextEncoderCppRunner[tp_rank={int(self.mapping.tp_rank)}]: "
-                                f"active dispatch_mode=cpp "
-                                f"marker={runner_stats.get('dispatch_marker', 'h3_te_cpp_runner_forward')} "
-                                f"attn_replicated={bool(runner_stats.get('attn_replicated', False))} "
-                                f"layers={int(runner_stats.get('num_layers', len(self.layers)))} "
-                                f"strided_qkv={bool(strided_qkv)} "
-                                f"fp32_partials={bool(runner_stats.get('fp32_partials', False))}"
-                            )
-                    return runner.forward(x, positions, offsets, strided_qkv=strided_qkv)
 
         if can_consolidate:
             self._active_dispatch_mode = "python_fast"
@@ -789,29 +722,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         if residual is not None:
             x = x + residual
         return x
-
-    @torch.inference_mode()
-    def warmup_gemm_buckets(
-        self,
-        buckets: tuple[int, ...] = _TEXT_ENCODER_GEMM_BUCKETS,
-    ) -> list[int]:
-        """Prewarm C++ runner cuBLASLt GEMM heuristics with zero CUDA graph capture."""
-        device = self.embedding.device
-        if device.type == "cuda":
-            torch.cuda.set_device(device)
-            runner = self._try_get_cpp_runner(
-                strict=False,
-                strided_qkv=True,
-            )
-            if runner is not None and hasattr(runner, "warmup_gemm_buckets"):
-                warmed = runner.warmup_gemm_buckets(buckets)
-                if warmed:
-                    logger.info(
-                        "MiniMax-H3 pre-warmed text encoder C++ runner cuBLASLt GEMM buckets: %s",
-                        warmed,
-                    )
-                return list(warmed) if warmed else []
-        return []
 
     def _get_positions_and_offsets(
         self, seq_len: int, device: torch.device

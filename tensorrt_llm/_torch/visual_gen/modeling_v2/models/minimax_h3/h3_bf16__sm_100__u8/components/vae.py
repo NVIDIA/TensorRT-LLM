@@ -897,10 +897,15 @@ def _audio_warm_key(
         or _has_offload_hook(audio_vae)
     ):
         return None
+    norm_dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if (device.type == "cuda" and device.index is None)
+        else device
+    )
     first_param = next(audio_vae.decoder.parameters(), None)
-    if first_param is None or first_param.device != device:
+    if first_param is None or first_param.device != norm_dev:
         return None
-    return (shape, dtype, device, int(first_param.data_ptr()), _audio_vae_mode())
+    return (shape, dtype, norm_dev, int(first_param.data_ptr()), _audio_vae_mode())
 
 
 def ensure_audio_vae_graph_captured(

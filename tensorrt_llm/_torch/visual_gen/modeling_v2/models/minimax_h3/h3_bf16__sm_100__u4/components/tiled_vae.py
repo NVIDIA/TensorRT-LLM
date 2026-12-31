@@ -38,6 +38,11 @@ from diffusers import AutoencoderKLMiniMaxH3
 
 from tensorrt_llm.logger import logger
 
+from ...components.tiled_vae import (
+    TILE_DECODE_MEMORY_FRACTION,
+    available_device_bytes,
+    estimate_distributed_vae_wave_peak_bytes,
+)
 from ..ops.vae import (
     cleanup_vae_attention_caches,
     cleanup_vae_rmsnorm_cute_caches,
@@ -50,7 +55,6 @@ from ..ops.vae import (
 )
 from ..ops.vae_linear import warmup_pinned_vae_projections
 
-TILE_DECODE_MEMORY_FRACTION = 0.75
 _VAE_STITCH_LUT_CACHE_MAX = 16
 
 
@@ -357,11 +361,6 @@ def solve_minimax_tile_counts(
         per_tile_ms=per_tile_ms,
         fixed_overhead_ms=fixed_overhead_ms,
     )
-
-
-def available_device_bytes(device: torch.device) -> int:
-    free, _ = torch.cuda.mem_get_info(device)
-    return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
 
 
 def _plan_distributed_waves(slots: int, max_wave: int) -> tuple[int, ...]:
@@ -1505,6 +1504,38 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 if len(own_indices[s : s + w]) > 0
             }
         )
+        if (
+            z_work.device.type == "cuda"
+            and self._decode_bytes_per_latent is not None
+            and needed_batch_sizes
+        ):
+            max_wave_tiles = max(needed_batch_sizes)
+            per_tile_peak = self._decode_bytes_per_latent * float(
+                int(z_work.shape[1]) * t_clip_lat * h_lat * w_lat
+            )
+            dtype_bytes = 2 if torch.is_autocast_enabled() else z_work.element_size()
+            est_peak = estimate_distributed_vae_wave_peak_bytes(
+                max_wave_tiles=max_wave_tiles,
+                per_tile_peak_bytes=per_tile_peak,
+                batch=batch,
+                out_channels=int(self.config.out_channels),
+                kept_frames=int(l_main + l_ov),
+                tile_out_h=int(h_lat * self.spatial_compression_ratio),
+                tile_out_w=int(w_lat * self.spatial_compression_ratio),
+                out_frames=int((num_chunks + int(token_drop > 0)) * chunk_num_frames),
+                out_h=int(z_work.shape[-2] * self.spatial_compression_ratio),
+                out_w=int(z_work.shape[-1] * self.spatial_compression_ratio),
+                world_size=world_size,
+                dtype_bytes=dtype_bytes,
+                is_rank0_gather=(rank == 0 or not bool(getattr(self, "_rank0_only_output", False))),
+            )
+            fits = int(
+                est_peak <= int(available_device_bytes(z_work.device) * TILE_DECODE_MEMORY_FRACTION)
+            )
+            fits_t = torch.tensor([fits], dtype=torch.int32, device=z_work.device)
+            dist.all_reduce(fits_t, op=dist.ReduceOp.MIN, group=group)
+            if int(fits_t.item()) == 0:
+                return super()._decode(z)
         self._prepare_decoder_wave_kernels(
             needed_batch_sizes, t_clip_lat, h_lat, w_lat, z_work.device
         )

@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -49,7 +49,7 @@ from ..kernels.fmha_delegation import (
     summarize_warmup_fmha_ms,
 )
 from ..kernels.ulysses_p2p_scatter import set_hot_timing_recorder
-from ..ops.dit_attn_cute import pr24441_2cta_attn_enabled
+from ..ops.dit_attn_cute import two_cta_dit_attn_enabled
 from ..ops.target_policy import get_target_policy
 from ..runtime_state import ensure_u8_runtime_state
 from .dense_attention import PADDED_ATTENTION
@@ -211,7 +211,7 @@ _SEG1_MEASURED_LUT_US: dict[int, tuple[float, float, float, float, float]] = {
 # Steps 15..44: 30 steps (~1,440 Seg1 / ~1,470 direct FMHA blocks) on 100% uniform work (zero bias).
 # End of Step 44: one-shot lock of both sharder & FMHA plans.
 # Steps 45..49: 5 untimed WARMUP steps precompile delegated + CE kernels with zero timed JIT.
-_WARMUP_CAL_DEFAULT_ENABLE = True
+_WARMUP_CAL_DEFAULT_ENABLE = False
 _WARMUP_CAL_DEFAULT_MIN_STEPS = 10
 _WARMUP_CAL_DEFAULT_START_STEP = 15
 _WARMUP_CAL_DEFAULT_END_STEP = 45
@@ -360,6 +360,25 @@ def _load_external_seg1_lut_and_gaps(
     return None, frozenset()
 
 
+@lru_cache(maxsize=1)
+def _load_builtin_seg1_lut_and_gaps() -> tuple[dict[int, _Seg1LutEntry] | None, frozenset[int]]:
+    from ..configs.seg1_lut import SEG1_LUT_DATA
+
+    rows = SEG1_LUT_DATA.get("rows", []) if isinstance(SEG1_LUT_DATA, dict) else SEG1_LUT_DATA
+    parsed: dict[int, _Seg1LutEntry] = {}
+    unmeasured_gaps: set[int] = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or "M" not in row:
+            continue
+        m = int(row["M"])
+        parsed[m] = _parse_lut_row(row)
+        if row.get("measured") is False and row.get("source") == "piecewise_linear":
+            unmeasured_gaps.add(m)
+    if parsed:
+        return parsed, frozenset(unmeasured_gaps)
+    return None, frozenset()
+
+
 def _load_external_seg1_lut(
     json_path: str,
 ) -> dict[int, _Seg1LutEntry] | None:
@@ -387,28 +406,42 @@ def _active_unmeasured_lut_gaps(
             return gaps
     policy = get_target_policy()
     lut_path = policy.seg1_lut_path
-    if (
-        json_path is None
-        and lut_path is not None
-        and policy.default_seg1_lut
-        and lut_path.is_file()
-    ):
-        lut, gaps = _load_external_seg1_lut_and_gaps(str(lut_path))
-        if lut is not None:
-            return gaps
+    if json_path is None and policy.default_seg1_lut:
+        if lut_path is not None and lut_path.is_file():
+            lut, gaps = _load_external_seg1_lut_and_gaps(str(lut_path))
+            if lut is not None:
+                return gaps
+        _, gaps = _load_builtin_seg1_lut_and_gaps()
+        return gaps
     return frozenset()
 
 
 def _pinned_cublaslt_min_m() -> int | None:
     """Return the minimum exact_m row count in the active target pinned cuBLASLt config."""
-    cfg_path = get_target_policy().cublaslt_pin_config_path
-    cache_key = str(cfg_path) if cfg_path is not None else None
+    pol = get_target_policy()
+    cfg_path = pol.cublaslt_pin_config_path
+    cache_key = (
+        str(cfg_path)
+        if cfg_path is not None
+        else (
+            "builtin" if (pol.default_cublaslt_pin_down or pol.default_cublaslt_pin_out) else None
+        )
+    )
     if cache_key in ensure_u8_runtime_state().pinned_cublaslt_min_m_cache:
         return ensure_u8_runtime_state().pinned_cublaslt_min_m_cache[cache_key]
     min_m: int | None = None
+    payload: Mapping[str, Any] | None = None
     if cfg_path is not None and cfg_path.is_file():
         try:
             payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            payload = None
+    elif cache_key == "builtin":
+        from ..configs.cublaslt_pinned_bf16_config import CUBLASLT_PINNED_BF16_CONFIG
+
+        payload = CUBLASLT_PINNED_BF16_CONFIG
+    if payload is not None:
+        try:
             projs = payload.get("projections", {}) if isinstance(payload, Mapping) else {}
             exact_mins: list[int] = []
             for proj_cfg in projs.values():
@@ -435,15 +468,14 @@ def _active_measured_seg1_lut(
             return ext
     policy = get_target_policy()
     lut_path = policy.seg1_lut_path
-    if (
-        json_path is None
-        and lut_path is not None
-        and policy.default_seg1_lut
-        and lut_path.is_file()
-    ):
-        ext_lut = _load_external_seg1_lut(str(lut_path))
-        if ext_lut is not None:
-            return ext_lut
+    if json_path is None and policy.default_seg1_lut:
+        if lut_path is not None and lut_path.is_file():
+            ext_lut = _load_external_seg1_lut(str(lut_path))
+            if ext_lut is not None:
+                return ext_lut
+        builtin_lut, _ = _load_builtin_seg1_lut_and_gaps()
+        if builtin_lut is not None:
+            return builtin_lut
     return _SEG1_MEASURED_LUT_US
 
 
@@ -1789,7 +1821,7 @@ class H3SequenceSharder:
         need_fmha = (
             fmha_delegation_enabled()
             and fmha_delegation_warmup_cal_enabled()
-            and (not pr24441_2cta_attn_enabled() or dit_attn_2cta_delegation_enabled())
+            and (not two_cta_dit_attn_enabled() or dit_attn_2cta_delegation_enabled())
             and (force or not is_fmha_warmup_calibrated(self.group, group_name=cache_key))
         )
         if not (need_shard or need_fmha):

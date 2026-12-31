@@ -184,12 +184,46 @@ def get_u8_runtime_state() -> U8RuntimeState | None:
     return _ACTIVE_U8_STATE.get()
 
 
+def _finalize_u8_resources(
+    flashinfer_state: FlashInferCuteState,
+    workspaces: dict[str, Any],
+    cublaslt_plan_cache: dict[Any, Any],
+    cublaslt_handles: dict[int, Any],
+    cublaslt_workspaces: dict[tuple[int, int], torch.Tensor],
+) -> None:
+    for plan in list(cublaslt_plan_cache.values()):
+        with contextlib.suppress(RuntimeError, OSError, AttributeError):
+            plan.destroy()
+    cublaslt_plan_cache.clear()
+    if cublaslt_handles:
+        from .kernels.cublaslt_pinned_bf16 import get_cublaslt_lib
+
+        lib = get_cublaslt_lib()
+        if lib is not None and hasattr(lib.cdll, "cublasLtDestroy"):
+            for hdl in list(cublaslt_handles.values()):
+                if hdl and getattr(hdl, "value", None):
+                    with contextlib.suppress(RuntimeError, OSError):
+                        lib.cdll.cublasLtDestroy(hdl)
+        cublaslt_handles.clear()
+    flashinfer_state.cleanup()
+    workspaces.clear()
+    cublaslt_workspaces.clear()
+
+
 def ensure_u8_runtime_state() -> U8RuntimeState:
     """Return the active ``U8RuntimeState``, or an ephemeral GC-cleaned instance when outside a pipeline context."""
     state = _ACTIVE_U8_STATE.get()
     if state is None:
         state = U8RuntimeState()
-        weakref.finalize(state, state.cleanup)
+        weakref.finalize(
+            state,
+            _finalize_u8_resources,
+            state.flashinfer_state,
+            state.workspaces,
+            state.cublaslt_plan_cache,
+            state.cublaslt_handles,
+            state.cublaslt_workspaces,
+        )
     return state
 
 

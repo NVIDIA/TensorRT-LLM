@@ -203,19 +203,21 @@ def test_u4_vae_attention_cells_cuda(cell) -> None:
     torch.manual_seed(5)
     dev = torch.device("cuda")
     b, s, h, d = cell.spec["batch"], cell.spec["seq"], cell.spec["heads"], cell.spec["dim"]
-    q = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    k = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
-    v = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 0.2
+    q = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 2.0
+    k = torch.randn(b, s, h, d, device=dev, dtype=torch.float16) * 2.0
+    v = torch.randn(b, s, h, d, device=dev, dtype=torch.float16)
 
     assert vae.h3_vae_attention_d64_cute.can_use(q, k, v)
     u4_vae_d64_k._VAE_SDPA_D64_COMPILED.clear()
     vae.h3_vae_attention_d64_cute.is_valid(q, k, v)
-    ref = vae.h3_vae_attention_d64_cute.reference(q, k, v)
-    torch.testing.assert_close(vae.h3_vae_attention_d64_cute(q, k, v), ref, atol=2e-2, rtol=2e-2)
+    ref = vae.h3_vae_attention_d64_cute.reference(q, k, v).float()
+    out_d64 = vae.h3_vae_attention_d64_cute(q, k, v).float()
+    assert ((out_d64 - ref).norm() / ref.norm()).item() < 1e-2
     assert len(u4_vae_d64_k._VAE_SDPA_D64_COMPILED) > 0
 
     vae.h3_vae_attention.is_valid(q, k, v)
-    torch.testing.assert_close(vae.h3_vae_attention(q, k, v), ref, atol=2e-2, rtol=2e-2)
+    out_att = vae.h3_vae_attention(q, k, v).float()
+    assert ((out_att - ref).norm() / ref.norm()).item() < 1e-2
 
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
@@ -369,3 +371,18 @@ def test_u4_vae_unpatchify_fp16_cells_cuda(cell) -> None:
         atol=0,
         rtol=0,
     )
+
+
+@pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
+def test_u4_vae_attention_d64_multi_task_repair_cuda() -> None:
+    torch.manual_seed(12)
+    dev = torch.device("cuda")
+    # 2 * 32 * ceil(1797 / 128) = 960 tasks > SM count on SM100; high scale triggers repair path.
+    q = torch.randn(2, 1797, 32, 64, device=dev, dtype=torch.float16) * 12.0
+    k = torch.randn(2, 1797, 32, 64, device=dev, dtype=torch.float16) * 12.0
+    v = torch.randn(2, 1797, 32, 64, device=dev, dtype=torch.float16)
+    vae.h3_vae_attention_d64_cute.is_valid(q, k, v)
+    out = vae.h3_vae_attention_d64_cute(q, k, v).float()
+    assert torch.isfinite(out).all()
+    ref = vae.h3_vae_attention_d64_cute.reference(q, k, v).float()
+    assert ((out - ref).norm() / ref.norm()).item() < 1.5e-2

@@ -39,7 +39,6 @@ from tensorrt_llm.logger import logger
 from ...kernels.sdpa_flashinfer_cute import (
     FLASHINFER_CUTE_HEAD_DIM,
     FLASHINFER_CUTE_MIN_SEQ_LEN,
-    _get_fi_wrapper,
     flashinfer_cute_dsl_sdpa_available,
     run_flashinfer_cute_dsl_sdpa_qkv,
 )
@@ -47,14 +46,8 @@ from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 from .dit_attn_cute import (
     can_use_dit_attn_cute,
     can_use_dit_attn_direct_p2p_scatter,
-    can_use_dit_attn_runtime_direct_p2p_scatter,
-    certify_dit_attn_split_chunks,
     certify_dit_attn_split_chunks_from_producer,
-    is_layer_force_flashinfer,
-    needs_runtime_poly_cert,
-    producer_norm_cert_env_enabled,
     run_dit_attn_cute,
-    run_dit_attn_cute_runtime_p2p_scatter,
     run_dit_attn_cute_static_p2p_scatter,
 )
 from .ulysses_p2p_scatter import (
@@ -1807,8 +1800,8 @@ def _run_flashinfer_chunk(
     layer_idx: int = -1,
     *,
     head_offset: int = 0,
-    pre_certified: Optional[torch.Tensor] = None,
-    pre_flags: Optional[torch.Tensor] = None,
+    certified: Optional[torch.Tensor] = None,
+    head_shifts: Optional[torch.Tensor] = None,
     last_head_q_tile_start: int = -1,
     last_head_q_tile_end: int = -1,
     last_head_row_start: int = -1,
@@ -1855,7 +1848,7 @@ def _run_flashinfer_chunk(
             out_buf[:, rs:re, -1:, :].copy_(out_sl)
         return out_buf
 
-    if not is_layer_force_flashinfer(layer_idx) and can_use_dit_attn_cute(q, k, v, scale):
+    if can_use_dit_attn_cute(q, k, v, scale):
         return run_dit_attn_cute(
             q,
             k,
@@ -1863,8 +1856,8 @@ def _run_flashinfer_chunk(
             scale,
             layer_idx=layer_idx,
             head_offset=int(head_offset),
-            pre_certified=pre_certified,
-            pre_flags=pre_flags,
+            certified=certified,
+            head_shifts=head_shifts,
         )
     if (
         flashinfer_cute_dsl_sdpa_available()
@@ -1873,25 +1866,7 @@ def _run_flashinfer_chunk(
         and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and s_run >= FLASHINFER_CUTE_MIN_SEQ_LEN
     ):
-        wrapper, _, _, _transient_ws = _get_fi_wrapper(
-            q.device, batch, s_run, num_heads, head_dim, q.dtype, scale
-        )
-        q_rag = (
-            q.view(batch * s_run, num_heads, head_dim)
-            if q.is_contiguous()
-            else q.contiguous().view(batch * s_run, num_heads, head_dim)
-        )
-        k_rag = (
-            k.view(batch * s_run, num_heads, head_dim)
-            if k.is_contiguous()
-            else k.contiguous().view(batch * s_run, num_heads, head_dim)
-        )
-        v_rag = (
-            v.view(batch * s_run, num_heads, head_dim)
-            if v.is_contiguous()
-            else v.contiguous().view(batch * s_run, num_heads, head_dim)
-        )
-        return wrapper.run(q_rag, k_rag, v_rag).view(batch, s_run, num_heads, head_dim)
+        return run_flashinfer_cute_dsl_sdpa_qkv(q, k, v, scale)
 
     out_bhsd = F.scaled_dot_product_attention(
         q.transpose(1, 2),
@@ -1970,8 +1945,16 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         group_name, qkv0.device, req_qkv_bytes=req_qkv_bytes, req_out_bytes=req_out_bytes
     )
     if ws is None or ws.world_size != world_size or req_out_bytes > ws.out_slot_bytes:
-        out0 = _run_flashinfer_chunk(qkv0, s_run, scale, layer_idx=layer_idx)
-        out1 = _run_flashinfer_chunk(qkv1, s_run, scale, layer_idx=layer_idx)
+        out0 = _run_flashinfer_chunk(
+            qkv0, s_run, scale, layer_idx=layer_idx, head_offset=head_offset
+        )
+        out1 = _run_flashinfer_chunk(
+            qkv1,
+            s_run,
+            scale,
+            layer_idx=layer_idx,
+            head_offset=head_offset + h0 if head_offset >= 0 else -1,
+        )
         out_full = torch.cat((out0, out1), dim=2)
         return _fallback_out(
             out_full,
@@ -2007,70 +1990,44 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
     k1_sl = qkv1[1, :, :s_run, :, :] if s_run < s_pad else qkv1[1]
     v1_sl = qkv1[2, :, :s_run, :, :] if s_run < s_pad else qkv1[2]
 
-    # Target B1: combined (h0 + h1)-head runtime norm certification for runtime-checked layers.
-    # Replaces 2 separate (norm_partials + certify_heads) chains with ONE full-occupancy (14h) pass.
-    pre_flags0: Optional[torch.Tensor] = None
-    pre_cert0: Optional[torch.Tensor] = None
-    pre_flags1: Optional[torch.Tensor] = None
-    pre_cert1: Optional[torch.Tensor] = None
+    cert0: Optional[torch.Tensor] = None
+    shift0: Optional[torch.Tensor] = None
+    cert1: Optional[torch.Tensor] = None
+    shift1: Optional[torch.Tensor] = None
     if (
-        batch == 1
+        producer_norm_meta is not None
+        and batch == 1
+        and world_size == 4
         and s_run > 0
-        and needs_runtime_poly_cert(
-            layer_idx,
-            s_run,
-            head_offset=eff_head_offset,
-            local_heads=h_local,
-            device=qkv0.device,
-        )
+        and h_local <= PRODUCER_NORM_MAX_HEADS
         and can_use_dit_attn_cute(q0_sl, k0_sl, v0_sl, scale)
         and can_use_dit_attn_cute(q1_sl, k1_sl, v1_sl, scale)
     ):
-        used_prod_cert = False
-        if (
-            producer_norm_cert_env_enabled()
-            and producer_norm_meta is not None
-            and ws is not None
-            and world_size == 4
-            and h_local <= PRODUCER_NORM_MAX_HEADS
-        ):
-            prod_slot, prod_norm_off, prod_s_valid = producer_norm_meta
-            if prod_slot in (0, 1) and prod_norm_off >= 0 and prod_s_valid == s_run:
-                if rank_offsets_host is not None and len(rank_offsets_host) == 5:
-                    rank_m_tiles = (
-                        (rank_offsets_host[1] - rank_offsets_host[0] + 127) // 128,
-                        (rank_offsets_host[2] - rank_offsets_host[1] + 127) // 128,
-                        (rank_offsets_host[3] - rank_offsets_host[2] + 127) // 128,
-                        (rank_offsets_host[4] - rank_offsets_host[3] + 127) // 128,
-                    )
-                else:
-                    mt_u = (int(local_rows) + 127) // 128
-                    rank_m_tiles = (mt_u, mt_u, mt_u, mt_u)
-                if all(0 <= mt <= PRODUCER_NORM_MAX_M_TILES for mt in rank_m_tiles):
-                    prod_partials = ws.producer_norm_tensor(
-                        prod_slot,
-                        h_local,
-                        norm_byte_offset=prod_norm_off,
-                    )
-                    pre_flags0, pre_cert0, pre_flags1, pre_cert1 = (
-                        certify_dit_attn_split_chunks_from_producer(
-                            prod_partials,
-                            s_run,
-                            s_run,
-                            h0,
-                            h1,
-                            rank_m_tiles,
-                            s_k=s_run,
-                        )
-                    )
-                    used_prod_cert = True
-        if not used_prod_cert:
-            pre_flags0, pre_cert0, pre_flags1, pre_cert1 = certify_dit_attn_split_chunks(
-                q0_sl, k0_sl, q1_sl, k1_sl
-            )
-
-    # V10 B3_t2 Split-KV tail path: eliminates the 149th partial Q-tile wave across all local heads
-    # when 1 <= s_run % 256 <= 32 (S in {37893, 37898, 37912}; S=37886 has remainder 254 -> passthrough).
+        prod_slot, prod_norm_off, prod_s_valid = producer_norm_meta
+        if prod_slot in (0, 1) and prod_norm_off >= 0 and prod_s_valid == s_run:
+            if rank_offsets_host is not None and len(rank_offsets_host) == 5:
+                rank_m_tiles = (
+                    (rank_offsets_host[1] - rank_offsets_host[0] + 127) // 128,
+                    (rank_offsets_host[2] - rank_offsets_host[1] + 127) // 128,
+                    (rank_offsets_host[3] - rank_offsets_host[2] + 127) // 128,
+                    (rank_offsets_host[4] - rank_offsets_host[3] + 127) // 128,
+                )
+            else:
+                mt_u = (int(local_rows) + 127) // 128
+                rank_m_tiles = (mt_u, mt_u, mt_u, mt_u)
+            if all(0 <= mt <= PRODUCER_NORM_MAX_M_TILES for mt in rank_m_tiles):
+                prod_partials = ws.producer_norm_tensor(
+                    prod_slot,
+                    h_local,
+                    norm_byte_offset=prod_norm_off,
+                )
+                cert0, shift0, cert1, shift1 = certify_dit_attn_split_chunks_from_producer(
+                    prod_partials,
+                    s_run,
+                    h0,
+                    h1,
+                    rank_m_tiles,
+                )
     s_main = (int(s_run) // 256) * 256
     if (
         mode != "ce4"
@@ -2080,9 +2037,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         and head_dim == 128
         and qkv0.dtype == torch.bfloat16
         and qkv1.dtype == torch.bfloat16
-        and pre_flags0 is None
-        and pre_flags1 is None
-        and not is_layer_force_flashinfer(layer_idx)
         and s_main > 0
         and 1 <= (s_run - s_main) <= 32
     ):
@@ -2119,6 +2073,8 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                     scale,
                     layer_idx=layer_idx,
                     head_offset=eff_head_offset,
+                    certified=cert0,
+                    head_shifts=shift0,
                 )
                 ce.launch_async(
                     out0_main,
@@ -2146,6 +2102,8 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                     eff_full_heads,
                     scale,
                     layer_idx=layer_idx,
+                    certified=cert1,
+                    head_shifts=shift1,
                 )
                 q0_tail_3d = q0_sl[0, s_main:s_run]
                 k0_3d = k0_sl[0]
@@ -2256,8 +2214,8 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         scale,
         layer_idx=layer_idx,
         head_offset=eff_head_offset,
-        pre_certified=pre_cert0,
-        pre_flags=pre_flags0,
+        certified=cert0,
+        head_shifts=shift0,
     )
 
     # Launch Chunk 0 P2P via zero-SM Copy-Engine DMA (overlapped with Chunk 1 FMHA).
@@ -2302,44 +2260,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         and batch == 1
         and world_size == 4
         and s_run > 0
-        and pre_flags1 is None
         and can_use_dit_attn_direct_p2p_scatter(
-            q1_sl,
-            k1_sl,
-            v1_sl,
-            scale,
-            layer_idx=layer_idx,
-            head_offset=dst_head_off1,
-            world_size=world_size,
-        )
-    ):
-        r1_eff, r2_eff, r3_eff, r4_eff = _resolve_four_peer_boundaries(
-            rank_offsets_host, local_rows
-        )
-        run_dit_attn_cute_static_p2p_scatter(
-            q1_sl,
-            k1_sl,
-            v1_sl,
-            ptrs_gpu,
-            r1_eff,
-            r2_eff,
-            r3_eff,
-            r4_eff,
-            ws.rank,
-            dst_head_off1,
-            eff_full_heads,
-            scale,
-            layer_idx=layer_idx,
-        )
-        used_direct_p2p_c1 = True
-
-    if (
-        not used_direct_p2p_c1
-        and mode != "ce4"
-        and batch == 1
-        and world_size == 4
-        and s_run > 0
-        and can_use_dit_attn_runtime_direct_p2p_scatter(
             q1_sl,
             k1_sl,
             v1_sl,
@@ -2354,7 +2275,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         )
         covered_rows = ((s_run + 511) // 512) * 512
         if r4_eff <= covered_rows:
-            run_dit_attn_cute_runtime_p2p_scatter(
+            run_dit_attn_cute_static_p2p_scatter(
                 q1_sl,
                 k1_sl,
                 v1_sl,
@@ -2368,22 +2289,20 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 eff_full_heads,
                 scale,
                 layer_idx=layer_idx,
-                head_offset=dst_head_off1,
-                pre_certified=pre_cert1,
-                pre_flags=pre_flags1,
+                certified=cert1,
+                head_shifts=shift1,
             )
             used_direct_p2p_c1 = True
 
     if not used_direct_p2p_c1:
-        # Chunk 1 FMHA on compute_stream (runs concurrently with CE DMA of Chunk 0!).
         out1 = _run_flashinfer_chunk(
             qkv1,
             s_run,
             scale,
             layer_idx=layer_idx,
             head_offset=dst_head_off1,
-            pre_certified=pre_cert1,
-            pre_flags=pre_flags1,
+            certified=cert1,
+            head_shifts=shift1,
         )
 
     # Chunk 1 P2P tail: skipped when direct P2P epilogue scatter already populated all 4 peers.
@@ -2613,7 +2532,9 @@ def h3_ulysses_fmha_p2p_out_overlap_slot(
     if min_rank_rows < OVERLAP_MIN_LOCAL_ROWS:
         s_run = eff_s_total if eff_valid_seq < 0 else min(eff_valid_seq, eff_s_total)
         qkv_full = torch.cat((qkv0, qkv1), dim=3)
-        out_full = _run_flashinfer_chunk(qkv_full, s_run, scale, layer_idx=layer_idx)
+        out_full = _run_flashinfer_chunk(
+            qkv_full, s_run, scale, layer_idx=layer_idx, head_offset=eff_head_offset
+        )
         return h3_ulysses_p2p_out(
             out_full,
             group_name,

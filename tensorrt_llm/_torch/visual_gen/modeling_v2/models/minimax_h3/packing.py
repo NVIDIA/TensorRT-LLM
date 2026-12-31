@@ -1451,20 +1451,7 @@ def _build_ts_idx_for_pattern(
     return lut[seg_ids]
 
 
-def adaln_schedule_key_from_cpu_tensors(
-    unique_timesteps_per_step: Sequence[torch.Tensor],
-) -> tuple[tuple[int, ...], ...]:
-    """Return an exact IEEE-754 float32 bit-pattern key for CPU step timestep tables."""
-    key_steps: list[tuple[int, ...]] = []
-    for ts in unique_timesteps_per_step:
-        if ts.device.type != "cpu":
-            raise ValueError("adaln_schedule_key_from_cpu_tensors requires CPU tensors.")
-        ts_f32 = ts.detach().contiguous().to(torch.float32).reshape(-1)
-        key_steps.append(tuple(int(v) for v in ts_f32.view(torch.int32).tolist()))
-    return tuple(key_steps)
-
-
-def _build_row_timestep_plan_on_device_impl(
+def build_row_timestep_plan_on_device(
     layout: MiniMaxH3PackedSequence,
     video_timesteps: Sequence[float],
     audio_timesteps: Sequence[float],
@@ -1472,11 +1459,8 @@ def _build_row_timestep_plan_on_device_impl(
     condition_video_noise_aug: float = MINIMAX_H3_KEYFRAME_NOISE_AUG,
     condition_audio_timestep: float = 1.0,
     device: torch.device | str | None = None,
-) -> tuple[
-    list[tuple[torch.Tensor, torch.Tensor]],
-    list[tuple[int, int]],
-    tuple[tuple[int, ...], ...],
-]:
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[int, int]]]:
+    """Build per-step ``(unique_ts, ts_idx)`` directly on ``device``."""
     if len(video_timesteps) != len(audio_timesteps):
         raise ValueError(
             f"video_timesteps ({len(video_timesteps)}) and audio_timesteps "
@@ -1485,13 +1469,13 @@ def _build_row_timestep_plan_on_device_impl(
     target_device = torch.device("cpu") if device is None else torch.device(device)
     num_steps = len(video_timesteps)
     if num_steps == 0:
-        return [], [], ()
+        return [], []
 
     segments = _analyze_timestep_segments(layout)
     if segments.sequence_length == 0:
         empty_ts = torch.empty(0, dtype=torch.float32, device=target_device)
         empty_idx = torch.empty(0, dtype=torch.long, device=target_device)
-        return [(empty_ts, empty_idx)] * num_steps, [(0, -1)] * num_steps, ((),) * num_steps
+        return [(empty_ts, empty_idx)] * num_steps, [(0, -1)] * num_steps
 
     seg_ids_dev: torch.Tensor | None = None
     if segments.kind == "general":
@@ -1503,7 +1487,6 @@ def _build_row_timestep_plan_on_device_impl(
     counts: list[int] = []
     step_ts_idx: list[torch.Tensor | None] = []
     fallback_steps: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-    fallback_keys: dict[int, tuple[int, ...]] = {}
     bounds: list[tuple[int, int]] = []
 
     for step_idx, (vt_raw, at_raw) in enumerate(zip(video_timesteps, audio_timesteps, strict=True)):
@@ -1513,8 +1496,6 @@ def _build_row_timestep_plan_on_device_impl(
         resolved = _resolve_step_ranks(segments.present, vt, cvt, at, condition_audio_timestep)
         if resolved is None:
             u_cpu, idx_cpu = build_row_timesteps(layout, vt, at, cvt, condition_audio_timestep)
-            u_cpu_f32 = u_cpu.contiguous().to(torch.float32).reshape(-1)
-            fallback_keys[step_idx] = tuple(int(v) for v in u_cpu_f32.view(torch.int32).tolist())
             fallback_steps[step_idx] = (
                 u_cpu.to(target_device),
                 idx_cpu.to(target_device),
@@ -1539,75 +1520,19 @@ def _build_row_timestep_plan_on_device_impl(
         bounds.append((0, n_u - 1))
 
     if flat_unique:
-        all_unique_cpu = torch.tensor(flat_unique, dtype=torch.float32)
-        all_unique_bits = all_unique_cpu.view(torch.int32).tolist()
-        all_unique = all_unique_cpu.to(target_device)
+        all_unique = torch.tensor(flat_unique, dtype=torch.float32).to(target_device)
         split_unique = all_unique.split(counts)
     else:
-        all_unique_bits = []
         split_unique = tuple(
             torch.empty(0, dtype=torch.float32, device=target_device) for _ in range(num_steps)
         )
 
     plan: list[tuple[torch.Tensor, torch.Tensor]] = []
-    schedule_key_steps: list[tuple[int, ...]] = []
-    bit_offset = 0
     for step_idx in range(num_steps):
         if step_idx in fallback_steps:
             plan.append(fallback_steps[step_idx])
-            schedule_key_steps.append(fallback_keys[step_idx])
         else:
             ts_idx = step_ts_idx[step_idx]
             assert ts_idx is not None
             plan.append((split_unique[step_idx], ts_idx))
-            n_u = counts[step_idx]
-            schedule_key_steps.append(
-                tuple(int(v) for v in all_unique_bits[bit_offset : bit_offset + n_u])
-            )
-            bit_offset += n_u
-    return plan, bounds, tuple(schedule_key_steps)
-
-
-def build_row_timestep_plan_with_schedule_key(
-    layout: MiniMaxH3PackedSequence,
-    video_timesteps: Sequence[float],
-    audio_timesteps: Sequence[float],
-    *,
-    condition_video_noise_aug: float = MINIMAX_H3_KEYFRAME_NOISE_AUG,
-    condition_audio_timestep: float = 1.0,
-    device: torch.device | str | None = None,
-) -> tuple[
-    list[tuple[torch.Tensor, torch.Tensor]],
-    list[tuple[int, int]],
-    tuple[tuple[int, ...], ...],
-]:
-    """Build per-step ``(unique_ts, ts_idx)`` on ``device`` plus a zero-sync CPU schedule key."""
-    return _build_row_timestep_plan_on_device_impl(
-        layout,
-        video_timesteps,
-        audio_timesteps,
-        condition_video_noise_aug=condition_video_noise_aug,
-        condition_audio_timestep=condition_audio_timestep,
-        device=device,
-    )
-
-
-def build_row_timestep_plan_on_device(
-    layout: MiniMaxH3PackedSequence,
-    video_timesteps: Sequence[float],
-    audio_timesteps: Sequence[float],
-    *,
-    condition_video_noise_aug: float = MINIMAX_H3_KEYFRAME_NOISE_AUG,
-    condition_audio_timestep: float = 1.0,
-    device: torch.device | str | None = None,
-) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[tuple[int, int]]]:
-    """Build per-step ``(unique_ts, ts_idx)`` directly on ``device``."""
-    plan, bounds, _ = _build_row_timestep_plan_on_device_impl(
-        layout,
-        video_timesteps,
-        audio_timesteps,
-        condition_video_noise_aug=condition_video_noise_aug,
-        condition_audio_timestep=condition_audio_timestep,
-        device=device,
-    )
     return plan, bounds
