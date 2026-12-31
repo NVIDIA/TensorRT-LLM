@@ -1363,6 +1363,10 @@ class KvCacheCreator:
     _gen_preemption_headroom: int = 0
     _encoder_profile_output: Optional[torch.Tensor] = None
     _encoder_transient_bytes: int = 0
+    _profile_sparse_decode = False
+    # Whether the model runs decode CUDA graphs; the managers size the graph
+    # metadata's buffers only then.
+    _enable_cuda_graph = True
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
@@ -1395,7 +1399,9 @@ class KvCacheCreator:
         execution_stream: Optional[torch.cuda.Stream] = None,
         draft_config: Optional[ModelConfig] = None,
         skip_est: bool = False,
+        profile_sparse_decode: bool = False,
         gen_preemption_headroom: int = 0,
+        enable_cuda_graph: bool = True,
     ):
         self._model_engine = model_engine
         # Per-creator, applied to the draft manager it builds only; only a
@@ -1422,7 +1428,10 @@ class KvCacheCreator:
         self._max_batch_size = max_batch_size
         self._gen_preemption_headroom = gen_preemption_headroom
         self._net_max_seq_len = net_max_seq_len
-        self._dummy_reqs = None
+        self._profile_sparse_decode = profile_sparse_decode
+        self._enable_cuda_graph = enable_cuda_graph
+        # The decoder warmup builds its own generation dummies.
+        self._dummy_reqs = [] if profile_sparse_decode else None
         self._mla_chunked_profile_length: int | None = None
         # Prompt length of the fresh-prefill dummies the profiling forward runs.
         self._profiled_prompt_len = 0
@@ -2400,8 +2409,9 @@ class KvCacheCreator:
 
             # Keep the output live for the later text-only run; the temporary
             # KV cache must not coexist with the full-budget encoder forward.
-            self._encoder_profile_output = self._encode_dummy_inputs(
-                encoder_profile_scope=profile_encoder_scope)
+            if not self._profile_sparse_decode:
+                self._encoder_profile_output = self._encode_dummy_inputs(
+                    encoder_profile_scope=profile_encoder_scope)
             if self._encoder_profile_output is not None:
                 torch.cuda.empty_cache()
                 encoder_stats = torch.cuda.memory_stats()
@@ -2512,7 +2522,8 @@ class KvCacheCreator:
         fraction = self._kv_cache_config.free_gpu_memory_fraction
 
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        if not self._profile_sparse_decode:
+            torch.cuda.reset_peak_memory_stats()
         end, total_gpu_memory = torch.cuda.mem_get_info()
         total_used_bytes = total_gpu_memory - end
         model_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
@@ -2522,79 +2533,98 @@ class KvCacheCreator:
         profiled_output_bytes = (encoder_profile_output.numel() *
                                  encoder_profile_output.element_size()
                                  if encoder_profile_output is not None else 0)
-        model_weights_bytes = model_bytes - profiled_output_bytes
+        model_weights_bytes = (self._decode_profile_start_bytes
+                               if profiled and self._profile_sparse_decode else
+                               model_bytes - profiled_output_bytes)
         logger.info(
             f"Memory used after loading model weights (inside torch) in memory usage profiling: {model_weights_bytes / (GB):.2f} GiB"
         )
         logger.info(
-            f"Memory used after loading model weights (outside torch) in memory usage profiling: {((total_used_bytes - model_bytes) if total_used_bytes > model_bytes else 0) / (GB):.2f} GiB"
+            f"Device memory outside torch allocations before KV sizing: {max(total_used_bytes - model_bytes, 0) / GB:.2f} GiB"
         )
 
-        if py_executor is not None and not self._skip_est:
-            self.release_encoder_profile_output()
-            py_executor.set_gather_responses(True)
-            origin_iter_stats = py_executor.enable_iter_perf_stats
-            py_executor.enable_iter_perf_stats = False
-            req_ids = []
-            if py_executor.dist.mapping.rank == 0:
-                req_ids = py_executor.enqueue_requests(self._dummy_reqs)
-            req_ids = py_executor.dist.broadcast(req_ids, root=0)
-            warmup = ExitStack()
-            warmup.enter_context(py_executor.warmup_scope())
-            py_executor.start_worker()
-            try:
-                responses = py_executor.await_responses(req_ids)
-                for response_or_list in responses:
-                    response_list = [response_or_list] if isinstance(
-                        response_or_list,
-                        ExecutorResponse) else response_or_list
-                    for response in response_list:
-                        if response.has_error():
-                            raise RuntimeError(response.error_msg)
+        if profiled:
+            if self._profile_sparse_decode:
+                # The profiling executor has already autotuned and captured the decode
+                # graphs against its temporary cache. A context request cannot run here.
+                # Its manager is a sparse offload subclass of KVCacheManagerV2, which
+                # can_reuse_kv_cache_manager_after_estimation never keeps for an
+                # in-place expansion, so the branch always releases it.
+                assert not preserve_kv_cache_managers, (
+                    "a sparse-decode profiling run cannot keep its KV cache manager"
+                )
+                torch_peak_memory = torch.cuda.max_memory_allocated()
+                torch_used_bytes = model_bytes
+                manager = py_executor.kv_cache_manager
+                assert isinstance(manager, KVCacheManagerV2)
+                allocated_bytes = manager.get_sparse_offload_device_bytes()
+                py_executor.release_resources()
+            else:
+                self.release_encoder_profile_output()
+                py_executor.set_gather_responses(True)
+                origin_iter_stats = py_executor.enable_iter_perf_stats
+                py_executor.enable_iter_perf_stats = False
+                req_ids = []
+                if py_executor.dist.mapping.rank == 0:
+                    req_ids = py_executor.enqueue_requests(self._dummy_reqs)
+                req_ids = py_executor.dist.broadcast(req_ids, root=0)
+                warmup = ExitStack()
+                warmup.enter_context(py_executor.warmup_scope())
+                py_executor.start_worker()
+                try:
+                    responses = py_executor.await_responses(req_ids)
+                    for response_or_list in responses:
+                        response_list = [response_or_list] if isinstance(
+                            response_or_list,
+                            ExecutorResponse) else response_or_list
+                        for response in response_list:
+                            if response.has_error():
+                                raise RuntimeError(response.error_msg)
 
-                # The encoder transient and text-only activations do not
-                # coexist; model_bytes already includes the retained output.
-                torch_peak_memory = max(
-                    torch.cuda.memory_stats()["allocated_bytes.all.peak"],
-                    model_bytes + self._encoder_transient_bytes)
+                    # The encoder transient and text-only activations do not
+                    # coexist; model_bytes already includes the retained output.
+                    torch_peak_memory = max(
+                        torch.cuda.memory_stats()["allocated_bytes.all.peak"],
+                        model_bytes + self._encoder_transient_bytes)
 
-                # Release before measuring current usage so the retained
-                # embeddings count toward the peak but not the steady state.
-                encoder_profile_output = None
+                    # Release before measuring current usage so the retained
+                    # embeddings count toward the peak but not the steady state.
+                    encoder_profile_output = None
 
-                # Clear the caching allocator before measuring the current memory usage
-                torch.cuda.empty_cache()
-                end, total_gpu_memory = torch.cuda.mem_get_info()
-                torch_used_bytes = torch.cuda.memory_stats(
-                )["allocated_bytes.all.current"]
-            finally:
-                # Redundant on the success path, but a failed dummy run would
-                # otherwise keep the profiling embeddings alive through
-                # teardown -- exactly when memory is already scarce.
-                encoder_profile_output = None
-                # get kv cache stats for both model and draft model
-                kv_stats = py_executor.resource_manager.resource_managers.get(
-                    ResourceManagerType.KV_CACHE_MANAGER).get_kv_cache_stats()
-                # Get draft KV cache stats if present (one-model mode with a separate draft KV cache)
-                draft_kv_cache_manager = py_executor.resource_manager.resource_managers.get(
-                    ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
-                kv_stats_draft = draft_kv_cache_manager.get_kv_cache_stats(
-                ) if draft_kv_cache_manager is not None else None
+                    # Clear the caching allocator before measuring the current memory usage
+                    torch.cuda.empty_cache()
+                    end, total_gpu_memory = torch.cuda.mem_get_info()
+                    torch_used_bytes = torch.cuda.memory_stats(
+                    )["allocated_bytes.all.current"]
+                finally:
+                    # Redundant on the success path, but a failed dummy run would
+                    # otherwise keep the profiling embeddings alive through
+                    # teardown -- exactly when memory is already scarce.
+                    encoder_profile_output = None
+                    # get kv cache stats for both model and draft model
+                    kv_stats = py_executor.resource_manager.resource_managers.get(
+                        ResourceManagerType.KV_CACHE_MANAGER
+                    ).get_kv_cache_stats()
+                    # Get draft KV cache stats if present (one-model mode with a separate draft KV cache)
+                    draft_kv_cache_manager = py_executor.resource_manager.resource_managers.get(
+                        ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+                    kv_stats_draft = draft_kv_cache_manager.get_kv_cache_stats(
+                    ) if draft_kv_cache_manager is not None else None
 
-                # get total allocated bytes
-                allocated_bytes = kv_stats.allocated_bytes + (
-                    kv_stats_draft.allocated_bytes
-                    if kv_stats_draft is not None else 0)
-                warmup.close()
-                if preserve_kv_cache_managers:
-                    py_executor.release_resources(
-                        preserve_kv_cache_managers=True)
-                else:
-                    py_executor.release_resources()
-                py_executor.enable_iter_perf_stats = origin_iter_stats
-                py_executor.set_gather_responses(False)
+                    # get total allocated bytes
+                    allocated_bytes = kv_stats.allocated_bytes + (
+                        kv_stats_draft.allocated_bytes
+                        if kv_stats_draft is not None else 0)
+                    warmup.close()
+                    if preserve_kv_cache_managers:
+                        py_executor.release_resources(
+                            preserve_kv_cache_managers=True)
+                    else:
+                        py_executor.release_resources()
+                    py_executor.enable_iter_perf_stats = origin_iter_stats
+                    py_executor.set_gather_responses(False)
 
-            total_used_bytes = total_gpu_memory - end
+                total_used_bytes = total_gpu_memory - end
             activation_bytes = torch_peak_memory - model_weights_bytes
             extra_cost = max(total_used_bytes - torch_used_bytes, 0)
             peak_memory = torch_peak_memory + extra_cost
@@ -3000,6 +3030,7 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            enable_cuda_graph=self._enable_cuda_graph,
             guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
@@ -3021,18 +3052,15 @@ class KvCacheCreator:
                 rollback.pop_all()
         _arm_kv_cache_fast_paths(kv_cache_manager, self._model_engine.model)
 
-        if not self._skip_est:
-            # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
-            if kv_cache_manager is not None:
-                if kv_cache_manager.max_seq_len < self._max_seq_len:
-                    self._dummy_reqs = self._create_dummy_context_requests(
-                        max(
-                            1, self._net_max_seq_len - 1 -
-                            (self._max_seq_len - kv_cache_manager.max_seq_len)))
-                self._max_seq_len = kv_cache_manager.max_seq_len
-        else:
-            if kv_cache_manager is not None:
-                self._max_seq_len = kv_cache_manager.max_seq_len
+        if kv_cache_manager is not None:
+            # When SWA lowers max_seq_len, resize the prefill probe to fit.
+            if (not self._skip_est and not self._profile_sparse_decode
+                    and kv_cache_manager.max_seq_len < self._max_seq_len):
+                self._dummy_reqs = self._create_dummy_context_requests(
+                    max(
+                        1, self._net_max_seq_len - 1 -
+                        (self._max_seq_len - kv_cache_manager.max_seq_len)))
+            self._max_seq_len = kv_cache_manager.max_seq_len
 
         return kv_cache_manager
 
@@ -5147,6 +5175,11 @@ class KvCacheCreator:
                                              draft_kv_cache_manager,
                                              cross_kv_cache_manager)
 
+        if estimating_kv_cache and self._profile_sparse_decode:
+            # Creating the executor runs the generation shapes, tuner and graph captures.
+            self._decode_profile_start_bytes = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+
         resources[ResourceManagerType.KV_CACHE_MANAGER] = kv_cache_manager
         resources[
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER] = draft_kv_cache_manager
@@ -5507,6 +5540,7 @@ def _create_kv_cache_manager(
         kv_events_config: Optional[KVEventsConfig] = None,
         joint_kv_cache_reuse: bool = False,
         max_cuda_graph_batch_size: Optional[int] = None,
+        enable_cuda_graph: bool = True,
         layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
         shared_draft_block_width: Optional[int] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
@@ -5517,6 +5551,9 @@ def _create_kv_cache_manager(
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
+        enable_cuda_graph: Whether the model runs decode CUDA graphs. A V2
+            manager counts the buffers of the graphs' attention metadata only
+            when it is True.
         draft_cache_kwargs: ``draft_*`` keyword arguments a manager class
             declares for a unified standalone draft cache
             (``unified_draft_cache_kwargs``); empty otherwise.
@@ -5671,6 +5708,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["max_cuda_graph_batch_size"] = (
             model_engine.max_cuda_graph_batch_size
             if model_engine is not None else max_cuda_graph_batch_size)
+        manager_extra_kwargs["enable_cuda_graph"] = enable_cuda_graph
         manager_extra_kwargs[
             "gen_preemption_headroom"] = gen_preemption_headroom
         manager_extra_kwargs["enable_stats"] = enable_kv_cache_stats

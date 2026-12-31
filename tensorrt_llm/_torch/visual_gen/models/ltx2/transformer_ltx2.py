@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -1478,6 +1477,12 @@ class LTX2CacheDiTPattern0BlockWrapper(nn.Module):
         perturbations=None,
         **kwargs: Any,
     ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Run the wrapped block with the parent's modality and text-cache state.
+
+        The video/audio hidden states use ``[batch, tokens, channels]`` layout
+        and the parent model's compute dtype. Returns the updated latent streams,
+        leaving an absent modality as ``None``.
+        """
         p = object.__getattribute__(self, "_ltx_parent")
         inner_mod = object.__getattribute__(self, "_inner_module")
         va_src = p._cache_dit_video_args
@@ -1491,11 +1496,8 @@ class LTX2CacheDiTPattern0BlockWrapper(nn.Module):
         # so looking up per-block text_kv via inner.idx is required — passing
         # text_kv via the outer loop would feed every block block-0's KV.
         idx = inner_mod.idx
-        v_kv_list = getattr(p, "_cache_dit_v_kv", None)
-        a_kv_list = getattr(p, "_cache_dit_a_kv", None)
-        kwargs.setdefault("text_kv_video", v_kv_list[idx] if v_kv_list else None)
-        kwargs.setdefault("text_kv_audio", a_kv_list[idx] if a_kv_list else None)
-        out_v, out_a = inner_mod(video=va, audio=aa, perturbations=perturbations, **kwargs)
+        kwargs = p._cache_dit_block_kwargs(idx, perturbations=perturbations, **kwargs)
+        out_v, out_a = inner_mod(video=va, audio=aa, **kwargs)
         return (
             out_v.x if out_v is not None else None,
             out_a.x if out_a is not None else None,
@@ -1537,6 +1539,44 @@ class LTXModel(BaseDiffusionModel):
 
     _transformer_block_class = BasicAVTransformerBlock
     _cache_text_kv = True
+
+    def _run_cache_dit_blocks(
+        self,
+        video_args: TransformerArgs | None,
+        audio_args: TransformerArgs | None,
+        text_cache: TextCache,
+        **kwargs: Any,
+    ) -> tuple[TransformerArgs | None, TransformerArgs | None]:
+        """Thread both latent streams through Cache-DiT; wrappers read per-block state."""
+        vx = video_args.x if video_args is not None else None
+        ax = audio_args.x if audio_args is not None else None
+        self._cache_dit_video_args = video_args
+        self._cache_dit_audio_args = audio_args
+        self._cache_dit_v_kv = text_cache.video_kv
+        self._cache_dit_a_kv = text_cache.audio_kv
+        try:
+            for block in self.transformer_blocks:
+                vx, ax = block(vx, ax, **kwargs)
+        finally:
+            self._cache_dit_video_args = None
+            self._cache_dit_audio_args = None
+            self._cache_dit_v_kv = None
+            self._cache_dit_a_kv = None
+        return (
+            replace(video_args, x=vx) if video_args is not None and vx is not None else video_args,
+            replace(audio_args, x=ax) if audio_args is not None and ax is not None else audio_args,
+        )
+
+    def _cache_dit_block_kwargs(
+        self, index: int, *, perturbations: BatchedPerturbationConfig | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Adapt Cache-DiT arguments to the LTX-2 block's explicit interface."""
+        video_kv = self._cache_dit_v_kv
+        audio_kv = self._cache_dit_a_kv
+        kwargs.setdefault("text_kv_video", video_kv[index] if video_kv else None)
+        kwargs.setdefault("text_kv_audio", audio_kv[index] if audio_kv else None)
+        kwargs["perturbations"] = perturbations
+        return kwargs
 
     def __init__(
         self,
@@ -1712,7 +1752,7 @@ class LTXModel(BaseDiffusionModel):
           - FeedForward:        ``ff.net.0.proj / ff.net.2`` → ``ff.up_proj / ff.down_proj``
 
         Returns a combined list containing both original and remapped patterns
-        so that ``fnmatch`` can match either convention.
+        so that exclusions can match either convention.
         """
         remapped: set[str] = set()
         for entry in exclude_modules:
@@ -1740,16 +1780,29 @@ class LTXModel(BaseDiffusionModel):
         kv_cache_quant_algo = quant_config.kv_cache_quant_algo if quant_config else None
         no_quant_config = QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
 
-        needs_remap = quant_config.quant_algo in (QuantAlgo.FP8,)
-        if needs_remap:
-            # FP8 static checkpoint: remap exclude names (see above)
-            all_patterns = self._remap_exclude_modules(quant_config.exclude_modules)
-        else:
-            all_patterns = list(quant_config.exclude_modules)
+        if quant_config.quant_algo == QuantAlgo.FP8:
+            quant_config = quant_config.model_copy(
+                update={
+                    "exclude_modules": self._remap_exclude_modules(quant_config.exclude_modules)
+                }
+            )
 
+        wrapped_prefixes = {
+            f"{name}.inner.": f"{name}."
+            for name, module in self.named_modules()
+            if isinstance(module, LTX2CacheDiTPattern0BlockWrapper)
+        }
         for name, module in self.named_modules():
             if isinstance(module, Linear):
-                is_excluded = any(fnmatch.fnmatchcase(name, pat) for pat in all_patterns)
+                logical_name = name
+                for actual_prefix, logical_prefix in wrapped_prefixes.items():
+                    if name.startswith(actual_prefix):
+                        logical_name = logical_prefix + name[len(actual_prefix) :]
+                        break
+                is_excluded = quant_config.is_module_excluded_from_quantization(name) or (
+                    logical_name != name
+                    and quant_config.is_module_excluded_from_quantization(logical_name)
+                )
                 if is_excluded and getattr(module, "quant_config", None) is not None:
                     module.quant_config = no_quant_config
 
@@ -2337,35 +2390,18 @@ class LTXModel(BaseDiffusionModel):
             if self._audio_shard_mode == AudioShardMode.FULL and audio_args is not None:
                 audio_args = self._shard_transformer_args(audio_args)
 
-        v_kv = text_cache.video_kv
-        a_kv = text_cache.audio_kv
-
         if self._uses_cache_dit():
-            # Cache-DiT path: wrapper consumes (vx, ax) positional args and
-            # reads full TransformerArgs from self._cache_dit_*_args. text_kv
-            # must be looked up by inner.idx inside the wrapper — Cache-DiT's
-            # CachedBlocks iterates inner blocks with a single shared kwargs
-            # dict, so passing text_kv[i] through the outer loop would feed
-            # every inner block block-0's KV.
-            self._cache_dit_video_args = video_args
-            self._cache_dit_audio_args = audio_args
-            self._cache_dit_v_kv = v_kv
-            self._cache_dit_a_kv = a_kv
-            vx = video_args.x if video_args is not None else None
-            ax = audio_args.x if audio_args is not None else None
-            for block in self.transformer_blocks:
-                vx, ax = block(
-                    vx,
-                    ax,
-                    perturbations=perturbations,
-                    step_index=step_index,
-                    timestep=timestep,
-                )
-                if video_args is not None and vx is not None:
-                    video_args = replace(video_args, x=vx)
-                if audio_args is not None and ax is not None:
-                    audio_args = replace(audio_args, x=ax)
+            video_args, audio_args = self._run_cache_dit_blocks(
+                video_args,
+                audio_args,
+                text_cache,
+                perturbations=perturbations,
+                step_index=step_index,
+                timestep=timestep,
+            )
         else:
+            v_kv = text_cache.video_kv
+            a_kv = text_cache.audio_kv
             for i, block in enumerate(self.transformer_blocks):
                 video_args, audio_args = block(
                     video=video_args,

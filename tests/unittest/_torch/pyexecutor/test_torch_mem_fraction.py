@@ -238,3 +238,46 @@ def test_py_executor_shutdown_continues_if_memory_fraction_query_fails(monkeypat
     assert executor._closed is True
     assert not hasattr(executor, "model_engine")
     assert py_executor_mod._ACTIVE_TORCH_MEM_FRACTIONS == {}
+
+
+def test_raise_torch_mem_fraction_by_bytes_updates_two_owners_for_shutdown_handoff(monkeypatch):
+    """Raising the PyTorch cap after KV borrow updates the borrower and later owners consistently."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    monkeypatch.setattr(py_executor_mod, "_ACTIVE_TORCH_MEM_FRACTIONS", {})
+    device_caps = {1: 1.0}
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda, "mem_get_info", lambda device=None: (10 * GiB, 80 * GiB)
+    )
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda,
+        "get_per_process_memory_fraction",
+        lambda device=None: device_caps[device],
+    )
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: device_caps.__setitem__(device, fraction),
+    )
+
+    device_caps[1] = 0.70
+    exec_a = _make_shutdown_executor(py_executor_mod, device_id=1, own_fraction=0.70)
+    device_caps[1] = 0.60
+    exec_b = _make_shutdown_executor(py_executor_mod, device_id=1, own_fraction=0.60)
+
+    # Executor A frees 8 GiB (+0.10 of 80 GiB) from its KV cache: the active device cap
+    # rises from 0.60 to 0.70, A's recorded cap rises to 0.80, and later owner B rises to 0.70.
+    exec_a.raise_torch_mem_fraction_by_bytes(8 * GiB)
+    assert device_caps[1] == pytest.approx(0.70)
+    assert exec_a._torch_mem_fraction == pytest.approx(0.80)
+    assert exec_b._torch_mem_fraction == pytest.approx(0.70)
+
+    # Shutting down B hands off cleanly to A's raised cap (0.80); shutting down A restores 1.0.
+    exec_b.shutdown()
+    assert device_caps[1] == pytest.approx(0.80)
+    exec_a.shutdown()
+    assert device_caps[1] == pytest.approx(1.0)
+    assert py_executor_mod._ACTIVE_TORCH_MEM_FRACTIONS == {}
