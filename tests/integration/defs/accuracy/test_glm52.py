@@ -38,7 +38,13 @@ from tensorrt_llm.llmapi import (
 )
 from tensorrt_llm.quantization import QuantAlgo
 
-from ..conftest import llm_models_root, parametrize_with_ids, skip_pre_blackwell, skip_ray
+from ..conftest import (
+    llm_models_root,
+    parametrize_with_ids,
+    skip_no_sm100f,
+    skip_pre_blackwell,
+    skip_ray,
+)
 from .accuracy_core import (
     GSM8K,
     ForceTokenLogitsProcessor,
@@ -108,8 +114,20 @@ class TestGLM53FP8(LlmapiAccuracyTestHarness):
 
     @skip_ray
     @pytest.mark.skip_less_mpi_world_size(8)
-    @parametrize_with_ids("tp_size,ep_size", [(8, 8)])
-    def test_dep_mtp(self, tp_size, ep_size):
+    @pytest.mark.parametrize(
+        "tp_size,ep_size,attn_metadata",
+        [
+            pytest.param(8, 8, None, id="tp_size=8-ep_size=8"),
+            pytest.param(
+                8,
+                8,
+                ("v2", 8),
+                id="tp_size=8-ep_size=8-metadata_v2",
+                marks=[skip_no_sm100f, pytest.mark.private_mpi_session],
+            ),
+        ],
+    )
+    def test_dep_mtp(self, tp_size: int, ep_size: int, metadata_config: dict) -> None:
         """Attention DP + expert parallelism with MTP, the deployment configuration."""
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.7)
 
@@ -133,6 +151,7 @@ class TestGLM53FP8(LlmapiAccuracyTestHarness):
             max_seq_len=8192,
             max_stats_len=-1,
             enable_iter_perf_stats=True,
+            **metadata_config,
             **pytorch_config,
         ) as llm:
             assert llm.args.enable_attention_dp is True

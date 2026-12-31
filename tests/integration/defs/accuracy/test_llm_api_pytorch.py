@@ -1663,6 +1663,37 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             task.evaluate(llm, is_integration_test=True)
 
 
+class TestDeepSeekV32(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "deepseek-ai/DeepSeek-V3.2-Exp"
+    MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3.2-Exp-hf"
+
+    @skip_no_sm100f
+    @pytest.mark.skip_less_mpi_world_size(8)
+    @pytest.mark.skip_less_device_memory(140000)
+    @pytest.mark.private_mpi_session
+    @pytest.mark.parametrize("attn_metadata", [("v2", 8)], ids=["metadata_v2"])
+    def test_fp8_blockscale_mtp1(self, metadata_config: dict) -> None:
+        with LLM(self.MODEL_PATH,
+                 tensor_parallel_size=8,
+                 moe_expert_parallel_size=8,
+                 enable_attention_dp=True,
+                 max_batch_size=24,
+                 max_seq_len=8192,
+                 kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.55),
+                 cuda_graph_config=CudaGraphConfig(),
+                 moe_config=fp8_block_scales_moe_config(max_num_tokens=16384),
+                 speculative_config=MTPDecodingConfig(max_draft_len=1),
+                 max_stats_len=-1,
+                 enable_iter_perf_stats=True,
+                 **metadata_config) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            # The acceptance reference covers both workloads in this order.
+            MMLU(self.MODEL_NAME).evaluate(llm)
+            GSM8K(self.MODEL_NAME).evaluate(llm)
+            assert_acceptance_length_for_llm(
+                "TestDeepSeekV32::test_fp8_blockscale[baseline_mtp1]", llm)
+
+
 @pytest.mark.timeout(14400)
 @pytest.mark.skip_less_device_memory(80000)
 class TestDeepSeekR1(LlmapiAccuracyTestHarness):
@@ -4144,6 +4175,7 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
         sparse_attention_config: Optional[QSASparseAttentionConfig] = None,
         kv_cache_dtype: str = "auto",
         enable_nvmmh: bool = False,
+        **llm_kwargs,
     ) -> LLM:
         """Construct the engine shared by both evaluation tasks.
 
@@ -4191,7 +4223,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
             speculative_config=mtp_config,
             **sparse_args,
             **stats_args,
-            **guided_decoding_args)
+            **guided_decoding_args,
+            **llm_kwargs)
 
     def _run_evals(
             self,
@@ -4210,7 +4243,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
             acceptance_length_key: Optional[str] = None,
             kv_cache_dtype: str = "auto",
             ple_host_offload: bool = True,
-            enable_nvmmh: bool = False) -> None:
+            enable_nvmmh: bool = False,
+            **llm_kwargs) -> None:
         if not os.path.exists(model_path):
             pytest.skip(f"Model directory {model_path} does not exist")
 
@@ -4231,7 +4265,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                              enable_block_reuse=enable_block_reuse,
                              sparse_attention_config=sparse_attention_config,
                              kv_cache_dtype=kv_cache_dtype,
-                             enable_nvmmh=enable_nvmmh) as llm:
+                             enable_nvmmh=enable_nvmmh,
+                             **llm_kwargs) as llm:
             assert llm.args.quant_config.quant_algo == expected_quant_algo
             if cover_guided_decoding:
                 assert_guided_decoding_regex(llm)
@@ -4329,6 +4364,24 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
         attention DP each rank owns a row slice of it and masks the rows it
         does not own before the reduce-scatter, while the rows are still FP8.
         """
+        self._run_nvfp4_adp4_mtp3(monkeypatch, mocker)
+
+    @pytest.mark.skipif(get_sm_version() not in (100, 103, 107),
+                        reason="GVR Top-K runs only on SM100, SM103 and SM107")
+    @pytest.mark.skip_less_device(4)
+    @pytest.mark.skip_less_device_memory(70000)
+    @pytest.mark.private_mpi_session
+    @pytest.mark.parametrize("attn_metadata", [("v2", 4)], ids=["metadata_v2"])
+    def test_nvfp4_adp4_mtp3_qsa(self, monkeypatch: pytest.MonkeyPatch,
+                                 mocker: MockerFixture,
+                                 metadata_config: dict) -> None:
+        self._run_nvfp4_adp4_mtp3(monkeypatch,
+                                  mocker,
+                                  max_seq_len=8192,
+                                  **metadata_config)
+
+    def _run_nvfp4_adp4_mtp3(self, monkeypatch: pytest.MonkeyPatch,
+                             mocker: MockerFixture, **llm_kwargs) -> None:
         self._run_evals(f"{llm_models_root()}/Qwen3.8-Flash-Next-NVFP4",
                         tensor_parallel_size=4,
                         moe_backend="TRTLLM",
@@ -4343,7 +4396,8 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                             index_share_for_mtp_iteration=True),
                         acceptance_length_key="test_nvfp4_adp4_mtp3_trtllm",
                         ple_host_offload=False,
-                        enable_nvmmh=True)
+                        enable_nvmmh=True,
+                        **llm_kwargs)
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
