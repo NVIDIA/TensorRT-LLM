@@ -69,8 +69,8 @@ slurm_setup_runtime_env() {
         containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
         containerLDLibPath="${containerLDLibPath%:}"
     fi
-    local imageUcxLibPath="/usr/local/ucx/lib"
-    local imageNixlPluginDir="/opt/nvidia/nvda_nixl/lib/$(uname -m)-linux-gnu/plugins"
+    local imageUcxLibPath="${1:-/usr/local/ucx/lib}"
+    local imageNixlPluginDir="${2:-/opt/nvidia/nvda_nixl/lib/$(uname -m)-linux-gnu/plugins}"
     local imageUcxModuleDir="$imageUcxLibPath/ucx"
     local wheelUcxLibPath="${containerPipLLMLibPath}/ucx"
     # Use the UCX installation that the image builds NIXL against.
