@@ -133,7 +133,9 @@ def test_checkpoint_load_is_strict(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_request_rejects_unsupported_inputs(prompts, overrides, message):
+def test_request_rejects_unsupported_inputs(
+    prompts: list[str], overrides: dict, message: str
+) -> None:
     pipeline = object.__new__(LongLive2Pipeline)
     params = VisualGenParams(**{**pipeline.default_generation_params, **overrides})
     with pytest.raises(ValueError, match=message) as error:
@@ -157,16 +159,16 @@ def test_request_rejects_unsupported_inputs(prompts, overrides, message):
         {"parallel_config": {"cfg_size": 2}},
     ],
 )
-def test_pipeline_rejects_unsupported_options(tmp_path, overrides):
+def test_pipeline_rejects_unsupported_options(tmp_path: Path, overrides: dict) -> None:
     with ZipFile(tmp_path / CHECKPOINT_FILE, mode="w") as archive:
         archive.writestr("longlive2_merged_generator/data.pkl", b"")
     args = VisualGenArgs(model=str(tmp_path), **overrides)
     config = DiffusionPipelineConfig.from_pretrained(str(tmp_path), args=args)
-    with pytest.raises(ValueError, match="requires one GPU, eager BF16, and dense attention"):
+    with pytest.raises(ValueError, match=f"Unsupported settings: {next(iter(overrides))}"):
         LongLive2Pipeline(config)
 
 
-def test_load_rejects_incomplete_local_bundle(tmp_path):
+def test_load_rejects_incomplete_local_bundle(tmp_path: Path) -> None:
     (tmp_path / "vae").mkdir()
     pipeline = object.__new__(LongLive2Pipeline)
     with pytest.raises(ValueError, match="missing Wan components: text_encoder, tokenizer"):
@@ -265,25 +267,30 @@ def test_scheduler_matches_upstream_bf16_samples() -> None:
 
 
 @pytest.mark.parametrize("frame_counts", [(29, 1), (29, 32, 1)])
-def test_advance_trims_the_final_chunk(monkeypatch, frame_counts):
+def test_advance_trims_the_final_chunk(
+    monkeypatch: pytest.MonkeyPatch, frame_counts: tuple[int, ...]
+) -> None:
     pipeline = object.__new__(LongLive2Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline._device = torch.device("cpu")
     pipeline.vae = SimpleNamespace(dtype=torch.float32)
     pipeline._latent_inv_std = torch.ones(1)
     pipeline._latent_mean = torch.zeros(1)
-    pipeline._profile_denoise_steps = enumerate
+    monkeypatch.setattr(pipeline, "_profile_denoise_steps", enumerate)
     pipeline.transformer = Mock(
-        side_effect=lambda latent, *_args, **_kwargs: torch.zeros_like(latent)
+        side_effect=lambda latent, *_args, **_kwargs: torch.ones_like(latent)
     )
 
-    def decode(vae, latent, history, first):
+    def decode(
+        vae: SimpleNamespace,
+        latent: torch.Tensor,
+        history: list[torch.Tensor | str | None],
+        first: bool,
+    ) -> torch.Tensor:
         return torch.zeros(1, 3, 29 if first else 32, 1, 1)
 
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.visual_gen.modeling_v2.models.longlive.bf16.pipeline._decode_chunk",
-        decode,
-    )
+    decode_chunk = Mock(side_effect=decode)
+    monkeypatch.setattr(longlive_pipeline, "_decode_chunk", decode_chunk)
     monkeypatch.setattr(torch.cuda, "Event", Mock())
     state = _GenerationState(
         noise=torch.zeros(1, 1, len(frame_counts) * LATENT_CHUNK_FRAMES, 1, 1),
@@ -298,7 +305,18 @@ def test_advance_trims_the_final_chunk(monkeypatch, frame_counts):
         advance = pipeline.advance(state, {}, slot)
         assert advance.written["video"].shape[1] == frames
         assert state.frames_sent == sum(frame_counts[: index + 1])
-        assert advance.done is (index == len(frame_counts) - 1)
+        is_final = index == len(frame_counts) - 1
+        assert advance.done is is_final
+
+        commits = [
+            call for call in pipeline.transformer.call_args_list if call.kwargs.get("commit")
+        ]
+        assert len(commits) == (0 if is_final else 1)
+        if commits:
+            latent, timestep, *_ = commits[0].args
+            assert timestep.item() == 0
+            torch.testing.assert_close(latent, decode_chunk.call_args.args[1])
+        pipeline.transformer.reset_mock()
 
 
 @pytest.mark.parametrize("fail_second_chunk", [False, True])
@@ -361,7 +379,7 @@ def test_infer_combines_chunks_and_closes_session(
     assert not state.decode_history
 
 
-def test_vae_chunk_boundary_matches_whole_decode():
+def test_vae_chunk_boundary_matches_whole_decode() -> None:
     from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
 
     vae = AutoencoderKLWan(

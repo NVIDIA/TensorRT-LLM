@@ -33,4 +33,4 @@ Put the NumPy archive in `visual_gen_lpips_golden_media_longlive.zip`.
 
 For CI, stage the merged `model_bf16.pt` in `LLM_MODELS_ROOT/LongLive-2.0-5B`.
 Stage the Diffusers Wan components in `LLM_MODELS_ROOT/Wan2.2-TI2V-5B-Diffusers`.
-Use the auxiliary-component revision in the [streaming example](../../../../../../../examples/visual_gen/README.md#longlive-20-text-to-video-sessions).
+Use the revision in `WAN_COMPONENTS_REVISION`. [Checkpoint configuration](../../../../../../../tensorrt_llm/_torch/visual_gen/modeling_v2/models/longlive/checkpoint.py)

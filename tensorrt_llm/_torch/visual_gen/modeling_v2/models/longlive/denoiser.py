@@ -11,7 +11,7 @@ from torch.nn import functional as F
 LATENT_CHANNELS = 48
 LATENT_CHUNK_FRAMES = 8
 PATCH_SIZE = (1, 2, 2)
-# The 32-frame window includes the current block, and retains the first block.
+# Attend to the first block, two later history blocks, and the current block.
 HISTORY_BLOCKS = 3
 
 KV = tuple[torch.Tensor, torch.Tensor]
@@ -19,6 +19,8 @@ KV = tuple[torch.Tensor, torch.Tensor]
 
 @dataclass
 class LayerCache:
+    """Store text keys and values and the committed latent chunks for one layer."""
+
     text: KV
     history: list[KV] = field(default_factory=list)
 
@@ -107,7 +109,7 @@ class _Attention(nn.Module):
 
     def attend(self, query: torch.Tensor, kv: KV) -> torch.Tensor:
         key, value = kv
-        # All tokens in the current chunk attend to each other and to committed history.
+        # Every query attends to all supplied keys.
         x = F.scaled_dot_product_attention(
             query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
         )
@@ -174,6 +176,7 @@ class LongLiveDenoiser(nn.Module):
         freq_dim: int = 256,
         channels: int = LATENT_CHANNELS,
     ) -> None:
+        """Set the DiT width, attention heads, layer count, and input dimensions."""
         super().__init__()
         self.freq_dim = freq_dim
         self.head_dim = dim // heads
@@ -190,10 +193,12 @@ class LongLiveDenoiser(nn.Module):
         self.head = _OutputHead(dim, channels)
 
     def new_cache(self, prompt: torch.Tensor) -> list[LayerCache]:
+        """Project the prompt embeddings into text keys and values for each layer."""
         context = self.text_embedding(prompt)
         return [LayerCache(block.cross_attn.project_kv(context)) for block in self.blocks]
 
     def rotary(self, latent: torch.Tensor, frame_offset: int) -> torch.Tensor:
+        """Build the rotary grid for a latent chunk at the given latent frame offset."""
         return _rotary_grid(
             latent.size(2),
             latent.size(3) // 2,
@@ -212,6 +217,10 @@ class LongLiveDenoiser(nn.Module):
         *,
         commit: bool = False,
     ) -> torch.Tensor | None:
+        """Predict flow for the latent chunk at the specified timestep.
+
+        When commit is true, append the chunk's keys and values to each cache and return None.
+        """
         x = self.patch_embedding(latent)
         batch, _, frames, height, width = x.shape
         x = x.flatten(2).transpose(1, 2).contiguous()

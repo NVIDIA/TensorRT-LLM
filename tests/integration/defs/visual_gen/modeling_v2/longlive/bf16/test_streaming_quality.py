@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import lpips
 import numpy as np
@@ -15,8 +18,13 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
 )
 from test_common.llm_data import get_checkpoint
 
+if TYPE_CHECKING:
+    from defs.local_venv import PythonVenvRunnerImpl
 
-def test_longlive2_example_streams_two_chunks(llm_root, llm_venv, tmp_path: Path) -> None:
+
+def test_longlive2_example_streams_two_chunks(
+    llm_root: str, llm_venv: PythonVenvRunnerImpl, tmp_path: Path
+) -> None:
     checkpoint = Path(get_checkpoint("LongLive-2.0-5B"))
     components = Path(get_checkpoint("Wan2.2-TI2V-5B-Diffusers"))
     metadata = json.loads(

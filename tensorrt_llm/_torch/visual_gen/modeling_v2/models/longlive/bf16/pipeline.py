@@ -39,6 +39,9 @@ CHUNK_FRAMES = LATENT_CHUNK_FRAMES * TEMPORAL_SCALE
 # Match the default 128 latent frames in the upstream inference configuration.
 MAX_FRAMES = 128 * TEMPORAL_SCALE - (TEMPORAL_SCALE - 1)
 PROMPT_TOKENS = 512
+DEFAULT_HEIGHT = 704
+DEFAULT_WIDTH = 1280
+MAX_PIXELS = DEFAULT_HEIGHT * DEFAULT_WIDTH
 
 
 class _InvalidLongLiveRequest(ValueError):
@@ -79,25 +82,43 @@ class LongLive2Pipeline(BasePipeline):
     """Generate one causal Wan2.2 chunk per VisualGen session advance."""
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
-        if (
-            pipeline_config.mapping.world_size != 1
-            or pipeline_config.parallel.n_workers != 1
-            or pipeline_config.parallel.parallel_vae_size != 1
-            or pipeline_config.quant_config.quant_algo is not None
-            or (
-                pipeline_config.vae_conv_quant_config is not None
-                and pipeline_config.vae_conv_quant_config.quant_algo is not None
+        """Create the BF16 pipeline for the resolved VisualGen configuration."""
+        parallel = pipeline_config.parallel
+        attention = pipeline_config.attention
+        vae_quant = pipeline_config.vae_conv_quant_config
+        checks = (
+            (
+                "parallel_config",
+                pipeline_config.mapping.world_size != 1
+                or parallel.n_workers != 1
+                or parallel.parallel_vae_size != 1,
+            ),
+            ("quant_config.quant_algo", pipeline_config.quant_config.quant_algo is not None),
+            (
+                "vae_conv_quant_config.quant_algo",
+                vae_quant is not None and vae_quant.quant_algo is not None,
+            ),
+            ("attention_config.backend", attention.backend != "VANILLA"),
+            (
+                "attention_config.sparse_attention_config",
+                attention.sparse_attention_config is not None,
+            ),
+            (
+                "attention_config.quant_attention_config",
+                attention.quant_attention_config is not None,
+            ),
+            ("cpu_offload_config.enable", pipeline_config.cpu_offload_config.enable),
+            ("cache_config", pipeline_config.cache is not None),
+            ("runtime_lora_config", pipeline_config.runtime_lora is not None),
+            ("cuda_graph_config.enable", pipeline_config.cuda_graph.enable),
+            ("torch_compile_config.enable", pipeline_config.torch_compile.enable),
+        )
+        unsupported = ", ".join(name for name, enabled in checks if enabled)
+        if unsupported:
+            raise ValueError(
+                "LongLive 2.0 requires one GPU, eager BF16, and dense attention. "
+                f"Unsupported settings: {unsupported}."
             )
-            or pipeline_config.attention.backend != "VANILLA"
-            or pipeline_config.attention.sparse_attention_config is not None
-            or pipeline_config.attention.quant_attention_config is not None
-            or pipeline_config.cpu_offload_config.enable
-            or pipeline_config.cache is not None
-            or pipeline_config.runtime_lora is not None
-            or pipeline_config.cuda_graph.enable
-            or pipeline_config.torch_compile.enable
-        ):
-            raise ValueError("LongLive 2.0 requires one GPU, eager BF16, and dense attention.")
         super().__init__(pipeline_config)
 
     def _init_transformer(self) -> None:
@@ -182,8 +203,8 @@ class LongLive2Pipeline(BasePipeline):
     @property
     def default_generation_params(self) -> dict:
         return dict(
-            height=704,
-            width=1280,
+            height=DEFAULT_HEIGHT,
+            width=DEFAULT_WIDTH,
             num_frames=61,
             num_inference_steps=4,
             guidance_scale=1.0,
@@ -206,8 +227,10 @@ class LongLive2Pipeline(BasePipeline):
             self.validate_resolution(params.height, params.width, params.num_frames)
         except ValueError as exc:
             raise _InvalidLongLiveRequest(str(exc)) from exc
-        if params.height * params.width > 704 * 1280:
-            raise _InvalidLongLiveRequest("LongLive 2.0 supports up to 901120 pixels per frame.")
+        if params.height * params.width > MAX_PIXELS:
+            raise _InvalidLongLiveRequest(
+                f"LongLive 2.0 supports up to {MAX_PIXELS} pixels per frame."
+            )
         if params.num_frames > MAX_FRAMES:
             raise _InvalidLongLiveRequest(
                 f"LongLive 2.0 supports at most {MAX_FRAMES} video frames."
@@ -329,6 +352,7 @@ class LongLive2Pipeline(BasePipeline):
             first=start == 0,
         )
         pixels = pixels[:, :, : state.requested_frames - state.frames_sent]
+        # Match the reference conversion, which truncates pixels to uint8.
         video = (
             pixels.permute(0, 2, 3, 4, 1).float().add_(1).mul_(127.5).clamp_(0, 255).to(torch.uint8)
         )

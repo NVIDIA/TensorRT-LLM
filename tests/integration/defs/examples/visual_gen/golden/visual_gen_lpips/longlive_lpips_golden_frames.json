@@ -24,6 +24,6 @@
   "seed": 0,
   "frame_rate": 24,
   "lpips_net": "alex",
-  "lpips_threshold": 0.1,
-  "max_frame_lpips_threshold": 0.2
+  "lpips_threshold": 0.025,
+  "max_frame_lpips_threshold": 0.05
 }

@@ -7,7 +7,7 @@ import torch
 
 
 class LongLiveScheduler:
-    """Run the release's four-step flow UniPC schedule with its CPU coefficients."""
+    """Run the release's four-step flow UniPC schedule with upstream BF16 rounding."""
 
     def __init__(self) -> None:
         training_sigma = np.float32(0.999).item()
@@ -57,6 +57,7 @@ class LongLiveScheduler:
         return sample_weight * last_sample - clean_weight * last_clean - clean_weight * correction
 
     def step(self, flow: torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
+        """Update the sample from predicted flow at the next of four timesteps."""
         index = self._step_index
         # Preserve the upstream BF16 rounding with CPU scalar operands.
         clean = sample - self._sigmas[index] * flow

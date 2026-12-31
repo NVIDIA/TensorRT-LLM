@@ -28,23 +28,26 @@ def is_longlive2_checkpoint(directory: Path) -> bool:
 
 
 def load_denoiser_weights(directory: str) -> dict[str, torch.Tensor]:
+    """Load the merged generator weights from the checkpoint directory."""
     checkpoint = torch.load(
         Path(directory) / CHECKPOINT_FILE, map_location="cpu", weights_only=True, mmap=True
     )
-    generator = checkpoint.get("generator") if isinstance(checkpoint, dict) else None
-    if (
-        not isinstance(checkpoint, dict)
-        or checkpoint.get("checkpoint_format") != "longlive_generator_merged_lora"
-        or checkpoint.get("model_name") != "Wan2.2-TI2V-5B"
-        or checkpoint.get("dtype") != "bfloat16"
-        or not isinstance(generator, dict)
-        or not generator
-        or any(
-            not isinstance(name, str)
-            or not name.startswith("model.")
-            or not isinstance(weight, torch.Tensor)
-            for name, weight in generator.items()
-        )
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"{CHECKPOINT_FILE} must contain a checkpoint dictionary.")
+    for field, expected in (
+        ("checkpoint_format", "longlive_generator_merged_lora"),
+        ("model_name", "Wan2.2-TI2V-5B"),
+        ("dtype", "bfloat16"),
     ):
-        raise ValueError("Expected the merged LongLive 2.0 5B BF16 generator checkpoint.")
+        value = checkpoint.get(field)
+        if not isinstance(value, str) or value != expected:
+            raise ValueError(f"{CHECKPOINT_FILE} requires {field}={expected!r}.")
+    generator = checkpoint.get("generator")
+    if not isinstance(generator, dict) or not generator:
+        raise ValueError(f"{CHECKPOINT_FILE} requires a non-empty generator dictionary.")
+    for name, weight in generator.items():
+        if not isinstance(name, str) or not name.startswith("model."):
+            raise ValueError(f"{CHECKPOINT_FILE} generator keys must start with 'model.'.")
+        if not isinstance(weight, torch.Tensor):
+            raise ValueError(f"{CHECKPOINT_FILE} generator entry {name!r} must be a tensor.")
     return {name.removeprefix("model."): weight for name, weight in generator.items()}

@@ -29,7 +29,7 @@ pytestmark = pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("local_vae", "enable"), [(False, None), (True, None), (False, False), (False, True)]
 )
-def test_native_checkpoint_routing(tmp_path, local_vae, enable):
+def test_native_checkpoint_routing(tmp_path: Path, local_vae: bool, enable: bool | None) -> None:
     if local_vae:
         (tmp_path / "vae").mkdir()
         (tmp_path / "vae" / "config.json").write_text("{}")
@@ -51,7 +51,7 @@ def test_native_checkpoint_routing(tmp_path, local_vae, enable):
     assert CHECKPOINT_FILE in PIPELINE_REGISTRY[PIPELINE_NAME].download_patterns
 
 
-def test_safetensors_metadata_takes_precedence_over_longlive(tmp_path):
+def test_safetensors_metadata_takes_precedence_over_longlive(tmp_path: Path) -> None:
     with ZipFile(tmp_path / CHECKPOINT_FILE, mode="w") as archive:
         archive.writestr("longlive2_merged_generator/data.pkl", b"")
     metadata = {"transformer": {"num_layers": 4}, "vae": {}}
@@ -87,8 +87,10 @@ def test_unrecognized_safetensors_keeps_longlive_defaults(tmp_path: Path, metada
 
 
 @pytest.mark.parametrize("revision", [None, "explicit-revision"])
-def test_hub_checkpoint_revision(tmp_path, monkeypatch, revision):
-    def download(model, *, allow_patterns, revision):
+def test_hub_checkpoint_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision: str | None
+) -> None:
+    def download(model: str, *, allow_patterns: list[str], revision: str) -> Path:
         assert model == HF_ID
         assert allow_patterns == [CHECKPOINT_FILE]
         assert revision == expected_revision
@@ -103,7 +105,7 @@ def test_hub_checkpoint_revision(tmp_path, monkeypatch, revision):
 
 
 @pytest.fixture
-def native_checkpoint():
+def native_checkpoint() -> dict[str, object]:
     return {
         "generator": {"model.weight": torch.ones(1)},
         "checkpoint_format": "longlive_generator_merged_lora",
@@ -118,15 +120,18 @@ def native_checkpoint():
         ("model_name", "different-model"),
         ("checkpoint_format", "unmerged"),
         ("dtype", "float16"),
+        ("dtype", torch.ones(2)),
         ("generator", {}),
         ("generator", {"model.weight": 1}),
         ("generator", {"weight": torch.ones(1)}),
         ("generator", {1: torch.ones(1)}),
     ],
 )
-def test_checkpoint_rejects_invalid_fields(tmp_path, native_checkpoint, field, value):
+def test_checkpoint_rejects_invalid_fields(
+    tmp_path: Path, native_checkpoint: dict, field: str, value: object
+) -> None:
     torch.save({**native_checkpoint, field: value}, tmp_path / CHECKPOINT_FILE)
-    with pytest.raises(ValueError, match="merged LongLive 2.0"):
+    with pytest.raises(ValueError, match=field):
         load_denoiser_weights(str(tmp_path))
 
 
