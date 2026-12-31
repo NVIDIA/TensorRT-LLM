@@ -17,7 +17,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -3688,7 +3688,9 @@ async def test_cancel_before_media_admission(
     budgets = []
 
     async def fetch(loader: media_io.ImageMediaIO, url: str) -> bytearray:
-        budgets.append(loader._decoded_memory_reserver.__self__)
+        reserver = loader._decoded_memory_reserver
+        assert isinstance(reserver, MethodType)
+        budgets.append(reserver.__self__)
         if not waiting:
             reached.set()
             await asyncio.Event().wait()
