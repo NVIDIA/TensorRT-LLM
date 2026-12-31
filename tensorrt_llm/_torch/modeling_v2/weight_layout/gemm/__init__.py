@@ -22,6 +22,7 @@ from .layouts import (
     build_fp8_per_tensor_col_major_weight_layout,
     build_mxfp8_gemm_weight_layout,
     build_nvfp4_gemm_weight_layout,
+    build_unscaled_col_major_gemm_weight_layout,
     build_w4a16_weight_only_gemm_weight_layout,
 )
 from .spec import GemmAlignments, GemmWeightLayout, GemmWeights
@@ -37,5 +38,6 @@ __all__ = [
     "build_fp8_per_tensor_col_major_weight_layout",
     "build_mxfp8_gemm_weight_layout",
     "build_nvfp4_gemm_weight_layout",
+    "build_unscaled_col_major_gemm_weight_layout",
     "build_w4a16_weight_only_gemm_weight_layout",
 ]

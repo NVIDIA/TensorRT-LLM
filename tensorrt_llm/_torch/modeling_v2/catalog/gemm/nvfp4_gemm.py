@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_nvfp4_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper
 
@@ -84,19 +92,38 @@ class Nvfp4Gemm(OpWrapper):
     day -- that is deliberate, since a target gets the same choice.
     """
 
+    @staticmethod
+    def weight_layout(*, bias_dtype: Optional[torch.dtype] = None) -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (row-major NVFP4 ``[N, K/2]`` + 128x4 scales + optional bias)."""
+        return build_nvfp4_gemm_weight_layout(
+            is_swiglu=False, bias_dtype=bias_dtype, n_align=1, k_align=_VEC, ptr_align=1
+        )
+
     def __call__(
         self,
         act_fp4: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         act_sf: torch.Tensor,
-        weight_scale: torch.Tensor,
-        alpha: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
         output_dtype: torch.dtype,
         output_buffer_kind: int = 0,
         allowed_backends: str = "cutlass,cublaslt,cuda_core",
         group: list[int] | None = None,
         bias: torch.Tensor | None = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if alpha is None:
+                alpha = weights.alpha
+            if bias is None:
+                bias = weights.bias
+        assert weight is not None and weight_scale is not None and alpha is not None, (
+            "weight, weight_scale, and alpha (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.nvfp4_gemm(
             act_fp4,
             weight,
@@ -113,15 +140,17 @@ class Nvfp4Gemm(OpWrapper):
     def reference(
         self,
         act_fp4: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         act_sf: torch.Tensor,
-        weight_scale: torch.Tensor,
-        alpha: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
         output_dtype: torch.dtype,
         output_buffer_kind: int = 0,
         allowed_backends: str = "",
         group: list[int] | None = None,
         bias: torch.Tensor | None = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Dequantize both operands, then one fp32 product.
 
@@ -129,6 +158,15 @@ class Nvfp4Gemm(OpWrapper):
         reference covers the unpacking and the scale layout too -- a swizzle the
         kernel and this disagreed about would otherwise never show up.
         """
+        del output_buffer_kind, allowed_backends, group
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if alpha is None:
+                alpha = weights.alpha
+            if bias is None:
+                bias = weights.bias
+        assert weight is not None and weight_scale is not None and alpha is not None
         a = self._dequantize(act_fp4, act_sf)
         b = self._dequantize(weight, weight_scale)
         out = alpha.float().reshape(()) * (a @ b.T)
@@ -159,19 +197,29 @@ class Nvfp4Gemm(OpWrapper):
     def is_valid(
         self,
         act_fp4: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         act_sf: torch.Tensor,
-        weight_scale: torch.Tensor,
-        alpha: torch.Tensor,
-        output_dtype: torch.dtype = torch.bfloat16,
-        *unused_args: object,
-        **unused_kwargs: object,
+        weight_scale: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
+        output_dtype: torch.dtype,
+        output_buffer_kind: int = 0,
+        allowed_backends: str = "cutlass,cublaslt,cuda_core",
+        group: list[int] | None = None,
+        bias: torch.Tensor | None = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
-        # Every guard is pure metadata, and every guarded violation was observed
-        # to be read wrongly *without raising* by at least one backend the
-        # default `allowed_backends` string can select: cutlass checks
-        # contiguity and raises, cublaslt does not, and none of the three
-        # rejects an oversized `alpha`.
+        del output_dtype, output_buffer_kind, allowed_backends, group
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if alpha is None:
+                alpha = weights.alpha
+            if bias is None:
+                bias = weights.bias
+        assert weight is not None and weight_scale is not None and alpha is not None, (
+            "weight, weight_scale, and alpha (or GemmWeights bundle) are required"
+        )
         assert act_fp4.is_contiguous() and weight.is_contiguous(), (
             "act_fp4 [M, K/2] and weight [N, K/2] must be contiguous; the cublaslt "
             "backend ignores strides and returns wrong results"
@@ -184,12 +232,6 @@ class Nvfp4Gemm(OpWrapper):
             "alpha must hold exactly one element; extra elements are silently "
             "ignored (this build has no per-token alpha)"
         )
-        # Contiguity says nothing about length, and a short scale buffer is read
-        # past its end rather than rejected: the kernel indexes the *padded*
-        # rectangle. Both operands are checked because M and N pad
-        # independently. Only for 2-D operands and only for under-length --
-        # wrong rank, zero rows and K disagreement the op rejects itself and
-        # loudly, and preempting that would swap its error for a worse one.
         if act_fp4.dim() == 2 and weight.dim() == 2:
             k = act_fp4.shape[1] * 2  # two 4-bit values per byte
             floor_act = _swizzled_scale_numel(act_fp4.shape[0], k)
@@ -203,6 +245,18 @@ class Nvfp4Gemm(OpWrapper):
                 f"weight_scale must hold at least pad_up(N,128) * pad_up(K/16,4) = "
                 f"{floor_weight} bytes for N={weight.shape[0]}, K={k}; got "
                 f"{weight_scale.numel()} -- the kernel would read past its end"
+            )
+            expected_layout = Nvfp4Gemm.weight_layout(
+                bias_dtype=bias.dtype if bias is not None else None
+            )
+            assert_gemm_weights_match_layout(
+                expected_layout,
+                weight=weight,
+                weight_scale=weight_scale,
+                bias=bias,
+                hidden_size=k,
+                weights=weights,
+                allow_oversized_scale=True,
             )
 
 

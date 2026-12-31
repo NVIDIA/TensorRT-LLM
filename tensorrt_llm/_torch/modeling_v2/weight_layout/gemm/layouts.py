@@ -32,6 +32,7 @@ __all__ = [
     "build_fp8_per_tensor_col_major_weight_layout",
     "build_mxfp8_gemm_weight_layout",
     "build_nvfp4_gemm_weight_layout",
+    "build_unscaled_col_major_gemm_weight_layout",
     "build_w4a16_weight_only_gemm_weight_layout",
 ]
 
@@ -68,6 +69,28 @@ def build_bf16_gemm_weight_layout(
         weight_order="row_major",
         alignments=GemmAlignments(n=n_align, k=k_align),
         weight=wt.WeightTransform(dtype, (ROW_MAJOR_2D,), dtype),
+        scale_kind="none",
+        weight_ptr_align=ptr_align,
+        scale_ptr_align=ptr_align,
+    )
+
+
+def build_unscaled_col_major_gemm_weight_layout(
+    *,
+    dtype: torch.dtype = _BF16,
+    bias_dtype: torch.dtype | None = None,
+    n_align: int = 1,
+    k_align: int = 1,
+    ptr_align: int = 1,
+) -> GemmWeightLayout:
+    """Layout for unscaled cuBLASLt column-major ``mat_b [K, N]`` (``weight.t()``) + optional bias."""
+    weight = wt.WeightTransform(dtype, (ROW_MAJOR_2D, wt.StridedView("transpose_2d")), dtype)
+    bias = wt.WeightTransform(bias_dtype, (), bias_dtype) if bias_dtype is not None else None
+    return GemmWeightLayout(
+        weight_order="col_major",
+        alignments=GemmAlignments(n=n_align, k=k_align),
+        weight=weight,
+        bias=bias,
         scale_kind="none",
         weight_ptr_align=ptr_align,
         scale_ptr_align=ptr_align,
@@ -267,6 +290,7 @@ def assert_gemm_weights_match_layout(
     hidden_size: int | None = None,
     out_features: int | None = None,
     weights: GemmWeights | None = None,
+    allow_oversized_scale: bool = False,
 ) -> None:
     """Verify loose GEMM weight tensors or a ``GemmWeights`` bundle against ``layout``."""
     assert isinstance(layout, GemmWeightLayout), (
@@ -400,7 +424,12 @@ def assert_gemm_weights_match_layout(
             assert _dtype_compatible(weight_scale.dtype, probe_s.dtype), (
                 f"weight_scale dtype {weight_scale.dtype} does not match expected {probe_s.dtype}"
             )
-            assert weight_scale.is_contiguous() and weight_scale.numel() == probe_s.numel(), (
+            size_ok = (
+                weight_scale.numel() >= probe_s.numel()
+                if allow_oversized_scale
+                else weight_scale.numel() == probe_s.numel()
+            )
+            assert weight_scale.is_contiguous() and size_ok, (
                 f"weight_scale must be contiguous 128x4 swizzled of size {probe_s.numel()}, "
                 f"got shape {tuple(weight_scale.shape)} (numel={weight_scale.numel()})"
             )

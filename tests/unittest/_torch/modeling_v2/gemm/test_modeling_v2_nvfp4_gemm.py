@@ -3,15 +3,18 @@
 """GPU test for the nvfp4_gemm catalog entry."""
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import Nvfp4Gemm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm as op
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (  # noqa: E501
     fp4_quantize,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 
 __extra_import_path__ = [".."]
 from _cells import certified_cells  # noqa: E402 — needs the path declared above
@@ -123,3 +126,23 @@ def test_guard_refuses_a_short_scale_buffer() -> None:
     with pytest.raises(AssertionError, match="act_sf must hold at least"):
         with validating(op):
             op(act, weight, act_sf[:-4], weight_sf, alpha, torch.bfloat16)
+
+
+def test_weight_bundle_and_layout_mismatch_guard() -> None:
+    act, weight, act_sf, weight_sf, alpha = _ok()
+    layout = Nvfp4Gemm.weight_layout()
+    bundle = GemmWeights(
+        weight=weight,
+        weight_scale=weight_sf,
+        alpha=alpha,
+        hidden_size=512,
+        out_features=256,
+        layout=layout,
+    )
+    with validating(op):
+        out = op(act, None, act_sf, None, None, torch.bfloat16, weights=bundle)
+    _compare(out, op.reference(act, None, act_sf, None, None, torch.bfloat16, weights=bundle))
+    bad_bundle = replace(bundle, layout=replace(layout, weight_order="up_gate"))
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(act, None, act_sf, None, None, torch.bfloat16, weights=bad_bundle)

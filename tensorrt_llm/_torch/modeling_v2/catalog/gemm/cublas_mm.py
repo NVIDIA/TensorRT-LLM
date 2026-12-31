@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_unscaled_col_major_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -150,27 +158,53 @@ class CublasMm(OpWrapper):
     carried through fp32.
     """
 
+    @staticmethod
+    def weight_layout(
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        bias_dtype: Optional[torch.dtype] = None,
+    ) -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (column-major ``mat_b [K, N]`` + optional bias)."""
+        return build_unscaled_col_major_gemm_weight_layout(
+            dtype=dtype, bias_dtype=bias_dtype, n_align=1, k_align=1, ptr_align=1
+        )
+
     def __call__(
         self,
         mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
+        mat_b: Optional[torch.Tensor] = None,
         bias: torch.Tensor | None = None,
         out_dtype: torch.dtype | None = None,
         output_buffer_kind: int = 0,
         group: list[int] | None = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            mat_b = weights.weight
+            if bias is None:
+                bias = weights.bias
+        assert mat_b is not None, "mat_b (or GemmWeights bundle) is required"
         return torch.ops.trtllm.cublas_mm(mat_a, mat_b, bias, out_dtype, output_buffer_kind, group)
 
     def reference(
         self,
         mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
+        mat_b: Optional[torch.Tensor] = None,
         bias: torch.Tensor | None = None,
         out_dtype: torch.dtype | None = None,
         output_buffer_kind: int = 0,
         group: list[int] | None = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """fp32-accumulated, TF32 off -- see `true_fp32_matmul`."""
+        del output_buffer_kind, group
+        if weights is not None:
+            mat_b = weights.weight
+            if bias is None:
+                bias = weights.bias
+        assert mat_b is not None
         with true_fp32_matmul():
             ref = mat_a.float() @ mat_b.float()
         if bias is not None:
@@ -180,20 +214,28 @@ class CublasMm(OpWrapper):
     def is_valid(
         self,
         mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
+        mat_b: Optional[torch.Tensor] = None,
         bias: torch.Tensor | None = None,
         out_dtype: torch.dtype | None = None,
         output_buffer_kind: int = 0,
         group: list[int] | None = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
+        del output_buffer_kind, group
+        if weights is not None:
+            mat_b = weights.weight
+            if bias is None:
+                bias = weights.bias
         # The kernel reads mat_a as dense row-major and mat_b as dense
         # column-major; other layouts produce silently wrong results.
         assert mat_a.is_contiguous(), "mat_a must be dense row-major [M, K]"
+        assert mat_b is not None, "mat_b (or GemmWeights bundle) is required"
         assert mat_b.stride(0) == 1 and mat_b.stride(1) == mat_b.shape[0], (
             "mat_b must be dense column-major [K, N] (e.g. weight.t())"
         )
+        out_dt = out_dtype if out_dtype is not None else mat_a.dtype
         if bias is not None:
-            out_dt = out_dtype if out_dtype is not None else mat_a.dtype
             # A bias in the wrong dtype or shape is accepted by the op and
             # produces silently wrong results; with fp32 inputs the bias is
             # accepted but silently ignored.
@@ -202,6 +244,18 @@ class CublasMm(OpWrapper):
             assert bias.shape == (mat_b.shape[1],) and bias.is_contiguous(), (
                 "bias must be a contiguous [N] tensor"
             )
+        expected_layout = CublasMm.weight_layout(
+            dtype=mat_a.dtype,
+            bias_dtype=out_dt if bias is not None else None,
+        )
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=mat_b,
+            bias=bias,
+            hidden_size=mat_a.shape[1],
+            out_features=mat_b.shape[1],
+            weights=weights,
+        )
 
 
 cublas_mm = CublasMm()

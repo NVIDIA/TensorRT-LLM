@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bf16_lowm_linear import Bf16LowmLinear
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import CublasMm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_scaled_mm import CublasScaledMm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cute_dsl_bf16_gemm_blackwell import (
     CuteDslBf16GemmBlackwell,
@@ -47,6 +48,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.mxfp8_mxfp8_gemm_autotuned imp
     Mxfp8Mxfp8GemmAutotuned,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.mxfp8_swapab_gemm import Mxfp8SwapabGemm
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import Nvfp4Gemm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.w4a16_weight_only_quant_gemm import (
     W4a16WeightOnlyQuantGemm,
 )
@@ -57,6 +59,10 @@ pytestmark = pytest.mark.cpu_only
 
 def test_gemm_op_weight_layouts_and_fingerprints() -> None:
     layouts: list[tuple[str, GemmWeightLayout]] = [
+        ("cublas_mm", CublasMm.weight_layout()),
+        ("cublas_mm_fp32_bias", CublasMm.weight_layout(bias_dtype=torch.float32)),
+        ("nvfp4_gemm", Nvfp4Gemm.weight_layout()),
+        ("nvfp4_gemm_bias", Nvfp4Gemm.weight_layout(bias_dtype=torch.bfloat16)),
         ("bf16_lowm_linear", Bf16LowmLinear.weight_layout()),
         ("cute_dsl_bf16_gemm_blackwell", CuteDslBf16GemmBlackwell.weight_layout()),
         ("cublas_scaled_mm", CublasScaledMm.weight_layout()),

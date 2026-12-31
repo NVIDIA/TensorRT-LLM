@@ -7,13 +7,39 @@ call."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
 
 from .._op import Arch, Cell, OpWrapper
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class TrtllmGenMxfp4MoEWeights:
+    """Typed weight bundle for TRTLLM-Gen MXFP4 x MXFP8 MoE experts (``trtllm_gen_mxfp4``)."""
+
+    fc1_weight: torch.Tensor
+    fc1_weight_scale: torch.Tensor
+    fc2_weight: torch.Tensor
+    fc2_weight_scale: torch.Tensor
+    hidden_size: int
+    intermediate_size_per_partition: int
+    fc1_bias: torch.Tensor | None = None
+    fc2_bias: torch.Tensor | None = None
+    fc1_alpha: torch.Tensor | None = None
+    fc1_beta: torch.Tensor | None = None
+    fc1_clamp_limit: torch.Tensor | None = None
+    layout: MoEWeightLayout | None = None
+    local_num_experts: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "local_num_experts", int(self.fc1_weight.shape[0]))
+
 
 #: routing_method_type values for which the kernel never reads routing_bias:
 #: 0 Default, 1 Renormalize, 4 RenormalizeNaive, 6 SigmoidRenorm. Observed on
@@ -245,20 +271,37 @@ class Mxe4m3Mxe2m1BlockScaleMoeRunner(OpWrapper):
     once through the trtllm preprocessing ops -- and compares them first.
     """
 
+    @staticmethod
+    def weight_layout(
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        with_bias: bool = True,
+        num_local_experts: int = 1,
+    ) -> MoEWeightLayout:
+        """Expected ``MoEWeightLayout`` (``trtllm_gen_mxfp4`` row-shuffled MXFP4 + 128x4 UE8M0 scales)."""
+        return build_moe_weight_layout(
+            "trtllm_gen_mxfp4",
+            hidden_size=hidden_size,
+            inter_part=intermediate_size,
+            with_bias=with_bias,
+            num_experts=num_local_experts,
+        )
+
     def __call__(
         self,
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
+        gemm1_weights: Optional[torch.Tensor],
+        gemm1_weights_scale: Optional[torch.Tensor],
         gemm1_bias: Optional[torch.Tensor],
         gemm1_alpha: Optional[torch.Tensor],
         gemm1_beta: Optional[torch.Tensor],
         gemm1_clamp_limit: Optional[torch.Tensor],
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
+        gemm2_weights: Optional[torch.Tensor],
+        gemm2_weights_scale: Optional[torch.Tensor],
         gemm2_bias: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
@@ -277,9 +320,32 @@ class Mxe4m3Mxe2m1BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[TrtllmGenMxfp4MoEWeights] = None,
     ) -> torch.Tensor:
         """Run the layer. Returns a fresh `[num_tokens, valid_hidden_size]`
         bf16 tensor, or an empty `[0]` tensor when `output` was given."""
+        if weights is not None:
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            if gemm1_bias is None:
+                gemm1_bias = weights.fc1_bias
+            if gemm1_alpha is None:
+                gemm1_alpha = weights.fc1_alpha
+            if gemm1_beta is None:
+                gemm1_beta = weights.fc1_beta
+            if gemm1_clamp_limit is None:
+                gemm1_clamp_limit = weights.fc1_clamp_limit
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+            if gemm2_bias is None:
+                gemm2_bias = weights.fc2_bias
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+        ), "MXFP4 MoE weight tensors/scales (or TrtllmGenMxfp4MoEWeights bundle) are required"
         return torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner(
             routing_logits,
             routing_bias,
@@ -394,14 +460,14 @@ class Mxe4m3Mxe2m1BlockScaleMoeRunner(OpWrapper):
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
+        gemm1_weights: Optional[torch.Tensor],
+        gemm1_weights_scale: Optional[torch.Tensor],
         gemm1_bias: Optional[torch.Tensor],
         gemm1_alpha: Optional[torch.Tensor],
         gemm1_beta: Optional[torch.Tensor],
         gemm1_clamp_limit: Optional[torch.Tensor],
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
+        gemm2_weights: Optional[torch.Tensor],
+        gemm2_weights_scale: Optional[torch.Tensor],
         gemm2_bias: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
@@ -420,19 +486,43 @@ class Mxe4m3Mxe2m1BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[TrtllmGenMxfp4MoEWeights] = None,
     ) -> None:
-        """The two ways this op takes an input and answers it wrongly.
-
-        Everything else a caller can get wrong here the op rejects loudly -- a
-        mismatched `intermediate_size`, a `top_k` outside its range, a weight
-        shape that disagrees with the declared valid widths. Restating those
-        would only swap their errors for worse ones.
-        """
-        # Pure-metadata guard: the kernel takes raw data pointers and assumes a
-        # dense row-major layout for every tensor. A strided view is accepted
-        # without complaint and silently reads the wrong elements (observed on
-        # this machine for every tensor argument listed here, hidden_states_scale
-        # included).
+        del (
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            valid_hidden_size,
+            valid_intermediate_size,
+            routed_scaling_factor,
+            local_expert_offset,
+            tune_max_num_tokens,
+            use_dp,
+        )
+        if weights is not None:
+            assert isinstance(weights, TrtllmGenMxfp4MoEWeights)
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            if gemm1_bias is None:
+                gemm1_bias = weights.fc1_bias
+            if gemm1_alpha is None:
+                gemm1_alpha = weights.fc1_alpha
+            if gemm1_beta is None:
+                gemm1_beta = weights.fc1_beta
+            if gemm1_clamp_limit is None:
+                gemm1_clamp_limit = weights.fc1_clamp_limit
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+            if gemm2_bias is None:
+                gemm2_bias = weights.fc2_bias
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+        ), "MXFP4 MoE weight tensors/scales (or TrtllmGenMxfp4MoEWeights bundle) are required"
         for name, tensor in (
             ("routing_logits", routing_logits),
             ("routing_bias", routing_bias),
@@ -456,6 +546,69 @@ class Mxe4m3Mxe2m1BlockScaleMoeRunner(OpWrapper):
                     f"{name} must be contiguous; a strided view is read as if dense "
                     "and silently produces wrong results"
                 )
+        if weights is not None:
+            e = weights.local_num_experts
+            assert e == local_num_experts
+            h1_pad = weights.fc1_weight.shape[-1] * 2
+            h2_pad = weights.fc2_weight.shape[1]
+            i_pad = intermediate_size
+            with_bias = weights.fc1_bias is not None or weights.fc2_bias is not None
+            expected_layout = Mxe4m3Mxe2m1BlockScaleMoeRunner.weight_layout(
+                weights.hidden_size,
+                weights.intermediate_size_per_partition,
+                with_bias=with_bias,
+                num_local_experts=e,
+            )
+            if weights.layout is not None:
+                assert isinstance(weights.layout, MoEWeightLayout)
+                if weights.layout.fingerprint() != expected_layout.fingerprint():
+                    raise AssertionError(
+                        "TRTLLM-Gen MXFP4 MoE weight layout mismatch:\n"
+                        f"{weights.layout.diff_summary(expected_layout)}"
+                    )
+            for name, actual, tf, logical_shape in (
+                (
+                    "fc1_weight",
+                    weights.fc1_weight,
+                    expected_layout.fc1_weight,
+                    (e, 2 * i_pad, h1_pad // 2),
+                ),
+                (
+                    "fc1_weight_scale",
+                    weights.fc1_weight_scale,
+                    expected_layout.fc1_scale,
+                    (e, 2 * i_pad, h1_pad // SF_VEC_SIZE),
+                ),
+                (
+                    "fc2_weight",
+                    weights.fc2_weight,
+                    expected_layout.fc2_weight,
+                    (e, h2_pad, i_pad // 2),
+                ),
+                (
+                    "fc2_weight_scale",
+                    weights.fc2_weight_scale,
+                    expected_layout.fc2_scale,
+                    (e, h2_pad, i_pad // SF_VEC_SIZE),
+                ),
+            ):
+                probe = tf.apply(torch.empty(logical_shape, dtype=tf.input_dtype, device="meta"))
+                assert actual.dtype == probe.dtype and tuple(actual.shape) == tuple(probe.shape), (
+                    f"{name} must be {probe.dtype} {tuple(probe.shape)}, "
+                    f"got {actual.dtype} {tuple(actual.shape)}"
+                )
+            for name, bias_t, tf, rows in (
+                ("fc1_bias", weights.fc1_bias, expected_layout.fc1_bias, 2 * i_pad),
+                ("fc2_bias", weights.fc2_bias, expected_layout.fc2_bias, h2_pad),
+            ):
+                assert (bias_t is not None) == (tf is not None), (
+                    f"{name} presence ({bias_t is not None}) disagrees with layout ({tf is not None})"
+                )
+                if bias_t is not None and tf is not None:
+                    assert bias_t.dtype == tf.output_dtype and tuple(bias_t.shape) == (e, rows), (
+                        f"{name} must be {tf.output_dtype} ({e}, {rows}), "
+                        f"got {bias_t.dtype} {tuple(bias_t.shape)}"
+                    )
         # SiTU divides by its soft caps: a missing or non-positive cap gives NaN or a
         # sign flip, and the clamp limit belongs to SwiGlu.
         if act_type == ACT_TYPE_SITU:
