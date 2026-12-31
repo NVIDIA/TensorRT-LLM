@@ -21,14 +21,16 @@ configuration serialization, and ``os.execv`` handoff out of ``commands/serve.py
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import secrets
 import shutil
 import sys
 import tempfile
+import typing
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import click
 import pydantic
@@ -36,6 +38,7 @@ import pydantic
 from tensorrt_llm._utils import mpi_disabled, mpi_world_size
 from tensorrt_llm.executor.mpi_session import external_mpi_comm_available
 from tensorrt_llm.executor.utils import (
+    _MAX_IPC_SOCKET_PATH_BYTES,
     MAX_NUM_FRONTENDS,
     SupervisedEngineConfig,
     get_spawn_proxy_process_env,
@@ -71,6 +74,86 @@ def resolve_frontend(raw: str) -> FrontendSpec:
         raise click.UsageError(str(exc)) from exc
 
 
+_BOOL_ADAPTER = pydantic.TypeAdapter(bool)
+
+
+def _parse_llm_bool(llm_args: Mapping[str, Any], key: str, *, default: bool = False) -> bool:
+    """Validate a boolean ``TorchLlmArgs`` field with Pydantic's exact boolean rules."""
+    if key not in llm_args:
+        return default
+    raw = llm_args[key]
+    try:
+        return _BOOL_ADAPTER.validate_python(raw)
+    except pydantic.ValidationError as exc:
+        raise click.BadParameter(f"{key} must be a boolean, got {raw!r}.") from exc
+
+
+def _parse_graceful_shutdown_timeout_ms(llm_args: Mapping[str, Any]) -> int | None:
+    """Validate ``serve_graceful_shutdown_timeout_s`` and convert to milliseconds (or ``None``)."""
+    graceful_s = llm_args.get("serve_graceful_shutdown_timeout_s")
+    if graceful_s is None:
+        return None
+    if (
+        isinstance(graceful_s, bool)
+        or not isinstance(graceful_s, (int, float))
+        or not math.isfinite(graceful_s)
+        or graceful_s <= 0
+    ):
+        raise click.BadParameter(
+            "serve_graceful_shutdown_timeout_s must be a positive number of seconds, "
+            f"got {graceful_s!r}."
+        )
+    ms_float = float(graceful_s) * 1000.0
+    if not math.isfinite(ms_float):
+        raise click.BadParameter(
+            "serve_graceful_shutdown_timeout_s is too large to convert to milliseconds, "
+            f"got {graceful_s!r}."
+        )
+    return int(ms_float)
+
+
+def _normalize_supervised_llm_args(
+    llm_args: Mapping[str, Any],
+) -> tuple[dict[str, Any], int | None, bool]:
+    """Validate and normalize shared supervised ``llm_args`` fields before serialization."""
+    normalized = dict(llm_args)
+    drain_timeout_ms = _parse_graceful_shutdown_timeout_ms(normalized)
+    trust_remote_code = _parse_llm_bool(normalized, "trust_remote_code", default=False)
+    if "trust_remote_code" in normalized:
+        normalized["trust_remote_code"] = trust_remote_code
+    return normalized, drain_timeout_ms, trust_remote_code
+
+
+def _preserve_literal_discriminators(model: pydantic.BaseModel, dumped: Any) -> Any:
+    """Keep single-value ``Literal`` discriminator tags when serializing with ``exclude_unset``."""
+    if not isinstance(dumped, dict):
+        return dumped
+    for field_name, field_info in type(model).model_fields.items():
+        if field_name in dumped:
+            dumped[field_name] = _preserve_nested_discriminators(
+                getattr(model, field_name, None), dumped[field_name]
+            )
+            continue
+        ann = field_info.annotation
+        if typing.get_origin(ann) is typing.Literal and len(typing.get_args(ann)) == 1:
+            dumped[field_name] = _to_jsonable(getattr(model, field_name))
+    return dumped
+
+
+def _preserve_nested_discriminators(orig: Any, dumped: Any) -> Any:
+    if isinstance(orig, pydantic.BaseModel):
+        return _preserve_literal_discriminators(orig, dumped)
+    if isinstance(orig, dict) and isinstance(dumped, dict):
+        for k, v in orig.items():
+            dk = str(k)
+            if dk in dumped:
+                dumped[dk] = _preserve_nested_discriminators(v, dumped[dk])
+        return dumped
+    if isinstance(orig, (list, tuple)) and isinstance(dumped, list) and len(orig) == len(dumped):
+        return [_preserve_nested_discriminators(o, d) for o, d in zip(orig, dumped)]
+    return dumped
+
+
 def _to_jsonable(value: Any) -> Any:
     """Recursively convert ``llm_args`` and serving config objects into JSON-safe data."""
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -80,7 +163,10 @@ def _to_jsonable(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, pydantic.BaseModel):
-        return _to_jsonable(value.model_dump(mode="json"))
+        dumped = _preserve_literal_discriminators(
+            value, value.model_dump(mode="json", exclude_unset=True)
+        )
+        return _to_jsonable(dumped)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_jsonable(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, dict):
@@ -183,6 +269,12 @@ def validate_supervised_launch(
         raise click.UsageError(
             "--frontend does not support encoder-only servers; use --frontend=legacy."
         )
+    if _parse_llm_bool(llm_args, "enable_resource_governor", default=False):
+        raise click.UsageError(
+            "--frontend does not yet support enable_resource_governor=True because "
+            "supervised frontends cannot access the in-process resource governor queue; "
+            "use --frontend=legacy."
+        )
 
     num_postproc = llm_args.get("num_postprocess_workers", 0)
     if isinstance(num_postproc, bool) or not isinstance(num_postproc, int) or num_postproc != 0:
@@ -203,7 +295,10 @@ def validate_supervised_launch(
             raise click.UsageError(
                 f"--frontend does not support orchestrator_type={orch!r} in local mode."
             )
-        if mpi_disabled():
+        env_override_disables_mpi = isinstance(env_overrides, dict) and any(
+            str(k) == "TLLM_DISABLE_MPI" and str(v) == "1" for k, v in env_overrides.items()
+        )
+        if mpi_disabled() or env_override_disables_mpi:
             raise click.UsageError(
                 "--frontend local mode requires MPI (TLLM_DISABLE_MPI=1 selects Ray)."
             )
@@ -286,19 +381,52 @@ def validate_supervised_launch(
                     f"num_frontends={num_frontends})."
                 )
 
-    graceful_s = updated.get("serve_graceful_shutdown_timeout_s")
-    if graceful_s is not None:
-        if (
-            isinstance(graceful_s, bool)
-            or not isinstance(graceful_s, (int, float))
-            or graceful_s <= 0
-        ):
-            raise click.BadParameter(
-                "serve_graceful_shutdown_timeout_s must be a positive number of seconds, "
-                f"got {graceful_s!r}."
-            )
+    updated, _, _ = _normalize_supervised_llm_args(updated)
 
     return num_frontends, updated
+
+
+def _engine_ipc_dir_fits(directory: str, socket_filenames: tuple[str, ...]) -> bool:
+    """Return True if every engine IPC socket path under ``directory`` fits within 107 bytes."""
+    return all(
+        len(os.path.join(directory, name).encode("utf-8")) <= _MAX_IPC_SOCKET_PATH_BYTES
+        and len(os.fsencode(os.path.join(directory, name))) <= _MAX_IPC_SOCKET_PATH_BYTES
+        for name in socket_filenames
+    )
+
+
+def _allocate_engine_ipc_dir(socket_filenames: tuple[str, ...]) -> str:
+    """Allocate a private ``0o700`` IPC directory whose engine sockets stay within 107 bytes."""
+    parent_candidates: list[str] = []
+    for candidate in (tempfile.gettempdir(), "/tmp"):  # nosec B108
+        if candidate and candidate not in parent_candidates:
+            parent_candidates.append(candidate)
+
+    last_err: OSError | None = None
+    for parent_dir in parent_candidates:
+        if not os.path.isdir(parent_dir):
+            continue
+        ipc_dir: str | None = None
+        try:
+            ipc_dir = tempfile.mkdtemp(prefix="tllm_sup_", dir=parent_dir)
+            if not _engine_ipc_dir_fits(ipc_dir, socket_filenames):
+                shutil.rmtree(ipc_dir, ignore_errors=True)
+                continue
+            os.chmod(ipc_dir, 0o700)
+            return ipc_dir
+        except OSError as exc:
+            last_err = exc
+            if ipc_dir is not None:
+                shutil.rmtree(ipc_dir, ignore_errors=True)
+            continue
+
+    msg = (
+        f"Unable to allocate supervised engine IPC directory within "
+        f"{_MAX_IPC_SOCKET_PATH_BYTES}-byte Unix socket limit"
+    )
+    if last_err is not None:
+        raise OSError(msg) from last_err
+    raise OSError(msg)
 
 
 def _allocate_engine_config(
@@ -309,20 +437,22 @@ def _allocate_engine_config(
     log_level: str,
 ) -> dict[str, Any]:
     """Allocate private IPC directory, ZMQ addresses, epoch, session IDs, and HMAC keys."""
-    ipc_dir = tempfile.mkdtemp(prefix="tllm_sup_")
-    try:
-        os.chmod(ipc_dir, 0o700)
-        engine_epoch = secrets.token_hex(16)
-        short_epoch = engine_epoch[:8]
-        session_ids = [str(secrets.randbits(63)) for _ in range(num_frontends)]
+    engine_epoch = secrets.token_hex(16)
+    short_epoch = engine_epoch[:8]
+    session_ids = [str(secrets.randbits(63)) for _ in range(num_frontends)]
 
-        request_addr = f"ipc://{os.path.join(ipc_dir, f'req-{short_epoch}')}"
-        control_addr = f"ipc://{os.path.join(ipc_dir, f'ctrl-{short_epoch}')}"
-        owner_shutdown_addr = f"ipc://{os.path.join(ipc_dir, f'owner-{short_epoch}')}"
-        result_addrs = [
-            f"ipc://{os.path.join(ipc_dir, f'r{lane}-{session_ids[lane][:8]}')}"
-            for lane in range(num_frontends)
-        ]
+    req_name = f"req-{short_epoch}"
+    ctrl_name = f"ctrl-{short_epoch}"
+    owner_name = f"owner-{short_epoch}"
+    result_names = tuple(f"r{lane}-{session_ids[lane][:8]}" for lane in range(num_frontends))
+    socket_filenames = (req_name, ctrl_name, owner_name, *result_names)
+
+    ipc_dir = _allocate_engine_ipc_dir(socket_filenames)
+    try:
+        request_addr = f"ipc://{os.path.join(ipc_dir, req_name)}"
+        control_addr = f"ipc://{os.path.join(ipc_dir, ctrl_name)}"
+        owner_shutdown_addr = f"ipc://{os.path.join(ipc_dir, owner_name)}"
+        result_addrs = [f"ipc://{os.path.join(ipc_dir, name)}" for name in result_names]
 
         hmac_key = secrets.token_bytes(32)
         rpc_hmac_key = secrets.token_bytes(32)
@@ -408,13 +538,16 @@ def build_supervisor_spec(
     log_level: str = "info",
 ) -> SupervisorSpec:
     """Build the complete ``SupervisorSpec`` handed across ``os.execv``."""
+    normalized_llm_args, drain_timeout_ms, trust_remote_code = _normalize_supervised_llm_args(
+        llm_args
+    )
     instance_id = secrets.token_hex(12)
     mode = "external_grpc" if engine_endpoint is not None else "local_mpi"
     engine_config: dict[str, Any] | None = None
 
     if mode == "local_mpi":
         engine_config = _allocate_engine_config(
-            llm_args=llm_args,
+            llm_args=normalized_llm_args,
             num_frontends=num_frontends,
             custom_module_dirs=custom_module_dirs,
             log_level=log_level,
@@ -431,17 +564,17 @@ def build_supervisor_spec(
                 "tensorrt_llm.serve._supervised.python_frontend",
             ]
 
-        raw_stride = llm_args.get("serve_frontend_affinity_port_stride")
+        raw_stride = normalized_llm_args.get("serve_frontend_affinity_port_stride")
         affinity_port_stride = (
             raw_stride if isinstance(raw_stride, int) and raw_stride > 0 else None
         )
 
-        graceful_s = llm_args.get("serve_graceful_shutdown_timeout_s")
-        # Supervised teardown requires a finite drain bound; when None, default to 30s.
-        drain_timeout_ms = int(float(graceful_s) * 1000) if graceful_s is not None else 30_000
-
-        model_source = str(llm_args["model"])
-        tokenizer_source = str(llm_args["tokenizer"]) if llm_args.get("tokenizer") else model_source
+        model_source = str(normalized_llm_args["model"])
+        tokenizer_source = (
+            str(normalized_llm_args["tokenizer"])
+            if normalized_llm_args.get("tokenizer")
+            else model_source
+        )
 
         # Language-agnostic frontend configuration. Keep true model/tokenizer
         # source distinct from the API display alias ``served_model_name``.
@@ -451,14 +584,14 @@ def build_supervisor_spec(
             "model": served_model_name or model_source,
             "served_model_name": served_model_name,
             "tokenizer_source": tokenizer_source,
-            "tokenizer": llm_args.get("tokenizer"),
-            "revision": llm_args.get("revision"),
-            "tokenizer_revision": llm_args.get("tokenizer_revision"),
-            "trust_remote_code": bool(llm_args.get("trust_remote_code", False)),
+            "tokenizer": normalized_llm_args.get("tokenizer"),
+            "revision": normalized_llm_args.get("revision"),
+            "tokenizer_revision": normalized_llm_args.get("tokenizer_revision"),
+            "trust_remote_code": trust_remote_code,
             "chat_template": chat_template,
             "allow_request_chat_template": bool(allow_request_chat_template),
             "tool_parser": tool_parser,
-            "reasoning_parser": llm_args.get("reasoning_parser"),
+            "reasoning_parser": normalized_llm_args.get("reasoning_parser"),
             "multimodal_server_config": _to_jsonable(multimodal_server_config),
             "enable_prompt_embeds": bool(enable_prompt_embeds),
             "num_input_processor_workers": int(num_input_processor_workers),
@@ -468,7 +601,7 @@ def build_supervisor_spec(
 
         if spec.kind == "python":
             frontend_config["python_compat"] = {
-                "llm_args": _to_jsonable(llm_args),
+                "llm_args": _to_jsonable(normalized_llm_args),
                 "middleware": list(middleware),
                 "metadata_server_cfg": _to_jsonable(metadata_server_cfg),
                 "server_role": server_role.name if server_role is not None else None,

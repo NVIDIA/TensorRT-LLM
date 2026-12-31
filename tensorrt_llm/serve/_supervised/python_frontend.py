@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import gc
 import json
 import math
 import os
@@ -54,6 +55,7 @@ import uvicorn
 import uvloop
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._supervised.protocol import (
     ENGINE_STATE_FAILED,
     ENGINE_STATE_READY,
@@ -131,9 +133,12 @@ class SupervisedHttpShell:
     def set_draining(self) -> None:
         self._state = HTTP_STATE_DRAINING
 
-    async def wait_for_drain(self, timeout_s: float) -> bool:
+    async def wait_for_drain(self, timeout_s: float | None) -> bool:
         """Wait until in-flight inner requests drop to 0 or ``timeout_s`` elapses."""
         if self._inflight == 0:
+            return True
+        if timeout_s is None:
+            await self._drained_event.wait()
             return True
         if timeout_s <= 0:
             return False
@@ -387,6 +392,25 @@ def _check_executor_healthy(
     return True, None
 
 
+_DEFAULT_KEEP_ALIVE_TIMEOUT = 5  # seconds, matching OpenAIServer.TIMEOUT_KEEP_ALIVE.
+
+
+def _resolve_keep_alive_timeout(frontend_config: Mapping[str, Any]) -> int:
+    """Resolve HTTP keep-alive timeout honoring YAML ``env_overrides`` ahead of process env."""
+    py_compat = frontend_config.get("python_compat")
+    llm_args = py_compat.get("llm_args") if isinstance(py_compat, Mapping) else None
+    env_overrides = llm_args.get("env_overrides") if isinstance(llm_args, Mapping) else None
+    if isinstance(env_overrides, Mapping) and "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT" in env_overrides:
+        keep_alive_timeout: int | None = int(str(env_overrides["TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT"]))
+    else:
+        keep_alive_timeout = envs.TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT
+    if keep_alive_timeout is None:
+        return _DEFAULT_KEEP_ALIVE_TIMEOUT
+    if keep_alive_timeout < 1:
+        raise ValueError("TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT must be positive")
+    return keep_alive_timeout
+
+
 async def run_frontend(
     bootstrap: BootstrapPayload,
     credentials: CredentialPayload | None,
@@ -407,6 +431,21 @@ async def run_frontend(
         os.set_inheritable(spec.fd, False)
         listen_sockets.append(socket.socket(fileno=spec.fd))
 
+    try:
+        keep_alive_timeout = _resolve_keep_alive_timeout(frontend_config)
+    except ValueError as exc:
+        logger.error(f"Invalid TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT: {exc}")
+        try:
+            frame = msg_fatal_error("startup", type(exc).__name__, str(exc))
+        except Exception:
+            frame = make_fallback_fatal_frame("fatal_error", "startup")
+        channel.send_raw(frame)
+        channel.close()
+        for sock in listen_sockets:
+            with contextlib.suppress(OSError):
+                sock.close()
+        return 1
+
     host = str(frontend_config.get("host", "127.0.0.1"))
     bound_port = int(frontend_config.get("bound_port", 0))
     uv_config = uvicorn.Config(
@@ -415,7 +454,7 @@ async def run_frontend(
         port=bound_port,
         log_level="warning",
         access_log=False,
-        timeout_keep_alive=5,
+        timeout_keep_alive=keep_alive_timeout,
     )
     uv_server = _NoSignalUvicornServer(uv_config)
 
@@ -423,7 +462,9 @@ async def run_frontend(
     if bootstrap.engine_endpoints["transport"] == "grpc":
         engine_ready_event.set()
     stop_event = asyncio.Event()
-    drain_timeout_box: list[float] = [30.0]
+    control_eof_event = asyncio.Event()
+    builder_future: asyncio.Future[tuple[Any, Any] | None] | None = None
+    drain_timeout_box: list[float | None] = [None]
     drain_deadline_box: list[float | None] = [None]
     exit_code_box: list[int] = [0]
     fatal_reported = False
@@ -435,6 +476,8 @@ async def run_frontend(
     resource_lock = threading.Lock()
     cancelled_flag = threading.Event()
     builder_active = threading.Event()
+    cleanup_active = threading.Event()
+    shutdown_finished = threading.Event()
     inner_server_holder: list[Any] = [None]
     inner_llm_holder: list[Any] = [None]
     lifespan_cm: Any = None
@@ -454,7 +497,11 @@ async def run_frontend(
                 old_timer = eof_watchdog_timer[0]
 
             def _force_exit() -> None:
-                if builder_active.is_set():
+                if (
+                    not shutdown_finished.is_set()
+                    or builder_active.is_set()
+                    or cleanup_active.is_set()
+                ):
                     os._exit(exit_code_box[0] or 1)
 
             timer = threading.Timer(max(0.2, delay_s), _force_exit)
@@ -487,6 +534,10 @@ async def run_frontend(
         exit_code_box[0] = 1
         shell.set_failed({"stage": stage, "code": code, "message": message})
         _send_fatal_safe(stage, code, message)
+        if stop_event.is_set():
+            if drain_deadline_box[0] is None:
+                drain_deadline_box[0] = time.monotonic() + 2.0
+            control_eof_event.set()
 
     def _on_control_readable() -> None:
         nonlocal control_eof_seen
@@ -498,6 +549,7 @@ async def run_frontend(
             cancelled_flag.set()
             shell.set_draining()
             drain_deadline_box[0] = time.monotonic() + 2.0
+            control_eof_event.set()
             stop_event.set()
             return
 
@@ -512,11 +564,14 @@ async def run_frontend(
             elif mtype == "enable_serving":
                 shell.set_serving()
             elif mtype == "drain":
-                timeout_ms = int(msg.get("timeout_ms", 30_000))
-                timeout_s = max(0.0, timeout_ms / 1000.0)
-                drain_timeout_box[0] = timeout_s
-                if drain_deadline_box[0] is None:
-                    drain_deadline_box[0] = time.monotonic() + timeout_s
+                raw_timeout_ms = msg.get("timeout_ms")
+                if raw_timeout_ms is None:
+                    drain_timeout_box[0] = None
+                else:
+                    timeout_s = max(0.0, int(raw_timeout_ms) / 1000.0)
+                    drain_timeout_box[0] = timeout_s
+                    if drain_deadline_box[0] is None:
+                        drain_deadline_box[0] = time.monotonic() + timeout_s
                 cancelled_flag.set()
                 shell.set_draining()
                 stop_event.set()
@@ -526,10 +581,12 @@ async def run_frontend(
             control_eof_seen = True
             cancelled_flag.set()
             shell.set_draining()
-            drain_timeout_box[0] = min(drain_timeout_box[0], 2.0)
+            eof_timeout = 2.0 if drain_timeout_box[0] is None else min(drain_timeout_box[0], 2.0)
+            drain_timeout_box[0] = eof_timeout
             if drain_deadline_box[0] is None:
-                drain_deadline_box[0] = time.monotonic() + drain_timeout_box[0]
-            _arm_eof_watchdog(drain_timeout_box[0] + 1.0)
+                drain_deadline_box[0] = time.monotonic() + eof_timeout
+            _arm_eof_watchdog(eof_timeout + 1.0)
+            control_eof_event.set()
             stop_event.set()
         elif not channel.closed and channel.has_buffered_message:
             # Drain remaining buffered NDJSON frames on the next event-loop tick
@@ -587,15 +644,21 @@ async def run_frontend(
             if orphan_llm is not None:
                 shutdown = getattr(orphan_llm, "shutdown", None)
                 if callable(shutdown):
-                    with contextlib.suppress(Exception):
+                    try:
                         shutdown()
+                    except Exception as exc:
+                        logger.error(
+                            "Supervised Python frontend failed while shutting down orphaned "
+                            f"LLM client: {exc}"
+                        )
+                        exit_code_box[0] = exit_code_box[0] or 1
                 return None
             return srv, llm
         finally:
             builder_active.clear()
 
     async def _attach_runtime() -> None:
-        nonlocal lifespan_cm, lifespan_entered
+        nonlocal lifespan_cm, lifespan_entered, builder_future
         while not engine_ready_event.is_set():
             if stop_event.is_set() or shell.state == HTTP_STATE_FAILED:
                 return
@@ -613,7 +676,8 @@ async def run_frontend(
                 return
 
         try:
-            built = await asyncio.to_thread(_run_builder_safely)
+            builder_future = loop.run_in_executor(None, _run_builder_safely)
+            built = await asyncio.shield(builder_future)
             if built is None or stop_event.is_set() or shell.state == HTTP_STATE_FAILED:
                 return
             inner_server, inner_llm = built
@@ -669,18 +733,19 @@ async def run_frontend(
 
             # Supervised frontends bind public + affinity + launcher UDS sockets before
             # uvicorn starts, bypassing OpenAIServer.__call__'s readiness callback.
-            # Mark multi-frontend readiness here so lane 0's /health returns 200 and
-            # sibling lanes observe the affinity-ready marker.
-            if hasattr(inner_server, "_frontend_affinity_ready"):
-                inner_server._frontend_affinity_ready = True
+            # Publish the affinity-ready marker BEFORE reporting runtime_ready so any
+            # marker-creation error fails startup cleanly instead of hanging sibling lanes.
             mf = getattr(inner_server, "_multi_frontend", None)
             ready_path = getattr(inner_server, "_frontend_affinity_ready_path", None)
             if mf is not None and getattr(mf, "is_launcher", False) and ready_path is not None:
-                with contextlib.suppress(OSError):
-                    ready_path.touch()
+                ready_path.touch()
+            if hasattr(inner_server, "_frontend_affinity_ready"):
+                inner_server._frontend_affinity_ready = True
 
             shell.set_on_unhealthy(_on_unhealthy)
             shell.attach_app(app)
+            if envs.TRTLLM_SERVER_DISABLE_GC:
+                gc.disable()
             if not stop_event.is_set() and shell.state != HTTP_STATE_FAILED:
                 if not channel.send_raw(msg_runtime_ready()):
                     logger.error("Failed to send runtime_ready over control channel")
@@ -753,56 +818,187 @@ async def run_frontend(
                 await health_watch_task
 
         # Single monotonic drain deadline shared by request drain & uvicorn stop.
+        # None preserves unlimited graceful drain (matching legacy OpenAIServer).
         deadline = drain_deadline_box[0]
-        if deadline is None:
+        if deadline is None and drain_timeout_box[0] is not None:
             deadline = time.monotonic() + drain_timeout_box[0]
 
         if attach_task is not None and not attach_task.done():
             attach_task.cancel()
             # Wait boundedly so a blocked asyncio.to_thread builder cannot stall exit.
+            attach_wait = (
+                1.0 if deadline is None else max(0.2, min(1.0, deadline - time.monotonic()))
+            )
             with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    attach_task, timeout=max(0.2, min(1.0, deadline - time.monotonic()))
+                await asyncio.wait_for(attach_task, timeout=attach_wait)
+
+        if deadline is None:
+            drain_task = asyncio.create_task(shell.wait_for_drain(None))
+            eof_wait = asyncio.create_task(control_eof_event.wait())
+            try:
+                await asyncio.wait({drain_task, eof_wait}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in (drain_task, eof_wait):
+                    if not t.done():
+                        t.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await t
+            if control_eof_event.is_set():
+                deadline = drain_deadline_box[0] or (time.monotonic() + 2.0)
+
+        if deadline is None:
+            uv_config.timeout_graceful_shutdown = None
+            uv_server.should_exit = True
+            eof_wait = asyncio.create_task(control_eof_event.wait())
+            try:
+                await asyncio.wait({server_task, eof_wait}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if not eof_wait.done():
+                    eof_wait.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await eof_wait
+            if server_task.done():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await server_task
+            elif control_eof_event.is_set():
+                deadline = drain_deadline_box[0] or (time.monotonic() + 2.0)
+                remaining_uv = max(0.0, deadline - time.monotonic())
+                uv_config.timeout_graceful_shutdown = (
+                    max(1, int(math.ceil(remaining_uv))) if remaining_uv > 0 else 1
                 )
+                try:
+                    await asyncio.wait_for(server_task, timeout=max(0.25, remaining_uv))
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    server_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await server_task
+        else:
+            remaining_drain = max(0.0, deadline - time.monotonic())
+            await shell.wait_for_drain(remaining_drain)
 
-        remaining_drain = max(0.0, deadline - time.monotonic())
-        await shell.wait_for_drain(remaining_drain)
-
-        remaining_uv = max(0.0, deadline - time.monotonic())
-        uv_config.timeout_graceful_shutdown = (
-            max(1, int(math.ceil(remaining_uv))) if remaining_uv > 0 else 1
-        )
-        uv_server.should_exit = True
-        try:
-            await asyncio.wait_for(server_task, timeout=max(0.25, remaining_uv))
-        except (asyncio.CancelledError, asyncio.TimeoutError):
-            server_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await server_task
+            remaining_uv = max(0.0, deadline - time.monotonic())
+            uv_config.timeout_graceful_shutdown = (
+                max(1, int(math.ceil(remaining_uv))) if remaining_uv > 0 else 1
+            )
+            uv_server.should_exit = True
+            try:
+                await asyncio.wait_for(server_task, timeout=max(0.25, remaining_uv))
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                server_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await server_task
     finally:
         cancelled_flag.set()
         if health_watch_task is not None and not health_watch_task.done():
             health_watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await health_watch_task
+        if builder_future is not None and not builder_future.done():
+            orphan_wait = (
+                min(1.5, max(0.2, drain_deadline_box[0] - time.monotonic()))
+                if drain_deadline_box[0] is not None
+                else 2.0
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(builder_future), timeout=orphan_wait)
+            except asyncio.TimeoutError:
+                logger.error(
+                    f"Supervised Python frontend builder/orphan LLM cleanup did not finish "
+                    f"within {orphan_wait:.2f}s"
+                )
+                exit_code_box[0] = exit_code_box[0] or 1
+            except Exception:
+                # Builder exceptions are handled by _attach_runtime; keep cleanup moving.
+                pass
         if lifespan_entered and lifespan_cm is not None:
             lifespan_rem = (
                 max(0.2, drain_deadline_box[0] - time.monotonic())
                 if drain_deadline_box[0] is not None
                 else 5.0
             )
-            with contextlib.suppress(Exception, asyncio.TimeoutError):
+            # Arm a background OS-thread watchdog around lifespan teardown because
+            # OpenAIServer's lifespan calls synchronous generator.shutdown(), which
+            # would block the event loop and prevent asyncio.wait_for / EOF callbacks.
+            lifespan_done = threading.Event()
+
+            def _lifespan_force_exit() -> None:
+                if not lifespan_done.is_set():
+                    os._exit(exit_code_box[0] or 1)
+
+            lifespan_watchdog = threading.Timer(max(0.2, lifespan_rem + 1.0), _lifespan_force_exit)
+            lifespan_watchdog.daemon = True
+            lifespan_watchdog.start()
+            try:
                 await asyncio.wait_for(
                     lifespan_cm.__aexit__(None, None, None), timeout=lifespan_rem
                 )
+            except asyncio.TimeoutError:
+                logger.error(
+                    f"Supervised Python frontend lifespan shutdown timed out after {lifespan_rem:.2f}s"
+                )
+                exit_code_box[0] = exit_code_box[0] or 1
+            except Exception as exc:
+                logger.error(f"Supervised Python frontend lifespan shutdown failed: {exc}")
+                exit_code_box[0] = exit_code_box[0] or 1
+            finally:
+                lifespan_done.set()
+                lifespan_watchdog.cancel()
         with resource_lock:
             llm_to_close = inner_llm_holder[0]
             inner_llm_holder[0] = None
         if llm_to_close is not None:
             shutdown = getattr(llm_to_close, "shutdown", None)
             if callable(shutdown):
-                with contextlib.suppress(Exception):
-                    shutdown()
+                llm_shutdown_rem = (
+                    max(0.5, drain_deadline_box[0] - time.monotonic())
+                    if drain_deadline_box[0] is not None
+                    else 5.0
+                )
+                shutdown_future: asyncio.Future[None] = loop.create_future()
+
+                def _run_llm_shutdown() -> None:
+                    cleanup_active.set()
+                    try:
+                        shutdown()
+                    except BaseException as exc:
+                        if not loop.is_closed():
+                            loop.call_soon_threadsafe(
+                                lambda e=exc: (
+                                    shutdown_future.set_exception(e)
+                                    if not shutdown_future.done()
+                                    else None
+                                )
+                            )
+                    else:
+                        if not loop.is_closed():
+                            loop.call_soon_threadsafe(
+                                lambda: (
+                                    shutdown_future.set_result(None)
+                                    if not shutdown_future.done()
+                                    else None
+                                )
+                            )
+                    finally:
+                        cleanup_active.clear()
+
+                threading.Thread(
+                    target=_run_llm_shutdown,
+                    name="supervised-frontend-llm-shutdown",
+                    daemon=True,
+                ).start()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(shutdown_future), timeout=llm_shutdown_rem
+                    )
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "Supervised Python frontend LLM shutdown timed out after "
+                        f"{llm_shutdown_rem:.2f}s"
+                    )
+                    exit_code_box[0] = exit_code_box[0] or 1
+                except Exception as exc:
+                    logger.error(f"Supervised Python frontend LLM shutdown failed: {exc}")
+                    exit_code_box[0] = exit_code_box[0] or 1
         if not server_task.done():
             uv_server.should_exit = True
             server_task.cancel()
@@ -827,13 +1023,14 @@ async def run_frontend(
         if sig_w is not None:
             with contextlib.suppress(OSError):
                 os.close(sig_w)
-        if not builder_active.is_set():
+        shutdown_finished.set()
+        if not builder_active.is_set() and not cleanup_active.is_set():
             _cancel_eof_watchdog()
 
-    # If the builder worker thread is still blocked in C/HTTP I/O after control_fd
-    # EOF, ensure a short daemon watchdog terminates this process so it cannot
-    # linger as an orphan (even after asyncio.to_thread's task was cancelled).
-    if builder_active.is_set() and control_eof_seen:
+    # If the builder or LLM cleanup worker thread is still blocked in C/HTTP I/O
+    # after control_fd EOF, ensure a short daemon watchdog terminates this process
+    # so it cannot linger as an orphan.
+    if (builder_active.is_set() or cleanup_active.is_set()) and control_eof_seen:
         _arm_eof_watchdog(0.5, replace=True)
 
     return exit_code_box[0]

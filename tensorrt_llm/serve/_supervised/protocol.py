@@ -509,7 +509,9 @@ def msg_enable_serving() -> bytes:
     return encode_control_message("enable_serving")
 
 
-def msg_drain(timeout_ms: int) -> bytes:
+def msg_drain(timeout_ms: int | None) -> bytes:
+    if timeout_ms is None:
+        return encode_control_message("drain", timeout_ms=None)
     return encode_control_message("drain", timeout_ms=max(0, int(timeout_ms)))
 
 
@@ -604,12 +606,19 @@ class ControlChannel:
             except OSError:
                 pass
 
-    def send_raw(self, data: bytes, *, timeout_s: float = DEFAULT_CONTROL_SEND_TIMEOUT_S) -> bool:
+    def send_raw(
+        self,
+        data: bytes,
+        *,
+        timeout_s: float = DEFAULT_CONTROL_SEND_TIMEOUT_S,
+        close_on_error: bool = True,
+    ) -> bool:
         """Send an entire encoded frame within ``timeout_s``.
 
         Returns ``True`` if the complete frame was sent. On any failure or
-        timeout, poisons and closes the channel so no corrupted partial frame
-        can ever be followed by another message.
+        timeout, poisons the channel (and closes it when ``close_on_error`` is
+        True) so no corrupted partial frame can ever be followed by another
+        message.
         """
         with self._send_lock:
             if self._closed or self._poisoned:
@@ -622,30 +631,35 @@ class ControlChannel:
                     n = self._sock.send(view[sent:])
                     if n <= 0:
                         self._poisoned = True
-                        self.close()
+                        if close_on_error:
+                            self.close()
                         return False
                     sent += n
                 except BlockingIOError:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         self._poisoned = True
-                        self.close()
+                        if close_on_error:
+                            self.close()
                         return False
                     try:
                         _, writable, _ = select.select([], [self._sock], [], remaining)
                     except (OSError, ValueError):
                         self._poisoned = True
-                        self.close()
+                        if close_on_error:
+                            self.close()
                         return False
                     if not writable:
                         self._poisoned = True
-                        self.close()
+                        if close_on_error:
+                            self.close()
                         return False
                 except OSError as exc:
                     if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                         continue
                     self._poisoned = True
-                    self.close()
+                    if close_on_error:
+                        self.close()
                     return False
             return True
 

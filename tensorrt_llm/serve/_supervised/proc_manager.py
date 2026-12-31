@@ -35,6 +35,7 @@ This module intentionally imports ONLY the Python standard library. It owns:
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -156,7 +157,7 @@ class SupervisorSpec:
     grpc_target: str | None = None
     engine_config: dict[str, Any] | None = None
     frontend_config: dict[str, Any] | None = None
-    drain_timeout_ms: int = _DEFAULT_DRAIN_TIMEOUT_MS
+    drain_timeout_ms: int | None = None
     failed_window_s: float = _DEFAULT_FAILED_WINDOW_S
     http_startup_timeout_s: float = _DEFAULT_HTTP_STARTUP_TIMEOUT_S
     runtime_startup_timeout_s: float | None = _DEFAULT_RUNTIME_STARTUP_TIMEOUT_S
@@ -210,6 +211,15 @@ class SupervisorSpec:
         port = int(data["port"])
         if port < 0 or port > 65535:
             raise ProtocolError(f"Invalid port: {port!r}")
+        raw_drain_timeout_ms = data.get("drain_timeout_ms")
+        if raw_drain_timeout_ms is None:
+            drain_timeout_ms: int | None = None
+        else:
+            if isinstance(raw_drain_timeout_ms, bool):
+                raise ProtocolError(f"Invalid drain_timeout_ms: {raw_drain_timeout_ms!r}")
+            drain_timeout_ms = int(raw_drain_timeout_ms)
+            if drain_timeout_ms < 0:
+                raise ProtocolError(f"Invalid drain_timeout_ms: {raw_drain_timeout_ms!r}")
         return cls(
             instance_id=str(data["instance_id"]),
             mode=mode,
@@ -223,7 +233,7 @@ class SupervisorSpec:
             grpc_target=data.get("grpc_target"),
             engine_config=data.get("engine_config"),
             frontend_config=dict(data.get("frontend_config") or {}),
-            drain_timeout_ms=int(data.get("drain_timeout_ms", _DEFAULT_DRAIN_TIMEOUT_MS)),
+            drain_timeout_ms=drain_timeout_ms,
             failed_window_s=float(data.get("failed_window_s", _DEFAULT_FAILED_WINDOW_S)),
             http_startup_timeout_s=float(
                 data.get("http_startup_timeout_s", _DEFAULT_HTTP_STARTUP_TIMEOUT_S)
@@ -753,6 +763,97 @@ def _verified_worker_is_alive(pid: int, start_time: int) -> bool:
     return _check_verified_worker_state(pid, start_time) == _WORKER_ALIVE
 
 
+def _signal_verified_worker(
+    pid: int,
+    start_time: int,
+    sig: int,
+    pidfds: dict[tuple[int, int], int],
+) -> tuple[str, bool]:
+    """Signal verified worker ``(pid, start_time)`` via ``pidfd`` to prevent PID-reuse races.
+
+    Opens ``os.pidfd_open(pid, 0)`` *before* inspecting ``/proc/<pid>/stat`` so that
+    if ``start_time`` matches, the descriptor is pinned to that exact process instance
+    and ``signal.pidfd_send_signal`` cannot hit an unrelated process that later reuses
+    ``pid``. Falls back to ``os.kill`` only when the platform/kernel lacks ``pidfd``
+    support (``AttributeError`` or ``ENOSYS``).
+
+    Returns ``(state, signaled)`` where ``state`` is one of ``_WORKER_ALIVE``,
+    ``_WORKER_DEAD``, or ``_WORKER_UNKNOWN``.
+    """
+    key = (pid, start_time)
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send = getattr(signal, "pidfd_send_signal", None)
+
+    if pidfd_open is not None and pidfd_send is not None:
+        pidfd = pidfds.get(key)
+        if pidfd is not None:
+            state = _check_verified_worker_state(pid, start_time)
+            if state == _WORKER_DEAD:
+                pidfds.pop(key, None)
+                with contextlib.suppress(OSError):
+                    os.close(pidfd)
+                return _WORKER_DEAD, False
+            try:
+                pidfd_send(pidfd, sig)
+                return state, True
+            except ProcessLookupError:
+                pidfds.pop(key, None)
+                with contextlib.suppress(OSError):
+                    os.close(pidfd)
+                return _WORKER_DEAD, False
+            except OSError as exc:
+                if exc.errno == errno.ENOSYS:
+                    pidfds.pop(key, None)
+                    with contextlib.suppress(OSError):
+                        os.close(pidfd)
+                else:
+                    return state, False
+        else:
+            try:
+                pidfd = pidfd_open(pid, 0)
+            except ProcessLookupError:
+                return _WORKER_DEAD, False
+            except OSError as exc:
+                if exc.errno != errno.ENOSYS:
+                    return _check_verified_worker_state(pid, start_time), False
+                pidfd = None
+
+            if pidfd is not None:
+                state = _check_verified_worker_state(pid, start_time)
+                if state != _WORKER_ALIVE:
+                    with contextlib.suppress(OSError):
+                        os.close(pidfd)
+                    return state, False
+                pidfds[key] = pidfd
+                try:
+                    pidfd_send(pidfd, sig)
+                    return _WORKER_ALIVE, True
+                except ProcessLookupError:
+                    pidfds.pop(key, None)
+                    with contextlib.suppress(OSError):
+                        os.close(pidfd)
+                    return _WORKER_DEAD, False
+                except OSError as exc:
+                    if exc.errno == errno.ENOSYS:
+                        pidfds.pop(key, None)
+                        with contextlib.suppress(OSError):
+                            os.close(pidfd)
+                    else:
+                        return _WORKER_ALIVE, False
+
+    # Non-Linux or kernel < 5.3 fallback without pidfd support.
+    state = _check_verified_worker_state(pid, start_time)
+    if state == _WORKER_ALIVE:
+        try:
+            os.kill(pid, sig)
+            return _WORKER_ALIVE, True
+        except ProcessLookupError:
+            return _WORKER_DEAD, False
+        except OSError:
+            return _WORKER_ALIVE, False
+    return state, False
+
+
 def _dead_marker_confirms_leader_dead(path: str | None) -> bool:
     """Return True if PR-1's epoch-scoped dead marker proves rank-0 exited."""
     if not path:
@@ -815,6 +916,7 @@ class ProcManager:
         self._teardown_error: bool = False
         self._serving_enabled: bool = False
         self._stop_requested: bool = False
+        self._stop_signal_count: int = 0
         self._received_signal: int | None = None
         self._response_shm_token: str | None = None
         self._engine_worker_identities: list[tuple[int, int]] = []
@@ -895,6 +997,7 @@ class ProcManager:
         def _on_stop(signum: int, _frame: Any) -> None:
             if self._received_signal is None:
                 self._received_signal = signum
+            self._stop_signal_count += 1
             self._stop_requested = True
             self._signal_wakeup(b"T")
 
@@ -1183,20 +1286,28 @@ class ProcManager:
         self._failure_info = {"stage": stage, "code": code, "message": message}
         logger.error("Supervised failure (%s/%s): %s", stage, code, message)
 
-    def _poll_children(self) -> None:
+    def _poll_children(self, *, close_channels: bool = True) -> None:
+        # Snapshot _stop_requested once after each proc.poll() and trigger failure
+        # BEFORE closing the channel so an exit either records FAILED or leaves the
+        # channel readable for _shutdown_all (never dropping both).
         if self._engine is not None and not self._engine.exited:
             rc = self._engine.proc.poll()
             if rc is not None:
                 self._engine.exited = True
                 self._engine.returncode = rc
-                self._unregister_channel(self._engine.channel)
-                if self._phase in ("STARTING", "SERVING") and not self._stop_requested:
+                stop_requested = self._stop_requested
+                if self._phase in ("STARTING", "SERVING") and not stop_requested:
                     stage = "startup" if self._phase == "STARTING" else "runtime"
                     self._trigger_failure(
                         stage=stage,
                         code="ENGINE_EXITED",
                         message=f"EngineController exited unexpectedly with code {rc}",
                     )
+                if close_channels and not stop_requested and self._phase != "DRAINING":
+                    # Drain any late engine_ready metadata (worker identities, SHM token)
+                    # before closing the channel so teardown cleanup never loses them.
+                    self._drain_engine_channel_during_shutdown(self._engine, allow_eof=True)
+                    self._unregister_channel(self._engine.channel)
 
         for fe in self._frontends:
             if not fe.exited:
@@ -1204,8 +1315,8 @@ class ProcManager:
                 if rc is not None:
                     fe.exited = True
                     fe.returncode = rc
-                    self._unregister_channel(fe.channel)
-                    if self._phase in ("STARTING", "SERVING") and not self._stop_requested:
+                    stop_requested = self._stop_requested
+                    if self._phase in ("STARTING", "SERVING") and not stop_requested:
                         stage = "startup" if self._phase == "STARTING" else "runtime"
                         self._trigger_failure(
                             stage=stage,
@@ -1214,12 +1325,45 @@ class ProcManager:
                                 f"Frontend lane {fe.lane_id} exited unexpectedly with code {rc}"
                             ),
                         )
+                    if close_channels and not stop_requested and self._phase != "DRAINING":
+                        self._unregister_channel(fe.channel)
 
     def _unregister_channel(self, channel: ControlChannel) -> None:
         if not channel.closed:
             with contextlib.suppress(KeyError, ValueError):
                 self._selector.unregister(channel.fileno())
             channel.close()
+
+    def _record_engine_ready_metadata(self, eng: _EngineSlot, msg: dict[str, Any]) -> bool:
+        expected_epoch = (
+            str(self.spec.engine_config["engine_epoch"]) if self.spec.engine_config else None
+        )
+        got_epoch = msg.get("engine_epoch")
+        if expected_epoch is not None and got_epoch != expected_epoch:
+            return False
+        raw_token = msg.get("response_shm_token")
+        if isinstance(raw_token, str) and _SAFE_SHM_TOKEN_RE.match(raw_token):
+            self._response_shm_token = raw_token
+        raw_wids = msg.get("worker_identities")
+        expected_wcount = msg.get("expected_worker_count")
+        if isinstance(raw_wids, list):
+            parsed_wids: list[tuple[int, int]] = []
+            for item in raw_wids:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("pid"), int)
+                    and isinstance(item.get("start_time"), int)
+                    and item["pid"] > 0
+                ):
+                    parsed_wids.append((item["pid"], item["start_time"]))
+            self._engine_worker_identities = parsed_wids
+            self._engine_worker_identities_complete = (
+                isinstance(expected_wcount, int)
+                and expected_wcount > 0
+                and len(parsed_wids) == len(raw_wids) == expected_wcount
+            )
+        eng.ready = True
+        return True
 
     def _handle_engine_channel(self, eng: _EngineSlot) -> None:
         try:
@@ -1236,44 +1380,21 @@ class ProcManager:
         for msg in msgs:
             mtype = msg.get("type")
             if mtype == "engine_ready":
-                expected_epoch = (
-                    str(self.spec.engine_config["engine_epoch"])
-                    if self.spec.engine_config
-                    else None
-                )
-                got_epoch = msg.get("engine_epoch")
-                if expected_epoch is not None and got_epoch != expected_epoch:
+                if not self._record_engine_ready_metadata(eng, msg):
+                    expected_epoch = (
+                        str(self.spec.engine_config["engine_epoch"])
+                        if self.spec.engine_config
+                        else None
+                    )
                     self._trigger_failure(
                         stage="startup",
                         code="ENGINE_EPOCH_MISMATCH",
                         message=(
                             f"EngineController epoch mismatch: expected {expected_epoch!r}, "
-                            f"got {got_epoch!r}"
+                            f"got {msg.get('engine_epoch')!r}"
                         ),
                     )
                     return
-                raw_token = msg.get("response_shm_token")
-                if isinstance(raw_token, str) and _SAFE_SHM_TOKEN_RE.match(raw_token):
-                    self._response_shm_token = raw_token
-                raw_wids = msg.get("worker_identities")
-                expected_wcount = msg.get("expected_worker_count")
-                if isinstance(raw_wids, list):
-                    parsed_wids: list[tuple[int, int]] = []
-                    for item in raw_wids:
-                        if (
-                            isinstance(item, dict)
-                            and isinstance(item.get("pid"), int)
-                            and isinstance(item.get("start_time"), int)
-                            and item["pid"] > 0
-                        ):
-                            parsed_wids.append((item["pid"], item["start_time"]))
-                    self._engine_worker_identities = parsed_wids
-                    self._engine_worker_identities_complete = (
-                        isinstance(expected_wcount, int)
-                        and expected_wcount > 0
-                        and len(parsed_wids) == len(raw_wids) == expected_wcount
-                    )
-                eng.ready = True
                 if not self._broadcast_engine_state(ENGINE_STATE_READY):
                     self._trigger_failure(
                         stage="startup",
@@ -1297,14 +1418,15 @@ class ProcManager:
                 return
 
         if eng.channel.eof:
-            self._unregister_channel(eng.channel)
-            if self._phase in ("STARTING", "SERVING") and not self._stop_requested:
+            stop_requested = self._stop_requested
+            if self._phase in ("STARTING", "SERVING") and not stop_requested:
                 stage = "startup" if self._phase == "STARTING" else "runtime"
                 self._trigger_failure(
                     stage=stage,
                     code="ENGINE_CONTROL_EOF",
                     message="EngineController closed control channel unexpectedly",
                 )
+            self._unregister_channel(eng.channel)
 
     def _handle_frontend_channel(self, fe: _FrontendSlot) -> None:
         try:
@@ -1360,14 +1482,15 @@ class ProcManager:
                 return
 
         if fe.channel.eof:
-            self._unregister_channel(fe.channel)
-            if self._phase in ("STARTING", "SERVING") and not self._stop_requested:
+            stop_requested = self._stop_requested
+            if self._phase in ("STARTING", "SERVING") and not stop_requested:
                 stage = "startup" if self._phase == "STARTING" else "runtime"
                 self._trigger_failure(
                     stage=stage,
                     code="FRONTEND_CONTROL_EOF",
                     message=f"Frontend lane {fe.lane_id} closed control channel unexpectedly",
                 )
+            self._unregister_channel(fe.channel)
 
     def _step_events(self, timeout_s: float) -> None:
         buffered_targets: list[tuple[str, Any]] = []
@@ -1406,31 +1529,187 @@ class ProcManager:
     def _wait_pgids_exit(self, pgids: list[int], deadline: float) -> list[int]:
         """Poll children & process groups until all PGIDs vanish or ``deadline``."""
         while time.monotonic() < deadline:
-            self._poll_children()
+            self._poll_children(close_channels=False)
             alive = [pgid for pgid in pgids if _pgid_is_alive(pgid)]
             if not alive:
                 return []
             time.sleep(0.05)
-        self._poll_children()
+        self._poll_children(close_channels=False)
         return [pgid for pgid in pgids if _pgid_is_alive(pgid)]
 
-    def _shutdown_all(self, *, drain_timeout_ms: int) -> None:
+    def _drain_frontend_channel_during_shutdown(
+        self, fe: _FrontendSlot, now: float, fe_eof_deadlines: dict[int, float]
+    ) -> bool:
+        """Read pending frontend control messages during teardown; return True to bound drain."""
+        if fe.channel.closed:
+            return False
+        bound_all = False
+        try:
+            msgs = fe.channel.read_messages()
+        except ProtocolError as exc:
+            logger.error(
+                "Frontend lane %d control channel protocol error during drain: %s",
+                fe.lane_id,
+                exc,
+            )
+            self._unregister_channel(fe.channel)
+            self._teardown_error = True
+            return True
+        for msg in msgs:
+            if msg.get("type") == "fatal_error":
+                logger.error(
+                    "Frontend lane %d reported fatal_error during drain: %s",
+                    fe.lane_id,
+                    msg.get("message", ""),
+                )
+                self._teardown_error = True
+                bound_all = True
+        if fe.channel.eof:
+            self._unregister_channel(fe.channel)
+            if not fe.exited:
+                fe_eof_deadlines.setdefault(fe.lane_id, now + 2.0)
+        return bound_all
+
+    def _drain_engine_channel_during_shutdown(self, eng: _EngineSlot, *, allow_eof: bool) -> bool:
+        """Read pending EngineController messages during teardown; return True to bound drain."""
+        if eng.channel.closed:
+            return False
+        bound_all = False
+        try:
+            eng_msgs = eng.channel.read_messages()
+        except ProtocolError as exc:
+            logger.error(
+                "EngineController control channel protocol error during drain: %s",
+                exc,
+            )
+            self._unregister_channel(eng.channel)
+            self._teardown_error = True
+            return True
+        for emsg in eng_msgs:
+            emtype = emsg.get("type")
+            if emtype == "engine_ready":
+                # Preserve worker identities and response SHM token for teardown
+                # cleanup without broadcasting READY during drain/shutdown.
+                if not self._record_engine_ready_metadata(eng, emsg):
+                    logger.error(
+                        "EngineController epoch mismatch during drain: got %r",
+                        emsg.get("engine_epoch"),
+                    )
+                    self._teardown_error = True
+                    bound_all = True
+            elif emtype == "engine_fatal":
+                logger.error(
+                    "EngineController reported engine_fatal during drain: %s",
+                    emsg.get("message", ""),
+                )
+                self._teardown_error = True
+                bound_all = True
+        if eng.channel.eof:
+            self._unregister_channel(eng.channel)
+            if not allow_eof:
+                logger.error("EngineController closed control channel unexpectedly during drain")
+                self._teardown_error = True
+                bound_all = True
+        return bound_all
+
+    def _shutdown_all(self, *, drain_timeout_ms: int | None) -> None:
         """Ordered teardown: drain frontends + full PGID cleanup -> stop EngineController."""
+        prior_failure = self._phase == "FAILED" or self._exit_code != 0
         self._phase = "DRAINING"
 
         # 1. Drain all frontends first so no new traffic hits the engine.
         drain_frame = msg_drain(drain_timeout_ms)
+        drain_send_failed = False
         for fe in self._frontends:
             if not fe.exited and not fe.drain_sent:
                 fe.drain_sent = True
-                if not fe.channel.closed:
-                    if not fe.channel.send_raw(drain_frame):
-                        self._unregister_channel(fe.channel)
+                if fe.channel.closed:
+                    drain_send_failed = True
+                elif not fe.channel.send_raw(drain_frame, close_on_error=False):
+                    drain_send_failed = True
 
-        drain_deadline = time.monotonic() + (drain_timeout_ms / 1000.0) + 1.0
-        while time.monotonic() < drain_deadline:
-            self._poll_children()
-            if all(fe.exited for fe in self._frontends):
+        if drain_timeout_ms is None:
+            # Bound wait if a prior failure occurred or any live frontend could not
+            # receive the drain command.
+            if drain_send_failed:
+                self._teardown_error = True
+                drain_deadline: float | None = time.monotonic() + 2.0
+            elif prior_failure:
+                drain_deadline = time.monotonic() + 2.0
+            else:
+                drain_deadline = None
+        else:
+            drain_deadline = time.monotonic() + (drain_timeout_ms / 1000.0) + 1.0
+        # Track per-lane post-EOF grace deadlines so one lane finishing early and
+        # closing its control channel never truncates sibling lanes' unlimited drain.
+        fe_eof_deadlines: dict[int, float] = {}
+        fe_eof_termed: set[int] = set()
+        while drain_deadline is None or time.monotonic() < drain_deadline:
+            now = time.monotonic()
+            bound_all_drain = False
+            # Poll child exits WITHOUT closing channels yet, then drain any final
+            # unread frames (e.g. fatal_error or late engine_ready) before closing.
+            self._poll_children(close_channels=False)
+            for fe in self._frontends:
+                if self._drain_frontend_channel_during_shutdown(fe, now, fe_eof_deadlines):
+                    bound_all_drain = True
+                if fe.exited:
+                    self._unregister_channel(fe.channel)
+                    fe_eof_deadlines.pop(fe.lane_id, None)
+                    if fe.returncode is not None and fe.returncode != 0:
+                        self._teardown_error = True
+                        bound_all_drain = True
+
+            has_live_frontends = any(not fe.exited for fe in self._frontends)
+            if self._engine is not None:
+                eng = self._engine
+                if eng.channel.closed and not eng.exited and has_live_frontends:
+                    # Engine control channel was already lost before drain started.
+                    self._teardown_error = True
+                    bound_all_drain = True
+                if self._drain_engine_channel_during_shutdown(
+                    eng, allow_eof=not has_live_frontends
+                ):
+                    bound_all_drain = True
+                if eng.exited:
+                    self._unregister_channel(eng.channel)
+                    if has_live_frontends:
+                        logger.error(
+                            "EngineController exited unexpectedly with code %s while frontends were draining",
+                            eng.returncode,
+                        )
+                        self._teardown_error = True
+                        bound_all_drain = True
+
+            if not has_live_frontends:
+                break
+            if self._stop_signal_count >= 2:
+                break
+
+            for fe in self._frontends:
+                if fe.exited:
+                    continue
+                eof_dl = fe_eof_deadlines.get(fe.lane_id)
+                if eof_dl is not None and now >= eof_dl:
+                    self._teardown_error = True
+                    if fe.lane_id not in fe_eof_termed:
+                        fe_eof_termed.add(fe.lane_id)
+                        if _pgid_is_alive(fe.pgid):
+                            _signal_pgid(fe.pgid, signal.SIGTERM)
+                    elif now >= eof_dl + self.spec.kill_grace_s:
+                        if _pgid_is_alive(fe.pgid):
+                            fe.escalated_kill = True
+                            _signal_pgid(fe.pgid, signal.SIGKILL)
+
+            if bound_all_drain and drain_deadline is None:
+                drain_deadline = now + 2.0
+            # If every still-running frontend has already exceeded its post-EOF deadline,
+            # exit the drain loop so standard SIGTERM -> SIGKILL escalation finishes them.
+            live_frontends = [fe for fe in self._frontends if not fe.exited]
+            if live_frontends and all(
+                fe.lane_id in fe_eof_deadlines and now >= fe_eof_deadlines[fe.lane_id]
+                for fe in live_frontends
+            ):
                 break
             time.sleep(0.05)
 
@@ -1454,6 +1733,7 @@ class ProcManager:
             self._wait_pgids_exit(still_alive, time.monotonic() + 2.0)
 
         for fe in self._frontends:
+            self._drain_frontend_channel_during_shutdown(fe, time.monotonic(), fe_eof_deadlines)
             self._unregister_channel(fe.channel)
             if not fe.exited:
                 with contextlib.suppress(subprocess.TimeoutExpired):
@@ -1465,18 +1745,23 @@ class ProcManager:
         # 2. Stop EngineController via control channel, escalating to its entire PGID.
         if self._engine is not None:
             eng = self._engine
+            self._drain_engine_channel_during_shutdown(eng, allow_eof=True)
             if not eng.exited and not eng.shutdown_sent:
                 if not eng.channel.closed:
                     if eng.channel.send_raw(
-                        msg_engine_shutdown(self.spec.engine_shutdown_timeout_ms)
+                        msg_engine_shutdown(self.spec.engine_shutdown_timeout_ms),
+                        close_on_error=False,
                     ):
                         eng.shutdown_sent = True
                     else:
+                        self._drain_engine_channel_during_shutdown(eng, allow_eof=True)
                         self._unregister_channel(eng.channel)
             eng_deadline = time.monotonic() + (self.spec.engine_shutdown_timeout_ms / 1000.0) + 1.0
             while time.monotonic() < eng_deadline:
-                self._poll_children()
+                self._poll_children(close_channels=False)
+                self._drain_engine_channel_during_shutdown(eng, allow_eof=True)
                 if eng.exited:
+                    self._unregister_channel(eng.channel)
                     break
                 time.sleep(0.05)
 
@@ -1491,6 +1776,7 @@ class ProcManager:
                     _signal_pgid(eng.pgid, signal.SIGKILL)
                     self._wait_pgids_exit([eng.pgid], time.monotonic() + 2.0)
 
+            self._drain_engine_channel_during_shutdown(eng, allow_eof=True)
             self._unregister_channel(eng.channel)
             if not eng.exited:
                 with contextlib.suppress(subprocess.TimeoutExpired):
@@ -1528,49 +1814,97 @@ class ProcManager:
                             if _check_verified_worker_state(pid, st) != _WORKER_DEAD
                         ]
                 if remaining_workers:
-                    sigterm_sent: set[tuple[int, int]] = set()
-                    for pid, st in remaining_workers:
-                        if _verified_worker_is_alive(pid, st):
-                            self._teardown_error = True
-                            sigterm_sent.add((pid, st))
-                            with contextlib.suppress(OSError):
-                                os.kill(pid, signal.SIGTERM)
-                    deadline_w = time.monotonic() + self.spec.kill_grace_s
-                    while remaining_workers and time.monotonic() < deadline_w:
-                        next_remaining: list[tuple[int, int]] = []
+                    worker_pidfds: dict[tuple[int, int], int] = {}
+                    try:
+                        sigterm_sent: set[tuple[int, int]] = set()
+                        initial_remaining: list[tuple[int, int]] = []
                         for pid, st in remaining_workers:
-                            w_state = _check_verified_worker_state(pid, st)
+                            w_state, signaled = _signal_verified_worker(
+                                pid, st, signal.SIGTERM, worker_pidfds
+                            )
                             if w_state == _WORKER_DEAD:
                                 continue
-                            next_remaining.append((pid, st))
-                            if w_state == _WORKER_ALIVE and (pid, st) not in sigterm_sent:
+                            initial_remaining.append((pid, st))
+                            if signaled:
                                 self._teardown_error = True
                                 sigterm_sent.add((pid, st))
-                                with contextlib.suppress(OSError):
-                                    os.kill(pid, signal.SIGTERM)
-                        remaining_workers = next_remaining
-                        if remaining_workers:
-                            time.sleep(0.05)
-                    for pid, st in remaining_workers:
-                        if _verified_worker_is_alive(pid, st):
-                            self._teardown_error = True
-                            with contextlib.suppress(OSError):
-                                os.kill(pid, signal.SIGKILL)
-                    deadline_k = time.monotonic() + 2.0
-                    while remaining_workers and time.monotonic() < deadline_k:
-                        next_remaining = []
+                        remaining_workers = initial_remaining
+
+                        deadline_w = time.monotonic() + self.spec.kill_grace_s
+                        while remaining_workers and time.monotonic() < deadline_w:
+                            next_remaining: list[tuple[int, int]] = []
+                            for pid, st in remaining_workers:
+                                if (pid, st) not in sigterm_sent:
+                                    w_state, signaled = _signal_verified_worker(
+                                        pid, st, signal.SIGTERM, worker_pidfds
+                                    )
+                                    if w_state == _WORKER_DEAD:
+                                        continue
+                                    next_remaining.append((pid, st))
+                                    if signaled:
+                                        self._teardown_error = True
+                                        sigterm_sent.add((pid, st))
+                                else:
+                                    w_state = _check_verified_worker_state(pid, st)
+                                    if w_state == _WORKER_DEAD:
+                                        continue
+                                    next_remaining.append((pid, st))
+                            remaining_workers = next_remaining
+                            if remaining_workers:
+                                time.sleep(0.05)
+
+                        kill_remaining: list[tuple[int, int]] = []
                         for pid, st in remaining_workers:
-                            w_state = _check_verified_worker_state(pid, st)
+                            w_state, signaled = _signal_verified_worker(
+                                pid, st, signal.SIGKILL, worker_pidfds
+                            )
                             if w_state == _WORKER_DEAD:
                                 continue
-                            next_remaining.append((pid, st))
-                            if w_state == _WORKER_ALIVE:
+                            kill_remaining.append((pid, st))
+                            if signaled:
                                 self._teardown_error = True
-                                with contextlib.suppress(OSError):
-                                    os.kill(pid, signal.SIGKILL)
-                        remaining_workers = next_remaining
+                        remaining_workers = kill_remaining
+
+                        deadline_k = time.monotonic() + 2.0
+                        while remaining_workers and time.monotonic() < deadline_k:
+                            next_remaining = []
+                            for pid, st in remaining_workers:
+                                w_state, signaled = _signal_verified_worker(
+                                    pid, st, signal.SIGKILL, worker_pidfds
+                                )
+                                if w_state == _WORKER_DEAD:
+                                    continue
+                                next_remaining.append((pid, st))
+                                if signaled:
+                                    self._teardown_error = True
+                            remaining_workers = next_remaining
+                            if remaining_workers:
+                                time.sleep(0.05)
+
+                        remaining_workers = [
+                            (pid, st)
+                            for pid, st in remaining_workers
+                            if _check_verified_worker_state(pid, st) != _WORKER_DEAD
+                        ]
                         if remaining_workers:
-                            time.sleep(0.05)
+                            self._teardown_error = True
+                            logger.error(
+                                "Supervised teardown could not confirm exit for %d engine "
+                                "worker(s): %s",
+                                len(remaining_workers),
+                                [pid for pid, _ in remaining_workers],
+                            )
+                    finally:
+                        for fd in worker_pidfds.values():
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                        worker_pidfds.clear()
+
+            if not self._workers_confirmed_dead():
+                self._teardown_error = True
+                logger.error(
+                    "Supervised teardown could not confirm all independent engine workers exited"
+                )
 
         self._phase = "STOPPED"
 
@@ -1712,7 +2046,12 @@ class ProcManager:
                             self._step_events(min(0.1, max(0.0, end_window - time.monotonic())))
                             if all(fe.exited for fe in self._frontends):
                                 break
-                    self._shutdown_all(drain_timeout_ms=min(self.spec.drain_timeout_ms, 2000))
+                    failed_drain_ms = (
+                        2000
+                        if self.spec.drain_timeout_ms is None
+                        else min(self.spec.drain_timeout_ms, 2000)
+                    )
+                    self._shutdown_all(drain_timeout_ms=failed_drain_ms)
                 else:
                     self._shutdown_all(drain_timeout_ms=self.spec.drain_timeout_ms)
         except BaseException as exc:

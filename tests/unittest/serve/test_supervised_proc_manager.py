@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import click
@@ -3333,19 +3334,62 @@ def test_check_verified_worker_state_zombie_leader_task_scan(tmp_path: Path) -> 
             pm_unk._cleanup_resources()
         assert swept_unk == []
 
-        # 2c. Abnormal-exit teardown terminates the live-thread worker, and post-exit cleanup
+        # 2c. Abnormal-exit teardown terminates the live-thread worker via pidfd
+        #     (never raw os.kill on Linux with pidfd support), and post-exit cleanup
         #     sweeps both response and request SHM tokens.
         pm_kill = _make_pm("zombie-leader-kill-shm")
         stack.callback(pm_kill._selector.close)
         _attach_dead_engine(pm_kill)
-        real_kill = os.kill
+        pidfd_to_pid: dict[int, int] = {}
         sent_signals: list[tuple[int, int]] = []
+        real_pidfd_open = getattr(os, "pidfd_open", None)
+        real_pidfd_send = getattr(signal, "pidfd_send_signal", None)
+        real_kill = os.kill
+
+        def _record_pidfd_open(pid: int, flags: int = 0) -> int:
+            assert real_pidfd_open is not None
+            fd = real_pidfd_open(pid, flags)
+            pidfd_to_pid[fd] = pid
+            return fd
+
+        def _record_pidfd_send(pidfd: int, sig: int) -> None:
+            assert real_pidfd_send is not None
+            sent_signals.append((pidfd_to_pid.get(pidfd, -1), sig))
+            real_pidfd_send(pidfd, sig)
 
         def _record_kill(pid: int, sig: int) -> None:
             sent_signals.append((pid, sig))
             real_kill(pid, sig)
 
-        with mock.patch("os.kill", side_effect=_record_kill):
+        pidfd_supported = False
+        if real_pidfd_open is not None and real_pidfd_send is not None:
+            try:
+                probe_fd = real_pidfd_open(os.getpid(), 0)
+            except OSError:
+                probe_fd = None
+            if probe_fd is not None:
+                try:
+                    real_pidfd_send(probe_fd, 0)
+                    pidfd_supported = True
+                except OSError:
+                    pidfd_supported = False
+                finally:
+                    os.close(probe_fd)
+
+        with contextlib.ExitStack() as sig_stack:
+            if pidfd_supported:
+                sig_stack.enter_context(mock.patch("os.pidfd_open", side_effect=_record_pidfd_open))
+                sig_stack.enter_context(
+                    mock.patch("signal.pidfd_send_signal", side_effect=_record_pidfd_send)
+                )
+                sig_stack.enter_context(
+                    mock.patch(
+                        "os.kill",
+                        side_effect=AssertionError("os.kill must not be called when pidfd works"),
+                    )
+                )
+            else:
+                sig_stack.enter_context(mock.patch("os.kill", side_effect=_record_kill))
             pm_kill._shutdown_all(drain_timeout_ms=100)
         assert any(pid == threaded.pid for pid, _ in sent_signals)
         threaded.wait(timeout=5.0)
@@ -3394,12 +3438,34 @@ def test_check_verified_worker_state_zombie_leader_task_scan(tmp_path: Path) -> 
                 return next(_it, _last)
 
             retry_sigs: list[tuple[int, int]] = []
+            fake_fd_map: dict[int, int] = {}
+            next_fd = 9000
+
+            def _fake_open(pid: int, _flags: int = 0) -> int:
+                nonlocal next_fd
+                next_fd += 1
+                fake_fd_map[next_fd] = pid
+                return next_fd
+
+            def _fake_send(fd: int, sig: int) -> None:
+                retry_sigs.append((fake_fd_map[fd], sig))
+
+            def _fake_close(fd: int) -> None:
+                if fd in fake_fd_map:
+                    fake_fd_map.pop(fd, None)
+                    return
+                real_close(fd)
+
+            real_close = os.close
             with (
                 mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_next_state),
-                mock.patch("os.kill", side_effect=lambda pid, sig: retry_sigs.append((pid, sig))),
+                mock.patch("os.pidfd_open", side_effect=_fake_open),
+                mock.patch("signal.pidfd_send_signal", side_effect=_fake_send),
+                mock.patch("os.close", side_effect=_fake_close),
             ):
                 pm_retry._shutdown_all(drain_timeout_ms=50)
             assert retry_sigs == [(424242, expected_sig)]
+            assert fake_fd_map == {}
 
 
 @pytest.mark.cpu_only
@@ -3475,6 +3541,34 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
         pm._engine_worker_identities = [(515151, 999)]
         pm._engine_worker_identities_complete = True
 
+    @contextlib.contextmanager
+    def _mock_pidfd_signals(on_signal):
+        fd_to_pid: dict[int, int] = {}
+        next_fd = 10000
+        real_close = os.close
+
+        def _fake_open(pid: int, _flags: int = 0) -> int:
+            nonlocal next_fd
+            next_fd += 1
+            fd_to_pid[next_fd] = pid
+            return next_fd
+
+        def _fake_send(fd: int, sig: int) -> None:
+            on_signal(fd_to_pid[fd], sig)
+
+        def _fake_close(fd: int) -> None:
+            if fd in fd_to_pid:
+                fd_to_pid.pop(fd, None)
+                return
+            real_close(fd)
+
+        with (
+            mock.patch("os.pidfd_open", side_effect=_fake_open),
+            mock.patch("signal.pidfd_send_signal", side_effect=_fake_send),
+            mock.patch("os.close", side_effect=_fake_close),
+        ):
+            yield fd_to_pid
+
     with contextlib.ExitStack() as stack:
         # 1. Clean requested shutdown (rc=0): worker exits within eng_deadline -> no SIGTERM, rc=0.
         pm_clean = _make_pm("clean-worker-drain", eng_shutdown_ms=5000)
@@ -3488,11 +3582,12 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
                 "_check_verified_worker_state",
                 side_effect=lambda _pid, _st: next(states_clean, "dead"),
             ),
-            mock.patch("os.kill", side_effect=lambda pid, sig: kills_clean.append((pid, sig))),
+            _mock_pidfd_signals(lambda pid, sig: kills_clean.append((pid, sig))) as open_fds,
         ):
             pm_clean._shutdown_all(drain_timeout_ms=50)
             assert pm_clean._teardown_error is False
             assert kills_clean == []
+            assert open_fds == {}
             assert pm_clean._workers_confirmed_dead() is True
 
         # 2. Clean requested shutdown (rc=0) with worker surviving past eng_deadline -> SIGTERM + error.
@@ -3513,11 +3608,12 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
 
         with (
             mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_timeout_state),
-            mock.patch("os.kill", side_effect=_timeout_kill),
+            _mock_pidfd_signals(_timeout_kill) as open_fds_timeout,
         ):
             pm_timeout._shutdown_all(drain_timeout_ms=50)
         assert pm_timeout._teardown_error is True
         assert kills_timeout == [(515151, signal.SIGTERM)]
+        assert open_fds_timeout == {}
 
         # 3. Abnormal exit (already crashed with rc=1, shutdown_sent=False) -> immediate escalation
         #    without waiting for a 60s eng_deadline.
@@ -3539,13 +3635,14 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
         t0 = time.monotonic()
         with (
             mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_crash_state),
-            mock.patch("os.kill", side_effect=_crash_kill),
+            _mock_pidfd_signals(_crash_kill) as open_fds_crash,
         ):
             pm_crash._shutdown_all(drain_timeout_ms=50)
         elapsed = time.monotonic() - t0
         assert elapsed < 5.0
         assert pm_crash._teardown_error is True
         assert kills_crash == [(515151, signal.SIGTERM)]
+        assert open_fds_crash == {}
 
         # 4. Deterministic simulated-clock coverage for deadline clamping, control-channel
         #    send failure, non-zero exit after requested shutdown, already-exited rc=0,
@@ -3573,8 +3670,9 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
             clock = _FakeClock()
             pm = _make_pm("sim-worker", eng_shutdown_ms=eng_shutdown_ms, kill_grace_s=0.1)
             stack.callback(pm._selector.close)
-            channel = mock.Mock(closed=channel_closed)
+            channel = mock.Mock(closed=channel_closed, eof=False)
             channel.send_raw.return_value = send_ok
+            channel.read_messages.return_value = []
             channel.fileno.return_value = 99
             proc = mock.Mock()
             proc.poll.side_effect = [None, rc] if not already_exited else [rc]
@@ -3601,13 +3699,12 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
                 mock.patch.object(pm_mod, "time", clock),
                 mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
                 mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_state),
-                mock.patch.object(
-                    pm_mod.os,
-                    "kill",
-                    side_effect=lambda p, s: sigs.append((p, round(clock.now, 6), int(s))),
-                ),
+                _mock_pidfd_signals(
+                    lambda p, s: sigs.append((p, round(clock.now, 6), int(s)))
+                ) as open_fds_sim,
             ):
                 pm._shutdown_all(drain_timeout_ms=0)
+            assert open_fds_sim == {}
             return pm, sigs, round(clock.now, 6)
 
         # 4a. Exact eng_deadline clamping (no 50ms overshoot past 1.001s).
@@ -3615,8 +3712,9 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
         assert pm_dl._teardown_error is True
         assert sigs_dl == [(601, 1.001, int(signal.SIGTERM))]
 
-        # 4b. Control-channel send failure must NOT mark shutdown_sent=True and must
-        #     neither wait nor allow SHM sweep when worker identities are incomplete.
+        # 4b. Control-channel send failure must NOT mark shutdown_sent=True, must NOT
+        #     allow SHM sweep when worker identities are incomplete, and MUST flag
+        #     _teardown_error so supervisor never reports rc=0 with unconfirmed workers.
         pm_send_fail, sigs_sf, elapsed_sf = _run_sim(
             send_ok=False,
             complete=False,
@@ -3627,6 +3725,7 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
         assert sigs_sf == []
         assert elapsed_sf == 0.0
         assert pm_send_fail._workers_confirmed_dead() is False
+        assert pm_send_fail._teardown_error is True
 
         pm_closed, sigs_cl, elapsed_cl = _run_sim(
             channel_closed=True,
@@ -3638,6 +3737,7 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
         assert sigs_cl == [(603, 0.0, int(signal.SIGTERM))]
         assert elapsed_cl == 0.0
         assert pm_closed._workers_confirmed_dead() is False
+        assert pm_closed._teardown_error is True
 
         # 4c. Non-zero exit AFTER requested shutdown -> immediate escalation without waiting.
         pm_rc1, sigs_rc1, elapsed_rc1 = _run_sim(
@@ -3673,3 +3773,1410 @@ def test_shutdown_all_waits_for_mpi_workers_after_clean_controller_exit(tmp_path
         assert sigs_mix == []
         assert 0.25 <= elapsed_mix <= 0.35
         assert pm_mix._workers_confirmed_dead() is True
+
+        # 4f. Worker staying persistently "unknown" even when controller exited cleanly (rc=0)
+        #     must fail teardown solely because worker exit could not be confirmed.
+        pm_stuck_unk, sigs_stuck_unk, _ = _run_sim(
+            rc=0,
+            already_exited=False,
+            eng_shutdown_ms=0,
+            worker_states={608: lambda _t: "unknown"},
+        )
+        assert pm_stuck_unk._teardown_error is True
+        assert sigs_stuck_unk == []
+        with mock.patch.object(pm_mod, "_check_verified_worker_state", return_value="unknown"):
+            assert pm_stuck_unk._workers_confirmed_dead() is False
+
+
+@pytest.mark.cpu_only
+def test_launcher_to_jsonable_preserves_unset_defaults_and_discriminators() -> None:
+    """Nested BaseModel serialization must omit unset defaults while retaining Literal discriminators."""
+    from typing import Annotated, Literal, Union
+
+    import pydantic
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig, TorchLlmArgs
+    from tensorrt_llm.serve._supervised.launcher import _to_jsonable
+
+    kv_cfg = KvCacheConfig(free_gpu_memory_fraction=0.75)
+    kv_json = _to_jsonable(kv_cfg)
+    assert kv_json == {"free_gpu_memory_fraction": 0.75}
+    assert "tokens_per_block" not in kv_json
+
+    mtp_cfg = MTPDecodingConfig(num_nextn_predict_layers=2)
+    mtp_json = _to_jsonable(mtp_cfg)
+    assert mtp_json["decoding_type"] == "MTP"
+    assert mtp_json["max_draft_len"] == 2
+    assert "use_relaxed_acceptance_for_thinking" not in mtp_json
+
+    # Verify round-trip through TorchLlmArgs keeps KvCacheConfig unset fields unset
+    # and reconstructs discriminated unions cleanly.
+    reconstructed = TorchLlmArgs(
+        model="dummy-model",
+        kv_cache_config=kv_json,
+        speculative_config=mtp_json,
+    )
+    assert reconstructed.kv_cache_config.free_gpu_memory_fraction == 0.75
+    assert "tokens_per_block" not in reconstructed.kv_cache_config.model_fields_set
+    assert isinstance(reconstructed.speculative_config, MTPDecodingConfig)
+    assert reconstructed.speculative_config.max_draft_len == 2
+
+    # Verify recursive preservation across nested BaseModel, dict[str, Union], and list[Union].
+    class _VariantA(pydantic.BaseModel):
+        kind: Literal["a"] = "a"
+        val: int = 1
+        extra: int = 99
+
+    class _VariantB(pydantic.BaseModel):
+        kind: Literal["b"] = "b"
+        label: str = "x"
+        extra: int = 88
+
+    _Variant = Annotated[Union[_VariantA, _VariantB], pydantic.Field(discriminator="kind")]
+
+    class _Container(pydantic.BaseModel):
+        direct: _Variant
+        by_name: dict[str, _Variant]
+        items: list[_Variant]
+
+    parent = _Container(
+        direct=_VariantA(val=7),
+        by_name={"first": _VariantB(label="hi")},
+        items=[_VariantA(), _VariantB(label="yo")],
+    )
+    dumped = _to_jsonable(parent)
+    assert dumped == {
+        "direct": {"kind": "a", "val": 7},
+        "by_name": {"first": {"kind": "b", "label": "hi"}},
+        "items": [{"kind": "a"}, {"kind": "b", "label": "yo"}],
+    }
+    round_tripped = _Container.model_validate(dumped)
+    assert isinstance(round_tripped.direct, _VariantA)
+    assert "extra" not in round_tripped.direct.model_fields_set
+    assert isinstance(round_tripped.by_name["first"], _VariantB)
+    assert "extra" not in round_tripped.by_name["first"].model_fields_set
+    assert isinstance(round_tripped.items[0], _VariantA)
+    assert isinstance(round_tripped.items[1], _VariantB)
+
+
+@pytest.mark.cpu_only
+def test_validate_supervised_launch_env_overrides_trust_remote_code_and_resource_governor() -> None:
+    """Cover TLLM_DISABLE_MPI in env_overrides, string trust_remote_code, and resource governor."""
+    py_spec = resolve_frontend("python")
+    base_kwargs: dict[str, Any] = {
+        "explicit_frontends_requested": False,
+        "engine_endpoint": None,
+        "port": 8000,
+        "report_addr": None,
+        "grpc": False,
+        "is_visual_gen": False,
+        "enable_sleep_mode": False,
+        "enable_checkpoint_mode": False,
+        "server_role": None,
+        "disagg_cluster_config": None,
+        "metadata_server_cfg": None,
+    }
+
+    # 1. TLLM_DISABLE_MPI=1 in YAML env_overrides must be rejected in local mode.
+    for val in ("1", 1):
+        with pytest.raises(click.UsageError, match="TLLM_DISABLE_MPI"):
+            validate_supervised_launch(
+                py_spec,
+                llm_args={
+                    "model": "dummy-model",
+                    "backend": "pytorch",
+                    "env_overrides": {"TLLM_DISABLE_MPI": val},
+                },
+                **base_kwargs,
+            )
+    # Allowed in external gRPC mode.
+    validate_supervised_launch(
+        py_spec,
+        llm_args={
+            "model": "dummy-model",
+            "backend": "pytorch",
+            "env_overrides": {"TLLM_DISABLE_MPI": "1"},
+        },
+        **{**base_kwargs, "engine_endpoint": "127.0.0.1:50051"},
+    )
+
+    # 2. Quoted YAML false strings for trust_remote_code must NOT coerce to True.
+    for falsy in ("false", "False", "0", "no", "off", False):
+        _, norm = validate_supervised_launch(
+            py_spec,
+            llm_args={"model": "dummy-model", "backend": "pytorch", "trust_remote_code": falsy},
+            **base_kwargs,
+        )
+        assert norm["trust_remote_code"] is False
+
+    spec = build_supervisor_spec(
+        py_spec,
+        host="127.0.0.1",
+        port=8000,
+        llm_args={"model": "dummy-model", "backend": "pytorch", "trust_remote_code": "false"},
+        num_frontends=1,
+        engine_endpoint="127.0.0.1:50051",
+    )
+    assert spec.frontend_config is not None
+    assert spec.frontend_config["trust_remote_code"] is False
+    assert spec.frontend_config["python_compat"]["llm_args"]["trust_remote_code"] is False
+    assert spec.drain_timeout_ms is None
+    assert SupervisorSpec.from_dict(spec.to_dict()).drain_timeout_ms is None
+
+    # Direct local_mpi build_supervisor_spec() also normalizes engine_config and python_compat copies.
+    local_spec = build_supervisor_spec(
+        py_spec,
+        host="127.0.0.1",
+        port=8000,
+        llm_args={"model": "dummy-model", "backend": "pytorch", "trust_remote_code": "false"},
+        num_frontends=1,
+    )
+    try:
+        assert local_spec.engine_config is not None
+        assert local_spec.engine_config["llm_args"]["trust_remote_code"] is False
+        assert local_spec.frontend_config is not None
+        assert local_spec.frontend_config["trust_remote_code"] is False
+        assert local_spec.frontend_config["python_compat"]["llm_args"]["trust_remote_code"] is False
+    finally:
+        if local_spec.engine_config and local_spec.engine_config.get("ipc_dir"):
+            shutil.rmtree(local_spec.engine_config["ipc_dir"], ignore_errors=True)
+
+    with pytest.raises(click.BadParameter, match="trust_remote_code"):
+        validate_supervised_launch(
+            py_spec,
+            llm_args={"model": "dummy-model", "backend": "pytorch", "trust_remote_code": "maybe"},
+            **base_kwargs,
+        )
+
+    # 3. enable_resource_governor=True must fail fast in supervised mode.
+    for truthy in (True, "true", "1"):
+        with pytest.raises(click.UsageError, match="enable_resource_governor"):
+            validate_supervised_launch(
+                py_spec,
+                llm_args={
+                    "model": "dummy-model",
+                    "backend": "pytorch",
+                    "enable_resource_governor": truthy,
+                },
+                **base_kwargs,
+            )
+
+    # 4. Non-finite / overflowing serve_graceful_shutdown_timeout_s must be rejected
+    #    in both validate_supervised_launch() and direct build_supervisor_spec().
+    for bad_timeout in (float("nan"), float("inf"), 1e308, -1.0, 0.0):
+        with pytest.raises(click.BadParameter, match="serve_graceful_shutdown_timeout_s"):
+            validate_supervised_launch(
+                py_spec,
+                llm_args={
+                    "model": "dummy-model",
+                    "backend": "pytorch",
+                    "serve_graceful_shutdown_timeout_s": bad_timeout,
+                },
+                **base_kwargs,
+            )
+        with pytest.raises(click.BadParameter, match="serve_graceful_shutdown_timeout_s"):
+            build_supervisor_spec(
+                py_spec,
+                host="127.0.0.1",
+                port=8000,
+                llm_args={
+                    "model": "dummy-model",
+                    "backend": "pytorch",
+                    "serve_graceful_shutdown_timeout_s": bad_timeout,
+                },
+                num_frontends=1,
+                engine_endpoint="127.0.0.1:50051",
+            )
+
+
+@pytest.mark.cpu_only
+def test_allocate_engine_ipc_dir_falls_back_to_tmp_on_long_tmpdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long TMPDIR pushing ZMQ ipc:// paths past 107 bytes must fall back to /tmp."""
+    from tensorrt_llm.executor.utils import _MAX_IPC_SOCKET_PATH_BYTES
+    from tensorrt_llm.serve._supervised.launcher import _allocate_engine_config
+
+    long_dir = tmp_path / ("a" * 40) / ("b" * 40) / ("c" * 20)
+    long_dir.mkdir(parents=True)
+    monkeypatch.setenv("TMPDIR", str(long_dir))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    cfg = _allocate_engine_config(
+        llm_args={"model": "dummy-model"},
+        num_frontends=2,
+        custom_module_dirs=[],
+        log_level="info",
+    )
+    ipc_dir = Path(cfg["ipc_dir"])
+    try:
+        assert ipc_dir.is_dir()
+        assert (ipc_dir.stat().st_mode & 0o777) == 0o700
+        # Ensure oversized candidate under long_dir was cleaned up.
+        assert list(long_dir.iterdir()) == []
+        for addr in (
+            cfg["request_addr"],
+            cfg["control_addr"],
+            cfg["owner_shutdown_addr"],
+            *cfg["result_addrs"],
+        ):
+            assert addr.startswith("ipc://")
+            sock_path = addr[len("ipc://") :]
+            assert len(sock_path.encode("utf-8")) <= _MAX_IPC_SOCKET_PATH_BYTES
+    finally:
+        shutil.rmtree(ipc_dir, ignore_errors=True)
+
+
+@pytest.mark.cpu_only
+def test_signal_verified_worker_opens_pidfd_before_state_check() -> None:
+    """pidfd_open must precede /proc/<pid>/stat verification and close on mismatch."""
+    from tensorrt_llm.serve._supervised import proc_manager as pm_mod
+
+    order: list[str] = []
+    closed_fds: list[int] = []
+    sent: list[tuple[int, int]] = []
+    real_close = os.close
+
+    def _fake_open(pid: int, _flags: int = 0) -> int:
+        order.append(f"open:{pid}")
+        return 7777
+
+    def _fake_check(pid: int, st: int) -> str:
+        order.append(f"check:{pid}:{st}")
+        return pm_mod._WORKER_ALIVE
+
+    def _fake_send(fd: int, sig: int) -> None:
+        order.append(f"send:{fd}:{int(sig)}")
+        sent.append((fd, int(sig)))
+
+    def _fake_close(fd: int) -> None:
+        if fd == 7777:
+            closed_fds.append(fd)
+            return
+        real_close(fd)
+
+    pidfds: dict[tuple[int, int], int] = {}
+    with (
+        mock.patch("os.pidfd_open", side_effect=_fake_open),
+        mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_fake_check),
+        mock.patch("signal.pidfd_send_signal", side_effect=_fake_send),
+        mock.patch("os.close", side_effect=_fake_close),
+        mock.patch("os.kill", side_effect=AssertionError("os.kill must not be used")),
+    ):
+        state, signaled = pm_mod._signal_verified_worker(1234, 5678, signal.SIGTERM, pidfds)
+        assert (state, signaled) == (pm_mod._WORKER_ALIVE, True)
+        assert order == ["open:1234", "check:1234:5678", f"send:7777:{int(signal.SIGTERM)}"]
+        assert pidfds == {(1234, 5678): 7777}
+
+        # Reuse cached pidfd on SIGKILL escalation without re-opening.
+        state2, signaled2 = pm_mod._signal_verified_worker(1234, 5678, signal.SIGKILL, pidfds)
+        assert (state2, signaled2) == (pm_mod._WORKER_ALIVE, True)
+        assert sent == [(7777, int(signal.SIGTERM)), (7777, int(signal.SIGKILL))]
+
+    # On start_time mismatch (_WORKER_DEAD), pidfd is closed immediately and never signaled.
+    order.clear()
+    closed_fds.clear()
+    pidfds_dead: dict[tuple[int, int], int] = {}
+    with (
+        mock.patch("os.pidfd_open", side_effect=_fake_open),
+        mock.patch.object(pm_mod, "_check_verified_worker_state", return_value=pm_mod._WORKER_DEAD),
+        mock.patch(
+            "signal.pidfd_send_signal", side_effect=AssertionError("must not signal dead PID")
+        ),
+        mock.patch("os.close", side_effect=_fake_close),
+    ):
+        state3, signaled3 = pm_mod._signal_verified_worker(1234, 9999, signal.SIGTERM, pidfds_dead)
+        assert (state3, signaled3) == (pm_mod._WORKER_DEAD, False)
+        assert closed_fds == [7777]
+        assert pidfds_dead == {}
+
+    # ENOSYS from pidfd_open falls back to verified os.kill.
+    import errno
+
+    kill_calls: list[tuple[int, int]] = []
+    pidfds_fb: dict[tuple[int, int], int] = {}
+    with (
+        mock.patch("os.pidfd_open", side_effect=OSError(errno.ENOSYS, "no pidfd_open")),
+        mock.patch.object(
+            pm_mod, "_check_verified_worker_state", return_value=pm_mod._WORKER_ALIVE
+        ),
+        mock.patch("os.kill", side_effect=lambda p, s: kill_calls.append((p, int(s)))),
+    ):
+        st_fb, sig_fb = pm_mod._signal_verified_worker(2222, 3333, signal.SIGTERM, pidfds_fb)
+        assert (st_fb, sig_fb) == (pm_mod._WORKER_ALIVE, True)
+        assert kill_calls == [(2222, int(signal.SIGTERM))]
+        assert pidfds_fb == {}
+
+    # ENOSYS from pidfd_send_signal (both new and cached pidfd) closes FD and falls back to os.kill.
+    for cached in (False, True):
+        kill_calls.clear()
+        closed_fds.clear()
+        pidfds_send_enosys: dict[tuple[int, int], int] = {(2222, 3333): 7777} if cached else {}
+        with (
+            mock.patch("os.pidfd_open", side_effect=_fake_open),
+            mock.patch.object(
+                pm_mod, "_check_verified_worker_state", return_value=pm_mod._WORKER_ALIVE
+            ),
+            mock.patch(
+                "signal.pidfd_send_signal",
+                side_effect=OSError(errno.ENOSYS, "no pidfd_send_signal"),
+            ),
+            mock.patch("os.close", side_effect=_fake_close),
+            mock.patch("os.kill", side_effect=lambda p, s: kill_calls.append((p, int(s)))),
+        ):
+            st_se, sig_se = pm_mod._signal_verified_worker(
+                2222, 3333, signal.SIGKILL, pidfds_send_enosys
+            )
+            assert (st_se, sig_se) == (pm_mod._WORKER_ALIVE, True)
+            assert closed_fds == [7777]
+            assert pidfds_send_enosys == {}
+            assert kill_calls == [(2222, int(signal.SIGKILL))]
+
+    # Non-ENOSYS OSError (e.g., EPERM) stays conservative without falling back to os.kill.
+    pidfds_eperm: dict[tuple[int, int], int] = {}
+    with (
+        mock.patch("os.pidfd_open", side_effect=_fake_open),
+        mock.patch.object(
+            pm_mod, "_check_verified_worker_state", return_value=pm_mod._WORKER_ALIVE
+        ),
+        mock.patch("signal.pidfd_send_signal", side_effect=OSError(errno.EPERM, "perm denied")),
+        mock.patch("os.kill", side_effect=AssertionError("must not fall back on EPERM")),
+    ):
+        st_ep, sig_ep = pm_mod._signal_verified_worker(2222, 3333, signal.SIGTERM, pidfds_eperm)
+        assert (st_ep, sig_ep) == (pm_mod._WORKER_ALIVE, False)
+        assert pidfds_eperm == {(2222, 3333): 7777}
+
+
+@pytest.mark.cpu_only
+def test_python_frontend_affinity_marker_failure_cleanup_errors_unlimited_drain_and_env_knobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify affinity-marker OSError, cleanup failures, unlimited drain, keep-alive, and GC."""
+    import contextlib
+    import gc
+    import types
+
+    from fastapi import FastAPI
+
+    from tensorrt_llm.serve._supervised import python_frontend as pyfe
+    from tensorrt_llm.serve._supervised.protocol import msg_enable_serving, msg_engine_state
+
+    def _make_listen_and_channel() -> tuple[BootstrapPayload, ControlChannel, ControlChannel, int]:
+        listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_sock.bind(("127.0.0.1", 0))
+        listen_sock.listen(16)
+        port = int(listen_sock.getsockname()[1])
+        fd = os.dup(listen_sock.fileno())
+        listen_sock.close()
+        os.set_inheritable(fd, False)
+        p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        boot = BootstrapPayload(
+            version=PROTOCOL_VERSION,
+            instance_id="test-fe",
+            engine_epoch="ep1",
+            session_id="sess1",
+            lane_id=0,
+            listen_fds=(ListenFdSpec(kind="public", fd=fd),),
+            engine_endpoints={"transport": "zmq", "request_addr": "ipc:///tmp/unused"},
+            credential_fd=None,
+            frontend_config_fd=-1,
+        )
+        return boot, ControlChannel(p_sock), ControlChannel(c_sock), port
+
+    def _recv_msg(ch: ControlChannel, timeout: float = 5.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msgs = ch.read_messages()
+            if msgs:
+                return msgs[0]
+            time.sleep(0.01)
+        raise AssertionError("Timed out waiting for control message")
+
+    # 1. Invalid TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT (process env AND YAML env_overrides) fails startup.
+    monkeypatch.setenv("TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT", "0")
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    try:
+        rc = asyncio.run(run_frontend(boot, None, {"host": "127.0.0.1", "bound_port": port}, fe_ch))
+        assert rc == 1
+        msg = _recv_msg(sup_ch)
+        assert msg["type"] == "fatal_error"
+        assert msg["stage"] == "startup"
+        assert "positive" in msg["message"]
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+    monkeypatch.setenv("TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT", "11")
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    try:
+        bad_yaml_cfg = {
+            "host": "127.0.0.1",
+            "bound_port": port,
+            "python_compat": {
+                "llm_args": {"env_overrides": {"TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT": "0"}}
+            },
+        }
+        rc = asyncio.run(run_frontend(boot, None, bad_yaml_cfg, fe_ch))
+        assert rc == 1
+        msg = _recv_msg(sup_ch)
+        assert msg["type"] == "fatal_error"
+        assert "positive" in msg["message"]
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+    # 2. YAML env_overrides keep-alive takes precedence over process env, plus affinity marker failure.
+    monkeypatch.setenv("TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT", "11")
+    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
+    captured_keep_alive: list[int] = []
+    real_uvicorn_config = pyfe.uvicorn.Config
+
+    def _capture_config(*args: Any, **kwargs: Any) -> Any:
+        captured_keep_alive.append(kwargs.get("timeout_keep_alive"))
+        return real_uvicorn_config(*args, **kwargs)
+
+    # 2a. Affinity marker OSError fails startup before runtime_ready is sent.
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    bad_marker = tmp_path / "no_such_dir" / "ready.marker"
+
+    class _BadMarkerServer:
+        def __init__(self) -> None:
+            self.app = FastAPI()
+            self._frontend_affinity_ready = False
+            self._multi_frontend = types.SimpleNamespace(is_launcher=True)
+            self._frontend_affinity_ready_path = bad_marker
+
+    bad_srv_holder: list[_BadMarkerServer] = []
+
+    def _bad_marker_builder(_b: Any, _c: Any, _cfg: Any) -> tuple[Any, Any]:
+        srv = _BadMarkerServer()
+        bad_srv_holder.append(srv)
+        return srv, types.SimpleNamespace(_executor=None, shutdown=lambda: None)
+
+    async def _run_bad_marker() -> int:
+        cfg = {
+            "host": "127.0.0.1",
+            "bound_port": port,
+            "python_compat": {
+                "llm_args": {"env_overrides": {"TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT": "17"}}
+            },
+        }
+        task = asyncio.create_task(
+            run_frontend(boot, None, cfg, fe_ch, server_builder=_bad_marker_builder)
+        )
+        try:
+            m1 = await asyncio.to_thread(_recv_msg, sup_ch)
+            assert m1["type"] == "http_listening"
+            assert sup_ch.send_raw(msg_engine_state("READY"))
+            m2 = await asyncio.to_thread(_recv_msg, sup_ch)
+            assert m2["type"] == "fatal_error"
+            assert m2["stage"] == "startup"
+            assert sup_ch.send_raw(msg_drain(500))
+            return await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    try:
+        with mock.patch.object(pyfe.uvicorn, "Config", side_effect=_capture_config):
+            rc = asyncio.run(_run_bad_marker())
+        assert rc == 1
+        assert captured_keep_alive == [17]
+        assert bad_srv_holder and bad_srv_holder[0]._frontend_affinity_ready is False
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+    # 3a. Lifespan-only shutdown error returns rc=1 AND still calls llm.shutdown() + GC disable.
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    gc_disable_calls: list[bool] = []
+    llm_shutdown_called = False
+
+    @contextlib.asynccontextmanager
+    async def _failing_lifespan(_app: FastAPI):
+        yield
+        raise RuntimeError("boom during lifespan exit")
+
+    def _lifespan_fail_builder(_b: Any, _c: Any, _cfg: Any) -> tuple[Any, Any]:
+        app = FastAPI(lifespan=_failing_lifespan)
+
+        def _ok_shutdown() -> None:
+            nonlocal llm_shutdown_called
+            llm_shutdown_called = True
+
+        return types.SimpleNamespace(app=app), types.SimpleNamespace(
+            _executor=None, shutdown=_ok_shutdown
+        )
+
+    async def _run_single_drain(builder: Any, *, drain_timeout_ms: int | None = None) -> int:
+        task = asyncio.create_task(
+            run_frontend(
+                boot,
+                None,
+                {"host": "127.0.0.1", "bound_port": port},
+                fe_ch,
+                server_builder=builder,
+            )
+        )
+        try:
+            assert (await asyncio.to_thread(_recv_msg, sup_ch))["type"] == "http_listening"
+            assert sup_ch.send_raw(msg_engine_state("READY"))
+            assert (await asyncio.to_thread(_recv_msg, sup_ch))["type"] == "runtime_ready"
+            assert sup_ch.send_raw(msg_enable_serving())
+            frame = msg_drain(drain_timeout_ms)
+            assert json.loads(frame.decode("utf-8"))["timeout_ms"] == drain_timeout_ms
+            assert sup_ch.send_raw(frame)
+            return await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    try:
+        with mock.patch.object(gc, "disable", side_effect=lambda: gc_disable_calls.append(True)):
+            rc = asyncio.run(_run_single_drain(_lifespan_fail_builder))
+        assert gc_disable_calls == [True]
+        assert llm_shutdown_called is True
+        assert rc == 1
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+    # 3b. LLM-only shutdown error (with clean lifespan) independently returns rc=1.
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    lifespan_exited_cleanly = False
+
+    @contextlib.asynccontextmanager
+    async def _ok_lifespan(_app: FastAPI):
+        nonlocal lifespan_exited_cleanly
+        yield
+        lifespan_exited_cleanly = True
+
+    def _llm_fail_builder(_b: Any, _c: Any, _cfg: Any) -> tuple[Any, Any]:
+        app = FastAPI(lifespan=_ok_lifespan)
+
+        def _bad_shutdown() -> None:
+            raise RuntimeError("boom during llm shutdown")
+
+        return types.SimpleNamespace(app=app), types.SimpleNamespace(
+            _executor=None, shutdown=_bad_shutdown
+        )
+
+    try:
+        with mock.patch.object(gc, "disable", side_effect=lambda: None):
+            rc = asyncio.run(_run_single_drain(_llm_fail_builder))
+        assert lifespan_exited_cleanly is True
+        assert rc == 1
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+    # 3c. Orphan LLM shutdown failure after attach cancellation must still surface rc=1.
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    builder_started_evt = threading.Event()
+    builder_release_evt = threading.Event()
+    orphan_shutdown_ran = threading.Event()
+
+    def _orphan_fail_builder(_b: Any, _c: Any, _cfg: Any) -> tuple[Any, Any]:
+        builder_started_evt.set()
+        builder_release_evt.wait(timeout=5.0)
+
+        def _orphan_bad_shutdown() -> None:
+            orphan_shutdown_ran.set()
+            raise RuntimeError("boom during orphan llm shutdown")
+
+        return types.SimpleNamespace(app=FastAPI()), types.SimpleNamespace(
+            _executor=None, shutdown=_orphan_bad_shutdown
+        )
+
+    async def _run_orphan_fail() -> int:
+        task = asyncio.create_task(
+            run_frontend(
+                boot,
+                None,
+                {"host": "127.0.0.1", "bound_port": port},
+                fe_ch,
+                server_builder=_orphan_fail_builder,
+            )
+        )
+        try:
+            assert (await asyncio.to_thread(_recv_msg, sup_ch))["type"] == "http_listening"
+            assert sup_ch.send_raw(msg_engine_state("READY"))
+            assert await asyncio.to_thread(builder_started_evt.wait, 5.0)
+            assert sup_ch.send_raw(msg_drain(200))
+            # Let drain cancel attach_task before releasing builder to trigger orphan shutdown.
+            await asyncio.sleep(0.05)
+            builder_release_evt.set()
+            return await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            builder_release_evt.set()
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    try:
+        rc = asyncio.run(_run_orphan_fail())
+        assert orphan_shutdown_ran.is_set()
+        assert rc == 1
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+    # 3d. Synchronous blocking call inside lifespan teardown (e.g. OpenAIServer's
+    #     synchronous generator.shutdown()) blocks the event loop; the OS-thread
+    #     lifespan watchdog must still fire instead of hanging forever.
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    unblock_sync_lifespan = threading.Event()
+    lifespan_force_exits: list[int] = []
+
+    def _sync_blocking_lifespan_builder(_b: Any, _c: Any, _cfg: Any) -> tuple[Any, Any]:
+        @contextlib.asynccontextmanager
+        async def _blocking_lifespan(_app: FastAPI):
+            yield
+            unblock_sync_lifespan.wait(timeout=10.0)
+
+        return types.SimpleNamespace(
+            app=FastAPI(lifespan=_blocking_lifespan)
+        ), types.SimpleNamespace(_executor=None, shutdown=lambda: None)
+
+    def _record_lifespan_exit(code: int) -> None:
+        lifespan_force_exits.append(code)
+        unblock_sync_lifespan.set()
+
+    try:
+        with (
+            mock.patch.object(gc, "disable", side_effect=lambda: None),
+            mock.patch.object(pyfe.os, "_exit", side_effect=_record_lifespan_exit),
+        ):
+            # 200ms drain timeout -> lifespan_watchdog fires at ~1.2s, well before 5s wait_for.
+            asyncio.run(_run_single_drain(_sync_blocking_lifespan_builder, drain_timeout_ms=200))
+        assert lifespan_force_exits == [1]
+    finally:
+        unblock_sync_lifespan.set()
+        sup_ch.close()
+        fe_ch.close()
+
+    # 4. Unlimited drain followed by control-channel EOF must NOT hang on an in-flight request.
+    boot, sup_ch, fe_ch, port = _make_listen_and_channel()
+    req_entered = asyncio.Event()
+    req_release = asyncio.Event()
+
+    def _slow_req_builder(_b: Any, _c: Any, _cfg: Any) -> tuple[Any, Any]:
+        app = FastAPI()
+
+        @app.get("/slow")
+        async def _slow() -> dict[str, str]:
+            req_entered.set()
+            await req_release.wait()
+            return {"status": "done"}
+
+        return types.SimpleNamespace(app=app), types.SimpleNamespace(
+            _executor=None, shutdown=lambda: None
+        )
+
+    async def _run_unlimited_drain_then_eof() -> int:
+        task = asyncio.create_task(
+            run_frontend(
+                boot,
+                None,
+                {"host": "127.0.0.1", "bound_port": port},
+                fe_ch,
+                server_builder=_slow_req_builder,
+            )
+        )
+        req_task: asyncio.Task[None] | None = None
+        try:
+            assert (await asyncio.to_thread(_recv_msg, sup_ch))["type"] == "http_listening"
+            assert sup_ch.send_raw(msg_engine_state("READY"))
+            assert (await asyncio.to_thread(_recv_msg, sup_ch))["type"] == "runtime_ready"
+            assert sup_ch.send_raw(msg_enable_serving())
+            # Give event loop a tick so enable_serving flips shell to SERVING.
+            await asyncio.sleep(0.05)
+
+            def _do_http_get() -> None:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                try:
+                    conn.request("GET", "/slow")
+                    with contextlib.suppress(Exception):
+                        conn.getresponse().read()
+                finally:
+                    conn.close()
+
+            req_task = asyncio.create_task(asyncio.to_thread(_do_http_get))
+            await asyncio.wait_for(req_entered.wait(), timeout=5.0)
+
+            # Start unlimited drain while /slow is in-flight.
+            assert sup_ch.send_raw(msg_drain(None))
+            await asyncio.sleep(0.1)
+            assert not task.done(), "unlimited drain must wait while request is still in-flight"
+
+            # Supervisor crashes (EOF) while unlimited drain is active -> must switch to bounded exit.
+            sup_ch.close()
+            # Keep /slow blocked until frontend exits boundedly; release in finally.
+            return await asyncio.wait_for(task, timeout=4.0)
+        finally:
+            req_release.set()
+            if req_task is not None and not req_task.done():
+                req_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await req_task
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    force_exits: list[int] = []
+    try:
+        with (
+            mock.patch.object(gc, "disable", side_effect=lambda: None),
+            mock.patch.object(pyfe.os, "_exit", side_effect=force_exits.append),
+        ):
+            asyncio.run(_run_unlimited_drain_then_eof())
+        assert force_exits == []
+    finally:
+        sup_ch.close()
+        fe_ch.close()
+
+
+@pytest.mark.cpu_only
+def test_proc_manager_unlimited_drain_breaks_on_second_signal_or_lost_contact() -> None:
+    """Unlimited drain: pre-existing 2nd signal, per-lane EOF isolation, fatal_error, engine_fatal."""
+    from tensorrt_llm.serve._supervised import proc_manager as pm_mod
+    from tensorrt_llm.serve._supervised.proc_manager import _EngineSlot, _FrontendSlot
+    from tensorrt_llm.serve._supervised.protocol import msg_engine_fatal, msg_fatal_error
+
+    def _make_stub_pm() -> ProcManager:
+        spec = SupervisorSpec(
+            instance_id="unlimited-drain-guard",
+            mode="external_grpc",
+            frontend_kind="python",
+            frontend_cmd=["/bin/true"],
+            num_frontends=1,
+            host="127.0.0.1",
+            port=0,
+            grpc_target="127.0.0.1:50051",
+            drain_timeout_ms=None,
+            kill_grace_s=0.1,
+        )
+        return ProcManager(spec)
+
+    # 1. Two signals arriving BEFORE _shutdown_all must break unlimited drain immediately.
+    pm1 = _make_stub_pm()
+    p_sock1, c_sock1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
+        slot1 = _FrontendSlot(
+            lane_id=0, proc=fake_proc, pgid=999991, channel=ControlChannel(p_sock1)
+        )
+        pm1._frontends = [slot1]
+        pm1._stop_signal_count = 2
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=AssertionError("must not sleep")),
+        ):
+            pm1._shutdown_all(drain_timeout_ms=None)
+        assert slot1.drain_sent is True
+    finally:
+        pm1._selector.close()
+        p_sock1.close()
+        c_sock1.close()
+
+    # 2a. Two frontends: lane 0 closes control channel and exits cleanly early -> MUST NOT
+    #     truncate lane 1's unlimited drain (which finishes at t=6.0s > 2.0s) or flag error.
+    pm_multi = _make_stub_pm()
+    p_l0, c_l0 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p_l1, c_l1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fake_clock_m = [0.0]
+        l0_proc = mock.MagicMock()
+        l0_proc.poll.side_effect = lambda: 0 if fake_clock_m[0] >= 1.0 else None
+        l0_proc.wait.return_value = 0
+        l1_proc = mock.MagicMock()
+        l1_proc.poll.side_effect = lambda: 0 if fake_clock_m[0] >= 6.0 else None
+        l1_proc.wait.return_value = 0
+        pm_multi._frontends = [
+            _FrontendSlot(lane_id=0, proc=l0_proc, pgid=999980, channel=ControlChannel(p_l0)),
+            _FrontendSlot(lane_id=1, proc=l1_proc, pgid=999981, channel=ControlChannel(p_l1)),
+        ]
+        l0_closed = [False]
+
+        def _adv_sleep_m(dt: float) -> None:
+            if not l0_closed[0]:
+                l0_closed[0] = True
+                c_l0.close()
+            fake_clock_m[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock_m[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep_m),
+        ):
+            pm_multi._shutdown_all(drain_timeout_ms=None)
+        assert fake_clock_m[0] >= 6.0
+        assert pm_multi._teardown_error is False
+    finally:
+        pm_multi._selector.close()
+        for s in (p_l0, c_l0, p_l1, c_l1):
+            s.close()
+
+    # 2b. Frontend closing its control channel AFTER receiving drain but staying wedged
+    #     must bound wait and flag _teardown_error.
+    pm2 = _make_stub_pm()
+    p_sock2, c_sock2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fake_proc2 = mock.MagicMock()
+        fake_proc2.poll.return_value = None
+        fake_proc2.wait.return_value = 0
+        slot2 = _FrontendSlot(
+            lane_id=0, proc=fake_proc2, pgid=999992, channel=ControlChannel(p_sock2)
+        )
+        pm2._frontends = [slot2]
+        fake_clock = [0.0]
+        closed_once = [False]
+
+        def _adv_sleep(dt: float) -> None:
+            if not closed_once[0]:
+                closed_once[0] = True
+                c_sock2.close()
+            fake_clock[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep),
+        ):
+            pm2._shutdown_all(drain_timeout_ms=None)
+        assert closed_once[0] is True
+        assert fake_clock[0] <= 3.5
+        assert pm2._teardown_error is True
+    finally:
+        pm2._selector.close()
+        p_sock2.close()
+        c_sock2.close()
+
+    # 3. Frontend sending fatal_error over an OPEN control channel during unlimited drain
+    #    must bound wait and set _teardown_error even while the process stays alive.
+    pm_fe_fatal = _make_stub_pm()
+    p_ff, c_ff = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fake_ff = mock.MagicMock()
+        fake_ff.poll.return_value = None
+        fake_ff.wait.return_value = 0
+        pm_fe_fatal._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_ff, pgid=999995, channel=ControlChannel(p_ff))
+        ]
+        c_ff_ch = ControlChannel(c_ff)
+        fake_clock_ff = [0.0]
+        sent_fatal = [False]
+
+        def _adv_sleep_ff(dt: float) -> None:
+            if not sent_fatal[0]:
+                sent_fatal[0] = True
+                assert c_ff_ch.send_raw(msg_fatal_error("runtime", "ENGINE_LOST", "gRPC down"))
+            fake_clock_ff[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock_ff[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep_ff),
+        ):
+            pm_fe_fatal._shutdown_all(drain_timeout_ms=None)
+        assert sent_fatal[0] is True
+        assert fake_clock_ff[0] <= 3.5
+        assert pm_fe_fatal._teardown_error is True
+    finally:
+        pm_fe_fatal._selector.close()
+        p_ff.close()
+        c_ff.close()
+
+    # 4. EngineController sending engine_fatal over an OPEN channel during unlimited drain
+    #    must bound wait and set _teardown_error; late engine_ready metadata must also be
+    #    recorded for teardown without broadcasting READY.
+    spec3 = SupervisorSpec(
+        instance_id="unlimited-drain-eng-fatal",
+        mode="external_grpc",
+        frontend_kind="python",
+        frontend_cmd=["/bin/true"],
+        num_frontends=1,
+        host="127.0.0.1",
+        port=0,
+        grpc_target="127.0.0.1:50051",
+        drain_timeout_ms=None,
+        engine_shutdown_timeout_ms=100,
+        kill_grace_s=0.1,
+    )
+    pm3 = ProcManager(spec3)
+    p_sock3, c_sock3 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    pe_sock3, ce_sock3 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        from tensorrt_llm.serve._supervised.protocol import msg_engine_ready
+
+        fake_fe3 = mock.MagicMock()
+        fake_fe3.poll.return_value = None
+        fake_fe3.wait.return_value = 0
+        fake_eng3 = mock.MagicMock()
+        fake_eng3.poll.return_value = None
+        fake_eng3.wait.return_value = 1
+        pm3._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_fe3, pgid=999993, channel=ControlChannel(p_sock3))
+        ]
+        pm3._engine = _EngineSlot(proc=fake_eng3, pgid=999994, channel=ControlChannel(pe_sock3))
+        ce_ch3 = ControlChannel(ce_sock3)
+        c_ch3 = ControlChannel(c_sock3)
+        fake_clock3 = [0.0]
+        sent_eng_fatal = [False]
+
+        def _adv_sleep3(dt: float) -> None:
+            if not sent_eng_fatal[0]:
+                sent_eng_fatal[0] = True
+                assert ce_ch3.send_raw(
+                    msg_engine_ready(
+                        "epoch-drain",
+                        response_shm_token="tok_drain_123",
+                        worker_identities=[{"pid": 424242, "start_time": 99}],
+                        expected_worker_count=1,
+                    )
+                )
+                assert ce_ch3.send_raw(msg_engine_fatal("runtime", "WORKER_DIED", "rank 1 died"))
+            fake_clock3[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock3[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep3),
+        ):
+            pm3._shutdown_all(drain_timeout_ms=None)
+        assert sent_eng_fatal[0] is True
+        assert fake_clock3[0] <= 4.0
+        assert pm3._teardown_error is True
+        assert pm3._response_shm_token == "tok_drain_123"
+        assert pm3._engine_worker_identities == [(424242, 99)]
+        assert pm3._engine_worker_identities_complete is True
+        # Ensure READY was NOT broadcast to the draining frontend.
+        fe_msgs = c_ch3.read_messages()
+        assert all(m.get("type") != "engine_state" for m in fe_msgs)
+    finally:
+        pm3._selector.close()
+        p_sock3.close()
+        c_sock3.close()
+        pe_sock3.close()
+        ce_sock3.close()
+
+    # 5. Fast non-zero frontend exit (even without fatal_error) during unlimited drain
+    #    must immediately bound sibling lanes instead of hanging forever.
+    pm4 = _make_stub_pm()
+    p4_0, c4_0 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p4_1, c4_1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fe4_0_rc: list[int | None] = [None]
+        fake_fe4_0 = mock.MagicMock()
+        fake_fe4_0.poll.side_effect = lambda: fe4_0_rc[0]
+        fake_fe4_0.wait.return_value = 1
+        fake_fe4_1 = mock.MagicMock()
+        fake_fe4_1.poll.return_value = None
+        fake_fe4_1.wait.return_value = 0
+        pm4._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_fe4_0, pgid=999995, channel=ControlChannel(p4_0)),
+            _FrontendSlot(lane_id=1, proc=fake_fe4_1, pgid=999996, channel=ControlChannel(p4_1)),
+        ]
+        fake_clock4 = [0.0]
+
+        def _adv_sleep4(dt: float) -> None:
+            fake_clock4[0] += max(dt, 0.5)
+            if fake_clock4[0] >= 0.5 and fe4_0_rc[0] is None:
+                fe4_0_rc[0] = 1
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock4[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep4),
+        ):
+            pm4._shutdown_all(drain_timeout_ms=None)
+        assert fake_clock4[0] <= 3.5
+        assert pm4._teardown_error is True
+    finally:
+        pm4._selector.close()
+        p4_0.close()
+        c4_0.close()
+        p4_1.close()
+        c4_1.close()
+
+    # 6. Race-window coverage: (a) frontend sends fatal_error and exits with rc=0 on the same
+    #    poll() tick must still bound sibling lane's unlimited drain and set _teardown_error;
+    #    (b) EngineController sending late engine_ready during Step 2 (after last frontend
+    #    already exited) must still record response_shm_token and worker_identities.
+    pm5 = _make_stub_pm()
+    p5_0, c5_0 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p5_1, c5_1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        c5_0_ch = ControlChannel(c5_0)
+        fe5_0_exited = [False]
+
+        def _fe5_0_poll() -> int | None:
+            if not fe5_0_exited[0]:
+                fe5_0_exited[0] = True
+                assert c5_0_ch.send_raw(
+                    msg_fatal_error("runtime", "LOST", "fast fatal before rc=0")
+                )
+            return 0
+
+        fake_fe5_0 = mock.MagicMock()
+        fake_fe5_0.poll.side_effect = _fe5_0_poll
+        fake_fe5_0.wait.return_value = 0
+        fake_fe5_1 = mock.MagicMock()
+        fake_fe5_1.poll.return_value = None
+        fake_fe5_1.wait.return_value = 0
+        pm5._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_fe5_0, pgid=999997, channel=ControlChannel(p5_0)),
+            _FrontendSlot(lane_id=1, proc=fake_fe5_1, pgid=999998, channel=ControlChannel(p5_1)),
+        ]
+        fake_clock5 = [0.0]
+
+        def _adv_sleep5(dt: float) -> None:
+            fake_clock5[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock5[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep5),
+        ):
+            pm5._shutdown_all(drain_timeout_ms=None)
+        assert fake_clock5[0] <= 3.5
+        assert pm5._teardown_error is True
+    finally:
+        pm5._selector.close()
+        p5_0.close()
+        c5_0.close()
+        p5_1.close()
+        c5_1.close()
+
+    pm6 = ProcManager(spec3)
+    p6_fe, c6_fe = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p6_eng, c6_eng = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        from tensorrt_llm.serve._supervised.protocol import msg_engine_ready
+
+        c6_eng_ch = ControlChannel(c6_eng)
+        eng6_sent_ready = [False]
+
+        def _eng6_poll() -> int | None:
+            if not eng6_sent_ready[0]:
+                eng6_sent_ready[0] = True
+                assert c6_eng_ch.send_raw(
+                    msg_engine_ready(
+                        "epoch-step2",
+                        response_shm_token="tok_step2_456",
+                        worker_identities=[{"pid": 535353, "start_time": 77}],
+                        expected_worker_count=1,
+                    )
+                )
+            return 0
+
+        fake_fe6 = mock.MagicMock()
+        fake_fe6.poll.return_value = 0
+        fake_fe6.wait.return_value = 0
+        fake_eng6 = mock.MagicMock()
+        fake_eng6.poll.side_effect = _eng6_poll
+        fake_eng6.wait.return_value = 0
+        pm6._frontends = [
+            _FrontendSlot(
+                lane_id=0,
+                proc=fake_fe6,
+                pgid=999999,
+                channel=ControlChannel(p6_fe),
+                exited=True,
+                returncode=0,
+            )
+        ]
+        pm6._engine = _EngineSlot(proc=fake_eng6, pgid=999990, channel=ControlChannel(p6_eng))
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod, "_check_verified_worker_state", return_value="dead"),
+        ):
+            pm6._shutdown_all(drain_timeout_ms=None)
+        assert pm6._response_shm_token == "tok_step2_456"
+        assert pm6._engine_worker_identities == [(535353, 77)]
+        assert pm6._engine_worker_identities_complete is True
+    finally:
+        pm6._selector.close()
+        p6_fe.close()
+        c6_fe.close()
+        p6_eng.close()
+        c6_eng.close()
+
+    # 7a. _step_events() handoff race: _stop_requested=True and frontend sends fatal_error
+    #     then exits with rc=0 before _shutdown_all() starts -> channel stays readable so
+    #     _shutdown_all(drain_timeout_ms=None) bounds sibling lane and flags _teardown_error.
+    pm7a = _make_stub_pm()
+    p7a_0, c7a_0 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p7a_1, c7a_1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        c7a_0_ch = ControlChannel(c7a_0)
+
+        def _exit0_after_stop() -> int:
+            pm7a._stop_requested = True
+            assert c7a_0_ch.send_raw(msg_fatal_error("runtime", "LOST", "lost before shutdown"))
+            c7a_0_ch.close()
+            return 0
+
+        fake_fe7a_0 = mock.MagicMock()
+        fake_fe7a_0.poll.side_effect = _exit0_after_stop
+        fake_fe7a_0.wait.return_value = 0
+        fake_fe7a_1 = mock.MagicMock()
+        fake_fe7a_1.poll.return_value = None
+        fake_fe7a_1.wait.return_value = 0
+        pm7a._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_fe7a_0, pgid=999981, channel=ControlChannel(p7a_0)),
+            _FrontendSlot(lane_id=1, proc=fake_fe7a_1, pgid=999982, channel=ControlChannel(p7a_1)),
+        ]
+        pm7a._phase = "SERVING"
+        pm7a._step_events(0)
+        assert pm7a._frontends[0].exited is True
+        assert pm7a._frontends[0].channel.closed is False
+        fake_clock7a = [0.0]
+
+        def _adv_sleep7a(dt: float) -> None:
+            fake_clock7a[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock7a[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep7a),
+        ):
+            pm7a._shutdown_all(drain_timeout_ms=None)
+        assert fake_clock7a[0] <= 3.5
+        assert pm7a._teardown_error is True
+    finally:
+        pm7a._selector.close()
+        p7a_0.close()
+        c7a_0.close()
+        p7a_1.close()
+        c7a_1.close()
+
+    # 7b. PGID wait during frontend teardown + 7c. Peer sends engine_ready and closes socket
+    #     right before send_raw(msg_engine_shutdown) fails -> metadata must still be preserved.
+    for variant in ("pgid_wait", "send_fail"):
+        pm7 = ProcManager(spec3)
+        p7_fe, c7_fe = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        p7_eng, c7_eng = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            c7_eng_ch = ControlChannel(c7_eng)
+            p7_eng_ch = ControlChannel(p7_eng)
+            eng7_polls = [0]
+            send_results: list[bool] = []
+
+            def _send_final_ready() -> None:
+                assert c7_eng_ch.send_raw(
+                    msg_engine_ready(
+                        "epoch-7",
+                        response_shm_token=f"tok_{variant}",
+                        worker_identities=[{"pid": 616161, "start_time": 88}],
+                        expected_worker_count=1,
+                    )
+                )
+                c7_eng_ch.close()
+
+            if variant == "send_fail":
+                real_send_raw = p7_eng_ch.send_raw
+
+                def _race_send_raw(data: bytes, **kwargs: Any) -> bool:
+                    # Inject peer's final engine_ready + close right before send_raw runs.
+                    _send_final_ready()
+                    ok = real_send_raw(data, **kwargs)
+                    send_results.append(ok)
+                    return ok
+
+                p7_eng_ch.send_raw = _race_send_raw  # type: ignore[method-assign]
+
+            def _eng7_poll() -> int | None:
+                eng7_polls[0] += 1
+                if eng7_polls[0] == 1:
+                    return None
+                if variant == "pgid_wait" and eng7_polls[0] == 2:
+                    _send_final_ready()
+                return 0
+
+            fake_fe7 = mock.MagicMock()
+            fake_fe7.poll.return_value = 0
+            fake_fe7.wait.return_value = 0
+            fake_eng7 = mock.MagicMock()
+            fake_eng7.poll.side_effect = _eng7_poll
+            fake_eng7.wait.return_value = 0
+            pm7._frontends = [
+                _FrontendSlot(
+                    lane_id=0,
+                    proc=fake_fe7,
+                    pgid=999983,
+                    channel=ControlChannel(p7_fe),
+                    exited=(variant == "send_fail"),
+                    returncode=0 if variant == "send_fail" else None,
+                )
+            ]
+            pm7._engine = _EngineSlot(proc=fake_eng7, pgid=999984, channel=p7_eng_ch)
+            with (
+                mock.patch.object(
+                    pm_mod,
+                    "_pgid_is_alive",
+                    side_effect=lambda pgid: (
+                        variant == "pgid_wait" and pgid == 999983 and eng7_polls[0] == 1
+                    ),
+                ),
+                mock.patch.object(pm_mod, "_signal_pgid", return_value=None),
+                mock.patch.object(pm_mod, "_check_verified_worker_state", return_value="dead"),
+            ):
+                pm7._shutdown_all(drain_timeout_ms=None)
+            if variant == "send_fail":
+                assert send_results == [False]
+                assert pm7._engine.shutdown_sent is False
+                assert p7_eng_ch.poisoned is True
+            assert pm7._response_shm_token == f"tok_{variant}"
+            assert pm7._engine_worker_identities == [(616161, 88)]
+            assert pm7._engine_worker_identities_complete is True
+        finally:
+            pm7._selector.close()
+            p7_fe.close()
+            c7_fe.close()
+            p7_eng.close()
+            c7_eng.close()
+
+    # 7d. Stop signal arriving inside _unregister_channel() during _poll_children() must NOT
+    #     skip _trigger_failure() after closing the channel; failure is recorded and drain bounded.
+    pm7d = _make_stub_pm()
+    p7d_0, c7d_0 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p7d_1, c7d_1 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        c7d_0_ch = ControlChannel(c7d_0)
+
+        def _exit0_before_unreg() -> int:
+            assert c7d_0_ch.send_raw(msg_fatal_error("runtime", "LOST", "lost before unreg"))
+            c7d_0_ch.close()
+            return 0
+
+        fake_fe7d_0 = mock.MagicMock()
+        fake_fe7d_0.poll.side_effect = _exit0_before_unreg
+        fake_fe7d_0.wait.return_value = 0
+        fake_fe7d_1 = mock.MagicMock()
+        fake_fe7d_1.poll.return_value = None
+        fake_fe7d_1.wait.return_value = 0
+        pm7d._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_fe7d_0, pgid=999985, channel=ControlChannel(p7d_0)),
+            _FrontendSlot(lane_id=1, proc=fake_fe7d_1, pgid=999986, channel=ControlChannel(p7d_1)),
+        ]
+        pm7d._phase = "SERVING"
+        orig_unregister = pm7d._selector.unregister
+
+        def _stop_during_unregister(fd: int) -> Any:
+            pm7d._stop_requested = True
+            pm7d._stop_signal_count = 1
+            return orig_unregister(fd)
+
+        with mock.patch.object(pm7d._selector, "unregister", side_effect=_stop_during_unregister):
+            pm7d._step_events(0)
+        assert pm7d._phase == "FAILED"
+        assert pm7d._exit_code == 1
+        fake_clock7d = [0.0]
+
+        def _adv_sleep7d(dt: float) -> None:
+            fake_clock7d[0] += max(dt, 0.5)
+
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock7d[0]),
+            mock.patch.object(pm_mod.time, "sleep", side_effect=_adv_sleep7d),
+        ):
+            pm7d._shutdown_all(drain_timeout_ms=None)
+        assert fake_clock7d[0] <= 3.5
+    finally:
+        pm7d._selector.close()
+        p7d_0.close()
+        c7d_0.close()
+        p7d_1.close()
+        c7d_1.close()
+
+    # 7e. EngineController EOF racing with stop signal during _unregister_channel(), AND
+    #     EngineController unexpected exit after sending final engine_ready must both
+    #     prevent unbounded drain and preserve worker/SHM metadata.
+    pm7e = ProcManager(spec3)
+    p7e_fe, c7e_fe = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p7e_eng, c7e_eng = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fake_fe7e = mock.MagicMock()
+        fake_fe7e.poll.return_value = None
+        fake_fe7e.wait.return_value = 0
+        fake_eng7e = mock.MagicMock()
+        fake_eng7e.poll.return_value = None
+        fake_eng7e.wait.return_value = 0
+        pm7e._frontends = [
+            _FrontendSlot(lane_id=0, proc=fake_fe7e, pgid=999987, channel=ControlChannel(p7e_fe))
+        ]
+        pm7e._engine = _EngineSlot(proc=fake_eng7e, pgid=999988, channel=ControlChannel(p7e_eng))
+        pm7e._phase = "SERVING"
+        c7e_eng.close()
+        orig_unreg_7e = pm7e._selector.unregister
+
+        def _stop_on_eng_unreg(fd: int) -> Any:
+            pm7e._stop_requested = True
+            pm7e._stop_signal_count = 1
+            return orig_unreg_7e(fd)
+
+        with mock.patch.object(pm7e._selector, "unregister", side_effect=_stop_on_eng_unreg):
+            pm7e._handle_engine_channel(pm7e._engine)
+        assert pm7e._phase == "FAILED"
+        assert pm7e._exit_code == 1
+        fake_clock7e = [0.0]
+        with (
+            mock.patch.object(pm_mod, "_pgid_is_alive", return_value=False),
+            mock.patch.object(pm_mod.time, "monotonic", side_effect=lambda: fake_clock7e[0]),
+            mock.patch.object(
+                pm_mod.time,
+                "sleep",
+                side_effect=lambda dt: fake_clock7e.__setitem__(0, fake_clock7e[0] + max(dt, 0.5)),
+            ),
+        ):
+            pm7e._shutdown_all(drain_timeout_ms=None)
+        assert fake_clock7e[0] <= 4.0
+        assert pm7e._teardown_error is True
+    finally:
+        pm7e._selector.close()
+        p7e_fe.close()
+        c7e_fe.close()
+        p7e_eng.close()
+        c7e_eng.close()
+
+    pm7f = ProcManager(spec3)
+    p7f_eng, c7f_eng = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        c7f_eng_ch = ControlChannel(c7f_eng)
+
+        def _eng7f_crash_after_ready() -> int:
+            assert c7f_eng_ch.send_raw(
+                msg_engine_ready(
+                    "epoch-7f",
+                    response_shm_token="tok_crash_7f",
+                    worker_identities=[{"pid": 717171, "start_time": 66}],
+                    expected_worker_count=1,
+                )
+            )
+            c7f_eng_ch.close()
+            return 1
+
+        fake_eng7f = mock.MagicMock()
+        fake_eng7f.poll.side_effect = _eng7f_crash_after_ready
+        pm7f._engine = _EngineSlot(proc=fake_eng7f, pgid=999989, channel=ControlChannel(p7f_eng))
+        pm7f._phase = "STARTING"
+        pm7f._step_events(0)
+        assert pm7f._phase == "FAILED"
+        assert pm7f._response_shm_token == "tok_crash_7f"
+        assert pm7f._engine_worker_identities == [(717171, 66)]
+        assert pm7f._engine_worker_identities_complete is True
+    finally:
+        pm7f._selector.close()
+        p7f_eng.close()
+        c7f_eng.close()
