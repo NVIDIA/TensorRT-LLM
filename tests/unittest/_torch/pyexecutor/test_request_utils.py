@@ -2191,7 +2191,9 @@ def test_split_host_media_broadcast() -> None:
 
 
 def _media_export_count(case: str) -> int:
-    return {"small": 0, "remote": 0, "low_space": 0, "partial": 2}.get(case, 1)
+    if case in ("small", "remote", "pp_remote", "low_space"):
+        return 0
+    return 2 if case == "partial" else 1
 
 
 def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
@@ -2205,7 +2207,8 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
     from tensorrt_llm.logger import logger
 
     comm = MPI.COMM_WORLD
-    pp = case in ("pp", "pp_retry")
+    pp = case.startswith("pp")
+    async_send = case == "pp_async"
     adp = case == "adp"
     dist = MPIDist(
         Mapping(
@@ -2246,11 +2249,22 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
             obj.requests[0].control_id = lambda: None
         result = broadcast(obj, root=root)
         calls.append(isinstance(result, _Envelope))
-        if isinstance(result, _Envelope) and comm.rank == 1 and case == "partial":
+        if isinstance(result, _Envelope) and (
+            (case == "partial" and comm.rank == 1) or (case == "three_ranks" and comm.rank == 2)
+        ):
             result.handles[-1].info["storage_size"] += 1
         return result
 
-    send, recv = dist.send_object, dist.recv_object
+    send, isend, recv = dist.send_object, dist.isend_object, dist.recv_object
+    wait = Mock()
+    waited_before_reply = False
+
+    def capture_isend(obj: object, dest: int, tag: int = 0) -> SimpleNamespace:
+        calls.append(isinstance(obj, _Envelope))
+        pending = isend(obj, dest, tag)
+        assert pending is not None
+        wait.side_effect = pending.wait
+        return SimpleNamespace(wait=wait)
 
     def capture_send(obj: object, dest: int, tag: int = 0) -> None:
         if comm.rank == 0 and tag == dist.pp_size:
@@ -2258,6 +2272,9 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
         send(obj, dest, tag)
 
     def capture_recv(src: int, tag: int = 0) -> object:
+        nonlocal waited_before_reply
+        if async_send and comm.rank == 0:
+            waited_before_reply = wait.call_count == 1
         obj = recv(src, tag)
         if comm.rank == 1 and tag == dist.pp_size:
             calls.append(isinstance(obj, _Envelope))
@@ -2274,12 +2291,13 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
         patch.object(dist, "broadcast", capture),
         (
             patch("tensorrt_llm._utils._local_comm", MPI.COMM_SELF)
-            if case == "remote"
+            if case in ("remote", "pp_remote")
             else nullcontext()
         ),
         patch.object(dist, "send_object", capture_send),
+        patch.object(dist, "isend_object", capture_isend),
         patch.object(dist, "recv_object", capture_recv),
-        patch.dict(os.environ, {"TRTLLM_PP_REQ_SEND_ASYNC": "0"}),
+        patch.dict(os.environ, {"TRTLLM_PP_REQ_SEND_ASYNC": "1" if async_send else "0"}),
         patch.object(logger, "warning_once") as warn,
         patch.object(SharedTensorContainer, "dump_to_dict", record),
         (
@@ -2328,6 +2346,8 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
     clean = not any(os.path.exists(path) for path in files)
     if comm.rank == 0:
         correct &= len(files) == _media_export_count(case) * (comm.size - 1)
+        if async_send:
+            correct &= waited_before_reply
         if case == "low_space":
             correct &= warn.call_count == 1
     return correct, isolated, clean, calls
@@ -2350,9 +2370,21 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
         ("view", [True, False]),
         ("cancel", [True]),
         ("failed", []),
+        ("pp_async", [True]),
+        ("pp_remote", [False]),
     ],
 )
 def test_local_media_broadcast(mpi_pool_executor, case: str, expected: list[bool]) -> None:
+    _check_media_broadcast(mpi_pool_executor, case, expected)
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [3], indirect=True)
+def test_three_rank_media_broadcast(mpi_pool_executor) -> None:
+    """Only rank one consumes the export before the group retries with bytes."""
+    _check_media_broadcast(mpi_pool_executor, "three_ranks", [True, False])
+
+
+def _check_media_broadcast(mpi_pool_executor, case: str, expected: list[bool]) -> None:
     """Exercise the real MPI transport and check each export before the next request."""
     import os
 
@@ -2365,8 +2397,9 @@ def test_local_media_broadcast(mpi_pool_executor, case: str, expected: list[bool
         if available < required:
             pytest.skip(f"{case} needs {required} bytes in /dev/shm, only {available} available")
 
-    results = list(mpi_pool_executor.starmap(_broadcast_media_rank, [(case,)] * 2))
-    assert results == [(True, True, True, expected)] * 2, case
+    mpi_pool_size = mpi_pool_executor.num_workers
+    results = list(mpi_pool_executor.starmap(_broadcast_media_rank, [(case,)] * mpi_pool_size))
+    assert results == [(True, True, True, expected)] * mpi_pool_size, case
 
 
 def _owner_prompt_fetch_rank(prompts_to_owners: bool) -> list:
