@@ -113,6 +113,7 @@ if TYPE_CHECKING:
 
 class _FakeLlm:
     _executor: SimpleNamespace
+    _collective_rpc: Callable[[str, tuple], list]
     input_processor: SimpleNamespace
     llm_id: str
     check_health: Callable[[], bool]
@@ -2492,6 +2493,10 @@ async def test_worker_profile_control_drains_and_fences_generate(engine_routing,
             if engine_routing:
                 await server._refresh_inference_health()
                 await check_health("liveness", False)
+                await rejected(control.GetServerInfo(info_req), grpc.StatusCode.UNAVAILABLE)
+                await rejected(
+                    control.GetLoad(server_pb2.GetLoadRequest()), grpc.StatusCode.UNAVAILABLE
+                )
             await rejected(
                 inference.Generate(request, metadata=() if engine_routing else new).read(),
                 grpc.StatusCode.FAILED_PRECONDITION,

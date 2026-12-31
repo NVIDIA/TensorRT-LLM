@@ -267,6 +267,7 @@ async def test_coordinator_refreshes_selected_worker_only():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("standalone", [False, True])
 async def test_authenticated_control_route(monkeypatch, standalone):
+    from fastapi.routing import APIRoute
     from yarl import URL
 
     from tensorrt_llm.serve.api.ops.worker_profiles.api_router import attach_coordinator
@@ -288,7 +289,9 @@ async def test_authenticated_control_route(monkeypatch, standalone):
     else:
         app.router.route_class = KvHintsRoute
         attach_coordinator(app, service, "test-key")
-    route = next(route for route in app.routes if route.path == endpoint)
+    route = next(
+        route for route in app.routes if isinstance(route, APIRoute) and route.path == endpoint
+    )
     assert type(route) is app.router.route_class
     command = SwitchProfile(
         worker_id=worker.worker_id, expected_epoch=0, operation_id="same", target_profile="a"

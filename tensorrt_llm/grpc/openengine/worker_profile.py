@@ -60,7 +60,9 @@ class WorkerProfileControl(worker_profile_pb2_grpc.WorkerProfileControlServicer)
     async def SwitchWorkerProfile(self, request, context):
         await self._authenticate("SwitchWorkerProfile", request, context)
         if not request.HasField("expected_epoch"):
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected_epoch is required")
+            return await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "expected_epoch is required"
+            )
         try:
             command = SwitchProfile(
                 worker_id=request.worker_id,
@@ -69,17 +71,17 @@ class WorkerProfileControl(worker_profile_pb2_grpc.WorkerProfileControlServicer)
                 operation_id=request.operation_id,
             )
         except ValidationError:
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Invalid profile command")
+            return await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Invalid profile command")
         try:
             result = await self.worker.switch(command)
         except ValueError as error:
             if self.worker.state != "FAILED":
-                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
-            await context.abort(grpc.StatusCode.INTERNAL, "Worker activation failed")
+                return await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(error))
+            return await context.abort(grpc.StatusCode.INTERNAL, "Worker activation failed")
         except Exception:
-            await context.abort(grpc.StatusCode.INTERNAL, "Worker activation failed")
+            return await context.abort(grpc.StatusCode.INTERNAL, "Worker activation failed")
         if "error" in result:
-            await context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, result["error"])
+            return await context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, result["error"])
         # A lost reply can be retried after a later switch. Return the original
         # snapshot and rank vote together, never a mixture of two epochs.
         response = pb.SwitchWorkerProfileResponse(

@@ -256,7 +256,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         kv_transfer_backend = self._live_kv_transfer_backend(facts)
         profiles = self._profiles
         await self._check_routing_available(context)
-        epoch = profiles.epoch if profiles is not None and self._routing_facts is None else None
+        epoch = profiles.epoch if profiles is not None else None
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
@@ -384,7 +384,11 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                     "Per-rank KV capacity is unavailable",
                 )
 
-        if epoch is not None and (profiles.state != "ACTIVE" or profiles.epoch != epoch):
+        if (
+            profiles is not None
+            and self._routing_facts is None
+            and (profiles.state != "ACTIVE" or profiles.epoch != epoch)
+        ):
             await context.abort(
                 grpc.StatusCode.UNAVAILABLE, "Worker profile changed during discovery"
             )
