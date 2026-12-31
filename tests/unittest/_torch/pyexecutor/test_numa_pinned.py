@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import mmap
 from contextlib import AbstractContextManager, nullcontext
 from unittest.mock import patch
@@ -109,6 +110,8 @@ def two_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_unsafe_placement_skips_both_allocators(
     refusal: AbstractContextManager, reason: str
 ) -> None:
+    # Run earlier tests' finalizers now; they log through the logger this test patches.
+    gc.collect()
     with (
         refusal,
         patch.object(driver, "cuCtxGetCurrent") as get_context,
