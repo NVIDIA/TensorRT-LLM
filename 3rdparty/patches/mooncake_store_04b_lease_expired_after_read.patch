@@ -1,0 +1,108 @@
+diff --git a/docs/source/api-reference/python/mooncake-store.md b/docs/source/api-reference/python/mooncake-store.md
+index 70c78439..2bb46b7b 100644
+--- a/docs/source/api-reference/python/mooncake-store.md
++++ b/docs/source/api-reference/python/mooncake-store.md
+@@ -3145,8 +3145,9 @@ Get sessions cache a filtered `QueryResult` (one complete supported replica,
+ plus lease). Range calls only check the cached lease locally (zero Master RPCs),
+ and each request re-checks it once its transfer completes: if the cached lease
+ lapsed while the read was in flight, the call returns `LEASE_EXPIRED`, the
+-result is discarded, and the session is dropped. LOCAL_DISK reads additionally
+-report `OBJECT_HAS_LEASE` when the restored offload buffer outlives its GC TTL.
++result is discarded, and the session is dropped. LOCAL_DISK reads also report
++`LEASE_EXPIRED` when the restored offload buffer outlived its GC TTL by the
++time the read completed (the session is kept; no transfer is in flight).
+ The MEMORY path remains zero-copy via `BatchTransferReadRanges`. DFS replicas
+ are read into request-scoped host staging and then scattered to host or device
+ destinations; for device destinations, staging first uses the fixed-capacity
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 3669d608..28e41731 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -7714,8 +7714,10 @@ void RealClient::execute_session_local_disk_range_reads(
+             // guard.
+             if (invalidate_expired_get_session(*request, results)) continue;
+             if (lease.LeaseExpired()) {
++                // The transfer completed, so nothing can still write the
++                // buffer: the lease lapsed and the bytes may be stale.
+                 results[request->result_index] =
+-                    static_cast<int>(toInt(ErrorCode::OBJECT_HAS_LEASE));
++                    static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
+                 continue;
+             }
+             results[request->result_index] =
+@@ -9536,7 +9538,8 @@ RealClient::batch_get_into_offload_object_internal(
+         return result;
+     }
+     if (lease.LeaseExpired()) {
+-        return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
++        // The read completed: no write is in flight, the lease lapsed.
++        return tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
+     }
+     return {};
+ }
+diff --git a/mooncake-store/tests/pybind_client_test.cpp b/mooncake-store/tests/pybind_client_test.cpp
+index 0e71e564..2a274891 100644
+--- a/mooncake-store/tests/pybind_client_test.cpp
++++ b/mooncake-store/tests/pybind_client_test.cpp
+@@ -1956,6 +1956,61 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
+     EXPECT_EQ(reader->tearDownAll(), 0);
+ }
+ 
++// An SSD read that completes after the owner buffer GC TTL (0 here) reports
++// LEASE_EXPIRED: nothing is in flight, so the caller may recompute the page.
++TEST_F(RealClientTest, TestSsdReadAfterBufferTtlIsLeaseExpired) {
++    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
++    ScopedEnvVar backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
++                         "bucket_storage_backend");
++    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
++    ScopedEnvVar gc_ttl("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS", "0");
++    char path[] = "/tmp/mooncake_ssd_ttl_XXXXXX";
++    ASSERT_NE(mkdtemp(path), nullptr);
++    ssd_path_ = path;
++    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
++                                  .set_enable_offload(true)
++                                  .set_default_kv_lease_ttl(1000)
++                                  .build()));
++    master_address_ = master_.master_address();
++    const std::string owner = "localhost:17824";
++    ASSERT_EQ(py_client_->setup_real(
++                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
++                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
++              0);
++    auto reader = RealClient::create();
++    ASSERT_EQ(reader->setup_real("localhost:17825", "P2PHANDSHAKE", 0, 0, "tcp",
++                                 "", master_address_),
++              0);
++    const std::string key = "ssd_ttl", src(256, 's');
++    std::string dst(src.size(), 0);
++    ASSERT_EQ(reader->register_buffer(dst.data(), dst.size()), 0);
++    ASSERT_EQ(py_client_->put(key, std::span<const char>(src)), 0);
++    bool on_disk = false;
++    for (int i = 0; i < 200 && !on_disk; ++i) {
++        for (const auto& r : py_client_->get_replica_desc(key))
++            on_disk |= r.is_local_disk_replica() &&
++                       r.status == ReplicaStatus::COMPLETE;
++        if (!on_disk)
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    }
++    ASSERT_TRUE(on_disk);
++    std::this_thread::sleep_for(std::chrono::milliseconds(1050));  // lease
++    ASSERT_EQ(py_client_->batch_replica_clear({key}, owner).size(), 1u);
++    const int expired = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
++    EXPECT_EQ(reader->get_into(key, dst.data(), dst.size()), expired);
++    ASSERT_EQ(reader->batch_get_session_start({key}), std::vector<int>{0});
++    EXPECT_EQ(reader->batch_get_into_multi_buffer_ranges(
++                  {key}, {{dst.data()}}, {{dst.size()}}, {{0}}),
++              std::vector<int>{expired});
++    // The session lease (1 s) still holds: an empty range request succeeds.
++    EXPECT_EQ(
++        reader->batch_get_into_multi_buffer_ranges({key}, {{}}, {{}}, {{}}),
++        std::vector<int>{0});
++    EXPECT_EQ(reader->batch_get_session_end({key}), 0);
++    ASSERT_EQ(reader->unregister_buffer(dst.data()), 0);
++    EXPECT_EQ(reader->tearDownAll(), 0);
++}
++
+ // Abnormal put/get session cases. See check table in PR / review notes.
+ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
+     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
