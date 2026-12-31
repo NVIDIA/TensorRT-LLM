@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
-from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import \
+from tensorrt_llm._torch.attention.metadata.draft.read_only_lengths import \
     set_shared_kv_draft_lengths
 
 if TYPE_CHECKING:

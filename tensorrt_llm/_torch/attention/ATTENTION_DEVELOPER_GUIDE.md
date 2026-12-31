@@ -511,6 +511,11 @@ class per feature and returns `TrtllmCoreMetadata` to the decoder.
   They call the `begin_*` hooks in dependency order and the `end_*` hooks
   in reverse order.
 
+For an external Q-only assistant, the builder pairs `SharedKVCacheLinearDraftMetadata`
+with `ReadOnlyDraftLengthsMetadata`. The assistant reads the same accepted target
+prefix at every step. Other linear drafts use `LinearDraftLengthsMetadata`
+to advance KV lengths as they append tokens.
+
 The builder supports dense TRTLLM attention, MLA, DeepSeek-V4, CSA2 and
 MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
 DFlash, DSpark and suffix automata. The builder raises

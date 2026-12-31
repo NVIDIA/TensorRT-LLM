@@ -1786,14 +1786,37 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     assert hook_events[-1] == ("end_draft_loop", )
 
     if shared_kv_cache:
-        # A Q-only assistant reads the accepted prefix without appending a draft token.
-        view = core.shared_kv_draft_view(num_accepted)
-        assert view.num_contexts == 0
-        assert view.seq_lens_cuda.tolist() == [1] * batch_size
-        assert view.kv_lens_cuda_runtime.tolist() == ([128, 115] if disagg_gen
-                                                      else [5, 12, 23])
-        assert torch.equal(core.kv_lens_cuda, target_kv_lens_cuda_before)
-        assert torch.equal(core.seq_lens_cuda, target_seq_lens_cuda_before)
+        from tensorrt_llm._torch.attention.metadata.draft.read_only_lengths import \
+            ReadOnlyDraftLengthsMetadata
+        from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_linear import \
+            SharedKVCacheLinearDraftMetadata
+
+        # Run the same verification batch with an assistant that reads a frozen prefix.
+        target = build_metadata(
+            [
+                TrtllmCoreMetadata, SharedKVCacheLinearDraftMetadata,
+                ReadOnlyDraftLengthsMetadata
+            ],
+            cfg,
+        )
+        hooks = target.get_metadata(DraftMetadata)
+        assert hooks is not None
+        target.prepare_all(step_inputs)
+        view = hooks.draft_metadata
+        view.prepare_all(step_inputs)
+        if disagg_gen:
+            target.prepare_all(core.inputs)
+        hooks.begin_draft_loop_all(num_accepted)
+        for step in range(runtime_draft_len):
+            hooks.begin_draft_step_all(step)
+            assert view.num_contexts == 0
+            assert view.seq_lens_cuda.tolist() == [1] * batch_size
+            assert view.kv_lens_cuda_runtime.tolist() == (
+                [128, 115] if disagg_gen else [5, 12, 23])
+            hooks.end_draft_step_all(step)
+        hooks.end_draft_loop_all()
+        assert torch.equal(target.kv_lens_cuda, target_kv_lens_cuda_before)
+        assert torch.equal(target.seq_lens_cuda, target_seq_lens_cuda_before)
 
 
 if __name__ == "__main__":

@@ -453,6 +453,23 @@ class Eagle3OneModelSpecMetadata(SpecMetadata):
                 break
 
 
+def _begin_draft_loop(scope: contextlib.ExitStack, hooks: DraftMetadata,
+                      num_accepted_tokens: torch.Tensor):
+    """Prepare the first draft step and restore the target binding on exit."""
+    hooks.begin_draft_loop_all(num_accepted_tokens)
+    scope.callback(hooks.end_draft_loop_all)
+    hooks.begin_draft_step_all(0)
+    draft = hooks.draft_metadata
+    scope.enter_context(bind_attention_metadata(draft))
+    return draft
+
+
+def _end_draft_step(hooks: DraftMetadata, step: int, num_steps: int) -> None:
+    hooks.end_draft_step_all(step)
+    if step + 1 < num_steps:
+        hooks.begin_draft_step_all(step + 1)
+
+
 class Eagle3OneModelWorker(SpecWorkerBase):
     """Unified one-model worker for Eagle3 and MTP Eagle speculative decoding.
 
@@ -837,15 +854,25 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.context_prompt_lookahead_tokens),
         )
 
-        draft_metadata = attn_metadata.shared_kv_draft_view(num_accepted_tokens)
-        draft_metadata.use_spec_decoding = False
-        draft_metadata.padded_num_tokens = None
-        draft_metadata.all_rank_num_tokens = (
-            spec_metadata.subseq_all_rank_num_tokens)
-
         next_draft_tokens = []
-        with bind_attention_metadata(draft_metadata):
-            for draft_step in range(spec_metadata.runtime_draft_len):
+        runtime_draft_len = spec_metadata.runtime_draft_len
+        with contextlib.ExitStack() as draft_scope:
+            if isinstance(attn_metadata, AttentionMetadataV2):
+                draft_hooks = attn_metadata.get_metadata(DraftMetadata)
+                assert draft_hooks is not None
+                draft_metadata = _begin_draft_loop(draft_scope, draft_hooks,
+                                                   num_accepted_tokens)
+            else:
+                draft_hooks = None
+                draft_metadata = attn_metadata.shared_kv_draft_view(
+                    num_accepted_tokens)
+                draft_scope.enter_context(
+                    bind_attention_metadata(draft_metadata))
+            draft_metadata.use_spec_decoding = False
+            draft_metadata.padded_num_tokens = None
+            draft_metadata.all_rank_num_tokens = spec_metadata.subseq_all_rank_num_tokens
+
+            for draft_step in range(runtime_draft_len):
                 if self.guided_decoder is not None:
                     self.guided_decoder.add_draft_batch(
                         draft_input_ids,
@@ -873,6 +900,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     draft_step=draft_step,
                 )
                 next_draft_tokens.append(draft_input_ids)
+                if draft_hooks is not None:
+                    _end_draft_step(draft_hooks, draft_step, runtime_draft_len)
 
         next_draft_tokens = torch.stack(next_draft_tokens, dim=1)
         if self.sa_enhancer is not None:
@@ -981,12 +1010,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 # Clear the flags on failure so the next target step cannot reuse draft selections.
                 draft_scope.callback(_reset_mtp_index_share, attn_metadata)
             if draft_hooks is not None:
-                draft_hooks.begin_draft_loop_all(num_accepted_tokens)
-                draft_scope.callback(draft_hooks.end_draft_loop_all)
-                draft_hooks.begin_draft_step_all(0)
-                draft_attn_metadata = draft_hooks.draft_metadata
-                draft_scope.enter_context(
-                    bind_attention_metadata(draft_attn_metadata))
+                draft_attn_metadata = _begin_draft_loop(draft_scope,
+                                                        draft_hooks,
+                                                        num_accepted_tokens)
             else:
                 draft_attn_metadata = draft_scope.enter_context(
                     self.draft_kv_cache_context(
@@ -1305,9 +1331,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
                 # Update attn_metadata for the next iteration.
                 if draft_hooks is not None:
-                    draft_hooks.end_draft_step_all(i)
-                    if i + 1 < runtime_draft_len:
-                        draft_hooks.begin_draft_step_all(i + 1)
+                    _end_draft_step(draft_hooks, i, runtime_draft_len)
                 elif i == 0:
                     attn_metadata._seq_lens[:batch_size].fill_(1)
                     if step0 is None:  # else: done by the step-0 epilogue
