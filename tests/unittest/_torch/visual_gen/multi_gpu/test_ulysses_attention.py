@@ -874,8 +874,12 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
         )
     assert any(fmha.supports_per_tensor_fp8 for fmha in inner._fmha_manager.fmha_libs)
     context = _PreparedCEContext()
-    attention = UlyssesAttention(
+    auto = UlyssesAttention(
         inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+    )
+    assert auto._ce_exchange is None
+    attention = UlyssesAttention(
+        inner, dist.group.WORLD, ulysses_head_plan="whole", ulysses_ce_context=context
     )
     torch.manual_seed(94 + rank)
     q, k, v = (
@@ -892,13 +896,8 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
             patch.object(
                 attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
             ) as acquire,
-            patch(
-                "tensorrt_llm._torch.visual_gen.attention.backends.parallel.plan_head_groups",
-                return_value=(1, 1),
-            ) as planner,
         ):
             actual = attention(q, k, v)
-        planner.assert_not_called()
         assert fmha.call_count == acquire.call_count == 1
         assert fmha.call_args.kwargs["q"].shape[2] == 2
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -927,7 +926,7 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
 
     context = _PreparedCEContext()
     try:
-        with pytest.raises(ValueError, match="needs ulysses_head_plan 'whole' or 'auto'"):
+        with pytest.raises(ValueError, match="needs ulysses_head_plan 'whole' for CE"):
             UlyssesAttention(
                 inner, dist.group.WORLD, ulysses_head_plan="per_head", ulysses_ce_context=context
             )
@@ -970,8 +969,12 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
     )
     context = _PreparedCEContext()
-    attention = UlyssesAttention(
+    auto = UlyssesAttention(
         inner, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+    )
+    assert auto._ce_exchange is None
+    attention = UlyssesAttention(
+        inner, dist.group.WORLD, ulysses_head_plan="whole", ulysses_ce_context=context
     )
     torch.manual_seed(93 + rank)
     q, k, v = (
@@ -988,13 +991,8 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
             patch.object(
                 attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
             ) as acquire,
-            patch(
-                "tensorrt_llm._torch.visual_gen.attention.backends.parallel.plan_head_groups",
-                return_value=(1, 1),
-            ) as planner,
         ):
             actual = attention(q, k, v)
-        planner.assert_not_called()
         assert fmha.call_count == acquire.call_count == 1
         assert fmha.call_args.kwargs["q"].shape[2] == 2
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -1021,7 +1019,7 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         context.close()
 
     for plan, kwargs, message in (
-        ("per_head", {}, "needs ulysses_head_plan 'whole' or 'auto'"),
+        ("per_head", {}, "needs ulysses_head_plan 'whole' for CE"),
         ("whole", {"static_q_scale": torch.ones((), device="cuda")}, "static Q/K/V scales"),
     ):
         context = _PreparedCEContext()

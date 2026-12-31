@@ -549,13 +549,20 @@ class UlyssesAttention(AttentionBackend):
                 if self._whole_group_fp8 and len(groups) != 1:
                     raise ValueError(
                         f"{type(inner_backend).__name__} per-tensor FP8 needs "
-                        "ulysses_head_plan 'whole' or 'auto'"
+                        "ulysses_head_plan 'whole' for CE"
                     )
             if not self._head_group_backend_supported:
+                assert self._head_group_backend_reason is not None
                 log_ulysses_ce_fallback(
                     ulysses_head_plan,
                     process_group,
                     self._head_group_backend_reason,
+                )
+            elif ulysses_head_plan == "auto" and self._whole_group_fp8:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    "dynamic per-tensor FP8 needs explicit ulysses_head_plan 'whole' for CE",
                 )
             elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
                 log_ulysses_ce_fallback(
@@ -742,25 +749,21 @@ class UlyssesAttention(AttentionBackend):
         if q.device != exchange.device:
             self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
             return None
-        groups = (
-            (self.sharded_num_heads,)
-            if self._whole_group_fp8 and exchange.plan == "auto"
-            else plan_head_groups(
-                self.sharded_num_heads,
-                q.shape[1] * self.world_size,
-                q.shape[0],
-                exchange.sm_count,
-                exchange.plan,
-                query_tile_rows=_CE_QUERY_TILE_ROWS,
-                min_group_heads=self._min_group_heads,
-            )
+        groups = plan_head_groups(
+            self.sharded_num_heads,
+            q.shape[1] * self.world_size,
+            q.shape[0],
+            exchange.sm_count,
+            exchange.plan,
+            query_tile_rows=_CE_QUERY_TILE_ROWS,
+            min_group_heads=self._min_group_heads,
         )
         if self._whole_group_fp8 and len(groups) != 1:
             # Both kernels derive Q/K/V scales from the full tensor. Splitting
             # heads changes those scales.
             self._ce_unavailable("per-tensor FP8 requires one whole head group")
             return None
-        if exchange.plan == "auto" and len(groups) == 1 and not self._whole_group_fp8:
+        if exchange.plan == "auto" and len(groups) == 1:
             self._ce_unavailable("the planner selected one head group")
             return None
         if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
