@@ -3,17 +3,12 @@
 """Final-logit tanh soft-cap, ``cap * tanh(x / cap)``: the Mistral Large 4 checkpoints'
 ``softmax_tanh_gating`` (30.0) applied to the gathered fp32 logits.
 
-Sourcing tier 4, composed from native torch: no engine kernel computes it.
-Rejected at the cheaper rungs, each searched on this build: tier 1,
-``torch.ops.trtllm`` registers no soft-cap op (its only tanh op,
-``flashinfer_gelu_tanh_and_mul``, is a gated GELU); tier 2, no callable under
-``tensorrt_llm/_torch/modules`` (``LogitsProcessor`` in
-``modules/logits_processor.py`` has no cap, and ``modeling_gemma4.py`` applies
-``torch.tanh(logits / cap) * cap`` inline rather than through a module); tier 3,
-the ``flashinfer.logits_processor`` operators (``Temperature``, ``Softmax``,
-``TopK``, ``TopP``, ``MinP``, ``Sample``) carry no soft-cap. Correct and slow by
-design: three elementwise launches, which a tuning pass may fold into the
-logits epilogue.
+On SM103 with contiguous fp32 CUDA inputs and a finite non-zero ``cap``, the op
+runs a single-launch Triton kernel (:func:`tanh_softcap_fp32_triton`) that uses
+int64 element offsets and preserves subnormals to match PyTorch's rounding
+sequence with one output allocation. On other architectures (including SM107)
+or non-fp32 / non-contiguous / degenerate-cap inputs, it falls back to the
+three-launch PyTorch expression ``torch.tanh(x / cap) * cap``.
 """
 
 from __future__ import annotations
@@ -23,6 +18,9 @@ import math
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._tanh_softcap_kernel import (
+    tanh_softcap_fp32_triton,
+)
 
 #: The checkpoint's vocabulary; the call site holds every rank's gathered row.
 VOCAB_SIZE = 204800
@@ -36,6 +34,16 @@ MAX_NUM_TOKENS = 32768
 INT32_ROWS = (2**31 - 1) // VOCAB_SIZE
 
 _CKPT = dict(vocab=VOCAB_SIZE, dtype=torch.float32, cap=SOFTCAP)
+_SM103_DEVICES: dict[int, bool] = {}
+
+
+def _is_sm103(device: torch.device) -> bool:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _SM103_DEVICES.get(idx)
+    if cached is None:
+        cached = torch.cuda.get_device_capability(idx) == (10, 3)
+        _SM103_DEVICES[idx] = cached
+    return cached
 
 
 class TanhSoftcap(OpWrapper):
@@ -119,18 +127,16 @@ class TanhSoftcap(OpWrapper):
     )
 
     note = """
-    Metadata consumed: none. Out-of-place; `x` is not mutated. Three launches,
-    allocating the quotient, the tanh and the output, each of `x`'s size, at
-    most two live at once; the first two are freed on return. That is 12.5 MiB
-    each at 16 x 204800 fp32, but 25 GiB each at a 32768-row context-logits
-    step: the call then holds 50 GiB beyond its 25 GiB input at its peak
-    (measured), which a caller serving context logits at the token budget must
-    leave free. Under CUDA-graph capture they come from the graph's pool and
-    `cap` is baked into the captured kernels. Rows are independent: a padded
-    batch's dummy rows, nan or inf included, never reach the live ones, and a
-    row's result does not depend on how many rows the call holds (measured:
-    row windows of a 10485- and a 32768-row call are bitwise the op run on
-    those rows alone, and every captured batch 1..16 replays bitwise eager).
+    Metadata consumed: none. Out-of-place; `x` is not mutated. On SM103 with
+    contiguous fp32 CUDA inputs and a finite non-zero `cap`, one Triton launch
+    allocates only the output tensor (1x input size: 12.5 MiB at 16 x 204800
+    fp32, 25 GiB at 32768 x 204800) with int64 element indexing and subnormal
+    preservation matching PyTorch's rounding sequence. On SM107 and all other
+    fallback inputs, runs three PyTorch elementwise launches (up to 2x input
+    size peak). Under CUDA-graph capture outputs come from the graph's pool and
+    `cap` is passed by value. Rows are independent: a padded batch's dummy rows,
+    nan or inf included, never reach the live ones, and a row's result does not
+    depend on how many rows the call holds.
 
     `cap` is a Python float. A 0-d CUDA tensor `cap` would take torch's true
     division instead of the reciprocal multiply: within one ulp of it, not
@@ -149,17 +155,24 @@ class TanhSoftcap(OpWrapper):
     everywhere). A negative cap returns the |cap| result bitwise (tanh is odd).
 
     Hard limits (sm_103)
-      x.numel()  elementwise TensorIterator launches  boundary 2^31 elements
-                 (crossed from 10486 rows at width 204800)  probed at 32768 x 204800 =
-                 6710886400 elements, past 2^31 and 2^32  passed: every element
-                 within the bound, and rows straddling elements 2^31 and 2^32
-                 and the quarter points bitwise the op run on those rows alone
+      x.numel()  int64 Triton offsets and grid cdiv(numel, 1024); boundary 2^31
+                 elements (crossed from 10486 rows at width 204800) and 2^32
+                 elements (32768 x 204800 = 6710886400 elements, 6553600 CTAs)
 
     Not certified: bf16/fp16 input (each step would round to the input dtype),
     non-contiguous input, a width other than 204800, torch.compile.
     """
 
     def __call__(self, x: torch.Tensor, cap: float) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.dtype == torch.float32
+            and x.is_contiguous()
+            and math.isfinite(cap)
+            and cap != 0.0
+            and _is_sm103(x.device)
+        ):
+            return tanh_softcap_fp32_triton(x, cap)
         return torch.tanh(x / cap) * cap
 
     def reference(self, x: torch.Tensor, cap: float) -> torch.Tensor:

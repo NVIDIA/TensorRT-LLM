@@ -16,6 +16,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.common import _CTX_DE
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_global import (  # noqa: E501
     convert_req_index_to_global,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_workspace import (  # noqa: E501
+    convert_req_index_to_workspace,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     CompiledDsMlaSparseDecode,
     cute_dsl_ds_mla_sparse_decode,
@@ -50,7 +53,11 @@ class FlashMlaSparseCtx(OpWrapper):
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="tp4 workspace context step (ds_mla_dequant_gather_tiled + flash_mla_sparse_prefill)",
+            why="tp4 single-request workspace context step (identity sel -> flash_mla_sparse_prefill)",
+            spec=dict(heads=16, contexts=((1000, 500),), held=4096),
+        ),
+        Cell(
+            why="tp4 multi-request workspace context step (convert_req_index_to_workspace + prefill)",
             spec=dict(heads=16, contexts=((1000, 500), (500, 500)), held=4096),
         ),
         Cell(
@@ -138,8 +145,24 @@ class FlashMlaSparseCtx(OpWrapper):
             )
             if keep:
                 ctx.ws[kv_source] = ws
-        idx = torch.where(sel >= 0, sel + ctx.ws_off[req_idx][:, None], sel)
-        flash_mla_sparse_prefill(fused_q, ws, idx.to(torch.int32), softmax_scale, lat_out)
+        ws_off = ctx.ws_off
+        if ws_off is None:
+            idx = sel
+        elif sel.is_cuda:
+            idx_buf = getattr(ctx, "_idx_buf", None)
+            if (
+                idx_buf is None
+                or idx_buf.shape != sel.shape
+                or idx_buf.dtype != sel.dtype
+                or idx_buf.device != sel.device
+            ):
+                idx_buf = torch.empty_like(sel)
+                ctx._idx_buf = idx_buf
+            ws_off_i32 = ws_off if ws_off.dtype == torch.int32 else ws_off.to(torch.int32)
+            idx = convert_req_index_to_workspace(req_idx, sel, ws_off_i32, idx_buf)
+        else:
+            idx = torch.where(sel >= 0, sel + ws_off[req_idx.long()][:, None], sel).to(torch.int32)
+        flash_mla_sparse_prefill(fused_q, ws, idx, softmax_scale, lat_out)
         return lat_out
 
     def reference(

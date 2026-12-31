@@ -984,6 +984,20 @@ def _build_runtime_hooks(
         kv_balanced_admission_planner=admission_planner,
         prompts_to_owners=enable_attention_dp and not graph_worker,
         context_chunk_cost_policy=context_chunk_cost_policy,
+        prioritize_decode_graphs=True,
+        skip_adp_count_gather=True,
+        skip_verify_row_gather=True,
+        merge_tuned_tactics_across_ranks=True,
+        skip_greedy_rng_upload=True,
+        exact_context_demotion=True,
+        ctx_oop_retry_gate=True,
+        ctx_srpt_aging=True,
+        ctx_batch_wait_skip=True,
+        kv_cache_gil_fast_path=True,
+        spec_tail_bookkeep=True,
+        context_onehot_index_fill=True,
+        sampler_d2h_side_stream=True,
+        spec_small_h2d=True,
     )
 
 

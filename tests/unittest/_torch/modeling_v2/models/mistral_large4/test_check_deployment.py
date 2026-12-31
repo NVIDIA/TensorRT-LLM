@@ -145,9 +145,27 @@ def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, m
             cls.check_deployment(mc, args, sm)
 
 
+_SM103_ORTHOGONAL_HOOK_FLAGS = (
+    "prioritize_decode_graphs",
+    "skip_adp_count_gather",
+    "skip_verify_row_gather",
+    "merge_tuned_tactics_across_ranks",
+    "skip_greedy_rng_upload",
+    "exact_context_demotion",
+    "ctx_oop_retry_gate",
+    "ctx_srpt_aging",
+    "ctx_batch_wait_skip",
+    "kv_cache_gil_fast_path",
+    "spec_tail_bookkeep",
+    "context_onehot_index_fill",
+    "sampler_d2h_side_stream",
+    "spec_small_h2d",
+)
+
+
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
-    """Family runtime-hooks builders wire `MistralLarge4CacheManager` by default, enable
-    `MistralLarge4PerfCacheManager` when `perf_hooks=True`, and keep all legacy copy flags off."""
+    """Family runtime-hooks builders isolate SM103 flags under `perf_hooks=True` while keeping
+    SM107 defaults, cache managers, ADP guards, and legacy copy flags intact."""
     mapping = SimpleNamespace(local_rank=1, enable_attention_dp=True)
 
     for hooks in (
@@ -173,17 +191,33 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.h2d_changed_span is False
         assert hooks.steady_decode_prepare is False
         assert hooks.pack_spec_rng_uploads is False
+        assert hooks.prompts_to_owners is False
+        assert hooks.stage_decode_inputs is False
+        assert hooks.dspark_ancestral_override is False
+        for flag in _SM103_ORTHOGONAL_HOOK_FLAGS:
+            assert getattr(hooks, flag) is False, f"SM107 default enabled {flag}"
         assert not hasattr(hooks.executor_events, "disable_gc")
         assert not hasattr(hooks.executor_events, "pin")
 
-    for hooks in (
-        build_dep_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True),
-        build_dep_runtime_hooks(mapping, use_cuda_graph=False, perf_hooks=True),
-        build_tp_runtime_hooks(SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True),
-        build_tep_runtime_hooks(
-            SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True
+    sm103_cases = (
+        (build_dep_runtime_hooks(mapping, use_cuda_graph=True, perf_hooks=True), False, True),
+        (build_dep_runtime_hooks(mapping, use_cuda_graph=False, perf_hooks=True), True, False),
+        (
+            build_tp_runtime_hooks(
+                SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True
+            ),
+            False,
+            False,
         ),
-    ):
+        (
+            build_tep_runtime_hooks(
+                SimpleNamespace(local_rank=0), use_cuda_graph=True, perf_hooks=True
+            ),
+            False,
+            False,
+        ),
+    )
+    for hooks, expect_prompts_to_owners, expect_hbm_planner in sm103_cases:
         assert hooks.kv_cache_manager_cls is MistralLarge4PerfCacheManager
         assert issubclass(hooks.kv_cache_manager_cls, MistralLarge4CacheManager)
         assert hooks.attention_backend_cls is None
@@ -198,6 +232,15 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.h2d_changed_span is False
         assert hooks.steady_decode_prepare is False
         assert hooks.pack_spec_rng_uploads is False
+        assert hooks.stage_decode_inputs is False
+        assert hooks.dspark_ancestral_override is False
+        assert hooks.prompts_to_owners is expect_prompts_to_owners
+        if expect_hbm_planner:
+            assert isinstance(hooks.kv_balanced_admission_planner, rh.Ml4HbmAwareAdmissionPlanner)
+        else:
+            assert hooks.kv_balanced_admission_planner is None
+        for flag in _SM103_ORTHOGONAL_HOOK_FLAGS:
+            assert getattr(hooks, flag) is True, f"SM103 perf_hooks missed {flag}"
         assert not hasattr(hooks.executor_events, "pin")
 
 

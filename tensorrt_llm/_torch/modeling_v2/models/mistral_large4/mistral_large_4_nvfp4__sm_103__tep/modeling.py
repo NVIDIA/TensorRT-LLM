@@ -127,12 +127,22 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_ind
     build_decode_topk_selector,
     dsa_indexer_topk_decode,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fast_attention_helpers import (  # noqa: E501
+    effective_gen_col_width,
+    optimal_gvr_prefill_tile,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx import (
     flash_mla_sparse_ctx,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fp8_mqa_logits import (
     fp8_mqa_logits,
     mqa_logits_schedule,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fused_kv_norm_rope_append import (  # noqa: E501
+    MIN_DECODE_TOKENS as _FUSED_KV_NORM_ROPE_MIN_TOKENS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fused_kv_norm_rope_append import (  # noqa: E501
+    fused_kv_norm_rope_append,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_k_cache_gather_op import (  # noqa: E501
     indexer_k_cache_gather_op,
@@ -1282,6 +1292,7 @@ class PrefillTarget:
             assert gen % num_gens == 0, (gen, num_gens)
             next_n = gen // num_gens
             kv_lens = step["kv_lens_cuda"][ctx : ctx + num_gens]
+            col_width = effective_gen_col_width(step, ctx, num_gens, core._max_ctx_len)
             logits = cute_dsl_fp8_paged_mqa_logits(
                 torch.reshape(q_fp8_gen, [num_gens, next_n, core.idx_heads, core.idx_dim]),
                 k_pool,
@@ -1289,7 +1300,7 @@ class PrefillTarget:
                 kv_lens,
                 step["indexer_k_cache_block_offsets"][ctx : ctx + num_gens],
                 step["scheduler_metadata_buffer"],
-                core._max_ctx_len,
+                col_width,
                 use_pdl=core._use_pdl,
             )
             dsa_indexer_topk_decode(
@@ -1311,7 +1322,7 @@ class PrefillTarget:
             n_k = block.k_token_end - block.k_token_start
             tiles = []
             if n_k > 0:
-                tile = max(1, core.prefill_logits_budget // n_k)
+                tile = optimal_gvr_prefill_tile(b_hi - b_lo, n_k, core.prefill_logits_budget)
                 for lo in range(b_lo, b_hi, tile):
                     hi = min(lo + tile, b_hi)
                     # The windows are the block's own, indexed from its first row.
@@ -1643,7 +1654,7 @@ class PrefillTarget:
         return SimpleNamespace(
             kv_req=kv_req,
             kv_pos=kv_pos,
-            ws_off=cu[:-1].to(torch.int32),
+            ws_off=None if ctx <= 1 else cu[:-1].to(torch.int32),
             ws_buf=None,
             kept=None,
             ws={},
@@ -1976,6 +1987,7 @@ class DecodeTarget:
                 iss["l_thresh"],
             )
             return
+        col_width = effective_gen_col_width(step, 0, num_gens, core._max_ctx_len)
         logits = cute_dsl_fp8_paged_mqa_logits(
             torch.reshape(q_fp8, [num_gens, next_n, core.idx_heads, core.idx_dim]),
             step["ix_pools"][L.index],
@@ -1983,7 +1995,7 @@ class DecodeTarget:
             kv_lens,
             step["indexer_k_cache_block_offsets"][:num_gens],
             step["scheduler_metadata_buffer"],
-            core._max_ctx_len,
+            col_width,
             use_pdl=core._use_pdl,
         )
         dsa_indexer_topk_decode(
@@ -2141,6 +2153,9 @@ class DecodeTarget:
                 kw = self._indexer_keys(step, x, pos, L)
 
         latent = None
+        use_fused_kv_append = (
+            rows > _FUSED_KV_NORM_ROPE_MIN_TOKENS and core.kv_lora == 512 and core.rope_dim == 64
+        )
         latent_on_main = L.owner and L.indexer is None and capturing
 
         def select():
@@ -2148,7 +2163,9 @@ class DecodeTarget:
             if L.indexer is not None and not skip_gen:
                 self._indexer(step, x, pos, L, topk_buf, False, iss, kw=kw, keys_ready=keys_ready)
             if latent_on_main:
-                latent = self._latent(x, L, s.nope_lat)
+                latent = (
+                    cublas_mm(x, L.wkv_a) if use_fused_kv_append else self._latent(x, L, s.nope_lat)
+                )
                 self._latent_ready.record()
 
         def query():
@@ -2177,12 +2194,29 @@ class DecodeTarget:
                 if latent_on_main:
                     self._latent_ready.wait()
                     lat = latent
+                elif use_fused_kv_append:
+                    lat = cublas_mm(x, L.wkv_a)
                 else:
                     lat = self._latent(x, L, s.nope_lat)
-                ds_mla_rope_append(
-                    lat, fq, pos, core._rope.indexer, req_idx,
-                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
-                )  # fmt: skip
+                if use_fused_kv_append:
+                    fused_kv_norm_rope_append(
+                        lat,
+                        L.kv_norm,
+                        core.eps,
+                        fq,
+                        pos,
+                        core._rope.indexer,
+                        req_idx,
+                        step["block_table"],
+                        step["latent_pool"],
+                        core._pool_row[L.index],
+                        L.rope,
+                    )
+                else:
+                    ds_mla_rope_append(
+                        lat, fq, pos, core._rope.indexer, req_idx,
+                        step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                    )  # fmt: skip
 
         if (L.indexer is not None and not skip_gen) or latent_on_main:
             _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)

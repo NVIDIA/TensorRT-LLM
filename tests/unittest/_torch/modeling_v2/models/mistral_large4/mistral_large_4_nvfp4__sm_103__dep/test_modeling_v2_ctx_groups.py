@@ -215,9 +215,13 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
         (203, 330000, 32),
         (188, 330000, 32),
     ]
-    for n_k_big, expected_tile in ((524288, 128), (1048576, 64)):
+    for n_k_big, max_tile, expected_tile in (
+        (330000, 203, 152),
+        (524288, 128, 128),
+        (1048576, 64, 64),
+    ):
         sched_calls.clear()
-        big_tc = expected_tile + 17
+        big_tc = max_tile + 17
         big_step = dict(
             indexer_prefill_chunks=None,
             num_ctx_kv_tokens=n_k_big,
@@ -231,7 +235,7 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
             (0, expected_tile),
             (expected_tile, big_tc),
         ]
-        assert sched_calls == [(expected_tile, n_k_big, 32), (17, n_k_big, 32)]
+        assert sched_calls == [(expected_tile, n_k_big, 32), (big_tc - expected_tile, n_k_big, 32)]
 
     # One-shot Lamport vs A2A / NCCL crossover.
     comm_dep4 = MoeCommHandle(
