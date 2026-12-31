@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.nn import functional as F
+
+from tensorrt_llm._torch.speculative.interface import DISABLE_DRAFT_ROW_PICK_ENV_VAR
 
 from .attention_metadata import attention_step_args
 from .decoder import add_rms_norm, embedding_ids, fused_rms_norm
@@ -16,6 +19,9 @@ from .kernels.dense.mtp_eh_norm import supports_mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm import mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm_fp8 import mtp_embed_eh_norm_fp8
 from .ops.norm.mtp_embed_eh_norm_nvfp4 import mtp_embed_eh_norm_nvfp4
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows
 
 
 def _embed_eh_norm_q(
@@ -74,19 +80,30 @@ class DraftLayer:
         hidden_states: torch.Tensor,
         attn_metadata: Any,
         pick_rows: torch.Tensor | None = None,
+        kept_rows: DraftKeptRows | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         core = self.core
         rows = hidden_states.shape[0]
+        use_kept = kept_rows is not None and pick_rows is None
+        if use_kept:
+            pick_rows = kept_rows.ids
+            counts = (
+                kept_rows.all_rank_counts
+                if kept_rows.all_rank_counts is not None
+                else all_rank_num_tokens
+            )
+        else:
+            counts = all_rank_num_tokens
         moe_rows = pick_rows.shape[0] if pick_rows is not None else rows
-        sizes = core._dp_sizes(all_rank_num_tokens, moe_rows) if core.attn_dp else None
-        peer_active = core.attn_dp and any(all_rank_num_tokens)
+        sizes = core._dp_sizes(counts, moe_rows) if core.attn_dp else None
+        peer_active = core.attn_dp and bool(counts) and any(counts)
         md = attn_metadata
         layer = core.num_layers
         local_layer = md.kv_cache_manager.layer_offsets[layer] if rows else None
         step = attention_step_args(md, decode=md.num_contexts == 0, n_rows=rows) if rows else None
         plan = core.index.plan(md, rows) if rows and core.index is not None else None
-        return self.forward(
+        out = self.forward(
             embed_tokens,
             input_ids,
             hidden_states,
@@ -97,8 +114,14 @@ class DraftLayer:
             sizes,
             peer_active,
             pick_rows=pick_rows,
-            all_rank_num_tokens=all_rank_num_tokens,
+            all_rank_num_tokens=counts,
         )
+        if use_kept and not kept_rows.compact and rows > 0:
+            # Only the selected kept_rows.ids slots hold valid values; callers read only those rows.
+            full = out.new_empty((rows, out.shape[-1]))
+            full.index_copy_(0, kept_rows.ids.long(), out)
+            return full
+        return out
 
     def forward(
         self,
@@ -282,6 +305,16 @@ class DraftModel:
         self.core = core
         self.lm_head = lm_head
         self.mtp_layers = [DraftLayer(core, logits_processor)]
+
+    @property
+    def takes_kept_rows(self) -> bool:
+        """Allow step-0 kept-row selection unless draft row picking is disabled."""
+        return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+
+    @property
+    def promotes_target_state_beside(self) -> bool:
+        """Allow target recurrent-state promotion beside drafting outside batch-invariant mode."""
+        return not self.core.batch_invariant
 
     @property
     def embed_tokens(self) -> torch.Tensor:

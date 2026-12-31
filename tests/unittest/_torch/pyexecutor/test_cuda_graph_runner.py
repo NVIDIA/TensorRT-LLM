@@ -2145,6 +2145,79 @@ def test_breakable_runner_clear_releases_both_pools_after_graph_reset(
 
 
 @pytest.mark.cpu_only
+def test_breakable_runner_capture_empties_cache_between_warmup_and_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify capture() clears cached warmup blocks right before opening the capture pool."""
+    from tensorrt_llm._torch.pyexecutor import breakable_cuda_graph_runner as bcg_runner_mod
+
+    events: list[str] = []
+    fake_stream = SimpleNamespace(cuda_stream=42, wait_stream=lambda _s: None)
+    monkeypatch.setattr(bcg_runner_mod, "promote_synchronized_nccl_window_releases", lambda: None)
+    monkeypatch.setattr(
+        bcg_runner_mod,
+        "discard_nccl_window_tensor_outputs",
+        lambda *_a, **_k: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(bcg_runner_mod, "enable_parent_moe_graph", lambda: contextlib.nullcontext())
+    monkeypatch.setattr(
+        bcg_runner_mod, "enable_breakable_cuda_graph", lambda: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fake_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    monkeypatch.setattr(
+        torch.cuda,
+        "graph_pool_handle",
+        lambda: (events.append("graph_pool_handle"), (77, 1))[1],
+    )
+    monkeypatch.setattr(bcg_runner_mod, "make_weak_ref", lambda t: t)
+
+    runner = bcg_runner_mod.BreakableCUDAGraphRunner(
+        torch.nn.Identity(), capture_on_current_stream=True
+    )
+    monkeypatch.setattr(
+        runner, "warmup", lambda _fwd, _scope=None, steps=2: events.append("warmup")
+    )
+
+    def _capture_forward() -> torch.Tensor:
+        events.append("capture_forward")
+        return torch.zeros(4)
+
+    # Declined capture returns early after warmup without calling empty_cache().
+    assert (
+        runner.capture(
+            4,
+            _capture_forward,
+            can_capture=lambda: (events.append("can_capture_false"), False)[1],
+        )
+        is False
+    )
+    assert events == ["warmup", "synchronize", "can_capture_false"]
+
+    # Accepted capture calls empty_cache() after warmup + can_capture and before pool creation.
+    events.clear()
+    assert (
+        runner.capture(
+            4,
+            _capture_forward,
+            can_capture=lambda: (events.append("can_capture_true"), True)[1],
+        )
+        is True
+    )
+    assert events == [
+        "warmup",
+        "synchronize",
+        "can_capture_true",
+        "empty_cache",
+        "graph_pool_handle",
+        "capture_forward",
+        "synchronize",
+    ]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("fail_at", [None, "capture_begin", "body", "capture_end"])
 def test_graphed_break_capture_binds_and_unwinds_nccl_window_graph_owner(
     monkeypatch: pytest.MonkeyPatch, fail_at: str | None

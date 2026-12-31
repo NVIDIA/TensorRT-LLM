@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import os
 import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Set
@@ -33,7 +34,8 @@ from ..pyexecutor.resource_manager import (BaseResourceManager, SlotManager,
 from ..pyexecutor.scheduler import ScheduledRequests
 from ..utils import get_model_extra_attrs
 from .fused_accept import step0_epilogue
-from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
+from .interface import (DISABLE_DRAFT_ROW_PICK_ENV_VAR,
+                        INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
                         SpecMetadata, SpecWorkerBase,
                         advance_draft_runtime_kv_lens,
                         supports_sharded_target_sampling)
@@ -555,13 +557,20 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         self._draft_folds_kv_lens_increment = (
             self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
             and draft_model.folds_kv_lens_increment)
-        self._draft_takes_kept_rows = (self.is_mtp_eagle and isinstance(
-            draft_model, MTPForCausalLM) and draft_model.takes_kept_rows)
-        if (self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
-                and draft_model.promotes_target_state_beside
-                and not self._uses_external_shared_target_kv):
-            self._promotion_stream = torch.cuda.Stream()
-            self._promotion_done = torch.cuda.Event()
+        self._draft_takes_kept_rows = (
+            self.is_mtp_eagle
+            and getattr(draft_model, "takes_kept_rows", False) is True
+            and os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1")
+        if (self.is_mtp_eagle and getattr(
+                draft_model, "promotes_target_state_beside", False) is True
+                and not self._uses_external_shared_target_kv
+                and torch.cuda.is_available()):
+            if self._promotion_stream is None:
+                self._promotion_stream = torch.cuda.Stream()
+                self._promotion_done = torch.cuda.Event()
+        else:
+            self._promotion_stream = None
+            self._promotion_done = None
 
     def _step0_draft_layer_picks_rows(self, draft_model: nn.Module,
                                       use_epilogue: bool) -> bool:

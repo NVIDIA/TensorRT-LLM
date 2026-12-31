@@ -1355,7 +1355,14 @@ class ShortcutDecoder(DecoderModel):
         return weights, ids
 
     @staticmethod
+    def _record_stream_if_eager(x: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        if not torch.cuda.is_current_stream_capturing():
+            x.record_stream(stream)
+
+    @staticmethod
     def _record_quant_stream(x: torch.Tensor, x_q: Any, stream: torch.cuda.Stream) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            return
         x.record_stream(stream)
         if isinstance(x_q, torch.Tensor):
             x_q.record_stream(stream)
@@ -1937,6 +1944,18 @@ class _DecoderTarget:
         ar1_evs = core._ar1_evs
         ar2_evs = core._ar2_evs
         id_reduce = core._identity_reduce
+        bcg_attn_buf = (
+            torch.empty(
+                (n_rows, core.heads_q * core.head_dim), dtype=core.dtype, device=streams.device
+            )
+            if in_bcg and any(p["kind"] == _ATTN_MOE for p in core._layers)
+            else None
+        )
+        bcg_gdp_buf = (
+            torch.empty((n_rows, core.gdp_v), dtype=core.dtype, device=streams.device)
+            if in_bcg and any(p["kind"] in (_GDP, _GDP_MOE) for p in core._layers)
+            else None
+        )
         pending = None
 
         for p in core._layers:
@@ -1953,9 +1972,9 @@ class _DecoderTarget:
                 if kind == _GDP:
                     if in_bcg:
                         proj = core.mm(x, p["gdp_in"], quantized=x_q)
-                        g_buf = proj.new_empty((n_rows, core.gdp_v))
-                        core._bcg_gdp_break(i, proj, g_buf)
-                        u = tp_reduce(core.mm(g_buf, p["gdp_out"]))
+                        assert bcg_gdp_buf is not None
+                        core._bcg_gdp_break(i, proj, bcg_gdp_buf)
+                        u = tp_reduce(core.mm(bcg_gdp_buf, p["gdp_out"]))
                     else:
                         u = tp_reduce(
                             core.mm(
@@ -1996,7 +2015,7 @@ class _DecoderTarget:
                                 routed = core._moe_routed_dep_nccl(
                                     p, routed_in, sizes, rag_sizes, routed_q
                                 )
-                            routed.record_stream(main_stream)
+                            core._record_stream_if_eager(routed, main_stream)
                             join_evs[i].record(moe_stream)
                         if kind == _ATTN_MOE:
                             u = core.attention(
@@ -2074,7 +2093,7 @@ class _DecoderTarget:
                                 mixed, p["fc2_norm"], p.get("plan_fc2")
                             )
                             routed = core.mm(fc2_in, p["fc2_latent"], quantized=fc2_q)
-                            routed.record_stream(main_stream)
+                            core._record_stream_if_eager(routed, main_stream)
                             join_evs[i].record(moe_stream)
                         streams, (shared_in,), (shared_q,) = core._norm_reads_q(
                             streams,
@@ -2104,12 +2123,12 @@ class _DecoderTarget:
                         iq_ik = (
                             core.mm(x, p["idx"], quantized=x_q) if core.index is not None else qkv
                         )
-                        a_buf = qkv.new_empty((n_rows, core.heads_q * core.head_dim))
-                        core._bcg_attn_break(i, qkv, iq_ik, a_buf)
+                        assert bcg_attn_buf is not None
+                        core._bcg_attn_break(i, qkv, iq_ik, bcg_attn_buf)
                     else:
                         proj = core.mm(x, p["gdp_in"], quantized=x_q)
-                        g_buf = proj.new_empty((n_rows, core.gdp_v))
-                        core._bcg_gdp_break(i, proj, g_buf)
+                        assert bcg_gdp_buf is not None
+                        core._bcg_gdp_break(i, proj, bcg_gdp_buf)
                     fork_evs[i].record(main_stream)
                     moe_stream.wait_event(fork_evs[i])
                     try:
@@ -2121,12 +2140,12 @@ class _DecoderTarget:
                                 routed = core._moe_routed_dep_nccl(
                                     p, routed_in, None, bcg_rag_sizes, routed_q
                                 )
-                            routed.record_stream(main_stream)
+                            core._record_stream_if_eager(routed, main_stream)
                             join_evs[i].record(moe_stream)
                         u = (
-                            tp_reduce(core.mm(a_buf, p["o"]))
+                            tp_reduce(core.mm(bcg_attn_buf, p["o"]))
                             if kind == _ATTN_MOE
-                            else tp_reduce(core.mm(g_buf, p["gdp_out"]))
+                            else tp_reduce(core.mm(bcg_gdp_buf, p["gdp_out"]))
                         )
                         streams, (shared_in,), (shared_q,) = core._norm_reads_q(
                             streams,
@@ -2157,9 +2176,9 @@ class _DecoderTarget:
                                 if core.index is not None
                                 else qkv
                             )
-                            a_buf = qkv.new_empty((n_rows, core.heads_q * core.head_dim))
-                            core._bcg_attn_break(i, qkv, iq_ik, a_buf)
-                            u = tp_reduce(core.mm(a_buf, p["o"]))
+                            assert bcg_attn_buf is not None
+                            core._bcg_attn_break(i, qkv, iq_ik, bcg_attn_buf)
+                            u = tp_reduce(core.mm(bcg_attn_buf, p["o"]))
                         else:
                             u = core.attention(
                                 core._kv_layer[i],
@@ -2176,9 +2195,9 @@ class _DecoderTarget:
                     else:
                         if in_bcg:
                             proj = core.mm(x, p["gdp_in"], quantized=x_q)
-                            g_buf = proj.new_empty((n_rows, core.gdp_v))
-                            core._bcg_gdp_break(i, proj, g_buf)
-                            u = tp_reduce(core.mm(g_buf, p["gdp_out"]))
+                            assert bcg_gdp_buf is not None
+                            core._bcg_gdp_break(i, proj, bcg_gdp_buf)
+                            u = tp_reduce(core.mm(bcg_gdp_buf, p["gdp_out"]))
                         else:
                             u = tp_reduce(
                                 core.mm(
@@ -2639,16 +2658,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(spec),
                 spec_decode_fast_paths=self.spec_decode_fast_paths,
             )
-            # DraftLayer has no GDP layers, so overlap target state promotion beside drafting.
-            if (
-                torch.cuda.is_available()
-                and getattr(self.spec_worker, "is_mtp_eagle", False)
-                and not getattr(self.spec_worker, "_uses_external_shared_target_kv", True)
-                and getattr(self.spec_worker, "_promotion_stream", None) is None
-                and not self.model.batch_invariant
-            ):
-                self.spec_worker._promotion_stream = torch.cuda.Stream()
-                self.spec_worker._promotion_done = torch.cuda.Event()
+            if self.spec_worker is not None:
+                self.spec_worker.set_draft_model(self.draft_model)
             # Install DepDraftHead only for fused advanced sampling. Non-fused modes keep local
             # sampling intact and fall back to eager if DP ranks mix greedy and sampled batches.
             spec_adv_mode = getattr(spec, "advanced_sampling_mode", None)

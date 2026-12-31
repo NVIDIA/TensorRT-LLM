@@ -8,6 +8,8 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from .index_topk_rows import zero_row_starts
+
 
 class IndexTopkRowsFp16(OpWrapper):
     """Select the top-k causal positions from FP16 index logits."""
@@ -45,7 +47,9 @@ class IndexTopkRowsFp16(OpWrapper):
     ) -> torch.Tensor:
         from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
 
-        starts = torch.zeros_like(lengths) if row_starts is None else row_starts
+        starts = (
+            zero_row_starts(lengths.numel(), lengths.device) if row_starts is None else row_starts
+        )
         # FP16 prefill top-k supports only deterministic=False, sorting=None; sort ascending
         # in-place when requested while keeping -1 tail pads at the end of each row.
         selfsampling_topk_run_prefill(
