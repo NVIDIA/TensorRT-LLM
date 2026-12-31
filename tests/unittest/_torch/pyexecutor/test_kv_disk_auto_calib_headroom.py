@@ -49,10 +49,12 @@ def _load_calibration_module():
 
 _calib = _load_calibration_module()
 InitialDiskReserveParams = _calib.InitialDiskReserveParams
+build_calibrated_disk_tier_kwargs = _calib.build_calibrated_disk_tier_kwargs
 check_host_headroom_gate = _calib.check_host_headroom_gate
 compute_initial_disk_reserve_params = _calib.compute_initial_disk_reserve_params
 has_static_disk_onboard_override = _calib.has_static_disk_onboard_override
 is_disk_auto_calibrate_enabled = _calib.is_disk_auto_calibrate_enabled
+should_use_host_headroom_gate = _calib.should_use_host_headroom_gate
 
 
 def test_env_toggle_defaults_disabled_and_parses_truthy_values(monkeypatch):
@@ -329,18 +331,144 @@ def test_headroom_gate_write_through_includes_clean_retained_bytes():
     )
 
 
-def test_env_disabled_preserves_legacy_behavior(monkeypatch):
-    monkeypatch.delenv("TLLM_KV_DISK_AUTO_CALIBRATE", raising=False)
-    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
-    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
-    monkeypatch.delenv("TLLM_KV_ONBOARD_RESERVE_SHARE", raising=False)
+def test_disk_tier_config_forwarding_and_legacy_path(monkeypatch):
+    for name in (
+        "TLLM_KV_DISK_AUTO_CALIBRATE",
+        "TLLM_KV_ONBOARD_BYTE_BUDGET_GIB",
+        "TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION",
+        "TLLM_KV_ONBOARD_RESERVE_SHARE",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
-    # Legacy decision path: auto-calibration stays off unless explicitly opted in.
-    assert is_disk_auto_calibrate_enabled() is False
-    assert has_static_disk_onboard_override() is False
+    base_kwargs = {
+        "quota": 512 * _GIB,
+        "path": "/tmp/kv_disk",
+        "num_io_threads": 4,
+        "keep_copy_after_restore": True,
+        "write_through": False,
+        "protected_copy_fraction": 1.0,
+    }
+    captured: list[dict[str, object]] = []
 
-    # Enabling auto-calibrate with a static env override still disables auto-calibration.
+    def _run(*, lock_step: bool = False, explicit_reserve: float = 0.0):
+        kwargs, params = build_calibrated_disk_tier_kwargs(
+            base_kwargs,
+            host_quota_bytes=250 * _GIB,
+            max_num_tokens=8192,
+            bytes_per_token=(12 * _GIB) / 8192,
+            disk_prefetch_num_reqs=2,
+            disk_io_threads=4,
+            write_through=False,
+            lock_step_disk_io=lock_step,
+            explicit_reserve_fraction=explicit_reserve,
+        )
+        captured.append(kwargs)
+        return kwargs, params
+
+    # Disabled by default: leaves DiskCacheTierConfig kwargs unchanged.
+    _, params = _run()
+    assert params is None
+    assert captured[-1] == base_kwargs
+    assert "host_reserve_fraction" not in captured[-1]
+    assert "max_pending_write_bytes" not in captured[-1]
+
+    # Enabled without overrides: forwards calibrated reserve_fraction and max_pending_write_bytes.
     monkeypatch.setenv("TLLM_KV_DISK_AUTO_CALIBRATE", "1")
+    _, params = _run()
+    assert params is not None
+    assert captured[-1]["host_reserve_fraction"] == pytest.approx(params.reserve_fraction)
+    assert captured[-1]["max_pending_write_bytes"] == params.max_pending_write_bytes
+
+    # Lock-step, explicit reserve, or static env override all bypass calibration forwarding.
+    assert _run(lock_step=True) == (base_kwargs, None)
+    assert _run(explicit_reserve=0.15) == (base_kwargs, None)
     monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.15")
-    assert is_disk_auto_calibrate_enabled() is True
-    assert has_static_disk_onboard_override() is True
+    assert _run() == (base_kwargs, None)
+
+
+def test_env_disabled_preserves_legacy_behavior(monkeypatch):
+    for name in (
+        "TLLM_KV_DISK_AUTO_CALIBRATE",
+        "TLLM_KV_ONBOARD_BYTE_BUDGET_GIB",
+        "TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION",
+        "TLLM_KV_ONBOARD_RESERVE_SHARE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    class _SnapshotStub:
+        total_bytes = 250 * _GIB
+        immediate_free_bytes = 2 * _GIB
+        deferred_free_bytes = 20 * _GIB
+        clean_retained_bytes = 0
+        min_group_free_fraction = 0.01
+
+    class _LightweightManager:
+        def __init__(self, calib_params, *, lock_step=False, explicit_budget=None):
+            self._disk_auto_calibrate_params = calib_params
+            self._disk_evict_floor_bytes = calib_params.evict_floor_bytes if calib_params else 0
+            self._disk_evict_floor_fraction = (
+                calib_params.evict_floor_fraction if calib_params else 0.0
+            )
+            self._lock_step_disk_io = lock_step
+            self._context_onboard_byte_budget = explicit_budget
+            self.snapshot_calls = 0
+
+        def _snapshot(self):
+            self.snapshot_calls += 1
+            return _SnapshotStub()
+
+        def can_fit_second_onboard(self, est_bytes: int, byte_budget: int, held_bytes: int) -> bool:
+            if should_use_host_headroom_gate(
+                self._disk_auto_calibrate_params,
+                lock_step_disk_io=self._lock_step_disk_io,
+                explicit_byte_budget=self._context_onboard_byte_budget,
+            ):
+                snap = self._snapshot()
+                if not check_host_headroom_gate(
+                    immediate_free_bytes=snap.immediate_free_bytes,
+                    clean_retained_bytes=snap.clean_retained_bytes,
+                    min_group_free_fraction=snap.min_group_free_fraction,
+                    est_onboard_bytes=est_bytes,
+                    evict_floor_bytes=self._disk_evict_floor_bytes,
+                    evict_floor_fraction=self._disk_evict_floor_fraction,
+                    write_through=False,
+                    inflight_count=1,
+                    ready_count=0,
+                ):
+                    return False
+            return held_bytes + est_bytes <= byte_budget
+
+    calib = compute_initial_disk_reserve_params(
+        host_quota_bytes=250 * _GIB,
+        max_num_tokens=8192,
+        bytes_per_token=(12 * _GIB) / 8192,
+        disk_prefetch_num_reqs=2,
+        write_through=False,
+    )
+
+    # Disabled: bypasses real host headroom snapshot and falls back to legacy byte budget.
+    mgr_off = _LightweightManager(calib)
+    assert mgr_off.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    assert mgr_off.snapshot_calls == 0
+
+    # Enabled with calibrated params: enforces real host headroom gate and blocks low immediate free.
+    monkeypatch.setenv("TLLM_KV_DISK_AUTO_CALIBRATE", "1")
+    mgr_on = _LightweightManager(calib)
+    assert mgr_on.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is False
+    assert mgr_on.snapshot_calls == 1
+
+    # Enabled with explicit disk_host_reserve_fraction (calibration skipped -> params=None): legacy path.
+    mgr_explicit_reserve = _LightweightManager(None)
+    assert mgr_explicit_reserve.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    assert mgr_explicit_reserve.snapshot_calls == 0
+
+    # Enabled with lock-step disk I/O: legacy path.
+    mgr_lockstep = _LightweightManager(calib, lock_step=True)
+    assert mgr_lockstep.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    assert mgr_lockstep.snapshot_calls == 0
+
+    # Enabled with static env override: preserves legacy byte-budget path.
+    monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.15")
+    mgr_override = _LightweightManager(calib)
+    assert mgr_override.can_fit_second_onboard(4 * _GIB, 20 * _GIB, 4 * _GIB) is True
+    assert mgr_override.snapshot_calls == 0

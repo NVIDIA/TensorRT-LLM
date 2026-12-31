@@ -2381,6 +2381,73 @@ TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
 
     auto const retainedSnap = manager->hostHeadroomSnapshot();
     EXPECT_EQ(retainedSnap.cleanRetainedBytes, hostSlotBytes0 + hostSlotBytes1);
+
+    // Verify write-through retained copies count toward cleanRetainedBytes only after successful completion,
+    // never while pending or after an injected write failure.
+    {
+        auto wtConfig = makeConfig();
+        wtConfig.cacheTiers[0] = GpuCacheTierConfig{size_t{4} << 20};
+        wtConfig.cacheTiers.emplace_back(HostCacheTierConfig{size_t{4} << 20});
+        DiskCacheTierConfig wtDisk{size_t{8} << 20, "/tmp"};
+        wtDisk.numIoThreads = 4;
+        wtDisk.writeThrough = true;
+        wtConfig.cacheTiers.emplace_back(std::move(wtDisk));
+        auto wtManager = std::make_shared<KvCacheManager>(std::move(wtConfig));
+        auto wtGuard = FuncGuard(
+            [&]()
+            {
+                injectDiskIoFaultsForTesting(0, 0);
+                setDiskIoPausedForTesting(false);
+                wtManager->shutdown();
+            });
+        auto& wtStorage = wtManager->storage();
+        uint64_t const wtSlotBytes = [&]() -> uint64_t
+        {
+            auto const& sizes = wtStorage.slotSize(kHostLevel, PoolGroupIndex{0});
+            return std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
+        }();
+        auto commitAndEvictToHost = [&](int baseToken)
+        {
+            std::vector<TokenIdExt> tokens;
+            tokens.reserve(4);
+            for (int t = 0; t < 4; ++t)
+            {
+                tokens.emplace_back(TokenId{baseToken + t});
+            }
+            auto src = wtManager->createKvCache({}, {}, nextCacheId++);
+            ASSERT_TRUE(src->resume(reinterpret_cast<CUstream>(stream)));
+            ASSERT_TRUE(src->resize(4));
+            src->commit(TokenSpan{tokens.data(), static_cast<int>(tokens.size())});
+            src->close();
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            auto const apiLock = wtManager->lockExclusive();
+            TypedVec<PoolGroupIndex, SlotCount> goals(
+                wtStorage.numPoolGroups(kHotLevel), wtStorage.getStatistics(kHotLevel, PoolGroupIndex{0}).total);
+            wtStorage.prepareFreeSlots(kHotLevel, goals);
+        };
+
+        setDiskIoPausedForTesting(true);
+        commitAndEvictToHost(5000);
+        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, 0U);
+
+        setDiskIoPausedForTesting(false);
+        {
+            auto const apiLock = wtManager->lockExclusive();
+            EXPECT_TRUE(wtStorage.flushDiskIo());
+        }
+        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, wtSlotBytes);
+
+        injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
+        commitAndEvictToHost(6000);
+        ASSERT_TRUE(waitForDiskIo());
+        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, wtSlotBytes);
+        {
+            auto const apiLock = wtManager->lockExclusive();
+            EXPECT_TRUE(wtStorage.flushDiskIo());
+        }
+        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, wtSlotBytes);
+        injectDiskIoFaultsForTesting(0, 0);
+    }
 }
 
 } // namespace

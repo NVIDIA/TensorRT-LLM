@@ -1598,7 +1598,8 @@ TypedVec<PoolGroupIndex, StorageStatistics> KvCacheManager::getStorageStatistics
 
 HostHeadroomSnapshot KvCacheManager::hostHeadroomSnapshot() const
 {
-    auto const apiLock = lockShared();
+    // Page status checks temporarily acquire non-atomic holder references.
+    auto const apiLock = lockExclusive();
     return mStorage->hostHeadroomSnapshot();
 }
 

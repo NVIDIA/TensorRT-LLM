@@ -133,3 +133,52 @@ def check_host_headroom_gate(
     return (effective_free - est_onboard_bytes >= evict_floor_bytes) and (
         min_group_free_fraction >= evict_floor_fraction or write_through
     )
+
+
+def build_calibrated_disk_tier_kwargs(
+    base_kwargs: dict[str, object],
+    *,
+    host_quota_bytes: int,
+    max_num_tokens: int,
+    bytes_per_token: float,
+    disk_prefetch_num_reqs: int,
+    disk_io_threads: int,
+    write_through: bool,
+    lock_step_disk_io: bool,
+    explicit_reserve_fraction: float,
+) -> tuple[dict[str, object], InitialDiskReserveParams | None]:
+    """Return disk-tier config kwargs plus calibrated params when auto-calibration applies."""
+    kwargs = dict(base_kwargs)
+    if not (
+        is_disk_auto_calibrate_enabled()
+        and not lock_step_disk_io
+        and host_quota_bytes > 0
+        and disk_io_threads > 0
+        and explicit_reserve_fraction <= 0.0
+        and not has_static_disk_onboard_override()
+    ):
+        return kwargs, None
+    params = compute_initial_disk_reserve_params(
+        host_quota_bytes=host_quota_bytes,
+        max_num_tokens=max_num_tokens,
+        bytes_per_token=bytes_per_token,
+        disk_prefetch_num_reqs=disk_prefetch_num_reqs,
+        write_through=write_through,
+    )
+    kwargs["host_reserve_fraction"] = params.reserve_fraction
+    kwargs["max_pending_write_bytes"] = params.max_pending_write_bytes
+    return kwargs, params
+
+
+def should_use_host_headroom_gate(
+    calib_params: InitialDiskReserveParams | None,
+    *,
+    lock_step_disk_io: bool,
+    explicit_byte_budget: int | None,
+) -> bool:
+    """Return whether the real host headroom gate should apply to context disk onboarding."""
+    if not is_disk_auto_calibrate_enabled() or calib_params is None:
+        return False
+    if lock_step_disk_io or explicit_byte_budget is not None:
+        return False
+    return not has_static_disk_onboard_override()
