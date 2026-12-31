@@ -118,6 +118,7 @@ l0_gr100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=True]
+  - unittest/_torch/attention/test_spcompress_fmha.py
   - unittest/_torch/attention/test_fp4_mla.py
   - unittest/_torch/attention/test_fp4_mla_packed.py
   # PrimTS E4M3 192/128 MLA context: the SM107 route and its adapter.
