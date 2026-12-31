@@ -92,21 +92,16 @@ function retry_command() {
     return $rc
 }
 
-# Emit an infra warning when a SLURM GPU job falls back from a fat sqsh to GPU install.
-# Format the tag with printf so staging cat never prints the literal marker on cache hits.
-function warn_fat_sqsh_fallback() {
+# Record a fat sqsh fallback for the Groovy tracker to emit via infraLog.warn.
+function record_fat_sqsh_fallback() {
     local stage_name="$1"
     local cluster_name="${2:-unknown}"
     local reason="$3"
     local fat_sqsh_path="${4:-}"
-    local xtrace_was_on=0
-    case $- in
-        *x*) xtrace_was_on=1; set +x ;;
-    esac
-    printf '[%s] %s_%s: stage=%s cluster=%s reason=%s fat_sqsh=%s\n' \
-        "INFRA-WARN" "FAT_SQSH" "FALLBACK" \
-        "$stage_name" "$cluster_name" "$reason" "$fat_sqsh_path"
-    if [ "$xtrace_was_on" -eq 1 ]; then
-        set -x
+    if [ -n "${jobWorkspace:-}" ] && [ "${SLURM_PROCID:-0}" -eq 0 ]; then
+        mkdir -p "$jobWorkspace" 2>/dev/null || true
+        printf 'stage=%s cluster=%s reason=%s fat_sqsh=%s\n' \
+            "$stage_name" "$cluster_name" "$reason" "$fat_sqsh_path" \
+            > "${jobWorkspace}/fat_sqsh_fallback.txt" 2>/dev/null || true
     fi
 }

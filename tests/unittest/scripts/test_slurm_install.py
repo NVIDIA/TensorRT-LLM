@@ -292,6 +292,7 @@ def _run_slurm_install(
             "HOME": str(tmp_path),
             "tarName": "TensorRT-LLM.tar.gz",
             "llmTarArtifactPath": ARTIFACT_PATH,
+            "jobWorkspace": str(workspace),
             "resourcePathNode": str(resource_dir),
             "stageName": "RTX5090-CPP-1" if cpp_bundle else "test-stage",
             "pytestCommand": "pytest",
@@ -382,7 +383,11 @@ def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: 
     run = _run_slurm_install(tmp_path, [0], fat=True, populate_fat_dir=False)
     assert run.returncode == 42, run.output
     assert "falling back to full install" in run.stdout
-    assert "[INFRA-WARN] FAT_SQSH_FALLBACK:" in run.stdout
+    fallback_file = tmp_path / "job-workspace" / "fat_sqsh_fallback.txt"
+    assert fallback_file.read_text(encoding="utf-8").strip() == (
+        f"stage=test-stage cluster=unknown reason=prebaked_tree_missing"
+        f" fat_sqsh={run.archive.parent}"
+    )
     assert len(run.fetch_calls) == 1
     assert run.fetch_calls[0]["args"][0] == ARTIFACT_PATH
     assert not run.netrc_at_extraction

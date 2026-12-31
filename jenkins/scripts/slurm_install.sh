@@ -351,7 +351,7 @@ slurm_install_setup() {
                 _fat_sqsh_hit=true
             else
                 echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $resourcePathNode; falling back to full install."
-                warn_fat_sqsh_fallback "$stageName" "${slurmClusterName:-unknown}" "prebaked_tree_missing" "${enrootImagePath:-$resourcePathNode}"
+                record_fat_sqsh_fallback "$stageName" "${slurmClusterName:-unknown}" "prebaked_tree_missing" "${enrootImagePath:-$resourcePathNode}"
             fi
         fi
         if [[ "$_fat_sqsh_hit" == "true" ]]; then

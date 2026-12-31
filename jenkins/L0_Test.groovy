@@ -897,8 +897,8 @@ def generateEnrootSrunPrologue(Map args) {
     def container = args.container
     def containerDir = args.containerDir
     def enrootConfigDirNode = args.enrootConfigDirNode
-    def fatSqshFallbackWarnCmd = args.useFatBuilder
-        ? "\nsource \"${args.scriptBashUtilsPathNode}\" && warn_fat_sqsh_fallback \"${args.stageName}\" \"${args.clusterName}\" \"fat_sqsh_not_ready\" \"${fatSqshPath}\""
+    def fatSqshFallbackCmd = args.useFatBuilder
+        ? "\nsource \"${args.scriptBashUtilsPathNode}\" && record_fat_sqsh_fallback \"${args.stageName}\" \"${args.clusterName}\" \"fat_sqsh_not_ready\" \"${fatSqshPath}\""
         : ""
     return """
     export ENROOT_CACHE_PATH='/home/svc_tensorrt/.cache/enroot'
@@ -911,7 +911,7 @@ def generateEnrootSrunPrologue(Map args) {
         export SKIP_INSTALL=1
         touch "${fatSqshPath}" || true
     else
-        # Fat sqsh not ready; use digest-cached base sqsh + full install.${fatSqshFallbackWarnCmd}
+        # Fat sqsh not ready; use digest-cached base sqsh + full install.${fatSqshFallbackCmd}
         export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
         containerDir="$containerDir"
         mkdir -p "\$containerDir"
@@ -1639,6 +1639,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
     try {
         registerSlurmResource(stageName, [clusterName: partition.clusterName, nodeName: nodeName, usedSbatch: false])
         boolean enrootUploaded = false
+        boolean fatFallbackReported = false
         // Run ssh command to start node in desired cluster via SLURM.
         // Prepare Container runs first (inside the same SSH session) so that the fat sqsh
         // is on disk before the GPU agent job starts and slurm_install.sh checks for it.
@@ -1800,7 +1801,10 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         containerImageForAgent = fatCheckResult
                     } else {
                         echo "Fat sqsh not ready; falling back to base image."
-                        echo "[INFRA-WARN] FAT_SQSH_FALLBACK: stage=${stageName} cluster=${partition.clusterName} reason=fat_sqsh_not_ready fat_sqsh=${fatSqshPath}"
+                        if (!fatFallbackReported) {
+                            infraLog.warn("FAT_SQSH_FALLBACK", "stage=${stageName} cluster=${partition.clusterName} reason=fat_sqsh_not_ready fat_sqsh=${fatSqshPath}")
+                            fatFallbackReported = true
+                        }
                     }
                 }
 
@@ -2787,6 +2791,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // closure below, so that the rerun does not send a netrc to a builder that already has one.
     def fatEarlySubmit = [result: null]
     boolean enrootUploaded = false
+    boolean fatFallbackReported = false
     // Track completed batches across frontend failovers. Replacing scripts on NFS can invalidate
     // file handles that active jobs still use.
     def uploadedBatches = [fatBuilder: false, job: false]
@@ -3749,6 +3754,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // Verdict: "<STATE>|<EXIT_CODE>"; success is COMPLETED + exit 0.
                 // STATE may contain spaces.
                 def jobResult = readSlurmWorkspaceFile(pipeline, remote, "${jobWorkspace}/slurm_job_result.txt", stageName, 3)
+                if (useFatBuilder && !fatFallbackReported) {
+                    def fatFallback = readSlurmWorkspaceFile(pipeline, remote, "${jobWorkspace}/fat_sqsh_fallback.txt", stageName)
+                    if (fatFallback) {
+                        infraLog.warn("FAT_SQSH_FALLBACK", fatFallback)
+                        fatFallbackReported = true
+                    }
+                }
                 def resultFields = jobResult ? jobResult.tokenize('|') : []
                 def jobState = resultFields ? resultFields[0]?.tokenize(' ')?.getAt(0) : null
                 def jobExit = resultFields.size() > 1 ? resultFields[1] : null
