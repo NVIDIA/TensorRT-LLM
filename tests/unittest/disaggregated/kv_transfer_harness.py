@@ -26,6 +26,7 @@ and ``test_minimax_m3_kv_transfer.py`` for the two current users.
 import os
 import threading
 import uuid
+from collections.abc import Callable
 from typing import Dict, List, Optional, Protocol, Sequence, TypeVar
 
 import tensorrt_llm
@@ -325,11 +326,13 @@ def run_kv_transfer_test(
     init_fn: CacheInitializer[_CacheManagerT],
     verify_fn: CacheVerifier[_CacheManagerT],
     prepare_resources: bool = False,
+    init_ctx_state: Callable[[_CacheManagerT, list[int]], None] | None = None,
 ) -> None:
     """Run one ctx->gen KV transfer with injectable model-specific cache hooks.
 
     ``prepare_resources`` also runs each manager's ``prepare_resources`` on its
     allocation batch, which a hybrid manager needs to bind recurrent-state slots.
+    ``init_ctx_state`` fills the allocated slots for each context rank's local requests.
     """
     ctx_world = ctx_tp * ctx_pp
     gen_world = gen_tp * gen_pp
@@ -456,6 +459,8 @@ def run_kv_transfer_test(
                     ctx_managers[rank].resize_context(req, req.context_chunk_size)
                 if prepare_resources:
                     ctx_managers[rank].prepare_resources(batch)
+                if init_ctx_state is not None:
+                    init_ctx_state(ctx_managers[rank], [req.py_request_id for req in reqs])
                 ctx_batches[rank] = batch
 
         # ===== 5.5. context_current_position + add_new_token =====

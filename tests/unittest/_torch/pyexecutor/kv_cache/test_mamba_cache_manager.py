@@ -9014,7 +9014,9 @@ def test_v2_kda_draft_records_seed_disaggregated_generation_slots():
     mgr._request_id_to_state_index = {101: 1, 202: 3}
     replay_slots = {101: 4, 202: 0}
     mgr._kda_replay_region = SimpleNamespace(
-        group_id=1, request_indices=lambda request_ids: [replay_slots[rid] for rid in request_ids]
+        group_id=1,
+        has_own_slots=True,
+        request_indices=lambda request_ids: [replay_slots[rid] for rid in request_ids],
     )
     mgr._kda_replay.prev_num_accepted_tokens = torch.full((5,), 5, dtype=torch.int32)
     mgr.all_conv_states = [
