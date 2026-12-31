@@ -47,6 +47,7 @@ pytestmark = pytest.mark.cpu_only
         ("nemotron4", "grammar"),
         ("nemotron4_text", "grammar"),
         ("mistral_large_4", "native"),
+        ("mistral_5_flash", "native"),
         ("ergo", None),
         ("qwen3", None),
         ("qwen3_next", None),
@@ -326,6 +327,7 @@ class TestBuiltinExtensions:
             ("kimi_k3", "template"),
             ("nemotron_h", "grammar"),
             ("mistral_large_4", "native"),
+            ("mistral_5_flash", "native"),
         ],
     )
     def test_required_tool_choice_loads_builtins(self, clean_registry, model_type, expected):
@@ -389,11 +391,75 @@ class TestBuiltinExtensions:
 
     def test_mistral_large_4_declares_its_ids_and_template_handling(self, clean_registry) -> None:
         extension = serving_extensions.get_serving_extension("mistral_large_4")
+        assert serving_extensions.get_serving_extension("mistral_5_flash") is extension
         assert extension.tool_call_id_type == "mistral"
         assert extension.ignores_server_chat_template is True
         default = serving_extensions.get_serving_extension("unknown")
         assert default.tool_call_id_type is None
         assert default.ignores_server_chat_template is False
+
+    def test_mistral_large_4_forced_tool_call_decoding(self, clean_registry) -> None:
+        from tensorrt_llm.sampling_params import GuidedDecodingParams
+        from tensorrt_llm.serve.openai_protocol.chat import (
+            ChatCompletionNamedToolChoiceParam,
+            ChatCompletionRequest,
+        )
+
+        extension = serving_extensions.get_serving_extension("mistral_5_flash")
+        tool = {"type": "function", "function": {"name": "get_weather", "parameters": {}}}
+        calls = []
+
+        class _FakeMistralTokenizer:
+            def llguidance_tool_grammar(self, tools, choice, parallel_tool_calls):
+                calls.append((choice, parallel_tool_calls))
+                return "start: /[a-z]+/"
+
+        tok = _FakeMistralTokenizer()
+        msg = [{"role": "user", "content": "Weather?"}]
+        req_req = ChatCompletionRequest(
+            model="m", messages=msg, tools=[tool], tool_choice="required"
+        )
+        guided = extension.forced_tool_call_decoding(
+            req_req, tok, tool_parser="mistral_large_4", guided_decoding_backend="llguidance"
+        )
+        assert isinstance(guided, GuidedDecodingParams) and guided.grammar == "start: /[a-z]+/"
+        assert calls[-1] == ("required", True)
+
+        req_named = ChatCompletionRequest(
+            model="m",
+            messages=msg,
+            tools=[tool],
+            tool_choice=ChatCompletionNamedToolChoiceParam(
+                type="function", function={"name": "get_weather"}
+            ),
+        )
+        assert isinstance(
+            extension.forced_tool_call_decoding(
+                req_named, tok, tool_parser="mistral_large_4", guided_decoding_backend="llguidance"
+            ),
+            GuidedDecodingParams,
+        )
+        assert calls[-1][1] is False
+
+        for backend in ("xgrammar", None):
+            with pytest.raises(ValueError, match="llguidance"):
+                extension.forced_tool_call_decoding(
+                    req_req, tok, tool_parser="mistral_large_4", guided_decoding_backend=backend
+                )
+
+        req_auto = ChatCompletionRequest(model="m", messages=msg, tools=[tool], tool_choice="auto")
+        assert (
+            extension.forced_tool_call_decoding(
+                req_auto, tok, tool_parser="mistral_large_4", guided_decoding_backend="llguidance"
+            )
+            is None
+        )
+        assert (
+            extension.forced_tool_call_decoding(
+                req_req, tok, tool_parser="qwen3", guided_decoding_backend="llguidance"
+            )
+            is None
+        )
 
     @pytest.mark.parametrize("chat_template_kwargs", [None, {"reasoning_effort": "high"}])
     def test_mistral_large_4_constrains_from_the_first_token(

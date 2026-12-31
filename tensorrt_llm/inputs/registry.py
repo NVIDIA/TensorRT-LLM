@@ -21,7 +21,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
@@ -1899,8 +1899,12 @@ def create_input_processor(
                                                   hf_remote_code_lock)
 
     config = None
+    model_cls = None
+    input_processor_cls = None
+    needs_hf_remote_code_lock = checkpoint_format in (CheckpointFormat.HF,
+                                                      CheckpointFormat.MX)
 
-    if checkpoint_format in (CheckpointFormat.HF, CheckpointFormat.MX):
+    if needs_hf_remote_code_lock:
         try:
             model_config = ModelConfig.from_pretrained(
                 model_path_or_dir, trust_remote_code=trust_remote_code)
@@ -1920,23 +1924,16 @@ def create_input_processor(
             MistralNativeInputProcessor
         model_config = MistralConfigLoader().load(model_path_or_dir)
         config = model_config.pretrained_config
-        processor_cls = modeling_v2_input_processor(config)
-        if processor_cls is None:
-            processor_cls = MistralNativeInputProcessor
-        if prompt_token_cache_config is not None:
-            _warn_prompt_token_cache_ignored(processor_cls.__name__)
-        return processor_cls(model_path_or_dir,
-                             config,
-                             tokenizer,
-                             trust_remote_code=trust_remote_code,
-                             **kwargs)
+        input_processor_cls = (modeling_v2_input_processor(config)
+                               or MistralNativeInputProcessor)
     else:
         logger.debug(
             f"checkpoint_format={checkpoint_format}; skipping HF config load.")
 
     if config is not None:
-        model_cls, input_processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
-            config)
+        if input_processor_cls is None:
+            model_cls, input_processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
+                config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 supports_gpu_norm = getattr(
@@ -1972,7 +1969,10 @@ def create_input_processor(
             # imports a file another rank is still writing fails with
             # "module ... has no attribute ...". The lock lets the first rank
             # fill the cache and the rest load concurrently once it is complete.
-            with hf_remote_code_lock():
+            # Mistral-native processors load no remote code, so they skip the lock.
+            lock_ctx = (hf_remote_code_lock()
+                        if needs_hf_remote_code_lock else nullcontext())
+            with lock_ctx:
                 return input_processor_cls(model_path_or_dir,
                                            config,
                                            tokenizer,

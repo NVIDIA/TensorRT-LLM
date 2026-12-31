@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from transformers.configuration_utils import PretrainedConfig
 
@@ -28,11 +28,7 @@ _MIXER_LAYER_TYPES = {
     "shortcut_moe_gdp": "linear_attention",
 }
 
-_INDEX_SHARING_LETTERS = {
-    "full": "F",
-    "shared": "S",
-    "off": "D",
-}
+_VALID_INDEX_SHARING_ROLES = frozenset({"full", "shared", "off"})
 
 DEFAULT_HYBRID_LAYER_PATTERN = (
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
@@ -41,8 +37,8 @@ DEFAULT_HYBRID_LAYER_PATTERN = (
 
 def fold_hybrid_layer_pattern(
     pattern: str,
-) -> tuple[list[str], list[int], dict[int, int]]:
-    """Fold a sublayer pattern string into decoder blocks and sublayer maps.
+) -> tuple[list[str], list[int]]:
+    """Fold a sublayer pattern string into decoder blocks and checkpoint sublayer indices.
 
     Symbols:
     - ``M`` followed by ``E`` -> ``shortcut_moe_gdp`` (consumes both sublayers).
@@ -52,54 +48,44 @@ def fold_hybrid_layer_pattern(
     - ``-`` -> ``mlp``.
 
     Returns:
-        ``(block_types, sublayer_indices, sublayer_to_block)`` where
-        ``sublayer_indices[block_idx]`` gives the serialized checkpoint layer
-        index under ``layers.{sublayer_idx}.*``.
+        ``(block_types, sublayer_indices)`` where ``sublayer_indices[block_idx]``
+        gives the serialized checkpoint layer index under ``layers.{sublayer_idx}.*``.
     """
     if not pattern:
         raise ValueError("hybrid_layer_pattern must not be empty.")
     block_types: list[str] = []
     sublayer_indices: list[int] = []
-    sublayer_to_block: dict[int, int] = {}
     idx = 0
     total = len(pattern)
     while idx < total:
         symbol = pattern[idx]
-        block_idx = len(block_types)
         if symbol == "M":
             if idx + 1 < total and pattern[idx + 1] == "E":
                 block_types.append("shortcut_moe_gdp")
                 sublayer_indices.append(idx)
-                sublayer_to_block[idx] = block_idx
-                sublayer_to_block[idx + 1] = block_idx
                 idx += 2
             else:
                 block_types.append("linear_attention")
                 sublayer_indices.append(idx)
-                sublayer_to_block[idx] = block_idx
                 idx += 1
         elif symbol == "*":
             if idx + 1 < total and pattern[idx + 1] == "E":
                 block_types.append("shortcut_moe_attn")
                 sublayer_indices.append(idx)
-                sublayer_to_block[idx] = block_idx
-                sublayer_to_block[idx + 1] = block_idx
                 idx += 2
             else:
                 block_types.append("full_attention")
                 sublayer_indices.append(idx)
-                sublayer_to_block[idx] = block_idx
                 idx += 1
         elif symbol == "-":
             block_types.append("mlp")
             sublayer_indices.append(idx)
-            sublayer_to_block[idx] = block_idx
             idx += 1
         else:
             raise ValueError(
                 f"Unexpected symbol {symbol!r} at sublayer {idx} of hybrid_layer_pattern."
             )
-    return block_types, sublayer_indices, sublayer_to_block
+    return block_types, sublayer_indices
 
 
 class Mistral5FlashVisionConfig(PretrainedConfig):
@@ -130,6 +116,13 @@ class Mistral5FlashVisionConfig(PretrainedConfig):
         rms_norm_eps: float = 1e-5,
         **kwargs: Any,
     ) -> None:
+        """Initialize Pixtral vision tower and patch-merge projector parameters.
+
+        Key non-obvious fields: ``max_image_size`` defaults to ``image_size``,
+        ``head_dim`` defaults to ``hidden_size // num_attention_heads``, and
+        ``adapter_bias`` maps ``vision_encoder.adapter_bias`` (or
+        ``multimodal.use_mlp_bias``) in ``params.json``.
+        """
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
         self.num_hidden_layers = int(num_hidden_layers)
@@ -227,12 +220,11 @@ class Mistral5FlashConfig(PretrainedConfig):
         moe_experts_fake_quant: str | None = "mxfp4",
         moe_renorm_strategy: str = "NORMALIZED_SIGMOID",
         use_load_balancing_bias: bool = True,
-        moe_router_bias_space: str = "logit",
+        moe_router_bias_space: Literal["score", "logit"] = "logit",
         mxfp4_routed_experts: bool = True,
         # Multi-token prediction
         mtp_num_hidden_layers: int = 1,
         num_nextn_predict_layers: int = 3,
-        mtp_depth: int = 3,
         mtp_use_repeated_layer: bool = True,
         mtp_norm_strategy: str = "megatron",
         mtp_target_activation_layers: str = "-1",
@@ -245,6 +237,23 @@ class Mistral5FlashConfig(PretrainedConfig):
         use_cache: bool = False,
         **kwargs: Any,
     ) -> None:
+        """Initialize a Mistral 5 Flash configuration.
+
+        Key non-obvious parameters adapted from Mistral-native ``params.json``:
+        - ``hybrid_layer_pattern`` / ``n_sublayers``: Unfolded sublayer string and count
+          (``n_layers``); ``block_types``, ``layer_types``, and ``sublayer_indices``
+          (mapping each folded block to its ``layers.<idx>.*`` checkpoint prefix) are
+          derived from it and validated if passed explicitly.
+        - ``gdp_g_clamp_value``: Positive log-decay clamp magnitude (``abs(lower_bound)``).
+        - ``index_sharing``: Per-block DSA indexer role (``"full"``, ``"shared"``, or
+          ``"off"``); non-``"off"`` roles require a ``full_attention`` block and positive
+          ``index_topk``.
+        - ``moe_router_bias_space``: Domain where router bias is added (``"score"`` or
+          ``"logit"``).
+        - ``mxfp4_routed_experts``: Derived from ``converted.PackMxfp4RoutedExperts``;
+          True only when routed expert weights are packed as MXFP4.
+        - ``num_nextn_predict_layers``: MTP speculative prediction depth (``mtp.depth``).
+        """
         self.vocab_size = int(vocab_size)
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
@@ -262,20 +271,22 @@ class Mistral5FlashConfig(PretrainedConfig):
         self.use_cache = bool(use_cache)
 
         self.hybrid_layer_pattern = str(hybrid_layer_pattern)
-        folded_blocks, folded_sublayers, _ = fold_hybrid_layer_pattern(self.hybrid_layer_pattern)
-        self.block_types = list(block_types) if block_types is not None else folded_blocks
-        self.sublayer_indices = (
-            [int(i) for i in sublayer_indices] if sublayer_indices is not None else folded_sublayers
-        )
-        if len(self.block_types) != len(self.sublayer_indices):
+        folded_blocks, folded_sublayers = fold_hybrid_layer_pattern(self.hybrid_layer_pattern)
+        expected_layer_types = [_MIXER_LAYER_TYPES[kind] for kind in folded_blocks]
+        if block_types is not None and list(block_types) != folded_blocks:
+            raise ValueError("block_types must match hybrid_layer_pattern.")
+        if sublayer_indices is not None and [int(i) for i in sublayer_indices] != folded_sublayers:
+            raise ValueError("sublayer_indices must match hybrid_layer_pattern.")
+        if layer_types is not None and list(layer_types) != expected_layer_types:
+            raise ValueError("layer_types must match hybrid_layer_pattern.")
+        if n_sublayers is not None and int(n_sublayers) != len(self.hybrid_layer_pattern):
             raise ValueError(
-                f"block_types length ({len(self.block_types)}) must match "
-                f"sublayer_indices length ({len(self.sublayer_indices)})."
+                f"n_sublayers ({int(n_sublayers)}) must match hybrid_layer_pattern length "
+                f"({len(self.hybrid_layer_pattern)})."
             )
-        if layer_types is not None:
-            self.layer_types = list(layer_types)
-        else:
-            self.layer_types = [_MIXER_LAYER_TYPES[kind] for kind in self.block_types]
+        self.block_types = folded_blocks
+        self.sublayer_indices = folded_sublayers
+        self.layer_types = expected_layer_types
         self.num_hidden_layers = (
             int(num_hidden_layers) if num_hidden_layers is not None else len(self.block_types)
         )
@@ -284,9 +295,7 @@ class Mistral5FlashConfig(PretrainedConfig):
                 f"num_hidden_layers ({self.num_hidden_layers}) must match folded "
                 f"block count ({len(self.block_types)})."
             )
-        self.n_sublayers = (
-            int(n_sublayers) if n_sublayers is not None else len(self.hybrid_layer_pattern)
-        )
+        self.n_sublayers = len(self.hybrid_layer_pattern)
 
         # GDP parameters
         self.gdp_num_heads = int(gdp_num_heads)
@@ -327,6 +336,22 @@ class Mistral5FlashConfig(PretrainedConfig):
                 f"index_sharing length ({len(self.index_sharing)}) must match "
                 f"num_hidden_layers ({self.num_hidden_layers})."
             )
+        unknown_roles = sorted(set(self.index_sharing) - _VALID_INDEX_SHARING_ROLES)
+        if unknown_roles:
+            raise ValueError(
+                f"index_sharing entries must be 'full', 'shared', or 'off'; got {unknown_roles}."
+            )
+        for block_idx, (lt, role) in enumerate(zip(self.layer_types, self.index_sharing)):
+            if lt != "full_attention" and role != "off":
+                raise ValueError(
+                    f"index_sharing role {role!r} at block {block_idx} is only valid on "
+                    f"full_attention blocks (got {lt!r})."
+                )
+            if self.index_topk is None and role != "off":
+                raise ValueError(
+                    f"index_sharing role {role!r} at block {block_idx} requires a positive "
+                    "index_topk."
+                )
 
         # Latent shortcut MoE parameters
         self.n_routed_experts = int(n_routed_experts)
@@ -350,7 +375,6 @@ class Mistral5FlashConfig(PretrainedConfig):
         # MTP parameters
         self.mtp_num_hidden_layers = int(mtp_num_hidden_layers)
         self.num_nextn_predict_layers = int(num_nextn_predict_layers)
-        self.mtp_depth = int(mtp_depth)
         self.mtp_use_repeated_layer = bool(mtp_use_repeated_layer)
         self.mtp_norm_strategy = str(mtp_norm_strategy)
         self.mtp_target_activation_layers = str(mtp_target_activation_layers)
@@ -403,16 +427,6 @@ class Mistral5FlashConfig(PretrainedConfig):
         return sum(self.gdp_conv_section_widths)
 
     @property
-    def index_topk_pattern(self) -> str:
-        """Per-block DSA indexer pattern using ``F`` (full), ``S`` (shared), and ``D`` (off)."""
-        unknown = sorted(set(self.index_sharing) - _INDEX_SHARING_LETTERS.keys())
-        if unknown:
-            raise ValueError(
-                f"index_sharing entries must be 'full', 'shared', or 'off'; got {unknown}."
-            )
-        return "".join(_INDEX_SHARING_LETTERS[role] for role in self.index_sharing)
-
-    @property
     def has_vision(self) -> bool:
         """Return whether the checkpoint includes a Pixtral vision encoder."""
         return self.vision_config is not None
@@ -428,8 +442,3 @@ class Mistral5FlashConfig(PretrainedConfig):
     @property
     def image_end_token_id(self) -> int | None:
         return self.vision_config.image_end_token_id if self.vision_config is not None else None
-
-    def get_text_config(self, decoder: bool = False) -> Mistral5FlashConfig:
-        """Return this config as the text configuration."""
-        del decoder
-        return self
