@@ -2201,6 +2201,45 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
     ]
 
 
+@pytest.mark.cpu_only
+def test_disk_tier_forwards_bypass_host_on_retained_copy(tmp_path) -> None:
+    _, default_ctor = _make_manager_for_cache_tier_test(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=16 << 20,
+            disk_cache_size=16 << 20,
+            disk_cache_path=str(tmp_path),
+        ),
+        [Mock()],
+    )
+    default_disk_tiers = [
+        tier
+        for tier in default_ctor.call_args.args[0].cache_tiers
+        if isinstance(tier, DiskCacheTierConfig)
+    ]
+    assert len(default_disk_tiers) == 1
+    assert default_disk_tiers[0].bypass_host_on_retained_copy is False
+
+    _, enabled_ctor = _make_manager_for_cache_tier_test(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=16 << 20,
+            disk_cache_size=16 << 20,
+            disk_cache_path=str(tmp_path),
+            disk_keep_copy_after_restore=True,
+            disk_bypass_host_on_retained_copy=True,
+        ),
+        [Mock()],
+    )
+    enabled_disk_tiers = [
+        tier
+        for tier in enabled_ctor.call_args.args[0].cache_tiers
+        if isinstance(tier, DiskCacheTierConfig)
+    ]
+    assert len(enabled_disk_tiers) == 1
+    assert enabled_disk_tiers[0].bypass_host_on_retained_copy is True
+
+
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:
     with pytest.raises(_CacheTierInitError, match="disk tier init failed"):
         _make_manager_for_cache_tier_test(

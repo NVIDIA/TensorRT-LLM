@@ -3847,18 +3847,27 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
             ValidationError,
             match="disk_bypass_host_on_retained_copy requires disk_cache_size"):
         KvCacheConfig(disk_bypass_host_on_retained_copy=True)
-    with pytest.raises(ValidationError,
-                       match="requires use_kv_cache_manager_v2"):
+    with pytest.raises(
+            ValidationError,
+            match=
+            "disk_bypass_host_on_retained_copy requires use_kv_cache_manager_v2"
+    ):
         KvCacheConfig(**disk,
-                      disk_keep_copy_after_restore=True,
                       disk_bypass_host_on_retained_copy=True,
                       use_kv_cache_manager_v2=False)
     # Without retained copies or block reuse it only warns.
-    KvCacheConfig(**disk, disk_bypass_host_on_retained_copy=True)
-    KvCacheConfig(**disk,
-                  disk_keep_copy_after_restore=True,
-                  disk_bypass_host_on_retained_copy=True,
-                  enable_block_reuse=False)
+    with patch.object(llm_args_mod.logger, "warning") as warning:
+        KvCacheConfig(**disk, disk_bypass_host_on_retained_copy=True)
+    assert any("disk_bypass_host_on_retained_copy has no effect without" in
+               call.args[0] for call in warning.call_args_list)
+    with patch.object(llm_args_mod.logger, "warning") as warning:
+        KvCacheConfig(**disk,
+                      disk_keep_copy_after_restore=True,
+                      disk_bypass_host_on_retained_copy=True,
+                      enable_block_reuse=False)
+    assert any("disk_bypass_host_on_retained_copy have no effect with "
+               "enable_block_reuse=False" in call.args[0]
+               for call in warning.call_args_list)
 
     from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskCacheTierConfig
 
