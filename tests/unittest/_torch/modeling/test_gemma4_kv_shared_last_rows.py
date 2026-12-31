@@ -30,6 +30,7 @@ from _gemma_test_utils import build_gemma4_kv_cache_manager
 from transformers import Gemma4TextConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4DecoderLayer, Gemma4ForCausalLM
@@ -183,6 +184,10 @@ def _prepare_gemma4_step(
     attn_metadata = get_attention_backend(attn_backend).Metadata(
         seq_lens=torch.tensor(seq_lens, dtype=torch.int),
         num_contexts=num_contexts,
+        # A context with a cached prefix needs paged context attention.
+        runtime_features=AttentionRuntimeFeatures(
+            chunked_prefill=any(num_cached_tokens[:num_contexts])
+        ),
         kv_cache_params=KVCacheParams(
             use_cache=True, num_cached_tokens_per_seq=list(num_cached_tokens)
         ),
