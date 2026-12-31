@@ -900,9 +900,9 @@ MHA::MHA(AttentionBase const& key)
 {
     // Derived op state.
     mPagedKVCache = use_kv_cache;
-    // Separate-KV context reads K and V from the cache or cross-KV buffer, so FP8 context FMHA
-    // requires an FP8 or (on SM100-family) NVFP4 KV cache there. NVFP4 output keeps BF16/FP16
-    // Q/K/V math when the KV cache is unquantized.
+    // Separate-KV context reads K and V from the cache or cross-KV buffer.
+    // FP8 context FMHA therefore requires an FP8 or (on SM100-family) NVFP4 KV cache.
+    // NVFP4 output keeps BF16/FP16 Q/K/V math when the KV cache is unquantized.
     bool const readsSeparateKv = cross_attention || (mPagedKVCache && paged_context_fmha);
     bool const hasFp8ContextKvCache
         = quant_mode.hasFp8KvCache() || (quant_mode.hasFp4KvCache() && tensorrt_llm::common::isSM100Family(mSM));

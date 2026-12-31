@@ -11,9 +11,13 @@ and then overwritten by the chunk's write-back. ``unfused_is_supported``
 refuses that call with an error instead. The trtllm-gen library serves paged
 KV at every page size: the cubin table carries 32-token pages, and NVRTC
 generates the kernels of the others.
+
+Also covers unquantized BF16/FP16 KV caches with NVFP4 or FP8 output so
+context FMHA keeps BF16/FP16 Q/K/V math and backends preserve output scales.
 """
 
 import contextlib
+from collections.abc import Iterator
 from copy import copy
 from unittest import mock
 
@@ -275,7 +279,7 @@ def _unquantized_paged_kv_layer(
     num_kv_heads: int = 8,
     head_dim: int = 128,
     quant_config: QuantConfig | None = None,
-):
+) -> Iterator[tuple[KVCacheManager, TrtllmAttention]]:
     manager = KVCacheManager(
         KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -434,8 +438,11 @@ def test_paged_context_nvfp4_output_with_unquantized_kv_cache(dtype: torch.dtype
     not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
     reason="trtllm-gen FP8-output kernels need an SM100-family GPU",
 )
-def test_paged_context_fp8_output_with_unquantized_kv_cache() -> None:
+def test_paged_context_fp8_output_with_unquantized_kv_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Paged context and decode with FP8 output read BF16 KV cache as BF16 and apply out_scale."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "trtllm_gen")
     torch.manual_seed(1)
     num_heads, num_kv_heads, head_dim = 16, 8, 128
     ctx_len = 32
@@ -553,6 +560,148 @@ def test_mmha_generation_fp8_output_with_unquantized_paged_kv_cache(
         _assert_attention_close(got_gen, ref_gen, min_cos=0.99, label="MMHA FP8 output")
 
 
+@_NEEDS_GPU
+def test_mmha_generation_bf16_output_with_fp8_paged_kv_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MMHA generation with FP8 paged KV cache and BF16 output needs no output quant scale."""
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 KV cache needs SM89 or newer")
+    torch.manual_seed(3)
+    num_heads, num_kv_heads, head_dim = 16, 8, 128
+    ctx_len = 16
+    fp8_kv_quant = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
+    manager = KVCacheManager(
+        KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=32,
+        max_seq_len=1024,
+        max_batch_size=4,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        dtype=tensorrt_llm.bindings.DataType.FP8,
+    )
+    try:
+        attn = TrtllmAttention(
+            layer_idx=0,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_kv_heads=num_kv_heads,
+            quant_config=fp8_kv_quant,
+        )
+        manager.add_dummy_requests([0], [ctx_len + 1])
+        q_ctx = torch.randn(ctx_len, num_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        k_ctx = (
+            torch.randn(ctx_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        )
+        v_ctx = (
+            torch.randn(ctx_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        )
+        qkv_ctx = torch.cat([q_ctx, k_ctx, v_ctx], dim=1).reshape(ctx_len, -1).contiguous()
+        meta_ctx = _make_paged_meta(
+            manager, is_gen=False, seq_len=ctx_len, prompt_len=ctx_len, cached=0
+        )
+        attn.forward(qkv_ctx, None, None, meta_ctx)
+
+        monkeypatch.setenv("TLLM_FMHA_LIBS", "mmha")
+        attn_mmha = TrtllmAttention(
+            layer_idx=0,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_kv_heads=num_kv_heads,
+            quant_config=fp8_kv_quant,
+        )
+        q_gen = torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        k_gen = torch.randn(1, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        v_gen = torch.randn(1, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        qkv_gen = torch.cat([q_gen, k_gen, v_gen], dim=1).reshape(1, -1).contiguous()
+        meta_gen = _make_paged_meta(
+            manager, is_gen=True, seq_len=1, prompt_len=ctx_len, cached=ctx_len
+        )
+        out_gen = attn_mmha.forward(qkv_gen, None, None, meta_gen)
+        assert isinstance(out_gen, torch.Tensor)
+        ref_gen = _sdpa_reference(
+            q_gen,
+            torch.cat([k_ctx, k_gen], dim=0),
+            torch.cat([v_ctx, v_gen], dim=0),
+            is_causal=False,
+        )
+        _assert_attention_close(
+            out_gen.float(), ref_gen, min_cos=0.98, label="MMHA FP8-KV BF16 output"
+        )
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
+    reason="trtllm-gen FP8-output cross-attention kernels need an SM100-family GPU",
+)
+def test_cross_attention_fp8_output_with_unquantized_kv_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-attention with BF16 KV cache and FP8 output keeps BF16 math even without paged_context_fmha."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "trtllm_gen")
+    torch.manual_seed(4)
+    num_heads, num_kv_heads, head_dim = 16, 8, 128
+    q_len, kv_len = 8, 24
+    out_scale_val = 2.0
+    manager = KVCacheManager(
+        KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.CROSS,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=32,
+        max_seq_len=1024,
+        max_batch_size=4,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        dtype=torch_dtype_to_binding(torch.bfloat16),
+    )
+    try:
+        attn = TrtllmAttention(
+            layer_idx=0, num_heads=num_heads, head_dim=head_dim, num_kv_heads=num_kv_heads
+        )
+        manager.add_dummy_requests([0], [kv_len])
+        q = torch.randn(q_len, num_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        k = torch.randn(kv_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        v = torch.randn(kv_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
+        meta = TrtllmAttentionMetadata(
+            max_num_requests=4,
+            max_num_tokens=1024,
+            kv_cache_manager=manager,
+            runtime_features=AttentionRuntimeFeatures(chunked_prefill=False, cache_reuse=False),
+            num_contexts=1,
+            seq_lens=torch.tensor([q_len], dtype=torch.int),
+            seq_lens_kv=torch.tensor([kv_len], dtype=torch.int),
+            request_ids=[0],
+            prompt_lens=[q_len],
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0]),
+        )
+        meta.prepare()
+        assert meta.is_cross and not meta.use_paged_context_fmha
+        out_scale = torch.tensor([out_scale_val], dtype=torch.float32, device="cuda")
+        out = torch.empty((q_len, num_heads * head_dim), dtype=torch.float8_e4m3fn, device="cuda")
+        attn.forward(
+            q.reshape(q_len, -1).contiguous(),
+            k.reshape(kv_len, -1).contiguous(),
+            v.reshape(kv_len, -1).contiguous(),
+            meta,
+            forward_args=AttentionForwardArgs(
+                output=out,
+                out_scale=out_scale,
+                attention_mask=PredefinedAttentionMask.FULL,
+            ),
+        )
+        got = out.float() / out_scale_val
+        ref = _sdpa_reference(q, k, v, is_causal=False)
+        _assert_attention_close(got, ref, min_cos=0.99, label="cross-attention FP8 output")
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
     reason="trtllm-gen NVFP4-output probe needs an SM100-family GPU",
@@ -569,3 +718,44 @@ def test_packed_context_nvfp4_output_probe_requires_quantized_kv_cache() -> None
     assert torch.ops.trtllm.attention_supports_nvfp4_output(
         16, 8, 128, 32, 1, fp8_kv_mode, False, False, True, True, True
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
+    reason="trtllm-gen NVFP4-output probe needs an SM100-family GPU",
+)
+def test_nvfp4_output_probe_declines_without_kv_cache_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Layers without a KV cache manager run PACKED_QKV and must not probe paged-KV NVFP4."""
+    monkeypatch.setenv("TRTLLM_ENABLE_ATTENTION_NVFP4_OUTPUT", "1")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "trtllm_gen")
+    with _unquantized_paged_kv_layer(
+        torch.bfloat16,
+        total_tokens=16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+    ) as (manager, attn):
+        meta_paged = TrtllmAttentionMetadata(
+            max_num_requests=4,
+            max_num_tokens=1024,
+            kv_cache_manager=manager,
+            runtime_features=AttentionRuntimeFeatures(cache_reuse=True),
+            num_contexts=1,
+            seq_lens=torch.tensor([16], dtype=torch.int),
+            request_ids=[0],
+            prompt_lens=[16],
+        )
+        assert attn.use_nvfp4_output(meta_paged, PredefinedAttentionMask.FULL)
+
+        meta_no_mgr = TrtllmAttentionMetadata(
+            max_num_requests=4,
+            max_num_tokens=1024,
+            max_seq_len=1024,
+            kv_cache_manager=None,
+            runtime_features=AttentionRuntimeFeatures(cache_reuse=True),
+            num_contexts=1,
+            seq_lens=torch.tensor([16], dtype=torch.int),
+            request_ids=[0],
+            prompt_lens=[16],
+        )
+        assert not attn.use_nvfp4_output(meta_no_mgr, PredefinedAttentionMask.FULL)
