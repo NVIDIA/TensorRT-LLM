@@ -4,7 +4,7 @@
 import json
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from partial_json_parser.core.exceptions import MalformedJSON, PartialJSON
 from partial_json_parser.core.options import Allow
@@ -84,10 +84,19 @@ class BaseToolParser(ABC):
     # serving path may then take the streamed calls as final instead of
     # re-parsing the whole text at the end of the stream.
     streaming_matches_whole_parse: bool = False
+    # True when this parser compiles its own tool-call grammars
+    # (``build_strict_structural_tag_format`` for strict tools and
+    # ``build_forced_structural_tag`` for a named tool_choice) as xgrammar
+    # structural tags. The server builds them off the event loop. On another
+    # backend it leaves strict tools unconstrained.
+    tool_grammars_need_xgrammar: bool = False
     _strict_json: bool = True
 
     def __init__(self):
         self.grammar_constrained: bool = False
+        # Tools whose calls a grammar constrains, when only some are (see
+        # ``constrained_tool_names``). ``grammar_constrained`` covers all tools.
+        self.grammar_constrained_tools: FrozenSet[str] = frozenset()
         # Streaming state management
         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks
         self._buffer = ""
@@ -582,6 +591,35 @@ class BaseToolParser(ABC):
             thinking: bool) -> Optional[StructuralTag]:
         """Build a mandatory native tool-call format, or return None if unsupported."""
         return None
+
+    def build_forced_structural_tag(
+            self, tool: Tool) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Build the prompt prefix and grammar for a named ``tool_choice``.
+
+        Override on parsers whose call bodies are not JSON (e.g.
+        qwen3_coder's XML parameter blocks). Returns ``(prefix, format)``:
+        the server writes ``prefix`` into the prompt to open the call to
+        ``tool``, and ``format`` is the xgrammar structural-tag format of the
+        rest of the call. The post-processor then reads the call with this
+        parser. Returns None to use the JSON-schema path of
+        `_build_forced_tool_call_decoding`. Raises ``ValueError`` if the call
+        cannot be forced.
+        """
+        return None
+
+    def constrained_tool_names(self,
+                               tools: List[Tool],
+                               *,
+                               forced: bool = False) -> FrozenSet[str]:
+        """Return the names of the tools whose calls this parser's grammar constrains.
+
+        Covers the grammars of ``build_strict_structural_tag_format`` (the
+        strict tools in ``tools``) and, if ``forced`` is set, of
+        ``build_forced_structural_tag`` (every tool in ``tools``). The
+        post-processor parses calls to these tools as grammar-constrained
+        output. The default is no tools.
+        """
+        return frozenset()
 
     def forced_call_prefix(self, name: str) -> str:
         """Text that comes before `structure_info()(name).begin` in a call.

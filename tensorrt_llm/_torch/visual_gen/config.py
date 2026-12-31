@@ -580,42 +580,59 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         return result
 
     @classmethod
-    def _try_load_safetensors_config(cls, checkpoint_path: Path) -> Optional[Dict]:
-        """Try to read embedded config from a single-safetensors checkpoint.
+    def _try_load_safetensors_config(
+        cls, checkpoint_path: Path, *, detect_pipeline: bool = False
+    ) -> Optional[Dict]:
+        """Read a native checkpoint. Skip auxiliary files when scanning a directory.
 
-        Accepts either a directory (globs for ``*.safetensors``) or a direct
-        path to a ``.safetensors`` file.
-
-        Returns the full config dict if found, ``None`` otherwise.
+        Args:
+            checkpoint_path: Checkpoint directory or explicit safetensors file.
+            detect_pipeline: Require native LTX metadata and skip quantization parsing.
         """
         try:
             import safetensors.torch
+            from safetensors import SafetensorError
         except ImportError:
             return None
 
-        if checkpoint_path.is_file() and checkpoint_path.suffix == ".safetensors":
-            sft_files = [checkpoint_path]
-        else:
-            sft_files = sorted(checkpoint_path.glob("*.safetensors"))
-
-        if not sft_files:
-            return None
-
-        try:
-            with safetensors.torch.safe_open(str(sft_files[0]), framework="pt") as f:
-                meta = f.metadata()
-                if meta and "config" in meta:
+        explicit = checkpoint_path.is_file() and checkpoint_path.suffix == ".safetensors"
+        candidates = (
+            [checkpoint_path] if explicit else sorted(checkpoint_path.glob("*.safetensors"))
+        )
+        for path in candidates:
+            try:
+                with safetensors.torch.safe_open(str(path), framework="pt") as f:
+                    meta = f.metadata()
+                    if not meta or "config" not in meta:
+                        continue
                     config = json.loads(meta["config"])
-                    if "quantization_config" in meta:
-                        config["quantization_config"] = json.loads(meta["quantization_config"])
-                    elif "_quantization_metadata" in meta:
-                        qmeta = json.loads(meta["_quantization_metadata"])
-                        converted = cls._convert_quantization_metadata(qmeta, list(f.keys()))
-                        if converted:
-                            config["quantization_config"] = converted
-                    return config
-        except Exception:
-            pass
+                    if not isinstance(config, dict):
+                        continue
+                    if (detect_pipeline or not explicit) and not (
+                        isinstance(config.get("transformer"), dict)
+                        and any(isinstance(config.get(key), dict) for key in ("vae", "audio_vae"))
+                    ):
+                        continue
+                    if detect_pipeline:
+                        return config
+                    keys = list(f.keys()) if "_quantization_metadata" in meta else []
+            except (OSError, SafetensorError, json.JSONDecodeError):
+                continue
+
+            try:
+                if "quantization_config" in meta:
+                    config["quantization_config"] = json.loads(meta["quantization_config"])
+                elif "_quantization_metadata" in meta:
+                    qmeta = json.loads(meta["_quantization_metadata"])
+                    if not isinstance(qmeta, dict) or not isinstance(qmeta.get("layers", {}), dict):
+                        return None
+                    converted = cls._convert_quantization_metadata(qmeta, keys)
+                    if converted:
+                        config["quantization_config"] = converted
+            except json.JSONDecodeError:
+                # A corrupt quantization record must not select a different model.
+                return None
+            return config
         return None
 
     @classmethod

@@ -85,6 +85,7 @@ def test_import_tensorrt_llm_is_gpu_free():
     nor initialize a CUDA context.
     """
     result = _run_gpu_free("""\
+        import inspect
         import os
         import tensorrt_llm
         from tensorrt_llm import deep_gemm
@@ -101,6 +102,19 @@ def test_import_tensorrt_llm_is_gpu_free():
         model_setup._configure_deep_gemm_pdl()
         assert configured == [False], (
             "Engine-module import configured DeepGEMM before startup settings were applied"
+        )
+
+        # The FA4 loader must expose both vision call signatures without a CUDA context.
+        from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_kernels import fa4_forward
+
+        forward = fa4_forward()
+        assert forward is not None
+        signature = inspect.signature(forward)
+        options = dict(softmax_scale=72**-0.5, causal=False, out=None)
+        signature.bind(None, None, None, **options)
+        signature.bind(
+            None, None, None, cu_seqlens_q=None, cu_seqlens_k=None,
+            max_seqlen_q=13, max_seqlen_k=13, **options,
         )
         """)
     assert result.returncode == 0, (

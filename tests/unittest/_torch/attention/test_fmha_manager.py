@@ -23,6 +23,7 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention, FakeFmha, FakePhasedFmha
 
+from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_context
 from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
 from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
 from tensorrt_llm._torch.attention.backends.fmha.combined import (
@@ -62,6 +63,7 @@ def _make_metadata(
     num_ctx_tokens: int = 0,
     use_spec_decoding: bool = False,
     num_sparse_topk: int = 0,
+    is_cuda_graph: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         num_contexts=num_contexts,
@@ -69,6 +71,7 @@ def _make_metadata(
         num_ctx_tokens=num_ctx_tokens,
         use_spec_decoding=use_spec_decoding,
         num_sparse_topk=num_sparse_topk,
+        is_cuda_graph=is_cuda_graph,
         fmha_plan_caches={},
     )
 
@@ -809,6 +812,156 @@ def test_fmha_cache_separates_compacted_mla_phases(generation_first: bool) -> No
     assert events.count(("support", "context", FmhaPhase.CONTEXT)) == 1
     assert events.count(("support", "context", FmhaPhase.GENERATION)) == 1
     assert events.count(("support", "generation", FmhaPhase.GENERATION)) == 1
+
+
+@pytest.mark.parametrize(
+    "lengths", [[3], [-1, 4], [1, 1]], ids=["missing", "negative", "wrong-total"]
+)
+def test_fa4_context_rejects_invalid_segments(lengths: list[int]) -> None:
+    """Reject invalid host lengths before loading or launching FA4."""
+    attn = FakeAttention()
+    fmha = flash_attn4_context.FlashAttn4ContextFmha(cast(TrtllmAttention, attn))
+    metadata = _make_metadata(num_contexts=2, num_generations=0, num_ctx_tokens=3)
+    metadata.num_tokens = 3
+    metadata.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+    qkv = torch.empty(3, 3 * attn.head_dim, dtype=torch.bfloat16)
+    args = AttentionForwardArgs(output=torch.empty(3, attn.head_dim, dtype=qkv.dtype))
+    with patch.object(flash_attn4_context, "fa4_forward") as load:
+        with pytest.raises(ValueError, match="valid packed segment lengths"):
+            fmha.forward(qkv, None, None, cast(TrtllmAttentionMetadata, metadata), args)
+        load.assert_not_called()
+
+
+@pytest.mark.parametrize("cache", [True, False])
+def test_fmha_cache_keys_vision_inputs(cache: bool) -> None:
+    """Cache distinct fallbacks and do not run any support checks on a hit."""
+    events: list[tuple] = []
+
+    class Stats(FakeFmha):
+        def __init__(self, attn: FakeAttention) -> None:
+            super().__init__(
+                attn,
+                "stats",
+                events,
+                support_predicate=lambda a: a.softmax_stats_tensor is not None,
+            )
+
+    class Fallback(FakeFmha):
+        def __init__(self, attn: FakeAttention) -> None:
+            super().__init__(attn, "fallback", events)
+
+    attn, manager = _make_manager()
+    vision = flash_attn4_context.FlashAttn4ContextFmha(cast(TrtllmAttention, attn))
+    manager.fmha_libs = [vision, Stats(attn), Fallback(attn)]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    metadata.num_tokens = 1
+    metadata.max_seq_len = 32
+    metadata.seq_lens = torch.ones(1, dtype=torch.int32)
+    metadata.kv_cache_manager = metadata.kv_cache_params = None
+    q = torch.empty(1, 4)
+    args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        attention_mask=PredefinedAttentionMask.FULL,
+    )
+    # Change one request property at a time, including between two kinds of fallback.
+    requests = [
+        (None, None, 32, False, type(vision)),
+        (torch.empty(1), None, 32, False, Stats),
+        (None, torch.empty(1), 32, False, Fallback),
+        (None, None, 4, False, Fallback),
+        (None, None, 32, True, Fallback),
+    ]
+    with (
+        patch.object(flash_attn4_context, "_layout_supported", return_value=True),
+        patch.object(vision, "is_supported", wraps=vision.is_supported) as support,
+        patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=cache),
+        patch.object(fmha_manager.logger, "info_once") as announce,
+    ):
+        for stats, gate, window, graph, expected in requests * 2:
+            metadata.is_cuda_graph = graph
+            args.softmax_stats_tensor = stats
+            args.output_gate = gate
+            args.attention_window_size = window
+            selected = manager.select(attn, q, None, None, metadata, args)
+            assert isinstance(selected, expected)
+    assert len(manager._cache) == (len(requests) if cache else 0)
+    passes = 1 if cache else 2
+    assert support.call_count == len(requests) * passes
+    assert events.count(("support", "stats", None)) == 4 * passes
+    assert events.count(("support", "fallback", None)) == 3 * passes
+    prefix = "fmha_serves" if cache else "fmha_serves_uncached"
+    assert [call.kwargs["key"] for call in announce.call_args_list] == [
+        f"{prefix}:None:{expected.__name__}" for _, _, _, _, expected in requests
+    ] * passes
+
+
+def test_fmha_uncached_announcement_does_not_hide_cached_selection() -> None:
+    """Report the cached selection after an uncached tuning call on the same layer."""
+    attn, manager = _make_manager()
+    library = FakeFmha(attn, "ordinary", [])
+    manager.fmha_libs = [library]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty(1, 4)
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+    with (
+        patch.object(fmha_manager, "_is_fmha_cache_enabled", side_effect=[False, True, True]),
+        patch.object(fmha_manager.logger, "info_once") as announce,
+    ):
+        for _ in range(3):
+            assert manager.select(attn, q, None, None, metadata, args) is library
+    uncached, cached = announce.call_args_list
+    assert uncached.kwargs["key"] != cached.kwargs["key"]
+    assert "uncached requests" in uncached.args[0]
+    assert "context_batch" in cached.args[0]
+
+
+def test_fmha_cache_skips_vision_inputs_without_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordinary layers must neither inspect the vision layout nor split their cache."""
+    attn, manager = _make_manager()
+    events: list[tuple] = []
+    library = FakeFmha(attn, "ordinary", events)
+    manager.fmha_libs = [library]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty(1, 4)
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+    monkeypatch.setattr(fmha_manager, "_is_fmha_cache_enabled", lambda: True)
+    with patch.object(flash_attn4_context, "_layout_supported") as check:
+        assert manager.select(attn, q, None, None, metadata, args) is library
+        args.softmax_stats_tensor = torch.empty(1)
+        metadata.is_cuda_graph = True
+        assert manager.select(attn, q, None, None, metadata, args) is library
+        check.assert_not_called()
+    assert len(manager._cache) == 1
+    assert events == [("support", "ordinary", None)]
+
+
+def test_fmha_cache_collects_only_request_key_overrides() -> None:
+    """Collect the current candidates' keys in order, even after a setup-time replacement."""
+
+    class OperandKey(FakeFmha):
+        def request_selection_key(
+            self,
+            q: torch.Tensor,
+            k: torch.Tensor | None,
+            v: torch.Tensor | None,
+            metadata: TrtllmAttentionMetadata,
+            forward_args: AttentionForwardArgs,
+        ) -> bool:
+            operand = k if self._name == "key" else v
+            return operand is not None and operand.stride(-1) == q.stride(-1)
+
+    attn, manager = _make_manager()
+    ordinary = FakeFmha(attn, "ordinary", [])
+    manager.fmha_libs = [ordinary]
+    metadata = cast(TrtllmAttentionMetadata, _make_metadata(num_contexts=1, num_generations=0))
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+    q = torch.empty(1, 4)
+    strided = torch.empty(1, 8)[:, ::2]
+    key = manager._make_cache_key
+    assert key(q, metadata, args, k=q, v=strided).request_keys == ()
+    manager.fmha_libs = [OperandKey(attn, "key", []), ordinary, OperandKey(attn, "value", [])]
+    assert key(q, metadata, args, k=q, v=strided).request_keys == (True, False)
+    assert key(q, metadata, args, k=strided, v=q).request_keys == (False, True)
 
 
 def test_fmha_cache_tracks_attention_mask_data() -> None:
