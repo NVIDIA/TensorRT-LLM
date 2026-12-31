@@ -2492,4 +2492,133 @@ TEST_F(DiskOffloadMinPriorityTest, DiskOffloadMinPriorityUncommittedPageNotPromo
     cache->close();
 }
 
+TEST_F(DiskOffloadMinPriorityTest, DiskOffloadMinPriorityFailedRetainedCopyDropsWithoutRewrite)
+{
+    using RetentionConfig = tensorrt_llm::executor::KvCacheRetentionConfig;
+
+    auto disk = defaultDiskConfig();
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+
+    RetentionConfig const retention40({RetentionConfig::TokenRangeRetentionConfig(0, std::nullopt, 40)}, 40);
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+
+    // Part 1: Failed write-through leaves an invalid retained disk entry. When retention lowers priority below the
+    // disk threshold without a reuse lock, host eviction must drop the page instead of issuing a fresh disk write.
+    std::vector<TokenIdExt> tokensFailed;
+    auto const spanFailed = makeTokenSpan(tokensFailed, 4, /*firstToken=*/5100);
+    auto cFailed
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{50}; });
+    ASSERT_TRUE(cFailed->resume(mStream));
+    ASSERT_TRUE(cFailed->resize(4));
+    cFailed->commit(spanFailed);
+    auto* pageFailed = cFailed->blocks().front().treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(pageFailed, nullptr);
+    cFailed->close();
+
+    {
+        injectDiskWriteFailuresForTesting(1ULL << 30);
+        auto resetFailures = FuncGuard([]() { injectDiskWriteFailuresForTesting(0); });
+        {
+            auto const apiLock = mManager->lockExclusive();
+            pressure(kHotLevel);
+        }
+        flushDiskIo();
+    }
+    EXPECT_EQ(pageFailed->cacheLevel, kHostLevel);
+    EXPECT_EQ(storage().diskCopyCounters().created, 1U);
+
+    {
+        auto suspended = mManager->createKvCache(
+            {}, spanFailed, mNextCacheId++, {}, std::nullopt, std::nullopt, false, retention40);
+        suspended->close();
+    }
+    EXPECT_EQ(pageFailed->priority(), Priority{40});
+    EXPECT_EQ(pageFailed->cacheLevel, kHostLevel);
+
+    size_t droppedFailed = 0;
+    auto dropRecorderFailed = [&](std::vector<SharedPtr<Page>> const& pages, CacheLevel level)
+    {
+        if (level == kHostLevel)
+        {
+            droppedFailed += pages.size();
+        }
+    };
+    {
+        auto const apiLock = mManager->lockExclusive();
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHostLevel), SlotCount{0});
+        goals[hostGroup] = storage().getStatistics(kHostLevel, hostGroup).total;
+        storage().prepareFreeSlots(kHostLevel, goals, {}, dropRecorderFailed);
+    }
+    flushDiskIo();
+    EXPECT_EQ(droppedFailed, 1U);
+    EXPECT_EQ(storage().diskCopyCounters().reclaimed, 1U);
+    EXPECT_EQ(storage().diskCopyCounters().reused, 0U);
+    auto const hostStatsAfterFailed = storage().getStatistics(kHostLevel, hostGroup);
+    EXPECT_EQ(hostStatsAfterFailed.movement.priorityDroppedBlocks, 1);
+    EXPECT_EQ(hostStatsAfterFailed.movement.evictedBlocks, 0);
+    auto const diskStatsAfterFailed = storage().getStatistics(kDiskLevel, diskGroup);
+    EXPECT_EQ(diskStatsAfterFailed.evictable, 0);
+    EXPECT_EQ(diskStatsAfterFailed.free, diskStatsAfterFailed.total);
+
+    // Part 2: A valid retained disk copy still preserves the no-write path even if priority drops below the threshold.
+    std::vector<TokenIdExt> tokensValid;
+    auto const spanValid = makeTokenSpan(tokensValid, 4, /*firstToken=*/5200);
+    auto cValid
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{50}; });
+    ASSERT_TRUE(cValid->resume(mStream));
+    ASSERT_TRUE(cValid->resize(4));
+    cValid->commit(spanValid);
+    auto* pageValid = cValid->blocks().front().treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(pageValid, nullptr);
+    cValid->close();
+
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    flushDiskIo();
+    EXPECT_EQ(pageValid->cacheLevel, kHostLevel);
+    EXPECT_EQ(storage().diskCopyCounters().created, 2U);
+
+    {
+        auto suspended = mManager->createKvCache(
+            {}, spanValid, mNextCacheId++, {}, std::nullopt, std::nullopt, false, retention40);
+        suspended->close();
+    }
+    EXPECT_EQ(pageValid->priority(), Priority{40});
+    EXPECT_EQ(pageValid->cacheLevel, kHostLevel);
+
+    size_t droppedValid = 0;
+    auto dropRecorderValid = [&](std::vector<SharedPtr<Page>> const& pages, CacheLevel level)
+    {
+        if (level == kHostLevel)
+        {
+            droppedValid += pages.size();
+        }
+    };
+    {
+        auto const apiLock = mManager->lockExclusive();
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHostLevel), SlotCount{0});
+        goals[hostGroup] = storage().getStatistics(kHostLevel, hostGroup).total;
+        storage().prepareFreeSlots(kHostLevel, goals, {}, dropRecorderValid);
+    }
+    flushDiskIo();
+    EXPECT_EQ(droppedValid, 0U);
+    EXPECT_EQ(pageValid->cacheLevel, kDiskLevel);
+    EXPECT_EQ(storage().diskCopyCounters().reclaimed, 1U);
+    EXPECT_EQ(storage().diskCopyCounters().reused, 1U);
+    auto const hostStatsAfterValid = storage().getStatistics(kHostLevel, hostGroup);
+    EXPECT_EQ(hostStatsAfterValid.movement.priorityDroppedBlocks, 1);
+    EXPECT_EQ(hostStatsAfterValid.movement.evictedBlocks, 1);
+    auto const diskStatsAfterValid = storage().getStatistics(kDiskLevel, diskGroup);
+    EXPECT_EQ(diskStatsAfterValid.evictable, 1);
+}
+
 } // namespace

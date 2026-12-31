@@ -3198,12 +3198,6 @@ void StorageManager::addRetainedCopy(
     ++mDiskCopyCounters.created;
 }
 
-bool StorageManager::hasRetainedCopy(Page const& page, CacheLevel level) const noexcept
-{
-    auto const it = mRetainedByPage.find(&page);
-    return it != mRetainedByPage.end() && it->second->level == level;
-}
-
 bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
 {
     auto it = mRetainedByPage.find(&page);
@@ -3913,6 +3907,12 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                 }
             }
         });
+    auto isBelowDiskOffloadThreshold = [&](Page const& page) -> bool
+    {
+        return cacheTier(lvlId) == CacheTier::DISK && page.cacheLevel < lvlId
+            && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM && page.status() == PageStatus::DROPPABLE
+            && page.priority() < mDiskOffloadMinPriorityAt.at(lvlId);
+    };
     for (auto& pages : fallenPages)
     {
         for (auto iter = pages.begin(); iter != pages.end();)
@@ -3920,9 +3920,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             auto const& page = *iter;
             bool const dropAtHot = page->cacheLevel == kHotLevel && page->status() == PageStatus::DROPPABLE
                 && page->priority() < mColdTierOffloadMinPriority;
-            bool const dropAtHostForDisk = cacheTier(lvlId) == CacheTier::DISK && page->cacheLevel < lvlId
-                && cacheTier(page->cacheLevel) == CacheTier::HOST_MEM && page->status() == PageStatus::DROPPABLE
-                && page->priority() < mDiskOffloadMinPriorityAt.at(lvlId) && !hasRetainedCopy(*page, lvlId);
+            bool const dropAtHostForDisk = isBelowDiskOffloadThreshold(*page) && !validateRetainedCopy(*page, lvlId);
             if (dropAtHot || dropAtHostForDisk)
             {
                 belowOffloadThreshold.at(page->lifeCycle).push_back(std::move(*iter));
@@ -4027,6 +4025,10 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                 {
                     keptPages.at(lifeCycle).push_back(std::move(page));
                 }
+                else if (isBelowDiskOffloadThreshold(*page))
+                {
+                    belowOffloadThreshold.at(lifeCycle).push_back(std::move(page));
+                }
                 else
                 {
                     remaining.push_back(std::move(page));
@@ -4093,9 +4095,16 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                             ++mDiskCopyCounters.reclaimed;
                             ++room;
                         }
-                        fallenPages.at(lifeCycle).push_back(std::move(*it));
+                        if (isBelowDiskOffloadThreshold(**it))
+                        {
+                            belowOffloadThreshold.at(lifeCycle).push_back(std::move(*it));
+                        }
+                        else
+                        {
+                            fallenPages.at(lifeCycle).push_back(std::move(*it));
+                            movedKeptPages = true;
+                        }
                         it = kept.erase(it);
-                        movedKeptPages = true;
                     }
                 }
             }
@@ -4318,7 +4327,20 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     for (LifeCycleId lifeCycle{0}; lifeCycle < keptPages.size(); ++lifeCycle)
     {
         auto& accepted = acceptedPages.at(lifeCycle);
-        accepted.insert(accepted.end(), keptPages.at(lifeCycle).begin(), keptPages.at(lifeCycle).end());
+        auto& kept = keptPages.at(lifeCycle);
+        for (auto it = kept.begin(); it != kept.end();)
+        {
+            if (isBelowDiskOffloadThreshold(**it) && !validateRetainedCopy(**it, lvlId))
+            {
+                belowOffloadThreshold.at(lifeCycle).push_back(std::move(*it));
+                it = kept.erase(it);
+            }
+            else
+            {
+                accepted.push_back(*it);
+                ++it;
+            }
+        }
     }
     keptPagesAccepted = true;
 

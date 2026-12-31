@@ -966,7 +966,6 @@ private:
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
     //! promoted to a required write; the slot's ready event orders the page after it.
     [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
-    [[nodiscard]] bool hasRetainedCopy(Page const& page, CacheLevel level) const noexcept;
     //! Whether \p page has a reusable retained copy at \p level: its write is still running, or has finished
     //! without error. A copy whose write failed is released instead. A running write that later fails leaves the
     //! page where a failed required write would.
