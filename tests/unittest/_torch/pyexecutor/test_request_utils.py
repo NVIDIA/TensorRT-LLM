@@ -2190,6 +2190,10 @@ def test_split_host_media_broadcast() -> None:
     broadcast.assert_called_once_with(items, 0)
 
 
+def _media_export_count(case: str) -> int:
+    return {"small": 0, "remote": 0, "low_space": 0, "partial": 2}.get(case, 1)
+
+
 def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
     import base64
     import os
@@ -2279,6 +2283,11 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
         patch.object(logger, "warning_once") as warn,
         patch.object(SharedTensorContainer, "dump_to_dict", record),
         (
+            patch("os.statvfs", return_value=SimpleNamespace(f_bavail=0, f_frsize=4096))
+            if case == "low_space"
+            else nullcontext()
+        ),
+        (
             patch.object(broadcaster, "_root_payloads", return_value=[*items, delta])
             if case == "mixed"
             else nullcontext()
@@ -2318,16 +2327,16 @@ def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
     comm.Barrier()
     clean = not any(os.path.exists(path) for path in files)
     if comm.rank == 0:
-        correct &= len(files) == {"small": 0, "remote": 0, "partial": 2}.get(case, 1) * (
-            comm.size - 1
-        )
+        correct &= len(files) == _media_export_count(case) * (comm.size - 1)
+        if case == "low_space":
+            correct &= warn.call_count == 1
     return correct, isolated, clean, calls
 
 
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-def test_local_media_broadcast(mpi_pool_executor) -> None:
-    """Exercise the real MPI transport and check each export before the next request."""
-    for case, expected in (
+@pytest.mark.parametrize(
+    "case, expected",
+    [
         ("media", [True]),
         ("cp", [True]),
         ("adp", [True]),
@@ -2336,13 +2345,28 @@ def test_local_media_broadcast(mpi_pool_executor) -> None:
         ("mixed", [True]),
         ("small", [False]),
         ("remote", [False]),
+        ("low_space", [False]),
         ("partial", [True, False]),
         ("view", [True, False]),
         ("cancel", [True]),
         ("failed", []),
-    ):
-        results = list(mpi_pool_executor.starmap(_broadcast_media_rank, [(case,)] * 2))
-        assert results == [(True, True, True, expected)] * 2, case
+    ],
+)
+def test_local_media_broadcast(mpi_pool_executor, case: str, expected: list[bool]) -> None:
+    """Exercise the real MPI transport and check each export before the next request."""
+    import os
+
+    from tensorrt_llm._torch.pyexecutor._media_broadcast import _MIN_BYTES, _SHM_DIR
+
+    if exports := _media_export_count(case):
+        space = os.statvfs(_SHM_DIR)
+        required = exports * (_MIN_BYTES + space.f_frsize)
+        available = space.f_bavail * space.f_frsize
+        if available < required:
+            pytest.skip(f"{case} needs {required} bytes in /dev/shm, only {available} available")
+
+    results = list(mpi_pool_executor.starmap(_broadcast_media_rank, [(case,)] * 2))
+    assert results == [(True, True, True, expected)] * 2, case
 
 
 def _owner_prompt_fetch_rank(prompts_to_owners: bool) -> list:
