@@ -221,7 +221,9 @@ def test_route_copies_a_noncontiguous_v_weight_and_a_replaced_one():
         for _ in range(2):
             output = _output()
             _push_peers(group, case)
-            assert route(layer, partial, stat, _metadata(case[2][0]), output)
+            # The route takes the padded attention output (all 128 heads); ``partial`` and ``stat`` are its
+            # 96-head views for the direct launch.
+            assert route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
             assert layer._k31_helix_value_weight[0] is layer.v_b_proj
             _push_peers(group, case)
             expect = group[0].run(partial, stat, mask, None, weight)
