@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -51,6 +52,9 @@ from tensorrt_llm.llmapi import MTPDecodingConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+if TYPE_CHECKING:
+    from mpi4py.futures import MPIPoolExecutor
 
 
 def _new_causal_lm() -> Qwen3NextForCausalLM:
@@ -842,17 +846,29 @@ def test_draft_row_pick_switch(monkeypatch: pytest.MonkeyPatch) -> None:
 @torch.no_grad()
 def test_mtp_context_rows_preserve_next_draft_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare the next draft inputs with and without row selection in a mixed batch."""
+    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
+    _check_mixed_draft_rows(Mapping())
+
+
+def _run_mixed_draft_rows_rank(tp: int) -> tuple[int, int]:
     from tensorrt_llm import mpi_rank, mpi_world_size
 
-    monkeypatch.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
-    # Run under mpirun -np 2 to check the TP collectives before and after the row gather.
-    tp = mpi_world_size()
-    if tp not in (1, 2) or torch.cuda.device_count() < tp:
-        pytest.skip("Use one rank or two ranks with both local GPUs visible.")
+    assert mpi_world_size() == tp
     rank = mpi_rank()
-    mapping = Mapping(world_size=tp, tp_size=tp, rank=rank)
-    with torch.cuda.device(rank if tp == 2 else torch.cuda.current_device()):
-        _check_mixed_draft_rows(mapping)
+    with torch.cuda.device(rank), torch.no_grad(), pytest.MonkeyPatch.context() as patch_env:
+        patch_env.delenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, raising=False)
+        _check_mixed_draft_rows(Mapping(world_size=tp, tp_size=tp, rank=rank))
+        return rank, torch.cuda.current_device()
+
+
+@pytest.mark.gpu2
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_mtp_context_rows_preserve_next_draft_inputs_tp2(
+    mpi_pool_executor: "MPIPoolExecutor",
+) -> None:
+    """Check TP2 collectives before and after the row gather on both ranks."""
+    results = mpi_pool_executor.map(_run_mixed_draft_rows_rank, [2, 2], timeout=120)
+    assert sorted(results) == [(0, 0), (1, 1)]
 
 
 def _check_mixed_draft_rows(mapping: Mapping) -> None:
