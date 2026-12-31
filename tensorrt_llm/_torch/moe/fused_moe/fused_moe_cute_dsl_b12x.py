@@ -378,8 +378,12 @@ class CuteDslB12xFusedMoEBase:
 
     @property
     def refit_moves_cuda_graph_state(self) -> bool:
-        """Whether a refit of this leaf moves memory that captured CUDA graphs address."""
-        return self._b12x_use_cuda_graph
+        """Whether a refit of this leaf moves memory that captured CUDA graphs address.
+
+        Prefill graphs can exist without decode graphs, so this property does not
+        read ``use_cuda_graph``. The engine knows whether it captures graphs.
+        """
+        return True
 
     @property
     def _b12x_max_num_tokens(self) -> int:

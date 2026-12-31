@@ -28,7 +28,7 @@ import contextlib
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -210,6 +210,25 @@ class TestHandleControlRequest:
         assert ex.order == [] and cuda_sync == []
         assert len(ex.control_requests) == 1
         assert ex._control_drain_transfer_deadline is None
+
+    @pytest.mark.parametrize("size", ["pp_size", "cp_size"])
+    def test_no_rank_fires_until_all_pp_and_cp_ranks_are_drained(self, cuda_sync, size):
+        ranks = [_ControlExecutor(drain=True), _ControlExecutor(drain=True, active=["busy"])]
+        for own_vote, ex in zip((1, 0), ranks, strict=True):
+            ex.dist = SimpleNamespace(world_size=2, tp_size=1, allgather=Mock(return_value=[1, 0]))
+            setattr(ex.dist, size, 2)
+
+            ex._handle_control_request()
+
+            ex.dist.allgather.assert_called_once_with(own_vote)
+            assert ex.order == [] and cuda_sync == []
+            assert len(ex.control_requests) == 1
+
+        for ex in ranks:
+            ex.active_requests = []
+            ex.dist.allgather.return_value = [1, 1]
+            ex._handle_control_request()
+            assert ex.order == ["retire", "barrier"]
 
     def test_drain_transfer_deadline_arms_once_then_fires(self):
         ex = _ControlExecutor(drain=True, transfers=1)

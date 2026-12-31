@@ -587,6 +587,14 @@ class DecoderRunner(ScheduledModelRunner):
             # so they do not pin cleared private metadata buffers.
             self._h2d_cache.clear()
 
+    @property
+    def captures_cuda_graphs(self) -> bool:
+        """Whether the configuration enables decode or prefill CUDA graphs."""
+        return (
+            self.cuda_graph_runner.enabled
+            or self._config.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
+        )
+
     def recapture_graphs(self, resource_manager: ResourceManager) -> None:
         """Capture the CUDA graphs again after ``release_graphs``.
 

@@ -239,7 +239,7 @@ def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleName
     model_engine.take_cuda_graph_state_moved.return_value = moved
     executor = SimpleNamespace(
         model_engine=model_engine,
-        resource_manager=object(),
+        resource_manager=MagicMock(),
         active_requests=[object()] if kv_owner == "request" else [],
         _transfer_held_failures={1: object()} if kv_owner == "failed_transfer" else {},
         disagg=SimpleNamespace(has_retiring_gen_receives=kv_owner == "receive"),
@@ -247,6 +247,7 @@ def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleName
         _has_pending_connector_transfers=lambda: kv_owner == "connector",
         _sleeping_memory_tags={"model"} if kv_owner == "parked" else set(),
         cuda_graph_recapture_pending=False,
+        _cuda_graph_release_pending=False,
         _enable_remote_tail_adp=False,
         _initialize_remote_tail_adp=MagicMock(),
         _reset_adp_packed_sync_for_warmup=MagicMock(),
@@ -254,6 +255,9 @@ def _make_refit_executor(moved: bool, kv_owner: str | None = None) -> SimpleName
         warmup_scope=nullcontext,
     )
     executor._kv_pages_in_use = lambda: PyExecutor._kv_pages_in_use(executor)
+    executor._zero_kv_cache_after_failed_recapture = partial(
+        PyExecutor._zero_kv_cache_after_failed_recapture, executor
+    )
     return executor
 
 
@@ -327,6 +331,49 @@ def test_idle_refit_recaptures_graphs_that_a_busy_refit_released() -> None:
     engine.recapture_cuda_graphs_after_refit.assert_called_once_with(executor.resource_manager)
 
 
+def test_failed_graph_release_runs_again_at_the_next_refresh() -> None:
+    """The next refresh repeats the release, although no module sets its mark again."""
+    executor = _make_refit_executor(moved=True)
+    engine = executor.model_engine
+    engine.release_cuda_graphs_for_refit.side_effect = [RuntimeError("release failed"), True]
+
+    with pytest.raises(RuntimeError, match="release failed"):
+        _refresh_graphs_after_refit(executor)
+    engine.recapture_cuda_graphs_after_refit.assert_not_called()
+    # WorkerExtension.reset_prefix_cache reads this flag.
+    assert executor.cuda_graph_recapture_pending
+
+    engine.take_cuda_graph_state_moved.return_value = False
+    for _ in range(2):
+        _refresh_graphs_after_refit(executor)
+    assert engine.release_cuda_graphs_for_refit.call_count == 2
+    engine.recapture_cuda_graphs_after_refit.assert_called_once_with(executor.resource_manager)
+
+
+@pytest.mark.parametrize("zero_error", [None, RuntimeError("zero-fill failed")])
+def test_failed_recapture_zeroes_the_kv_cache(zero_error: Exception | None) -> None:
+    """The caller gets the capture error, also if the zero-fill fails."""
+    executor = _make_refit_executor(moved=True)
+    recapture = executor.model_engine.recapture_cuda_graphs_after_refit
+    recapture.side_effect = RuntimeError("capture failed")
+    kv_cache_manager = executor.resource_manager.get_resource_manager.return_value
+    zero_fill = kv_cache_manager.check_invalid_values_in_kv_cache
+    zero_fill.side_effect = zero_error
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        _refresh_graphs_after_refit(executor)
+
+    zero_fill.assert_called_once_with(fill_with_zero=True, scan=False)
+    assert executor.cuda_graph_recapture_pending
+
+    # The next refresh releases the partial set of graphs before the capture.
+    recapture.side_effect = None
+    executor.model_engine.take_cuda_graph_state_moved.return_value = False
+    _refresh_graphs_after_refit(executor)
+    assert executor.model_engine.release_cuda_graphs_for_refit.call_count == 2
+    assert not executor.cuda_graph_recapture_pending
+
+
 def test_busy_refit_restores_no_idle_row_in_parked_memory() -> None:
     executor = _make_refit_executor(moved=True, kv_owner="parked")
     executor._enable_remote_tail_adp = True
@@ -377,13 +424,16 @@ def test_model_engine_replaces_graphs_without_full_warmup(monkeypatch: pytest.Mo
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
     from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+    from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 
     calls = MagicMock()
     monkeypatch.setattr(torch.cuda, "synchronize", calls.synchronize)
     graph_runner = calls.graph_runner
     # Prefill graphs can exist without decode graphs.
     graph_runner.graphs = {}
+    graph_runner.enabled = False
     runner = DecoderRunner.__new__(DecoderRunner)
+    runner._config = SimpleNamespace(prefill_cuda_graph_backend=PrefillCudaGraphBackend.DISABLED)
     runner._graphs = calls.graphs
     runner._graphs.cuda_graph_runner = graph_runner
     runner._graphs.skip_capture_warmup_requested = True
@@ -404,6 +454,11 @@ def test_model_engine_replaces_graphs_without_full_warmup(monkeypatch: pytest.Mo
     assert not engine.refit_moves_cuda_graph_state()
     engine.model[0].clear_blocks_cuda_graph = MagicMock()
     engine.model[1].refit_moves_cuda_graph_state = True
+    engine.model[1].cuda_graph_state_moved = True
+    # Without decode and prefill graphs, a move is of no interest.
+    assert not engine.refit_moves_cuda_graph_state()
+    assert not engine.take_cuda_graph_state_moved()
+    runner._config.prefill_cuda_graph_backend = PrefillCudaGraphBackend.BREAKABLE
     engine.model[1].cuda_graph_state_moved = True
     resources = MagicMock()
     resources.get_resource_manager.return_value.is_estimating_kv_cache = False

@@ -2130,7 +2130,18 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
                 yield arena, None
 
     @torch.inference_mode()
-    def check_invalid_values_in_kv_cache(self, fill_with_zero: bool = False) -> bool:
+    def check_invalid_values_in_kv_cache(
+        self, fill_with_zero: bool = False, *, scan: bool = True
+    ) -> bool:
+        """Look for NaNs/Infs in the KV cache and optionally fill it with zeros.
+
+        Args:
+            fill_with_zero: Whether to fill the KV cache with zeros.
+            scan: Whether to look for NaNs/Infs. The scan allocates GPU memory.
+
+        Returns:
+            Whether the scan found NaNs/Infs. ``False`` without a scan.
+        """
         if self._enable_kv_cache_offload:
             # Finish cache-stream writeback, which reads the arenas, before
             # scanning or clearing them.
@@ -2140,7 +2151,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             [False], dtype=torch.bool, device=torch.cuda.current_device()
         )
         for buffer, guard_page in self._iter_cache_cleanup_buffers():
-            if scan_kv_buffer_for_invalid_values(buffer, has_invalid_values):
+            if scan and scan_kv_buffer_for_invalid_values(buffer, has_invalid_values):
                 some_checks_unavailable = True
             if fill_with_zero:
                 buffer.zero_()

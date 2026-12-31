@@ -47,6 +47,8 @@ decode and prefill graphs and captures them again. These rules apply to such a m
 - The next refit that finds all ranks idle captures the graphs. To capture them between
   refits, call `WorkerExtension.reset_prefix_cache` on all ranks. This call waits for the
   active requests to finish.
+- The capture needs free GPU memory for the graphs. If it fails, `update_weights(None)`
+  raises the error. The next refit or `reset_prefix_cache` call tries the capture again.
 - Resume all runtime memory before `update_weights(None)`. The call raises an error if
   memory is parked. See [Runtime Memory Checkpointing](sleep-wakeup.md).
 

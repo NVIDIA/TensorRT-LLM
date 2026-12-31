@@ -8906,7 +8906,8 @@ def test_guard_page_request_id_clears_cuda_graph_draft_window() -> None:
     assert guard in kv_cache_v2_module._RESERVED_REQUEST_IDS
 
 
-def test_warmup_zeroing_preserves_guard_page(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("scan", [True, False])
+def test_warmup_zeroing_preserves_guard_page(monkeypatch: pytest.MonkeyPatch, scan: bool) -> None:
     """``check_invalid_values_in_kv_cache(fill_with_zero=True)`` runs during
     warmup and scrubs the cache; it must leave the guard-page sentinel intact,
     otherwise the startup warning claims a guard that no longer exists."""
@@ -8924,7 +8925,8 @@ def test_warmup_zeroing_preserves_guard_page(monkeypatch: pytest.MonkeyPatch) ->
     manager._guard_page_by_layer = {0: guard_page}
     manager._guard_page_value = float("nan")
 
-    manager.check_invalid_values_in_kv_cache(fill_with_zero=True)
+    # Only the scan sees the NaN of the guard page.
+    assert manager.check_invalid_values_in_kv_cache(fill_with_zero=True, scan=scan) == scan
 
     assert torch.isnan(buffer[guard_page]).all()  # sentinel survives the scrub
     assert torch.equal(buffer[0], torch.zeros(2))  # everything else is zeroed

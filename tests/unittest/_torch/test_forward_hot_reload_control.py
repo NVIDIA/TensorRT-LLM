@@ -1798,7 +1798,7 @@ class ExecutorHookTests(unittest.TestCase):
             _has_pending_connector_transfers=lambda: False,
             _num_inflight_kv_transfers=lambda: 0,
             _control_drain_ready=lambda transfers, connector: True,
-            _dist_size=lambda dist, name: 2,
+            _dist_size=lambda dist, name: 2 if name == "tp_size" else 1,
             _retire_inflight_batch_for_control=lambda: EVENTS.append("retire"),
             _flush_staged_responses=lambda: EVENTS.append("flush"),
             _control_handlers={

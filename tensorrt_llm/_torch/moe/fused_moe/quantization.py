@@ -4354,8 +4354,8 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # A refit replaces the wrapper, the alphas and the packed weight copies in
         # FlashInfer. Captured CUDA graphs hold the addresses of this memory.
         # Set the mark before the first replacement, because a later step can fail.
-        if (getattr(module, "b12x_wrapper", None) is not None
-                and getattr(module, "_b12x_use_cuda_graph", False)):
+        # Prefill graphs can exist when ``use_cuda_graph`` is off.
+        if getattr(module, "b12x_wrapper", None) is not None:
             module.cuda_graph_state_moved = True
 
         # TRT-LLM packs 16 FP4 values per int64. flashinfer's internal

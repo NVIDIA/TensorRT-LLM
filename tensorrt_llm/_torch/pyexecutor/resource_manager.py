@@ -2214,14 +2214,26 @@ class KVCacheManager(BaseResourceManager):
         return result.view(result.shape[0], -1)
 
     def check_invalid_values_in_kv_cache(self,
-                                         fill_with_zero: bool = False) -> bool:
+                                         fill_with_zero: bool = False,
+                                         *,
+                                         scan: bool = True) -> bool:
+        """Look for NaNs/Infs in the KV cache and optionally fill it with zeros.
+
+        Args:
+            fill_with_zero: Whether to fill the KV cache with zeros.
+            scan: Whether to look for NaNs/Infs. The scan allocates GPU memory.
+
+        Returns:
+            Whether the scan found NaNs/Infs. ``False`` without a scan.
+        """
         some_checks_unavailable = False
         has_invalid_values = torch.tensor([False],
                                           dtype=torch.bool,
                                           device=torch.cuda.current_device())
         for layer_idx, layer_offset in self.layer_offsets.items():
             buffer = self.impl.get_primary_pool_data(layer_offset)
-            if scan_kv_buffer_for_invalid_values(buffer, has_invalid_values):
+            if scan and scan_kv_buffer_for_invalid_values(
+                    buffer, has_invalid_values):
                 some_checks_unavailable = True
             if fill_with_zero:
                 buffer.zero_()

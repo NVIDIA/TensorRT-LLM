@@ -2473,8 +2473,10 @@ class CSA2CacheManager(KVCacheManagerV2):
             stride = self._get_cache_view_page_stride(scale, self.get_layer_kv_factor(layer))
             yield -1, self.get_buffers(layer)[:: scale // stride]
 
-    def check_invalid_values_in_kv_cache(self, fill_with_zero: bool = False) -> bool:
-        has_invalid_values = super().check_invalid_values_in_kv_cache(fill_with_zero)
+    def check_invalid_values_in_kv_cache(
+        self, fill_with_zero: bool = False, *, scan: bool = True
+    ) -> bool:
+        has_invalid_values = super().check_invalid_values_in_kv_cache(fill_with_zero, scan=scan)
         if fill_with_zero and self._guard_page_by_layer and self._guard_page_value is not None:
             # SWA views overlap, so restore all guards after every pool has been cleared.
             for model_layer, page in self._guard_page_by_layer.items():

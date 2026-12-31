@@ -21,7 +21,7 @@ import sys
 import types
 import weakref
 from typing import NoReturn, Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -1094,6 +1094,31 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
         assert len(_SHARED_MOE_OUTPUT_BUF) == 0
     finally:
         _SHARED_MOE_OUTPUT_BUF.clear()
+
+
+def test_failed_refit_without_decode_graphs_reports_moved_graph_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mark survives a failed wrapper construction and does not need decode graphs."""
+    _install_fake_flashinfer_with_output_buf(monkeypatch)
+    leaf = _build_b12x_leaf(
+        leaf_cls=FlashinferCutedslW4a16Nvfp4Impl,
+        quant_algo=QuantAlgo.W4A16_NVFP4,
+        max_num_tokens=64,
+        use_cuda_graph=False,
+    )
+    assert leaf.refit_moves_cuda_graph_state
+    assert not hasattr(leaf, "cuda_graph_state_moved")
+    broken_wrapper = Mock(side_effect=RuntimeError("no memory"))
+
+    with (
+        patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
+        patch.dict(vars(sys.modules["flashinfer"]), B12xMoEWrapper=broken_wrapper),
+        pytest.raises(RuntimeError, match="no memory"),
+    ):
+        leaf.quant_method.transform_weights(leaf)
+
+    assert leaf.cuda_graph_state_moved
 
 
 def _install_fake_flashinfer_with_workspaces(

@@ -1342,16 +1342,19 @@ class ModelEngine:
         graphs address. A module that refits in place does not set it.
 
         Returns:
-            Whether at least one module set the mark.
+            Whether at least one module set the mark and the engine captures CUDA graphs.
         """
         moved = False
         for module in self.model.modules():
             moved |= bool(module.__dict__.pop("cuda_graph_state_moved", False))
-        return moved
+        return moved and self._captures_cuda_graphs()
+
+    def _captures_cuda_graphs(self) -> bool:
+        return isinstance(self._runner, DecoderRunner) and self._runner.captures_cuda_graphs
 
     def refit_moves_cuda_graph_state(self) -> bool:
         """Return whether a refit of this model moves memory that CUDA graphs address."""
-        return any(
+        return self._captures_cuda_graphs() and any(
             getattr(module, "refit_moves_cuda_graph_state", False)
             for module in self.model.modules()
         )

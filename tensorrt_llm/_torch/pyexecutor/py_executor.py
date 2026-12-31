@@ -154,6 +154,7 @@ from .handle_additional_outputs import HandleAdditionalOutputs
 from .handle_logits import HandleLogits
 from .hang_detector import (HangDetector, distributed_warmup_guard,
                             hard_kill_on_rank_crash, propagate_hard_kill,
+                            rank_crash_kill_pending,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .iteration_stats import IterationStatsRecord
@@ -1914,6 +1915,9 @@ class PyExecutor:
         self._remote_tail_phase = RemoteTailPhase.NONE
         # A refit released the CUDA graphs, and no capture replaced them yet.
         self.cuda_graph_recapture_pending = False
+        # The next refresh after a refit must release the CUDA graphs, because an
+        # earlier release or capture failed.
+        self._cuda_graph_release_pending = False
         self.active_requests: List[LlmRequest] = []
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
@@ -10305,8 +10309,15 @@ class PyExecutor:
                                                 connector_pending)
             if strict_transfer_drain:
                 drained = drained and transfers_idle(self)
-            if (self.enable_attention_dp and self.dist.world_size != 1
-                    or self._dist_size(self.dist, "tp_size") > 1):
+            if (self._dist_size(self.dist, "pp_size") > 1
+                    or self._dist_size(self.dist, "cp_size") > 1):
+                # PP stages and CP slices time the KV-transfer deadline on their
+                # own clocks. A rank that fires alone parks its loop while its
+                # peers still need it, so a collective in the action would never
+                # complete.
+                drained = all(self.dist.allgather(int(drained)))
+            elif (self.enable_attention_dp and self.dist.world_size != 1
+                  or self._dist_size(self.dist, "tp_size") > 1):
                 # Attention-DP ranks drain independently (per-rank queues). A
                 # rank that fires alone parks its loop while its peers still
                 # need it for the per-iteration ADP exchanges, so vote and fire
@@ -18241,16 +18252,22 @@ class PyExecutor:
         Args:
             failed: Whether the refit failed on this rank.
         """
-        moved = self.model_engine.take_cuda_graph_state_moved()
+        moved = (self.model_engine.take_cuda_graph_state_moved()
+                 or self._cuda_graph_release_pending)
         idle = not (failed or self._sleeping_memory_tags
                     or self._kv_pages_in_use())
         if self.dist.world_size > 1:
             votes = self.dist.allgather((moved, idle))
             moved = any(vote[0] for vote in votes)
             idle = all(vote[1] for vote in votes)
-        if moved and self.model_engine.release_cuda_graphs_for_refit(
-                self.resource_manager):
+        if moved:
+            # Set both flags first. If the release fails, the next call tries again.
+            self._cuda_graph_release_pending = True
             self.cuda_graph_recapture_pending = True
+            self.cuda_graph_recapture_pending = (
+                self.model_engine.release_cuda_graphs_for_refit(
+                    self.resource_manager))
+            self._cuda_graph_release_pending = False
         if not self.cuda_graph_recapture_pending:
             return
         if not idle:
@@ -18264,17 +18281,44 @@ class PyExecutor:
                 "reset_prefix_cache call finds the engine idle.")
             return
         logger.info("Recapturing CUDA graphs after refit")
-        with self.warmup_scope():
-            self.execution_stream.wait_stream(torch.cuda.current_stream())
-            self._reset_adp_packed_sync_for_warmup()
-            with torch.cuda.stream(self.execution_stream), \
-                    distributed_warmup_guard(self.dist, self.dist.mapping):
-                self.model_engine.recapture_cuda_graphs_after_refit(
-                    self.resource_manager)
-                if self._enable_remote_tail_adp:
-                    self._initialize_remote_tail_adp()
-            torch.cuda.current_stream().wait_stream(self.execution_stream)
+        try:
+            with self.warmup_scope():
+                self.execution_stream.wait_stream(torch.cuda.current_stream())
+                self._reset_adp_packed_sync_for_warmup()
+                with torch.cuda.stream(self.execution_stream), \
+                        distributed_warmup_guard(self.dist, self.dist.mapping):
+                    self.model_engine.recapture_cuda_graphs_after_refit(
+                        self.resource_manager)
+                    if self._enable_remote_tail_adp:
+                        self._initialize_remote_tail_adp()
+                torch.cuda.current_stream().wait_stream(self.execution_stream)
+        except Exception:
+            # The next call must release a partial set of graphs first.
+            self._cuda_graph_release_pending = True
+            self._zero_kv_cache_after_failed_recapture()
+            raise
         self.cuda_graph_recapture_pending = False
+
+    def _zero_kv_cache_after_failed_recapture(self) -> None:
+        """Remove the NaNs/Infs that a failed graph capture can leave in free KV pages.
+
+        The executor continues to serve requests after the failure. This method
+        only logs its own errors, so the caller can raise the capture error.
+        """
+        if rank_crash_kill_pending():
+            # The guard stops this process. A wait for a peer delays the report.
+            return
+        try:
+            torch.cuda.current_stream().wait_stream(self.execution_stream)
+            kv_cache_manager = self.resource_manager.get_resource_manager(
+                ResourceManagerType.KV_CACHE_MANAGER)
+            if kv_cache_manager is not None:
+                # The capture can fail for lack of memory, which a scan needs.
+                kv_cache_manager.check_invalid_values_in_kv_cache(
+                    fill_with_zero=True, scan=False)
+        except Exception:
+            logger.error("Cannot fill the KV cache with zeros after a failed "
+                         f"CUDA graph capture:\n{traceback.format_exc()}")
 
     def invalidate_v1_prefix_cache_for_sleep(
             self, tags: List[ExecutorMemoryType]) -> None:
