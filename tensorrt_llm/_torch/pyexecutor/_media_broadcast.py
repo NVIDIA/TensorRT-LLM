@@ -1,29 +1,48 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Transfer large CPU media tensors between local MPI ranks."""
+"""Transfer large CPU media tensors between local ranks."""
 
 import base64
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 import torch
+from mpi4py import MPI
 
+from tensorrt_llm._utils import local_mpi_comm, mpi_comm, mpi_world_size
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.logger import logger
 
-from ..distributed import MPIDist
+from ..distributed import Distributed, MPIDist
 from ..shared_tensor import SharedTensorContainer
 from ..shared_tensor.shared_tensor import DTYPE_MAPPING
 from .request_inputs import ExecutorRequest
 
 if TYPE_CHECKING:
+    from ..distributed.communicator import _ObjectSendHandle
     from .executor_request_queue import RequestQueueItem
 
 _MIN_BYTES = 4 * 1024 * 1024
 _SHM_DIR = b"/dev/shm"
+_MEDIA_TAG = 21001  # Separate from PP traffic and owner prompt IDs.
+
+
+def _local_ranks(dist: Distributed) -> Collection[int]:
+    """Resolve host membership on all ranks before the pipeline splits into stages."""
+    if type(dist) is not MPIDist or dist.world_size != mpi_world_size():
+        return ()
+    if dist.local_world_size == dist.world_size:
+        return range(dist.world_size)
+    local = local_mpi_comm().Get_group()
+    world = mpi_comm().Get_group()
+    try:
+        return MPI.Group.Translate_ranks(local, range(local.Get_size()), world)
+    finally:
+        world.Free()
+        local.Free()
 
 
 @dataclass(frozen=True)
@@ -143,10 +162,27 @@ class _Exports:
         )
         return ref
 
+    def prepare(self, requests: list["RequestQueueItem"]) -> list["RequestQueueItem"] | _Envelope:
+        if self.peers:
+            try:
+                peers = _map_media(requests, self.export)
+                if self.handles:
+                    return _Envelope(peers, self.handles)
+            except Exception:
+                _warn()
+        return requests
+
     def release(self, consumed: list[int]) -> None:
         for i, info in enumerate(self.pending):
             handle, peer = divmod(i, self.peers)
             if handle >= consumed[peer]:
+                # PyTorch must not unlink a missing or replaced file on its last close.
+                try:
+                    identity = _file_id(info)[:2]
+                    if handle < len(self.handles) and identity != self.handles[handle].file_id[:2]:
+                        continue
+                except FileNotFoundError:
+                    continue
                 SharedTensorContainer.release_dict(info)
         # A failed broadcast can retain this frame in a traceback.
         self.owners.clear()
@@ -154,57 +190,104 @@ class _Exports:
 
 def _warn() -> None:
     logger.warning_once(
-        "Cannot share request media. Check /dev/shm space and access. Broadcasting bytes.",
+        "Cannot share request media. Check /dev/shm space and access. Sending bytes.",
         key="request_media_broadcast",
     )
 
 
-def _broadcast_media(dist: MPIDist, requests: list["RequestQueueItem"]) -> list["RequestQueueItem"]:
+def _import_media(message: _Envelope) -> tuple[list["RequestQueueItem"] | None, int]:
+    count = 0
+    copies = []
+    try:
+        for handle in message.handles:
+            container = handle.attach()
+            # from_dict consumes the export even if reconstruction fails.
+            count += 1
+            view = container.get_local_view()
+            if view.dtype != handle.dtype or tuple(view.shape) != handle.shape:
+                raise ValueError("Invalid shared media view")
+            copies.append(view.clone())
+        requests = _map_media(
+            message.requests, lambda x: copies[x.index] if isinstance(x, _Reference) else x
+        )
+        return requests, count
+    except Exception:
+        # Every receiver must reply, even if copying or rebuilding a request fails.
+        return None, count
+
+
+def _broadcast_media(
+    dist: Distributed,
+    requests: list["RequestQueueItem"] | None,
+    broadcast: Callable[[object, int], object],
+    local: Collection[int],
+) -> list["RequestQueueItem"]:
+    # Keep the original byte collective if any group member is remote.
+    size = dist.tp_size * dist.cp_size if local else 0
+    if size <= 1 or not all(rank in local for rank in range(size)):
+        return cast(list["RequestQueueItem"], broadcast(requests, 0))
     root = dist.rank == 0
-    exports = _Exports(dist.world_size - 1)
+    exports = _Exports(size - 1)
     consumed = [0] * exports.peers
     try:
-        message: object = requests
-        if root:
-            try:
-                peers = _map_media(requests, exports.export)
-                if exports.handles:
-                    message = _Envelope(peers, exports.handles)
-            except Exception:
-                _warn()
-
-        received = dist.broadcast(message, root=0)
+        received = broadcast(exports.prepare(requests) if root and requests else requests, 0)
         if not isinstance(received, _Envelope):
-            return cast(list["RequestQueueItem"], received)
+            return cast(list["RequestQueueItem"], received) if received is not None else []
 
         count = 0
-        success = True
         if not root:
-            copies = []
-            try:
-                for handle in received.handles:
-                    container = handle.attach()
-                    # from_dict consumes the export even if reconstruction fails.
-                    count += 1
-                    view = container.get_local_view()
-                    if view.dtype != handle.dtype or tuple(view.shape) != handle.shape:
-                        raise ValueError("Invalid shared media view")
-                    # No consumer can write through to another rank, including rank zero.
-                    copies.append(view.clone())
-                requests = _map_media(
-                    received.requests,
-                    lambda x: copies[x.index] if isinstance(x, _Reference) else x,
-                )
-            except Exception:
-                success = False
-
-        votes = dist.allgather_ints([count, int(success)])
+            requests, count = _import_media(received)
+        vote = [count, int(requests is not None)]
+        votes = (
+            dist.allgather_ints(vote)
+            if dist.cp_size == 1
+            else dist.tp_cp_allgather_int64(vote).tolist()
+        )
         consumed = [n for n, _ in votes[1:]]
         if all(ok for _, ok in votes):
+            assert requests is not None
             return requests
         if root:
             _warn()
     finally:
         exports.release(consumed)
 
-    return cast(list["RequestQueueItem"], dist.broadcast(requests, root=0))
+    return cast(list["RequestQueueItem"], broadcast(requests, 0))
+
+
+def _send_media(
+    dist: Distributed,
+    requests: list["RequestQueueItem"],
+    tag: int,
+    send: Callable[[object, int, int], "_ObjectSendHandle | None"],
+) -> "_ObjectSendHandle | None":
+    dest = dist.next_pp_rank
+    exports = _Exports(1)
+    count = 0
+    try:
+        message = exports.prepare(requests)
+        pending = send(message, dest, tag)
+        if not isinstance(message, _Envelope):
+            return pending
+        # Finish an asynchronous send before waiting for the receiver's reply.
+        if pending is not None:
+            pending.wait()
+        count, success = dist.recv_object(dest, _MEDIA_TAG)
+        if success:
+            return None
+        _warn()
+    finally:
+        exports.release([count])
+    return send(requests, dest, tag)
+
+
+def _recv_media(dist: Distributed, tag: int) -> list["RequestQueueItem"]:
+    src = dist.prev_pp_rank
+    message = dist.recv_object(src, tag)
+    if isinstance(message, _Envelope):
+        requests, count = _import_media(message)
+        dist.send_object((count, requests is not None), src, _MEDIA_TAG)
+        if requests is not None:
+            return requests
+        message = dist.recv_object(src, tag)
+    return cast(list["RequestQueueItem"], message)

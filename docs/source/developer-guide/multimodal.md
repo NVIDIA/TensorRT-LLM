@@ -38,18 +38,22 @@ The model owns the `TensorLRUCache`; the executor owns request cleanup.
 Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
-When the MPI world is one tensor-parallel group on one host, rank zero can
-broadcast shared memory handles for media and attached embeddings.
-This applies to plain contiguous CPU tensors of at least 4 MiB that use
-their full storage. Each receiver makes a private copy before it acknowledges
-the transfer. Rank zero keeps the storage until all ranks acknowledge.
-The request owns the private copies. No transport handle survives admission.
+MPI ranks on the same host can transfer media and attached embeddings through
+shared memory. This applies to plain contiguous CPU tensors of at least
+4 MiB that use their full storage. Each receiver validates each handle and
+makes a private copy before it acknowledges the transfer. The request owns
+the copies. No transport handle survives admission.
 
-Allow space in `/dev/shm` for the frontend inputs and the largest concurrent
-broadcast. Rank zero checks for enough free space to export each tensor.
-If export or import fails, rank zero logs one warning and broadcasts the
-original requests as bytes. GPU tensors and requests across hosts or
-pipeline stages keep their existing transport.
+Tensor and context ranks on one host vote together, including attention
+data parallel ranks. A group that spans hosts broadcasts bytes to all ranks.
+Each pipeline sender exports fresh handles for a local next stage.
+Even with asynchronous sends, the sender waits for confirmation before
+it releases the exports. Allow space in `/dev/shm` for frontend inputs
+and concurrent exports. Each sender checks available space before export.
+
+If export fails, the sender logs a warning and sends bytes. If import
+fails, the sender retries the group or pipeline hop once with bytes.
+Pipeline hops across hosts use bytes. GPU tensors keep their existing transport.
 
 The worker converts the processor-side `multimodal_input` to C++ fields and
 preserves it for resubmission and encoder responses. Persistent encoder

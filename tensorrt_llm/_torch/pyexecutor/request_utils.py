@@ -6,7 +6,8 @@
 import dataclasses
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
+from functools import cached_property
 from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
@@ -16,14 +17,14 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from tensorrt_llm._utils import mpi_world_size, nvtx_range
+from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.mapping import CpType
 
-from ..distributed import Distributed, MPIDist
-from ._media_broadcast import _broadcast_media
+from ..distributed import Distributed
+from ._media_broadcast import _broadcast_media, _local_ranks, _recv_media, _send_media
 from .hang_detector import HangDetector
 from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_request
 from .sampler.penalties import has_occurrence_penalty
@@ -676,6 +677,10 @@ class RequestBroadcaster:
                 new_requests = self._broadcast_requests(new_requests)
         return new_requests
 
+    @cached_property
+    def _local_media_ranks(self) -> Collection[int]:
+        return _local_ranks(self.dist)
+
     def _single_round(self, prefer_cpu: bool) -> bool:
         """Whether the count probe + payload pair collapses into one collective.
 
@@ -784,20 +789,15 @@ class RequestBroadcaster:
             return new_requests
         payloads = self._root_payloads(new_requests) if self.dist.rank == 0 else new_requests
 
+        local = self._local_media_ranks
         if not self.dist.has_pp:
-            if (
-                type(self.dist) is MPIDist
-                and self.dist.tp_size == self.dist.world_size == mpi_world_size()
-                and self.dist.local_world_size == self.dist.world_size
-            ):
-                return _broadcast_media(self.dist, payloads)
-            return self.dist.broadcast(payloads, root=0)
+            return _broadcast_media(self.dist, payloads, self.dist.broadcast, local)
 
         # Broadcast within first PP stage before send/recv chain to other PP stages.
         # This needs to cover both TP and CP ranks within the first PP stage.
         if self.dist.is_first_pp_rank:
             with nvtx_range("tp_broadcast_requests"):
-                payloads = self.dist.tp_cp_broadcast(payloads, root=0)
+                payloads = _broadcast_media(self.dist, payloads, self.dist.tp_cp_broadcast, local)
 
         # Tag for communication
         tag = self.dist.pp_size  # Use pp_size as tag to avoid conflicts
@@ -805,7 +805,7 @@ class RequestBroadcaster:
         # Send payloads
         if not self.dist.is_first_pp_rank:
             with nvtx_range("recv_requests_from_prev_pp"):
-                payloads = self.dist.recv_object(self.dist.prev_pp_rank, tag)
+                payloads = _recv_media(self.dist, tag)
 
         # isend new requests may cause deadlock, when CUDA_LAUNCH_BLOCKING=1
         # or PP microbatches can't overlap, the deadlock will happen:
@@ -823,7 +823,10 @@ class RequestBroadcaster:
                 with nvtx_range("wait_prev_send_requests_handler"):
                     self.send_requests_handler.wait()
             with nvtx_range("send_requests_to_next_pp"):
-                self.send_requests_handler = pp_send_func(payloads, self.dist.next_pp_rank, tag)
+                if self.dist.next_pp_rank in local:
+                    self.send_requests_handler = _send_media(self.dist, payloads, tag, pp_send_func)
+                else:
+                    self.send_requests_handler = pp_send_func(payloads, self.dist.next_pp_rank, tag)
 
         return payloads
 

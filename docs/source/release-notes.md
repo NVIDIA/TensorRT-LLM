@@ -24,7 +24,7 @@ All published functionality in the Release Notes has been fully tested and verif
 
 ### Infrastructure Changes
 
-- **MPI tensor-parallel ranks on one host can share large CPU media tensors during request broadcast.** If a rank cannot map a tensor, all ranks use the original byte broadcast.
+- **MPI ranks on one host can transfer large CPU media tensors through shared memory.** If a receiver cannot import a tensor, the sender retries the group or pipeline hop with bytes.
 
 ### API Changes
 
