@@ -4126,8 +4126,10 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                             ++mDiskCopyCounters.reclaimed;
                             ++room;
                         }
-                        if ((*it)->cacheLevel == kHotLevel && cacheTier(lvlId) == CacheTier::DISK)
+                        if ((*it)->cacheLevel == kHotLevel && cacheTier(lvlId) == CacheTier::DISK
+                            && mBypassHostOnRetainedCopyAt[lvlId])
                         {
+                            keepAlive.push_back(*it);
                             reclaimedBypassed.push_back(std::move(*it));
                         }
                         else
