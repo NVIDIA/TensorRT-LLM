@@ -13,6 +13,7 @@ import triton.language as tl
 from cuda.bindings import driver
 
 from ..cute_dsl_utils import _cuda_driver_check
+from ..nccl_window_graph import defer_capture_gc
 
 
 @dataclass(frozen=True)
@@ -195,7 +196,7 @@ class MultistepDecodeGraph:
 
         def capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph:
             graph = torch.cuda.CUDAGraph(keep_graph=True)
-            with torch.cuda.stream(stream):
+            with torch.cuda.stream(stream), defer_capture_gc():
                 graph.capture_begin(capture_error_mode="thread_local")
                 try:
                     launch()
