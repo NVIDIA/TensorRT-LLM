@@ -69,10 +69,13 @@ LSE (attention: lse):
       of q k^T.
 
 CUDA graphs:
-    * prepare and attention can be captured: every scale stays on the device, nothing is read back or allocated.
-    * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the
-      call, each logged with its key, and builds the rotation and the default rows; a first use of any of them under
-      capture raises RuntimeError. A family lists what a kernel compiles for beside its key.
+    * Unmasked, untagged prepare and attention allocate nothing and can be captured directly. With key_tags or valid
+      lengths, prepare derives its key permutation on the device, so capture it with torch.cuda.graph so PyTorch owns
+      the temporary sort storage across replays; raw CUDA runtime capture raises RuntimeError.
+    * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the call,
+      each logged with its key, and builds the rotation, default rows, priority table, and unmasked key-order table;
+      a first use of any of them under capture raises RuntimeError. A family lists what a kernel compiles for beside
+      its key.
 """
 
 from types import ModuleType
@@ -86,7 +89,7 @@ from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN
 from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
 from .constants import BASES, DEFAULT_QK, RESCALE_THRESHOLDS, Lens
-from .inputs import Compensation, rank_pair, sample_rows
+from .inputs import Compensation, _check_key_tags, check_perm, key_order, rank_pair, sample_rows
 from .runtime import Basis
 
 
@@ -331,6 +334,8 @@ def prepare(
     k_mean: torch.Tensor | None = None,
     valid_kv_lens: torch.Tensor | None = None,
     valid_q_lens: torch.Tensor | None = None,
+    key_tags: torch.Tensor | None = None,
+    perm: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -390,6 +395,13 @@ def prepare(
             queries of each batch element. Mutually exclusive with valid_seq_lens. Keys and queries past them have no
             influence, the output rows past the valid queries are zero, and so is every row of a batch element without
             valid keys. The default draw maps the rows of K into the valid keys, and those of Q into the valid queries.
+        key_tags: None, or a 1-D integer tensor [SK] on the input device tagging each key modality (0 visual,
+            positive other modalities, negative padding). Mutually exclusive with perm. Preparation gathers K and V in
+            ``inputs.key_order`` order without changing exact attention.
+        perm: None, or a 16-byte aligned contiguous int32 key permutation ``[1, SK]`` or ``[B, SK]`` on the input
+            device (for example from ``inputs.key_order``). Mutually exclusive with key_tags. When valid_seq_lens or
+            valid_kv_lens is given, the first n entries of each row must be a permutation of the n valid keys 0..n-1
+            so padded keys stay past the valid prefix. When None, preparation derives ``perm`` via ``inputs.key_order``.
     """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
@@ -496,7 +508,20 @@ def prepare(
     comp = Compensation(
         rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams, qk_smoothing, k_mean
     )
-    buffers = family.prepare(q, k, v, workspace, pv, lens, comp, qk)
+    if perm is not None:
+        if key_tags is not None:
+            raise ValueError("perm and key_tags cannot be combined")
+        check_perm(perm, shape[0], kv_shape[1], device)
+    else:
+        if key_tags is not None:
+            _check_key_tags(key_tags, kv_shape[1], device)
+        perm = key_order(
+            kv_shape[1],
+            device,
+            key_tags=key_tags,
+            valid_kv_lens=None if lens is None else lens.keys,
+        )
+    buffers = family.prepare(q, k, v, workspace, pv, lens, comp, perm, qk)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:

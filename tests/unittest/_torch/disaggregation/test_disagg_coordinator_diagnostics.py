@@ -73,6 +73,7 @@ def _assert_trace(diagnostics: tuple[bool, Mock], expected: list[tuple[str, int]
         assert call.kwargs["side"] == "ctx"
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("synchronous", [False, True])
 def test_idle_progress_unpins_and_terminates_once(diagnostics, monkeypatch, synchronous) -> None:
     """Both single-rank idle paths reach the unpin edge, even if emitting fails."""
@@ -103,6 +104,7 @@ def test_idle_progress_unpins_and_terminates_once(diagnostics, monkeypatch, sync
         assert unpinned["state"] == "DISAGG_CONTEXT_COMPLETE"
 
 
+@pytest.mark.post_merge
 def test_idle_error_cleanup_waits_for_last_owner(diagnostics) -> None:
     """No unpin event or error cleanup is allowed while the connector owns KV."""
     h = _harness(FakeDistGroup(world_size=1, tp_size=1))
@@ -133,6 +135,7 @@ def test_idle_error_cleanup_waits_for_last_owner(diagnostics) -> None:
         assert emit.call_args.kwargs["state"] == "DISAGG_TRANS_ERROR"
 
 
+@pytest.mark.post_merge
 def test_rank_skew_preserves_error_vote_and_unpin_edges(diagnostics) -> None:
     """Diagnostic failures must not bypass the cross-rank last-owner barrier."""
     group = FakeDistGroup(world_size=2, tp_size=2)
@@ -179,6 +182,7 @@ def test_rank_skew_preserves_error_vote_and_unpin_edges(diagnostics) -> None:
     )
 
 
+@pytest.mark.post_merge
 def test_timeout_observation_and_idle_cancellation_preserve_trace(diagnostics, clock) -> None:
     """The recorded timer start survives timeout observation and idle cleanup."""
     h = _harness(FakeDistGroup(world_size=1, tp_size=1), kv_transfer_timeout_ms=1000)

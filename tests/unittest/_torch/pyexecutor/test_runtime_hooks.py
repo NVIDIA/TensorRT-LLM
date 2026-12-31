@@ -806,6 +806,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
         kv_connector_manager=None,
         _executor_events=declared,
         _defer_generation_only_release=False,
+        _overlap_ctx_finish_first=False,
         enable_iter_perf_stats=False,
         _resource_governor_enabled=False,
         _is_kv_manager_v2=False,
