@@ -125,7 +125,6 @@ def test_union_fusion_matches_split_pipeline(
         mlr_coef=mlr_coef,
         freq_scale_sq=freq_scale_sq,
         omega=omega,
-        offsets=offsets,
     )
     tri = _make_cute_buffers(eviction_mode="union", **common)
     # The split reference leg runs on its own score-only buffers.
@@ -185,6 +184,52 @@ def test_union_fusion_matches_split_pipeline(
             rtol=5.0e-3,
             atol=5.0e-3,
         )
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("at_threshold", [False, True])
+def test_single_request_union_is_independent_of_capacity(at_threshold: bool) -> None:
+    """The same local work must use the same shard count with one or two slots."""
+    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_cute_score_fused import (
+        STATS_FIELDS,
+    )
+
+    torch.manual_seed(19)
+    device = torch.device("cuda")
+    heads = torch.cuda.get_device_properties(device).multi_processor_count if at_threshold else 1
+    q_heads = heads * 4
+    q = torch.randn(1, q_heads, 32, device=device) * 0.125
+    pool = torch.randn(2, 2, heads, 128, 64, device=device).bfloat16()
+    inputs = dict(
+        layer_pools=[pool],
+        seq_len=256,
+        num_q_heads=q_heads,
+        q_real=q,
+        q_imag=torch.randn_like(q) * 0.125,
+        mlr_coef=torch.randn_like(q) * 0.125,
+        freq_scale_sq=torch.ones(32, device=device),
+        omega=torch.ones(32, device=device),
+    )
+    pages = torch.tensor([[[[0, 2], [1, 3]]]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([250], dtype=torch.int32, device=device)
+    widths = torch.empty_like(lengths)
+    prompts = torch.tensor([37], dtype=torch.int32, device=device)
+    phase = torch.rand(1, 32, device=device)
+    args = (1, lengths, widths, prompts, phase.cos(), phase.sin())
+    reference = _make_cute_buffers(eviction_mode="per_head", max_requests=1, **inputs)
+    _write_block_offsets(reference, pages)
+    rows = _launch_split_scores(reference, *args)
+    expected = _reference_union_scores(rows.reshape(1, q_heads, 256), widths)
+    for capacity in (1, 2):
+        tri = _make_cute_buffers(eviction_mode="union", max_requests=capacity, **inputs)
+        _write_block_offsets(tri, pages)
+        shards = 2 if at_threshold else 3
+        assert (
+            tri.kvcc_buffers["partial_stats"].numel() == capacity * q_heads * shards * STATS_FIELDS
+        )
+        actual = torch.empty_like(expected)
+        _run_fused_union(tri, *args, actual)
+        torch.testing.assert_close(actual[:, :213], expected[:, :213], rtol=5e-3, atol=5e-3)
 
 
 @_SM100_ONLY
@@ -288,7 +333,6 @@ def test_union_fusion_giant_scratch_unaligned_start(max_requests: int) -> None:
         mlr_coef=mlr_coef,
         freq_scale_sq=freq_scale_sq,
         omega=omega,
-        offsets=offsets,
         decode_width=decode_window,
     )
     tri = _make_cute_buffers(eviction_mode="union", max_requests=max_requests, **common)

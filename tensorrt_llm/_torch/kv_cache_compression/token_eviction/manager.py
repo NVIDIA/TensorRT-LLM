@@ -70,7 +70,12 @@ class EvictionCapabilities:
             raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
 
     def validate(
-        self, mapping: Mapping, *, is_disagg: bool, has_independent_draft_kv_cache: bool
+        self,
+        mapping: Mapping,
+        *,
+        is_disagg: bool,
+        has_independent_draft_kv_cache: bool,
+        cross_rank_stages: tuple[EvictionStage, ...] = (),
     ) -> None:
         """Check the deployment selected by the executor before allocating caches."""
         active = {
@@ -82,6 +87,12 @@ class EvictionCapabilities:
         for mode, enabled in active.items():
             if enabled and mode not in self.parallelism:
                 raise ValueError(f"Token eviction does not support {mode}")
+        if cross_rank_stages:
+            unknown = set(cross_rank_stages).difference(get_args(EvictionStage))
+            if unknown:
+                raise ValueError(f"Unknown token eviction stages: {sorted(unknown)}")
+            if not (active["tp"] or active["pp"] or active["cp"]):
+                raise ValueError("Cross-rank eviction requires ranks that share requests")
         if is_disagg and not self.supports_disaggregated_serving:
             raise ValueError("Token eviction does not support disaggregated serving")
         if has_independent_draft_kv_cache and not self.supports_independent_draft_kv_cache:
@@ -122,11 +133,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
             mapping,
             is_disagg=kv_cache_manager.is_disagg,
             has_independent_draft_kv_cache=draft_kv_cache_manager is not None,
+            cross_rank_stages=self.cross_rank_stages,
         )
-        if self.cross_rank_stages:
-            unknown = set(self.cross_rank_stages).difference(get_args(EvictionStage))
-            if unknown:
-                raise ValueError(f"Unknown token eviction stages: {sorted(unknown)}")
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
             if cache is None:
                 continue

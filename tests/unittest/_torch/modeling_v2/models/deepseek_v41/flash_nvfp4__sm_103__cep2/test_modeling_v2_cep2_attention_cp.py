@@ -16,11 +16,14 @@ Asserts both ranks hold bit-identical SWA, GLOBAL, INDEX and ratio-2 compressor-
 every layer, and that their outputs match a single-rank unsplit run of the same layers.
 """
 
+import copy
+import dataclasses
 import importlib
 import pickle
 import sys
 import traceback
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import cloudpickle
 import numpy as np
@@ -37,10 +40,8 @@ MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCO
 pytestmark = [
     pytest.mark.threadleak(enabled=False),
     pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.cuda.device_count() < 2
-        or torch.cuda.get_device_capability() != (10, 3),
-        reason="needs 2 SM103 GPUs",
+        not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+        reason="needs SM103",
     ),
 ]
 
@@ -114,9 +115,9 @@ class _Kvm:
         )
 
 
-def _build_layer(att, layer_idx: int, mapping, device: torch.device):
+def _build_layer(att, layer_idx: int, mapping, device: torch.device, cfg=_CFG):
     torch.manual_seed(100 + layer_idx)
-    m = att._Attention(_CFG, layer_idx, mapping).to(device)
+    m = att._Attention(cfg, layer_idx, mapping).to(device)
     for p in m.parameters():
         if p.dtype == torch.float8_e4m3fn:
             p.data.copy_(torch.randn(p.shape, device=device).to(p.dtype))
@@ -278,6 +279,102 @@ def _assert_close(got: torch.Tensor, ref: torch.Tensor, label: str, max_rel: flo
     assert torch.isfinite(got).all(), f"non-finite output in {label}"
     rel = (got.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
     assert float(rel) < max_rel, f"{label}: relative L2 error {float(rel):.4f} >= {max_rel}"
+
+
+def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> None:
+    """Check the last 1024 rows of a split 256K request against the ordinary packed selector."""
+    from _v41_util import check_packed_topk_scores, request_index_pools
+
+    span, chunk = 262144, 1024
+    cfg = NS(**{**vars(_CFG), "index_topk": 512})
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+        layer = _build_layer(att, 2, mapping, device, cfg)
+        peer = copy.copy(layer)
+        att.reserve_gvr_v2([layer, peer], chunk, span)
+        assert layer._gvr_v2 is peer._gvr_v2 is None
+        env.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+        att.reserve_gvr_v2([layer, peer], chunk, span + 1)
+        assert layer._gvr_v2 is peer._gvr_v2 is None
+        env.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER")
+        att.reserve_gvr_v2([layer, peer], chunk, None)
+        assert layer._gvr_v2 is peer._gvr_v2 and layer._gvr_v2.max_keys == 524288
+        att.reserve_gvr_v2([layer, peer], chunk, span + 1)
+        assert layer._gvr_v2 is peer._gvr_v2 and layer._gvr_v2.max_keys == span // 2
+    plan = cp_plan.build_attention_cp_plan(
+        [span - chunk],
+        [chunk],
+        [10],
+        [],
+        [],
+        [],
+        cp_size=2,
+        cp_rank=mapping.tp_rank,
+        min_split_tokens=1024,
+        alignment=128,
+    )
+    pool, table = request_index_pools(2, [span], seed=13)
+    # Both ranks have the same complete prefix. Each sees a different causal limit.
+    kvm = NS(
+        kvm=NS(
+            max_seq_len=span + 1,
+            batch_intervals_mapped=lambda specs, begin, counts, width, rows: (
+                int(begin[0]) == int(rows[0]) == 0 and 0 < int(counts[0]) <= width
+            ),
+        ),
+        pool=lambda layer, role: pool,
+        step_table=lambda layer, role, nreq: table,
+    )
+    ctx, rows = _cp_ctx(att, mod, plan, mapping, kvm, {}, device)
+    assert len(rows) == chunk // 2
+    plan, _ = layer._prefill_index_plan(ctx)
+    # Keep the same eligible local group. The global request length controls admission on both ranks.
+    for length in (0, 131072, 196608, span - 1, span, span + 1):
+        ctx.cp_prompt_len = length
+        assert layer._use_gvr_v2(ctx, plan[0]) == (length >= span)
+    ctx.cp_prompt_len = span
+    with patch.object(kvm.kvm, "batch_intervals_mapped", return_value=False):
+        assert not layer._use_gvr_v2(ctx, plan[0])
+    assert layer._use_gvr_v2(ctx, plan[0])
+    x = torch.randn(chunk, cfg.hidden_size, device=device, dtype=torch.bfloat16)[rows]
+    q = torch.randn(chunk, 32, 128, device=device, dtype=torch.bfloat16)[rows]
+    workspace = layer._gvr_v2
+    arena = workspace.pool
+    try_topk = workspace.try_topk
+    fused_rows = 0
+
+    def checked_topk(*inputs: torch.Tensor) -> torch.Tensor:
+        nonlocal fused_rows
+        ids = try_topk(*inputs)
+        assert ids is not None, f"rank {mapping.tp_rank} fell back to dense selection"
+        fused_rows += len(ids)
+        return ids
+
+    with patch.object(workspace, "try_topk", checked_topk):
+        layer._index_topk(ctx, x, q, ctx.pos)
+    assert fused_rows == len(rows)
+    assert layer._gvr_v2._cache.pool is arena
+    picks = ctx.topk
+    visible = (ctx.pos.long() + 1) // 2
+    assert picks.shape == (len(rows), 512)
+    assert (picks >= 0).all() and (picks < visible[:, None]).all()
+    assert (picks[:, 1:] > picks[:, :-1]).all()
+
+    ref = dataclasses.replace(ctx, cp_mapping=None, cache={}, topk=None)
+    with check_packed_topk_scores(picks, visible):
+        layer._index_topk(ref, x, q, ref.pos)
+    assert layer._gvr_v2._cache.pool is arena
+
+
+def test_cep2_fused_prefix() -> None:
+    """Both logical ranks are local selections and need no collective."""
+    att = importlib.import_module(f"{_CEP2_PKG}.attention")
+    mod = importlib.import_module(f"{_CEP2_PKG}.modeling")
+    cp_plan = importlib.import_module(f"{_CEP2_PKG}.cp_plan")
+    device = torch.device("cuda", torch.cuda.current_device())
+    for rank in (0, 1):
+        mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, rank=rank)
+        _check_fused_prefix(att, mod, cp_plan, mapping, device)
 
 
 def _rank_body(case: str) -> bool:
@@ -527,6 +624,7 @@ def _rank_body(case: str) -> bool:
         "chained_layers_and_decode_followup",
     ],
 )
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 SM103 GPUs")
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_cep2_attention_cp_replicas_and_parity(mpi_pool_executor, case):
     """Two-rank cep2 attention-CP produces bit-identical KV replicas and matches single-rank outputs."""

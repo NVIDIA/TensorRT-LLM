@@ -357,8 +357,18 @@ target that refuses there leaves the user's setting to the built-in fallback.
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode
-inline or with side-stream prefetch. They support neither
-item scheduling nor encoder CUDA graphs. A composite with `disable_mm_encoder`,
+inline or with side-stream prefetch. Neither supports item scheduling.
+
+The FP8 checkpoint also supports encoder CUDA graphs for images and video.
+Graphs are off by default. Disable side-stream prefetch before you enable graphs.
+For example, set `multimodal_config.encoder_cuda_graph.vision` to
+`{buckets: [[784, 1]], enable_padding: false}` for one 448 x 448 image.
+A pair specifies the total patch count and the number of frame groups.
+The tower runs eagerly when no bucket fits. The physical limit is 32768 patches.
+Padding reserves one of these patches. Automatic capture respects this limit.
+Use at most 32767 real patches per explicit padded bucket.
+
+A composite with `disable_mm_encoder`,
 such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`, builds no
 tower and serves text only. Admission refuses media and attached
 embeddings one request at a time.
