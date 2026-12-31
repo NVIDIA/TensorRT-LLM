@@ -273,7 +273,7 @@ class TestConfigDatabaseSync(unittest.TestCase):
         content = (REPO_ROOT / guide).read_text()
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "config_db.json"
-            generate_json(_module.DATABASE_LIST_PATH, output, curated)
+            generate_json(REPO_ROOT / "examples/configs/database/lookup.yaml", output, curated)
             cards = json.loads(output.read_text())["curated_entries"]
         beam_cards = [card for card in cards if card["model"] == beam[0].model]
         self.assertCountEqual(
