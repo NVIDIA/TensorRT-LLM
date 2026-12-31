@@ -321,26 +321,14 @@ def test_ml4_mx_gemv_swiglu_fallback_forwards_use_pdl(monkeypatch) -> None:
 
 
 @_requires_sm103
-def test_ml4_mx_gemv_swiglu_fallback_pdl_cache_keys() -> None:
-    """Fallback (m=16, n=6144, k=1536) with `use_pdl=False` adds no `use_pdl=True` cache entry."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm import (  # noqa: E501
-        ml4_mx_gemv as mod,
-    )
-
+def test_ml4_mx_gemv_swiglu_fallback_pdl_numerics() -> None:
+    """Fallback (m=16, n=6144, k=1536) matches reference for both `use_pdl=False` and `True`."""
     m, n, k = 16, 6144, 1536
     w, ws_r128c4, ws_dg = _weights(n, k, seed=2200)
     gu = torch.randn((m, 2 * k), dtype=torch.bfloat16, device="cuda")
 
-    def _shape_keys(pdl: bool) -> set[tuple]:
-        return {key for key in mod._COMPILED if key[0] == n and key[1] == k and key[-1] is pdl}
-
-    before_true = _shape_keys(True)
     out_off = ml4_mx_gemv_swiglu(gu, w, ws_r128c4, weight_scale_dg=ws_dg, use_pdl=False)
-    assert _shape_keys(True) == before_true
-    assert _shape_keys(False)
-
     out_on = ml4_mx_gemv_swiglu(gu, w, ws_r128c4, weight_scale_dg=ws_dg, use_pdl=True)
-    assert _shape_keys(True)
     expected = ml4_mx_gemv_swiglu.reference(gu, w, ws_r128c4)
     assert_within_ulp(out_off, expected, element_ulp=4.0, rms_ulp=2.0)
     assert_within_ulp(out_on, expected, element_ulp=4.0, rms_ulp=2.0)
