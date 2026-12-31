@@ -184,6 +184,9 @@ class KvCacheAwareServerState(ServerState):
         self._kv_cache_hash_algo = hash_algo
         self._block_table(hash_algo)
 
+    def set_tokens_per_block(self, tokens_per_block: int) -> None:
+        self._tokens_per_block = tokens_per_block
+
     async def get_hash_algo(self, hash_algo: Optional[str] = None) -> str:
         async with self._lock:
             if hash_algo is not None:
@@ -2225,6 +2228,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._tokens_per_block = int(config["tokens_per_block"])
         self._tpb_auto = False
         self._routing_hash_algo = hash_algo
+        for state in self._server_state.values():
+            state.set_tokens_per_block(self._tokens_per_block)
 
     def _events_aligned(self, server: str) -> bool:
         worker_tpb = self._server_info.get(server, {}).get("tokens_per_block")
@@ -2238,6 +2243,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     "router tokens_per_block unset: adopting worker's %d on %s",
                     worker_tpb, server)
                 self._tokens_per_block = worker_tpb
+                for state in self._server_state.values():
+                    state.set_tokens_per_block(self._tokens_per_block)
             self._tpb_auto = False
         elif worker_tpb is not None and worker_tpb != self._tokens_per_block:
             larger = max(worker_tpb, self._tokens_per_block)
