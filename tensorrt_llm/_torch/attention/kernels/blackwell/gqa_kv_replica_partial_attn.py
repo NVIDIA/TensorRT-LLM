@@ -2320,6 +2320,8 @@ class GqaKvReplicaPartialAttnKernel:
                     w4[2],
                     w4[3],
                 )
+            # Publish every O and LSE writer to the async proxy before the epoch advances.
+            cute.arch.fence_proxy("async.global")
         # Grid barrier over the CTAs of this request (epoch counter)
         cute.arch.sync_threads()  # partial written; epoch target and bmm2 in SMEM
         if tidx == 0:
@@ -2835,6 +2837,8 @@ class GqaKvReplicaPartialAttnKernel:
                             _st_global_f32(ws_lse + (st * blse + split_k) * 4, lse)
                         if const_expr(k == 0):
                             cute.arch.mbarrier_arrive(o_empty)  # this row's share of O is read out
+                # Each softmax thread publishes both slots before the CTA joins.
+                cute.arch.fence_proxy("async.global")
         elif warp == 2:
             if const_expr(self.use_pdl):
                 _griddep_wait()  # the epoch counters of the previous launch, bmm2
