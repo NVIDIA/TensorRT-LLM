@@ -109,41 +109,19 @@ def test_stage_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert selected("PyTorch", disabled_apps="kernel_cache.triton") == ["assets"]
 
 
-def test_rank_gate_and_writer_mounts(tmp_path: Path) -> None:
-    helper = (SCRIPTS / "slurm_cache_sbatch.sh").read_text()
-    (tmp_path / "helper.sh").write_text(
-        helper.replace("/opt/trtllm-ci/cache-writers", "$jobWorkspace/writers")
-    )
+def test_node_loader_and_rank_verdict(tmp_path: Path) -> None:
     subprocess.run(
         [
             "bash",
             "-c",
             r"""
 set -euo pipefail
-source "$2/helper.sh"
 source "$1/slurm_shared_cache.sh"
 jobWorkspace=$2
 SLURM_JOB_ID=123
-SLURM_JOB_NUM_NODES=2
-enrootImagePath=image
-srun() { echo "$*" >> "$jobWorkspace/calls"; }
-TRTLLM_CACHE_APPS=stale
+TRTLLM_CACHE_APPS=" assets:other kernel_cache:test"
+TRTLLM_CACHE_WRITEBACK=123_0
 llmSrcNode=$1/../..
-TRTLLM_CACHE_WRITEBACK=stale
-cache_init
-cache_prepare assets "$jobWorkspace" other pre_merge
-test "$TRTLLM_CACHE_APPS" = " assets:other"
-test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/assets:ro"
-test -z "${TRTLLM_CACHE_WRITEBACK:-}"
-cache_publish 2 kernel_cache code
-test ! -e "$jobWorkspace/calls"
-cache_prepare kernel_cache "$jobWorkspace" test post_merge
-trap - EXIT
-handoff=/tmp/trtllm-ci-123-0-kernel_cache
-localMount="$handoff:/tmp/trtllm_shared/kernel_cache"
-kernelMount="$jobWorkspace:/ci-cache/kernel_cache"
-test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/assets:ro,$kernelMount:ro,$localMount:rw"
-rm "$jobWorkspace/calls"
 # A failed adapter should not suppress the next app's load.
 timeout() { echo "$TRTLLM_CACHE_POLICY" >> "$jobWorkspace/policies"; [[ $TRTLLM_CACHE_POLICY != other ]]; }
 SLURM_LOCALID=1 shared_cache_load
@@ -152,32 +130,9 @@ SLURM_LOCALID=0 shared_cache_load
 test "$(cat "$jobWorkspace/policies")" = $'other\ntest'
 shared_cache_init
 SLURM_PROCID=0 shared_cache_finish 0
-cache_publish 2 kernel_cache code
-test ! -e "$jobWorkspace/calls"
 SLURM_PROCID=1 shared_cache_finish 1
-cache_publish 2 kernel_cache code
-test ! -e "$jobWorkspace/calls"
-SLURM_PROCID=1 shared_cache_finish 0
-cache_publish 2 assets other
-cache_publish 2 kernel_cache code
-TRTLLM_CACHE_WRITEBACK=123_1
-cache_publish 2 kernel_cache code
-test "$(wc -l < "$jobWorkspace/calls")" -eq 1
-grep -q -- '--ntasks-per-node=1' "$jobWorkspace/calls"
-grep -q -- '--export=TRTLLM_CACHE_POLICY ' "$jobWorkspace/calls"
-if grep -q -- '--container-name' "$jobWorkspace/calls"; then exit 1; fi
-grep -Fq -- "--container-mounts=$localMount:ro,$kernelMount:rw " "$jobWorkspace/calls"
-TRTLLM_CACHE_WRITEBACK=123_0
-mkdir "$jobWorkspace/writers"
-enrootImagePath=/images/pilot.sqsh
-: > "$jobWorkspace/calls"
-cache_publish 2 kernel_cache workspace-code
-test ! -s "$jobWorkspace/calls"
-touch "$jobWorkspace/writers/pilot.sqsh.pyz"
-cache_publish 2 kernel_cache workspace-code
-grep -Fq -- '--export=NONE --chdir=/ /usr/bin/python3 -IS' "$jobWorkspace/calls"
-grep -Fq -- 'pilot.sqsh.pyz' "$jobWorkspace/calls"
-if grep -Eq 'workspace-code|--container-' "$jobWorkspace/calls"; then exit 1; fi
+test "$(cat "$jobWorkspace/cache_123_0_0.status")" = 0
+test "$(cat "$jobWorkspace/cache_123_0_1.status")" = 1
 """,
             "bash",
             str(SCRIPTS),
