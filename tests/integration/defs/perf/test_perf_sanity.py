@@ -1906,6 +1906,7 @@ COLD_START_CACHE_ENV = (
     "CUTE_DSL_CACHE_DIR",
     "MINFER_FMHA_CACHE_DIR",
     "MM_SPARSE_ATTN_AOT_CACHE",
+    "PYTORCH_KERNEL_CACHE_PATH",
 )
 #: The roots under which TensorRT-LLM sets the paths of caches. A cold start
 #: always moves each one that is set.

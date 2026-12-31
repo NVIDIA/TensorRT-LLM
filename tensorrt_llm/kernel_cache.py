@@ -21,10 +21,11 @@ in ``<dir>`` and reuses the ones that earlier processes built there. :func:`conf
 ``<dir>``, except those whose variables are already set. A value that it gave a variable in a
 parent process does not count (:func:`managed`). Each of these caches keys a kernel by what
 the kernel was built from, or keeps it under a directory named after the rest
-(:attr:`Cache.source_tree`). The compile commands of the FlashInfer builds name the rest
-(:func:`mark_flashinfer_inputs`). Another TensorRT-LLM version can therefore reuse ``<dir>`` at the
-same path (some caches record absolute paths), given the same GPU architecture, CUDA version,
-Python ABI and JIT library versions.
+(:attr:`Cache.sources`). The compile commands of the FlashInfer builds name the rest
+(:func:`mark_flashinfer_inputs`). A cache keeps its own directory when a variable is set that
+changes its builds but that no key names (:attr:`Cache.unkeyed_env`). Another TensorRT-LLM version
+can therefore reuse ``<dir>`` at the same path (some caches record absolute paths), given the same
+GPU architecture, CUDA version, Python ABI and JIT library versions.
 
 Run as a script, the module shares such directories between jobs through a store, which keeps one
 pool of kernel units that jobs load and add to, whatever they run and on whichever node:
@@ -87,6 +88,7 @@ import csv
 import dataclasses
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -174,11 +176,16 @@ class Cache:
     Attributes:
         env: Environment variable that names the cache's directory.
         subdir: Directory of the cache in the kernel cache directory.
-        source_tree: Directory of the ``tensorrt_llm`` package whose files the cache's key does not
-            fully cover. The cache then lives under a directory named after a digest of those files
-            (:func:`source_digests`), and the store keeps only that directory. With ``"nvcc"`` in
-            ``pool_key``, the name also gives the :func:`nvcc_digest` of the process when it is not
-            ``"none"``, so processes with other NVCC variables use other directories.
+        sources: Paths in the RECORD of the installed ``tensorrt_llm`` wheel, or the starts of
+            paths, whose files the cache's key does not fully cover. The cache then lives under a
+            directory named after a digest of those files (:func:`source_digests`), and the store
+            keeps only that directory. With ``"nvcc"`` in ``pool_key``, the name also gives the
+            :func:`nvcc_digest` of the process when it is not ``"none"``, so processes with other
+            NVCC variables use other directories.
+        unkeyed_env: Variables that change what the cache's builds make, but that no key names.
+            :func:`configure` does not set the cache when one of them is set.
+        create: The library does not use the directory unless it exists, so :func:`configure`
+            makes it.
         exclude: Paths under ``subdir`` that the store does not keep.
         ninja_sources: Distributions whose installed files the cache's ninja builds compile. pip
             gives the files it installs the install time as mtime, which makes ninja rebuild every
@@ -188,25 +195,33 @@ class Cache:
             (:func:`_distribution_files`), so a loaded build was compiled from the same files, also
             when two builds of a distribution have the same version.
         pool_key: What the type key of the cache's units names besides the GPU architecture, the
-            Python ABI, the digest of ``source_tree`` and the files of ``ninja_sources``:
+            Python ABI, the digest of ``sources`` and the files of ``ninja_sources``:
             ``"cuda"`` (the CUDA version), ``"driver"`` (the GPU driver version), ``"nvcc"`` (the
-            NVCC variables of the process, :func:`nvcc_digest`, for a cache that NVCC compiles)
-            or distributions of :data:`VERSIONED_DISTRIBUTIONS`.
+            NVCC variables of the process, :func:`nvcc_digest`, for a cache that NVCC compiles),
+            distributions of :data:`VERSIONED_DISTRIBUTIONS`, or ``"<distribution>-files"``, the
+            digest of the files that the RECORD of one of them lists.
         node_files: Names of files, at any depth, that describe the cache of one node rather than
             a kernel, which the store leaves out.
+        build_dirs: Each directory of the cache holds the files of one build, which is then a unit
+            (:func:`unit_key`). The library uses an output of a ninja build when the output
+            exists, without ninja, so the store leaves out a unit with an output that ninja did
+            not finish (:func:`_ninja_finished`).
     """
 
     env: str
     subdir: str
-    source_tree: str | None = None
+    sources: tuple[str, ...] = ()
+    unkeyed_env: tuple[str, ...] = ()
+    create: bool = False
     exclude: tuple[str, ...] = ()
     ninja_sources: tuple[str, ...] = ()
     pool_key: tuple[str, ...] = ("cuda",)
     node_files: tuple[str, ...] = ()
+    build_dirs: bool = False
 
 
 #: The caches of the kernel cache directory. Each one's key covers what the cached code was built
-#: from, except where ``source_tree`` adds the rest.
+#: from, except where ``sources`` adds the rest.
 CACHES = (
     # Key: traced MLIR, DSL build, compile options and arch. Its kernels/ directory keys a module's
     # kernels by the sources of that module's directory only, so it is left out.
@@ -237,16 +252,64 @@ CACHES = (
     # node's cache and .gclock locks its eviction.
     Cache("CUDA_CACHE_PATH", "cuda", pool_key=("driver",), node_files=(".metadata", ".gclock")),
     # Edits to the headers can keep a kernel's key.
-    Cache("TRTLLM_GEN_JIT_CACHE_DIR", "trtllm_gen", source_tree="include/trtllm_gen_kernels"),
+    Cache(
+        "TRTLLM_GEN_JIT_CACHE_DIR",
+        "trtllm_gen",
+        sources=("tensorrt_llm/include/trtllm_gen_kernels/",),
+    ),
     # The key covers the deep_gemm headers, but the CUTLASS headers only by their version, and
     # the NVCC variables not at all.
     Cache(
-        "DG_JIT_CACHE_DIR", "deep_gemm", source_tree="deep_gemm/include", pool_key=("cuda", "nvcc")
+        "DG_JIT_CACHE_DIR",
+        "deep_gemm",
+        sources=("tensorrt_llm/deep_gemm/include/",),
+        pool_key=("cuda", "nvcc"),
     ),
+    # The DeepGEMM of the TensorRT-LLM library for SM90 keys a kernel by its GEMM shape only. Its
+    # kernels compile the deep_gemm and CUDA headers in the include directory of the wheel, and
+    # compiler.cuh there holds the compile flags of the library. tmp/ holds the files of compiles
+    # that did not end.
+    Cache(
+        "TRTLLM_DG_CACHE_DIR",
+        "trtllm_deep_gemm",
+        sources=("tensorrt_llm/include/deep_gemm/", "tensorrt_llm/include/cuda_"),
+        unkeyed_env=("TRTLLM_DG_NVCC_COMPILER",),
+        exclude=("tmp",),
+        pool_key=("cuda", "nvcc"),
+    ),
+    # The JIT builds of the sparse attention of MiniMax-M3. fmha_sm100 keys its builds by its own
+    # sources, but not by its CUTLASS headers, and uses a library that exists without ninja.
+    # prefill_bf16x keys them by each file that the compiler read, except the files of the CUDA
+    # toolkit and of the host compiler. Both read their CUTLASS headers from CUTLASS_ROOT when it
+    # is set, and prefill_bf16x also from CUTLASS_PATH.
+    Cache(
+        "MINFER_FMHA_CACHE_DIR",
+        "minfer_fmha",
+        sources=("fmha_sm100/", "fmha_sm100_prefill_bf16x/"),
+        unkeyed_env=("CUTLASS_ROOT", "CUTLASS_PATH"),
+        pool_key=("cuda", "apache-tvm-ffi", "apache-tvm-ffi-files", "nvcc"),
+        build_dirs=True,
+    ),
+    # PyTorch's NVRTC kernels (jiterator), keyed by the SHA-1 of their code, the GPU architecture
+    # and the NVRTC version. PyTorch does not cache them when the directory is missing.
+    Cache("PYTORCH_KERNEL_CACHE_PATH", "torch_kernels", create=True, pool_key=("cuda", "torch")),
 )
 _CACHE_BY_ENV = {cache.env: cache for cache in CACHES}
 #: The distributions of :attr:`Cache.ninja_sources`.
 _NINJA_SOURCES = tuple(sorted({name for cache in CACHES for name in cache.ninja_sources}))
+#: The distributions whose files a type key names: those of :attr:`Cache.ninja_sources`, and those
+#: of the ``"<distribution>-files"`` entries of :attr:`Cache.pool_key`.
+_FILES_KEYED = tuple(
+    sorted(
+        set(_NINJA_SOURCES)
+        | {
+            name.removesuffix("-files")
+            for cache in CACHES
+            for name in cache.pool_key
+            if name.endswith("-files")
+        }
+    )
+)
 
 #: Cache variables of ``TRTLLM_CACHE_DIR`` (``tensorrt_llm._bootstrap``) that the kernel cache
 #: directory does not hold, with the reason.
@@ -257,7 +320,6 @@ NOT_KEPT = {
     ),
     "TORCH_EXTENSIONS_DIR": "ninja rebuilds an extension only when its sources are newer",
     "CUTE_DSL_CACHE_DIR": "its key is not checked; TRTLLM_CUTE_DSL_CACHE_DIR keeps the compiles",
-    "TRTLLM_DG_CACHE_DIR": "its key holds only the GEMM shape",
 }
 
 
@@ -352,29 +414,54 @@ def _record_rows(name: str, package_dir: Path | None = None) -> list[tuple[Path,
     return rows
 
 
+def _imported_from(rows: list[tuple[Path, str, str]], sources: tuple[str, ...]) -> bool:
+    """Whether Python imports each top-level package of ``sources`` from the RECORD's directory.
+
+    ``rows`` are the files of the installed ``tensorrt_llm`` wheel (:func:`_record_rows`). The
+    caller of :func:`source_digests` checks the ``tensorrt_llm`` package itself.
+    """
+    for top in {source.split("/", 1)[0] for source in sources} - {"tensorrt_llm"}:
+        installed = next((path for path, name, _ in rows if name == f"{top}/__init__.py"), None)
+        try:
+            spec = importlib.util.find_spec(top)
+        except (ImportError, ValueError):
+            return False
+        if (
+            installed is None
+            or spec is None
+            or not spec.origin
+            or os.path.realpath(spec.origin) != os.path.realpath(installed)
+        ):
+            return False
+    return True
+
+
 def source_digests(package_dir: Path | None = None) -> dict[str, str]:
-    """Digest of the files of each :attr:`Cache.source_tree`, by tree.
+    """Digest of the files of the :attr:`Cache.sources` of each cache, by variable name.
 
     The digest names each file's path and the sha256 that the RECORD of the installed wheel lists
     for it, so no file is read. Bytecode caches are left out, as pip writes them at install time. A
-    tree gets no digest when the RECORD lists no file of it, for instance after a source install.
+    cache gets no digest when the RECORD lists no file of its sources, for instance after a source
+    install, or when Python imports a package of them from another directory.
 
     Args:
         package_dir: The ``tensorrt_llm`` package that the caller uses. The digests are empty when
             the installed distribution does not provide it.
     """
-    trees = sorted({cache.source_tree for cache in CACHES if cache.source_tree})
-    prefixes = {tree: f"tensorrt_llm/{tree}/" for tree in trees}
-    hashes = {tree: hashlib.sha256() for tree in trees}
-    counts = dict.fromkeys(trees, 0)
-    for _, name, recorded in sorted(_record_rows("tensorrt_llm", package_dir), key=lambda r: r[1]):
-        if "/__pycache__/" in name:
+    rows = sorted(
+        (row for row in _record_rows("tensorrt_llm", package_dir) if "/__pycache__/" not in row[1]),
+        key=lambda row: row[1],
+    )
+    digests = {}
+    for cache in CACHES:
+        if not cache.sources or not _imported_from(rows, cache.sources):
             continue
-        for tree, prefix in prefixes.items():
-            if name.startswith(prefix):
-                hashes[tree].update(f"{name[len(prefix) :]}\0{recorded}\n".encode())
-                counts[tree] += 1
-    return {tree: hashes[tree].hexdigest()[:16] for tree in trees if counts[tree]}
+        files = [
+            f"{name}\0{recorded}\n" for _, name, recorded in rows if name.startswith(cache.sources)
+        ]
+        if files:
+            digests[cache.env] = hashlib.sha256("".join(files).encode()).hexdigest()[:16]
+    return digests
 
 
 def managed(environ: Mapping[str, str]) -> dict[str, str]:
@@ -423,14 +510,15 @@ def configure(
 
     A cache whose variable is set keeps it, unless the variable still has the value that a
     :func:`configure` gave it (:func:`managed`). A child process inherits such a value, which can
-    come from another kernel cache directory, so the variable is set again. Without
-    ``$TRTLLM_KERNEL_CACHE_DIR``, nothing changes. :data:`MANAGED_ENV` lists the variables that it
-    sets.
+    come from another kernel cache directory, so the variable is set again. A cache is not set
+    when a variable of its :attr:`Cache.unkeyed_env` is set, or when its :attr:`Cache.create`
+    directory cannot be made. Without ``$TRTLLM_KERNEL_CACHE_DIR``, nothing changes.
+    :data:`MANAGED_ENV` lists the variables that it sets.
 
     Args:
         environ: The environment to update; ``os.environ`` by default.
         package_dir: The ``tensorrt_llm`` package whose RECORD names the directories of the caches
-            with a :attr:`Cache.source_tree`.
+            with :attr:`Cache.sources`.
 
     Returns:
         The variables that were set, with their values.
@@ -446,13 +534,19 @@ def configure(
     nvcc = nvcc_digest(environ)
     changed = {}
     for cache in CACHES:
-        if cache.env in environ:
+        if cache.env in environ or any(name in environ for name in cache.unkeyed_env):
             continue
-        if cache.source_tree and digests is None:
+        if cache.sources and digests is None:
             digests = source_digests(package_dir)
         path = _cache_dir(root, cache, digests or {}, nvcc)
         if path is None:
             continue
+        if cache.create:
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                log(f"not setting {cache.env}: {error}")
+                continue
         environ[cache.env] = changed[cache.env] = str(path)
     if changed:
         environ[MANAGED_ENV] = json.dumps(changed, sort_keys=True)
@@ -462,17 +556,17 @@ def configure(
 
 
 def _cache_dir(root: Path, cache: Cache, digests: Mapping[str, str], nvcc: str) -> Path | None:
-    """Directory of ``cache`` under ``root``, or None when its source tree has no digest.
+    """Directory of ``cache`` under ``root``, or None when its sources have no digest.
 
     ``nvcc`` is the :func:`nvcc_digest` of the processes that use the directory
-    (:attr:`Cache.source_tree`).
+    (:attr:`Cache.sources`).
     """
     path = root / cache.subdir
-    if not cache.source_tree:
+    if not cache.sources:
         return path
-    if cache.source_tree not in digests:
+    if cache.env not in digests:
         return None
-    name = digests[cache.source_tree]
+    name = digests[cache.env]
     if "nvcc" in cache.pool_key and nvcc != "none":
         name = f"{name}-nvcc-{nvcc}"
     return path / name
@@ -481,7 +575,7 @@ def _cache_dir(root: Path, cache: Cache, digests: Mapping[str, str], nvcc: str) 
 def cache_dirs(root: Path, digests: Mapping[str, str], nvcc: str) -> dict[str, Path]:
     """Directory of each cache of :data:`CACHES` under ``root``, by variable name.
 
-    A cache whose source tree has no digest in ``digests`` is left out. ``nvcc`` is the
+    A cache whose sources have no digest in ``digests`` is left out. ``nvcc`` is the
     :func:`nvcc_digest` of the processes that use the directories.
     """
     dirs = {}
@@ -944,7 +1038,12 @@ def expire_old_builds(environ: Mapping[str, str] | None = None) -> int:
 
 
 def _skipped(relative: PurePosixPath, cache: Cache) -> bool:
-    """Whether the store leaves out a path of ``cache``: excluded, a lock or a temporary file."""
+    """Whether the store leaves out a path of ``cache``: excluded, a lock or a temporary file.
+
+    A file named ``lock`` is the lock of a build of ``torch.utils.cpp_extension``, which makes the
+    later builds in its directory wait until it goes. PyTorch writes a kernel of its NVRTC cache
+    to ``<name>_tmp_<pid>`` first.
+    """
     if any(
         relative.parts[: len(PurePosixPath(e).parts)] == PurePosixPath(e).parts
         for e in cache.exclude
@@ -952,8 +1051,10 @@ def _skipped(relative: PurePosixPath, cache: Cache) -> bool:
         return True
     name = relative.name
     return (
-        name.endswith((".lock", ".tmp", ".partial"))
+        name == "lock"
+        or name.endswith((".lock", ".tmp", ".partial"))
         or name.startswith(".tmp")
+        or re.search(r"_tmp_[0-9]+$", name) is not None
         or any(part.startswith("tmp.pid_") for part in relative.parts)
     )
 
@@ -1003,10 +1104,13 @@ def unit_key(cache: Cache, relative: PurePosixPath) -> str:
 
     A unit is what one build makes and a load copies whole, from the job that added it: the
     directory of a Triton kernel or of a DeepGEMM kernel, a FlashInfer module's build and generated
-    sources in one workspace (the build records the workspace's path), or else the file. The key
-    of a directory ends with ``/``.
+    sources in one workspace (the build records the workspace's path), the files of a directory of
+    a cache with :attr:`Cache.build_dirs`, or else the file. The key of a directory ends with
+    ``/``.
     """
     parts = relative.parts
+    if cache.build_dirs and len(parts) > 1:
+        return "/".join(parts[:-1]) + "/"
     if cache.subdir == "triton" and len(parts) > 1:
         return parts[0] + "/"
     if cache.subdir == "inductor" and len(parts) > 3 and parts[0] == "triton":
@@ -1030,16 +1134,61 @@ def _cache_units(path: Path, cache: Cache) -> dict[str, dict[str, Path]]:
     for relative, file in _cache_files(path, cache):
         if relative.name not in cache.node_files:
             units.setdefault(unit_key(cache, relative), {})[relative.as_posix()] = file
+    if cache.build_dirs:
+        for unit in [unit for unit, files in units.items() if not _ninja_finished(files)]:
+            log(f"{cache.subdir}: leaving out {unit}: ninja did not finish an output of it")
+            del units[unit]
     return units
+
+
+def _ninja_finished(files: Mapping[str, Path]) -> bool:
+    """Whether ninja finished each output of a unit's ``build.ninja`` that exists.
+
+    Ninja adds an output to the ``.ninja_log`` beside ``build.ninja`` when the command that makes
+    the output ends well, so the log does not list an output of a build that was stopped. A unit
+    without a ``build.ninja`` passes. A unit with an output outside its directory fails, as the
+    check does not cover such an output.
+
+    Args:
+        files: The files of a unit of a cache with :attr:`Cache.build_dirs`, by path in the
+            cache's directory.
+    """
+    manifest = next((file for name, file in files.items() if name.endswith("/build.ninja")), None)
+    if manifest is None:
+        return True
+    directory = os.path.realpath(manifest.parent)
+    try:
+        text = manifest.read_text(encoding="utf-8", errors="replace")
+        logged = (manifest.parent / ".ninja_log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    built = set()
+    for line in logged.splitlines():
+        fields = line.split("\t")
+        if not line.startswith("#") and len(fields) >= 5:
+            built.add(os.path.realpath(os.path.join(directory, fields[3])))
+    for line in text.splitlines():
+        if not line.startswith("build "):
+            continue
+        # The outputs come before the first ":" that "$" does not escape.
+        head = re.split(r"(?<!\$):", line[len("build ") :], maxsplit=1)[0]
+        for output in head.split():
+            path = os.path.realpath(os.path.join(directory, output))
+            if output == "|" or path in built:
+                continue
+            # An output outside the unit cannot be checked.
+            if os.path.commonpath([path, directory]) != directory or os.path.lexists(path):
+                return False
+    return True
 
 
 def node_versions() -> dict[str, str] | None:
     """What the type keys of this node name, or None when it cannot tell.
 
     The GPU architecture and driver, the CUDA version, the Python ABI, the versions of
-    :data:`VERSIONED_DISTRIBUTIONS`, the files of each :attr:`Cache.ninja_sources` as
-    ``<distribution>-files``, and the NVCC variables of this process (:func:`nvcc_digest`) as
-    ``nvcc``.
+    :data:`VERSIONED_DISTRIBUTIONS`, the files of each distribution that a type key names by its
+    files as ``<distribution>-files`` (:attr:`Cache.ninja_sources`, :attr:`Cache.pool_key`), and
+    the NVCC variables of this process (:func:`nvcc_digest`) as ``nvcc``.
     """
     gpu = _query_gpu("compute_cap", "driver_version")
     architecture = _gpu_architecture(gpu[0]) if gpu else None
@@ -1047,14 +1196,13 @@ def node_versions() -> dict[str, str] | None:
     abi = sysconfig.get_config_var("SOABI")
     if architecture is None or cuda is None or not abi or not re.fullmatch(r"[0-9.]+", gpu[1]):
         return None
-    sources = sorted({name for cache in CACHES for name in cache.ninja_sources})
     return {
         "architecture": architecture,
         "driver": gpu[1],
         "cuda": cuda,
         "abi": abi,
         **_distribution_versions(),
-        **{f"{name}-files": _distribution_files(name) for name in sources},
+        **{f"{name}-files": _distribution_files(name) for name in _FILES_KEYED},
         "nvcc": nvcc_digest(os.environ),
     }
 
@@ -1084,7 +1232,7 @@ def unit_types(
 ) -> dict[str, UnitType]:
     """The type of each cache's units on a node with ``versions``, by variable.
 
-    A cache whose source tree has no digest in ``digests`` has none.
+    A cache whose sources have no digest in ``digests`` has none.
     """
     root = store / LAYOUT / safe_name(f"{versions['architecture']}-{versions['abi']}")
     types = {}
@@ -1092,10 +1240,10 @@ def unit_types(
         key = {name: versions[name] for name in cache.pool_key}
         for name in cache.ninja_sources:
             key[f"{name}-files"] = versions[f"{name}-files"]
-        if cache.source_tree:
-            if cache.source_tree not in digests:
+        if cache.sources:
+            if cache.env not in digests:
                 continue
-            key["source"] = digests[cache.source_tree]
+            key["source"] = digests[cache.env]
         digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
         types[cache.env] = UnitType(cache, root / cache.subdir / digest, key)
     return types

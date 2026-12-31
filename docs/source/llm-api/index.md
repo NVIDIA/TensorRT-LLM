@@ -373,7 +373,8 @@ disable shared Triton seeding and publishing, unset `TRTLLM_CACHE_DIR` or set
 cache defaults, and setting `TRITON_CACHE_DIR` disables the local Triton slot.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
-`TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
+`TRTLLM_CACHE_DIR` or `TRTLLM_KERNEL_CACHE_DIR`, also defaults
+`TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
 [DeepGEMM environment variables](source:examples/models/core/deepseek_v3/README.md#deepgemm)
@@ -441,14 +442,25 @@ the caches whose keys cover what a kernel was built from:
 | `CUDA_CACHE_PATH` | `cuda` |
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `trtllm_gen/<digest>` |
 | `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>`, and `deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables |
+| `TRTLLM_DG_CACHE_DIR` | `trtllm_deep_gemm/<digest>`, and `trtllm_deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables |
+| `MINFER_FMHA_CACHE_DIR` | `minfer_fmha/<digest>`, and `minfer_fmha/<digest>-nvcc-<NVCC digest>` with NVCC variables |
+| `PYTORCH_KERNEL_CACHE_PATH` | `torch_kernels` |
 
-The keys of the TRTLLM-Gen and DeepGEMM caches do not cover all of their
-headers, so `<digest>` names the headers of the installed wheel, from the
-SHA-256 values in its `RECORD`. Without a `RECORD`, as after a source or
-editable install, these two caches are left out. FlashInfer and DeepGEMM
-compile with NVCC, which also reads `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS`
-and `NVCC_CCBIN`. With one of these NVCC variables set, the DeepGEMM directory
-also names a digest of them (`<NVCC digest>`). TensorRT-LLM also defines
+`TRTLLM_DG_CACHE_DIR` holds the DeepGEMM kernels of the TensorRT-LLM library
+for SM90, and `MINFER_FMHA_CACHE_DIR` the JIT builds of the MiniMax-M3 sparse
+attention. `PYTORCH_KERNEL_CACHE_PATH` holds the NVRTC kernels of PyTorch.
+TensorRT-LLM makes its directory, as PyTorch caches them only in a directory
+that exists. The keys of the TRTLLM-Gen, DeepGEMM and MiniMax-M3 caches do not
+cover all of their sources, so `<digest>` names these sources in the installed
+wheel, from the SHA-256 values in its `RECORD`. Without a `RECORD`, as after a
+source or editable install, these caches are left out. Two caches are also left
+out when a variable is set that changes their builds, but that no key names:
+`TRTLLM_DG_NVCC_COMPILER` for `TRTLLM_DG_CACHE_DIR`, and `CUTLASS_ROOT` or
+`CUTLASS_PATH` for `MINFER_FMHA_CACHE_DIR`. FlashInfer, DeepGEMM and the
+MiniMax-M3 builds compile with NVCC, which also reads `NVCC_PREPEND_FLAGS`,
+`NVCC_APPEND_FLAGS` and `NVCC_CCBIN`. With one of these NVCC variables set, the
+DeepGEMM and MiniMax-M3 directories also name a digest of them
+(`<NVCC digest>`). TensorRT-LLM also defines
 `TRTLLM_FLASHINFER_INPUTS` in `FLASHINFER_EXTRA_CFLAGS` and
 `FLASHINFER_EXTRA_CUDAFLAGS`, as a digest of the NVCC variables and of the
 installed FlashInfer and TVM FFI files. Ninja then rebuilds a FlashInfer build
@@ -494,7 +506,9 @@ quarantine removed since, and it does not add a unit when it cannot tell whether
 `load` copied its files. A library can move the mtime of a file that it only
 reads, as DeepGEMM does; `store` then compares the unit's contents with those
 that `load` copied. It stores no units of a cache when it cannot list a
-directory of that cache. Of the files that `load` found missing or damaged,
+directory of that cache. It adds a build of `MINFER_FMHA_CACHE_DIR` only when
+Ninja finished each output of the build, as processes use such a build without
+Ninja. Of the files that `load` found missing or damaged,
 `store` writes again those that the job built with the same contents, and
 removes the other damaged ones; it removes nothing else. Run `store` once every
 process that uses the directory has exited, since a process that still runs can
