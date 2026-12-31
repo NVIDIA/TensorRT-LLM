@@ -349,35 +349,54 @@ def flashinfer_workspace_root(environ: Mapping[str, str]) -> str | None:
     return str(Path(os.path.expanduser(root)) / _CACHE_BY_ENV["FLASHINFER_WORKSPACE_BASE"].subdir)
 
 
-def _nvcc_toolkit(environ: Mapping[str, str]) -> str | None:
-    """Real path of the CUDA toolkit whose NVCC the builds run, or None when no NVCC is found.
+def _nvcc_toolkit(environ: Mapping[str, str]) -> tuple[str, str] | None:
+    """Real paths of the CUDA toolkit whose NVCC the builds run, and of that NVCC.
 
     fmha_sm100 and the DeepGEMM of the TensorRT-LLM library run ``$CUDA_HOME/bin/nvcc``, and
-    without ``CUDA_HOME`` the ``nvcc`` on ``PATH``.
+    without ``CUDA_HOME`` the ``nvcc`` on ``PATH``. The result is None when neither gives an NVCC.
     """
     home = environ.get("CUDA_HOME")
     if home:
-        return os.path.realpath(home)
+        toolkit = os.path.realpath(home)
+        return toolkit, os.path.join(toolkit, "bin", "nvcc")
     nvcc = shutil.which("nvcc", path=environ.get("PATH", os.defpath))
-    return os.path.dirname(os.path.dirname(os.path.realpath(nvcc))) if nvcc else None
+    if not nvcc:
+        return None
+    nvcc = os.path.realpath(nvcc)
+    return os.path.dirname(os.path.dirname(nvcc)), nvcc
+
+
+def _toolkit_version(toolkit: str, nvcc: str) -> str:
+    """A digest of the version of ``toolkit``: of its ``version.json``, or else of ``nvcc``.
+
+    When neither file can be read, the size and mtime of ``nvcc`` give the version. Without
+    ``nvcc``, no build can run with the toolkit, and the result is ``"none"``.
+    """
+    for path in (os.path.join(toolkit, "version.json"), nvcc):
+        try:
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            continue
+    try:
+        status = os.stat(nvcc)
+    except OSError:
+        return "none"
+    return f"{status.st_size} {status.st_mtime_ns}"
 
 
 def nvcc_digest(environ: Mapping[str, str]) -> str:
     """A digest of what NVCC reads besides its command line, or ``"none"`` for the defaults.
 
     The digest names the :data:`NVCC_ENV` variables that ``environ`` sets. It also names the
-    toolkit of NVCC (:func:`_nvcc_toolkit`) when that is not :data:`CUDA_TOOLKIT`, with the
-    contents of its ``version.json``, as the ``"cuda"`` entry of a type key does not give the
-    version of such a toolkit.
+    toolkit of NVCC (:func:`_nvcc_toolkit`) when that is not :data:`CUDA_TOOLKIT`, with a digest
+    of its version (:func:`_toolkit_version`), as the ``"cuda"`` entry of a type key does not give
+    the version of such a toolkit.
     """
     values = {name: environ[name] for name in NVCC_ENV if environ.get(name)}
-    toolkit = _nvcc_toolkit(environ)
-    if toolkit is not None and toolkit != os.path.realpath(CUDA_TOOLKIT):
-        try:
-            version = hashlib.sha256(Path(toolkit, "version.json").read_bytes()).hexdigest()
-        except OSError:
-            version = "none"
-        values["toolkit"] = f"{toolkit} {version}"
+    found = _nvcc_toolkit(environ)
+    if found is not None and found[0] != os.path.realpath(CUDA_TOOLKIT):
+        toolkit, nvcc = found
+        values["toolkit"] = f"{toolkit} {_toolkit_version(toolkit, nvcc)}"
     if not values:
         return "none"
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:16]

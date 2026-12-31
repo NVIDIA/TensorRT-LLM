@@ -463,7 +463,9 @@ DeepGEMM and MiniMax-M3 directories also name a digest of them
 (`<NVCC digest>`). The `fmha_sm100` builds of MiniMax-M3, and the DeepGEMM of
 the TensorRT-LLM library with `TRTLLM_DG_JIT_USE_NVCC=1`, run the NVCC of
 `CUDA_HOME`, or else the one on `PATH`. An NVCC that is not in `/usr/local/cuda`
-also gives such a digest, of its toolkit. The `prefill_bf16x` builds of
+also gives such a digest, of its toolkit and of the `version.json` of the
+toolkit. When the toolkit has no `version.json`, the digest names the NVCC file
+instead. The `prefill_bf16x` builds of
 MiniMax-M3 key their toolchain themselves. TensorRT-LLM also defines
 `TRTLLM_FLASHINFER_INPUTS` in `FLASHINFER_EXTRA_CFLAGS` and
 `FLASHINFER_EXTRA_CUDAFLAGS`, as a digest of the NVCC variables and of the
