@@ -22,7 +22,6 @@ unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
 # Gemma-4 E2B/E4B: no accuracy test in repo yet (TODO)
 # ---- GPT-OSS ----
 test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-20B-gpt_oss/gpt-oss-20b]
-test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-120B-gpt_oss/gpt-oss-120b] TIMEOUT (75)
 # ---- Wan2.2 T2V / I2V ----
 examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
 examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
