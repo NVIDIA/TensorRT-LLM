@@ -28,6 +28,7 @@ from tensorrt_llm._torch.configs.deepseek_v41 import (
     DeepseekV41VisionConfig,
 )
 from tensorrt_llm._torch.configs.deepseekv4 import DeepseekV4Config
+from tensorrt_llm._torch.configs.ergo import ErgoConfig
 from tensorrt_llm._torch.configs.gemma4 import (
     Gemma4AssistantConfig,
     Gemma4UnifiedAudioConfig,
@@ -47,7 +48,7 @@ from tensorrt_llm._torch.configs.inkling2 import (
 )
 from tensorrt_llm._torch.configs.k3_dspark import K3DsparkConfig
 from tensorrt_llm._torch.configs.kimi_k3 import KimiK3Config, KimiK3VisionConfig
-from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config
+from tensorrt_llm._torch.configs.kimi_k31 import KimiK31Config, KimiK31TextConfig
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.configs.laguna import LagunaConfig
 from tensorrt_llm._torch.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
@@ -104,6 +105,7 @@ def _register_custom_configs_with_transformers() -> None:
         "deepseek_v41": DeepseekV41Config,
         "deepseek_v41_text": DeepseekV41TextConfig,
         "deepseek_v41_vision": DeepseekV41VisionConfig,
+        "ergo": ErgoConfig,
         "glm5_next": Glm5NextConfig,
         "glm5_next_text": Glm5NextTextConfig,
         "glm5_next_vision": Glm5NextVisionConfig,
@@ -185,6 +187,7 @@ __all__ = [
     "DeepseekV41TextConfig",
     "DeepseekV41VisionConfig",
     "DeepseekV4Config",
+    "ErgoConfig",
     "Glm5NextConfig",
     "Glm5NextTextConfig",
     "Glm5NextVisionConfig",
@@ -200,6 +203,7 @@ __all__ = [
     "KimiK3Config",
     "KimiK3VisionConfig",
     "KimiK31Config",
+    "KimiK31TextConfig",
     "KimiLinearConfig",
     "LagunaConfig",
     "MiniCPMV4_6Config",

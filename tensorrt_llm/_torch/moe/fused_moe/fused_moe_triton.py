@@ -1082,6 +1082,7 @@ class TritonMXFP4FusedMoEMethod(TritonUnquantizedFusedMoEMethod):
         for local_slot_id, expert_id in enumerate(load_expert_ids):
             # expert_idx is the local slot index of current rank
             expert_idx = local_slot_id
+            w1_bias = w3_bias = w2_bias = None
 
             if weight_loading_mode == MoEWeightLoadingMode.VANILLA:
                 w1_weight = weights[f"{expert_id}.w1.weight"]
@@ -1328,14 +1329,13 @@ class TritonMXFP4FusedMoEMethod(TritonUnquantizedFusedMoEMethod):
 
     def load_quant_scales(self, module: torch.nn.Module, weights: Dict):
         # Step1: Load input scales.
+        max_fc31_input_scale = max_fc2_input_scale = None
         if self.activation_dtype == torch.float8_e4m3fn:
             try:
                 max_fc31_input_scale, max_fc2_input_scale = load_activation_scales_fp8_qdq(
                     module, weights)
             except KeyError:
-                # We will use dynamic quantization
-                max_fc31_input_scale = None
-                max_fc2_input_scale = None
+                pass  # Missing input scales select dynamic quantization.
 
         # Step2: Load weight scales
         device = module.w3_w1_weight.device
@@ -1414,6 +1414,7 @@ class TritonMXFP4FusedMoEMethod(TritonUnquantizedFusedMoEMethod):
               router_logits: torch.Tensor,
               input_ids: Optional[torch.IntTensor] = None) -> torch.Tensor:
         # Fetch all the data needed for the Triton kernel
+        hidden_states_scale = None
         if self.activation_dtype == torch.float8_e4m3fn:
             if module.fc31_input_dequant is None:
                 hidden_states, hidden_states_scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(
@@ -1507,9 +1508,6 @@ class TritonMXFP4FusedMoEMethod(TritonUnquantizedFusedMoEMethod):
                     act_out, module.fc2_input_dequant)
                 act_scale = module.fc2_input_dequant
 
-        # Step 3: Gemm2
-        # Setup quantization context
-        if self.activation_dtype == torch.float8_e4m3fn:
             flex_ctx_2 = FlexCtx(lhs_data=InFlexData(scale=act_scale), )
         else:
             flex_ctx_2 = FlexCtx()

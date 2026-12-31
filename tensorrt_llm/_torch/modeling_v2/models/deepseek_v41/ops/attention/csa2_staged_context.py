@@ -51,13 +51,16 @@ def _backend(heads: int, device):
         from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
         from tensorrt_llm._torch.attention.backends.utils import create_attention
 
+        # The native provider by name: under auto selection a TRTLLM_CSA2_COMPUTE_BACKEND override would
+        # choose the provider, and this operator runs only native FP8 staging.
         with torch.cuda.device(index):
-            attn = _BACKENDS[key] = create_attention(
+            attn = create_attention(
                 "TRTLLM", 0, heads, HEAD_DIM, num_kv_heads=1, is_mla_enable=True, q_lora_rank=1280, kv_lora_rank=448,
                 qk_nope_head_dim=448, qk_rope_head_dim=64, v_head_dim=512, rope_append=False,
-                sparse_params=CSA2Params(), kv_cache_dtype="fp8",
+                sparse_params=CSA2Params(compute_backend="trtllm"), kv_cache_dtype="fp8_ds_mla",
             )  # fmt: skip
         assert attn.native_fp8 and not attn.fused_context, "a native FP8, unfused context backend"
+        _BACKENDS[key] = attn
     return attn
 
 

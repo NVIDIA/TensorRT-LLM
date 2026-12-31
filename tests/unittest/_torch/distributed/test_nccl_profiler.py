@@ -61,12 +61,18 @@ def _events(path: Path) -> list[dict[str, "MetadataValue"]]:
     return result
 
 
+def _nccl_profiling_compiled() -> bool:
+    # pyrefly: ignore [missing-attribute]  # Exported by the native BuildInfo submodule.
+    return BuildInfo.ENABLE_NCCL_PROFILING
+
+
 def _enabled() -> bool:
     """Require compiled NCCL probes and a current selection that includes
     nccl.
     """
-    assert type(BuildInfo.ENABLE_NCCL_PROFILING) is bool
-    return BuildInfo.ENABLE_NCCL_PROFILING and profiler.custom_region_enabled("nccl")
+    compiled = _nccl_profiling_compiled()
+    assert type(compiled) is bool
+    return compiled and profiler.custom_region_enabled("nccl")
 
 
 def _profile(
@@ -269,7 +275,7 @@ def _run_point_to_point(graph: bool, expected: tuple[bool, bool]) -> bool:
     """Validate fresh two-rank send/receive payloads and native metadata."""
     import torch
 
-    assert (BuildInfo.ENABLE_NCCL_PROFILING, profiler.custom_region_enabled("nccl")) == expected
+    assert (_nccl_profiling_compiled(), profiler.custom_region_enabled("nccl")) == expected
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     communicator = torch.classes.trtllm.NcclCommunicatorOp(2, rank)
@@ -340,7 +346,7 @@ def _run_process_group() -> bool:
 @pytest.mark.cpu_only
 def test_nccl_profiling_build_info() -> None:
     """The build feature is a bool even when custom regions are compiled out."""
-    assert type(BuildInfo.ENABLE_NCCL_PROFILING) is bool
+    assert type(_nccl_profiling_compiled()) is bool
 
 
 @pytest.mark.cpu_only
@@ -368,7 +374,7 @@ def test_nccl_enabled_uses_cached_startup_selection(
     # The test expectation must follow the same immutable selection as the probes.
     monkeypatch.setenv("TLLM_PROFILE_CUSTOM_REGIONS", "none" if selected else "nccl")
     assert profiler.custom_region_enabled("nccl") is selected
-    assert _enabled() is (BuildInfo.ENABLE_NCCL_PROFILING and selected)
+    assert _enabled() is (_nccl_profiling_compiled() and selected)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two real CUDA devices")
@@ -398,7 +404,7 @@ def test_nccl_owner_boundaries(
     mpi_pool_executor: MPIPoolExecutor, process_group: bool, graph: bool
 ) -> None:
     """P2P observes actual endpoints; ProcessGroup must not acquire a raw-NCCL label."""
-    expected = (BuildInfo.ENABLE_NCCL_PROFILING, profiler.custom_region_enabled("nccl"))
+    expected = (_nccl_profiling_compiled(), profiler.custom_region_enabled("nccl"))
     futures = [
         mpi_pool_executor.submit(_run_process_group)
         if process_group

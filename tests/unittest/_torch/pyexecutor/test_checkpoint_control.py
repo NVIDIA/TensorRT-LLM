@@ -5,6 +5,7 @@
 
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
 from types import SimpleNamespace
@@ -152,6 +153,7 @@ def test_replay_observer_is_scoped_to_private_validation(native_control) -> None
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 
     class ReplayHooks:
+        _pre_replay_hooks: list[Callable[[object, int, dict, dict], None]]
         register_pre_replay_hook = CUDAGraphRunner.register_pre_replay_hook
         unregister_pre_replay_hook = CUDAGraphRunner.unregister_pre_replay_hook
 
@@ -631,9 +633,12 @@ def test_standard_loaded_tokenizer_has_stable_profile() -> None:
     """Hash tokenizer behavior, not a runtime object's address or repr."""
     from test_common.serve.fakes import make_fake_tokenizer
 
+    from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
+
     first = TorchLlmArgs(model="/tmp/dummy_model", tokenizer=make_fake_tokenizer())
     second = TorchLlmArgs(model="/tmp/dummy_model", tokenizer=make_fake_tokenizer())
     assert _checkpoint_configuration(first) == _checkpoint_configuration(second)
+    assert isinstance(second.tokenizer, TransformersTokenizer)
     second.tokenizer.tokenizer.add_tokens(["new_token"])
     assert _checkpoint_configuration(first) != _checkpoint_configuration(second)
 

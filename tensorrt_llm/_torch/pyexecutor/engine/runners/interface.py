@@ -14,6 +14,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.interface import AttentionBackend
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.steady_graph import SteadyStage
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleStateTensors
@@ -27,13 +28,13 @@ class PreparedInputs:
     ``static_inputs_staged`` is the number of tokens whose input ids and
     positions the preparation already wrote to the CUDA graph's static inputs
     (0: none). ``pre_replay_staged``: it also did the graph's pre-replay hook
-    work for those tokens.
+    work for those tokens. A SteadyStage defers both writes until replay.
     """
 
     kwargs: dict[str, Any]
     runtime_draft_len: int = 0
     static_inputs_staged: int = 0
-    pre_replay_staged: bool = False
+    pre_replay_staged: bool | SteadyStage = False
 
 
 @dataclass(frozen=True)

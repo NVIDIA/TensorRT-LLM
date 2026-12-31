@@ -380,20 +380,21 @@ class _GroupedEncoderModel(MultimodalModelMixin):
         return pixel_values.clone()
 
 
-@pytest.mark.parametrize("empty_record", [False, True])
-def test_grouped_encoder_rejects_raw_payload_without_item_layout(empty_record: bool) -> None:
+@pytest.mark.parametrize("lengths,output_count", [(None, 2), ([], 2), ([2], 1), ([2], 3)])
+def test_grouped_encoder_rejects_invalid_item_layout(lengths: list[int] | None, output_count: int):
     model = _GroupedEncoderModel()
-    data = {"image": {"pixel_values": torch.ones(2, HIDDEN)}}
-    if empty_record:
+    data = {"image": {"pixel_values": torch.ones(output_count, HIDDEN)}}
+    if lengths is not None:
         data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
-            [], output_embedding_lengths=[]
+            [("image", i) for i in range(len(lengths))], output_embedding_lengths=lengths
         )
     params = MultimodalParams(multimodal_data=data)
 
-    with pytest.raises(MultimodalEncoderContractError, match="metadata.*grouped encoding"):
+    match = f"returned {output_count} embeddings" if lengths else "metadata.*grouped encoding"
+    with pytest.raises(MultimodalEncoderContractError, match=match):
         model.encode_multimodal_inputs([params])
 
-    assert model.encoder_calls == []
+    assert model.encoder_calls == ([output_count] if lengths else [])
 
 
 @pytest.mark.parametrize(
@@ -660,7 +661,6 @@ def _attach_cache_metadata(request, item_lengths):
     request.multimodal_runtime = MultimodalRuntimeData(
         0, sum(item_lengths), torch.arange(1, sum(item_lengths) + 1, dtype=torch.int64)
     )
-    request.multimodal_data["mm_processor_kwargs_hash"] = "test"
 
 
 @pytest.mark.parametrize("reversed_order", [False, True])
@@ -856,6 +856,7 @@ def test_request_cache_input_is_built_once_and_shared_with_forward_views():
     class Request:
         def __init__(self):
             self.py_multimodal_params = _make_request(["image", "image"])
+            self.cache_salt = "tenant"
             self.hash_reads = 0
             self.multimodal_positions = [1, 5]
             self.multimodal_lengths = [2, 3]

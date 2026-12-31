@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import importlib.util
 import json
 import os
 import re
@@ -37,6 +39,7 @@ from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import (
     RunEnvironment,
     resolve_environment,
 )
+from agent_flow.workflows.trtllm_modeling_v2.infra.git import CommitPolicy
 from agent_flow.workflows.trtllm_modeling_v2.operators import coverage as catalog_paths
 from agent_flow.workflows.trtllm_modeling_v2.run.validation import test_jobs
 from agent_flow.workflows.trtllm_modeling_v2.run.validation.check_runner import CheckRunner
@@ -408,6 +411,38 @@ def test_a_run_that_writes_no_e2e_test_registers_each_e2e_pytest_test_instead(tm
     (tmp_path / "tests/unittest/_torch").mkdir(parents=True)
     (tmp_path / "tests/unittest/_torch/test_u.py").write_text("def test_u(): pass\n")
     assert listed("unittest/_torch/test_u.py", unit)["tests:test-db"]
+    # QA lists require exact/leaf test selectors for accuracy nodes and never select unit tests.
+    (db / "l0_x.yml").unlink()
+    qa_txt = tmp_path / delivery.QA_LISTS_DIR / "functional" / "llm_function_core.txt"
+    qa_txt.parent.mkdir(parents=True)
+    for bad_qa in (
+        "accuracy/test_m.py",
+        "accuracy/test_m.py::TestM",
+        "accuracy/test_m.py::TestM::test_long",
+    ):
+        qa_txt.write_text(f"{bad_qa} TIMEOUT (90)\n", encoding="utf-8")
+        res = {c.name: c.passed for c in delivery.check_ci_test_registration(tmp_path, nodes)}
+        assert res == {"tests:accuracy-file": True, "tests:test-db": False}, bad_qa
+    qa_txt.write_text(
+        "accuracy/test_m.py::TestM::test_long[tep4] TIMEOUT (90)\n"
+        "unittest/_torch/test_u.py::test_u\n",
+        encoding="utf-8",
+    )
+    assert {c.name: c.passed for c in delivery.check_ci_test_registration(tmp_path, nodes)} == {
+        "tests:accuracy-file": True,
+        "tests:test-db": True,
+    }
+    whole_file = {"core": ("tests/integration/defs/accuracy/test_m.py",)}
+    assert {
+        c.name: c.passed for c in delivery.check_ci_test_registration(tmp_path, whole_file)
+    } == {
+        "tests:accuracy-file": True,
+        "tests:test-db": True,
+    }
+    assert {c.name: c.passed for c in delivery.check_ci_test_registration(tmp_path, unit)} == {
+        "tests:accuracy-file": True,
+        "tests:test-db": False,
+    }
     elsewhere = {"core": ("tests/x/test_a.py::TestA::test_long",)}
     [_, unnamed] = delivery.check_ci_test_registration(tmp_path, elsewhere)
     assert not unnamed.passed and "no test-db list can name it" in unnamed.detail
@@ -559,6 +594,42 @@ def test_delivery_accuracy_reference_handles_omitted_yaml_and_per_unit_keys(tmp_
 
 
 @pytest.mark.skipif(
+    not (_REPO_ROOT / "jenkins/scripts/cbts/cbts/rules/modeling_v2_source.py").is_file()
+    or not (_REPO_ROOT / catalog_paths.MODELING_V2_PACKAGE / "models").is_dir(),
+    reason="not running inside a full TensorRT-LLM checkout with CBTS rules present",
+)
+def test_delivery_routing_helpers_match_cbts_source_rules() -> None:
+    """``delivery._routed_targets`` and ``_family_registered`` stay in step with CBTS."""
+    cbts_path = _REPO_ROOT / "jenkins/scripts/cbts/cbts/rules/modeling_v2_source.py"
+    spec = importlib.util.spec_from_file_location("_cbts_modeling_v2_source", cbts_path)
+    assert spec is not None and spec.loader is not None
+    cbts_source = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cbts_source)
+
+    models_dir = _REPO_ROOT / catalog_paths.MODELING_V2_PACKAGE / "models"
+    models_pkg = f"{catalog_paths.MODELING_V2_PACKAGE.replace('/', '.')}.models"
+    registry = models_dir / "__init__.py"
+    registry_tree = ast.parse(registry.read_text(encoding="utf-8"))
+    cbts_top_level: set[str] = set()
+    for node in registry_tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names, _ = cbts_source.imported_names(node, models_pkg)
+            cbts_top_level.update(names)
+
+    routing_files = sorted(models_dir.glob("*/routing.py"))
+    assert routing_files
+    for routing in routing_files:
+        tree = ast.parse(routing.read_text(encoding="utf-8"))
+        assert delivery._routed_targets(tree) == (cbts_source.routed_targets(tree) or set()), (
+            routing.parent.name
+        )
+        registered, _ = delivery._family_registered(registry, routing.parent.name, _REPO_ROOT)
+        assert registered == (f"{models_pkg}.{routing.parent.name}.routing" in cbts_top_level), (
+            routing.parent.name
+        )
+
+
+@pytest.mark.skipif(
     not (_REPO_ROOT / catalog_paths.MODELING_V2_PACKAGE).is_dir(),
     reason="not running inside a TensorRT-LLM checkout with modeling_v2 present",
 )
@@ -598,10 +669,15 @@ def test_the_real_merged_target_layout_and_collected_tests(
     )
     # This existing entry has only a manually launched multi-node rank body on main;
     # delivery must not treat it as a collected pytest test. All other conventions hold.
-    assert [check.name for check in report.failures] == ["test:comm/mnnvl_allreduce"], (
-        report.render()
-    )
-    assert "missing:" in report.failures[0].detail
+    # The gap is owed when git finds no base and advisory when the branch leaves the
+    # entry alone, so the check holds in a shallow clone and in a full one.
+    gaps = [
+        check
+        for check in report.checks
+        if not check.passed or check.waived == delivery.UNCHANGED_ENTRY_ADVISORY
+    ]
+    assert [check.name for check in gaps] == ["test:comm/mnnvl_allreduce"], report.render()
+    assert "missing:" in gaps[0].detail
 
 
 def test_lifecycle_layout_is_a_choice_and_family_sharing_is_allowed(tmp_path):
@@ -677,7 +753,14 @@ def test_indirect_entries_must_have_contracts_and_collected_tests(tmp_path, loca
             "\n".join(line for line in _ENTRY.splitlines() if not line.startswith(marker)),
             encoding="utf-8",
         )
-    failures = _verify(root).failures
+    report = _verify(root)
+    if defect == "test" and location == "helper":
+        # A target's own entry is reported, not owed, without a test named by it.
+        assert report.passed
+        [check] = [c for c in report.checks if c.name.endswith("/ops/moe/router")]
+        assert check.waived == delivery.TARGET_LOCAL_TEST_ADVISORY and "missing:" in check.detail
+        return
+    failures = report.failures
     assert failures
     assert any(
         "missing:" in check.detail if defect == "test" else f"no {defect.upper()}" in check.detail
@@ -726,7 +809,10 @@ def test_target_initializer_and_optional_weights_dependencies_are_checked(tmp_pa
     )
     test = root / catalog_paths.model_ops_tests_dir(TARGET_REL) / "moe/test_modeling_v2_router.py"
     test.unlink()
-    assert any("router" in check.detail for check in _verify(root).failures)
+    report = _verify(root)
+    assert report.passed
+    [check] = [c for c in report.checks if c.name.endswith("/ops/moe/router")]
+    assert check.waived and "router" in check.detail
 
 
 _SNAPSHOTS = {
@@ -826,15 +912,24 @@ class _Delivery:
     def __init__(self, tmp_path: Path, head: str = "c0ffee1234567890"):
         self.task_data = {"trtllm_repo_path": str(tmp_path)}
         self.workspace = tmp_path / "ws"
-        self._preflight = SimpleNamespace(target_rel="pkg/models/fam/target")
-        self._git = lambda repo, *args: head + "\n"
+        self.preflight = SimpleNamespace(target_rel="pkg/models/fam/target")
+        self.git = lambda repo, *args: head + "\n"
 
 
 def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     tmp_path, monkeypatch
 ):
     report = DeliveryReport(
-        checks=(DeliveryCheck("test:gemm/x", True, str(tmp_path / "tests/test_modeling_v2_x.py")),)
+        checks=(
+            DeliveryCheck("test:gemm/x", True, str(tmp_path / "tests/test_modeling_v2_x.py")),
+            # An entry the branch leaves alone is reported, and its test is not run.
+            DeliveryCheck(
+                "test:gemm/y",
+                True,
+                str(tmp_path / "tests/test_modeling_v2_y.py"),
+                waived=delivery.UNCHANGED_ENTRY_ADVISORY,
+            ),
+        )
     )
     test = "tests/test_modeling_v2_x.py"
     asked = {}
@@ -849,7 +944,7 @@ def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     stage = _Delivery(tmp_path)
     # Not run at HEAD yet: nothing to say before delivery runs it.
     assert delivered_tests(stage, report) is None
-    assert asked["paths"][1] == test
+    assert asked["paths"][1:] == [test]
     jobs = []
 
     def record_at(commit, files, **job):
@@ -861,11 +956,15 @@ def test_delivery_runs_the_delivered_tests_at_head_and_holds_on_their_passing(
     monkeypatch.setattr(test_jobs, "record_at", record_at)
     check = delivered_tests(stage, report, run=True)
     assert check.passed and jobs == [("c0ffee1234567890", [test])]
+    # The scheduler judges the actual checkout after pytest has populated the cache.
+    monkeypatch.setattr(test_jobs, "record_at", lambda *a, **k: (results, 1, 217, "mixed_checkout"))
+    rejected = delivered_tests(stage, report, run=True)
+    assert not rejected.passed and "mixed_checkout" in rejected.detail
     heads = iter(["c0ffee1234567890", "a-new-head"])
-    stage._git = lambda *args: next(heads)
+    stage.git = lambda *args: next(heads)
     changed = delivered_tests(stage, report, run=True)
     assert not changed.passed and "HEAD changed" in changed.detail
-    stage._git = lambda *args: "c0ffee1234567890"
+    stage.git = lambda *args: "c0ffee1234567890"
     # One that fails at HEAD fails the cheap read too.
     results.tests[f"{test}::test_a"] = {"outcome": "failed", "message": "wrong"}
     check = delivered_tests(stage, report)
@@ -892,6 +991,78 @@ def test_delivery_counts_the_targets_test_modules_and_warns_past_twenty(tmp_path
 
 
 _requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
+
+
+@_requires_git
+def test_a_family_entry_the_branch_leaves_alone_is_reported_not_owed(tmp_path):
+    from ._helpers import _ENTRY_TEST
+    from ._helpers import _git as git
+
+    root = _build_repo(tmp_path, modeling="from ..ops.norm.shared import Entry\n")
+    family = (root / TARGET_REL).parent
+    entry = family / "ops/norm/shared.py"
+    entry.parent.mkdir(parents=True)
+    # A family entry already on the base branch, with no test of its own and no CELLS.
+    entry.write_text(_ENTRY.replace("    CELLS =", "    _CELLS ="), encoding="utf-8")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", ".")
+    git(root, "commit", "-qsm", "base")
+    git(root, "checkout", "-qb", "target")
+    policy = CommitPolicy(base_ref="main")
+
+    def owed(report):
+        return sorted(c.name for c in report.failures)
+
+    def waived(report):
+        return {c.name for c in report.checks if c.waived == delivery.UNCHANGED_ENTRY_ADVISORY}
+
+    def verify():
+        return delivery.verify_delivery(
+            repo_root=root,
+            target_rel=TARGET_REL,
+            family="gpt_oss",
+            reference_yaml=f"{delivery.ACCURACY_REFERENCES_DIR}/gsm8k.yaml",
+            model_key="openai/gpt-oss-120b",
+            accuracy_test=delivery.accuracy_test_path(root, "gpt_oss", TARGET_REL),
+            commit_policy=policy,
+        )
+
+    # Unchanged on the branch: reported with its gaps, not owed.
+    report = verify()
+    assert not [c for c in report.failures if "shared" in c.name], report.render()
+    assert waived(report) == {"test:ops/norm/shared", f"entry:{entry.relative_to(root)}"}
+    assert "missing:" in next(c.detail for c in report.checks if c.name == "test:ops/norm/shared")
+    # Another entry's new test in the same category directory leaves this entry alone.
+    start = git(root, "rev-parse", "HEAD")
+    tests_dir = root / catalog_paths.model_ops_tests_dir(str((family / "x").relative_to(root)))
+    sibling = tests_dir.parent / "ops/norm/test_modeling_v2_other.py"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text("def test_other(): ...\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-qsm", "test another entry")
+    assert "test:ops/norm/shared" in waived(verify())
+    # Moving the entry's own test away is a change to it: its gap is owed.
+    own_test = sibling.parent / "test_modeling_v2_shared.py"
+    own_test.write_text(_ENTRY_TEST, encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-qsm", "the entry's test")
+    git(root, "branch", "-qf", "main")
+    git(root, "mv", str(own_test), str(tests_dir.parent / "test_modeling_v2_shared.py"))
+    git(root, "commit", "-qsm", "move the entry's test")
+    assert "test:ops/norm/shared" in owed(verify())
+    git(root, "reset", "-q", "--hard", start)
+    git(root, "branch", "-qf", "main", start)
+    # Changed on the branch, committed or not, its gaps are owed again.
+    entry.write_text(entry.read_text() + "\n# changed\n", encoding="utf-8")
+    assert {"test:ops/norm/shared", f"entry:{entry.relative_to(root)}"} <= set(owed(verify()))
+    git(root, "commit", "-qsam", "change the family entry")
+    assert "test:ops/norm/shared" in owed(verify())
+    # With no base to compare with, nothing is excused.
+    policy = CommitPolicy(base_ref="no-such-base")
+    git(root, "branch", "-q", "-D", "main")
+    for ref in delivery.DEFAULT_BASE_REFS:
+        assert git(root, "branch", "--list", ref) == ""
+    assert "test:ops/norm/shared" in owed(verify())
 
 
 def _git(repo: Path, *args: str, env: dict | None = None) -> str:
@@ -1135,14 +1306,13 @@ def test_new_test_layout_does_not_accept_missing_or_unexercised_tests(
             tmp_path, _LAYOUT_TARGET, [("layout_target", "moe", "probe")]
         )
     )
-    assert len(checks) == 1 and not checks[0].passed, checks
     expected = "missing:" if defect == "rank-body-only" else "never reads the entry's .CELLS"
-    assert expected in checks[0].detail
-    dependency_failures = [
-        check for check in delivery._dependency_checks(tmp_path, _LAYOUT_TARGET) if not check.passed
-    ]
-    assert len(dependency_failures) == 1, dependency_failures
-    assert expected in dependency_failures[0].detail
+    assert len(checks) == 1 and expected in checks[0].detail, checks
+    assert checks[0].passed is not shared and bool(checks[0].waived) is not shared
+    dependency = delivery._dependency_checks(tmp_path, _LAYOUT_TARGET)
+    said = [check for check in dependency if expected in check.detail]
+    assert len(said) == 1 and said[0].passed is not shared, said
+    assert [check for check in dependency if not check.passed] == ([] if not shared else said)
 
 
 @pytest.mark.parametrize(
@@ -1177,7 +1347,7 @@ def test_new_model_op_uses_existing_component_directory(tmp_path: Path, componen
     [check] = delivery.check_model_op_tests(
         tmp_path, _LAYOUT_TARGET, [("layout_target", "comm", "new_collective")]
     )
-    assert not check.passed and check.detail == f"missing: {expected}"
+    assert check.passed and check.waived and check.detail == f"missing: {expected}"
     _write_entry(tmp_path / _LAYOUT_TARGET / "ops/comm/new_collective.py", tmp_path / expected)
     [check] = delivery.check_model_op_tests(
         tmp_path, _LAYOUT_TARGET, [("layout_target", "comm", "new_collective")]
@@ -1214,7 +1384,8 @@ def test_new_moe_entry_uses_contract_directory(tmp_path: Path, owner: str) -> No
         paths = catalog_paths.shared_entry_paths(f"moe/{name}", tmp_path)
         [check] = delivery.check_catalog_tests(tmp_path, [("moe", name)])
     assert paths == (source, expected)
-    assert not check.passed and check.detail == f"missing: {expected}"
+    assert check.detail == f"missing: {expected}"
+    assert check.passed is (owner == "target") and bool(check.waived) is (owner == "target")
 
     _write_entry(tmp_path / source, tmp_path / expected)
     if owner_rel:
@@ -1353,3 +1524,281 @@ def test_small_e2e_registrations_validate_every_selector_component(
         db.write_text(f"- {selector}\n")
         result = registration()
         assert not result.passed and selector in result.detail
+
+
+def test_the_serve_driver_names_the_tree_its_server_imported(tmp_path, monkeypatch, capsys):
+    """A passing serve gate names the tree the server imported.
+
+    The server writes its own log and the gate reads the driver's output. Without the driver
+    repeating the import hooks' lines, the gate named no tree and accept refused it ("it
+    imported no commit it named").
+    """
+    tree = tmp_path / "snapshot"
+    resolve = f"[mv2flow-resolve] module=tensorrt_llm origin={tree}/tensorrt_llm/__init__.py\n"
+    log = tmp_path / "server.log"
+
+    class Server:
+        returncode = 0
+
+        def poll(self):
+            return None
+
+    def start(argv, path, env):
+        path.write_text(f"boot\n{resolve}ready\n", encoding="utf-8")
+        return Server()
+
+    monkeypatch.setattr(serve_driver.runtime, "start_server", start)
+    monkeypatch.setattr(serve_driver.runtime, "free_port", lambda: 8000)
+    monkeypatch.setattr(serve_driver.runtime, "wait_healthy", lambda *a: 2.0)
+    monkeypatch.setattr(serve_driver, "_holders", lambda world: set())
+    monkeypatch.setattr(serve_driver, "stop", lambda *a: {"returncode": 0})
+    monkeypatch.setattr(serve_driver, "ask", lambda *a: {"index": 0, "status": 200, "text": "ok"})
+    serve_driver.run({"model": "/ckpt", "server_log": str(log), "requests": [{"id": "a"}]})
+    out = capsys.readouterr().out
+    assert resolve in out and out.index(resolve) < out.index(serve_driver.SERVER_MARKER)
+    from agent_flow.workflows.trtllm_modeling_v2.run.workspace.snapshots import CheckTree
+
+    pin = CheckTree("1" * 40, tree)
+    assert pin.observe(out) and pin.imported() == ("1" * 40,)
+
+
+def test_default_boot_image_is_scoped_to_multimodal_unit_and_its_variants():
+    from agent_flow.workflows.trtllm_modeling_v2.checks import boot
+
+    task = {
+        "features": ["multimodal", "dflash"],
+        "variants": {"mm_fp8": {"unit": "multimodal", "kv_cache_dtype": "fp8"}},
+    }
+    mm = boot.resolve_boot_spec(task, unit="multimodal", features=["multimodal"])
+    mm_var = boot.resolve_boot_spec(task, unit="mm_fp8", features=["multimodal"])
+    dflash = boot.resolve_boot_spec(task, unit="dflash", features=["multimodal", "dflash"])
+    assert mm.has_images and mm_var.has_images
+    assert not dflash.has_images
+    task["accuracy"] = {
+        "boot": {"dflash": {"prompts": [{"prompt": "caption", "images": ["explicit.png"]}]}}
+    }
+    custom = boot.resolve_boot_spec(task, unit="dflash", features=task["features"])
+    assert [item.images for item in custom.items] == [("explicit.png",)]
+
+
+def test_check_routing_rejects_comments_undecorated_and_unregistered_families(
+    tmp_path: Path,
+) -> None:
+    models = tmp_path / catalog_paths.MODELING_V2_PACKAGE / "models"
+    family = models / "demo"
+    target_rel = f"{catalog_paths.MODELING_V2_PACKAGE}/models/demo/tgt"
+    (family / "tgt").mkdir(parents=True)
+    routing = family / "routing.py"
+    registry = models / "__init__.py"
+
+    # Comment-only reference fails routing:target and missing models/__init__.py fails routing:registry.
+    routing.write_text("# from .tgt.modeling import Model\n", encoding="utf-8")
+    checks = {c.name: c for c in delivery.check_routing(tmp_path, "demo", target_rel)}
+    assert not checks["routing:target"].passed
+    assert not checks["routing:registry"].passed
+
+    # Undecorated routes, non-target returns, and unresolved returns fail routing:target.
+    registry.write_text("from .demo import routing as demo_routing\n", encoding="utf-8")
+    for bad_source in (
+        "def route(*args):\n    from .tgt.modeling import Model\n    return Model\n",
+        '@routes("DemoForCausalLM")\ndef route(*args):\n'
+        "    from .tgt.modeling import Model\n    return None\n",
+        '@routes("DemoForCausalLM")\ndef route(*args):\n'
+        "    from .other.modeling import Model\n    return Model\n",
+        '@routes("DemoForCausalLM")\ndef route(flag):\n'
+        "    from .tgt.modeling import Model\n    if flag: return Model\n    return choose()\n",
+    ):
+        routing.write_text(bad_source, encoding="utf-8")
+        checks = {c.name: c for c in delivery.check_routing(tmp_path, "demo", target_rel)}
+        assert not checks["routing:target"].passed, bad_source
+        assert checks["routing:registry"].passed, bad_source
+
+    # Valid @routes function returning target class still fails when family is unregistered.
+    routing.write_text(
+        '@routes("DemoForCausalLM")\n'
+        "def route(*args):\n"
+        "    from .tgt.modeling import Model\n"
+        "    return Model\n",
+        encoding="utf-8",
+    )
+    for unregistered in (
+        "",
+        "# from .demo import routing",
+        "from .other import routing",
+        "from . import demo",
+        "from .demo import csrc",
+        "if False:\n    from .demo import routing",
+        "def later():\n    from .demo import routing",
+    ):
+        registry.write_text(unregistered, encoding="utf-8")
+        checks = {c.name: c for c in delivery.check_routing(tmp_path, "demo", target_rel)}
+        assert checks["routing:target"].passed, unregistered
+        assert not checks["routing:registry"].passed, unregistered
+
+    # Accepted registration styles pass both checks.
+    for registered in (
+        "from .demo import routing as demo_routing\n",
+        "from .demo.routing import route\n",
+        f"import {catalog_paths.MODELING_V2_PACKAGE.replace('/', '.')}.models.demo.routing\n",
+    ):
+        registry.write_text(registered, encoding="utf-8")
+        checks = {c.name: c for c in delivery.check_routing(tmp_path, "demo", target_rel)}
+        assert checks["routing:target"].passed and checks["routing:registry"].passed, registered
+
+
+def test_test_registration_honors_ignore_options_and_supports_qa_lists(tmp_path: Path) -> None:
+    acc = "modeling_v2/a/b/test_accuracy.py"
+    acc_file = tmp_path / delivery.ACCURACY_TESTS_DIR / acc
+    acc_file.parent.mkdir(parents=True)
+    acc_file.write_text("def test_acc(): pass\n", encoding="utf-8")
+    db = tmp_path / delivery.TEST_DB_DIR
+    db.mkdir(parents=True)
+
+    # --ignore and --ignore-glob exclude the file from matching.
+    for entry in (
+        f"accuracy/modeling_v2/a --ignore=accuracy/{acc}",
+        "accuracy/modeling_v2/a --ignore ./accuracy/modeling_v2/a/b",
+        "accuracy/modeling_v2/a --ignore-glob='**/b'",
+        "accuracy/modeling_v2/a --ignore-glob ./accuracy/**/b/*",
+        "accuracy/modeling_v2/a --ignore=accuracy/modeling_v2/a/b",
+        "accuracy/modeling_v2/a --ignore-glob=accuracy/modeling_v2/a/**/test_*.py",
+    ):
+        (db / "l0_x.yml").write_text(
+            yaml.safe_dump({"version": "0.0.1", "l0_x": [{"tests": [entry]}]}),
+            encoding="utf-8",
+        )
+        checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, acc)}
+        assert checks == {"tests:accuracy-file": True, "tests:test-db": False}, entry
+        ci = {
+            c.name: c.passed
+            for c in delivery.check_ci_test_registration(
+                tmp_path, {"core": (f"{delivery.ACCURACY_TESTS_DIR}/{acc}::test_acc",)}
+            )
+        }
+        assert ci == {"tests:accuracy-file": True, "tests:test-db": False}, entry
+
+    # Unrelated --ignore / --ignore-glob patterns keep the file eligible.
+    for entry in (
+        "accuracy/modeling_v2/a --ignore=accuracy/modeling_v2/a/b/test_acc",
+        "accuracy/modeling_v2/a --ignore-glob=*/other/*",
+    ):
+        (db / "l0_x.yml").write_text(
+            yaml.safe_dump({"version": "0.0.1", "l0_x": [{"tests": [entry]}]}),
+            encoding="utf-8",
+        )
+        checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, acc)}
+        assert checks == {"tests:accuracy-file": True, "tests:test-db": True}, entry
+        ci = {
+            c.name: c.passed
+            for c in delivery.check_ci_test_registration(
+                tmp_path, {"core": (f"{delivery.ACCURACY_TESTS_DIR}/{acc}::test_acc",)}
+            )
+        }
+        assert ci == {"tests:accuracy-file": True, "tests:test-db": True}, entry
+
+    # Accuracy entries are matched as written; a leading ./ is rejected by --test-list.
+    (db / "l0_x.yml").write_text(
+        yaml.safe_dump({"version": "0.0.1", "l0_x": [{"tests": [f"./accuracy/{acc}::test_acc"]}]}),
+        encoding="utf-8",
+    )
+    checks = {c.name: c.passed for c in delivery.check_test_registration(tmp_path, acc)}
+    assert checks == {"tests:accuracy-file": True, "tests:test-db": False}
+
+    for explicit in (f"accuracy/{acc}", "accuracy/modeling_v2/a/b"):
+        entry = f"{explicit} --ignore={explicit}"
+        assert delivery._entry_selector(entry, f"accuracy/{acc}") == explicit
+
+    # QA .txt listing accepts a leaf test selector and rejects ./ spellings.
+    (db / "l0_x.yml").unlink()
+    qa_txt = tmp_path / delivery.QA_LISTS_DIR / "functional" / "llm_function_core.txt"
+    qa_txt.parent.mkdir(parents=True)
+    qa_txt.write_text(f"# sm107\n./accuracy/{acc}::test_acc | 01:00:00\n", encoding="utf-8")
+    checks = {c.name: c for c in delivery.check_test_registration(tmp_path, acc)}
+    assert not checks["tests:test-db"].passed
+
+    qa_txt.write_text(f"# sm107\naccuracy/{acc}::test_acc | 01:00:00\n", encoding="utf-8")
+    checks = {c.name: c for c in delivery.check_test_registration(tmp_path, acc)}
+    assert checks["tests:test-db"].passed
+    assert "qa/functional/llm_function_core.txt" in checks["tests:test-db"].detail
+
+    # QA .yml listing (both tests:[{case:...}] and block formats) accepts leaf selectors and
+    # rejects whole-file entries that --test-list cannot match.
+    qa_txt.unlink()
+    qa_yml = tmp_path / delivery.QA_LISTS_DIR / "functional" / "llm_function_multinode.yml"
+    qa_yml.write_text(
+        yaml.safe_dump({"tests": [{"case": f"accuracy/{acc}::test_acc"}]}),
+        encoding="utf-8",
+    )
+    checks = {c.name: c for c in delivery.check_test_registration(tmp_path, acc)}
+    assert checks["tests:test-db"].passed
+    assert "qa/functional/llm_function_multinode.yml" in checks["tests:test-db"].detail
+
+    qa_yml.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "llm_perf_multinode": [
+                    {"condition": {"clusters": ["GB300"]}, "tests": [f"accuracy/{acc} | 02:00:00"]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    checks = {c.name: c for c in delivery.check_test_registration(tmp_path, acc)}
+    assert not checks["tests:test-db"].passed
+    assert f"accuracy/{acc}" in checks["tests:test-db"].detail
+
+    qa_yml.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "llm_perf_multinode": [
+                    {
+                        "condition": {"clusters": ["GB300"]},
+                        "tests": [f"accuracy/{acc}::test_acc | 02:00:00"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    checks = {c.name: c for c in delivery.check_test_registration(tmp_path, acc)}
+    assert checks["tests:test-db"].passed
+
+    # QA list selectors on generated test_e2e.py require exact test selectors (even <=2 cases)
+    # and still validate manifest case IDs.
+    e2e_rel = "modeling_v2/a/b/test_e2e.py"
+    e2e_file = tmp_path / delivery.ACCURACY_TESTS_DIR / e2e_rel
+    e2e_file.write_text("class TestB:\n    def test_e2e(self, case): pass\n", encoding="utf-8")
+    (e2e_file.parent / "e2e_cases.yaml").write_text(
+        "cases: [{id: c0}, {id: c1}]\n", encoding="utf-8"
+    )
+    qa_yml.unlink()
+    qa_txt.write_text(f"accuracy/{e2e_rel} TIMEOUT (60)\n", encoding="utf-8")
+    whole_qa = {c.name: c for c in delivery.check_test_registration(tmp_path, e2e_rel)}
+    assert not whole_qa["tests:test-db"].passed
+    assert f"accuracy/{e2e_rel}" in whole_qa["tests:test-db"].detail
+    qa_txt.unlink()
+
+    qa_yml.write_text(
+        yaml.safe_dump({"tests": [{"case": f"accuracy/{e2e_rel}::TestB::test_e2e[bad]"}]}),
+        encoding="utf-8",
+    )
+    bad = {c.name: c for c in delivery.check_test_registration(tmp_path, e2e_rel)}
+    assert (
+        not bad["tests:test-db"].passed and "unknown case id 'bad'" in bad["tests:test-db"].detail
+    )
+    qa_yml.write_text(
+        yaml.safe_dump({"tests": [{"case": f"accuracy/{e2e_rel}::TestB::test_e2e[c0]"}]}),
+        encoding="utf-8",
+    )
+    ok = {c.name: c for c in delivery.check_test_registration(tmp_path, e2e_rel)}
+    assert ok["tests:test-db"].passed
+
+    (e2e_file.parent / "e2e_cases.yaml").write_text("cases: [{id: c0}, {id: c1}, {id: c2}]\n")
+    for selector in (f"accuracy/{e2e_rel}", f"accuracy/{e2e_rel}::Other::test_e2e[c0]"):
+        qa_yml.write_text(yaml.safe_dump({"tests": [{"case": selector}]}))
+        result = {c.name: c for c in delivery.check_test_registration(tmp_path, e2e_rel)}[
+            "tests:test-db"
+        ]
+        assert not result.passed and selector in result.detail, selector

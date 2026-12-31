@@ -19,7 +19,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     is_context_only_kv_cache,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager, get_num_extra_kv_tokens
+from tensorrt_llm._torch.speculative import get_draft_request_manager, get_num_extra_kv_tokens
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len, resolve_draft_len
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
@@ -113,11 +113,16 @@ class DummyRequestFactory:
         chunk_alignment: int | None = None,
         chunk_aligned: bool = False,
         num_context_requests: int | None = None,
+        draft_len: int | None = None,
     ) -> ScheduledRequests | None:
         """Creates a generic dummy ScheduledRequests object for warmup.
 
         ``num_context_requests``, when set, splits the context tokens evenly
         over that many requests instead of following ``least_requests``.
+
+        ``draft_len``, when set, is the draft length the generation requests
+        carry instead of the static one; ``num_tokens`` still counts each of
+        them at the static width.
 
         ``chunk_alignment``, when set, rewrites the context lengths onto one
         side of it, so a kernel specializing on chunk alignment can be primed
@@ -133,7 +138,7 @@ class DummyRequestFactory:
             # state (KDA draft-verify buffers, FP4 MLA V scales), so
             # generation shapes cannot run there.
             return None
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
 
@@ -300,7 +305,7 @@ class DummyRequestFactory:
             result,
             max_draft_len=self._config.max_draft_len,
             static_draft_len=static_draft_len,
-            draft_len=static_draft_len,
+            draft_len=static_draft_len if draft_len is None else draft_len,
         )
         return result
 
@@ -333,7 +338,7 @@ class DummyRequestFactory:
             kv_cache_manager, "context_swa_layer_limit", None
         ) is not None or is_context_only_kv_cache(kv_cache_manager):
             return None
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
 
@@ -492,7 +497,7 @@ class DummyRequestFactory:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
 
@@ -602,7 +607,7 @@ class DummyRequestFactory:
         )
         if kv_cache_manager is None:
             return
-        draft_kv_cache_manager = get_draft_kv_cache_manager(
+        draft_kv_cache_manager = get_draft_request_manager(
             self._config.spec_config, resource_manager
         )
         spec_resource_manager = resource_manager.get_resource_manager(

@@ -23,24 +23,30 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import product
 from types import SimpleNamespace
-from typing import Callable, NamedTuple, Optional, cast
+from typing import Callable, Literal, NamedTuple, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers.configuration_utils import PretrainedConfig
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     ACTIVATION_PAYLOAD,
     MoEActivation,
+    Relu2Activation,
     SimpleActivation,
     SiTuActivation,
     SwigluActivation,
     SwigluBiasActivation,
+    _reduce_to_uniform_scalar,
     activation_constant_names,
 )
+from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslFusedFc12Mxfp8Impl
+from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassMxfp8Impl
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
@@ -51,14 +57,19 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEDep, collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.impl_identity import MOE_IMPL_REGISTRY, MoEImplId
+from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
     is_megamoe_cute_dsl_runtime_available,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import IMPL_PRIORITY, backend_family_of
+from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    MXFP8CuteDslFusedMoEMethod,
+    MXFP8CutlassFusedMoEMethod,
+)
 from tensorrt_llm._torch.utils import ActivationType, is_gated_activation
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 G_LOGGER = logging.getLogger(__name__)
 
@@ -187,7 +198,7 @@ def get_test_impl_id(family: MoeTestFamily, quant_algo: QuantAlgo | None) -> str
 # ============================================================================
 @dataclass
 class MoeModelConfig:
-    """MoE model configuration: (num_experts, top_k, hidden_size, intermediate_size)."""
+    """MoE model dimensions and optional configuration for module tests."""
 
     num_experts: int
     top_k: int
@@ -195,6 +206,7 @@ class MoeModelConfig:
     intermediate_size: int
     n_group: Optional[int] = None
     topk_group: Optional[int] = None
+    moe_max_num_tokens: Optional[int] = None
 
     def __str__(self) -> str:
         return f"e{self.num_experts}_k{self.top_k}_h{self.hidden_size}_i{self.intermediate_size}"
@@ -561,28 +573,17 @@ def should_skip_cutedsl(
                 "interleave)."
             )
 
-    # NVFP4 with Llama4Renormalize routing has significant accuracy issues.
-    # CuteDSL quantizes the FC1 output to NVFP4 from the fp32 accumulator, while
-    # the reference GatedMLP rounds the GEMM output and the SwiGLU result to bf16
-    # first, so the two produce different FP4 intermediate values.
-    # Llama4's sigmoid routing amplifies these differences: standard Renormalize
-    # uses softmax (weights sum to 1, per-expert errors averaged), while Llama4
-    # uses sigmoid (weights independent in (0,1), per-expert errors summed
-    # without normalization). This amplifies FP4 value differences by ~top_k/2.
-    # Mismatch correlates with hidden_size (FC1 K dimension): h=512 passes,
-    # h=2048 fails 8-17%, h=7168 fails 24-35%. Observed: e60(9.4%),
-    # e64(16.5%), e256(34.6%), e384(30.9%) at threshold 3%.
-    if routing_method_cls is not None:
+    # Synthetic multi-expert Llama4 tests sum independently sigmoid-weighted
+    # outputs. This can amplify NVFP4 rounding differences between CuteDSL
+    # and the BF16-rounded reference. Llama4 selects one expert per token.
+    if quant_algo == QuantAlgo.NVFP4 and model_config.top_k > 1 and routing_method_cls is not None:
         from tensorrt_llm._torch.moe.fused_moe import Llama4RenormalizeMoeRoutingMethod
 
-        if (
-            quant_algo == QuantAlgo.NVFP4
-            and routing_method_cls == Llama4RenormalizeMoeRoutingMethod
-        ):
+        if routing_method_cls == Llama4RenormalizeMoeRoutingMethod:
             return (
-                f"[Design Limitation] {backend_name} NVFP4 with Llama4Renormalize "
-                "routing: FP4 intermediate errors amplified by non-normalized "
-                "sigmoid routing weights (mismatch up to 34.6%)."
+                f"{backend_name} NVFP4 with synthetic Llama4Renormalize routing "
+                f"(top_k={model_config.top_k}) can exceed the reference tolerance "
+                "when summing sigmoid-weighted expert outputs."
             )
 
     # TP per-shard alignment: NVFP4 and NVFP4_PLUS require 128-aligned per-shard
@@ -1050,13 +1051,14 @@ def build_test_activation(
     activation_type: ActivationType,
     swiglu_alpha: Optional[torch.Tensor] = None,
     swiglu_beta: Optional[torch.Tensor] = None,
-    swiglu_limit: Optional[torch.Tensor] = None,
-) -> "SimpleActivation | SwigluActivation | SwigluBiasActivation | SiTuActivation":
+    swiglu_limit: float | torch.Tensor | None = None,
+) -> MoEActivation:
     """Package the flat parameters these tests parametrize over as one activation.
 
     The tests still sweep alpha / beta / limit independently because that is
     what ``quantize_util.get_swiglu_tensors`` produces for the reference
-    implementation. Presence of alpha or beta means the gpt-oss package, which
+    implementation. For ReLU2, the limit holds the layer-wide tanh scale.
+    Presence of alpha or beta means the gpt-oss package, which
     is the same rule the C++ op applied when it upgraded a bare ``Swiglu`` with
     constants to ``SwigluBias``.
 
@@ -1069,6 +1071,9 @@ def build_test_activation(
     kind = ActivationType(activation_type)
     if kind is ActivationType.SiTu:
         return SiTuActivation(gate_softcap=swiglu_alpha, linear_softcap=swiglu_beta)
+    if kind is ActivationType.Relu2 and swiglu_limit is not None:
+        scale = _reduce_to_uniform_scalar(swiglu_limit, name="clamp", owner="ReLU2")
+        return Relu2Activation(tanh_clamp=scale)
     if swiglu_alpha is not None or swiglu_beta is not None:
         return SwigluBiasActivation(
             gate_sigmoid_scale=swiglu_alpha,
@@ -1716,6 +1721,25 @@ def iter_base_test_configs(
 # ============================================================================
 
 
+def make_nvfp4_alpha_module(num_experts: int) -> torch.nn.Module:
+    """Build a CPU module with input scales and alpha buffers for each expert."""
+    module = torch.nn.Module()
+    module.fc31_input_scale = torch.nn.Parameter(torch.tensor(1.0 / 6.0), requires_grad=False)
+    module.fc2_input_scale = torch.nn.Parameter(torch.tensor(1.0 / 3.0), requires_grad=False)
+    module.fc31_alpha = torch.nn.Parameter(torch.zeros(num_experts), requires_grad=False)
+    module.fc2_alpha = torch.nn.Parameter(torch.zeros(num_experts), requires_grad=False)
+    return module
+
+
+def nvfp4_expert_scales(w1: float, w3: float, w2: float) -> dict[str, torch.Tensor]:
+    """Return the three scalar weight scales for one expert."""
+    return {
+        "w1": torch.tensor(w1),
+        "w3": torch.tensor(w3),
+        "w2": torch.tensor(w2),
+    }
+
+
 def _refit_extension(model: torch.nn.Module):
     """A ``WorkerExtension`` that serves ``model`` in place of a running engine.
 
@@ -1778,3 +1802,169 @@ def count_separate_staging(patch: pytest.MonkeyPatch, staged: list) -> None:
                 name,
                 lambda *a, _op=staging_op, _name=name, **k: staged.append(_name) or _op(*a, **k),
             )
+
+
+class MXFP8RefitTestUtils:
+    """Build MXFP8 experts and compare their weights and scales byte for byte."""
+
+    NUM_EXPERTS = 4
+    TOP_K = 2
+    # create_weights asserts hidden_size and intermediate_size_per_partition are
+    # multiples of BLOCK_SIZE * BLOCK_SCALES_VEC_SIZE (= 128) for the int32 SF packing;
+    # the CuTe DSL fused FC12 method additionally needs hidden_size % 512 == 0.
+    HIDDEN_SIZE = 512
+    INTERMEDIATE_SIZE = 128
+    BLOCK_SIZE = 32
+
+    Backend = Literal["CUTLASS", "CUTEDSL"]
+    BACKENDS: list[Backend] = ["CUTLASS", "CUTEDSL"]
+    Weights = dict[str, torch.Tensor]
+    Snapshot = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+    @staticmethod
+    def requires_mxfp8_moe() -> pytest.MarkDecorator:
+        """Check the device only when a test requests this mark."""
+        from utils.util import getSMVersion
+
+        return pytest.mark.skipif(
+            not torch.cuda.is_available()
+            or getSMVersion() < 100
+            or not hasattr(torch.ops.trtllm, "block_scale_interleave"),
+            reason="MXFP8 MoE scale staging requires Blackwell + block_scale_interleave",
+        )
+
+    @classmethod
+    def _skip_if_backend_unavailable(cls, backend: Backend) -> None:
+        if backend == "CUTLASS":
+            reason = get_quick_skip_reason(
+                TrtllmCutlassMxfp8Impl.descriptor.impl_id,
+                QuantAlgo.MXFP8,
+                torch.bfloat16,
+                MoeModelConfig(
+                    num_experts=cls.NUM_EXPERTS,
+                    top_k=cls.TOP_K,
+                    hidden_size=cls.HIDDEN_SIZE,
+                    intermediate_size=cls.INTERMEDIATE_SIZE,
+                ),
+            )
+            if reason is not None:
+                pytest.skip(reason)
+        if backend == "CUTEDSL" and (reason := mxfp8_fused_fc12_skip_reason()) is not None:
+            pytest.skip(reason)
+
+    @classmethod
+    def make_module(
+        cls,
+        backend: Backend = "CUTLASS",
+        weight_loading_mode: MoEWeightLoadingMode = MoEWeightLoadingMode.VANILLA,
+    ) -> torch.nn.Module:
+        """Build an MXFP8 MoE for the given backend and checkpoint loading mode."""
+        cls._skip_if_backend_unavailable(backend)
+        pretrained_config = PretrainedConfig()
+        pretrained_config.num_experts = cls.NUM_EXPERTS
+        pretrained_config.hidden_size = cls.HIDDEN_SIZE
+        pretrained_config.moe_intermediate_size = cls.INTERMEDIATE_SIZE
+        pretrained_config.intermediate_size = cls.INTERMEDIATE_SIZE
+        pretrained_config.torch_dtype = torch.bfloat16
+        model_config = ModelConfig(
+            pretrained_config=pretrained_config,
+            moe_backend=backend,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.MXFP8, group_size=cls.BLOCK_SIZE),
+        )
+        if backend == "CUTEDSL" and model_config.moe_disable_finalize_fusion:
+            pytest.skip("CuTe DSL MXFP8 requires fused finalize")
+        module = create_moe(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=cls.TOP_K),
+            reduce_results=True,
+            model_config=model_config,
+            weight_loading_mode=weight_loading_mode,
+            allow_backend_degradation=False,
+        )
+        expected = (
+            MXFP8CuteDslFusedMoEMethod if backend == "CUTEDSL" else MXFP8CutlassFusedMoEMethod
+        )
+        actual = type(cls.backend_of(module).quant_method)
+        assert actual is expected, f"Expected {expected.__name__}, got {actual.__name__}"
+        module.cuda()
+        return module
+
+    @staticmethod
+    def backend_of(module: torch.nn.Module) -> torch.nn.Module:
+        """Return the implementation owned by a module or the module itself."""
+        return getattr(module, "backend", module)
+
+    @staticmethod
+    def bits(t: torch.Tensor) -> torch.Tensor:
+        """Bit pattern of a tensor, as uint8.
+
+        The comparisons here are exact-reload checks, so they must be bitwise.
+        ``torch.equal`` is the wrong tool for the e4m3 weights: 0x7F/0xFF are NaN
+        in float8_e4m3fn and NaN != NaN, so identical buffers would compare unequal
+        purely because of the payload bytes.
+        """
+        return t.view(torch.uint8) if t.dtype.itemsize == 1 else t.contiguous().view(torch.uint8)
+
+    @classmethod
+    def _snapshot(cls, module: torch.nn.Module) -> Snapshot:
+        b = cls.backend_of(module)
+        return (
+            cls.bits(b.w3_w1_weight.data).clone(),
+            cls.bits(b.w2_weight.data).clone(),
+            cls.bits(b.w3_w1_weight_scale.data).clone(),
+            cls.bits(b.w2_weight_scale.data).clone(),
+        )
+
+    @classmethod
+    def fresh_load(cls, module: torch.nn.Module, weights: Weights) -> Snapshot:
+        """Load all weights into a fresh module and capture the weight and scale bytes."""
+        module.load_weights([dict(weights)])
+        module.post_load_weights()
+        torch.cuda.synchronize()
+        return cls._snapshot(module)
+
+    @classmethod
+    def assert_matches(cls, module: torch.nn.Module, expected: Snapshot, label: str) -> None:
+        """Compare the refitted module to a fresh load, identifying the step by label."""
+        got = cls._snapshot(module)
+        names = ("w3_w1_weight", "w2_weight", "w3_w1_weight_scale", "w2_weight_scale")
+        for name, g, e in zip(names, got, expected):
+            assert torch.equal(g, e), (
+                f"{label}: {name} after bucketed refit differs from single-shot load "
+                f"(swizzle applied a wrong number of times)"
+            )
+
+    @classmethod
+    def expert_weights(cls, generator: torch.Generator) -> Weights:
+        """Generate VANILLA-layout MXFP8 weights and UE8M0 scales with the given CUDA generator.
+
+        w1/w3 are [I, H] (column-parallel), w2 is [H, I] (row-parallel); each scale
+        covers one 1x32 block along K, so it drops the last dim by BLOCK_SIZE.
+        """
+        weights: dict[str, torch.Tensor] = {}
+        for e in range(cls.NUM_EXPERTS):
+            for leaf, shape in (
+                ("w1", (cls.INTERMEDIATE_SIZE, cls.HIDDEN_SIZE)),
+                ("w3", (cls.INTERMEDIATE_SIZE, cls.HIDDEN_SIZE)),
+                ("w2", (cls.HIDDEN_SIZE, cls.INTERMEDIATE_SIZE)),
+            ):
+                w = torch.randint(
+                    0, 240, shape, generator=generator, device="cuda", dtype=torch.uint8
+                ).view(torch.float8_e4m3fn)
+                # UE8M0 exponents; keep them in a sane range so the values are
+                # representative rather than denormal/inf.
+                sf = torch.randint(
+                    110,
+                    140,
+                    (shape[0], shape[1] // cls.BLOCK_SIZE),
+                    generator=generator,
+                    device="cuda",
+                    dtype=torch.uint8,
+                )
+                weights[f"{e}.{leaf}.weight"] = w
+                weights[f"{e}.{leaf}.weight_scale_inv"] = sf
+        return weights
+
+    @staticmethod
+    def split(weights: Weights, leaves: set[str]) -> Weights:
+        """Select the projections in ``leaves`` from per-expert checkpoint weights."""
+        return {k: v for k, v in weights.items() if k.split(".")[1] in leaves}

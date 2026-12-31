@@ -702,7 +702,7 @@ class HcFirstRescaleKernel:
             tmem.free(tmem_ptr)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _combine_act_kernel(
     part_ptr,
     low_ptr,

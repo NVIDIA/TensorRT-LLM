@@ -6,7 +6,7 @@ import gc
 import os
 import pickletools  # nosec B403
 import sys
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
@@ -15,6 +15,9 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import BaseMoeLoadBalan
 from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm.executor.ray.utils import control_action_decorator
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 _REBUILD_CUDA_TENSOR_TOKEN = object()
 _TENSOR_CLASS_TOKEN = object()
@@ -351,6 +354,9 @@ class WorkerExtension:
         >>> llm._collective_rpc("update_weights", args=(ipc_handles,))
     """
 
+    engine: "PyExecutor"
+    device_id: int
+
     @staticmethod
     def _refit_modules(model: torch.nn.Module):
         """Yield each module once, skipping torch.compile wrappers.
@@ -507,6 +513,7 @@ class WorkerExtension:
                 torch.cuda.ipc_collect()
                 torch.cuda.empty_cache()
                 self.finish_weight_update()
+                self.engine.sampler.fail_nonfinite_logits = True
 
         except Exception as e:
             self.engine.model_engine.model_loader.abort_update_weights()

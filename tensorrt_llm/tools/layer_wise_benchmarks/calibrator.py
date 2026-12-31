@@ -472,7 +472,6 @@ class Calibrator:
     def start(self):
         """Start calibration. Call before the profiling loop."""
         assert not self._started
-        self._started = True
 
         if self.mode != Mode.NONE:
             logger.info(f"Layer-wise benchmarks: Calibrator started in {self.mode.name} mode")
@@ -505,6 +504,8 @@ class Calibrator:
             )
             # post_step() runs outside CUDA Graphs, so we can use Python list for iterations
             self._collected_iterations = []
+
+        self._started = True
 
     def pre_step(self, iteration: int):
         """Prepare for an iteration. Call before model.forward().
@@ -582,13 +583,19 @@ class Calibrator:
     def stop(self):
         """Stop calibration and save data. Call after the profiling loop."""
         assert self._started
+        try:
+            if self.mode == Mode.COLLECT:
+                self._save_collected_data()
 
-        if self.mode == Mode.COLLECT:
-            self._save_collected_data()
+            if self.mode == Mode.REPLAY and self._replay_verify_metadata:
+                self._verify_replay_metadata()
+        finally:
+            self._started = False
 
-        if self.mode == Mode.REPLAY and self._replay_verify_metadata:
-            self._verify_replay_metadata()
-
+    def abort(self):
+        """Stop calibration without running collectives or saving data."""
+        if not self._started:
+            return
         self._started = False
 
     def _save_collected_data(self):

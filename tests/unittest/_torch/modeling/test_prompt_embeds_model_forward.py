@@ -7,30 +7,83 @@ A prompt-embedding row goes through the engine's overlay
 batch must be unaffected.
 """
 
-from copy import deepcopy
 from types import SimpleNamespace
 from typing import Optional
 
-import test_modeling_gemma4 as gemma4_tests
 import torch
+from _gemma_test_utils import build_gemma4_kv_cache_manager
+from transformers import Gemma4ForCausalLM as HFGemma4
+from transformers import Gemma4TextConfig
 
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.checkpoints.hf.gemma4_weight_mapper import Gemma4HfWeightMapper
+from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+from tensorrt_llm.models.modeling_utils import QuantConfig
+
+_GEMMA4_PLE_CONFIG = {
+    "model_type": "gemma4_text",
+    "vocab_size": 1024,
+    "hidden_size": 256,
+    "intermediate_size": 512,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 64,
+    "global_head_dim": 64,
+    "num_global_key_value_heads": 2,
+    "hidden_activation": "gelu_pytorch_tanh",
+    "max_position_embeddings": 1024,
+    "rms_norm_eps": 1e-6,
+    "sliding_window": 128,
+    "attention_k_eq_v": False,
+    "enable_moe_block": False,
+    "num_kv_shared_layers": 0,
+    "hidden_size_per_layer_input": 32,
+    "vocab_size_per_layer_input": 1024,
+    "use_double_wide_mlp": False,
+    "final_logit_softcapping": None,
+    "use_bidirectional_attention": None,
+    "rope_parameters": {
+        "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        "full_attention": {"rope_type": "default", "rope_theta": 10000.0},
+    },
+    "torch_dtype": "bfloat16",
+    "tie_word_embeddings": True,
+    "attention_bias": False,
+    "attention_dropout": 0.0,
+}
+
+
+def _make_ple_model() -> tuple[Gemma4ForCausalLM, Gemma4TextConfig]:
+    config = Gemma4TextConfig(**_GEMMA4_PLE_CONFIG)
+    dtype = config.torch_dtype
+    device = torch.device("cuda")
+    hf_model = HFGemma4(config).to(dtype).to(device).eval()
+    model_config = ModelConfig(
+        pretrained_config=config,
+        attn_backend="FLASHINFER",
+        quant_config=QuantConfig(),
+    )
+    trt_model = Gemma4ForCausalLM(model_config).to(dtype).to(device)
+    wm = Gemma4HfWeightMapper()
+    wm.init_model_and_config(trt_model, model_config)
+    trt_model.load_weights(hf_model.state_dict(), wm)
+    return trt_model, config
 
 
 def _gemma4_context_logits(
     model: torch.nn.Module,
-    config: object,
+    config: Gemma4TextConfig,
     input_ids: torch.Tensor,
     seq_lens: list[int],
     embed_rows: Optional[torch.Tensor] = None,
     ple_input_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run one context pass; overlay ``embed_rows`` as the engine does."""
-    kv_cache_manager = gemma4_tests._build_gemma4_kv_cache_manager(
-        config, num_blocks=2, batch_size=len(seq_lens)
-    )
+    kv_cache_manager = build_gemma4_kv_cache_manager(config, num_blocks=2, batch_size=len(seq_lens))
     try:
         request_ids = list(range(1, len(seq_lens) + 1))
         kv_cache_manager.add_dummy_requests(request_ids, seq_lens)
@@ -82,9 +135,7 @@ def _forward_inputs(
 @torch.no_grad()
 def test_gemma4_ple_mixed_batch() -> None:
     torch.random.manual_seed(0)
-    _, model, config = gemma4_tests.TestGemma4HFComparison()._make_hf_and_trt_models(
-        deepcopy(gemma4_tests.GEMMA4_PLE_CONFIG)
-    )
+    model, config = _make_ple_model()
     assert model.model.hidden_size_per_layer_input
     plain = torch.tensor([100, 200, 300, 400, 500, 600], dtype=torch.int32)
     embedded = torch.tensor([110, 210, 310, 410, 510, 610, 710], dtype=torch.int32)

@@ -95,6 +95,7 @@ def test_runner_teardown_finishes_upload_before_pinned_buffer_reuse() -> None:
 
     runner.release_graphs()
     assert uploaded.query()
+    assert not runner._host_uploader._rings
     del runner
     replacement = torch.empty(expected.shape, dtype=expected.dtype, pin_memory=True)
     replacement.fill_(-1)
@@ -150,6 +151,7 @@ def _prepare(metadata: TrtllmAttentionMetadata, step: int, num_seqs: int) -> Non
     metadata.prepare()
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_trtllm_metadata_uploads_match_plain_copies():
     """Metadata prepared through a HostUploader while the host runs ahead of a busy

@@ -19,7 +19,9 @@ def _wrapper(
     monkeypatch: pytest.MonkeyPatch, v41: bool, use_bf16_linear: bool = True
 ) -> tuple[nn.Module, dict[str, torch.Tensor]]:
     module = modeling_dspark_v41 if v41 else modeling_dspark
-    cls = module.DSv41DSparkForCausalLM if v41 else module.DSv4DSparkForCausalLM
+    cls = (
+        modeling_dspark_v41.DSv41DSparkForCausalLM if v41 else modeling_dspark.DSv4DSparkForCausalLM
+    )
     wrapper = object.__new__(cls)
     nn.Module.__init__(wrapper)
     stage = nn.Module()

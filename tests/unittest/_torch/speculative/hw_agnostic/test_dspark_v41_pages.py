@@ -167,7 +167,7 @@ def test_private_page_tables_follow_request_lifetime_and_batch_order(monkeypatch
     worker._draft_managed_block_tables = torch.full((3, 8), BAD_PAGE_INDEX, dtype=torch.int32)
     worker._host_slots = torch.empty(3, dtype=torch.long)
     worker._host_capacities = torch.empty(3, dtype=torch.long)
-    worker._page_indices = lambda cache, _: tables[id(cache)]
+    worker._page_indices = lambda cache, *_: tables[id(cache)]
     worker._slot_upload = device_copy.DeviceCopyBuffer(
         worker._batch_to_slot, site=DSparkCopySite.REQUEST_SLOTS
     )
@@ -447,3 +447,82 @@ def test_context_seed_preserves_draft_pages_for_their_reuse_policy(
     assert [written[7, token] for token in range(first, 180)] == list(range(first, 180))
     assert [written[31, token] for token in range(128)] == list(range(256, 384))
     assert {page for page, _ in written} == {7, 31}
+
+
+def test_prepare_page_tables_uses_deferred_logical_history_on_slot_reentry(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    indices = [7, 8]
+    cache = SimpleNamespace(
+        history_length=21,
+        page_storage_version=1,
+        num_blocks=2,
+        is_active=True,
+        get_base_page_indices=lambda pool: indices,
+    )
+    manager = object.__new__(CSA2CacheManager)
+    manager.kv_cache_map = {42: cache}
+    manager._deferred_hist_len = {42: 80}
+    manager.tokens_per_block = 128
+    manager.max_blocks_per_seq = 8
+    manager.layer_offsets = {8: 11}
+    manager.layer_to_pool_mapping_dict = {11: 3}
+    manager.get_layer_page_index_scale = lambda _: 1
+    manager._get_cache_view_page_stride = lambda scale, factor: 1
+    manager.draft_page_table_prepared = lambda _: False
+    manager.overwrite_draft_page_table = Mock(side_effect=lambda _: nullcontext())
+
+    storage = torch.full((6, 8), BAD_PAGE_INDEX, dtype=torch.int32)
+    worker = DSv41DSparkWorker(SimpleNamespace(max_draft_len=5), Mapping())
+    worker._draft_kv_manager = manager
+    worker._draft_layer_ids = (8,)
+    worker._draft_reuse_policy = ReusePolicy.PRIVATE
+    worker._graph_dummy_id_floor = 1 << 60
+    worker._req_to_slot = {42: 0}
+    worker._managed_residency = {42: cache}
+    worker._scratch_slot = 2
+    worker._win = 128
+    worker._ctx_len = torch.tensor([80, 0, 0])
+    worker._valid_len = torch.tensor([80, 0, 0])
+    worker._position_initialized = torch.ones(3, dtype=torch.bool)
+    worker._draft_capacities = torch.zeros(3, dtype=torch.long)
+    worker._batch_to_slot = torch.full((3,), 2, dtype=torch.long)
+    worker._draft_table_storage = storage
+    worker._draft_slot_block_tables = storage[:3]
+    worker._draft_fallback_block_tables = storage[3:]
+    worker._draft_block_tables = worker._draft_fallback_block_tables
+    worker._draft_managed_block_tables = torch.full((3, 8), BAD_PAGE_INDEX, dtype=torch.int32)
+    worker._host_slots = torch.empty(3, dtype=torch.long)
+    worker._host_capacities = torch.empty(3, dtype=torch.long)
+    worker._slot_upload = device_copy.DeviceCopyBuffer(
+        worker._batch_to_slot, site=DSparkCopySite.REQUEST_SLOTS
+    )
+    worker._capacity_upload = device_copy.DeviceCopyBuffer(
+        worker._draft_capacities, site=DSparkCopySite.ROW_TOKEN_CAPACITIES
+    )
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(query=lambda: True, record=lambda: None)
+    )
+    monkeypatch.setattr("tensorrt_llm._torch.speculative.dspark_v41.prefer_pinned", lambda: False)
+
+    # Request 42 is absent for an iteration while its cache stays active (not suspended),
+    # releasing its slot and residency entry without flushing deferred history.
+    worker._prepare_page_tables([], 0)
+    assert 42 not in worker._req_to_slot
+    assert 42 not in worker._managed_residency
+
+    # On re-entry, _prepare_page_tables must seed _ctx_len/_valid_len from logical history (80),
+    # not the stale native cache.history_length (21).
+    worker._prepare_page_tables([42], 0)
+    slot = worker._req_to_slot[42]
+    assert int(worker._ctx_len[slot]) == 80
+    assert int(worker._valid_len[slot]) == 80
+
+    # _prepare_page_tables also passes deferred logical history to _page_indices for window start.
+    cache.history_length = 200
+    cache.num_blocks = 3
+    cache.page_storage_version = 2
+    indices[:] = [BAD_PAGE_INDEX, 9, 10]
+    manager._deferred_hist_len[42] = 260
+    worker._prepare_page_tables([42], 0)
+    assert worker._draft_page_indices[slot] == (1, (9, 10))

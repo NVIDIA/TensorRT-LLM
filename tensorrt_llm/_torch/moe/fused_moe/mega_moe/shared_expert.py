@@ -43,6 +43,11 @@ def shared_activation_buffers(
     return buffers
 
 
+def release_shared_activation_buffers() -> None:
+    """Release all process-cached shared-expert MXFP8 activation buffers."""
+    _ACTIVATION_BUFFERS.clear()
+
+
 @triton.jit
 def _mxfp8_quant_kernel(
     x_ptr, xq8_ptr, xsf8_ptr, stride_x, stride_xq8, HIDDEN: tl.constexpr, CHUNK: tl.constexpr
@@ -191,4 +196,9 @@ def build_shared_expert_weights(shared_experts, hidden_size: int) -> Optional[di
     }
 
 
-__all__ = ["build_shared_expert_weights", "mxfp8_quantize_megamoe", "shared_activation_buffers"]
+__all__ = [
+    "build_shared_expert_weights",
+    "mxfp8_quantize_megamoe",
+    "release_shared_activation_buffers",
+    "shared_activation_buffers",
+]

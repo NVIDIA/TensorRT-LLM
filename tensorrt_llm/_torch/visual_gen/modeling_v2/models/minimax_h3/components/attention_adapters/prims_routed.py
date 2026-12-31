@@ -32,7 +32,7 @@ from .....catalog.attention.prims_routed_attention import (
 )
 from ...ops.vsa import H3VSARoutes
 from .fmha_registry import H3FmhaRegistry
-from .runtime import H3AttentionRuntime
+from .runtime import BoundedPlanDict, H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     normalize_sol_params,
@@ -72,11 +72,16 @@ def _vsa_routes_to_prims(routes: H3VSARoutes, *, batch: int, heads: int) -> Prim
     )
 
 
-class H3PrimsRoutedPlanCache:
-    """Shared PrimTS block-sparse plan cache registered on ``H3AttentionRuntime``."""
+MAX_PRIMS_ROUTED_PLANS = 16
 
-    def __init__(self) -> None:
-        self.plans: dict[tuple[object, ...], object] = {}
+
+class H3PrimsRoutedPlanCache:
+    """Shared bounded-LRU PrimTS block-sparse plan cache registered on ``H3AttentionRuntime``."""
+
+    def __init__(self, *, max_plans: int = MAX_PRIMS_ROUTED_PLANS) -> None:
+        if max_plans < 1:
+            raise ValueError(f"max_plans must be >= 1, got {max_plans}.")
+        self.plans: dict[tuple[object, ...], object] = BoundedPlanDict(max_plans)
 
     def cleanup(self) -> None:
         """Clear cached PrimTS block-sparse plans."""
@@ -149,7 +154,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
         num_heads: int,
         head_dim: int,
         runtime: H3AttentionRuntime | None = None,
-        attention_metadata_state: dict | None = None,
         recipe: BaseQuantAttentionConfig | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
@@ -162,7 +166,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             runtime: Shared ``H3AttentionRuntime`` holding block-sparse plans.
-            attention_metadata_state: Optional compatibility metadata dict (unused).
             recipe: Optional per-tensor FP8 or Sage quantization configuration.
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
@@ -173,7 +176,6 @@ class H3PrimsRoutedAttention(H3TrtllmAttentionBase):
             num_heads=num_heads,
             head_dim=head_dim,
             runtime=runtime,
-            attention_metadata_state=attention_metadata_state,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )

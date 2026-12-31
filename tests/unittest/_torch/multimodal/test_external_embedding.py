@@ -151,7 +151,8 @@ def test_qwen3_vl_attach_multimodal_embeddings_builds_mrope_config():
         return_tensors="pt")
 
     multimodal_data = extra_processed_inputs["multimodal_data"]
-    assert multimodal_data["multimodal_embedding"] == [image_embedding]
+    torch.testing.assert_close(multimodal_data["multimodal_embedding"],
+                               [image_embedding])
 
     mrope_config = multimodal_data["mrope_config"]
     expected_position_ids = torch.tensor(
@@ -223,7 +224,7 @@ def test_qwen3_vl_attached_embeddings_are_keyed_by_content() -> None:
     assert changed["multimodal_input"].multimodal_hashes[1] != hashes[1]
 
 
-def test_qwen3_vl_attached_embedding_uuid_joins_its_hash() -> None:
+def test_qwen3_vl_attached_embedding_uuid_is_hashed_with_content() -> None:
     hidden_size = 8
     config = _make_qwen3_vl_config(hidden_size)
     embedding_width = hidden_size * (
@@ -247,7 +248,7 @@ def test_qwen3_vl_attached_embedding_uuid_joins_its_hash() -> None:
             "image": ["user-b"]
         }
     }, _qwen_items(config, embedding))[1]["multimodal_input"]
-    other_rows = _attach(processor, {
+    other_embedding = _attach(processor, {
         "prompt": prompt,
         "multi_modal_uuids": uuids
     }, _qwen_items(config, embedding + 1))[1]["multimodal_input"]
@@ -266,8 +267,8 @@ def test_qwen3_vl_attached_embedding_uuid_joins_its_hash() -> None:
     assert with_uuid.multimodal_uuids == ["user-a"]
     assert with_uuid.multimodal_hashes != plain.multimodal_hashes
     assert other_uuid.multimodal_hashes != with_uuid.multimodal_hashes
-    # The UUID joins the content; it does not replace it.
-    assert other_rows.multimodal_hashes != with_uuid.multimodal_hashes
+    # The UUID is hashed with the content; it does not replace it.
+    assert other_embedding.multimodal_hashes != with_uuid.multimodal_hashes
     assert from_token_ids.multimodal_uuids == ["user-a"]
     assert from_token_ids.multimodal_hashes == with_uuid.multimodal_hashes
 
@@ -343,7 +344,12 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     hidden_size = 8
     image_token_index = 32
     processor = _make_llava_next_processor(hidden_size, image_token_index)
-    inputs = {"prompt_token_ids": [1, image_token_index, 5, image_token_index]}
+    inputs = {
+        "prompt_token_ids": [1, image_token_index, 5, image_token_index],
+        "multi_modal_uuids": {
+            "image": ["first", "second"]
+        },
+    }
     first = torch.zeros(3, hidden_size)
     second = torch.ones(3, hidden_size)
 
@@ -358,38 +364,100 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
     assert multimodal_input.multimodal_lengths == [3, 3]
     # The processor also takes the images as one tensor split per placeholder.
     concatenated = _attach(processor, inputs, torch.cat([first, second]))[1]
+    assert concatenated["multimodal_input"].multimodal_uuids == [
+        "first", "second"
+    ]
     assert (concatenated["multimodal_input"].multimodal_hashes ==
             multimodal_input.multimodal_hashes)
+    with pytest.raises(ValueError,
+                       match="UUID list length.*doesn't match.*image"):
+        _attach(processor, {
+            **inputs, "multi_modal_uuids": {
+                "image": ["first"]
+            }
+        }, torch.cat([first, second]))
     changed = _attach(processor, inputs, [first, second + 1])[1]
     assert (changed["multimodal_input"].multimodal_hashes[0] ==
             multimodal_input.multimodal_hashes[0])
     assert (changed["multimodal_input"].multimodal_hashes[1]
             != multimodal_input.multimodal_hashes[1])
+    # Each image is keyed with its own UUID.
+    renamed = _attach(processor, {
+        **inputs, "multi_modal_uuids": {
+            "image": ["first", "other"]
+        }
+    }, [first, second])[1]["multimodal_input"]
+    assert renamed.multimodal_hashes[0] == multimodal_input.multimodal_hashes[0]
+    assert renamed.multimodal_hashes[1] != multimodal_input.multimodal_hashes[1]
     # Images of different sizes keep their own row counts.
     uneven = _attach(processor, inputs,
                      [first[:2], second])[1]["multimodal_input"]
     assert uneven.multimodal_positions == [1, 4]
     assert uneven.multimodal_lengths == [2, 3]
 
+    error = r"^multi_modal_embeddings\['image'\] item 1.*'mm_embeddings'"
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, inputs, [first, {}])
 
-def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
-    hidden_size = 8
-    patch_token, image_start, tile_separator, image_end = 40, 41, 43, 42
+
+@pytest.mark.parametrize("prompt_token_ids,embeddings", [
+    pytest.param([9, 9], [torch.ones(2, 4), torch.ones(2, 3)], id="list"),
+    pytest.param([9], torch.ones(1, 2, 3), id="tensor"),
+])
+def test_llava_next_rejects_mismatched_embedding_width(
+        prompt_token_ids: list[int],
+        embeddings: torch.Tensor | list[torch.Tensor]) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    with pytest.raises(ValueError,
+                       match="width 3 must match model hidden size 4"):
+        _attach(processor, {"prompt_token_ids": prompt_token_ids}, embeddings)
+
+
+@pytest.mark.parametrize("num_placeholders,items,num_items", [
+    pytest.param(1, [], 0, id="empty"),
+    pytest.param(1, [torch.ones(2, 4)] * 2, 2, id="extra-item"),
+    pytest.param(2, [torch.ones(2, 4)], 1, id="missing-item"),
+    pytest.param(2, torch.ones(1, 2, 4), 1, id="short-packed-tensor"),
+])
+def test_llava_next_rejects_mismatched_embedding_count(num_placeholders: int,
+                                                       items: torch.Tensor
+                                                       | list[torch.Tensor],
+                                                       num_items: int) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    error = rf"image placeholders \({num_placeholders}\).*embeddings \({num_items}\)"
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, {"prompt_token_ids": [9] * num_placeholders}, items)
+
+
+def test_llava_next_rejects_an_expanded_view() -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    # 1024 embedding vectors that all share one vector's storage.
+    expanded = torch.ones(1, 4).expand(1024, 4)
+    with pytest.raises(ValueError,
+                       match="logical size larger than its backing storage"):
+        _attach(processor, {"prompt_token_ids": [1, 9]}, [expanded])
+
+
+_LLAMA4_PATCH, _LLAMA4_START, _LLAMA4_SEPARATOR, _LLAMA4_END = 40, 41, 43, 42
+# One image: four patches in two tiles, framed by special tokens.
+_LLAMA4_IMAGE_TOKENS = [
+    _LLAMA4_START, _LLAMA4_PATCH, _LLAMA4_PATCH, _LLAMA4_SEPARATOR,
+    _LLAMA4_PATCH, _LLAMA4_PATCH, _LLAMA4_END
+]
+
+
+def _make_llama4_processor(hidden_size: int,
+                           token_ids: list[int]) -> Llama4InputProcessor:
+    """Build a Llama 4 processor whose tokenizer returns `token_ids`."""
     config = SimpleNamespace(
         torch_dtype=torch.float32,
         text_config=SimpleNamespace(vocab_size=64, hidden_size=hidden_size),
-        image_token_index=patch_token,
-        boi_token_index=image_start,
-        eoi_token_index=image_end,
+        image_token_index=_LLAMA4_PATCH,
+        boi_token_index=_LLAMA4_START,
+        eoi_token_index=_LLAMA4_END,
     )
-    # Each image: four patches in two tiles, framed by special tokens.
-    image_tokens = [
-        image_start, patch_token, patch_token, tile_separator, patch_token,
-        patch_token, image_end
-    ]
     tokenizer = Mock(vocab_size=64)
-    tokenizer.return_value.input_ids = torch.tensor(
-        [[1, *image_tokens, 5, *image_tokens, 2]])
+    tokenizer.return_value.input_ids = torch.tensor([token_ids])
     tokenizer.decode.return_value = "<|special|>"
     with patch("tensorrt_llm._torch.models.modeling_llama.AutoProcessor"
                ) as mock_auto_processor:
@@ -397,17 +465,27 @@ def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
             fake_image_token="<|image|>",
             img_patch_token="<|patch|>",
             mm_special_token_ids=None)
-        processor = Llama4InputProcessor(model_path="dummy_path",
-                                         config=config,
-                                         tokenizer=tokenizer)
+        return Llama4InputProcessor(model_path="dummy_path",
+                                    config=config,
+                                    tokenizer=tokenizer)
+
+
+def _llama4_item(embedding: torch.Tensor) -> dict[str, Any]:
+    """One image item with the special tokens of `_LLAMA4_IMAGE_TOKENS`."""
+    return {
+        "mm_embeddings": embedding,
+        "image_special_tokens": [_LLAMA4_START, _LLAMA4_SEPARATOR, _LLAMA4_END],
+        "image_special_token_offsets": [0, 3, len(embedding) + 2],
+    }
+
+
+def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
+    hidden_size = 8
+    processor = _make_llama4_processor(
+        hidden_size, [1, *_LLAMA4_IMAGE_TOKENS, 5, *_LLAMA4_IMAGE_TOKENS, 2])
 
     def attach(*embeddings: torch.Tensor) -> MultimodalInput:
-        items = [{
-            "mm_embeddings":
-            embedding,
-            "image_special_tokens": [image_start, tile_separator, image_end],
-            "image_special_token_offsets": [0, 3, 6],
-        } for embedding in embeddings]
+        items = [_llama4_item(embedding) for embedding in embeddings]
         return _attach(processor, {"prompt": "<|image|>Compare.<|image|>"},
                        items)[1]["multimodal_input"]
 
@@ -425,6 +503,33 @@ def test_llama4_attached_embeddings_are_keyed_per_image() -> None:
     changed = attach(first, second + 1).multimodal_hashes
     assert changed[0] == hashes[0]
     assert changed[1] != hashes[1]
+
+
+@pytest.mark.parametrize(
+    "embedding,error",
+    [
+        pytest.param(torch.ones(4), "must have shape", id="rank-1"),
+        pytest.param(torch.ones(4, 2, 4), "must have shape", id="rank-3"),
+        # A ValueError rather than an assert, so `python -O` keeps the check.
+        pytest.param(torch.ones(3, 4), "4 embedding slots", id="count"),
+    ])
+@patch("tensorrt_llm.inputs.multimodal_data.attached_embedding_hasher")
+def test_llama4_rejects_malformed_attached_embedding(hasher: Mock,
+                                                     embedding: torch.Tensor,
+                                                     error: str) -> None:
+    processor = _make_llama4_processor(4, [1, *_LLAMA4_IMAGE_TOKENS, 2])
+    with pytest.raises(ValueError, match=error):
+        _attach(processor, {"prompt": "<|image|>Describe."},
+                [_llama4_item(embedding)])
+    hasher.assert_not_called()
+
+
+def test_llama4_rejects_mixed_embedding_ranks() -> None:
+    processor = _make_llama4_processor(
+        4, [1, *_LLAMA4_IMAGE_TOKENS, 5, *_LLAMA4_IMAGE_TOKENS, 2])
+    items = [_llama4_item(torch.ones(4, 4)), _llama4_item(torch.ones(4))]
+    with pytest.raises(ValueError, match="embedding 1 must have shape"):
+        _attach(processor, {"prompt": "<|image|>Compare.<|image|>"}, items)
 
 
 @pytest.mark.parametrize("with_grid", [False, True], ids=["tensor", "grid"])
@@ -447,6 +552,34 @@ def test_llava_next_embeddings_keep_tensor_list(with_grid):
     assert ids == [1, 9, 9, 9, 2, 9, 9, 3]
     torch.testing.assert_close(extra["multimodal_data"]["multimodal_embedding"],
                                torch.cat(embeddings))
+
+
+def test_llava_next_embeddings_accept_frame_dimension() -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    embedding = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+
+    ids, extra = _attach(processor, {"prompt_token_ids": [1, 9, 3]},
+                         [embedding])
+
+    assert ids == [1, *([9] * 6), 3]
+    assert extra is not None
+    torch.testing.assert_close(extra["multimodal_data"]["multimodal_embedding"],
+                               embedding.reshape(6, 4))
+
+
+@pytest.mark.parametrize("items", [
+    pytest.param([torch.zeros(4)], id="rank-one"),
+    pytest.param([torch.zeros(2, 4), torch.zeros(1, 2, 4)], id="mixed-ranks"),
+    pytest.param([torch.zeros(2, 4), torch.zeros(2, 2, 2, 4)],
+                 id="unsupported-rank-after-valid-item"),
+])
+def test_llava_next_embeddings_reject_unsupported_ranks(
+        items: list[torch.Tensor]) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    prompt = [1, *([9] * len(items)), 3]
+
+    with pytest.raises(ValueError, match="2-D or 3-D"):
+        _attach(processor, {"prompt_token_ids": prompt}, items)
 
 
 if __name__ == "__main__":

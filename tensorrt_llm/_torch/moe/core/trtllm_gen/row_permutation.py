@@ -36,7 +36,14 @@ def trtllmgen_maybe_get_cached_w3_w1_permute_indices(
     # would otherwise share an entry, and the second would get the row order
     # of the first.
     gated = bool(is_gated_act_gemm)
-    key = (dst_w3_w1_weight.shape, "w31", int(num_elts_per_sf or -1), gated)
+    key = (
+        dst_w3_w1_weight.shape,
+        dst_w3_w1_weight.device,
+        "w31",
+        epilogue_tile_m,
+        int(num_elts_per_sf or -1),
+        gated,
+    )
 
     if key not in cache_permute_indices:
         # Get permute indices and chain them together
@@ -64,7 +71,13 @@ def trtllmgen_maybe_get_cached_w2_permute_indices(
     epilogue_tile_m: int,
     num_elts_per_sf: int | None = None,
 ) -> torch.Tensor:
-    key = (dst_w2_weight.shape, "w2", int(num_elts_per_sf or -1))
+    key = (
+        dst_w2_weight.shape,
+        dst_w2_weight.device,
+        "w2",
+        epilogue_tile_m,
+        int(num_elts_per_sf or -1),
+    )
     if key not in cache_permute_indices:
         if num_elts_per_sf is None:
             permute_indices = get_shuffle_matrix_a_row_indices(dst_w2_weight, epilogue_tile_m).to(

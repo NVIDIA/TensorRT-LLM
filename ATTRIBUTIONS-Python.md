@@ -64637,6 +64637,8 @@ Source files with NVIDIA modifications, compiled at run time, fetched and patche
     `25c144700f727b638067e98066a60507081b63ad`.
   - `fmha_sm100_prefill_bf16x`: `python/fmha_sm100/prefill_q8kv4` of https://github.com/vllm-project/MSA
     at commit `25c144700f727b638067e98066a60507081b63ad`.
+  - `msa_v1_q8kv4`: the Q8KV4 decode attention and decode indexer of `inference/msa_v1` of
+    https://github.com/MiniMax-AI/MSA at commit `1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431`.
 
 The `NOTICE` file of each tree lists the third-party code the sources derive from (NVIDIA CUTLASS,
 BSD-3-Clause; FlashInfer, Apache-2.0). `fmha_sm100_q8kv8/src/sm100/q8kv4_indexer_decode.py` is
@@ -64674,7 +64676,7 @@ SOFTWARE.
   - `Homepage`: https://github.com/vllm-project/MSA
 
 
-## vLLM (MiniMax-M3 and Kimi K3 sources)
+## vLLM (MiniMax-M3, Kimi K3 and Ergo sources)
 
 Source files with NVIDIA modifications, in
 `tensorrt_llm/_torch/modeling_v2/models/minimax_m3/`, derived from
@@ -64685,6 +64687,8 @@ Copyright contributors to the vLLM project. Each file and the upstream file it d
   - `kernels/m3_index_score_t2sc.py`: `vllm/models/minimax_m3/nvidia/ops/index_decode_score.py`
   - `kernels/triton_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
   - `ops/gqamix_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
+  - `minimax_m3_1_flash_nvfp4__sm_103__tp4/ops/triton_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
+  - `minimax_m3_1_flash_nvfp4__sm_103__tp8/ops/triton_sparse_decode.py`: `vllm/models/minimax_m3/common/ops/sparse_attn.py`
   - `minimax_m3_1_flash_nvfp4__sm_107__tp2/kernels/m3_index_score.py`: `vllm/models/minimax_m3/nvidia/ops/index_decode_score.py`
   - `minimax_m3_1_flash_nvfp4__sm_107__tp2/ops/attention/m3_index_score.py`: `tests/kernels/attention/test_minimax_m3.py`
   - `minimax_m3_1_flash_nvfp4__sm_107__tp2/ops/attention/m3_index_score_t2sc.py`: `tests/kernels/attention/test_minimax_m3.py`
@@ -64694,6 +64698,15 @@ Copyright contributors to the vLLM project. Each file and the upstream file it d
 For Kimi K3, `tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_common/ull/tensor_views.py`
 is derived from `vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/primitives.py` at vLLM commit
 `3f1bcfd82bb2e93fcd364fc7a5491718453a77e2`. Copyright contributors to the vLLM project. Modified by NVIDIA.
+
+For Ergo, NVIDIA adapted the tcgen05 helpers in
+`tensorrt_llm/_torch/modeling_v2/models/ergo/kernels/paged_attention_ptx.py` and
+`tensorrt_llm/_torch/modeling_v2/models/ergo/kernels/small_projection_ptx.py`
+from `vllm/cute_utils/_tcgen05.py` in https://github.com/vllm-project/vllm at commit `bded28aa`.
+The E4M3 conversion in `paged_attention_ptx.py` also derives from
+`vllm/models/muse_spark/nvidia/specialized_decode/cutedsl/common/primitives.py` in vLLM.
+Copyright contributors to the vLLM project. Copyright (c) 2026 by FlashInfer team.
+FlashInfer NOTICE: "FlashInfer / Copyright 2025-2026 NVIDIA / Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)".
 
 ### Licenses
 License: `Apache License 2.0`
@@ -65161,12 +65174,13 @@ MIT License
 
 ## SGLang (DFlash KV materialization source)
 
-Source file with NVIDIA modifications, in
+Source files with NVIDIA modifications, in
 `tensorrt_llm/_torch/modeling_v2/models/minimax_m3/`, adapted from
 `python/sglang/kernels/ops/speculative/fused_kv_materialize.py` of https://github.com/sgl-project/sglang at commit
 `6ed9843b57aaecbf0566f24a4eaf78c7c92ef25d` (Copyright 2023-2024 SGLang Team):
 
   - `ops/dspark/dspark_ctx_store.py`
+  - `minimax_m3_1_flash_nvfp4__sm_103__tp8/ops/spec_decode/dspark_ctx_store.py`
 
 ### Licenses
 License: `Apache License 2.0`

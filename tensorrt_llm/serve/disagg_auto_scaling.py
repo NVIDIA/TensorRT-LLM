@@ -23,9 +23,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, ServerRole
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthError
 
-from .cluster_storage import (ClusterStorage, StorageItem, WatchEvent,
-                              WatchEventType, key_time)
+from .cluster_storage import (ClusterStorage, Etcd3WatchEventQueue, StorageItem,
+                              WatchEvent, WatchEventType, key_time)
 
 
 @dataclass
@@ -124,7 +125,9 @@ class DisaggClusterManager:
         self,
         get_existing_first: bool = True,
         on_event: Optional[Callable[[WorkerInfo, WatchEventType],
-                                    Awaitable[Any]]] = None):
+                                    Awaitable[Any]]] = None,
+        on_context_registrations: Optional[Callable[[dict[str, str]],
+                                                    None]] = None):
         if self._watch_handle:
             logger.error("Watch handle is already initialized")
             return []
@@ -134,7 +137,16 @@ class DisaggClusterManager:
 
         assert self._watch_handle is not None, "failed to watch workers"
 
-        if get_existing_first:
+        if on_context_registrations is not None:
+            # A revision-bound watch supplies its own initial records. The ordinary
+            # event queue still supplies GEN and maintains worker counts.
+            if not isinstance(self._watch_handle, Etcd3WatchEventQueue):
+                raise RuntimeError(
+                    "Protected etcd discovery requires a recoverable watch")
+            self._watch_handle.set_availability_callback(
+                lambda records: on_context_registrations(
+                    self._context_registrations(records or {})))
+        elif get_existing_first:
             # There is a tiny gap between getting existing workers and watching the key,
             # which may cause we missing some workers registered in between.
             resp = await self._cluster_storage.get_prefix(
@@ -148,8 +160,9 @@ class DisaggClusterManager:
                 events.append(event)
             await self._watch_handle.add_events(events)
 
-        self._watch_handle = await self._cluster_storage.watch(
-            self.worker_key_prefix)
+        if on_context_registrations is None:
+            self._watch_handle = await self._cluster_storage.watch(
+                self.worker_key_prefix)
 
         async def worker_event_loop():
             logger.info(
@@ -174,6 +187,47 @@ class DisaggClusterManager:
         if on_event:
             self._watch_task = asyncio.create_task(worker_event_loop())
         return workers
+
+    @staticmethod
+    def _decode_worker(value: Optional[str],
+                       *,
+                       require_role: bool = False) -> WorkerInfo:
+        if value is None:
+            raise ValueError("Worker registration has no value")
+        fields = json.loads(value)
+        worker = WorkerInfo(**fields)
+        if require_role and type(fields.get("role")) is not int:
+            raise ValueError("Worker registration requires an explicit role")
+        worker.role = ServerRole(worker.role)
+        return worker
+
+    def _context_registrations(self, records: dict[str, str]) -> dict[str, str]:
+        """Map unambiguous CTX addresses in a verified watch snapshot to their incarnations."""
+        registrations: dict[str, Optional[str]] = {}
+        for key, value in records.items():
+            try:
+                worker = self._decode_worker(value, require_role=True)
+                if (not isinstance(worker.host, str) or not worker.host
+                        or type(worker.port) is not int
+                        or not 0 < worker.port <= 65535
+                        or not isinstance(worker.worker_id, str)
+                        or not worker.worker_id or key != get_worker_key(
+                            self._config.cluster_name, worker.role,
+                            worker.worker_id)):
+                    raise ValueError(
+                        "Worker registration lacks a valid identity or address")
+            except (TypeError, ValueError, RecursionError):
+                logger.warning(f"Ignoring invalid worker registration {key}")
+                continue
+            address = f"{worker.host}:{worker.port}"
+            registrations[address] = (
+                worker.worker_id if address not in registrations
+                and worker.role == ServerRole.CONTEXT else None)
+        return {
+            address: registration
+            for address, registration in registrations.items()
+            if registration is not None
+        }
 
     async def unwatch_workers(self) -> None:
         if self._watch_handle:
@@ -236,8 +290,7 @@ class DisaggClusterManager:
                 worker_info = workers.pop(event.storage_item.key)
         elif event.event_type == WatchEventType.SET:
             try:
-                worker_info = WorkerInfo(**json.loads(event.storage_item.value))
-                worker_info.role = ServerRole(worker_info.role)
+                worker_info = self._decode_worker(event.storage_item.value)
                 workers = self._get_workers(worker_info.role)
                 workers[event.storage_item.key] = worker_info
 
@@ -324,37 +377,42 @@ class DisaggClusterWorker:
                               validator=None,
                               retry_interval=5,
                               overwrite_if_exists=False) -> bool:
+        # Only a new call registers a deregistered worker again: a worker
+        # deregistered while this call retries or writes its record stays
+        # deregistered.
         self._stop = False
-        await self._cluster_storage.start()
-        if validator and not validator():
-            logger.warning(
-                f"Worker {self.worker_info.worker_id} is not valid, skipping registration"
-            )
-            return False
-        worker_info = self.worker_info
-        logger.debug(
-            f"Worker {self.worker_info.worker_id} registering, {asdict(worker_info)}"
-        )
-        ttl_applied_after = key_time()
-        success = await self._cluster_storage.set(
-            self.worker_key,
-            json.dumps(asdict(worker_info)),
-            overwrite_if_exists=overwrite_if_exists,
-            ttl=self._config.inactive_timeout_sec)
-        if not success:
-            if retry_interval > 0:
+        # Retry in a loop: awaiting this method again would nest one coroutine
+        # per attempt, and a long refusal would reach the recursion limit.
+        while True:
+            await self._cluster_storage.start()
+            if validator and not validator():
                 logger.warning(
-                    f"Worker {self.worker_info.worker_id} registration failed, retry in {retry_interval} seconds"
+                    f"Worker {self.worker_info.worker_id} is not valid, skipping registration"
                 )
-                await asyncio.sleep(retry_interval)
-                return await self.register_worker(
-                    validator,
-                    retry_interval,
-                    overwrite_if_exists=overwrite_if_exists)
+                return False
+            worker_info = self.worker_info
+            logger.debug(
+                f"Worker {self.worker_info.worker_id} registering, {asdict(worker_info)}"
+            )
+            ttl_applied_after = key_time()
+            success = await self._cluster_storage.set(
+                self.worker_key,
+                json.dumps(asdict(worker_info)),
+                overwrite_if_exists=overwrite_if_exists,
+                ttl=self._config.inactive_timeout_sec)
+            if success or self._stop or retry_interval <= 0:
+                break
+            logger.warning(
+                f"Worker {self.worker_info.worker_id} registration failed, retry in {retry_interval} seconds"
+            )
+            await asyncio.sleep(retry_interval)
+            if self._stop:
+                break
+        if not success or self._stop:
+            # A record written after the deregistration is left to its TTL.
             return False
-        else:
-            logger.info(
-                f"Worker {self.worker_info.worker_id} registration successful")
+        logger.info(
+            f"Worker {self.worker_info.worker_id} registration successful")
         self._last_heartbeat = key_time()
         self._stamp_registration_expiry(ttl_applied_after)
         if self._config.heartbeat_interval_sec > 0 and self._config.heartbeat_interval_sec < self._config.inactive_timeout_sec:
@@ -373,7 +431,13 @@ class DisaggClusterWorker:
             self._heartbeat_task.cancel()
             self._heartbeat_task = None
         await self._cluster_storage.stop()
-        success = await self._cluster_storage.delete(self.worker_key)
+        try:
+            success = await self._cluster_storage.delete(self.worker_key)
+        except (CoordinatorAuthError, ValueError) as error:
+            # The server shuts down all the same; the record expires.
+            logger.warning(f"Worker {self.worker_info.worker_id} "
+                           f"deregistration refused: {error}")
+            return False
         if not success:
             logger.warning(
                 f"Worker {self.worker_info.worker_id} deregistration failed")
@@ -443,16 +507,28 @@ class DisaggClusterWorker:
                     f"Worker {self.worker_info.worker_id} is not valid, skipping heartbeat {key_time()}"
                 )
                 continue
-            expire_res = await self._refresh_registration()
-            if not expire_res:
-                logger.warning(
-                    f"Worker {self.worker_info.worker_id} heartbeat failed, re-registering {key_time()}"
-                )
-                # The failed refresh may race with storage expiry. Upsert this
-                # worker's unique key so recovery succeeds whether the stale
-                # registration still exists or has just expired.
-                await self.register_worker(validator, overwrite_if_exists=True)
-            else:
-                logger.debug(
-                    f"Worker {self.worker_info.worker_id} heartbeat successful {key_time()}"
-                )
+            try:
+                expire_res = await self._refresh_registration()
+                # A worker deregistered meanwhile does not register again, also
+                # when wait_for lost the cancellation of this heartbeat, as it
+                # can before Python 3.12.
+                if self._stop:
+                    break
+                if not expire_res:
+                    logger.warning(
+                        f"Worker {self.worker_info.worker_id} heartbeat failed, re-registering {key_time()}"
+                    )
+                    # The failed refresh may race with storage expiry. Upsert this
+                    # worker's unique key so recovery succeeds whether the stale
+                    # registration still exists or has just expired.
+                    await self.register_worker(validator,
+                                               overwrite_if_exists=True)
+                else:
+                    logger.debug(
+                        f"Worker {self.worker_info.worker_id} heartbeat successful {key_time()}"
+                    )
+            except CoordinatorAuthError as error:
+                # A server that refuses the signature after startup (another key,
+                # or clocks apart) may take it again later, so keep beating.
+                logger.error(f"Worker {self.worker_info.worker_id} heartbeat "
+                             f"refused: {error}")

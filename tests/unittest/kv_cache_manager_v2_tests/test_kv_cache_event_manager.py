@@ -33,8 +33,10 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _augment_tokens_with_prompt_embeds,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache_events import (
+    BlockStored,
     KVEventBatch,
     StreamingKVCacheEventManager,
+    ZmqEventPublisher,
 )
 from tensorrt_llm._utils import KVCacheEventSerializer
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
@@ -224,10 +226,6 @@ def _stored_block_hashes_by_layer_group(events):
     }
 
 
-def _stored_event_payloads(events):
-    return [event["data"] for event in _stored_events(events)]
-
-
 def _commit_and_close(manager, stream, tokens, *, input_tokens=None, reuse_scope=None):
     kv_cache = manager.create_kv_cache(input_tokens=input_tokens, reuse_scope=reuse_scope)
     assert kv_cache.resume(stream)
@@ -323,6 +321,7 @@ def test_native_streaming_sink_to_python_wire_structs(real_block_factory, lora_i
         assert stored[0].lora_id == lora_id
         assert stored[0].lora_name is None
         wire_batch = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]), type=KVEventBatch)
+        assert isinstance(wire_batch.events[0], BlockStored)
         assert wire_batch.events[0].lora_id == lora_id
 
         # Descendants retain the scope after their parent's event has been drained.
@@ -395,8 +394,8 @@ def test_buffered_cache_reset_does_not_start_event_gather(failure_stage):
 
 
 @pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
-def test_reset_route_state_follows_native_cache_clear(failure_stage):
+@pytest.mark.parametrize("case", ["open_cache", "conversation_clear"])
+def test_reset_route_state_follows_native_cache_clear(case):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.route_capture import RouteCapture
@@ -407,13 +406,14 @@ def test_reset_route_state_follows_native_cache_clear(failure_stage):
     tokens = _token_ids(1, 9)
     _commit_and_close(native, cast(CudaStream, stream_holder.handle), tokens)
     assert native.probe_reuse(input_tokens=tokens) == len(tokens)
-    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    held = native.create_kv_cache() if case == "open_cache" else None
     wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
     wrapper.impl = native
+    wrapper.kv_cache_map = {42: held} if held is not None else {}
     wrapper.event_manager = None
     wrapper.conversation_manager = Mock()
     wrapper._sharing = None
-    if failure_stage == "conversation_clear":
+    if case == "conversation_clear":
         wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
     route_capture = RouteCapture(rank=0)
     route_capture._shared[1] = torch.ones((1, 1), dtype=torch.int16)
@@ -423,17 +423,14 @@ def test_reset_route_state_follows_native_cache_clear(failure_stage):
     executor.model_engine = SimpleNamespace(route_capture=route_capture)
 
     try:
-        expected_error = (
-            r"KV cache\(s\) still open"
-            if failure_stage == "native_clear"
-            else "conversation clear failed"
-        )
-        with pytest.raises(RuntimeError, match=expected_error):
+        if case == "open_cache":
             PyExecutor.reset_prefix_cache(executor)
-        if failure_stage == "native_clear":
-            assert native.probe_reuse(input_tokens=tokens) == len(tokens)
-            assert 1 in route_capture._shared
+            assert native.probe_reuse(input_tokens=tokens) == 0
+            assert not route_capture._shared
+            assert 42 in route_capture._stale_rids
         else:
+            with pytest.raises(RuntimeError, match="conversation clear failed"):
+                PyExecutor.reset_prefix_cache(executor)
             assert native.probe_reuse(input_tokens=tokens) == 0
             assert not route_capture._shared
     finally:
@@ -465,11 +462,16 @@ def test_streaming_reset_failure_flushes_pending_events(failure_stage):
     wrapper._sharing = None
     stream_holder = CachedCudaStream()
     _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
-    held = native.create_kv_cache() if failure_stage == "native_clear" else None
-    if failure_stage == "conversation_clear":
+    if failure_stage == "native_clear":
+        wrapper.impl = SimpleNamespace(
+            clear_reusable_blocks=Mock(side_effect=RuntimeError("native clear failed"))
+        )
+        expected_error = "native clear failed"
+    else:
         wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+        expected_error = "conversation clear failed"
     try:
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match=expected_error):
             wrapper.reset_reuse_state()
         assert len(published) == 1
         wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
@@ -478,8 +480,6 @@ def test_streaming_reset_failure_flushes_pending_events(failure_stage):
             failure_stage == "conversation_clear"
         )
     finally:
-        if held is not None:
-            held.close()
         native.shutdown()
         events.shutdown()
 
@@ -533,7 +533,7 @@ def test_streaming_cache_clear_is_published_while_idle_and_replayed(populated, o
             batches = []
             while True:
                 _, _, seq, payload = replay.recv_multipart()
-                if seq == events._publisher.END_SEQ:
+                if seq == ZmqEventPublisher.END_SEQ:
                     break
                 batches.append((int.from_bytes(seq, "big"), msgspec.msgpack.decode(payload)))
             if len(batches) >= expected_batches:
@@ -945,7 +945,9 @@ def test_native_streaming_sink_reports_prompt_embeds_rows_as_text(
             tokens, prompt_embeds, 0, prompt_embeds.chunk_rows(0, len(ids))
         )
         rows = [tokens[3], tokens[6]] if vlm else [tokens[1], tokens[5]]
-        assert all(row.prompt_embed and row.uuid is None for row in rows)
+        assert all(
+            isinstance(row, MmItemContext) and row.prompt_embed and row.uuid is None for row in rows
+        )
         assert pickle.loads(pickle.dumps(rows[0])).prompt_embed
 
         first = make_block(tokens[:4], [4])
@@ -1258,6 +1260,7 @@ def test_v2_kv_cache_event_manager_default_get_latest_events_waits():
 
     assert not thread.is_alive()
     assert len(events) == 1
+    assert isinstance(events[0].data, KVCacheCreatedData)
     assert events[0].data.num_blocks_per_cache_level == [1]
 
 
@@ -1536,89 +1539,50 @@ def test_v2_kv_cache_event_manager_v1_hash_events_match_cpp_hasher(real_block_fa
 
 
 @pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
-def test_v1_and_v2_managers_emit_same_v1_hash_stored_events():
-    import tensorrt_llm
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager as KVCacheManagerV1
-    from tensorrt_llm.bindings.internal.testing import (
-        simulate_prefill_completion_only_use_for_testing,
-    )
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
-    from tensorrt_llm.sampling_params import SamplingParams
-
+def test_v2_stored_events_preserve_block_key_payload() -> None:
     init_cuda_once()
     gc.collect()
+    gc_was_enabled = gc.isenabled()
+    manager = None
     gc.disable()
-
-    tokens_per_block = 4
-    max_seq_len = 128
-    prompt_tokens = list(range(1, 2 * tokens_per_block + 2))
-    reusable_tokens = _token_ids(prompt_tokens[0], prompt_tokens[-1])
-    event_buffer_max_size = 16
-    manager_v1 = None
-    manager_v2 = None
     try:
-        kv_cache_config_v1 = KvCacheConfig(
-            event_buffer_max_size=event_buffer_max_size,
-            enable_block_reuse=True,
-            max_tokens=256,
-            use_kv_cache_manager_v2=False,
-        )
-        manager_v1 = KVCacheManagerV1(
-            kv_cache_config=kv_cache_config_v1,
-            kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-            num_layers=2,
-            num_kv_heads=2,
-            head_dim=128,
-            tokens_per_block=tokens_per_block,
-            max_seq_len=max_seq_len,
-            max_batch_size=1,
-            mapping=Mapping(),
-        )
-        manager_v1.flush_iteration_events()
-        manager_v1.get_latest_events(10)
-
-        sampling_params = SamplingParams()
-        req = LlmRequest(
-            request_id=0,
-            max_new_tokens=1,
-            input_tokens=prompt_tokens,
-            sampling_config=tensorrt_llm.bindings.SamplingConfig(
-                sampling_params._get_sampling_config()
-            ),
-            is_streaming=False,
-        )
-        manager_v1.impl.add_sequence_batch([(req.py_request_id, req.prompt_len, 1)], [req])
-        simulate_prefill_completion_only_use_for_testing(req)
-        manager_v1.free_resources(req)
-        manager_v1.flush_iteration_events()
-        v1_events = KVCacheEventSerializer.serialize(manager_v1.get_latest_events(10))
-
-        event_manager_v2 = KVCacheEventManager(
-            max_kv_event_entries=event_buffer_max_size,
-            window_size=max_seq_len,
+        event_manager = KVCacheEventManager(
+            max_kv_event_entries=16,
+            window_size=128,
             hash_algo=KV_CACHE_HASH_ALGO_V1,
         )
-        manager_v2 = _create_test_manager(
-            event_manager_v2,
-            tokens_per_block=tokens_per_block,
-        )
+        manager = _create_test_manager(event_manager, tokens_per_block=4)
         stream_holder = CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
-        _commit_and_close(manager_v2, stream, reusable_tokens)
-        v2_events = _flush_serialized_events(event_manager_v2)
+        _commit_and_close(manager, stream, _token_ids(1, 9))
 
-        assert all(
-            event["hash_algo"] == KV_CACHE_HASH_ALGO_V1 for event in _stored_events(v2_events)
-        )
-        assert _stored_event_payloads(v2_events) == _stored_event_payloads(v1_events)
+        stored = _stored_events(_flush_serialized_events(event_manager))
+        assert len(stored) == 1
+        assert stored[0]["hash_algo"] == KV_CACHE_HASH_ALGO_V1
+        assert stored[0]["data"]["parent_hash"] is None
+        blocks = stored[0]["data"]["blocks"]
+        assert len(blocks) == 2
+        parent_hash = 0
+        for block, token_ids in zip(blocks, ([1, 2, 3, 4], [5, 6, 7, 8]), strict=True):
+            block_hash = hash_v1_block_key(token_ids, parent_hash=parent_hash)
+            assert block == {
+                "type": "stored_block",
+                "block_hash": block_hash,
+                "tokens": [
+                    {"type": "unique_token", "token_id": token_id, "token_extra_id": 0}
+                    for token_id in token_ids
+                ],
+                "cache_salt": None,
+                "cache_level": 0,
+                "priority": 35,
+                "mm_keys": [],
+            }
+            parent_hash = block_hash
     finally:
-        gc.enable()
-        if manager_v1 is not None:
-            manager_v1.shutdown()
-        if manager_v2 is not None:
-            manager_v2.shutdown()
+        if gc_was_enabled:
+            gc.enable()
+        if manager is not None:
+            manager.shutdown()
 
 
 def test_v2_kv_cache_event_manager_unknown_hash_algo_raises():

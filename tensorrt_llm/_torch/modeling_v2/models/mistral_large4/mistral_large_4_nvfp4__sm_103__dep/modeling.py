@@ -59,10 +59,12 @@ step (every SM busy whatever the tile's row count) and selected with the self-sa
 top-k (`_select_ctx`), and the expert path's calls take the world's `_EXPERT_CALL_TOKENS`, or
 `_EXPERT_CALL_TOKENS_CHUNKED` under chunked prefill."""
 
+from __future__ import annotations
+
 import time
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, Tuple, cast
 
 import torch
 from torch import nn
@@ -107,12 +109,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
     cute_dsl_indexer_k_cache_update,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_q_side_fused import (  # noqa: E501
-    build as build_ix_q_side,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_q_side_fused import (  # noqa: E501
-    cute_dsl_indexer_q_side_fused,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
     build as build_ix_topk_decode,
 )
@@ -144,9 +140,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E501
     ssmax_indexer_q_side_fused,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
-    ssmax_scaling,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling_fused_q import (
     ssmax_scaling_fused_q,
 )
@@ -171,6 +164,9 @@ from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
 from ..common import (
     _CTX_DECODE_ROWS,
     _FLASH_MLA_HEADS,
@@ -180,8 +176,6 @@ from ..common import (
     _NVFP4_SF_LINEAR,
     _NVFP4_SF_VEC,
     _TOPK_DECODE_COLUMNS,
-    _TOPK_DECODE_CUTE_DSL,
-    _UNFUSED_GLUE,
     _ctx_host_offsets,
     _ctx_kv_offsets,
     _ctx_workspace_rows,
@@ -193,6 +187,7 @@ from ..common import (
 )
 from ..common import _prefill_logits_budget as _shared_prefill_logits_budget
 from ..common import _step_common as _shared_step_common
+from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
@@ -316,19 +311,6 @@ class MistralLarge4DepModelingV2(DecoderModel):
         # them.
         self.dp_group = list(mapping.tp_group)
         self.dp_rank = mapping.tp_rank
-        # The attention block's glue: the fused entries (ssmax_scaling_fused_q,
-        # ssmax_indexer_q_side_fused, the latent RMSNorm in place, FlashMLA's decode output
-        # read in place) at every max_seq_len, whose cells cover the 32K and 1M configs'
-        # positions (to 1048575), rope tables and step shapes; the separate ops they replace
-        # under `_UNFUSED_GLUE`, at every site.
-        self.unfused_glue = _UNFUSED_GLUE
-        world = mapping.world_size
-        if world not in _EXPERT_CALL_TOKENS or len(self.dp_group) != world:
-            raise ValueError(
-                f"modeling_v2 Mistral Large 4 NVFP4 attention-DP target: world_size {world} with an "
-                f"attention-DP group of {len(self.dp_group)} ranks; it serves 4 ranks on one "
-                "node or 8 over two nodes of four, every rank in the one group"
-            )
 
         self.num_layers = cfg.num_hidden_layers
         self.hidden = cfg.hidden_size
@@ -425,8 +407,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self._decode = DecodeTarget(self)
 
     def build_kernels(self, dev: int) -> None:
-        """The rank-local derivations: the rope tables (and, for the unfused glue, the indexer
-        q side)."""
+        """The rank-local derivations: the rope tables."""
         self._rope = _rope_tables(
             self.model_config.pretrained_config,
             self.w["lerope_alpha"],
@@ -434,9 +415,6 @@ class MistralLarge4DepModelingV2(DecoderModel):
             self.w["final_norm"].dtype,
             self.w["final_norm"].device,
         )
-        if self.unfused_glue:
-            # The checkpoint's rope is interleaved (GPT-J) for the indexer too.
-            self._ix_q = build_ix_q_side(dev, is_neox=False)
 
     def _derive_first_step(self, md) -> None:
         """What depends on values the engine resolves, fixed on the first step it hands over
@@ -498,7 +476,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
         # The decode selector, by the scorer's column count: cute_dsl_radix_topk_decode's
         # handle (built once) at a width it serves, else none and the trtllm op selects.
         lo, hi = _TOPK_DECODE_COLUMNS
-        if not (_TOPK_DECODE_CUTE_DSL and lo <= self._max_ctx_len <= hi):
+        if not (lo <= self._max_ctx_len <= hi):
             self._ix_topk = None
         elif self._ix_topk is None:
             self._ix_topk = build_ix_topk_decode(dev, next_n=1)
@@ -618,13 +596,6 @@ class PrefillTarget:
         NoPE owner's 512-wide latent normalized into `nope_lat`, whose rope key stays zero."""
         core = self.core
         kv = cublas_mm(x, L.wkv_a)
-        if core.unfused_glue:
-            c_kv = flashinfer_rmsnorm(kv[:, : core.kv_lora], L.kv_norm, core.eps)
-            if L.rope:
-                k_pe = kv[:, core.kv_lora :]
-            else:
-                k_pe = torch.zeros([kv.shape[0], core.rope_dim], dtype=kv.dtype, device=kv.device)
-            return torch.cat([c_kv, k_pe], dim=-1)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
             flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
@@ -656,18 +627,11 @@ class PrefillTarget:
         q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        if core.unfused_glue:
-            q = ssmax_scaling(q, pos, ix.ssmax_s, ix.ssmax_b)
-            q_fp8, weights = cute_dsl_indexer_q_side_fused(
-                q, pos, table, kw[:, core.idx_dim :].float().contiguous(), core.idx_weight_scale,
-                q_fp8, weights, is_neox=False, compiled=core._ix_q,
-            )  # fmt: skip
-        else:
-            # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
-            q_fp8, weights = ssmax_indexer_q_side_fused(
-                q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-                core.idx_weight_scale, q_fp8, weights,
-            )  # fmt: skip
+        # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
+        q_fp8, weights = ssmax_indexer_q_side_fused(
+            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
+            core.idx_weight_scale, q_fp8, weights,
+        )  # fmt: skip
         if tc and not skip_ctx:
             self._select_ctx(step, k_pool, q_fp8, weights, topk_buf, tc)
         gen = rows - tc
@@ -993,7 +957,7 @@ class PrefillTarget:
             attn_out=torch.empty([rows, core.heads * core.v_dim], **bf16),
             fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
             lat_out=torch.empty([rows, core.heads, core.kv_lora], **bf16),
-            nope_lat=None if core.unfused_glue else torch.zeros([rows, core.lat_dim], **bf16),
+            nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
             sched=get_mla_metadata()[0],
         )
 
@@ -1075,17 +1039,8 @@ class PrefillTarget:
         q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         fq = s.fused_q[:, : core.heads]
-        if core.unfused_glue:
-            q3 = ssmax_scaling(q3, pos, L.ssmax_s, L.ssmax_b)
-            if L.rope:
-                fq[..., core.kv_lora :].copy_(q3[..., L.nope :])
-            else:
-                fq[..., core.kv_lora :].zero_()
-        else:
-            # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
-            ssmax_scaling_fused_q(
-                q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-            )
+        # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
+        ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
         if L.indexer is not None:
             self._indexer(step, x, pos, L, topk_buf, tc, skip_ctx, skip_gen)
         bmm_out(
@@ -1261,13 +1216,6 @@ class DecodeTarget:
         NoPE owner's 512-wide latent normalized into `nope_lat`, whose rope key stays zero."""
         core = self.core
         kv = cublas_mm(x, L.wkv_a)
-        if core.unfused_glue:
-            c_kv = flashinfer_rmsnorm(kv[:, : core.kv_lora], L.kv_norm, core.eps)
-            if L.rope:
-                k_pe = kv[:, core.kv_lora :]
-            else:
-                k_pe = torch.zeros([kv.shape[0], core.rope_dim], dtype=kv.dtype, device=kv.device)
-            return torch.cat([c_kv, k_pe], dim=-1)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
             flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
@@ -1297,18 +1245,11 @@ class DecodeTarget:
         q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        if core.unfused_glue:
-            q = ssmax_scaling(q, pos, ix.ssmax_s, ix.ssmax_b)
-            q_fp8, weights = cute_dsl_indexer_q_side_fused(
-                q, pos, table, kw[:, core.idx_dim :].float().contiguous(), core.idx_weight_scale,
-                q_fp8, weights, is_neox=False, compiled=core._ix_q,
-            )  # fmt: skip
-        else:
-            # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
-            q_fp8, weights = ssmax_indexer_q_side_fused(
-                q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-                core.idx_weight_scale, q_fp8, weights,
-            )  # fmt: skip
+        # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
+        q_fp8, weights = ssmax_indexer_q_side_fused(
+            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
+            core.idx_weight_scale, q_fp8, weights,
+        )  # fmt: skip
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
@@ -1465,10 +1406,7 @@ class DecodeTarget:
         return SimpleNamespace(
             attn_out=torch.empty([rows, core.heads * core.v_dim], **bf16),
             fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
-            nope_lat=None if core.unfused_glue else torch.zeros([rows, core.lat_dim], **bf16),
-            lat_out=(
-                torch.empty([rows, core.heads, core.kv_lora], **bf16) if core.unfused_glue else None
-            ),
+            nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
             sched=get_mla_metadata()[0],
         )
 
@@ -1482,17 +1420,8 @@ class DecodeTarget:
         q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         fq = s.fused_q[:, : core.heads]
-        if core.unfused_glue:
-            q3 = ssmax_scaling(q3, pos, L.ssmax_s, L.ssmax_b)
-            if L.rope:
-                fq[..., core.kv_lora :].copy_(q3[..., L.nope :])
-            else:
-                fq[..., core.kv_lora :].zero_()
-        else:
-            # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
-            ssmax_scaling_fused_q(
-                q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-            )
+        # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
+        ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
         if L.indexer is not None:
             self._indexer(step, x, pos, L, topk_buf, skip_gen)
         slots = convert_req_index_to_global(
@@ -1508,14 +1437,9 @@ class DecodeTarget:
                 self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
                 step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
             )  # fmt: skip
-        if core.unfused_glue:
-            lat = flash_mla_sparse_decode(
-                s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, s.lat_out
-            )
-        else:
-            lat = flash_mla_sparse_decode(
-                s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None
-            )[:, : core.heads]
+        lat = flash_mla_sparse_decode(
+            s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None
+        )[:, : core.heads]
         bmm_out(
             torch.transpose(lat, 0, 1),
             L.v_b_t,
@@ -1632,6 +1556,17 @@ class ModelingV2MistralLarge4Nvfp4Sm103Dep(
     # The engine builds this owner-only fp8_ds_mla latent pool in place of the DSA V2 manager
     # it resolves for the checkpoint's sparse attention config.
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
+
+    @classmethod
+    def check_deployment(
+        cls,
+        model_config: ModelConfig,
+        llm_args: Optional[TorchLlmArgs],
+        compute_capability: Tuple[int, int],
+    ) -> None:
+        _check_deployment(
+            "mistral_large_4_nvfp4__sm_103__dep", model_config, llm_args, compute_capability
+        )
 
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config

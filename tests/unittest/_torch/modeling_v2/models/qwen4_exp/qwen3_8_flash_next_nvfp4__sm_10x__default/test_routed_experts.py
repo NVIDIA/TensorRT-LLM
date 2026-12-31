@@ -122,17 +122,14 @@ def test_gate_up_input_scale_mismatch_is_refused() -> None:
 
 
 @pytest.mark.cpu_only
-def test_cutedsl_fc1_pairs_up_and_gate_rows_in_64_row_groups() -> None:
-    """Destination rows `[128k, 128k + 64)` hold up rows `[64k, 64k + 64)` and the next 64
-    hold the matching gate rows, which sit `I` rows later in the `[up ; gate]` stack."""
+@pytest.mark.parametrize(("rubin", "group"), [(False, 64), (True, 16)])
+def test_cutedsl_fc1_interleaves_the_runner_layout(rubin: bool, group: int) -> None:
     inter = 640
-    perm = W._fc1_perm(2 * inter, "cpu", SimpleNamespace(trunk_moe_backend="CUTEDSL"))
-    assert sorted(perm.tolist()) == list(range(2 * inter))
-    for k in range(inter // 64):
-        assert perm[128 * k : 128 * k + 64].tolist() == list(range(64 * k, 64 * k + 64))
-        assert perm[128 * k + 64 : 128 * k + 128].tolist() == list(
-            range(inter + 64 * k, inter + 64 * k + 64)
-        )
+    layout = SimpleNamespace(trunk_moe_backend="CUTEDSL", cutedsl_rubin_layout=rubin)
+    perm = W._fc1_perm(2 * inter, "cpu", layout)
+    up, gate = torch.arange(inter).view(-1, group), torch.arange(inter, 2 * inter).view(-1, group)
+    expected = torch.stack((gate, up) if rubin else (up, gate), dim=1).flatten()
+    assert torch.equal(perm, expected)
 
 
 @pytest.mark.cpu_only
@@ -173,6 +170,85 @@ def test_second_expert_copy_kept_only_where_its_launches_can_happen(
     assert M._moe_prefill_copy(one_rank, backend, max_num_tokens) is kept
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "one_rank, prefill_router, rows, launches",
+    [
+        (True, True, 12288, [12288]),
+        (True, True, 16384, [16384]),
+        (True, True, 24576, [24576]),
+        (True, True, 8192, [8192]),
+        (True, True, 24577, [8192, 8192, 8192, 1]),
+        (True, False, 12288, [8192, 4096]),
+        (False, True, 12288, [8192, 4096]),
+    ],
+)
+def test_one_rank_context_launch_up_to_24576_rows_is_one_runner_call(
+    monkeypatch, one_rank, prefill_router, rows, launches
+):
+    """Without the CuteDSL copy a one-rank context launch of 8193..24576 rows is one runner
+    call; its router logits still come from 8192-row GEMMs (cuBLAS picks its kernel by the row
+    count). A decode router, another layout or more rows keep the chunks."""
+    router_rows, runner_rows = [], []
+
+    def router(x, w):
+        router_rows.append(x.shape[0])
+        # Each row's id (exact in fp32) from its two bf16 digits.
+        ids = x[:, 0].float() * 256 + x[:, 1].float()
+        return ids[:, None].expand(-1, 4).contiguous()
+
+    def runner(logits, xq, xsf, *args):
+        assert xsf.numel() == xq.shape[0] * 2
+        ids = logits[:, 0].long()
+        # The codes and block scales handed with each chunk belong to the chunk's rows.
+        assert torch.equal(xq[:, 0].long(), ids % 256) and torch.equal(xq[:, 1].long(), ids // 256)
+        sf = xsf.view(torch.uint8).view(-1, 2).long()
+        assert torch.equal(sf[:, 0], ids % 256) and torch.equal(sf[:, 1], ids // 256)
+        runner_rows.append(logits.shape[0])
+        return logits[:, :1].expand(-1, 8).contiguous()
+
+    monkeypatch.setattr(M, "cublas_mm", router)
+    monkeypatch.setattr(M, "fp4_block_scale_moe_renorm_routed", runner)
+    core = SimpleNamespace(
+        one_rank=one_rank,
+        trunk_moe_backend="TRTLLM",
+        num_experts=4,
+        topk=2,
+        expert_inter=8,
+        expert_offset=0,
+        local_experts=4,
+    )
+    layer = SimpleNamespace(
+        router=None,
+        fc1_w_cd=None,
+        fc1_w=None,
+        fc1_s=None,
+        fc2_w=None,
+        fc2_s=None,
+        out1_scale=None,
+        out1_gate_scale=None,
+        out2_scale=None,
+    )
+    ids = torch.arange(rows)
+    x = torch.zeros(rows, 32, dtype=torch.bfloat16)
+    x[:, 0], x[:, 1] = (ids // 256).to(torch.bfloat16), (ids % 256).to(torch.bfloat16)
+    # NVFP4 codes (two a byte) and linear e4m3 block scales (one per 16 columns), flat; row-
+    # distinct, so a chunk handed another chunk's codes or scales fails the runner's check.
+    codes = torch.zeros(rows, 16, dtype=torch.uint8)
+    codes[:, 0], codes[:, 1] = (ids % 256).to(torch.uint8), (ids // 256).to(torch.uint8)
+    scales = torch.zeros(rows, 2, dtype=torch.uint8)
+    scales[:, 0], scales[:, 1] = (ids % 256).to(torch.uint8), (ids // 256).to(torch.uint8)
+    fp4 = (codes, scales.view(-1))
+    out = M._routed_experts(
+        core, x, layer, fp4, router if prefill_router else (lambda x, w: router(x, w))
+    )
+    assert out.shape == (rows, 8)
+    # Every row's output is its own, in row order, across the chunk boundaries.
+    assert torch.equal(out[:, 0], ids.float())
+    assert runner_rows == launches
+    assert router_rows == [min(8192, rows - lo) for lo in range(0, rows, 8192)]
+
+
 # ---- CuteDSL: the experts' geometry and gates ---------------------------------------------
 
 #: The trunk's routed experts: count, top-k, hidden, intermediate, NVFP4 block.
@@ -204,6 +280,10 @@ REFERENCE_TOLERANCE = 5e-3
 #: place moves an element at an e2m1 rounding boundary by a whole code: the token holding
 #: it differs by ~5e-3 while the mean stays near 5e-6. A wrong layout is still ~1.
 BACKEND_TOLERANCE = 2 * REFERENCE_TOLERANCE
+#: On SM107, Rubin FC2 reduces experts in bf16 (~4.9e-3 mean floor), so a rare 1-ULP E4M3
+#: block-scale tie flip in FC1 requantization can push an isolated token to ~1.5e-2 while
+#: 99.5%+ of tokens stay inside `BACKEND_TOLERANCE`.
+RUBIN_BACKEND_MAX_TOLERANCE = 2.5e-2
 
 
 # ---- CuteDSL: the checkpoint -------------------------------------------------
@@ -279,7 +359,10 @@ def _layer(backend: str, spread: bool) -> SimpleNamespace:
     one transform call per expert and tensor, stacked, then viewed as `_layer_views`
     views them."""
     ck = _checkpoint(spread)
-    core = SimpleNamespace(trunk_moe_backend=backend)
+    core = SimpleNamespace(
+        trunk_moe_backend=backend,
+        cutedsl_rubin_layout=torch.cuda.get_device_capability() == archs.SM_107,
+    )
 
     def stack(fn, *tensors):
         return torch.stack([fn(tuple(t[e] for t in tensors), core) for e in range(E)])
@@ -319,6 +402,26 @@ def _cutedsl_routed(layer, x, ids, weights) -> torch.Tensor:
     sc = layer.scalars
     tokens = x.shape[0]
     xq, xsf = fp4_quantize(x, sc["global_scale"], M._SF_VEC, False, SF_LINEAR)
+    if torch.cuda.get_device_capability() == archs.SM_107:
+        logits = weights.new_full((tokens, E), -torch.inf).scatter_(1, ids.long(), weights.log())
+        core = SimpleNamespace(
+            cutedsl_rubin_layout=True,
+            num_experts=E,
+            topk=K,
+            _moe_memset_stream=None,
+            _cute_dsl_moe_runners=M.prepare_cute_dsl_moe_runners(E, K, rubin=True),
+        )
+        layer = SimpleNamespace(
+            fc1_w=layer.fc1_w,
+            fc1_s=layer.fc1_s,
+            alpha1=sc["alpha1"],
+            fc2_w=layer.fc2_w,
+            fc2_s=layer.fc2_s,
+            alpha2=sc["alpha2"],
+            global_sf=sc["global_sf"],
+        )
+        out = torch.empty_like(x)
+        return M._cute_dsl_routed(core, layer, logits, xq, xsf, out)
     tile_expert, tile_limit, expanded_to_permuted, permuted_to_expanded, _, live_tiles = M.moe_sort(
         token_selected_experts=ids,
         token_final_scales=weights,
@@ -514,7 +617,12 @@ def test_cutedsl_matches_trtllm_gen_under_a_uniform_input_scale() -> None:
     assert torch.unique(ids[weights != 0]).numel() == E, "the routing misses an expert"
     err = _token_error(_routed("CUTEDSL", case, False), _routed("TRTLLM", case, False))
     print(f"[err] CUTEDSL vs TRTLLM {case}: mean {err.mean():.4e} max {err.max():.4e}")
-    assert err.max() <= BACKEND_TOLERANCE, (err.mean().item(), err.max().item())
+    if torch.cuda.get_device_capability() == archs.SM_107:
+        p995 = err.quantile(0.995)
+        assert p995 <= BACKEND_TOLERANCE, (err.mean().item(), p995.item(), err.max().item())
+        assert err.max() <= RUBIN_BACKEND_MAX_TOLERANCE, (err.mean().item(), err.max().item())
+    else:
+        assert err.max() <= BACKEND_TOLERANCE, (err.mean().item(), err.max().item())
 
 
 # ---- the NVFP4 draft experts --------------------------------------------------------------
@@ -657,8 +765,13 @@ def test_draft_shared_expert_overlap_preserves_serial_output(draft_experts, rows
         sh_gate=sh_gu[2 * INTER :].t(),
     )
     target = object.__new__(M.DecodeTarget)
+    # One rank: the routed window is `_mtp_routed_nvfp4`, as `serial` composes it.
     target.core = SimpleNamespace(
-        **vars(core), _mtp=weights, _side_stream=torch.cuda.Stream(), shared_inter=INTER
+        **vars(core),
+        _mtp=weights,
+        _side_stream=torch.cuda.Stream(),
+        shared_inter=INTER,
+        one_rank=True,
     )
     x = torch.randn(rows, H, generator=gen, device=DEV).to(torch.bfloat16)
 
@@ -680,3 +793,34 @@ def test_draft_shared_expert_overlap_preserves_serial_output(draft_experts, rows
             expected = serial().clone()
             graph.replay()
             torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+@_cuda
+@needs_cute_dsl_moe
+def test_cutedsl_fc2_selects_k2_kernel_on_sm103_and_matches_reference() -> None:
+    """On SM103 `_cutedsl_routed` calls `M.cute_dsl_nvfp4_grouped_gemm`, which selects the
+    `cd_fc2_k2` kernel behind the OpWrapper and stays within `REFERENCE_TOLERANCE` of the
+    independent float64 reference."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("K2 FC2 kernel specialization is SM103-only")
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import cd_fc2_k2
+
+    case = "weighted"
+    layer = _layer("CUTEDSL", True)
+    x, ids, weights = _problem(case)
+
+    tuner = AutoTuner.get()
+    with tuner.capture() as cap:
+        out = _cutedsl_routed(layer, x, ids, weights)
+    k2_runners = [
+        runner
+        for cfg in cap
+        for runner, _tactic in cfg
+        if getattr(runner, "kernel_class", None)
+        is cd_fc2_k2.Sm100BlockScaledContiguousGroupedGemmKernel
+    ]
+    assert k2_runners, "SM103 CuteDSL FC2 op did not select cd_fc2_k2 kernel"
+
+    err = _token_error(out.double(), _reference("CUTEDSL", case, True))
+    assert err.max() <= REFERENCE_TOLERANCE, (err.mean().item(), err.max().item())

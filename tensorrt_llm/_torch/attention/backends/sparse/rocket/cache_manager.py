@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Iterable, List, Optional, Union
 import torch
 from triton import next_power_of_2
 
-import tensorrt_llm
-import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -32,13 +30,12 @@ from .params import RocketKVParams
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, SparseAttentionConfig
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig as LlmKvCacheConfig
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
     from tensorrt_llm.sampling_params import SamplingParams
-
-ModelConfig = tensorrt_llm.bindings.ModelConfig
 
 ROCKET_KT_ROLE = DataRole("rocket_kt")
 """KVCacheManagerV2 buffer role of the per-layer RocketKV KT (key landmark) cache."""
@@ -218,6 +215,19 @@ class RocketKVCacheManager(KVCacheManager):
     def copy_kt_block_offsets(self, request_ids: List[int], block_offsets: torch.Tensor) -> None:
         self.kt_cache_manager.copy_block_offsets(request_ids, block_offsets)
 
+    def _sync_kt_rows(self, request: LlmRequest) -> None:
+        """Match KT cache rows to ``request``'s current KV token count."""
+        request_id = request.py_request_id
+        current_kt_rows = self.kt_cache_manager.num_sequences.get(request_id)
+        if current_kt_rows is None:
+            return
+        target_kt_rows = math.ceil(self.get_num_tokens(request) / self.page_size)
+        delta = target_kt_rows - current_kt_rows
+        if delta > 0:
+            self.kt_cache_manager.add_tokens(request_id, delta)
+        elif delta < 0:
+            self.kt_cache_manager.rewind_cache(request, -delta)
+
     def prepare_resources(self, scheduled_batch):
         super().prepare_resources(scheduled_batch)
         for req in scheduled_batch.context_requests:
@@ -227,10 +237,7 @@ class RocketKVCacheManager(KVCacheManager):
             self.kt_cache_manager.add_tokens(request_id, kt_token_num)
 
         for req in scheduled_batch.generation_requests:
-            request_id = req.py_request_id
-            num_tokens = req.max_beam_num_tokens + 1
-            if num_tokens % self.page_size == 1:
-                self.kt_cache_manager.add_tokens(request_id, 1)
+            self._sync_kt_rows(req)
 
     def update_resources(
         self,
@@ -243,13 +250,7 @@ class RocketKVCacheManager(KVCacheManager):
                 seq_len = request.get_num_tokens(0)
                 rewind_len = max(seq_len - 1 - self.prompt_budget, 0)
                 self.rewind_kv_cache(request, rewind_len)
-                # get the rewind length for kt cache
-                num_tokens = request.max_beam_num_tokens
-                updated_kt_token_num = num_tokens - rewind_len
-                rewind_len = math.ceil(num_tokens / self.page_size) - math.ceil(
-                    updated_kt_token_num / self.page_size
-                )
-                self.kt_cache_manager.rewind_cache(request, rewind_len)
+                self._sync_kt_rows(request)
 
     def free_resources(self, request):
         super().free_resources(request)

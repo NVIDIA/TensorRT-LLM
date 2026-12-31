@@ -269,8 +269,9 @@ def _record_metrics(
 
 
 def test_mx_accuracy_cases_have_references() -> None:
-    """CPU-only guard: every canary has a bare BF16 reference entry and a valid worker argv."""
+    """Check each canary's BF16 reference and smoke-test the parser with fixed GSM8K argv."""
     for case_id, case in _CASES_BY_ID.items():
+        assert isinstance(case, MxAccuracyCase)
         references = yaml.safe_load(
             (_REFERENCES_DIR / _TASK_REFERENCE_FILES[case.task]).read_text(encoding="utf-8")
         )

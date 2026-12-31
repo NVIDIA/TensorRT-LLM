@@ -226,7 +226,6 @@ def make_keyed_multimodal_param(
     *,
     item_hashes: list[list[int]] | None = None,
     embedding_lengths: list[int] | None = None,
-    kwargs_hash: str | None = "kwargs-a",
     local_embedding: torch.Tensor | None = None,
 ) -> MultimodalParams:
     if item_hashes is None:
@@ -249,7 +248,6 @@ def make_keyed_multimodal_param(
             [("image", i) for i in range(len(embedding_lengths))],
             output_embedding_lengths=embedding_lengths,
         ),
-        "mm_processor_kwargs_hash": kwargs_hash,
     }
     if local_embedding is not None:
         mm_data["multimodal_embedding"] = local_embedding
@@ -967,6 +965,28 @@ def test_standalone_encoder_uses_its_replica_mapping(size):
 
 
 @pytest.mark.cpu_only
+def test_standalone_encoder_checks_ulysses_support_before_construction():
+    config = ModelConfig(
+        pretrained_config=SimpleNamespace(architectures=["TestVisionModel"]),
+        mm_encoder_only=True,
+        mapping=Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"}),
+        multimodal_config=MultimodalConfig(),
+    )
+    tower = MagicMock(spec=torch.nn.Module)
+    with patch(
+        "tensorrt_llm._torch.models.modeling_auto.get_registered_vision_encoder",
+        return_value=(tower, None),
+    ):
+        with pytest.raises(ValueError, match="does not support Ulysses context parallelism"):
+            AutoModelForCausalLM.from_config(config)
+        tower.assert_not_called()
+
+        tower.supports_cp_ulysses = True
+        assert AutoModelForCausalLM.from_config(config) is tower.return_value
+        tower.assert_called_once_with(config, None)
+
+
+@pytest.mark.cpu_only
 def test_encoder_dp_does_not_revalidate_nested_text_submodels():
     config = ModelConfig(multimodal_config=MultimodalConfig(encoder_data_parallel_size=2))
     with (
@@ -1007,17 +1027,20 @@ def test_registered_multimodal_breakable_cuda_graph_support() -> None:
     from _torch.helpers import check_breakable_prefill_startup, make_stand_in_multimodal_model
 
     from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
+    from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenForCausalLM
     from tensorrt_llm._torch.models.modeling_utils import (
         DecoderModelForCausalLM,
         get_registered_model_class,
     )
 
+    # A decoder without an architecture registration of its own is given as its class.
     expected_decoders = {
         "Cosmos3EdgeForConditionalGeneration": "Cosmos3EdgeForCausalLM",
         "Cosmos3ForConditionalGeneration": "Qwen3ForCausalLM",
         "Exaone4_5_ForConditionalGeneration": "Exaone4ForCausalLM",
         "Gemma4ForConditionalGeneration": "Gemma4ForCausalLM",
         "Gemma4UnifiedForConditionalGeneration": "Gemma4ForCausalLM",
+        "MuseSparkForConditionalGeneration": MuseSparkOpenForCausalLM,
         "NemotronH_Nano_Omni_Reasoning_V3": "NemotronHForCausalLM",
         "NemotronH_Nano_VL_V2": "NemotronHForCausalLM",
         "NemotronH_Omni_Reasoning_V3": "NemotronHForCausalLM",
@@ -1041,7 +1064,9 @@ def test_registered_multimodal_breakable_cuda_graph_support() -> None:
             with pytest.raises(ValueError, match=f"does not support {model.__name__}"):
                 check_breakable_prefill_startup(wrapper)
             continue
-        decoder = get_registered_model_class(expected_decoders[arch])
+        decoder = expected_decoders[arch]
+        if isinstance(decoder, str):
+            decoder = get_registered_model_class(decoder)
         assert decoder is not None, arch
         wrapper = make_stand_in_multimodal_model(model, decoder, torch.nn.Identity())
         check_breakable_prefill_startup(wrapper)
@@ -1649,22 +1674,6 @@ def test_encoder_cache_logs_rejected_oversized_write():
     assert any("mm_encoder_cache: wrote 0 item entries, rejected=1" in msg for msg in messages)
 
 
-def test_encoder_cache_mm_processor_kwargs_do_not_collide():
-    model = CountingEncoderMultimodalModel(
-        make_embedding(hidden_size=4),
-        torch.tensor([7]),
-        encoder_cache_max_bytes=4096,
-    )
-    first = make_keyed_multimodal_param(kwargs_hash="kwargs-a")
-    second = make_keyed_multimodal_param(kwargs_hash="kwargs-b")
-
-    first_embeddings = model._get_or_encode_multimodal_embeddings([first])
-    second_embeddings = model._get_or_encode_multimodal_embeddings([second])
-
-    assert model.encode_calls == 2
-    assert not torch.equal(first_embeddings, second_embeddings)
-
-
 def test_disabled_encoder_cache_preserves_current_behavior():
     model = CountingEncoderMultimodalModel(
         make_embedding(hidden_size=4),
@@ -1679,24 +1688,16 @@ def test_disabled_encoder_cache_preserves_current_behavior():
     assert model._multimodal_encoder_cache is None
 
 
-@pytest.mark.parametrize(
-    "param",
-    [
-        MultimodalParams(
-            multimodal_data={
-                "image": {"pixel_values": torch.empty(1)},
-                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-                    [("image", 0)], output_embedding_lengths=[2]
-                ),
-                "mm_processor_kwargs_hash": "kwargs-a",
-            },
-            multimodal_runtime=make_runtime(2),
-        ),
-        make_keyed_multimodal_param(kwargs_hash=None),
-    ],
-    ids=["missing_hashes", "unserializable_kwargs"],
-)
-def test_unkeyable_requests_skip_persistent_encoder_cache(param):
+def test_unkeyable_requests_skip_persistent_encoder_cache():
+    param = MultimodalParams(
+        multimodal_data={
+            "image": {"pixel_values": torch.empty(1)},
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", 0)], output_embedding_lengths=[2]
+            ),
+        },
+        multimodal_runtime=make_runtime(2),
+    )
     model = CountingEncoderMultimodalModel(
         make_embedding(hidden_size=4),
         torch.tensor([7]),
@@ -1809,7 +1810,6 @@ def test_build_multimodal_encoder_input_slices_packed_grid_thw():
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0), ("image", 1), ("image", 2)], output_embedding_lengths=[2, 3, 1]
             ),
-            "mm_processor_kwargs_hash": "kw",
         },
     )
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))
@@ -1848,7 +1848,6 @@ def test_build_multimodal_encoder_input_stacked_crops_padding_to_miss_max_size()
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0), ("image", 1)], output_embedding_lengths=[1, 1]
             ),
-            "mm_processor_kwargs_hash": "kw",
         },
     )
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))
@@ -1883,7 +1882,6 @@ def test_build_multimodal_encoder_input_slices_audio_input_features():
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("audio", 0), ("audio", 1)], output_embedding_lengths=[1, 1]
             ),
-            "mm_processor_kwargs_hash": "kw",
         },
     )
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))

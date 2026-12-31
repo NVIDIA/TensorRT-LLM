@@ -217,7 +217,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, dep_refused
+from ..limits import checkpoint_dir, dep_refused, require_peer_memory
 from ..loaders import load_head
 from ..shared_expert import SharedExpertFp8
 from ..swa_tables import engine_swa_tables
@@ -1774,13 +1774,16 @@ class PrefillTarget:
         if (
             core._recovery is not None
         ):  # Encoder recovery: SWA reads from the recovery floor, history unpublished
+            swa_read_floor = int(core._recovery[1][0]) if len(segs) == 1 else 0
             hist_end, floor = (
                 maybe_pin_memory(torch.tensor(v, dtype=torch.int32)).to(
                     step.positions.device, non_blocking=True
                 )
                 for v in core._recovery
             )
-            ctx = dataclasses.replace(ctx, floor=floor[ctx.rid], hist_end=hist_end)
+            ctx = dataclasses.replace(
+                ctx, swa_read_floor=swa_read_floor, floor=floor[ctx.rid], hist_end=hist_end
+            )
         return core._run_layers(step, ctx, attn_metadata, input_ids, **kwargs)
 
 
@@ -1812,6 +1815,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep(
         refused = dep_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 dep target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         # The inherited shell builds the DSpark draft model and its worker from

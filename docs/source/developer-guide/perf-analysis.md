@@ -39,7 +39,7 @@ does not control all GPU memory management.
 
 #### CUTLASS reclamation validation
 
-`pytest tests/unittest/_torch/moe/test_workspace_cuda.py` checks BF16 output
+`pytest tests/unittest/_torch/moe/test_workspace.py::TestWorkspaceCUDA` checks BF16 output
 parity through growth, reclamation and regrowth, plus CUDA graph replay. It
 requires native libraries built from the same source revision. Run with each
 allocator separately using `PYTORCH_CUDA_ALLOC_CONF=backend:native` or
@@ -92,10 +92,9 @@ Set `TLLM_PROFILE_CUSTOM_REGIONS` before process startup. Unset, empty or
 whitespace-only values select `workflow,mpi,nccl,nanobind`; `kv` and `moe` are
 opt-in. Set `none` to disable all custom scopes, or list categories separated by
 commas. Invalid nonempty selections warn and use the defaults. Selection is
-cached for the process lifetime. Native NCCL scopes also require
-`ENABLE_NCCL_PROFILING`, which defaults to OFF. See the
-[shared profiler contract](profiler-metadata.md) for the capture prerequisites
-and execution-trace metadata format.
+cached for the process lifetime. Native NCCL and nanobind scopes also require
+their build options. See the [shared profiler contract](profiler-metadata.md)
+for the capture prerequisites and execution-trace metadata format.
 
 ### Enable GIL information in NVTX markers
 

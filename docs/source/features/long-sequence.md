@@ -76,4 +76,6 @@ TensorRT LLM treats the kv cache as a circular buffer to support this feature, w
 ```
 If the number of the provided elements in `KvCacheConfig.max_attention_window` is less than the number of layers, the provided list will be repeated multiple times to the number of layers to set unique values for each layer. However, it's important to note that the memory allocation for the kv cache still relies on the buffer's maximum value.
 
+In the PyTorch backend, Phi-3 checkpoints with a 4k context use a 2047-token sliding window in every layer. A larger `max_attention_window` does not widen the model's window. The executor rejects a value below `min(2047, max_seq_len)` in any layer at startup.
+
 Note that the `Sliding Window Attention` feature doesn't work with beam searching currently as the context kv cache is shared across beams.

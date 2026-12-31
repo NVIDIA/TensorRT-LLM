@@ -60,6 +60,7 @@ def _request(mm_data=None):
         sampling_config=None,
         py_multimodal_data=mm_data,
         raise_if_validation_failed=Mock(),
+        child_requests=[],
     )
 
 
@@ -164,6 +165,8 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
         "_handle_canceled_requests",
         "_handle_responses",
         "_handle_guided_decoder_errors",
+        "_handle_nonfinite_logits",
+        "_merge_pending_transfer_responses",
         "_maybe_prefetch_next_iter_mm_encoders",
         "_submit_encoder_step",
         "_run_encoder_step",
@@ -439,6 +442,7 @@ def _kv_cache_manager_shell():
     return manager
 
 
+@pytest.mark.post_merge
 def test_free_resources_releases_poisoned_request_without_reuse_store():
     """A poisoned release must advance the context cursor off position 0.
 
@@ -464,6 +468,7 @@ def test_free_resources_releases_poisoned_request_without_reuse_store():
     assert positions_at_call == [1]
 
 
+@pytest.mark.post_merge
 def test_free_resources_keeps_reuse_store_for_untagged_requests():
     manager = _kv_cache_manager_shell()
     request = SimpleNamespace(py_request_id=7, context_current_position=0)

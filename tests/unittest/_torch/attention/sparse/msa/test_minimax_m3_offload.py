@@ -43,7 +43,7 @@ from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import _introspection
+from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, _introspection
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(), reason="M3 offload needs an SM100-family GPU"
@@ -597,6 +597,8 @@ def test_m3_offload_matches_resident_across_partial_blocks_eviction_and_reseatin
             for buffer in layer.buffers:
                 assert buffer.is_sparse == (sparse and buffer.role != Role.INDEX_KEY)
             if sparse:
+                assert isinstance(layer, AttentionLayerConfig)
+                assert layer.sparse_cache is not None
                 assert layer.sparse_cache.include_partial_units
                 assert layer.sparse_cache.num_selected_blocks == TOPK * heads
                 assert layer.sparse_cache.max_cached_units == TOPK * heads + 1
@@ -907,8 +909,10 @@ def test_m3_offload_matches_resident_across_partial_blocks_eviction_and_reseatin
         assert permuted
         # What the fetches copied, in slices of one head's data for one unit. A unit read through
         # every head costs all of them; units some heads never read cost less.
-        _, misses = state.batch.peek_hit_miss_counter()
-        slices = state.batch.peek_copied_slices()
+        batch = state.batch
+        assert batch is not None
+        _, misses = batch.peek_hit_miss_counter()
+        slices = batch.peek_copied_slices()
         assert misses > 0
         assert misses <= slices <= misses * heads, (misses, slices, heads)
         if pattern == "shared":
@@ -949,7 +953,14 @@ def test_m3_offload_rejects_unsupported_rows(
     assert not metadata.sparse_offload_state.prepared
 
 
-def test_m3_offload_rejects_metadata_topk_mismatch() -> None:
+@pytest.mark.parametrize(
+    ("drafts", "error", "message"),
+    [
+        (0, ValueError, "top-k"),
+        (1, NotImplementedError, "non-speculative"),
+    ],
+)
+def test_m3_offload_rejects_incompatible_metadata(drafts, error, message) -> None:
     manager = _manager(DataType.FP8, 2, 40 * PAGE)
     try:
         metadata = SimpleNamespace(
@@ -957,10 +968,10 @@ def test_m3_offload_rejects_metadata_topk_mismatch() -> None:
             _msa_params=MiniMaxM3SparseMetadataParams(global_num_kv_heads=1, topk=TOPK),
             mapping=manager.mapping,
             beam_width=1,
-            max_total_draft_tokens=0,
+            max_total_draft_tokens=drafts,
             draft_kv_cache_manager=None,
         )
-        with pytest.raises(ValueError, match="top-k"):
+        with pytest.raises(error, match=message):
             MiniMaxM3MsaSparseAttentionMetadata._init_sparse_offload_state(metadata)
     finally:
         manager.shutdown()
@@ -1005,7 +1016,7 @@ def test_m3_sparse_block_table_keeps_padding_in_the_arena() -> None:
     state = SimpleNamespace(
         layers={1: SimpleNamespace(buffer_ids=[1], unit_tokens=PAGE, data_buffer_index=0)},
         fetched_indices={1: device([[[3, -1]], [[-1, -1]]])},
-        write_indices={1: device([[7], [-1]])},
+        write_indices={1: device([[[7]], [[-1]]])},
         batch_rows=device([0, -1]),
         active_request_count=device([1]),
         history_lengths=device([PAGE, 0]),
@@ -1031,7 +1042,7 @@ def test_m3_sparse_block_table_checks_coverage(monkeypatch: pytest.MonkeyPatch) 
     state = SimpleNamespace(
         layers={1: SimpleNamespace(buffer_ids=[1], unit_tokens=PAGE, data_buffer_index=0)},
         fetched_indices={1: fetched},
-        write_indices={1: device([[7]])},
+        write_indices={1: device([[[7]]])},
         batch_rows=device([0]),
         active_request_count=device([1]),
         history_lengths=device([PAGE]),

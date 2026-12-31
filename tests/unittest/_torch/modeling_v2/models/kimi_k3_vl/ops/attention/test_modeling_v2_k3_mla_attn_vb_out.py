@@ -293,6 +293,7 @@ def _check_counters(workspace: K3MlaAttnWorkspace, num_requests: int, launches: 
 EAGER_STEPS, GRAPH_STEPS = 2, 2
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:40] for c in op.CELLS])
 def test_cells(cell):
     """One step of layer 0: the gated output within 1e-2 (per request) of the fp32 reference and rerun-identical;
@@ -340,6 +341,7 @@ def test_cells(cell):
         cache.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:40] for c in op.CELLS])
 def test_layers_by_steps_eager_then_graph(cell):
     """LAYERS layers x EAGER_STEPS decode steps on one shared workspace, eagerly; then one step's LAYERS calls
@@ -414,6 +416,7 @@ def test_layers_by_steps_eager_then_graph(cell):
         cache.shutdown()
 
 
+@pytest.mark.post_merge
 def test_two_workspaces_interleaved():
     """Two workspaces with the layers' calls alternating between them over 3 no-cluster steps (8 requests at TP16):
     every output bit-identical to the same call on a new workspace, and each workspace's counters at 16 x its own
@@ -444,6 +447,7 @@ def test_two_workspaces_interleaved():
         cache.shutdown()
 
 
+@pytest.mark.post_merge
 def test_workspace_of_another_shape_is_refused():
     """Negative control. A TP16 call (one head group) given a workspace laid out for four head groups, an fp32
     tensor of the same size, or a buffer 8 elements short raises ValueError before any launch: neither the output
@@ -485,6 +489,7 @@ def test_create_refuses_capture():
             K3MlaAttnWorkspace.create(torch.device("cuda"), 1)
 
 
+@pytest.mark.post_merge
 def test_guard_refuses_incomplete_step():
     cache = _MlaCache(2, 8, 1, H, 15)
     try:

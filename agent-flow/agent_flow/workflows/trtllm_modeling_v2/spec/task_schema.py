@@ -23,11 +23,18 @@ import yaml
 from agent_flow.agent_runtime import AGENTS_FIELD, validate_agents
 
 from ..agents.roles import ROLES
-from ..infra.compute.environment import EnvironmentError, check_tmpdir, gpus_per_node
+from ..infra.compute.environment import AGENT_TMPDIRS, EnvironmentError, check_tmpdir, gpus_per_node
 from ..infra.compute.sessions import validate_sessions
 from ..infra.git import COMMIT_POLICY_FIELD, validate_commit_policy_block
 from .schema_keys import reject_unknown_keys
-from .variants import ANCHOR_RECORDED, ANCHOR_RELATIVE, VARIANTS_FIELD, validate_variants
+from .variants import (
+    ANCHOR_RECORDED,
+    ANCHOR_RELATIVE,
+    VARIANTS_FIELD,
+    base_unit,
+    is_variant,
+    validate_variants,
+)
 from .verification import DEPLOYMENT_FILES, VERIFICATION_FIELD
 from .verification import entries as verification_entries
 from .verification import validate as validate_verification
@@ -584,7 +591,11 @@ def _validate_environment(block: Any, errors: list[str]) -> None:
                     f"carry, got {type(value).__name__}"
                 )
         try:
-            check_tmpdir({str(k): str(v) for k, v in env.items()}, require_set=False)
+            check_tmpdir(
+                {str(k): str(v) for k, v in env.items()},
+                require_set=False,
+                names=AGENT_TMPDIRS,
+            )
         except EnvironmentError as exc:
             errors.append(f"'{ENVIRONMENT_FIELD}.env': {exc}")
 
@@ -1101,6 +1112,8 @@ def _resolve_spec_relative_paths(data: dict[str, Any], spec_dir: Path) -> None:
 
     accuracy = data.get(ACCURACY_FIELD)
     if isinstance(accuracy, dict):
+        if accuracy.get("dataset_path"):
+            accuracy["dataset_path"] = absolute(accuracy["dataset_path"])
         options = accuracy.get("llm_api_options")
         if isinstance(options, dict):
             accuracy["llm_api_options"] = {k: absolute(v) for k, v in options.items()}
@@ -1339,7 +1352,9 @@ def validate_task(data: dict[str, Any], task_path: str | Path) -> dict[str, Any]
 
 
 def features_through(task_data: Mapping[str, Any], unit: str) -> tuple[str, ...]:
-    """The features a unit's target implements: every feature up to it."""
+    """The features through a unit, or through the base unit of a variant."""
+    if is_variant(task_data, unit):
+        unit = base_unit(task_data, unit)
     features = [str(f) for f in task_data.get(FEATURES_FIELD) or ()]
     if unit not in features:
         return ()

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Any, Dict, Optional
+from typing import Any, Optional, Protocol
 
 import torch
 from torch import nn
@@ -96,6 +96,8 @@ class LinearAttention(nn.Module):
     def __init__(self, model_config: ModelConfig[PretrainedConfig],
                  config: PretrainedConfig):
         super().__init__()
+        if getattr(model_config, "lora_config", None) is not None:
+            raise ValueError("LinearAttention with LoRA is not supported yet.")
         self.linear_attn = _create_linear_from_configs(model_config, config)
 
     def forward(
@@ -115,6 +117,8 @@ class LinearMLP(nn.Module):
     def __init__(self, model_config: ModelConfig[PretrainedConfig],
                  config: PretrainedConfig):
         super().__init__()
+        if getattr(model_config, "lora_config", None) is not None:
+            raise ValueError("LinearMLP with LoRA is not supported yet.")
         self.linear_mlp = _create_linear_from_configs(model_config, config)
 
     def forward(self,
@@ -126,10 +130,24 @@ class LinearMLP(nn.Module):
         return self.linear_mlp(hidden_states)
 
 
+class _LayerConfig(Protocol):
+    no_op: bool
+    replace_with_linear: bool
+
+
+class _FFNConfig(_LayerConfig, Protocol):
+    ffn_mult: float
+
+
+class _BlockConfig(Protocol):
+    attention: _LayerConfig
+    ffn: _FFNConfig
+
+
 class NemotronNASDecoderLayer(DecoderLayer):
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig],
-                 block_config: Dict[str, Any], layer_idx: int):
+                 block_config: _BlockConfig, layer_idx: int):
         super().__init__()
         config = model_config.pretrained_config
         self.layer_idx = layer_idx
@@ -216,6 +234,7 @@ class NemotronNASModel(DecoderModel):
         ]
 
         vocab_size = config.vocab_size
+        weight = None
         self.has_custom_embed_tokens = False
         if hasattr(
                 model_config,
@@ -235,7 +254,7 @@ class NemotronNASModel(DecoderModel):
             dtype=config.torch_dtype,
         )
 
-        if self.has_custom_embed_tokens:
+        if weight is not None:
             with torch.no_grad():
                 if model_config.mapping.tp_size > 1:
                     weight = split_matrix_tp(

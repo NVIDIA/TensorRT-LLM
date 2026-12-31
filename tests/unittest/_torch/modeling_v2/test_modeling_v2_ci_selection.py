@@ -242,11 +242,19 @@ def test_accuracy_directories_are_targets(repo: Path = _REPO):
 
 # Families that ship directly constructed components without a registered model.
 # An exemption is invalid as soon as routing or registry imports are introduced.
-_COMPONENT_ONLY_FAMILIES: set[str] = {"inkling2"}
+_COMPONENT_ONLY_FAMILIES: set[str] = set()
 
 # Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
 # test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
 _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx": (
+        "the disaggregated context server of an attention-DP deployment on four GB300 GPUs with EP4 MegaMoE "
+        "experts and an NVFP4 index-K cache, which no CI stage or QA launcher starts"
+    ),
+    "kimi_k31/kimi_k31_pro_mxfp4__sm_103__helix8": (
+        "a disaggregated Helix CP8 generation server on eight GB300 GPUs behind a context server, "
+        "which no CI stage or QA launcher starts"
+    ),
     "kimi_k31/kimi_k31_pro_nvfp4__sm_107__helix8": (
         "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
         "on six trays), which no CI stage or QA launcher can start"
@@ -274,7 +282,8 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
     "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1": (
         "a disaggregated Helix CP16 MoE TP16 generation server behind 12 DWDP context servers "
         "(28 Rubin GPUs on seven trays); no CI stage or QA functional launcher starts this "
-        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+        "deployment (multi-node perf and natural-acceptance GSM8K accuracy coverage run via "
+        "qa/perf/llm_perf_multinode.yml)"
     ),
 }
 
@@ -284,22 +293,36 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
 
     ``routing.py`` imports each target class with ``from .<D>.<module> import <Class>``,
     so the target directory ``<D>`` is read from that import. CBTS reads targets the
-    same way, and tests a family whole while one of its returns is unknown.
+    same way, and tests a family whole while one of its returns is unknown. Each
+    non-component-only family's ``routing`` module must also be imported at top level
+    in ``models/__init__.py``.
     """
     problems = []
     waived = set()
+    registry = repo / _PY / "models/__init__.py"
+    registry_imports = []
+    top_level_imports = set()
+    if registry.is_file():
+        registry_imports = _imports(registry, repo)
+        for node in ast.parse(registry.read_text()).body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names, _ = _source.imported_names(node, _MODELS_PACKAGE)
+                top_level_imports.update(names)
+    else:
+        problems.append(f"{registry.relative_to(repo)}: missing")
     for family_dir in _families(repo):
         routing = family_dir / "routing.py"
         where = routing.relative_to(repo)
+        prefix = f"{_MODELS_PACKAGE}.{family_dir.name}"
+        imported = any(name == prefix or name.startswith(prefix + ".") for name in registry_imports)
         if family_dir.name in _COMPONENT_ONLY_FAMILIES:
-            registry = repo / _PY / "models/__init__.py"
-            prefix = f"{_MODELS_PACKAGE}.{family_dir.name}"
-            imported = any(
-                name == prefix or name.startswith(prefix + ".") for name in _imports(registry, repo)
-            )
             if routing.exists() or imported:
                 problems.append(f"{where}: component-only exemption has routing or registration")
             continue
+        if f"{prefix}.routing" not in top_level_imports:
+            problems.append(
+                f"{registry.relative_to(repo)}: does not import {family_dir.name}'s routing module"
+            )
         if not routing.is_file():
             problems.append(f"{where}: missing")
             continue
@@ -430,6 +453,21 @@ _NO_CI_STAGE = {
     ),
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
+    ),
+    "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm": (
+        "4 or 8 ranks on sm_107 (MoE Lamport/alltoall/allgather collectives); CI has only the "
+        "single-GPU GR100 stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
+    "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm": (
+        "4, 8 or 16 ranks on sm_107 (symmetric logits gather); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/mistral_large4/"
+        "mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py"
+    ): (
+        "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
 }
 
@@ -638,3 +676,39 @@ def test_feature_decorators_are_on_innermost_step_targets(repo: Path = _REPO):
                             f"@{name} without being listed in step_targets"
                         )
     assert not offenders, "\n".join(offenders)
+
+
+def test_unregistered_routed_family_fails_ci_selection(tmp_path: Path) -> None:
+    """An unregistered family in ``models/__init__.py`` fails routing validation."""
+    models_root = tmp_path / _PY / "models"
+    family_dir = models_root / "sample_family"
+    target_dir = family_dir / "sample_target"
+    target_dir.mkdir(parents=True)
+    (family_dir / "__init__.py").write_text("", encoding="utf-8")
+    (target_dir / "modeling.py").write_text("class SampleModel:\n    pass\n", encoding="utf-8")
+    (family_dir / "routing.py").write_text(
+        '@routes("SampleForCausalLM")\n'
+        "def route(*args):\n"
+        "    from .sample_target.modeling import SampleModel\n"
+        "    return SampleModel\n",
+        encoding="utf-8",
+    )
+    acc_dir = tmp_path / _ACC / "sample_family" / "sample_target"
+    acc_dir.mkdir(parents=True)
+    (acc_dir / "test_accuracy.py").write_text("def test_ok():\n    pass\n", encoding="utf-8")
+
+    for statement in (
+        "",
+        "from . import sample_family",
+        "from .sample_family import csrc",
+        "if False:\n    from .sample_family import routing",
+        "def later():\n    from .sample_family import routing",
+    ):
+        (models_root / "__init__.py").write_text(statement, encoding="utf-8")
+        with pytest.raises(AssertionError, match="models/__init__.py"):
+            test_every_routed_target_has_accuracy_tests(tmp_path)
+
+    (models_root / "__init__.py").write_text(
+        "from .sample_family import routing as sample_family_routing\n", encoding="utf-8"
+    )
+    test_every_routed_target_has_accuracy_tests(tmp_path)

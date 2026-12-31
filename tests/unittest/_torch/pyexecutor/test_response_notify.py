@@ -20,6 +20,8 @@ class _PyExecutorStandIn(SimpleNamespace):
     """The attributes the bound PyExecutor methods read, plus PyExecutor's own execution_error."""
 
     execution_error = PyExecutor.execution_error
+    _early_host_work = PyExecutor._early_host_work
+    _overlap_ctx_finish_first = PyExecutor._overlap_ctx_finish_first
 
 
 class _CountingCondition:
@@ -69,6 +71,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         _stage_responses=stage,
         _staged_responses=[],
         _staged_at=0,
+        _staged_retirements=[],
         _loop_iteration=7,
         gathers=gathers,
         phases=phases,

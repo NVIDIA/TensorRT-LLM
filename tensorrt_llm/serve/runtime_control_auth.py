@@ -15,6 +15,9 @@
 
 """Authentication for runtime-memory control endpoints."""
 
+# Note: tensorrt_llm/serve/api/visual_gen/_auth.py mirrors this wire protocol
+# for VisualGen CBTS import isolation; keep auth wire changes in sync.
+
 import hashlib
 import hmac
 import re

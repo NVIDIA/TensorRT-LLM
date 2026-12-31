@@ -342,6 +342,9 @@ def end_executor(token: ExecutorToken) -> None:
         triggers.release_oom_reporter(owner=token)
     finally:
         try:
+            from .. import claims
+
+            claims.forget_claims_of(token)
             tagging.forget_startup_of(token)
             pools.forget_released_tags()
         finally:

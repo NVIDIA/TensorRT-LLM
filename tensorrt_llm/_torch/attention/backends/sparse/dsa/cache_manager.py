@@ -12,11 +12,8 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import torch
 
-import tensorrt_llm
-import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -38,19 +35,14 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
-from ..offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
-    SparseOffloadCacheMixin,
-    SparseOffloadLayerDescriptor,
-)
+from ..offload import SparseOffloadCacheMixin, SparseOffloadLayerDescriptor
 from .params import DSAParams
 
 # A DSA selection names single tokens of the MLA latent.
 DSA_SPARSE_UNIT_TOKENS = 1
 
-ModelConfig = tensorrt_llm.bindings.ModelConfig
-
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, SparseAttentionConfig
 
 NVFP4_MLA_KV_CACHE_LAYOUT_ENV = "TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT"
@@ -69,7 +61,7 @@ def get_requested_nvfp4_mla_kv_cache_layout() -> str:
     residual E2M1 codes for the RoPE part when ``TRTLLM_NVFP4_MLA_RESIDUAL_QUANTIZATION`` is on,
     in the data pool and their E4M3 block scales in the scale pool, all under one global scale.
     ``auto`` (default) takes ``fp8rope`` for a cache that can hold records where PrimTS reads
-    them in place, and ``residual`` for any other;
+    them in place, unless the model target prefers the residual layout.
     :func:`resolve_nvfp4_mla_kv_cache_layout` settles it for one cache.
     """
     layout = os.environ.get(NVFP4_MLA_KV_CACHE_LAYOUT_ENV, NVFP4_MLA_AUTO_LAYOUT)
@@ -81,8 +73,19 @@ def get_requested_nvfp4_mla_kv_cache_layout() -> str:
     return layout
 
 
+def _prefers_nvfp4_mla_residual_layout(target: Optional[type], cache_kwargs: dict) -> bool:
+    return (
+        getattr(target, "prefers_nvfp4_mla_residual_layout", False)
+        and not cache_kwargs.get("is_draft")
+        and not cache_kwargs.get("is_disagg")
+    )
+
+
 def resolve_nvfp4_mla_kv_cache_layout(
-    record_unsupported_reason: Optional[str], mapping: Optional[Mapping] = None
+    record_unsupported_reason: Optional[str],
+    mapping: Optional[Mapping] = None,
+    *,
+    prefer_residual: bool = False,
 ) -> str:
     """Return the layout of one NVFP4 DSA latent cache: ``residual`` or ``fp8rope``.
 
@@ -95,12 +98,15 @@ def resolve_nvfp4_mla_kv_cache_layout(
         record_unsupported_reason: Why the cache cannot hold ``fp8rope`` records, worded as the
             predicate of a sentence about that layout; None if it can.
         mapping: The mapping the cache serves; Helix rules out the in-place read.
+        prefer_residual: Use the residual layout for ``auto`` on a model target tuned for gathering.
 
     Raises:
         ValueError: ``fp8rope`` is requested for a cache that cannot hold records.
     """
     requested = get_requested_nvfp4_mla_kv_cache_layout()
-    if requested == NVFP4_MLA_RESIDUAL_LAYOUT:
+    if requested == NVFP4_MLA_RESIDUAL_LAYOUT or (
+        requested == NVFP4_MLA_AUTO_LAYOUT and prefer_residual
+    ):
         return NVFP4_MLA_RESIDUAL_LAYOUT
     if record_unsupported_reason is not None:
         if requested == NVFP4_MLA_RECORD_LAYOUT:
@@ -547,6 +553,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     # The history is already NVFP4 here; only the mixed-precision high layers are added.
     _supports_mixed_precision_kv = True
     _own_pool_is_mixed_precision_low = True
+    # Offload resolves every verify and draft token of a request in one selection.
+    _sparse_offload_allows_speculation = True
 
     def __init__(
         self,
@@ -568,6 +576,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         max_beam_width: int = 1,
         sparse_attention_config: Optional["SparseAttentionConfig"] = None,
         pretrained_config=None,
+        modeling_v2_target: Optional[type] = None,
         **kwargs,
     ) -> None:
         if sparse_attention_config is None:
@@ -597,6 +606,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     head_dim, rope_head_dim, kv_cache_config, sparse_params.enable_kv_cache_offload
                 ),
                 mapping,
+                prefer_residual=_prefers_nvfp4_mla_residual_layout(modeling_v2_target, kwargs),
             )
             if dtype == DataType.NVFP4
             else None
@@ -984,11 +994,9 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             return None if leader is None else -(leader + 1)
 
         def cache_for(local_layer_idx: int):
-            return sparse_cache_config(
-                num_selected_units=self._sparse_offload_topk,
+            return self._sparse_offload_cache_config(
+                config,
                 unit_tokens=DSA_SPARSE_UNIT_TOKENS,
-                tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
                 selection_id=selection_id(local_layer_idx),
             )
 
@@ -1122,16 +1130,18 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         """Count the offload state, the latent writer's one-token page table and the
         indices the sparse attention reads.
 
-        Per Batch row, the page table holds a K and a V offset and the write slots
-        one entry, since an offloading step has one query token per request, and the
-        attention reads ``topk`` merged indices. Both metadata copies hold them.
+        Per Batch row and query token a request may feed a step, the page table
+        holds a K and a V offset and the write slots one entry, and the attention
+        reads ``topk`` merged indices. Each metadata holding the offload state
+        holds them too.
         """
         scratch = super().get_sparse_offload_scratch_bytes(config)
         if scratch:
-            writer_entries = 3 * self.max_batch_size
-            attn_index_entries = self.max_batch_size * self._sparse_offload_topk
+            query_rows = self.max_batch_size * config.sparse_queries_per_request
+            writer_entries = 3 * query_rows
+            attn_index_entries = query_rows * self._sparse_offload_topk
             scratch += (
-                SPARSE_OFFLOAD_STATE_COPIES
+                self._sparse_offload_state_copies()
                 * (writer_entries + attn_index_entries)
                 * torch.int32.itemsize
             )
@@ -1172,6 +1182,9 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                     head_dim, rope_head_dim, kwargs.get("kv_cache_config"), False
                 ),
                 mapping,
+                prefer_residual=_prefers_nvfp4_mla_residual_layout(
+                    getattr(model_config, "modeling_v2_target", None), kwargs
+                ),
             )
             residual_dim = get_nvfp4_mla_kv_cache_storage_extra_dim(rope_head_dim, layout)
             num_attention_layers = KVCacheManager._resolve_num_attention_layers(
