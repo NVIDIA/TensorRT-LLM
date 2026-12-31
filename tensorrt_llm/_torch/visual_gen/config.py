@@ -580,42 +580,59 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         return result
 
     @classmethod
-    def _try_load_safetensors_config(cls, checkpoint_path: Path) -> Optional[Dict]:
-        """Try to read embedded config from a single-safetensors checkpoint.
+    def _try_load_safetensors_config(
+        cls, checkpoint_path: Path, *, detect_pipeline: bool = False
+    ) -> Optional[Dict]:
+        """Read a native checkpoint. Skip auxiliary files when scanning a directory.
 
-        Accepts either a directory (globs for ``*.safetensors``) or a direct
-        path to a ``.safetensors`` file.
-
-        Returns the full config dict if found, ``None`` otherwise.
+        Args:
+            checkpoint_path: Checkpoint directory or explicit safetensors file.
+            detect_pipeline: Require native LTX metadata and skip quantization parsing.
         """
         try:
             import safetensors.torch
+            from safetensors import SafetensorError
         except ImportError:
             return None
 
-        if checkpoint_path.is_file() and checkpoint_path.suffix == ".safetensors":
-            sft_files = [checkpoint_path]
-        else:
-            sft_files = sorted(checkpoint_path.glob("*.safetensors"))
-
-        if not sft_files:
-            return None
-
-        try:
-            with safetensors.torch.safe_open(str(sft_files[0]), framework="pt") as f:
-                meta = f.metadata()
-                if meta and "config" in meta:
+        explicit = checkpoint_path.is_file() and checkpoint_path.suffix == ".safetensors"
+        candidates = (
+            [checkpoint_path] if explicit else sorted(checkpoint_path.glob("*.safetensors"))
+        )
+        for path in candidates:
+            try:
+                with safetensors.torch.safe_open(str(path), framework="pt") as f:
+                    meta = f.metadata()
+                    if not meta or "config" not in meta:
+                        continue
                     config = json.loads(meta["config"])
-                    if "quantization_config" in meta:
-                        config["quantization_config"] = json.loads(meta["quantization_config"])
-                    elif "_quantization_metadata" in meta:
-                        qmeta = json.loads(meta["_quantization_metadata"])
-                        converted = cls._convert_quantization_metadata(qmeta, list(f.keys()))
-                        if converted:
-                            config["quantization_config"] = converted
-                    return config
-        except Exception:
-            pass
+                    if not isinstance(config, dict):
+                        continue
+                    if (detect_pipeline or not explicit) and not (
+                        isinstance(config.get("transformer"), dict)
+                        and any(isinstance(config.get(key), dict) for key in ("vae", "audio_vae"))
+                    ):
+                        continue
+                    if detect_pipeline:
+                        return config
+                    keys = list(f.keys()) if "_quantization_metadata" in meta else []
+            except (OSError, SafetensorError, json.JSONDecodeError):
+                continue
+
+            try:
+                if "quantization_config" in meta:
+                    config["quantization_config"] = json.loads(meta["quantization_config"])
+                elif "_quantization_metadata" in meta:
+                    qmeta = json.loads(meta["_quantization_metadata"])
+                    if not isinstance(qmeta, dict) or not isinstance(qmeta.get("layers", {}), dict):
+                        return None
+                    converted = cls._convert_quantization_metadata(qmeta, keys)
+                    if converted:
+                        config["quantization_config"] = converted
+            except json.JSONDecodeError:
+                # A corrupt quantization record must not select a different model.
+                return None
+            return config
         return None
 
     @classmethod
@@ -668,7 +685,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
         from .modeling_v2.models.longlive.checkpoint import is_longlive2_checkpoint
-        from .pipeline_registry import PipelineComponent, _is_native_ltx_config
+        from .pipeline_registry import PipelineComponent
 
         component = PipelineComponent.TRANSFORMER
         checkpoint_path = Path(checkpoint_dir)
@@ -752,17 +769,11 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         else:
             # ---------- Native checkpoint formats ----------
             native_config = cls._try_load_safetensors_config(checkpoint_path)
-            is_native_ltx = _is_native_ltx_config(native_config)
 
-            if not is_native_ltx and is_longlive2_checkpoint(checkpoint_path):
-                # The native LongLive checkpoint contains the fixed 5B denoiser.
-                pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
-                component_config_dicts[component] = vars(pretrained_config)
-                if "enable" not in torch_compile_cfg.model_fields_set:
-                    # This target requires eager execution.
-                    torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
-            elif native_config is not None:
-                if is_native_ltx:
+            if native_config is not None:
+                if "transformer" in native_config and (
+                    "vae" in native_config or "audio_vae" in native_config
+                ):
                     from .models.ltx23.pipeline_ltx23 import detect_native_ltx_pipeline
 
                     if detect_native_ltx_pipeline(native_config) == "LTX23Pipeline":
@@ -804,6 +815,17 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                             cleaned.append(entry)
                         qc["ignore"] = cleaned
                     pretrained_config.quantization_config = qc
+            elif (
+                is_longlive2_checkpoint(checkpoint_path)
+                # Keep a native LTX config error if quantization metadata is invalid.
+                and cls._try_load_safetensors_config(checkpoint_path, detect_pipeline=True) is None
+            ):
+                # The native LongLive checkpoint contains the fixed 5B denoiser.
+                pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
+                component_config_dicts[component] = vars(pretrained_config)
+                if "enable" not in torch_compile_cfg.model_fields_set:
+                    # This target requires eager execution.
+                    torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
             else:
                 raise ValueError(
                     f"Config not found at {checkpoint_dir}. "

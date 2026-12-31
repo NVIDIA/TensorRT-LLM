@@ -64,14 +64,6 @@ if TYPE_CHECKING:
 _PipelineResolver = Callable[["DiffusionPipelineConfig", str], Type["BasePipeline"]]
 
 
-def _is_native_ltx_config(config: object) -> bool:
-    return (
-        isinstance(config, dict)
-        and "transformer" in config
-        and ("vae" in config or "audio_vae" in config)
-    )
-
-
 class PipelineComponent(str, Enum):
     """Identifiers for Diffusers-pipeline components.
 
@@ -324,35 +316,21 @@ class AutoPipeline:
         """Detect pipeline type from safetensors metadata config."""
         from pathlib import Path
 
-        p = Path(checkpoint_dir)
-        if p.is_file() and p.suffix == ".safetensors":
-            sft_files = [p]
-        else:
-            sft_files = sorted(p.glob("*.safetensors"))
-        if not sft_files:
+        from .config import DiffusionPipelineConfig
+
+        config = DiffusionPipelineConfig._try_load_safetensors_config(
+            Path(checkpoint_dir), detect_pipeline=True
+        )
+        if config is None:
             return None
 
-        try:
-            import safetensors.torch
+        # Imported here because pipeline_ltx23 imports register_pipeline from
+        # this module at import time.
+        from .models.ltx23.pipeline_ltx23 import detect_native_ltx_pipeline
 
-            with safetensors.torch.safe_open(str(sft_files[0]), framework="pt") as f:
-                meta = f.metadata()
-                if not meta or "config" not in meta:
-                    return None
-                config = json.loads(meta["config"])
-        except Exception:
-            return None
-
-        if _is_native_ltx_config(config):
-            # Imported here because pipeline_ltx23 imports register_pipeline from
-            # this module at import time.
-            from .models.ltx23.pipeline_ltx23 import detect_native_ltx_pipeline
-
-            detected = detect_native_ltx_pipeline(config)
-            logger.info(
-                f"AutoPipeline: Detected {detected} native checkpoint "
-                f"(safetensors metadata) at {checkpoint_dir}"
-            )
-            return detected
-
-        return None
+        detected = detect_native_ltx_pipeline(config)
+        logger.info(
+            f"AutoPipeline: Detected {detected} native checkpoint "
+            f"(safetensors metadata) at {checkpoint_dir}"
+        )
+        return detected

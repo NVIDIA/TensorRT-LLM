@@ -114,7 +114,7 @@ class LayerNorm(OpWrapper):
     certified: one kernel launch, runs unchanged under `inference_mode`,
     CUDA-graph capturable after a warm-up call compiles the Triton kernel (a
     1024-row capture replayed on refilled input is bitwise the eager call).
-    The call site is eager-only.
+    `test_flash_next_fp8_vision_cuda_graph_replay_matches_eager` covers capture in the FP8 tower.
     """
 
     def __call__(

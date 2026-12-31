@@ -51,16 +51,29 @@ def test_native_checkpoint_routing(tmp_path: Path, local_vae: bool, enable: bool
     assert CHECKPOINT_FILE in PIPELINE_REGISTRY[PIPELINE_NAME].download_patterns
 
 
-def test_safetensors_metadata_takes_precedence_over_longlive(tmp_path: Path) -> None:
+@pytest.mark.parametrize("quantization_metadata", [None, "{"])
+def test_safetensors_metadata_takes_precedence_over_longlive(
+    tmp_path: Path, quantization_metadata: str | None
+) -> None:
+    """Keep native LTX routing when a LongLive archive shares the directory."""
     with ZipFile(tmp_path / CHECKPOINT_FILE, mode="w") as archive:
         archive.writestr("longlive2_merged_generator/data.pkl", b"")
+    save_file({}, tmp_path / "auxiliary.safetensors")
     metadata = {"transformer": {"num_layers": 4}, "vae": {}}
+    file_metadata = {"config": json.dumps(metadata)}
+    if quantization_metadata is not None:
+        file_metadata["quantization_config"] = quantization_metadata
     save_file(
         {"weight": torch.zeros(1)},
         tmp_path / "ltx-2.safetensors",
-        metadata={"config": json.dumps(metadata)},
+        metadata=file_metadata,
     )
     assert AutoPipeline._detect_from_checkpoint(str(tmp_path)) == "LTX2Pipeline"
+    if quantization_metadata is not None:
+        with pytest.raises(ValueError, match="Config not found"):
+            DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+        return
+
     config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
     assert config.primary_pretrained_config.num_layers == 4
     assert config.extra_attrs["monolithic_safetensors_config"] == metadata

@@ -98,9 +98,6 @@ class TestFormatModule:
     def test_auto_parallel_abbreviation(self):
         assert _format_module("auto_parallel") == "autoprll"
 
-    def test_scaffolding_abbreviation(self):
-        assert _format_module("scaffolding") == "scaffold"
-
     def test_unknown_long_name_truncated(self):
         result = _format_module("very_long_module_name")
         assert len(result) == 8

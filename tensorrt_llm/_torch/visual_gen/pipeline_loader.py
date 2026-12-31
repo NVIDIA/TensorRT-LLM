@@ -155,6 +155,8 @@ class PipelineLoader:
                         "workflow", entry.defaults.get("workflow", "generation")
                     ),
                     revision=revision,
+                    pipeline_config=self.args.pipeline_config,
+                    cache_backend=self.args.cache_backend,
                 )
             if entry is not None and entry.download_patterns:
                 local_dir = download_hf_partial(
