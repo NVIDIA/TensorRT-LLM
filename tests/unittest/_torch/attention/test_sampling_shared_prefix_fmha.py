@@ -15,17 +15,17 @@
 """Tests for the opt-in sampling_shared_prefix FMHA library (n-sample requests with a linear draft,
 KV cache manager V2).
 
-The grouping and the cost model run on the host; the planner and the shared-prefix kernels need
-a supported GPU and are checked against float64 references. The end-to-end tests run EAGLE-3 n-sampling
-with and without the library on Qwen3-8B and on Qwen2.5-7B-Instruct, each with an EAGLE-3 draft
-trained for it, loaded from ``llm_models_root()`` (a test fails when its checkpoints are not staged
-there).
+The grouping and the cost model run on the CPU. The tests check the planner and the shared-prefix
+kernels against float64 references on a supported GPU. The end-to-end tests compare EAGLE-3
+n-sampling with and without the library on Qwen3-8B and Qwen2.5-7B-Instruct. Each test requires
+the target and its EAGLE-3 draft under ``llm_models_root()``. Missing checkpoints fail the test.
 """
 
 import contextlib
 import math
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -454,6 +454,28 @@ def test_kernel_backend_per_compute_capability(capability, expected, monkeypatch
     monkeypatch.setattr(fa4_kernels, "_fa4_sm", lambda index: capability[0] * 10 + capability[1])
     monkeypatch.setattr(shared_prefix_fa4, "fa4_forward", lambda: object())
     assert lib._kernel_backend(128, torch.bfloat16, None) == expected
+
+
+@pytest.mark.cpu_only
+def test_fa4_arch_support_follows_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the current device on each call and cache its capability by device index."""
+    from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4
+
+    capability = Mock(side_effect=[(10, 0), (10, 3), (9, 0), (10, 7)])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", Mock(side_effect=[0, 1, 1, 0]))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    fa4._fa4_sm_for_index.cache_clear()
+    try:
+        assert fa4.fa4_arch_supported()
+        assert fa4.fa4_arch_supported(supported_sms=(103,))
+        assert fa4.fa4_arch_supported()
+        assert not fa4.fa4_arch_supported(supported_sms=(103,))
+        assert fa4.fa4_arch_supported("cuda:2")
+        assert not fa4.fa4_arch_supported("cuda:3")
+        assert capability.call_args_list == [call(0), call(1), call(2), call(3)]
+    finally:
+        fa4._fa4_sm_for_index.cache_clear()
 
 
 @pytest.mark.cpu_only

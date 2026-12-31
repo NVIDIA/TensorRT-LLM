@@ -903,9 +903,13 @@ class BeamSharedPrefixFmha(PhasedFmha):
         if QuantMode(getattr(attn, "quant_mode", 0)).has_kv_cache_quant():
             return False
         if _fa4_requested() and not _fa4_supported(head_dim, torch.bfloat16, None):
+            from .flash_attn4_kernels import FA4_SUPPORTED_SMS
+
+            architectures = ", ".join(f"SM{sm}" for sm in FA4_SUPPORTED_SMS)
             logger.warning(
-                f"{LIB_NAME}: {BACKEND_ENV}={FA4_BACKEND} requires FlashAttention-4 on a supported "
-                "GPU, bf16 and head size 64 or 128. The library declines this layer."
+                f"{LIB_NAME}: {BACKEND_ENV}={FA4_BACKEND} requires flash_attn.cute, "
+                f"a GPU with one of [{architectures}], BF16 and head size 64 or 128. "
+                "The library declines this layer."
             )
             return False
         # The module must apply any position embedding itself (it hands the backend none); this

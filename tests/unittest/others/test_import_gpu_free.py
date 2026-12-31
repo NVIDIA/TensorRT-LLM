@@ -85,6 +85,7 @@ def test_import_tensorrt_llm_is_gpu_free():
     nor initialize a CUDA context.
     """
     result = _run_gpu_free("""\
+        import inspect
         import os
         import tensorrt_llm
         from tensorrt_llm import deep_gemm
@@ -102,37 +103,22 @@ def test_import_tensorrt_llm_is_gpu_free():
         assert configured == [False], (
             "Engine-module import configured DeepGEMM before startup settings were applied"
         )
+
+        # The FA4 loader must expose both vision call signatures without a CUDA context.
+        from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_kernels import fa4_forward
+
+        forward = fa4_forward()
+        assert forward is not None
+        signature = inspect.signature(forward)
+        options = dict(softmax_scale=72**-0.5, causal=False, out=None)
+        signature.bind(None, None, None, **options)
+        signature.bind(
+            None, None, None, cu_seqlens_q=None, cu_seqlens_k=None,
+            max_seqlen_q=13, max_seqlen_k=13, **options,
+        )
         """)
     assert result.returncode == 0, (
         "`import tensorrt_llm` failed with CUDA_VISIBLE_DEVICES=''\n"
         f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
     )
-    assert _SENTINEL in result.stdout
-
-
-def test_vision_fa4_loader_and_device_switch() -> None:
-    """The common FA4 loader accepts vision output and follows the current CUDA device."""
-    result = _run_gpu_free("""\
-        import inspect
-        from unittest.mock import patch
-        from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4
-
-        forward = fa4.fa4_forward()
-        assert forward is not None
-        inspect.signature(forward).bind(None, None, None, softmax_scale=72**-0.5, causal=False, out=None)
-
-        # Implicit devices can change between layers in the same process.
-        with (
-            patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(torch.cuda, "current_device", side_effect=[0, 1, 1, 0]),
-            patch.object(torch.cuda, "get_device_capability", side_effect=[(10, 0), (10, 3), (9, 0), (10, 7)]),
-        ):
-            assert fa4.fa4_arch_supported()
-            assert fa4.fa4_arch_supported(supported_sms=(103,))
-            assert fa4.fa4_arch_supported()
-            assert not fa4.fa4_arch_supported(supported_sms=(103,))
-            assert fa4.fa4_arch_supported("cuda:2")
-            assert not fa4.fa4_arch_supported("cuda:3")
-        """)
-    assert result.returncode == 0, result.stdout + result.stderr
     assert _SENTINEL in result.stdout

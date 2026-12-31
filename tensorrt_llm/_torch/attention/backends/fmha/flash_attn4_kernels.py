@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlashAttention-4 (CuTe DSL) generation kernels shared by the FA4 FMHA libraries.
+"""FlashAttention-4 (CuTe DSL) helpers for vision context and generation.
 
-``flash_attn4_generation`` (decode and linear speculative verification) and the shared-prefix
-attention of ``shared_prefix_fa4`` / ``sampling_shared_prefix`` both use:
+``flash_attn4_context``, ``flash_attn4_generation`` and ``shared_prefix_fa4`` use
+``fa4_arch_supported`` to check GPU support. They use ``fa4_forward`` to load the forward
+kernel. The loader returns None if it cannot import ``flash_attn.cute``.
 
-* ``fa4_forward``: FA4's forward, or None when ``flash_attn.cute`` cannot be imported;
+Generation and shared-prefix attention also use the following paged KV helpers.
+
 * ``rope_write_kv_paged`` / ``write_kv_paged``: the step's RoPE and its K/V written into the paged
   pool at ``kv_len - q_len + j``, in one launch (``fused_rope_supported`` says which rotary
   embeddings it reproduces);
@@ -75,7 +77,14 @@ def fa4_arch_supported(
     *,
     supported_sms: tuple[int, ...] = FA4_SUPPORTED_SMS,
 ) -> bool:
-    """Check the architecture coverage of the requested FA4 path."""
+    """Check whether the GPU architecture supports the requested FA4 path.
+
+    Args:
+        device: CUDA device to check. An omitted device or index selects the current GPU.
+        supported_sms: Compute capabilities as ``major * 10 + minor``. The default
+            ``FA4_SUPPORTED_SMS`` covers generation and shared-prefix attention.
+            Vision context passes ``(103,)``.
+    """
     if not torch.cuda.is_available():
         return False
     index = torch.device(device).index if device is not None else None
