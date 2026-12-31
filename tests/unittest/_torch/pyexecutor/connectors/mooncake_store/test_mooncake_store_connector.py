@@ -6244,20 +6244,68 @@ def egm_env(store_config, monkeypatch):
 
 
 def test_store_transport_must_agree_across_ranks(monkeypatch):
-    def resolve(protocol):
-        return lambda: (SimpleNamespace(protocol=protocol), 1)
+    def resolve(protocol, chain=False, saves=True):
+        config = SimpleNamespace(
+            protocol=protocol,
+            host_tier_chain=chain,
+            role=SimpleNamespace(saves=saves),
+            capacity_only=False,
+        )
+        return lambda: (config, 1)
 
-    monkeypatch.setattr(worker_module, "mpi_allgather", lambda answer: [answer, ("nvlink", None)])
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: [answer, (("nvlink", (False, False)), None)]
+    )
     agree = worker_module._agreed_store_transport(resolve("nvlink"), 2)
     assert agree[0].protocol == "nvlink"
-    with pytest.raises(ValueError, match="disagree"):
+    with pytest.raises(ValueError, match="disagree on the store protocol"):
         worker_module._agreed_store_transport(resolve("rdma"), 2)
     # A rank that fails alone still joins the exchange, so its peers fail too.
     monkeypatch.setattr(
-        worker_module, "mpi_allgather", lambda answer: [("rdma", None), (None, "half-switched")]
+        worker_module,
+        "mpi_allgather",
+        lambda answer: [(("rdma", (False, False)), None), (None, "half-switched")],
     )
     with pytest.raises(RuntimeError, match="rank 1: half-switched"):
         worker_module._agreed_store_transport(resolve("rdma"), 2)
+
+
+@pytest.mark.parametrize(
+    "mine, peer, agreed",
+    [
+        ((True, True), (True, True), True),
+        ((False, True), (False, True), True),
+        # A reader's chain setting does nothing, so it never disagrees.
+        ((True, False), (False, False), True),
+        # A peer whose client config predates the chain keys.
+        ((True, True), (False, True), False),
+    ],
+    ids=["both_chain", "both_default", "readers", "mixed"],
+)
+def test_store_ranks_must_agree_on_the_host_tier_chain(monkeypatch, mine, peer, agreed):
+    """A chaining rank joins the host-tier quota collective; a peer that does not would stall it."""
+    sent = []
+
+    def config(chain, saves):
+        return SimpleNamespace(
+            protocol="rdma",
+            host_tier_chain=chain,
+            role=SimpleNamespace(saves=saves),
+            capacity_only=False,
+        )
+
+    peer_answer = (("rdma", (peer[0] and peer[1], False)), None)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, peer_answer]
+    )
+    prepare = lambda: (config(*mine), 1)  # noqa: E731
+    if agreed:
+        assert worker_module._agreed_store_transport(prepare, 2)[0].protocol == "rdma"
+    else:
+        with pytest.raises(ValueError, match="host_tier_chain or the capacity role"):
+            worker_module._agreed_store_transport(prepare, 2)
+    # Every rank joins the one exchange, before any store opens.
+    assert len(sent) == 1
 
 
 @contextlib.contextmanager
@@ -6363,6 +6411,21 @@ def test_node_budget_counts_the_segment_the_donor_mounts(
         assert counted == {3 * gib // 2: 3 * gib // 2, gib: gib}
 
 
+def test_a_zero_byte_connector_over_egm_still_checks_the_donors_pool(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    checked, adopted = [], []
+    set_pool_setting(store_config, global_segment_size=0)
+    monkeypatch.setattr(worker_module, "check_store_pool", lambda *pool: checked.append(pool))
+    monkeypatch.setattr(
+        worker_module, "adopt_store_segment", lambda size, *a, **kw: adopted.append(size) or size
+    )
+    with make_worker(fake_store):
+        pass
+    # The pool is checked; only the adoption is skipped.
+    assert checked == [("127.0.0.1:50051", "http://127.0.0.1:8080/metadata")] and adopted == []
+
+
 def test_worker_over_egm_counts_no_segment_once_lending_stopped(
     store_config, fake_store, monkeypatch, egm_env
 ):
@@ -6423,7 +6486,10 @@ def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store,
     with pytest.raises(ValueError, match="cannot afford"):
         with make_worker(fake_store):
             pass
-    assert sent == [("tcp", None), (None, "ValueError: node cannot afford the segment")]
+    assert sent == [
+        (("tcp", (False, False)), None),
+        (None, "ValueError: node cannot afford the segment"),
+    ]
 
     sent.clear()
     monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)

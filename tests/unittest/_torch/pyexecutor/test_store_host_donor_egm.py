@@ -388,7 +388,7 @@ def test_a_segment_that_raises_after_registering_counts_as_lent(logs, monkeypatc
 def test_uncharged_segments_warn_and_a_fixed_late_size_is_lent_in_full(logs, tmp_path):
     # The job cgroup sees a quarter of each segment, as on a platform where EGM
     # is not charged to it. Both sockets' fixed late shares are still lent in
-    # full, and no marker stops the server's other ranks on the node.
+    # full, and no permit is issued that could stop the server's other ranks.
     node = Node()
     driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
     shares = [shd.DonorShare(0, 8 * GIB, 50 * GIB), shd.DonorShare(1, 8 * GIB, 50 * GIB)]
@@ -403,7 +403,7 @@ def test_uncharged_segments_warn_and_a_fixed_late_size_is_lent_in_full(logs, tmp
     assert first["lent"] == second["lent"] == 50 * GIB and first["short"] == second["short"] == 0
     uncharged = records(logs, f"{shd.EGM_TAG}_UNCHARGED")
     assert [record["phase"] for record in uncharged] == ["startup", "startup", "late", "late"]
-    assert not list(tmp_path.glob("egm-uncharged-*"))
+    assert not list(tmp_path.glob("egm-*"))
     assert donor.close() and all(store.closed for store in driver.stores)
 
 
@@ -434,13 +434,14 @@ def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(l
     auto = _late_auto()
     uncharged = Driver(node, {0: 10**15}, charge=0.25)
     first = make_donor([], node, uncharged, node_lock=lock, late_auto=auto)
-    first.set_egm_scope("server")
-    first._lend_egm_locked("late", 0, 8 * GIB)
-    assert first._egm_stop == "egm_uncharged"
     share = shd.DonorShare(0, 0, 4 * GIB)
     driver = Driver(node, {0: 10**15, 1: 10**15})
     peer = make_donor([share], node, driver, local_rank=1, node_lock=lock, late_auto=auto)
+    # Every rank takes the scope at startup, before any rank lends.
+    first.set_egm_scope("server")
     peer.set_egm_scope("server")
+    first._lend_egm_locked("late", 0, 8 * GIB)
+    assert first._egm_stop == "egm_uncharged"
     # The late pass would size this zero-budget AUTO share to nothing, so the
     # share's late lend is driven directly.
     assert not peer._open_egm_late(shd._Registration("late", share, 4 * GIB), fit=True)
@@ -461,15 +462,85 @@ def test_an_uncharged_adoption_stops_the_adoption_of_the_servers_other_ranks(log
     auto = _late_auto()
     uncharged = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
     first = make_donor([], node, uncharged, node_lock=lock, late_auto=auto, local_size=2)
-    first.set_egm_scope("server")
-    assert first.adopt_store_segment(8 * GIB, *POOL) == 8 * GIB
-    assert first._egm_stop == "egm_uncharged"
     driver = Driver(node, {0: 10**15, 1: 10**15})
     peer = make_donor([], node, driver, node_lock=lock, late_auto=auto, local_rank=1, local_size=2)
+    first.set_egm_scope("server")
+    peer.set_egm_scope("server")
+    assert first.adopt_store_segment(8 * GIB, *POOL) == 8 * GIB
+    assert first._egm_stop == "egm_uncharged"
+    # A later call never issues the permit again.
     peer.set_egm_scope("server")
     assert peer.adopt_store_segment(8 * GIB, *POOL) == 0
     assert driver.calls == [] and peer._egm_stop == "egm_uncharged"
     assert any("startup_adopted share" in line and "is not lent" in line for line in logs)
+
+
+@pytest.mark.parametrize("failure", ["create", "lookup"])
+def test_an_unusable_lending_permit_stops_auto_lending(logs, tmp_path, monkeypatch, failure):
+    # The permit cannot be written (ENOSPC) or read (EIO): the rank fails
+    # closed, so its AUTO setups, adopted or late, run no setup.
+    import errno
+
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    donor = make_donor([], node, driver, node_lock=lock, late_auto=_late_auto(), local_size=2)
+    real_open, real_lstat = shd.os.open, shd.os.lstat
+    if failure == "create":
+        # A peer issued the permit; this rank could not, and still stops.
+        peer = make_donor(
+            [], node, Driver(node, {0: 10**15}), node_lock=lock, late_auto=_late_auto()
+        )
+        peer.set_egm_scope("server")
+
+        def no_space(path, *args, **kwargs):
+            if "egm-permit-" in str(path):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(shd.os, "open", no_space)
+        donor.set_egm_scope("server")
+        monkeypatch.setattr(shd.os, "open", real_open)
+    else:
+        donor.set_egm_scope("server")
+
+        def io_error(path, *args, **kwargs):
+            if "egm-permit-" in str(path):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(shd.os, "lstat", io_error)
+    assert donor.adopt_store_segment(4 * GIB, *POOL) == 0
+    share = shd.DonorShare(0, 0, 4 * GIB)
+    assert not donor._open_egm_late(shd._Registration("late", share, 4 * GIB), fit=True)
+    assert driver.calls == [] and donor._egm_stop == "egm_uncharged"
+
+
+def test_a_revocation_stops_peers_when_the_permit_cannot_be_removed(logs, tmp_path, monkeypatch):
+    import errno
+
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    auto = _late_auto()
+    first = make_donor(
+        [], node, Driver(node, {0: 10**15, 1: 10**15}), node_lock=lock, late_auto=auto
+    )
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    peer = make_donor([], node, driver, node_lock=lock, late_auto=auto, local_rank=1, local_size=2)
+    first.set_egm_scope("server")
+    peer.set_egm_scope("server")
+
+    def busy(path, *args, **kwargs):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    real_unlink = shd.os.unlink
+    monkeypatch.setattr(shd.os, "unlink", busy)
+    first._mark_uncharged()
+    monkeypatch.setattr(shd.os, "unlink", real_unlink)
+    assert list(tmp_path.glob("egm-permit-*")) and list(tmp_path.glob("egm-revoked-*"))
+    assert peer.adopt_store_segment(4 * GIB, *POOL) == 0 and driver.calls == []
+    # A clean shutdown removes the server's permit files.
+    assert first.close() and not list(tmp_path.glob("egm-*"))
 
 
 def test_client_cap_stops_late_lends(monkeypatch):
@@ -508,6 +579,19 @@ def test_adoption_lands_on_the_ranks_socket(logs):
         donor.adopt_store_segment(GIB, "POOL.example:8701", POOL[1])
     with pytest.raises(RuntimeError, match="donor serves"):
         donor.adopt_store_segment(GIB, "POOL.example:8700", "etcd://other:2379")
+
+
+def test_a_zero_byte_connector_must_use_the_nvlink_donors_pool():
+    # A connector that lends no segment still reads and writes the pool, so
+    # its pool is checked against the donor's whatever its size.
+    node = Node()
+    shd.check_store_pool("10.0.0.9:50051", POOL[1])  # no donor: nothing to compare
+    shd._ACTIVE = make_donor([], node, Driver(node, {0: 10**15, 1: 10**15}))
+    shd.check_store_pool(*POOL)
+    with pytest.raises(RuntimeError, match="donor serves"):
+        shd.check_store_pool("10.0.0.9:50051", POOL[1])
+    with pytest.raises(RuntimeError, match="donor serves"):
+        shd.check_store_pool(POOL[0], "etcd://other:2379")
 
 
 def test_start_from_config_over_nvlink(logs):
