@@ -6932,8 +6932,10 @@ def _run_mla_decode_body(
                     )
             qk_prefix_end = min(kv_tiles, ctm.Int32(3))
             for qk_prefix_li_idx in cutlass.range(1, qk_prefix_end, 1, unroll=1):
+                # Slots 1 and 2 are also unused. The peer can miss their initial empty phase.
                 qk_prefix_handle = qk_smem_producer.acquire_and_advance(
-                    expected_tx=SMEM_P4_QK_KONLY_TAIL_STAGE_BYTES * CLUSTER_SHAPE_MNK[0]
+                    ctm.Boolean(True),
+                    expected_tx=SMEM_P4_QK_KONLY_TAIL_STAGE_BYTES * CLUSTER_SHAPE_MNK[0],
                 )
                 qk_prefix_tma_mbar = ctm.Array(qk_prefix_handle.barrier, shape=1)
                 if is_leader_cta:
