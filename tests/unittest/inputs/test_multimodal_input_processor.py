@@ -96,11 +96,13 @@ def test_concurrent_processor_options(
 
 
 def test_private_tokenizer() -> None:
+    from tokenizers.decoders import Fuse
     from tokenizers.normalizers import Lowercase
     from tokenizers.processors import TemplateProcessing
 
     backend = Tokenizer(WordLevel({"a": 0, "[UNK]": 1}, unk_token="[UNK]"))
     backend.normalizer = Lowercase()
+    backend.decoder = Fuse()
     backend.pre_tokenizer = Whitespace()
     backend.add_tokens(["extra"])
     backend.add_special_tokens(["[CLS]"])
@@ -116,8 +118,8 @@ def test_private_tokenizer() -> None:
         encoded = tokenizer("A EXTRA", return_special_tokens_mask=True)
         assert encoded.input_ids == [3, 0, 2]
         assert encoded.special_tokens_mask == [1, 0, 0]
-        assert tokenizer.decode(encoded.input_ids, skip_special_tokens=False) == "[CLS] a extra"
-        assert tokenizer.decode(encoded.input_ids, skip_special_tokens=True) == "a extra"
+        assert tokenizer.decode(encoded.input_ids, skip_special_tokens=False) == "[CLS]aextra"
+        assert tokenizer.decode(encoded.input_ids, skip_special_tokens=True) == "aextra"
 
 
 def test_processor_options_without_hf_processor() -> None:
