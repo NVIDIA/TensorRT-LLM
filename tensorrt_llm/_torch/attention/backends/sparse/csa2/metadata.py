@@ -77,6 +77,7 @@ if TYPE_CHECKING:
 FULL_PREFILL_MIN_KEYS = 32768
 FULL_PREFILL_MIN_ROWS = 4096
 _FULL_PREFILL_MIN_SCORES = 1 << 29
+_EQUAL_SPLIT_MAX_SCORES_PER_REQUEST = 1 << 25
 
 _SWA_TILE = 128
 _HEAD_DIM = 512
@@ -327,6 +328,16 @@ def _prefill_tp_sizes(pieces: list[tuple[int, int, int, int]], tp_size: int) -> 
     count = last - first
     if len(pieces) == 1:
         return [(r + 1) * count // tp_size - r * count // tp_size for r in range(tp_size)]
+
+    # For small requests, an equal split can keep each prefix on one rank and use one
+    # fixed-size gather. The cutoff must not depend on a rank's local logits budget.
+    if len(pieces) % tp_size == 0:
+        rows = pieces[0][1] - first
+        if all(
+            end - start == rows and rows * width <= _EQUAL_SPLIT_MAX_SCORES_PER_REQUEST
+            for start, end, width, _ in pieces
+        ):
+            return [count // tp_size] * tp_size
 
     total = sum((end - start) * width for start, end, width, _ in pieces)
     bounds = [first]

@@ -1371,6 +1371,30 @@ def test_compressed_prefill_assigns_equal_requests_to_separate_ranks(
 
 
 @pytest.mark.cpu_only
+def test_compressed_prefill_keeps_small_mixed_prefixes_on_one_rank_per_request(
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_num_context_requests = 8
+    metadata.csa2_request_query_ranges = tuple((i * 1024, (i + 1) * 1024) for i in range(8))
+    metadata.csa2_request_start_positions = (64_512, 31_744, 15_360, 7_168) * 2
+    for rank in (0, 7):
+        budget = 1 << 29 if rank == 0 else 1 << 31
+        (group,) = _compressed_prefill_groups(metadata, rank, budget)
+        assert group.sizes == [1024] * 8
+        assert group.descriptors is not None
+        width = (metadata.csa2_request_start_positions[rank] + 1024) // 2
+        assert group.descriptors.tolist() == [[rank, width, 0, rank * 1024, 0]]
+
+    # A longer first prefix makes the same row split unbalanced.
+    metadata.csa2_request_start_positions = (130_048,) + metadata.csa2_request_start_positions[1:]
+    (group,) = _compressed_prefill_groups(metadata, 0, 1 << 29)
+    assert group.sizes is not None
+    assert group.sizes[0] < 1024
+    assert sum(group.sizes) == 8192
+
+
+@pytest.mark.cpu_only
 def test_compressed_prefill_balances_packed_prefixes(
     compressed_prefill_metadata: CSA2TrtllmMetadata,
 ) -> None:
