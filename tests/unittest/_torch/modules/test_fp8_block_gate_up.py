@@ -24,10 +24,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.modules.fp8_block_fusion import (
-    can_fuse_fp8_block_input,
     can_fuse_gdn_norm,
     can_fuse_output_gate,
+    can_fuse_residual_norm,
     log_block_fp8_limits,
 )
 from tensorrt_llm._torch.modules.fp8_block_gate_up import (
@@ -37,6 +38,7 @@ from tensorrt_llm._torch.modules.fp8_block_gate_up import (
 )
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import Fp8BlockScaleLowMGemmRange, Linear
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor, torch_compiling
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -190,6 +192,18 @@ def test_gate_up_rejects_mismatched_dimensions(projection: Linear) -> None:
 
 
 @pytest.mark.cpu_only
+@torch.inference_mode()
+def test_gate_up_rejects_fp4_wrapper() -> None:
+    """Leave NVFP4 activations for the standard Gate/Up projection."""
+    x = Fp4QuantizedTensor(
+        torch.empty((1, 8), dtype=torch.uint8),
+        torch.empty((1, 1), dtype=torch.float8_e4m3fn),
+        is_sf_swizzled=False,
+    )
+    assert Fp8BlockGateUp()(Mock(spec=Linear), x) is None
+
+
+@pytest.mark.cpu_only
 def test_packed_fp8_consumer_respects_backend_and_row_limits(
     monkeypatch: pytest.MonkeyPatch, make_fp8_block_linear: Callable[[int, int, str], Linear]
 ) -> None:
@@ -279,15 +293,22 @@ def test_block_fp8_batch_logs_only_at_debug(
         ]
         norm = Mock(fp8_scale=None, weight=torch.empty(128, device="cuda", dtype=torch.bfloat16))
 
+    # Small batches and graph capture must return before inspecting the residual norm.
+    mlp = Mock(split_gate_up=False, gate_up_proj=projection)
+    residual_norm = Mock(spec_set=[])
+
     def check() -> None:
         for x, gate in inputs:
-            assert not can_fuse_fp8_block_input(projection, x, path="residual RMSNorm")
+            assert not can_fuse_residual_norm(residual_norm, mlp, x, x)
             assert not can_fuse_output_gate(projection, x, gate)
             assert not can_fuse_gdn_norm(norm, projection, x.view(-1, 128), gate)
 
     monkeypatch.setattr(logger, "is_debug_enabled", lambda: False)
     check()
     monkeypatch.setattr(logger, "is_debug_enabled", lambda: True)
+    with torch_compiling(True):
+        check()
+    assert not gate_up_log
     monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
     check()
     assert not gate_up_log
@@ -560,6 +581,9 @@ def test_projection_reload_and_fallback(
     monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
     assert component(projection, x) is None
     monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
+    with monkeypatch.context() as patch:
+        patch.setattr(AutoTuner.get(), "is_tuning_mode", True)
+        assert component(projection, x) is None
     # Both in-place updates and parameter replacement must be visible without a refresh hook.
     projection.weight.zero_()
     updated, _ = component(projection, x)

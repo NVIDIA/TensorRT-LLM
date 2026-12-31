@@ -342,8 +342,7 @@ class GatedMLP(nn.Module):
 
     def _can_fuse_fp8_block_gate_up(self) -> bool:
         return (not self.split_gate_up and self.swiglu_limit is None
-                and self._can_fuse_swiglu_fp8_quant() and getattr(
-                    self.down_proj, "weight_scale_block128", None) is None)
+                and self._can_fuse_swiglu_fp8_quant())
 
     def _can_fuse_gate_up_swiglu(self) -> bool:
         """Check if fused GEMM + SwiGLU path is available.

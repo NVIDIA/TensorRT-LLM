@@ -34,9 +34,10 @@ replacement.
 - Contiguous BF16 `[M, 5120]` input, or the equivalent FP8 activation and
   column-major packed `int32` scale tuple. A norm producer can pass its tuple
   directly, avoiding another quantization.
-- Unsupported layouts/backends, small batches, gradients, compilation and CUDA
-  graph capture retain the original MLP path. Alternative BF16 SwiGLU dispatch
-  with auxiliary small-M scales also retains its original path.
+- Unsupported layouts/backends, small batches, gradients, compilation, autotuner
+  tuning passes and CUDA graph capture retain the original MLP path.
+  Alternative BF16 SwiGLU dispatch with auxiliary small-M scales also retains
+  its original path.
 
 `torch.ops.trtllm.fp8_block_gate_up_available()` reports whether the build
 includes the kernel. Pass the device's SM count to check a specific specialization.

@@ -150,6 +150,11 @@ def can_fuse_residual_norm(
     norm: RMSNorm, mlp: GatedMLP, hidden_states: torch.Tensor, residual: torch.Tensor
 ) -> bool:
     """Check the in-place residual update and the dense Gate/Up input layout."""
+    if mlp.split_gate_up:
+        return False
+    projection = mlp.gate_up_proj
+    if not can_fuse_fp8_block_input(projection, hidden_states, path="residual RMSNorm"):
+        return False
     if (
         not norm.use_gemma
         or norm.use_cuda_tile
@@ -161,17 +166,14 @@ def can_fuse_residual_norm(
         or norm.weight.shape != (mlp.hidden_size,)
         or not norm.weight.is_contiguous()
         or norm.weight.device != hidden_states.device
-        or mlp.split_gate_up
         or mlp.swiglu_limit is not None
         or not mlp._can_fuse_swiglu_fp8_quant()
     ):
         return False
-    projection = mlp.gate_up_proj
     return (
         projection.lora is None
         and projection.bias is None
         and projection.weight.shape == (2 * mlp.intermediate_size, mlp.hidden_size)
-        and can_fuse_fp8_block_input(projection, hidden_states, path="residual RMSNorm")
         and isinstance(residual, torch.Tensor)
         and add_rmsnorm_fp8_quant_supported(hidden_states, residual)
         and residual.device == hidden_states.device
@@ -201,7 +203,7 @@ def can_fuse_gdn_norm(
     norm: RMSNormGated, projection: Linear, attn_out: torch.Tensor, z: torch.Tensor
 ) -> bool:
     """Check that each token has a contiguous gate block, regardless of the projection width."""
-    if z.ndim != 3:
+    if is_torch_compiling() or z.ndim != 3:
         return False
     tokens, heads, head_dim = z.shape
     # Each scale word covers four 128-channel heads.

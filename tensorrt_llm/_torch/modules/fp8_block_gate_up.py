@@ -25,6 +25,7 @@ from torch import nn
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..autotuner import AutoTuner
 from .fp8_block_fusion import qwen_eager_fusion_disabled, single_rank_projection
 from .linear import Linear
 
@@ -118,7 +119,7 @@ class Fp8BlockGateUp(nn.Module):
         if isinstance(input, tuple) and len(input) != 2:
             return None
         x = input[0] if isinstance(input, tuple) else input
-        if x.ndim != 2:
+        if not isinstance(x, torch.Tensor) or x.ndim != 2:
             return None
         if x.shape[0] < 1024:
             if logger.is_debug_enabled() and not qwen_eager_fusion_disabled():
@@ -160,6 +161,9 @@ class Fp8BlockGateUp(nn.Module):
             or projection.weight.data_ptr() % 16 != 0
             or projection.weight_scale.data_ptr() % 16 != 0
         ):
+            return None
+        if AutoTuner.get().is_tuning_mode:
+            # Let the autotuner compile the standard Gate/Up GEMM for smaller prefill batches.
             return None
         if isinstance(input, tuple):
             quant, scales = input
