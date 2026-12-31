@@ -203,8 +203,9 @@ To produce a BOLT'd build:
 
 1. Build (or install) TensorRT-LLM with `ENABLE_BOLT_COMPATIBLE=ON` so the ELFs
    carry the relocations BOLT needs (see `scripts/build_wheel.py`).
-2. Install `llvm-bolt` — it is **not** shipped in the image; install it the same
-   way CI does via `scripts/bolt/setup_env.sh`.
+2. Install `llvm-bolt` — it is **not** shipped in the image. Source
+   `scripts/bolt/internal/stage_llvm_bolt.sh` to put the pinned release on `PATH`,
+   which is what CI does.
 3. Apply the profiles (no recompile):
 
 ```bash
@@ -215,4 +216,6 @@ python3 scripts/bolt/apply_bolt.py \
     --output bolt-<tarball>
 ```
 
-See `scripts/bolt/` for the full toolkit.
+See [`scripts/bolt/README.md`](../scripts/bolt/README.md) for the full toolkit: how to
+record your own profile, what `ENABLE_BOLT_COMPATIBLE` changes, and how CI produces and
+consumes bundles.
