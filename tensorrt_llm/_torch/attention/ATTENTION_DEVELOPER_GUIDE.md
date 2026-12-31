@@ -716,6 +716,7 @@ six members.
 
 The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.
+
 On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
 because compiling decode kernels for a new configuration can take minutes on a
 cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
@@ -791,6 +792,14 @@ Availability requirements must be finalized before manager construction and
 remain invariant for its lifetime. Request-varying capability requirements
 must be represented in `FmhaManager._make_cache_key`, because a cache hit
 reuses the selected library without rechecking support.
+Override `Fmha.request_selection_key(q, k, v, metadata, forward_args)` for
+request properties that the shared key and per-step plan do not cover.
+The manager collects keys only from candidate libraries that override the hook.
+Return immutable host values. Do not retain tensors or synchronize the device.
+Keep the key next to the support checks. Separate requests that can select
+different fallback libraries, even if your library declines both.
+For example, `flash_attn4_context` keys context-only calls on the QKV layout,
+window, and optional operands. Statistics and output gating use distinct keys.
 
 For a configuration a library would serve *incorrectly* rather than not at
 all -- a failure inside the library's own kernels that selection cannot see
@@ -1061,12 +1070,22 @@ their own non-evicting lifecycle with the FP4 MLA page size, and
 `fmha/cute_dsl_mla.py` serves their generation phase, including in mixed
 batches.
 
-##### 3.2.2.8 Opt-in generation libraries
+##### 3.2.2.8 Opt-in vision and generation libraries
 
-Two libraries are off by default. `TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
-attention on every supported GPU; on SM90 and SM100, add `+flash_attn4_generation` to run the
+These three libraries are off by default.
+
+- `flash_attn4_context` (`fmha/flash_attn4_context.py`) runs eager, full BF16 vision
+  attention on SM103 without a KV cache. It requires 16 query heads and 16 KV heads
+  per encoder rank, each with head dimension 72.
+  Set `TLLM_FMHA_LIBS=+flash_attn4_context` to prioritize it.
+  See [BF16 FlashAttention-4 for vision context](../../../docs/source/features/attention.md#bf16-flashattention-4-for-vision-context).
+
+`TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
+attention on every supported GPU. On SM90 and SM100, add `+flash_attn4_generation` to run the
 remaining decode batches through FlashAttention-4 as well
-(`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`). See
+(`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`).
+SM103 also supports both libraries. For one-model EAGLE-3 on SM103, compare
+decode latency with and without `+flash_attn4_generation` on your workload. See
 [Shared-Prefix Attention for n-Sample Requests](../../../docs/source/features/sampling-shared-prefix-attention.md).
 
 - `flash_attn4_generation` (`fmha/flash_attn4_generation.py`): FlashAttention-4
@@ -1075,7 +1094,7 @@ remaining decode batches through FlashAttention-4 as well
 - `sampling_shared_prefix` (`fmha/sampling_shared_prefix.py`): plans each step (`plan_step`)
   by grouping rows that share leading KV pages, and attends each group's shared pages once.
   `_kernel_backend` picks the kernels from the GPU, head size and data type:
-  `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90 and SM100) where they run, otherwise
+  `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90, SM100 and SM103) where they run, otherwise
   `fmha/shared_prefix_triton.py` (Triton paged attention for GPUs with bf16 tensor cores,
   validated on SM120; split-KV for the shared prefix and none for a sample's own tokens). Only the Triton kernels
   plan the one-model EAGLE-3 draft layer (`_plan_draft_buffers`, from the draft KV cache
@@ -1139,14 +1158,15 @@ Each offloaded layer runs three steps in a generation step:
 1. **Write.** The new latent row goes to the request's reserved arena row, not
    to the paged cache. DSA passes an `MlaLatentWriteTarget`
    (`backends/trtllm.py`) to `mla_rope_generation`. Pool 0 starts at the
-   arena, each request owns a one-token page whose block offset is its row,
-   and `write_slots` is -1 for padding tokens. An NVFP4 latent's pointers also
+   arena. Each of a request's Q query tokens has a one-token page. Its block
+   offset names its reserved arena row and its write slot selects the page
+   within the request. Padding takes slot -1. An NVFP4 latent's pointers also
    name the scale arena. The DeepSeek-V4 compressor writes compressed rows
    through the state's write indices. Attention raises unless
    `sparse_offload_state.write_layer` is the current layer.
 2. **Fetch.** `fetch_sparse_indices` makes the selected history resident in
-   the arena and returns arena rows. These rows, merged with the row written
-   this step, replace the global KV-pool indices that the predictor would
+   the arena using one row of Q × K selections per request. Shared ordinals
+   resolve once. The fetched rows, merged with the in-flight write rows, replace the global KV-pool indices that the predictor would
    otherwise hand to attention.
 3. **Attend.** `sparse_runtime_params.aux_kv_cache_pool_ptr` names the arena
    base of the layer's data buffer, so the sparse MLA kernel reads arena rows

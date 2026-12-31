@@ -1,5 +1,7 @@
 # Joint Optimization of Agent Applications and TensorRT LLM
 
+> **Note:** TensorRT LLM removed Scaffolding from `main` after `v1.4.0rc7`. Check out `v1.4.0rc7` to use the Scaffolding code described in this post.
+
 ## Overview
 
 In our [previous tech blog](https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.html), we introduced the Scaffolding framework, which provides powerful abstractions for various inference-time compute methods. Orthogonal to inference-time compute, (multi-)agents (e.g., Deep Research, Claude Code, Manus, etc.) have demonstrated tremendous potential to push the frontier of intelligence even further. At the same time, agents represent a new workload that, compared to traditional chatbots, poses new challenges while also opening up new opportunities for LLM serving engines, particularly in areas such as end-to-end performance, fairness, and quality of service (QoS).

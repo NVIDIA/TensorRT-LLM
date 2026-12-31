@@ -14,7 +14,6 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -36,11 +35,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
-from ..offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
-    SparseOffloadCacheMixin,
-    SparseOffloadLayerDescriptor,
-)
+from ..offload import SparseOffloadCacheMixin, SparseOffloadLayerDescriptor
 from .params import DSAParams
 
 # A DSA selection names single tokens of the MLA latent.
@@ -558,6 +553,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     # The history is already NVFP4 here; only the mixed-precision high layers are added.
     _supports_mixed_precision_kv = True
     _own_pool_is_mixed_precision_low = True
+    # Offload resolves every verify and draft token of a request in one selection.
+    _sparse_offload_allows_speculation = True
 
     def __init__(
         self,
@@ -997,11 +994,9 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             return None if leader is None else -(leader + 1)
 
         def cache_for(local_layer_idx: int):
-            return sparse_cache_config(
-                num_selected_units=self._sparse_offload_topk,
+            return self._sparse_offload_cache_config(
+                config,
                 unit_tokens=DSA_SPARSE_UNIT_TOKENS,
-                tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
                 selection_id=selection_id(local_layer_idx),
             )
 
@@ -1135,16 +1130,18 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         """Count the offload state, the latent writer's one-token page table and the
         indices the sparse attention reads.
 
-        Per Batch row, the page table holds a K and a V offset and the write slots
-        one entry, since an offloading step has one query token per request, and the
-        attention reads ``topk`` merged indices. Both metadata copies hold them.
+        Per Batch row and query token a request may feed a step, the page table
+        holds a K and a V offset and the write slots one entry, and the attention
+        reads ``topk`` merged indices. Each metadata holding the offload state
+        holds them too.
         """
         scratch = super().get_sparse_offload_scratch_bytes(config)
         if scratch:
-            writer_entries = 3 * self.max_batch_size
-            attn_index_entries = self.max_batch_size * self._sparse_offload_topk
+            query_rows = self.max_batch_size * config.sparse_queries_per_request
+            writer_entries = 3 * query_rows
+            attn_index_entries = query_rows * self._sparse_offload_topk
             scratch += (
-                SPARSE_OFFLOAD_STATE_COPIES
+                self._sparse_offload_state_copies()
                 * (writer_entries + attn_index_entries)
                 * torch.int32.itemsize
             )
