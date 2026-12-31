@@ -185,6 +185,7 @@ def _build_step_args(md: TrtllmAttentionMetadata) -> dict:
         trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+        attn_metadata=md,
     )
 
 

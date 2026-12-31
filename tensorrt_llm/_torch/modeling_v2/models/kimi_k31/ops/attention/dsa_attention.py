@@ -658,5 +658,6 @@ class K31MLAAttention:
             kv_norm_weight=None,
             kv_norm_eps=1e-6,
             skip_correction_threshold=self.skip_correction_threshold,
+            attn_metadata=metadata,
         )
         return output

@@ -42,7 +42,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
 from tensorrt_llm.quantization.mode import QuantMode
 
-from .interface import FmhaPhase
+from .interface import FmhaCompileCost, FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts_mla_warmup import _MlaContextPlan, _MlaDecodePlan, _scale_profile
 from .registry import fmha_lib
@@ -353,6 +353,7 @@ class PrimsTSFmha(PhasedFmha):
 
     supports_per_tensor_fp8 = True
     supports_vc_attention = True
+    compile_cost = FmhaCompileCost.SLOW_JIT
 
     SUPPORTED_SMS = frozenset({100, 103, 107})
     SUPPORTED_MLA_SMS = frozenset({100, 103, 107})
@@ -469,10 +470,13 @@ class PrimsTSFmha(PhasedFmha):
         *,
         phase: Optional[FmhaPhase] = None,
     ) -> bool:
-        favorable, reason = self._is_perf_favorable(forward_args)
-        if not favorable:
-            logger.debug(f"PrimTS FMHA is not performance-favorable: {reason}")
-            return False
+        from .selection import is_fmha_perf_gate_bypassed
+
+        if not is_fmha_perf_gate_bypassed():
+            favorable, reason = self._is_perf_favorable(forward_args)
+            if not favorable:
+                logger.debug(f"PrimTS FMHA is not performance-favorable: {reason}")
+                return False
         supported, reason = self._is_supported_with_reason(
             q,
             k,

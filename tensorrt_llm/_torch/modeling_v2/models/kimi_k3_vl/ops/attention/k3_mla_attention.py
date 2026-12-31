@@ -137,6 +137,7 @@ def _op_args(state: K3MlaAttnState, md) -> dict:
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
         skip_correction_threshold=state.skip_correction_threshold,
+        attn_metadata=md,
     )
 
 

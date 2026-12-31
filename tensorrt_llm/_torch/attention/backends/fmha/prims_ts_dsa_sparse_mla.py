@@ -52,7 +52,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-from .interface import Fmha
+from .interface import Fmha, FmhaCompileCost
 from .native import NativeFmha
 from .prims_ts_sparse_mla import (
     _max_warmup_rows,
@@ -201,6 +201,8 @@ def prims_ts_reads_nvfp4_mla_records(metadata, attn: Optional["TrtllmAttention"]
 @fmha_lib("prims_ts_dsa_sparse_mla")
 class PrimsTSDsaSparseMlaFmha(Fmha):
     """DSA generation-phase sparse MLA on PrimTS, reading NVFP4 KV records in place."""
+
+    compile_cost = FmhaCompileCost.SLOW_JIT
 
     MAX_HEADS = 128
     PLAN_CACHE_KEY = "prims_ts_dsa_sparse_mla"

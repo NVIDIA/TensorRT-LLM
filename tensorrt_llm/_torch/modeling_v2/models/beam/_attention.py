@@ -464,6 +464,7 @@ def step_args(md: TrtllmAttentionMetadata, layer_idx: int) -> dict:
         flash_mla_num_splits=md.flash_mla_num_splits,
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+        attn_metadata=md,
     )
 
 

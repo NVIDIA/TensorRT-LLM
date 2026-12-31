@@ -891,6 +891,7 @@ def _sparse_args(md: Any, nc: int, nct: int) -> dict:
         max_seq_len=md.max_seq_len,
         trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
         is_cross=md.is_cross,
+        attn_metadata=md,
     )
 
 

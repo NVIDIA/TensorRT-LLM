@@ -983,11 +983,22 @@ class LayerTarget:
             local = self._layers[layer].is_local
             if local and local_step is not None:
                 return local_step(qkv, out, layer)
-            return attention[local](
+            fn = attention[local]
+            window = core.window if local else full_window
+            if fn is thop_attention:
+                return thop_attention(
+                    q=qkv,
+                    output=out,
+                    local_layer_idx=layer,
+                    attention_window_size=window,
+                    attn_metadata=md,
+                    **fixed,
+                )
+            return fn(
                 q=qkv,
                 output=out,
                 local_layer_idx=layer,
-                attention_window_size=core.window if local else full_window,
+                attention_window_size=window,
                 **fixed,
             )
 

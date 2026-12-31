@@ -67,7 +67,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_version
 from tensorrt_llm.logger import logger
 
-from .interface import Fmha
+from .interface import Fmha, FmhaCompileCost
 from .registry import fmha_lib
 from .utils import (
     MAX_KV_POOL_INDEX,
@@ -198,6 +198,8 @@ class _SparsePlan:
 @fmha_lib("prims_ts_sparse_mla")
 class PrimsTSSparseMlaFmha(Fmha):
     """DeepSeek-V4 generation-phase sparse MLA on the PrimTS Blackwell kernels."""
+
+    compile_cost = FmhaCompileCost.SLOW_JIT
 
     if TYPE_CHECKING:
 

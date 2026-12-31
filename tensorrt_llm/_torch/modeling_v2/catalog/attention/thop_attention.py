@@ -11,11 +11,15 @@ by static configuration, device, and thread.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.thop_dispatch import (
+    dispatch_thop_attention,
+    should_dispatch_thop_fmha,
+)
 
 from .._op import Arch, Cell, OpWrapper
 
@@ -488,12 +492,106 @@ class ThopAttention(OpWrapper):
         kv_norm_weight: Optional[torch.Tensor] = None,
         kv_norm_eps: float = 1e-6,
         skip_correction_threshold: float = 0.0,
+        attn_metadata: Optional[Any] = None,
+        fmha_selector: Optional[Any] = None,
+        fmha_libs: Optional[Sequence[Any]] = None,
     ) -> torch.Tensor:
         """Writes `output` in place and returns it -- the op destroys its
         prior contents in rows `[:num_tokens]`, so a caller that wants them
         has to have kept its own copy beforehand."""
         if is_mla_enable and q_lora_rank is None:
             raise ValueError("q_lora_rank must be an int for MLA; use 0 when there is no q-LoRA.")
+        if should_dispatch_thop_fmha(attn_metadata, fmha_selector, fmha_libs):
+            if dispatch_thop_attention(
+                q=q,
+                k=k,
+                v=v,
+                output=output,
+                output_sf=output_sf,
+                attn_metadata=attn_metadata,
+                fmha_selector=fmha_selector,
+                fmha_libs=fmha_libs,
+                local_layer_idx=local_layer_idx,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_size=head_size,
+                v_head_dim=v_head_dim,
+                is_mla_enable=is_mla_enable,
+                q_lora_rank=q_lora_rank,
+                kv_lora_rank=kv_lora_rank,
+                qk_nope_head_dim=qk_nope_head_dim,
+                qk_rope_head_dim=qk_rope_head_dim,
+                rope_append=rope_append,
+                predicted_tokens_per_seq=predicted_tokens_per_seq,
+                quant_mode=quant_mode,
+                q_scaling=q_scaling,
+                attention_window_size=attention_window_size,
+                attention_chunk_size=attention_chunk_size,
+                mask_type=mask_type,
+                position_embedding_type=position_embedding_type,
+                rope_dim=rope_dim,
+                rope_base=rope_base,
+                rope_scale_type=rope_scale_type,
+                rope_scale=rope_scale,
+                rope_short_m_scale=rope_short_m_scale,
+                rope_long_m_scale=rope_long_m_scale,
+                rope_max_positions=rope_max_positions,
+                rope_original_max_positions=rope_original_max_positions,
+                rotary_inv_freq=rotary_inv_freq,
+                rotary_cos_sin=rotary_cos_sin,
+                use_paged_context_fmha=use_paged_context_fmha,
+                attention_input_type=attention_input_type,
+                is_fused_qkv=is_fused_qkv,
+                update_kv_cache=update_kv_cache,
+                is_cross=is_cross,
+                kv_scale_orig_quant=kv_scale_orig_quant,
+                kv_scale_quant_orig=kv_scale_quant_orig,
+                out_scale=out_scale,
+                latent_cache=latent_cache,
+                q_pe=q_pe,
+                attention_sinks=attention_sinks,
+                softmax_stats_tensor=softmax_stats_tensor,
+                chunked_prefill_buffer_batch_size=chunked_prefill_buffer_batch_size,
+                mrope_rotary_cos_sin=mrope_rotary_cos_sin,
+                mrope_position_deltas=mrope_position_deltas,
+                sparse_kv_indices=sparse_kv_indices,
+                sparse_kv_offsets=sparse_kv_offsets,
+                sparse_attn_indices=sparse_attn_indices,
+                sparse_attn_offsets=sparse_attn_offsets,
+                sparse_attn_indices_block_size=sparse_attn_indices_block_size,
+                sparse_attn_kv_lens=sparse_attn_kv_lens,
+                skip_softmax_threshold_scale_factor_prefill=skip_softmax_threshold_scale_factor_prefill,
+                skip_softmax_threshold_scale_factor_decode=skip_softmax_threshold_scale_factor_decode,
+                skip_softmax_stat=skip_softmax_stat,
+                cu_q_seqlens=cu_q_seqlens,
+                cu_kv_seqlens=cu_kv_seqlens,
+                fmha_scheduler_counter=fmha_scheduler_counter,
+                mla_bmm1_scale=mla_bmm1_scale,
+                mla_bmm2_scale=mla_bmm2_scale,
+                quant_q_buffer=quant_q_buffer,
+                sage_attn_num_elts_per_blk_q=sage_attn_num_elts_per_blk_q,
+                sage_attn_num_elts_per_blk_k=sage_attn_num_elts_per_blk_k,
+                sage_attn_num_elts_per_blk_v=sage_attn_num_elts_per_blk_v,
+                sage_attn_qk_int8=sage_attn_qk_int8,
+                cross_kv=cross_kv,
+                relative_attention_bias=relative_attention_bias,
+                relative_attention_max_distance=relative_attention_max_distance,
+                quant_scale_qkv=quant_scale_qkv,
+                dsv4_inv_rope_cos_sin_cache=dsv4_inv_rope_cos_sin_cache,
+                enable_dsv4_epilogue_fusion=enable_dsv4_epilogue_fusion,
+                kv_norm_weight=kv_norm_weight,
+                kv_norm_eps=kv_norm_eps,
+                skip_correction_threshold=skip_correction_threshold,
+                sequence_length=sequence_length,
+                host_past_key_value_lengths=host_past_key_value_lengths,
+                host_total_kv_lens=host_total_kv_lens,
+                kv_cache_block_offsets=kv_cache_block_offsets,
+                host_kv_cache_pool_pointers=host_kv_cache_pool_pointers,
+                host_kv_cache_pool_mapping=host_kv_cache_pool_mapping,
+                max_num_requests=max_num_requests,
+                num_sparse_topk=num_sparse_topk,
+            ):
+                return output
         FallbackFmha.attention(
             q=q,
             k=k,

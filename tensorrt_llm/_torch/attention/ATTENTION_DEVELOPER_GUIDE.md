@@ -728,6 +728,55 @@ unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
 offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
 cache arena (§3.2.5).
 
+###### Performance-table kernel selection (`GlobalFmhaSelector` & `fmha_selector`)
+
+In addition to a static `fmha_libs` list, callers can pass `fmha_selector` to
+`create_attention()`, `TrtllmAttention`, or `FmhaManager` (`fmha/selection.py`,
+`fmha/perf_table.py`, `fmha/global_selector.py`).
+
+- **`FmhaSelector`**: protocol implementing `rank_candidates(context, candidates)`
+  over an `FmhaSelectionContext` (static layer/SM attributes plus cache-aligned
+  dynamic request attributes).
+- **Offline 2D performance tables (`BackendPerfTable` / `FmhaPerfTableStore` / `GlobalFmhaSelector`)**:
+  - Built-in per-SM offline performance tables live under
+    `tensorrt_llm/_torch/attention/backends/fmha/perf_tables/` (`sm100/`,
+    `sm103/`, `sm107/`) and are packaged with the wheel. Setting
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1` auto-discovers the matching SM table
+    directory (overridable via `TRTLLM_FMHA_PERF_TABLE_PATH`; compile-cost
+    budget overridable via `TRTLLM_FMHA_MAX_COMPILE_COST`).
+  - Evaluates functional capability (`Fmha.can_support`) across all candidates,
+    predicts latency from each backend's 2D `(batch_size, kv_len)` table
+    (exact -> bilinear interpolation -> bounded extrapolation) with compile-cost
+    budget and tie-break protection, and falls back to `perf_gate_default`
+    (`is_supported`) -> `order_fallback` when perf tables cannot predict the
+    workload.
+  - `FmhaManager` folds selector batch-size and `kv_len` boundaries into its
+    per-manager selection cache grids so table transitions do not alias inside a
+    cache cell.
+- **Introspection & phase selection**: `FmhaManager.select_for_phase(...)`
+  selects for an explicit `FmhaPhase`, `FmhaManager.set_selector(...)` swaps the
+  selector and clears the selection cache, and `FmhaManager.explain_selection(...)`
+  returns a structured `FmhaSelectionTrace`.
+- **Modeling V2 integration**:
+  - Targets using `create_attention()` / `TrtllmAttention()` pick up
+    `GlobalFmhaSelector.from_env()` automatically when
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1`.
+  - Targets calling `catalog.attention.thop_attention(...)` forward
+    `attn_metadata=md` so `thop_attention` can dispatch through `FmhaManager`
+    (via `tensorrt_llm/_torch/attention/backends/fmha/thop_dispatch.py`) when
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1` (resolved once at module load) or an
+    explicit `fmha_selector` / `fmha_libs` is supplied. Dispatch automatically
+    falls back directly to `FallbackFmha.attention` without consulting the
+    selector when `attn_metadata` is `None`, when the call uses a mask type
+    other than causal/padding, when per-call arguments override fields on
+    `attn_metadata` (such as `use_paged_context_fmha`, `is_cross`,
+    `sequence_length`, `host_past_key_value_lengths`, `host_total_kv_lens`,
+    `kv_cache_block_offsets`, `host_kv_cache_pool_pointers`,
+    `host_kv_cache_pool_mapping`, `max_num_requests`, or `num_sparse_topk`),
+    when an MLA context caller supplies an undersized `rotary_cos_sin` table,
+    or when sparse index inputs are supplied without recognizable sparse
+    metadata (`attn_metadata.sparse_metadata_params`).
+
 ##### 3.2.2.2 Library contract
 
 Each FMHA library exposes `is_available()`

@@ -4191,6 +4191,7 @@ def _step_args(md: TrtllmAttentionMetadata, num_contexts, num_ctx_tokens, paged_
         flash_mla_num_splits=md.flash_mla_num_splits,
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
+        attn_metadata=md,
     )
 
 
