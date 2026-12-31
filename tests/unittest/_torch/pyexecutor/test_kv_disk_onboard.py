@@ -619,7 +619,7 @@ def test_executor_releases_held_request_when_shared_prefix_already_onboarded(mon
     manager.impl.has_disk_resident_prefix.return_value = False
     PyExecutor._prefetch_for_context_requests(byte_executor)
     assert shared_req.py_kv_onboard_pending is False
-    assert 11 in byte_executor._kv_onboard_host_verified_at
+    assert 11 in byte_executor._host_verified_at
     assert not parked_cache.closed
     assert manager.num_ready_context_onboards == 1
     assert manager.num_context_onboards == 0
