@@ -21,11 +21,14 @@ from tensorrt_llm._torch.moe.fused_moe.moe_op_backend import TRTLLMOpBackend
 from tensorrt_llm._torch.moe.fused_moe.quantization import BF16TRTLLMGenFusedMoEMethod
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
+from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import ULP, assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "moe_bf16_engine requires a CUDA device"
+if get_sm_version() not in (100, 103):
+    pytest.skip("moe_bf16_engine requires Blackwell SM100/SM103", allow_module_level=True)
 
 _H, _INTER = 512, 256
 
@@ -69,6 +72,36 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     state = new_state(x.device)
 
     op(x, lg, w31, w2, h, out, wts, e2p, state, top_k=top_k, local_start=local_start)
+
+    if cell is op.CELLS[0]:
+        bundle = TrtllmGenBf16MoEWeights(
+            fc1_weight=w31,
+            fc2_weight=w2,
+            hidden_size=_H,
+            intermediate_size_per_partition=_INTER,
+            layout=MoeBf16Engine.weight_layout(_H, _INTER, num_local_experts=e_local),
+        )
+        out_b = torch.empty_like(out)
+        wts_b = torch.empty_like(wts)
+        e2p_b = torch.empty_like(e2p)
+        with validating(op):
+            op(
+                x,
+                lg,
+                None,
+                None,
+                torch.empty_like(h),
+                out_b,
+                wts_b,
+                e2p_b,
+                new_state(x.device),
+                top_k=top_k,
+                local_start=local_start,
+                weights=bundle,
+            )
+        vb = e2p >= 0
+        assert torch.equal(e2p_b, e2p) and torch.equal(wts_b, wts)
+        assert torch.equal(out_b[e2p_b[vb].long()], out[e2p[vb].long()])
 
     r_rows, r_wts, r_e2p = TRTLLMOpBackend().run_bf16_moe(
         lg,

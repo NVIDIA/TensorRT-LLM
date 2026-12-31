@@ -52,7 +52,11 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import Nvfp4Gemm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.w4a16_weight_only_quant_gemm import (
     W4a16WeightOnlyQuantGemm,
 )
-from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeightLayout, GemmWeights
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmAlignments,
+    GemmWeightLayout,
+    GemmWeights,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -93,7 +97,17 @@ def test_gemm_op_weight_layouts_and_fingerprints() -> None:
     bf16_a = Bf16LowmLinear.weight_layout()
     bf16_b = CuteDslBf16GemmBlackwell.weight_layout()
     assert bf16_a.fingerprint() != bf16_b.fingerprint()
-    assert "k" in bf16_a.diff_summary(bf16_b)
+    diff = bf16_a.diff_summary(bf16_b)
+    assert diff != "identical" and "alignments" in diff and "64" in diff and "16" in diff
+
+    # Bias-variant layout contracts for CublasMm and Nvfp4Gemm.
+    for cls, btype in ((CublasMm, torch.float32), (Nvfp4Gemm, torch.bfloat16)):
+        no_bias = cls.weight_layout()
+        with_bias = cls.weight_layout(bias_dtype=btype)
+        assert no_bias.bias is None and with_bias.bias is not None
+        assert no_bias.fingerprint() != with_bias.fingerprint()
+        bias_out = with_bias.bias.apply(torch.zeros((8,), dtype=btype))
+        assert bias_out.dtype == btype
 
     nvfp4_swiglu = CuteDslNvfp4DenseGemmSwigluBlackwell.weight_layout()
     nvfp4_gelu = CuteDslNvfp4DenseGemmGeluBlackwell.weight_layout()
@@ -138,3 +152,15 @@ def test_gemm_weight_layout_apply_and_meta_probes() -> None:
     assert bundle.layout.fingerprint() == swiglu_layout.fingerprint()
     altered = replace(swiglu_layout, weight_order="gate_up")
     assert altered.fingerprint() != swiglu_layout.fingerprint()
+
+
+def test_gemm_weight_layout_error_paths() -> None:
+    with pytest.raises(TypeError):
+        W4a16WeightOnlyQuantGemm.weight_layout(act_dtype=torch.float32)
+    with pytest.raises(ValueError):
+        GemmAlignments(n=0)
+    with pytest.raises(ValueError):
+        Bf16LowmLinear.weight_layout().apply(
+            torch.zeros((16, 64), dtype=torch.bfloat16),
+            weight_scale=torch.ones((16,), dtype=torch.float32),
+        )

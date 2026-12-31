@@ -23,11 +23,14 @@ from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_front import (
     max_num_tiles,
     prerouted_table_sizes,
 )
+from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "moe_nvfp4_engine requires a CUDA device"
+if get_sm_version() not in (100, 103):
+    pytest.skip("moe_nvfp4_engine requires Blackwell SM100/SM103", allow_module_level=True)
 
 _H, _INTER, _E, _E_LOCAL, _TOPK = 512, 256, 64, 32, 4
 _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
@@ -213,6 +216,46 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert int(valid.sum()) > 0
     assert torch.equal(got_out[e2p[valid].long()], ref_runner[ref_e2p[valid].long()])
 
+    if cell is op.CELLS[0]:
+        bundle = TrtllmGenNvfp4Weights(
+            fc1_weight=ex.w31,
+            fc1_weight_scale=ex.w31s,
+            fc2_weight=ex.w2,
+            fc2_weight_scale=ex.w2s,
+            fc1_alpha=ex.alpha1,
+            fc1_scale_c=ex.scale_c,
+            fc2_alpha=ex.alpha2,
+            hidden_size=_H,
+            intermediate_size_per_partition=_INTER,
+            layout=MoeNvfp4Engine.weight_layout(_H, _INTER),
+        )
+        out_b = torch.zeros_like(out)
+        with validating(op):
+            got_b = op(
+                xq,
+                xsf_lin,
+                p2t,
+                batch,
+                limit,
+                nct,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                torch.zeros_like(h),
+                torch.zeros_like(hsf),
+                out_b,
+                new_state(xq.device),
+                tile=tile,
+                n_max=n_max,
+                tile_k=tile_k,
+                weights=bundle,
+            )
+        assert torch.equal(got_b[e2p[valid].long()], got_out[e2p[valid].long()])
+
     x_deq = _dequant_nvfp4(xq, xsf_lin)
     w31_deq = _dequant_nvfp4(ex.w31_raw, ex.w31s_raw.view(torch.uint8))
     w2_deq = _dequant_nvfp4(ex.w2_raw, ex.w2s_raw.view(torch.uint8))
@@ -266,6 +309,30 @@ def test_guards_refuse_bad_n_max_and_too_many_experts() -> None:
             op(
                 xq,
                 xsf[:, :-1].contiguous(),
+                p2t,
+                z,
+                z,
+                z,
+                ex.w31,
+                ex.w31s.view(torch.uint8),
+                ex.w2,
+                ex.w2s.view(torch.uint8),
+                ex.scale_c,
+                ex.alpha1,
+                ex.alpha2,
+                h,
+                hsf,
+                out,
+                state,
+                tile=16,
+                n_max=16,
+                tile_k=256,
+            )
+    with pytest.raises(AssertionError, match="xq must have dtype uint8"):
+        with validating(op):
+            op(
+                torch.zeros((1, _H // 2), dtype=torch.float32, device="cuda"),
+                xsf,
                 p2t,
                 z,
                 z,

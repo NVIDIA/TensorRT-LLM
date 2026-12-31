@@ -201,6 +201,10 @@ class KdaPrefill(OpWrapper):
         cu_chunks: Optional[torch.Tensor] = None,
         sm_reserve: int = 0,
     ) -> None:
+        assert mode != "small-bh", (
+            "mode='small-bh' is excluded from catalog validation because it diverges/NaNs on long "
+            "BF16-state sequences with mixed per-channel decay"
+        )
         bounds = cu_seqlens.tolist()
         lengths = [hi - lo for lo, hi in zip(bounds, bounds[1:])]
         assert bounds[0] == 0 and bounds[-1] == q.shape[1] and min(lengths) >= 0, (

@@ -87,3 +87,8 @@ def test_guards_refuse_unaligned_d_and_too_many_post_rows() -> None:
     with pytest.raises(AssertionError, match="go together"):
         with validating(op):
             op(*args2)
+
+    args_mx = list(_make_args(256, 5120, False, 8))
+    with pytest.raises(AssertionError, match="mxfp8=True requires"):
+        with validating(op):
+            op(*args_mx, mxfp8=True)

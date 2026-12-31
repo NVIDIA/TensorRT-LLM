@@ -140,6 +140,46 @@ class CuteDslMlaDecodeFp16Blackwell(OpWrapper):
                 out[r, s] = (scores.softmax(dim=-1) @ rows[:visible, :d_latent]) * output_scale
         return out.permute(2, 3, 1, 0).to(o.dtype)
 
+    @staticmethod
+    def reference_softmax_stats(
+        q_latent: torch.Tensor,
+        q_rope: torch.Tensor,
+        c_latent: torch.Tensor,
+        c_rope: torch.Tensor,
+        page_table: torch.Tensor,
+        cache_seqs: torch.Tensor,
+        num_heads: int,
+        seq_len_q: int,
+        page_size: int,
+        softmax_scale: float,
+        kv_bounds: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Expected natural-log log-partition per query row ``[B * S_q, H]`` for Helix ``softmax_stats``."""
+        batch = cache_seqs.shape[0]
+        q_full = torch.cat(
+            [q_latent.permute(3, 2, 0, 1).float(), q_rope.permute(3, 2, 0, 1).float()], dim=-1
+        )
+        kv_full = torch.cat(
+            [c_latent.permute(2, 0, 1).float(), c_rope.permute(2, 0, 1).float()], dim=-1
+        )
+        lse = torch.full(
+            (batch * seq_len_q, num_heads), -float("inf"), dtype=torch.float32, device=q_full.device
+        )
+        lens = cache_seqs.tolist()
+        for r in range(batch):
+            pages = page_table[: math.ceil(lens[r] / page_size), r].long()
+            rows = kv_full[pages].reshape(-1, kv_full.shape[-1])[: lens[r]]
+            for s in range(seq_len_q):
+                visible = (
+                    int(kv_bounds[r * seq_len_q + s].item())
+                    if kv_bounds is not None
+                    else lens[r] - seq_len_q + 1 + s
+                )
+                if visible > 0:
+                    scores = (q_full[r, s] @ rows[:visible].t()) * softmax_scale
+                    lse[r * seq_len_q + s] = scores.logsumexp(dim=-1)
+        return lse
+
     def is_valid(
         self,
         q_latent: torch.Tensor,

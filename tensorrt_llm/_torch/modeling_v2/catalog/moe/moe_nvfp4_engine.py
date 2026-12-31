@@ -161,6 +161,7 @@ class MoeNvfp4Engine(OpWrapper):
         scale_c: torch.Tensor,
         alpha2: torch.Tensor,
         e2p: torch.Tensor,
+        local_start: int = 0,
     ) -> torch.Tensor:
         """Documented mirroring exception: takes unpacked/dequantized operands ``x_deq``,
         ``w31_deq [E, 2I, H]``, ``w2_deq [E, H, I]`` and compares per-token-slot rows."""
@@ -171,7 +172,7 @@ class MoeNvfp4Engine(OpWrapper):
         )
         for idx in torch.nonzero((e2p >= 0).flatten(), as_tuple=False).flatten().tolist():
             tok = idx // top_k
-            exp = int(topk_ids.flatten()[idx])
+            exp = int(topk_ids.flatten()[idx]) - local_start
             p = int(e2p.flatten()[idx])
             fc1 = (x_deq[tok] @ w31_deq[exp].t()) * alpha1[exp]
             up, gate = fc1[:inter_dim], fc1[inter_dim:]
@@ -271,6 +272,10 @@ class MoeNvfp4Engine(OpWrapper):
         assert (
             xq.dim() == 2 and xq.shape[1] == half_h and xsf.shape == (xq.shape[0], half_h // 8)
         ), f"xsf.shape must be ({xq.shape[0]}, {half_h // 8}), got {tuple(xsf.shape)}"
+        assert xq.dtype == torch.uint8, f"xq must have dtype uint8, got {xq.dtype}"
+        assert xsf.dtype in (torch.uint8, torch.float8_e4m3fn), (
+            f"xsf must be uint8 or float8_e4m3fn, got {xsf.dtype}"
+        )
         assert out.dtype == torch.bfloat16 and out.shape[1] == 2 * half_h
         assert all(t.is_cuda and t.is_contiguous() for t in (xq, xsf, out))
 

@@ -62,3 +62,6 @@ def test_guards_refuse_bad_rows_and_unaligned_k() -> None:
     with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
         with validating(op):
             op(x, None, weights=bad_bundle)
+    with pytest.raises(AssertionError, match="disagrees with weights.hidden_size"):
+        with validating(op):
+            op(torch.randn(2, 128, dtype=torch.bfloat16, device="cuda"), None, weights=bundle)

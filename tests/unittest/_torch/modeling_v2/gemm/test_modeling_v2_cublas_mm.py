@@ -298,3 +298,8 @@ def test_weight_bundle_and_layout_mismatch_guard() -> None:
     with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
         with validating(op):
             op(a, weights=bad_bundle)
+    # Explicit bias paired with bundle(bias=None, layout=None) must pass validation and match reference.
+    no_bias_bundle = GemmWeights(weight=b, bias=None, hidden_size=64, out_features=32, layout=None)
+    with validating(op):
+        out_eb = op(a, None, bias, weights=no_bias_bundle)
+    _compare(out_eb, out)

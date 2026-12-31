@@ -18,14 +18,8 @@ from .._op import Arch, Cell, OpWrapper
 MAX_CALL_BYTES = 8 << 20
 
 
-def mnnvl_vocab_gather_args(mapping, max_rows: int, shard: int) -> dict:
-    """Build or scale the TP group's MNNVL Lamport workspace for ``mnnvl_vocab_allgather_cast``."""
-    from tensorrt_llm._torch.distributed.ops import get_or_scale_allreduce_mnnvl_workspace
-
-    need = vocab_gather_required_bytes(max_rows, shard, mapping.tp_size)
-    ws = get_or_scale_allreduce_mnnvl_workspace(
-        mapping, torch.bfloat16, buffer_size_bytes=min(need, MAX_CALL_BYTES)
-    )
+def resolve_mnnvl_vocab_gather_args(ws: dict, mapping) -> dict:
+    """Resolve fresh Lamport pointers/flags from an active MNNVL workspace ``ws``."""
     uc = ws["uc_buffer"]
     mc = ws["handle"].get_mc_buffer(tuple(uc.shape), uc.dtype, 0)
     return dict(
@@ -36,6 +30,20 @@ def mnnvl_vocab_gather_args(mapping, max_rows: int, shard: int) -> dict:
         world=mapping.tp_size,
         rank=mapping.tp_rank,
     )
+
+
+def mnnvl_vocab_gather_args(mapping, max_rows: int, shard: int) -> dict:
+    """Build or scale the TP group's MNNVL Lamport workspace for ``mnnvl_vocab_allgather_cast``.
+
+    Refresh via this helper before launching if another MNNVL allreduce may have grown the workspace.
+    """
+    from tensorrt_llm._torch.distributed.ops import get_or_scale_allreduce_mnnvl_workspace
+
+    need = vocab_gather_required_bytes(max_rows, shard, mapping.tp_size)
+    ws = get_or_scale_allreduce_mnnvl_workspace(
+        mapping, torch.bfloat16, buffer_size_bytes=min(need, MAX_CALL_BYTES)
+    )
+    return resolve_mnnvl_vocab_gather_args(ws, mapping)
 
 
 class MnnvlVocabAllgatherCast(OpWrapper):
@@ -120,6 +128,7 @@ class MnnvlVocabAllgatherCast(OpWrapper):
         del use_pdl
         assert local.dim() == 2 and local.dtype == torch.bfloat16
         assert local.is_cuda and local.is_contiguous() and local.shape[0] > 0
+        assert local.data_ptr() % 16 == 0, "local must be 16-byte aligned for vectorized load"
         m, shard = local.shape
         assert shard > 0 and shard % 8 == 0, f"shard must be positive multiple of 8, got {shard}"
         assert world >= 2 and 0 <= rank < world, f"invalid rank={rank} for world={world}"

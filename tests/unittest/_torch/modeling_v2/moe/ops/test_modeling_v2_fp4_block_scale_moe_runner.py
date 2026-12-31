@@ -2312,9 +2312,9 @@ def test_wide_calls_match_their_chunks(window, num_tokens):
 
 
 def test_weight_bundle_and_layout_mismatch_guard() -> None:
-    args, ref = _dsv3()
-    gen = torch.Generator(device=DEV).manual_seed(909)
-    num_experts, hidden, inter, top_k = 72, 2560, 1536, 6
+    num_experts, hidden, inter, top_k = 8, 256, 128, 2
+    args, ref = _build(num_experts, hidden, inter, seed=909)
+    gen = ref["gen"]
     g1 = 97.0
     data, sf, x = _rand_activation(8, hidden, g1, gen)
     ids, wts = _routing(8, num_experts, top_k, gen)
@@ -2398,6 +2398,54 @@ def test_weight_bundle_and_layout_mismatch_guard() -> None:
             weights=bundle,
         )[0]
     assert torch.equal(bundled, loose)
+    # Silu (act_type=2) is non-gated (inter rows, not 2*inter): must validate against non-gated layout.
+    silu_layout = Fp4BlockScaleMoeRunner.weight_layout(hidden, inter, act_type=2)
+    silu_bundle = TrtllmGenNvfp4Weights(
+        fc1_weight=torch.zeros((num_experts, inter, hidden // 2), dtype=torch.uint8, device=DEV),
+        fc1_weight_scale=torch.zeros(
+            (num_experts, inter, hidden // 16), dtype=torch.float8_e4m3fn, device=DEV
+        ),
+        fc2_weight=args["gemm2_weights"],
+        fc2_weight_scale=args["gemm2_weights_scale"],
+        fc1_alpha=sg,
+        fc1_scale_c=s1,
+        fc2_alpha=s2,
+        hidden_size=hidden,
+        intermediate_size_per_partition=inter,
+        layout=silu_layout,
+    )
+    moe.is_valid(
+        None,
+        None,
+        data,
+        sf.view(torch.float8_e4m3fn),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        num_experts,
+        top_k,
+        None,
+        None,
+        inter,
+        0,
+        num_experts,
+        None,
+        1,
+        True,
+        2,
+        topk_weights=wts,
+        topk_ids=ids,
+        weights=silu_bundle,
+    )
     bad_bundle = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
     with pytest.raises(AssertionError, match="TRTLLM-Gen NVFP4 weight layout mismatch"):
         with validating(moe):

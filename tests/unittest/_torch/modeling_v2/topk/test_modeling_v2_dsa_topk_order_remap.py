@@ -10,6 +10,9 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.kernels.blackwell.dsa_topk_order_remap import (
+    dsa_topk_order_remap_into,
+)
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog.topk.dsa_topk_order_remap import (
     dsa_topk_order_remap as op,
@@ -41,12 +44,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     block_table = torch.randint(
         0, 10_000, (reqs, table_w), generator=g, device="cuda", dtype=torch.int32
     )
-    # Mix a few negative holes at the tail to verify -1 mapping.
+    # Mix reachable negative holes and an out-of-range position to verify -1 masking.
+    block_table[:, 0] = -1
     block_table[:, -2:] = -1
     indices = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
     valid_k = k - invalid
     for r in range(rows):
         perm = torch.randperm(kv_len, generator=g, device="cuda")[:valid_k].to(torch.int32)
+        perm[0] = 3  # page 0 -> -1 hole
+        if valid_k > 1:
+            perm[1] = table_w * bs + 5  # beyond block_table width -> -1
         indices[r, :valid_k] = perm
         # Shuffle valid and -1 entries across the row.
         shuf = torch.randperm(k, generator=g, device="cuda")
@@ -57,6 +64,35 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     got = op(req_id, block_table, indices, bs, k, stride_factor, layer_id)
     ref = op.reference(req_id, block_table, indices, bs, k, stride_factor, layer_id)
     assert torch.equal(got, ref)
+
+
+def test_strided_req_id_and_implicit_rows_per_req() -> None:
+    g = torch.Generator(device="cuda").manual_seed(17)
+    block_table = torch.randint(0, 1000, (3, 16), generator=g, device="cuda", dtype=torch.int32)
+    indices = torch.stack(
+        [torch.randperm(512, generator=g, device="cuda")[:512].to(torch.int32) for _ in range(4)],
+        dim=0,
+    )
+    # Strided req_id [0, 1] from [0, 2, 1, 2][::2]: kernel reads stride-aware values, matching reference.
+    strided_req = torch.tensor([0, 2, 1, 2], dtype=torch.int32, device="cuda")[::2]
+    with validating(op):
+        got_s = op(strided_req, block_table, indices[:2], 64, 512, 768, 2)
+    ref_s = op.reference(strided_req, block_table, indices[:2], 64, 512, 768, 2)
+    assert torch.equal(got_s, ref_s)
+
+    # Implicit req_id=None with rows_per_req=2 matches explicit [0, 0, 1, 1].
+    out_imp = torch.empty_like(indices)
+    dsa_topk_order_remap_into(indices, out_imp, None, block_table, 64, 768, 2, rows_per_req=2)
+    ref_imp = op.reference(
+        torch.tensor([0, 0, 1, 1], dtype=torch.int32, device="cuda"),
+        block_table,
+        indices,
+        64,
+        512,
+        768,
+        2,
+    )
+    assert torch.equal(out_imp, ref_imp)
 
 
 def test_guards_refuse_duplicates_and_bad_req_id() -> None:

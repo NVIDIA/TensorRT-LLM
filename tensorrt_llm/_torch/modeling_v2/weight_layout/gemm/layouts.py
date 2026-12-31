@@ -314,24 +314,45 @@ def assert_gemm_weights_match_layout(
             if weights.weight_scale is not None
             else (weights.alpha if layout.scale_kind == "per_tensor" else None)
         )
-        bias = weights.bias
-        hidden_size = weights.hidden_size
-        out_features = weights.out_features
+        if bias is None:
+            bias = weights.bias
+        elif weights.bias is not None:
+            assert bias is weights.bias, "explicit bias conflicts with weights.bias"
+        if hidden_size is None:
+            hidden_size = weights.hidden_size
+        else:
+            assert hidden_size == weights.hidden_size, (
+                f"hidden_size ({hidden_size}) disagrees with weights.hidden_size ({weights.hidden_size})"
+            )
+        if out_features is None:
+            out_features = weights.out_features
+        else:
+            assert out_features == weights.out_features, (
+                f"out_features ({out_features}) disagrees with weights.out_features ({weights.out_features})"
+            )
 
     assert weight is not None, "weight (or weights bundle) is required"
     assert weight.is_cuda, "weight must be a CUDA tensor"
     assert weight.dim() == 2, f"weight must be 2D, got {weight.dim()}D"
 
-    if out_features is not None and hidden_size is not None:
-        n, k = out_features, hidden_size
-    elif layout.scale_kind == "per_channel":
-        k = weight.shape[0]
-        n = weight.shape[1] * 2
+    if layout.scale_kind == "per_channel":
+        derived_k = weight.shape[0]
+        derived_n = weight.shape[1] * 2
     elif layout.weight_order == "col_major":
-        k, n = weight.shape
+        derived_k, derived_n = weight.shape
     else:
-        n = weight.shape[0]
-        k = weight.shape[1] * (2 if layout.scale_kind == "nvfp4_128x4" else 1)
+        derived_n = weight.shape[0]
+        derived_k = weight.shape[1] * (2 if layout.scale_kind == "nvfp4_128x4" else 1)
+
+    if hidden_size is not None:
+        assert derived_k == hidden_size, (
+            f"weight K ({derived_k}) does not match hidden_size ({hidden_size})"
+        )
+    if out_features is not None:
+        assert derived_n == out_features, (
+            f"weight N ({derived_n}) does not match out_features ({out_features})"
+        )
+    n, k = derived_n, derived_k
 
     assert min(n, k) > 0, f"expected positive GEMM weight dims, got n={n}, k={k}"
     assert n % layout.alignments.n == 0, (

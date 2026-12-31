@@ -93,6 +93,46 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         rms_ulp=2.0,
         ulp=ULP[dtype],
     )
+    if cell.spec["seq_len_q"] > 1:
+        # Exercise explicit kv_bounds + softmax_stats oracle on the existing MTP geometry.
+        b, s_q, heads, page = (
+            len(cell.spec["kv_lens"]),
+            cell.spec["seq_len_q"],
+            cell.spec["heads"],
+            cell.spec["page_size"],
+        )
+        bounds = torch.tensor(
+            [max(1, n - s_q + t) for n in cell.spec["kv_lens"] for t in range(s_q)],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        stats = torch.empty((b * s_q, heads, 2), dtype=torch.float32, device="cuda")
+        got_b = op(*args, softmax_stats=stats, kv_bounds=bounds)
+        with true_fp32_matmul():
+            ref_b = op.reference(*args, kv_bounds=bounds)
+        assert_within_ulp(
+            got_b.permute(3, 2, 0, 1).contiguous(),
+            ref_b.permute(3, 2, 0, 1).contiguous(),
+            element_ulp=4.0,
+            rms_ulp=2.0,
+            ulp=ULP[dtype],
+        )
+        ref_lse = op.reference_softmax_stats(
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            heads,
+            s_q,
+            page,
+            args[11],
+            kv_bounds=bounds,
+        )
+        torch.testing.assert_close(
+            stats[..., 0] + torch.log(stats[..., 1]), ref_lse, atol=2e-2, rtol=1e-2
+        )
 
 
 def test_guards_refuse_small_workspace_and_dtype_mismatch() -> None:

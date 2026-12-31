@@ -9,6 +9,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.kernels.blackwell import kimi_k3_attn_res as _k3_ar
 from tensorrt_llm._torch.modeling_v2.catalog.residual.kimi_k3_attn_res_rmsnorm import (
     kimi_k3_attn_res_rmsnorm as op,
 )
@@ -17,8 +18,8 @@ __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import ULP, assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "kimi_k3_attn_res_rmsnorm requires CUDA"
-if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-    pytest.skip("requires Blackwell SM100/SM103", allow_module_level=True)
+if not _k3_ar.is_supported_device(torch.cuda.current_device()):
+    pytest.skip("requires supported Blackwell SM100/SM103/SM107", allow_module_level=True)
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])

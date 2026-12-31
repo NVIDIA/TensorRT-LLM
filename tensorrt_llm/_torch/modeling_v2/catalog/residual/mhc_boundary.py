@@ -176,7 +176,7 @@ class MhcBoundary(OpWrapper):
         post_mult: float,
         mxfp8: bool = False,
     ) -> None:
-        del rms_eps, norm_eps, hc_eps, mxfp8
+        del rms_eps, norm_eps, hc_eps
         assert residual.dim() == 3 and residual.shape[1] == hc_mult == _HC
         n, _, d = residual.shape
         assert residual.dtype == torch.bfloat16 and residual.is_contiguous() and residual.is_cuda
@@ -187,6 +187,9 @@ class MhcBoundary(OpWrapper):
         with_post = x_prev is not None
         assert (post_prev is None) == (comb_prev is None) == (not with_post), (
             "x_prev, post_prev, and comb_prev must go together"
+        )
+        assert not (mxfp8 and n > _mhc_boundary.MAX_TOKENS), (
+            f"mxfp8=True requires n <= {_mhc_boundary.MAX_TOKENS}; streaming path returns None for MXFP8"
         )
         assert 0 < n <= (MAX_ROWS_WITH_POST if with_post else MAX_ROWS_NO_POST), (
             f"row count {n} outside single-pass/streaming range"

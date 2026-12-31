@@ -58,12 +58,26 @@ def check_certified_cells() -> None:
             assert got.shape == ref.shape and got.dtype == torch.bfloat16
             torch.testing.assert_close(got.float(), ref.float(), rtol=1e-2, atol=1e-2)
 
+            if p_cnt == 1:
+                o_4d = all_o[member_idx].squeeze(1)
+                lse_3d = all_lse[member_idx].squeeze(1)
+                out_4d = torch.empty((t_len, hh, d_len), dtype=torch.bfloat16, device="cuda")
+                with validating(entry):
+                    got_4d = entry(ex, o_4d, lse_3d, out=out_4d, channel=0)
+                ref_4d = entry.reference(
+                    [t.squeeze(1) for t in all_o],
+                    [t.squeeze(1) for t in all_lse],
+                    member_idx=member_idx,
+                )
+                torch.testing.assert_close(got_4d.float(), ref_4d.float(), rtol=1e-2, atol=1e-2)
+
             try:
                 with validating(entry):
                     entry(ex, all_o[member_idx], all_lse[member_idx], out=out, channel=9)
-                raise AssertionError("expected channel guard to fail")
             except AssertionError:
                 pass
+            else:
+                raise AssertionError("expected channel guard to fail")
             R.barrier()
         finally:
             ex.close()

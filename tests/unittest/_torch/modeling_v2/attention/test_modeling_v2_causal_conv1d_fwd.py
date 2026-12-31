@@ -85,3 +85,11 @@ def test_guards_refuse_silent_hazards() -> None:
     with pytest.raises(AssertionError, match="slots inside conv_states"):
         with validating(op):
             op(*bad_slot)
+
+    bad_qsl = list(args)
+    bad_qsl[4] = torch.tensor([0, 3, 2, 4], dtype=torch.int32, device="cuda")
+    bad_qsl[5] = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    bad_qsl[6] = torch.tensor([False, False, False], dtype=torch.bool, device="cuda")
+    with pytest.raises(AssertionError, match="nondecreasing"):
+        with validating(op):
+            op(*bad_qsl)

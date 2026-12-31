@@ -77,9 +77,10 @@ def check_certified_cells() -> None:
     try:
         with validating(entry):
             entry(runner, bad_res, norm_weight, 1e-5, x=bad_res)
-        raise AssertionError("expected hidden mismatch guard to fail")
     except AssertionError:
         pass
+    else:
+        raise AssertionError("expected hidden mismatch guard to fail")
     R.barrier()
 
 

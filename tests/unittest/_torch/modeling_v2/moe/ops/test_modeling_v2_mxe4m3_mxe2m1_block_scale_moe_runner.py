@@ -2103,3 +2103,39 @@ def test_weight_bundle_and_layout_mismatch_guard() -> None:
                 topk_ids=ids,
                 weights=bad_bundle,
             )
+    for bad_scale in (
+        args["gemm2_weights_scale"][..., :-1].contiguous(),
+        args["gemm2_weights_scale"].to(torch.float16),
+    ):
+        with pytest.raises(AssertionError, match="fc2_weight_scale must be"):
+            with validating(moe):
+                moe(
+                    None,
+                    None,
+                    data,
+                    sf,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    num_experts,
+                    top_k,
+                    None,
+                    None,
+                    args["intermediate_size"],
+                    hidden,
+                    inter,
+                    0,
+                    num_experts,
+                    None,
+                    1,
+                    0,
+                    topk_weights=wts,
+                    topk_ids=ids,
+                    weights=replace(bundle, fc2_weight_scale=bad_scale),
+                )

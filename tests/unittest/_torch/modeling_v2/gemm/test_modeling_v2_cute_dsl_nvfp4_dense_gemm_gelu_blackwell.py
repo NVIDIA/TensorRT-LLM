@@ -70,6 +70,25 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert rel < 2e-2, f"rel err {rel:.3e}"
 
 
+def test_bias_isolated_matches_gelu_of_bias() -> None:
+    m, k, n = 64, 256, 256
+    g = torch.Generator(device="cuda").manual_seed(99)
+    a = torch.zeros((m, k // 2), dtype=torch.uint8, device="cuda")
+    b = torch.zeros((n, k // 2), dtype=torch.uint8, device="cuda")
+    sfa = torch.ones((128, k // 16), dtype=torch.float8_e4m3fn, device="cuda")
+    sfb = torch.ones((256, k // 16), dtype=torch.float8_e4m3fn, device="cuda")
+    alpha = torch.ones((1,), dtype=torch.float32, device="cuda")
+    bias = (torch.randn(n, generator=g, device="cuda") * 1.5).bfloat16()
+    got = op(a, b, sfa, sfb, alpha, torch.bfloat16, bias)[..., :n]
+    ref = (
+        torch.nn.functional.gelu(bias.float(), approximate="tanh")
+        .bfloat16()
+        .unsqueeze(0)
+        .expand_as(got)
+    )
+    torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+
+
 def test_guards_refuse_bad_bias_shape_and_unaligned_k() -> None:
     a = torch.zeros((64, 128), dtype=torch.uint8, device="cuda")
     w = torch.zeros((512, 128), dtype=torch.uint8, device="cuda")

@@ -78,7 +78,12 @@ class FusedStrictAccept(OpWrapper):
         batch_size: int,
         force: Optional[tuple] = None,
     ) -> None:
-        del force
+        if force is not None:
+            base_total, max_total, frac = int(force[0]), int(force[1]), float(force[2])
+            assert frac == 0.0 or base_total == max_total, (
+                "stochastic forced acceptance (frac > 0 with base_total < max_total) is excluded "
+                "from deterministic catalog validation"
+            )
         _strict_accept_op.is_valid(target_tokens, draft_tokens, num_contexts, batch_size)
         k = draft_tokens.shape[-1]
         assert k <= MAX_DRAFT_LEN, f"draft_len {k} exceeds MAX_DRAFT_LEN={MAX_DRAFT_LEN}"

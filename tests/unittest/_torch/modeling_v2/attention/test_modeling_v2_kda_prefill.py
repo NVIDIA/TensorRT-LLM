@@ -117,3 +117,9 @@ def test_guards_refuse_bad_metadata() -> None:
     with pytest.raises(AssertionError, match="cu_seqlens"):
         with validating(op):
             op(*bad_cu)
+
+    bad_mode = list(args)
+    bad_mode[12] = "small-bh"
+    with pytest.raises(AssertionError, match="small-bh"):
+        with validating(op):
+            op(*bad_mode)

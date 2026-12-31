@@ -33,6 +33,7 @@ def check_certified_cells() -> None:
     for i, cell in enumerate(cells):
         s = cell.spec
         rows, shard, special = s["rows"], s["shard"], s["special"]
+        ws_args = mnnvl_vocab_gather_args(R.mapping, max_rows=max_rows, shard=max_shard)
         inputs = []
         for r in range(R.world):
             gen = torch.Generator(device="cuda").manual_seed(400 + 37 * i + r)
@@ -53,14 +54,74 @@ def check_certified_cells() -> None:
         torch.testing.assert_close(got, ref, atol=0, rtol=0, equal_nan=True)
         assert R.same_on_ranks(got), f"{cell.why}: rank disagreement"
 
-    # Guard checks: unaligned shard width & oversized buffer
+    # Regression (zongfeijing): near-8MiB tail (TP4, 31 x 33824) rotated through all 3 Lamport slots.
+    if R.world == 4:
+        tail_rows, tail_shard = 31, 33824
+        tail_args = mnnvl_vocab_gather_args(R.mapping, max_rows=tail_rows, shard=tail_shard)
+        for slot_step in range(3):
+            tail_inputs = [
+                (
+                    torch.randn(
+                        (tail_rows, tail_shard),
+                        generator=torch.Generator(device="cuda").manual_seed(
+                            700 + 13 * slot_step + r
+                        ),
+                        device="cuda",
+                    )
+                    * 1.5
+                ).bfloat16()
+                for r in range(R.world)
+            ]
+            with validating(entry):
+                got_tail = entry(tail_inputs[R.rank], **tail_args)
+            ref_tail = entry.reference(tail_inputs)
+            torch.testing.assert_close(got_tail, ref_tail, atol=0, rtol=0)
+            assert R.same_on_ranks(got_tail), f"slot {slot_step}: rank disagreement"
+
+    # Regression (zongfeijing): 1-element (2-byte) misaligned slice rejected by is_valid, staged cleanly by kernel.
+    ws_args = mnnvl_vocab_gather_args(R.mapping, max_rows=1, shard=40960)
+    misaligned_inputs = [
+        (
+            torch.empty((40961,), dtype=torch.bfloat16, device="cuda")
+            .uniform_(-1, 1)[1:]
+            .view(1, 40960)
+            if r == 0
+            else torch.randn(
+                (1, 40960),
+                generator=torch.Generator(device="cuda").manual_seed(810 + r),
+                device="cuda",
+            ).bfloat16()
+        )
+        for r in range(R.world)
+    ]
+    misaligned_inputs[0].copy_(
+        torch.randn(
+            (1, 40960), generator=torch.Generator(device="cuda").manual_seed(810), device="cuda"
+        ).bfloat16()
+    )
+    if R.rank == 0:
+        try:
+            with validating(entry):
+                entry(misaligned_inputs[0], **ws_args)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("expected 16-byte alignment guard to fail")
+    R.barrier()
+    got_mis = entry(misaligned_inputs[R.rank], **ws_args)
+    ref_mis = entry.reference(misaligned_inputs)
+    torch.testing.assert_close(got_mis, ref_mis, atol=0, rtol=0)
+    assert R.same_on_ranks(got_mis), "misaligned staging rank disagreement"
+
+    # Guard checks: unaligned shard width
     bad_shard = torch.empty((1, 12), dtype=torch.bfloat16, device="cuda")
     try:
         with validating(entry):
             entry(bad_shard, **ws_args)
-        raise AssertionError("expected shard alignment guard to fail")
     except AssertionError:
         pass
+    else:
+        raise AssertionError("expected shard alignment guard to fail")
     R.barrier()
 
 

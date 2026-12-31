@@ -41,6 +41,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     a = torch.randn((m, k), dtype=dtype, device="cuda")
 
     out = op(a, processed_b_cuda, b_scales_cuda, output_dtype=dtype)
+    bundle = GemmWeights(
+        weight=processed_b_cuda,
+        weight_scale=b_scales_cuda,
+        hidden_size=k,
+        out_features=n,
+        layout=W4a16WeightOnlyQuantGemm.weight_layout(act_dtype=dtype),
+    )
+    with validating(op):
+        out_b = op(a, None, None, output_dtype=dtype, weights=bundle)
+    assert torch.equal(out_b, out)
     ref = op.reference(a, w_int8, b_scales_cuda, output_dtype=dtype)
     assert out.shape == (m, n) and out.dtype == dtype
     rel = ((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)).item()

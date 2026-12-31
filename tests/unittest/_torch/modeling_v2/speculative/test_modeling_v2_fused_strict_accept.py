@@ -52,6 +52,10 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         assert torch.equal(got_acc[:nc, 0], ref_acc[:nc, 0])
     if ng and forced is None:
         assert torch.equal(got_acc[nc:], ref_acc[nc:])
+    elif ng and forced is not None:
+        for b in range(ng):
+            n = int(got_num[nc + b].item())
+            assert torch.equal(got_acc[nc + b, :n], ref_acc[nc + b, :n])
 
 
 def test_guards_refuse_excessive_draft_len_and_short_target() -> None:
@@ -63,3 +67,14 @@ def test_guards_refuse_excessive_draft_len_and_short_target() -> None:
     with pytest.raises(AssertionError, match="needs 20"):
         with validating(op):
             op(tgt[:10], torch.zeros((4, 4), dtype=torch.int32, device="cuda"), 0, 4)
+    pool = torch.zeros((4,), dtype=torch.float32, device="cuda")
+    counter = torch.zeros((1,), dtype=torch.int64, device="cuda")
+    with pytest.raises(AssertionError, match="stochastic forced acceptance"):
+        with validating(op):
+            op(
+                tgt[:20],
+                torch.zeros((4, 4), dtype=torch.int32, device="cuda"),
+                0,
+                4,
+                force=(1, 3, 0.5, pool, counter, 0, 4, 4),
+            )

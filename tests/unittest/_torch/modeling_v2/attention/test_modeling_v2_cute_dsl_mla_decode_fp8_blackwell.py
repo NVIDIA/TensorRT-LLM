@@ -93,7 +93,23 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     rel = ((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)).item()
     assert rel < 5e-2, f"rel err {rel:.3e}"
     if args[14] is not None:
-        assert torch.isfinite(args[14]).all()
+        stats = args[14]
+        assert torch.isfinite(stats).all()
+        log_part = stats[..., 0] + torch.log(stats[..., 1])
+        ref_lse = op.reference_softmax_stats(
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            args[8],
+            args[9],
+            args[10],
+            args[11],
+            args[15],
+        )
+        torch.testing.assert_close(log_part, ref_lse, atol=5e-2, rtol=2e-2)
 
 
 def test_guards_refuse_small_workspace_and_misaligned_table() -> None:

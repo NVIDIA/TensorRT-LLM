@@ -403,24 +403,6 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
         *,
         weights: Optional[Fp8BlockScaleMoEWeights] = None,
     ) -> None:
-        for name, tensor in (
-            ("routing_logits", routing_logits),
-            ("routing_bias", routing_bias),
-            ("hidden_states", hidden_states),
-            ("hidden_states_scale", hidden_states_scale),
-            ("gemm1_weights", gemm1_weights),
-            ("gemm1_weights_scale", gemm1_weights_scale),
-            ("gemm2_weights", gemm2_weights),
-            ("gemm2_weights_scale", gemm2_weights_scale),
-            ("topk_weights", topk_weights),
-            ("topk_ids", topk_ids),
-            ("output", output),
-        ):
-            if tensor is not None:
-                assert tensor.is_contiguous(), (
-                    f"{name} must be contiguous; a strided view is read as dense "
-                    "and silently produces wrong results"
-                )
         hidden = hidden_states.shape[-1]
         expected_layout = Fp8BlockScaleMoeRunner.weight_layout(
             hidden, intermediate_size, num_local_experts=local_num_experts
@@ -443,6 +425,25 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
             gemm1_weights_scale = weights.fc1_weight_scale
             gemm2_weights = weights.fc2_weight
             gemm2_weights_scale = weights.fc2_weight_scale
+
+        for name, tensor in (
+            ("routing_logits", routing_logits),
+            ("routing_bias", routing_bias),
+            ("hidden_states", hidden_states),
+            ("hidden_states_scale", hidden_states_scale),
+            ("gemm1_weights", gemm1_weights),
+            ("gemm1_weights_scale", gemm1_weights_scale),
+            ("gemm2_weights", gemm2_weights),
+            ("gemm2_weights_scale", gemm2_weights_scale),
+            ("topk_weights", topk_weights),
+            ("topk_ids", topk_ids),
+            ("output", output),
+        ):
+            if tensor is not None:
+                assert tensor.is_contiguous(), (
+                    f"{name} must be contiguous; a strided view is read as dense "
+                    "and silently produces wrong results"
+                )
 
         assert (
             gemm1_weights is not None

@@ -390,7 +390,14 @@ class LamportVocabGatherKernel:
                         _store_widened_v4(orow + Int64(v) * 32, w[0], w[1], w[2], w[3])
             firsts = []
             for j in cutlass.range_constexpr(self.vpt):
-                firsts.append(_ld_volatile_v4(stage + Int64(base + j * THREADS) * 16))
+                v = base + j * THREADS
+                f0 = Int32(0)
+                f1 = Int32(0)
+                f2 = Int32(0)
+                f3 = Int32(0)
+                if v < self.vecs:
+                    f0, f1, f2, f3 = _ld_volatile_v4(stage + Int64(v) * 16)
+                firsts.append((f0, f1, f2, f3))
             for j in cutlass.range_constexpr(self.vpt):
                 v = base + j * THREADS
                 if v < self.vecs:
@@ -453,6 +460,8 @@ def run_lamport_vocab_gather(
     use_pdl: bool = True,
 ) -> torch.Tensor:
     """Gather contiguous BF16 ``x [m, shard]`` across ``world`` ranks into FP32 ``out [m, world * shard]``."""
+    if x.data_ptr() % 16 != 0:
+        x = x.clone()
     m, shard = x.shape
     need = vocab_gather_required_bytes(m, shard, world)
     if need > bytes_per_buffer:

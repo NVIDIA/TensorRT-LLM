@@ -189,8 +189,7 @@ class DsaTopkOrderRemapKernel:
         self.top_k = top_k
         self.threads = top_k // 4
         self.num_warps = self.threads // 32
-        assert CAP_WORDS % (4 * self.threads) == 0
-        self.clear_iters = CAP_WORDS // (4 * self.threads)
+        self.clear_iters = (CAP_WORDS + 4 * self.threads - 1) // (4 * self.threads)
 
         @cute.struct
         class SharedStorage:
@@ -210,6 +209,7 @@ class DsaTopkOrderRemapKernel:
         topk_stride: Int32,
         out_addr: Int64,
         req_addr: Int64,
+        req_stride: Int32,
         table_addr: Int64,
         table_stride: Int32,
         table_width: Int32,
@@ -228,6 +228,7 @@ class DsaTopkOrderRemapKernel:
             topk_stride,
             out_addr,
             req_addr,
+            req_stride,
             table_addr,
             table_stride,
             table_width,
@@ -251,6 +252,7 @@ class DsaTopkOrderRemapKernel:
         topk_stride: Int32,
         out_addr: Int64,
         req_addr: Int64,
+        req_stride: Int32,
         table_addr: Int64,
         table_stride: Int32,
         table_width: Int32,
@@ -274,7 +276,9 @@ class DsaTopkOrderRemapKernel:
         nthr = self.threads
 
         for i in cutlass.range_constexpr(self.clear_iters):
-            _sts_v4_zero(bm + (i * nthr + tidx) * 16)
+            w_idx = (i * nthr + tidx) * 4
+            if w_idx < CAP_WORDS:
+                _sts_v4_zero(bm + w_idx * 4)
         cute.arch.barrier()
         _griddepcontrol_wait()
         row_addr = topk_addr + (Int64(r) * Int64(topk_stride) + Int64(tidx * 4)) * Int64(4)
@@ -284,7 +288,7 @@ class DsaTopkOrderRemapKernel:
         entries = [a0, a1, a2, a3]
         req = r // rows_per_req
         if req_addr != Int64(0):
-            req = _ldg_b32(req_addr + Int64(r) * Int64(4))
+            req = _ldg_b32(req_addr + Int64(r) * Int64(req_stride) * Int64(4))
         for q in cutlass.range_constexpr(4):
             e = Int32(-1)
             if vals[q] >= 0:
@@ -320,7 +324,9 @@ class DsaTopkOrderRemapKernel:
             lo = seg << _CAP_SHIFT
             if seg > 0:
                 for i in cutlass.range_constexpr(self.clear_iters):
-                    _sts_v4_zero(bm + (i * nthr + tidx) * 16)
+                    w_idx = (i * nthr + tidx) * 4
+                    if w_idx < CAP_WORDS:
+                        _sts_v4_zero(bm + w_idx * 4)
                 cute.arch.barrier()
                 for q in cutlass.range_constexpr(4):
                     d = vals[q] - lo
@@ -396,6 +402,7 @@ def _compiled(top_k: int):
         Int32(top_k),
         a,
         a,
+        Int32(1),
         a,
         Int32(1),
         Int32(1),
@@ -440,6 +447,7 @@ def dsa_topk_order_remap_into(
     if block_size <= 0 or block_size & (block_size - 1):
         raise ValueError(f"block_size must be a power of two, got {block_size}")
     req_addr = req_id.data_ptr() if req_id is not None else 0
+    req_stride = int(req_id.stride(0)) if req_id is not None else 1
     table_addr = block_table.data_ptr()
     table_stride, table_width = block_table.stride(0), block_table.shape[1]
     shift = block_size.bit_length() - 1
@@ -450,6 +458,7 @@ def dsa_topk_order_remap_into(
         Int32(token_indices.stride(0) if rows > 1 else k),
         Int64(out.data_ptr()),
         Int64(req_addr),
+        Int32(req_stride),
         Int64(table_addr),
         Int32(table_stride),
         Int32(table_width),

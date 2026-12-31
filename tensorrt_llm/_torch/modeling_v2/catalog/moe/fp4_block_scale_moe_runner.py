@@ -979,7 +979,10 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         )
 
         if weights is not None:
-            is_gated = act_type != ActType_TrtllmGen.Relu2.value
+            is_gated = act_type in (
+                ActType_TrtllmGen.SwiGlu.value,
+                ActType_TrtllmGen.SiTu.value,
+            )
             validate_trtllm_gen_nvfp4_packed_layout(weights, is_gated=is_gated)
             assert weights.local_num_experts == local_num_experts
             assert weights.intermediate_size_per_partition == intermediate_size

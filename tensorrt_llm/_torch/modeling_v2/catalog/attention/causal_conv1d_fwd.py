@@ -198,6 +198,11 @@ class CausalConv1dFwd(OpWrapper):
                 "channel-major convolution ignores the state width stride"
             )
         batch = query_start_loc.numel() - 1 if varlen else x.shape[0]
+        if varlen:
+            offsets = query_start_loc.tolist()
+            assert all(
+                0 <= start <= end <= x.shape[token_axis] for start, end in zip(offsets, offsets[1:])
+            ), "query_start_loc must be nondecreasing and inside x's token axis"
         slots = range(batch) if cache_indices is None else cache_indices.tolist()
         active = [slot for slot in slots if cache_indices is None or slot != pad_slot_id]
         assert len(set(active)) == len(active), "active cache_indices must be unique"

@@ -146,3 +146,11 @@ def test_weight_bundle_and_layout_mismatch_guard() -> None:
     with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
         with validating(op):
             op(act, None, act_sf, None, None, torch.bfloat16, weights=bad_bundle)
+    # Explicit bias paired with bundle(bias=None, layout=None) must pass validation.
+    no_bias_bundle = GemmWeights(
+        weight=weight, weight_scale=weight_sf, alpha=alpha, hidden_size=512, out_features=256
+    )
+    explicit_bias = torch.randn(256, dtype=torch.bfloat16, device="cuda")
+    op.is_valid(
+        act, None, act_sf, None, None, torch.bfloat16, bias=explicit_bias, weights=no_bias_bundle
+    )

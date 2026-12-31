@@ -102,6 +102,10 @@ class TpGroupAlltoallMerge(OpWrapper):
         g_size = len(all_member_o)
         o_stack = torch.stack([t.float() for t in all_member_o], dim=0)[:, member_idx]
         lse_stack = torch.stack([t.float() for t in all_member_lse], dim=0)[:, member_idx]
+        if o_stack.dim() == 4:
+            o_stack = o_stack.unsqueeze(1)
+        if lse_stack.dim() == 3:
+            lse_stack = lse_stack.unsqueeze(1)
         # o_stack: [G, P, T, Hh, D], lse_stack: [G, P, T, Hh] -> flatten (G, P)
         _, _, t_len, hh, d_len = o_stack.shape
         o_gp = o_stack.reshape(g_size * o_stack.shape[1], t_len, hh, d_len)

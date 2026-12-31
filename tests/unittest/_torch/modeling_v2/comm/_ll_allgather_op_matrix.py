@@ -46,9 +46,10 @@ def check_certified_cells() -> None:
     try:
         with validating(entry):
             entry(gatherer, bad)
-        raise AssertionError("expected 2D guard to fail")
     except AssertionError:
         pass
+    else:
+        raise AssertionError("expected 2D guard to fail")
     R.barrier()
 
 

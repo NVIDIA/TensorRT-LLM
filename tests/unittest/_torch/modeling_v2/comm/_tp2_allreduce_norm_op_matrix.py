@@ -75,9 +75,10 @@ def check_certified_cells() -> None:
     try:
         with validating(entry):
             entry(runners[4096], too_big, too_big, w4, 1e-5)
-        raise AssertionError("expected row bound guard to fail")
     except AssertionError:
         pass
+    else:
+        raise AssertionError("expected row bound guard to fail")
     R.barrier()
 
 

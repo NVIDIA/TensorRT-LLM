@@ -34,6 +34,10 @@ class DsaTopkOrderRemap(OpWrapper):
             why="long context multi-segment bitmap (>262k keys), K=512, page=128",
             spec=dict(rows=4, requests=2, k=512, block_size=128, kv_len=350_000, invalid=32),
         ),
+        Cell(
+            why="non-power-of-two K=384 (96 threads, tail-bounded bitmap clear), page=64",
+            spec=dict(rows=2, requests=2, k=384, block_size=64, kv_len=20_000, invalid=16),
+        ),
     )
 
     note = """
@@ -101,7 +105,8 @@ class DsaTopkOrderRemap(OpWrapper):
         assert token_indices.shape[0] <= 1 or token_indices.stride(0) % 4 == 0
         assert block_size > 0 and (block_size & (block_size - 1)) == 0, "power-of-two pages"
         assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
-        assert req_id.dtype == torch.int32 and req_id.shape[0] == token_indices.shape[0]
+        assert req_id.dim() == 1 and req_id.dtype == torch.int32
+        assert req_id.shape[0] == token_indices.shape[0]
         if req_id.numel() == 0:
             return
         assert 0 <= int(req_id.min()) and int(req_id.max()) < block_table.shape[0], (
