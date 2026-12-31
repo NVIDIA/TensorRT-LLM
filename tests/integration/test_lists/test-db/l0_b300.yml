@@ -62,6 +62,7 @@ l0_b300:
   - unittest/_torch/attention/sparse/dsa/test_cute_dsl_fp4_paged_mqa_logits.py
   - unittest/_torch/modeling_v2/models/kimi_k31/ops/attention/test_modeling_v2_fp4_paged_mqa_logits.py::test_fp4_1pass_logits_bitwise_parity_sm103
   - unittest/_torch/attention/sparse/csa2/test_fp4_paged_mqa_tactics.py
+  - unittest/_torch/attention/sparse/csa2/test_gvr_v2_fused.py -k "four_chain_random_mxfp4_parity or cutoff_ties_and_short_rows or forced_recovery"
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_swa_dispatch
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_native_mxfp8_projection
   - unittest/_torch/attention/sparse/csa2/test_fused_decode.py -k "test_ratio2_group_large_decode_on_gen_fmha or test_sm103_context_ or test_sm103_exact_softmax_spiky_snr_and_cuda_graph"
@@ -129,10 +130,9 @@ l0_b300:
   # ---- end MoE tests ----
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=2-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
-  # modeling_v2: one entry per GPU-run top-level file, catalog category and target, so CBTS
+  # modeling_v2: one entry per GPU catalog category and target, so CBTS
   # runs only what a change reaches. The cpu_only files run on the CPU stage; comm needs more
   # GPUs. Each entry has its own timeout; no aggregate ModelingV2 timeout is shared.
-  - unittest/_torch/modeling_v2/test_modeling_v2_no_stale_claims.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/activation TIMEOUT (30)
   # Beam: lightweight single-GPU entries. High-memory MoE, sparse-block and six-layer
   # suites live in tests/integration/defs/beam and run manually, outside L0/nightly/LR.

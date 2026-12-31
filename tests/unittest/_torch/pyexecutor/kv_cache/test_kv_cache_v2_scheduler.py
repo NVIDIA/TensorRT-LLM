@@ -635,6 +635,7 @@ def make_kv_cache_manager(
 
     mgr.preempt_request.side_effect = preempt_request
     # A bare Mock would answer truthily and suppress every stall check.
+    mgr.defers_generation_resume.return_value = False
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
@@ -690,9 +691,8 @@ def make_scheduler(
     recover_lost_kv_per_rank: bool = True,
     scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
     **scheduler_kwargs,
-) -> object:
+) -> KVCacheV2Scheduler:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
     with patch(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KVCacheManagerV2",
@@ -908,6 +908,30 @@ def test_generation_prefix_respects_evicted_tail(
     manager.suspend_request.assert_called_once_with(requests[3])
     attempts = [0, 1, 2, 2] if refused == 2 else [0, 0, 1, 2]
     assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in attempts]
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+@pytest.mark.parametrize("waiting", [0, 2], ids=["head", "middle"])
+def test_generation_prefix_skips_deferred_resume(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, waiting: int
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    manager.defers_generation_resume.side_effect = lambda req: req.py_request_id == waiting
+    scheduler = make_scheduler(manager, max_batch_size=4, max_num_tokens=8)
+    results = _observe_native_prefix(scheduler, enabled)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(1, 2, 2)] if enabled and waiting == 2 else [])
+    admitted = [rid for rid in range(4) if rid != waiting]
+    assert ids(output.generation_requests) == admitted
+    assert not output.paused_requests
+    assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in admitted]
+    manager.flush_deferred_closes.assert_not_called()
+    manager.suspend_request.assert_not_called()
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
@@ -1558,6 +1582,18 @@ class TestKVCacheFailuresGen:
         reqs = [make_gen_request(i) for i in range(3)]
         out = sched.schedule_request(reqs, set())
         assert len(out.generation_requests) == 3
+
+    def test_deferred_resume_skips_allocation_and_admits_following_requests(self):
+        mgr = make_kv_cache_manager(can_evict=True)
+        sched = make_scheduler(mgr, max_num_tokens=100)
+        waiting, ready = make_gen_request(0), make_gen_request(1)
+        mgr.defers_generation_resume.side_effect = lambda req: req is waiting
+        out = sched.schedule_request([waiting, ready], set())
+        assert ids(out.generation_requests) == [1]
+        mgr.try_allocate_generation.assert_called_once_with(ready)
+        mgr.suspend_request.assert_not_called()
+        mgr.defers_generation_resume.side_effect = None
+        assert ids(sched.schedule_request([waiting], set()).generation_requests) == [0]
 
     def test_gen_alloc_fails_no_victim(self):
         call_count = [0]
