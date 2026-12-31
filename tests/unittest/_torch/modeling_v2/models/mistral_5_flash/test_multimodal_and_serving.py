@@ -60,7 +60,7 @@ from tensorrt_llm.llmapi.reasoning.registry import (
     resolve_auto_reasoning_parser,
 )
 from tensorrt_llm.sampling_params import GuidedDecodingParams
-from tensorrt_llm.serve.extensions.mistral_5_flash import Mistral5FlashServingExtension
+from tensorrt_llm.serve.extensions.mistral_large_4 import MistralLarge4ServingExtension
 from tensorrt_llm.serve.openai_protocol.chat import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -267,7 +267,10 @@ def _make_bare_input_processor(
 
 
 def _load_disagg_module():
-    path = _REPO_ROOT / "tests/integration/defs/accuracy/test_mistral_5_flash_disaggregated.py"
+    path = (
+        _REPO_ROOT
+        / "tests/integration/defs/accuracy/modeling_v2/mistral_5_flash/test_mistral_5_flash_disaggregated.py"
+    )
     name = "_mistral_5_flash_disagg_test_module"
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
@@ -685,7 +688,7 @@ def test_auto_detection_reuses_mistral_large_4_parsers(tmp_path: Path) -> None:
 def test_mistral_5_flash_serving_extension_contracts() -> None:
     """Verify serving extension properties and forced ``llguidance`` tool grammar rules."""
     ext = get_serving_extension("mistral_5_flash")
-    assert isinstance(ext, Mistral5FlashServingExtension)
+    assert isinstance(ext, MistralLarge4ServingExtension)
     assert ext.tool_call_id_type == "mistral"
     assert ext.ignores_server_chat_template is True
     assert ext.required_tool_choice_mode() == "native"
