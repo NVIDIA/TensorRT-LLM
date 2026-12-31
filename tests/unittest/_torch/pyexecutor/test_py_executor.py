@@ -247,7 +247,7 @@ def test_shutdown_graph_lifecycle(
     executor.kv_connector_manager = None
     executor.model_engine = engine
     executor.draft_model_engine = None
-    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
 
     observer = (

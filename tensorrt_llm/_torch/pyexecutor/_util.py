@@ -5347,7 +5347,7 @@ class KvCacheCreator:
                 isinstance(compression_manager, KVCacheCompressionManager)
                 or compression_manager
                 is not self._llm_args.extra_resource_managers.get(key)):
-            from ..kv_cache_compression.manager_lifecycle import \
+            from ..kv_cache_compression.runtime import \
                 release_compression_manager
             release_compression_manager(compression_manager,
                                         profiling_args=self._llm_args)
@@ -6450,8 +6450,7 @@ def create_py_executor_resources(
     compression_manager = resources.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if compression_manager is not None:
-        from ..kv_cache_compression.manager_lifecycle import \
-            bind_compression_manager
+        from ..kv_cache_compression.runtime import bind_compression_manager
         bind_compression_manager(
             compression_manager, mapping, kv_cache_manager,
             resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER))

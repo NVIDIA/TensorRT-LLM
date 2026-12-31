@@ -4188,7 +4188,7 @@ class PyExecutor:
             observer = getattr(args, "extra_resource_managers", {}).get(
                 ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
             if isinstance(observer, KVCacheCompressionManager):
-                from ..kv_cache_compression.manager_lifecycle import \
+                from ..kv_cache_compression.runtime import \
                     release_compression_manager
                 release_compression_manager(observer)
         if self._torch_mem_fraction is not None:
@@ -4403,7 +4403,7 @@ class PyExecutor:
             key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
             compression = self.resource_manager.resource_managers.get(key)
             if compression is not None:
-                from ..kv_cache_compression.manager_lifecycle import \
+                from ..kv_cache_compression.runtime import \
                     release_compression_manager
                 profile = None if release_model_owned_graphs else self.llm_args
                 release_compression_manager(compression, profiling_args=profile)

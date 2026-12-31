@@ -508,7 +508,7 @@ class TestKvCacheCreatorLifecycle:
 
 
 def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
-    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
 
     observer = KVCacheCompressionManager(_compression_config())
     observer.shutdown = MagicMock(wraps=observer.shutdown)
@@ -531,7 +531,7 @@ def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
 
 
 def test_private_observer_rebind_and_close_failure() -> None:
-    from tensorrt_llm._torch.kv_cache_compression import manager_lifecycle
+    from tensorrt_llm._torch.kv_cache_compression import runtime
 
     private_buffers: dict[str, bytearray] = {}
 
@@ -556,22 +556,22 @@ def test_private_observer_rebind_and_close_failure() -> None:
         extra_resource_managers={ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: observer}
     )
     mapping = SimpleNamespace(world_size=1)
-    manager_lifecycle.release_compression_manager(observer)  # Construction failed before binding.
+    runtime.release_compression_manager(observer)  # Construction failed before binding.
     observer.shutdown.assert_not_called()
-    manager_lifecycle.bind_compression_manager(observer, mapping, object(), None)
+    runtime.bind_compression_manager(observer, mapping, object(), None)
     for _ in range(2):  # Executor and cache creator share this binding.
-        manager_lifecycle.release_compression_manager(observer, profiling_args=args)
+        runtime.release_compression_manager(observer, profiling_args=args)
     assert observer.scratch is None
-    manager_lifecycle.bind_compression_manager(observer, mapping, object(), None)
+    runtime.bind_compression_manager(observer, mapping, object(), None)
     with pytest.raises(OSError, match="sink flush failed"):
-        manager_lifecycle.release_compression_manager(observer)
+        runtime.release_compression_manager(observer)
     with pytest.raises(RuntimeError, match="shutdown previously failed"):
-        manager_lifecycle.release_compression_manager(observer)
+        runtime.release_compression_manager(observer)
     observer.shutdown.assert_called_once_with()
 
 
 def test_kvcc_connector_admission():
-    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import validate_connector
+    from tensorrt_llm._torch.kv_cache_compression.runtime import validate_connector
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
     )
@@ -632,7 +632,7 @@ def test_kvcc_connector_admission():
 
 
 def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cache_manager):
-    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
 
     class Observer(KVCacheCompressionManager):
         __slots__ = ("pool",)
@@ -662,7 +662,7 @@ def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cac
 
 @pytest.mark.parametrize("failure", [None, "local", "peer"])
 def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure):
-    from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
 
     manager = KVCacheCompressionManager(_PhysicalLengthChangingConfig(algorithm="test"))
 

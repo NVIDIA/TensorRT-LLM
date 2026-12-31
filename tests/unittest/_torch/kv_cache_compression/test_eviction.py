@@ -12,7 +12,7 @@ import torch
 
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers, use_buffers
-from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import bind_compression_manager
+from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
     DenseKVCompaction,
     build_dense_kv_layout,

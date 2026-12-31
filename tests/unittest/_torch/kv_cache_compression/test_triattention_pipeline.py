@@ -548,9 +548,7 @@ class TestEvictionLifecycle:
     def test_shared_manager_scores_only_full_target_layers(
         self, appended: int, tp_size: int
     ) -> None:
-        from tensorrt_llm._torch.kv_cache_compression.manager_lifecycle import (
-            bind_compression_manager,
-        )
+        from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
         from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
         from tensorrt_llm._torch.kv_cache_compression.triattention import (
             triattention_cute_score_fused as fused,

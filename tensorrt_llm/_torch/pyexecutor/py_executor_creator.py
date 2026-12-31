@@ -1792,8 +1792,7 @@ def _create_py_executor(
             if (llm_args.kv_cache_compression_config is not None
                     or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
                     in llm_args.extra_resource_managers):
-                from ..kv_cache_compression.manager_lifecycle import \
-                    validate_connector
+                from ..kv_cache_compression.runtime import validate_connector
                 try:
                     validate_connector(llm_args, connector_worker,
                                        speculative_prefill_only)
@@ -2055,7 +2054,7 @@ def _create_py_executor(
         compression = resources.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
         if isinstance(compression, KVCacheCompressionManager):
-            from ..kv_cache_compression.manager_lifecycle import \
+            from ..kv_cache_compression.runtime import \
                 release_compression_manager
             release_compression_manager(compression)
         raise
