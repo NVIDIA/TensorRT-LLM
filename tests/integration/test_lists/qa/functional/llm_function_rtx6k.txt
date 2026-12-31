@@ -3,6 +3,7 @@ accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_w4a16
 # ---- Qwen3.8-27B ----
 accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_gsm8k_and_shared_prefix_retrieval
 accuracy/modeling_v2/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_accuracy.py::TestModelingV2Qwen3827BNvfp4Sm120Tp1::test_shared_prefix_retrieval_two_before_end
+# ---- Qwen3.6-27B ----
 accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_gsm8k_and_shared_prefix_retrieval
 accuracy/modeling_v2/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4/test_accuracy.py::TestModelingV2Qwen3527BFp8Sm120Tp4::test_mtp3_gsm8k_and_acceptance
 # ---- Qwen3.8-Flash-Next ----
@@ -22,9 +23,10 @@ unittest/_torch/modules/test_gemma4_fused_qkv_prep.py
 # ---- GPT-OSS ----
 test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-20B-gpt_oss/gpt-oss-20b]
 test_e2e.py::test_ptp_quickstart_advanced[GPT-OSS-120B-gpt_oss/gpt-oss-120b] TIMEOUT (75)
-# ---- Wan2.2 T2V / I2V / TI2V ----
+# ---- Wan2.2 T2V / I2V ----
 examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
 examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
+# Wan2.2 TI2V: no example test in repo yet (TODO)
 # ---- FLUX.3 Klein / FLUX.2 dev ----
 examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
 examples/visual_gen/test_visual_gen_flux.py::test_flux3_example
