@@ -430,6 +430,9 @@ Projections that are not eligible run the regular GEMM and then an all-reduce. T
 - At load, no binding is free, the memory is not sufficient or NVLS is not supported.
 - The output of a call is larger than the output buffer.
 - An `FP8_PER_CHANNEL_PER_TOKEN` call has fewer than 128 rows (tokens).
+- An `FP8_BLOCK_SCALES` call matches an H100 eager fallback shape: 4096 rows, output width 3072, and
+  `(TP size, global input width)` of `(2, 3072)`, `(2, 12288)`, or `(4, 12288)` (see
+  `Linear._fused_gemm_allreduce_applies`).
 
 ### Quantized Attention
 

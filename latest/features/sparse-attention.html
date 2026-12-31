@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -821,7 +821,7 @@ including mixed batches.</p>
 KV-cache entry and any internal FP8 staging do not indicate raw FP8 model-input
 support.</p>
 <p>See
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/tests/unittest/_torch/attention/sparse/test_sparse_mla_forward.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mla_forward.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tests/unittest/_torch/attention/sparse/test_sparse_mla_forward.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mla_forward.py</span></code></a>
 for executable sparse MLA examples.</p>
 </section>
 <section id="sparse-mqa-gqa">
@@ -908,7 +908,7 @@ both BF16 output with an FP8 KV cache and E4M3 FP8 output.</p>
 contract of that dedicated backend. Raw E4M3 fused QKV is not a token-sparse
 MQA/GQA input contract.</p>
 <p>Backend developers can use
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/tests/unittest/_torch/attention/sparse/test_sparse_mqa_gqa.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mqa_gqa.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tests/unittest/_torch/attention/sparse/test_sparse_mqa_gqa.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mqa_gqa.py</span></code></a>
 as an executable integration example.</p>
 </section>
 <section id="sparse-mha">
@@ -970,7 +970,7 @@ the retained KV cache after prefill to reduce cache size and later decode work.<
 QKV input remains BF16 or FP16; raw E4M3 fused QKV is not supported by the
 page-sparse MHA path.</p>
 <p>Backend developers can use
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/tests/unittest/_torch/attention/sparse/test_sparse_mha.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mha.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tests/unittest/_torch/attention/sparse/test_sparse_mha.py"><code class="docutils literal notranslate"><span class="pre">test_sparse_mha.py</span></code></a>
 as an executable integration example.</p>
 <p><a id="block-sparse-mha-mqa-gqa"></a></p>
 </section>
@@ -1065,7 +1065,7 @@ unsupported request raises instead of degrading to dense attention. A paged
 request needs a page that holds at least one 64-token route fragment, which is
 why page sizes below <code class="docutils literal notranslate"><span class="pre">64</span></code> are rejected.</p>
 <p>Backend developers can use
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/tests/unittest/_torch/attention/sparse/test_prims_ts_block_sparse.py"><code class="docutils literal notranslate"><span class="pre">test_prims_ts_block_sparse.py</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tests/unittest/_torch/attention/sparse/test_prims_ts_block_sparse.py"><code class="docutils literal notranslate"><span class="pre">test_prims_ts_block_sparse.py</span></code></a>
 as an executable integration example; it covers MHA, GQA, and MQA head
 topologies, both model dtypes, KV block sizes <code class="docutils literal notranslate"><span class="pre">64</span></code> and <code class="docutils literal notranslate"><span class="pre">128</span></code>, page sizes <code class="docutils literal notranslate"><span class="pre">64</span></code>
 and <code class="docutils literal notranslate"><span class="pre">128</span></code>, proxy routes, token-validity masks, and CUDA Graph replay.</p>
@@ -1269,12 +1269,38 @@ TensorRT LLM load them from the model.</p>
 </pre></div>
 </div>
 <p>See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
 for model precision, hardware, parallelism, MTP, chunked-prefill, cache-reuse,
 and disaggregated-serving support.</p>
+<p>On a disaggregated generation worker of a DSA model such as GLM-5.2, or of
+DeepSeek-V4, <code class="docutils literal notranslate"><span class="pre">enable_kv_cache_offload:</span> <span class="pre">true</span></code> keeps the sparse KV history in
+host memory and fetches the blocks each decode step selects into a bounded GPU
+cache. Offload supports one-model MTP-Eagle drafting a linear chain with a fixed
+draft length D (<code class="docutils literal notranslate"><span class="pre">decoding_type:</span> <span class="pre">MTP</span></code> without <code class="docutils literal notranslate"><span class="pre">use_mtp_vanilla</span></code> or
+<code class="docutils literal notranslate"><span class="pre">use_dynamic_tree</span></code>): each step resolves the selections of its 1 + D query
+tokens together on a single beam. By default, single-query decode retains two
+selections and MTP retains one per query token. Set <code class="docutils literal notranslate"><span class="pre">gpu_cache_factor</span></code> to choose
+how many selections each query token retains. For top-k <code class="docutils literal notranslate"><span class="pre">K</span></code>, an MTP generation
+worker needs at least <code class="docutils literal notranslate"><span class="pre">(1</span> <span class="pre">+</span> <span class="pre">D)</span> <span class="pre">*</span> <span class="pre">K</span></code> entries per request for potentially disjoint
+selections, plus one entry per in-flight unit. A factor of 1 requests that
+capacity, rounded up to whole pages. A smaller positive factor can work if page
+rounding still provides enough entries. Startup rejects a cache below this
+minimum. Increase the factor if the requested cache is too small. If the device
+limit is below the minimum, reduce the draft length. Single-query decode
+requires a factor of at least 1.
+Offload rejects Eagle3, vanilla MTP, dynamic trees, a variable draft length
+(<code class="docutils literal notranslate"><span class="pre">draft_len_schedule</span></code> or the acceptance-rate fallback), pipeline parallelism,
+and speculative decoding with MiniMax-M3.</p>
+<p>With MTP and sparse KV offload, the generation worker warms up the configured
+decode shapes using a temporary cache. It accounts for activation and CUDA graph
+memory before applying <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code> and captures the serving
+graphs again with the final cache. The capacity report gives the number of
+requests whose histories fit at the reported sequence length. Shorter requests
+can use larger graph batches.</p>
 </section>
 <section id="deepseek-v4-hybrid-sparse-attention">
 <h4>DeepSeek-V4 Hybrid Sparse Attention<a class="headerlink" href="#deepseek-v4-hybrid-sparse-attention" title="Link to this heading">#</a></h4>
+<p>For generation-worker offload and MTP constraints, see the <a class="reference internal" href="#deepseek-sparse-attention">KV cache offload section</a>.</p>
 <p>DeepSeek-V4 interleaves three model-native attention modes:</p>
 <ul class="simple">
 <li><p>sliding-window attention over recent raw tokens;</p></li>
@@ -1296,7 +1322,7 @@ SM121, that cache layout requires 256-token blocks.</p>
 </pre></div>
 </div>
 <p>See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example</a> for
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example</a> for
 checkpoint-derived configuration and deployment constraints.</p>
 </section>
 <section id="deepseek-v4-1-csa2">
@@ -1526,8 +1552,9 @@ transferred prompt ends inside a block.</p>
 </div>
 <p>Enable offload only on the generation worker and use matching KV precision
 on the context worker. An offloading worker serves only generation requests, so
-it requires a <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code>. Offload requires single-token,
-single-beam generation, pipeline parallel size 1, and no speculative decoding.
+it requires a <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code>. MiniMax-M3 offload requires
+single-token, single-beam generation, pipeline parallel size 1, and no
+speculative decoding.
 <code class="docutils literal notranslate"><span class="pre">gpu_cache_factor</span></code> multiplies the maximum union size (<code class="docutils literal notranslate"><span class="pre">sparse_topk_blocks</span></code>, which
 MSA fixes at 16, times local KV heads), with one additional block reserved for
 writing. A larger factor
@@ -1684,7 +1711,7 @@ trtllm-bench<span class="w"> </span>--model<span class="w"> </span>deepseek-ai/D
 <p>Use a local checkpoint path in place of the Hugging Face model ID when needed.
 Other sparse algorithms use the same YAML entry point with their own
 <code class="docutils literal notranslate"><span class="pre">algorithm</span></code> discriminator and settings. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/examples/models/core/deepseek_v3/README.md">DeepSeek V3/V3.2 example</a>
 for model precision, hardware, parallelism, MTP, chunked-prefill, cache-reuse,
 and disaggregated-serving configurations.</p>
 </section>
@@ -1866,9 +1893,9 @@ stored KV representation or retained KV set outside the Attention kernel.</p></l
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 30, 2026.</p>
+  <p>Last updated on December 31, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
   
 </div></div>
       

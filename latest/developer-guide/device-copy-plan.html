@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -740,7 +740,11 @@ replayed graph’s own prologue issue it.</p></li>
 </li>
 <li><p><strong>Whether the copy is needed at all</strong> is decided by the buffer owner, because it depends on the values and on who
 else writes the buffer. The owner passes <code class="docutils literal notranslate"><span class="pre">unchanged=True</span></code> when the destination already holds the values, or keeps a
-<code class="docutils literal notranslate"><span class="pre">device_copy.DeviceCopyBuffer</span></code> with the copy’s site as its record of what the buffer holds.</p></li>
+<code class="docutils literal notranslate"><span class="pre">device_copy.DeviceCopyBuffer</span></code> with the copy’s site as its record of what the buffer holds.
+For an H2D site, <code class="docutils literal notranslate"><span class="pre">update()</span></code> uploads changed values eagerly unless the active plan merges the site.
+During CUDA graph capture, <code class="docutils literal notranslate"><span class="pre">update()</span></code> always issues the copy and clears the record because the copy runs on
+every replay. Owners that issue their own copies use <code class="docutils literal notranslate"><span class="pre">site=None</span></code> and track them with <code class="docutils literal notranslate"><span class="pre">matches()</span></code>, <code class="docutils literal notranslate"><span class="pre">record()</span></code>
+and <code class="docutils literal notranslate"><span class="pre">invalidate()</span></code>.</p></li>
 </ul>
 <p><code class="docutils literal notranslate"><span class="pre">TLLM_DEVICE_COPY_CHECK=1</span></code> verifies at runtime what a plan and its owners assert:</p>
 <ul class="simple">
@@ -774,20 +778,19 @@ replaces.</p></li>
 <ul class="simple">
 <li><p>the step-input pack, <code class="docutils literal notranslate"><span class="pre">pyexecutor/step_inputs.py</span></code>;</p></li>
 <li><p>the skip cache, <code class="docutils literal notranslate"><span class="pre">pyexecutor/h2d_cache.py</span></code>;</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_device_copy.DeviceCopyBuffer</span></code>;</p></li>
 <li><p>the <code class="docutils literal notranslate"><span class="pre">RuntimeHooks</span></code> switches that turn them on.</p></li>
 </ul>
 <p>Both mechanisms are supported while models move over:</p>
 <ul class="simple">
-<li><p>A model that declares no copy plan has no copier, and its copies run exactly as before. A shared call site that has
-a <code class="docutils literal notranslate"><span class="pre">CopySite</span></code> takes its original path whenever no copier is active (<code class="docutils literal notranslate"><span class="pre">device_copy.current()</span></code> is None).</p></li>
+<li><p>A model that declares no copy plan has no copier (<code class="docutils literal notranslate"><span class="pre">device_copy.current()</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>). It can still use
+<code class="docutils literal notranslate"><span class="pre">DeviceCopyBuffer</span></code> to skip unchanged uploads. Existing step-input pack sites keep their <code class="docutils literal notranslate"><span class="pre">RuntimeHooks</span></code> behavior.</p></li>
 <li><p>A model that declares a plan has a copier. The shared sites route through it, and the step-input pack stays off.</p></li>
 <li><p>A model uses one mechanism for all of its step’s copies, never both.</p></li>
 </ul>
 <p>The rules while both exist:</p>
 <ul class="simple">
 <li><p>New per-step copies in runtime code go through <code class="docutils literal notranslate"><span class="pre">device_copy</span></code> with a named site.</p></li>
-<li><p>Do not add new users of <code class="docutils literal notranslate"><span class="pre">step_inputs</span></code>, <code class="docutils literal notranslate"><span class="pre">h2d_cache</span></code>, <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_device_copy</span></code> or the <code class="docutils literal notranslate"><span class="pre">RuntimeHooks</span></code> step-input
+<li><p>Do not add new users of <code class="docutils literal notranslate"><span class="pre">step_inputs</span></code>, <code class="docutils literal notranslate"><span class="pre">h2d_cache</span></code> or the <code class="docutils literal notranslate"><span class="pre">RuntimeHooks</span></code> step-input
 pack switches. Existing users keep working until their model moves to a copy plan.</p></li>
 <li><p>When a shared call site gains a <code class="docutils literal notranslate"><span class="pre">CopySite</span></code>, keep its original path for engines without a copier, so that models
 without a plan see no behavior or performance change.</p></li>
@@ -946,9 +949,9 @@ switches.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 30, 2026.</p>
+  <p>Last updated on December 31, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
   
 </div></div>
       

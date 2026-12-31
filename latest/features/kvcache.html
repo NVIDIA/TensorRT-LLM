@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -761,6 +761,16 @@
 <section id="how-much-memory-is-allocated-to-kv-cache">
 <h3>How Much Memory is Allocated to KV Cache<a class="headerlink" href="#how-much-memory-is-allocated-to-kv-cache" title="Link to this heading">#</a></h3>
 <p>Property <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code> is a ratio &gt; 0 and &lt; 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> is also set, KV cache will determine how much memory is needed to hold <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> and will allocate the lesser of <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> and <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code>.</p>
+<section id="runtime-oom-borrowing-v2">
+<h4>Runtime OOM Borrowing (V2)<a class="headerlink" href="#runtime-oom-borrowing-v2" title="Link to this heading">#</a></h4>
+<p>With KV cache manager V2, if a runtime buffer or attention workspace allocation hits <code class="docutils literal notranslate"><span class="pre">torch.OutOfMemoryError</span></code> during serving, an eligible rank can shrink its GPU KV cache tier in place and raise its PyTorch per-process CUDA memory cap by the released bytes so the allocation retry can succeed:</p>
+<ul class="simple">
+<li><p><strong>Lasting quota reduction</strong>: The smaller GPU KV quota and raised PyTorch cap are kept for subsequent steps so grown buffers/workspaces are not starved on the next step. Each reduction logs a <code class="docutils literal notranslate"><span class="pre">WARNING</span></code> with the allocation site, the reclaimed bytes, and the new GPU quota against the pre-borrow baseline. Shrinking enforces a floor that keeps room for at least one <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> request.</p></li>
+<li><p><strong>Tail-only, non-relocating reclaim</strong>: Borrowing frees only unused tail slots and reusable cached blocks at the end of each pool above the highest live request page, never blocks held by running requests. On a busy server whose pools have active pages near the tail, a borrow can free 0 bytes (logged as a rate-limited <code class="docutils literal notranslate"><span class="pre">WARNING</span></code>) and let the OOM propagate as usual.</p></li>
+<li><p><strong>Priority and host offload</strong>: Reusable blocks in the reclaimed tail are discarded regardless of retention priority (<code class="docutils literal notranslate"><span class="pre">KvCacheRetentionConfig</span></code>) and without offloading to the host tier (unlike normal capacity eviction, which evicts lowest priority first and migrates to host).</p></li>
+<li><p><strong>Eligibility and kill switch</strong>: Borrowing applies only to base <code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> (and subclasses that opt in via <code class="docutils literal notranslate"><span class="pre">supports_oom_gpu_borrow</span> <span class="pre">=</span> <span class="pre">True</span></code>) on independently scheduled ranks (single rank or attention-DP). It is disabled for disaggregated serving, external KV connectors, cross-process KV sharing, sparse KV offload, prototype KV pool rebalance (<code class="docutils literal notranslate"><span class="pre">enable_kv_pool_rebalance=True</span></code>), beam search (<code class="docutils literal notranslate"><span class="pre">max_beam_width</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>), draft/estimation managers, sleeping managers, and lockstep TP/PP/CP groups without attention-DP. Set <code class="docutils literal notranslate"><span class="pre">TLLM_ENABLE_OOM_KV_BORROW=0</span></code> (or <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">no</span></code>) to disable runtime OOM borrowing and keep fail-fast behavior.</p></li>
+</ul>
+</section>
 </section>
 <section id="enable-disable-cross-request-reuse">
 <span id="enabledisable-cross-request-reuse"></span><h3>Enable/Disable Cross Request Reuse<a class="headerlink" href="#enable-disable-cross-request-reuse" title="Link to this heading">#</a></h3>
@@ -1152,7 +1162,7 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
 </section>
 <section id="deepseek-v4-1-swa-cache-dtype">
@@ -1728,7 +1738,10 @@ dropped before reaching the executor.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mqa-gqa">MQA / GQA</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#controlling-kv-cache-behavior">Controlling KV Cache Behavior</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#datatype">Datatype</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#how-much-memory-is-allocated-to-kv-cache">How Much Memory is Allocated to KV Cache</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#how-much-memory-is-allocated-to-kv-cache">How Much Memory is Allocated to KV Cache</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#runtime-oom-borrowing-v2">Runtime OOM Borrowing (V2)</a></li>
+</ul>
+</li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-disable-cross-request-reuse">Enable/Disable Cross Request Reuse</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#selecting-the-kv-cache-manager">Selecting the KV Cache Manager</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#capacity-scheduling-policy-with-kv-cache-manager-v2">Capacity Scheduling Policy with KV Cache Manager V2</a><ul class="nav section-nav flex-column">
@@ -1849,9 +1862,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 30, 2026.</p>
+  <p>Last updated on December 31, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
   
 </div></div>
       

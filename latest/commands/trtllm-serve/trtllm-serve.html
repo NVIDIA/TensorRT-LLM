@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -1969,12 +1969,22 @@ Single-GPU only: the command does not expose tensor/pipeline parallelism.</p>
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-max_queue_delay">
 <span class="sig-name descname"><span class="pre">--max_queue_delay</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_queue_delay&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-max_queue_delay" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Dynamic-batching hold window in seconds: how long an incoming request waits for others to join its batch before being dispatched (mirrors Triton’s max_queue_delay_microseconds).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=0.0</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-embeddings-max_queue_size">
 <span class="sig-name descname"><span class="pre">--max_queue_size</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_queue_size&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-embeddings-max_queue_size" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Maximum number of in-flight queued requests; further requests are rejected with HTTP 429 (mirrors Triton’s max_queue_size).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=1</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
@@ -2311,12 +2321,22 @@ capacity or serve a lookup until this is up.</p>
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-eviction_high_watermark_ratio">
 <span class="sig-name descname"><span class="pre">--eviction_high_watermark_ratio</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;eviction_high_watermark_ratio&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-eviction_high_watermark_ratio" title="Link to this definition">#</a></dt>
 <dd><p>Pool occupancy at which the master starts evicting, applied to the global watermark and, on a master that has one, the tenant watermark. Unset keeps the master’s default.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">0.0&lt;x&lt;=1.0</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-mooncake_master-default_kv_lease_ttl">
 <span class="sig-name descname"><span class="pre">--default_kv_lease_ttl</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;default_kv_lease_ttl&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-mooncake_master-default_kv_lease_ttl" title="Link to this definition">#</a></dt>
 <dd><p>Milliseconds a read lease keeps an object from eviction. Unset keeps the master’s default.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=1</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
@@ -2442,12 +2462,22 @@ wrote them.</p>
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-rerank-max_queue_delay">
 <span class="sig-name descname"><span class="pre">--max_queue_delay</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_queue_delay&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-rerank-max_queue_delay" title="Link to this definition">#</a></dt>
 <dd><p>Dynamic-batching hold window in seconds: how long an incoming request waits for others to join its batch before being dispatched.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=0.0</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-rerank-max_queue_size">
 <span class="sig-name descname"><span class="pre">--max_queue_size</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;max_queue_size&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-rerank-max_queue_size" title="Link to this definition">#</a></dt>
 <dd><p>Maximum number of in-flight queued requests; further requests are rejected with HTTP 429.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=1</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
@@ -2653,18 +2683,33 @@ wrote them.</p>
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-num_serve_frontends">
 <span class="sig-name descname"><span class="pre">--num_serve_frontends</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;num_serve_frontends&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-num_serve_frontends" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Number of HTTP or OpenEngine frontend processes serving one executor; values &gt; 1 share the serving port via SO_REUSEPORT (classic IPC or external gRPC executor path). Without an explicit value, –grpc, TLLM_ENGINE_ENDPOINT, and single-frontend-only configurations default to 1.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">1&lt;=x&lt;=64</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-num_input_processor_workers">
 <span class="sig-name descname"><span class="pre">--num_input_processor_workers</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;num_input_processor_workers&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-num_input_processor_workers" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Size of the dedicated thread pool that runs the HF input processor (multimodal preprocess) on the chat and completion endpoints.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=1</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-num_media_load_workers">
 <span class="sig-name descname"><span class="pre">--num_media_load_workers</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;num_media_load_workers&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-num_media_load_workers" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Size of the dedicated thread pool that decodes media payloads (image / video / audio) for multimodal requests. A VisualGen server reads uploads and format=’path’ references on it.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">x&gt;=1</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
@@ -2818,6 +2863,11 @@ wrote them.</p>
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-openengine-metrics-port">
 <span class="sig-name descname"><span class="pre">--openengine-metrics-port</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;openengine_metrics_port&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-openengine-metrics-port" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> OpenEngine Prometheus HTTP port (default: 8001). Enabled by return_perf_metrics or perf_metrics_output_dir in the engine configuration.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Range<span class="colon">:</span></dt>
+<dd class="field-odd"><p><code class="docutils literal notranslate"><span class="pre">1&lt;=x&lt;=65535</span></code></p>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="std option">
@@ -3085,9 +3135,9 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 30, 2026.</p>
+  <p>Last updated on December 31, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
   
 </div></div>
       

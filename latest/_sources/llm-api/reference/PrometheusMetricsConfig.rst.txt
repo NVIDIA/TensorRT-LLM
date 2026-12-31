@@ -8,4 +8,4 @@ PrometheusMetricsConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_dump,model_post_init,model_validate,json,model_dump_json,model_fields_set,model_computed_fields,from_orm,model_json_schema,schema,dict,schema_json,Config,model_validate_strings,copy,parse_file,model_copy,parse_raw,model_config,model_parametrized_name,model_fields,model_construct,model_rebuild,validate,parse_obj,model_extra,model_validate_json,update_forward_refs,construct
+    :exclude-members: model_copy,model_fields_set,model_validate_json,update_forward_refs,Config,model_dump,model_config,dict,construct,model_dump_json,model_json_schema,model_fields,schema,schema_json,parse_file,validate,from_orm,model_validate_strings,model_rebuild,copy,parse_obj,model_computed_fields,parse_raw,model_post_init,model_parametrized_name,json,model_validate,model_construct,model_extra
