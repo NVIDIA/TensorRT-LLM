@@ -330,6 +330,7 @@ def test_gvr_v2_fused_eager_and_external_capture() -> None:
         make,
         prefill_topk,
     )
+    from tensorrt_llm._torch.nccl_window_graph import defer_capture_gc
 
     for stage in range(3):
         args = _exact_inputs(49 + stage, 65537 + stage, seed=31 + stage)
@@ -354,11 +355,13 @@ def test_gvr_v2_fused_eager_and_external_capture() -> None:
             _check_exact_output(handle(), args)
             assert handle.last_mode == "eager"
         outer = torch.cuda.CUDAGraph()
-        outer.capture_begin(capture_error_mode="thread_local")
-        try:
-            ids = handle()
-        finally:
-            outer.capture_end()
+        # An unrelated graph finalizer can invalidate the caller's capture.
+        with defer_capture_gc():
+            outer.capture_begin(capture_error_mode="thread_local")
+            try:
+                ids = handle()
+            finally:
+                outer.capture_end()
         assert handle.last_mode == "external"
         clear_cache()
         for seed in (55, 56):

@@ -18,6 +18,7 @@ A bound handle keeps its inputs and workspace alive even if the cache entry is e
 Direct recovery ranks visible NaN scores below negative infinity. Equal scores can select different keys.
 Rows with fewer than 512 visible keys use `-1` for missing indices.
 Both standalone APIs launch the five kernels eagerly. For external CUDA graph capture, bind contiguous, 16-byte-aligned inputs with `make()` and warm up the handle before capture.
+Wrap the entire capture, including `capture_end()`, in `defer_capture_gc()` from `tensorrt_llm._torch.nccl_window_graph` so that cyclic GC cannot finalize an unrelated graph while recording. Replay outside the guard.
 `graph_stats()` counts calls through the current worker and stream's resident cache entry. A handle from an evicted or cleared entry continues to use its original counters.
 The model switch and prompt length threshold apply only to model dispatch.
 
