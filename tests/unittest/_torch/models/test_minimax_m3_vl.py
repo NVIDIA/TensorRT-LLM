@@ -3379,7 +3379,12 @@ def test_prepare_multimodal_inputs_embeds_rejects_invalid_mm_token_indices(bad_i
 
 
 @pytest.mark.cpu_only
-def test_prepare_multimodal_inputs_embeds_rejects_gapped_item_with_modality_order():
+@pytest.mark.parametrize(
+    "mm_modality_order",
+    [None, ["image", "video"]],
+    ids=["legacy", "explicit_order"],
+)
+def test_prepare_multimodal_inputs_embeds_rejects_gapped_video_item(mm_modality_order):
     embedding = torch.nn.Embedding(8, 2)
     embedding.weight.data.zero_()
     tower = _StubVisionTower()
@@ -3396,13 +3401,18 @@ def test_prepare_multimodal_inputs_embeds_rejects_gapped_item_with_modality_orde
             video_pixel_values=torch.ones(1),
             video_grid_thws=[(1, 1, 3)],
             mm_token_indices=torch.tensor([0, 1, 3, 4, 6], dtype=torch.long),
-            mm_modality_order=["image", "video"],
+            mm_modality_order=mm_modality_order,
         )
     assert tower.calls == 0
 
 
 @pytest.mark.cpu_only
-def test_prepare_multimodal_inputs_embeds_accepts_separated_contiguous_items():
+@pytest.mark.parametrize(
+    "mm_modality_order",
+    [None, ["image", "video"]],
+    ids=["legacy", "explicit_order"],
+)
+def test_prepare_multimodal_inputs_embeds_accepts_separated_contiguous_items(mm_modality_order):
     embedding = torch.nn.Embedding(8, 2)
     embedding.weight.data.zero_()
     tower = _StubVisionTower()
@@ -3418,7 +3428,7 @@ def test_prepare_multimodal_inputs_embeds_accepts_separated_contiguous_items():
         video_pixel_values=torch.ones(1),
         video_grid_thws=[(1, 1, 3)],
         mm_token_indices=torch.tensor([1, 2, 4, 5, 6], dtype=torch.long),
-        mm_modality_order=["image", "video"],
+        mm_modality_order=mm_modality_order,
     )
     assert tower.calls == 2
     assert out[0].tolist() == [0.0, 0.0]
