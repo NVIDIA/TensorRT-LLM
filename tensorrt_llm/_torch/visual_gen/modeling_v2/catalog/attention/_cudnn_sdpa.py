@@ -204,10 +204,11 @@ class CudnnSdpaRunner:
             raise ValueError(
                 "cuDNN attention requires matching [batch, rows, configured heads, head_dim] tensors."
             )
-        if attention_sinks is not None and (
-            self.quant_dtype is not None or _library_version() < 91300
-        ):
-            raise ValueError("cuDNN attention sinks require unquantized Q/K/V and cuDNN 9.13.")
+        if attention_sinks is not None:
+            if self.quant_dtype is not None:
+                raise ValueError("cuDNN attention sinks require unquantized Q/K/V.")
+            if _library_version() < 91300:
+                raise ValueError("cuDNN attention sinks require cuDNN 9.13 or newer.")
         q, k, v = q.to(self.dtype), k.to(self.dtype), v.to(self.dtype)
         if self.quant_dtype is None:
             buffers = {

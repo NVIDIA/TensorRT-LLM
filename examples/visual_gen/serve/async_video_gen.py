@@ -32,7 +32,7 @@ def test_async_video_generation(
     prompt: str = "A video of a cool cat on a motorcycle in the night",
     image_reference: str = None,
     duration: float = 4.0,
-    fps: int = 24,
+    fps: float = 24,
     size: str = "256x256",
     output_file: str = "output_async.mp4",
     format: str = "auto",
@@ -230,7 +230,7 @@ Examples:
     parser.add_argument(
         "--duration", "--seconds", type=float, default=4.0, help="Video duration in seconds"
     )
-    parser.add_argument("--fps", type=int, default=24, help="Frames per second")
+    parser.add_argument("--fps", type=float, default=24, help="Frames per second")
     parser.add_argument(
         "--size",
         type=str,

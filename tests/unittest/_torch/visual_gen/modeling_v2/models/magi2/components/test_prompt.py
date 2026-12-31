@@ -85,3 +85,8 @@ def test_structured_prompt_matches_the_official_layout() -> None:
 def test_plain_prompt_is_kept() -> None:
     assert prompt_to_text("A boat.") == "A boat."
     assert add_image_reference("A boat.") == f"A boat.reference_layer:{_REFERENCE}"
+
+
+def test_list_without_dicts_keeps_its_heading() -> None:
+    prompt = json.dumps({"global_layer": {"context": "A harbor.", "objects_static": ["a boat"]}})
+    assert prompt_to_text(prompt) == "context: A harbor.\nobjects:"

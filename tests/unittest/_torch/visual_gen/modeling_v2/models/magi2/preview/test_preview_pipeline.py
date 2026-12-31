@@ -57,7 +57,9 @@ def test_other_checkpoints_in_the_same_layout_are_not_claimed(tmp_path) -> None:
     [
         (dict(quant_config={"quant_algo": "FP8", "dynamic": True}), "quantization"),
         (dict(cuda_graph_config={"enable": True}), "CUDA graphs"),
+        (dict(cpu_offload_config={"enable": True}), "CPU offloading"),
         (dict(cache_config={"cache_backend": "teacache"}), "cache acceleration"),
+        (dict(runtime_lora_config={"path": "lora"}), "runtime LoRA"),
         (dict(torch_compile_config={"enable_fullgraph": True}), "fullgraph"),
         (dict(parallel_config={"tp_size": 2}), "tp_size"),
     ],

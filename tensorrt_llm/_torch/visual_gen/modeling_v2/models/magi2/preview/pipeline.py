@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
-from diffusers import UniPCMultistepScheduler
+from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
 from diffusers.utils.torch_utils import randn_tensor
 from diffusers.video_processor import VideoProcessor
 from PIL import Image, ImageOps
@@ -230,7 +230,7 @@ class Magi2PreviewPipeline(BasePipeline):
         """[S,5120] features of ``prompt`` and the [1,5120] mean over its image reference."""
         ids, mark = tokenize(self.tokenizer, prompt_to_text(prompt), FIGURE_MARK)
         shape = (ids.shape[1], self.config.text_channels)
-        error = None
+        features = error = None
         try:
             features = torch.empty(shape, dtype=torch.bfloat16, device=self.device)
             if self.rank == 0 and ids.numel():
