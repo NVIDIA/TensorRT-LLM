@@ -1118,10 +1118,11 @@ class Router(ABC):
                     await asyncio.sleep(poll_interval)
                     continue
                 # Get servers from metadata
-                server_key_map = await self.fetch_live_servers()
+                server_key_map = await self.fetch_live_servers(allow_empty=True)
 
                 # Check health and get live servers
-                live_servers = await self.check_servers_health(server_key_map)
+                live_servers = (await self.check_servers_health(server_key_map)
+                                if server_key_map else [])
 
                 # Filter by server role if needed
                 role_specific_servers = (self._filter_servers_by_role(
@@ -1347,9 +1348,14 @@ class Router(ABC):
 
     async def fetch_live_servers(self,
                                  *,
-                                 matching_role_only: bool = False
-                                 ) -> Dict[str, str]:
-        """Return registration keys and URLs, excluding ambiguous roles when filtering."""
+                                 matching_role_only: bool = False,
+                                 allow_empty: bool = False) -> Dict[str, str]:
+        """Return registration keys and URLs.
+
+        Role filtering excludes ambiguous registrations.
+        When no registrations exist, ``allow_empty=True`` returns an empty
+        dictionary instead of raising ``ValueError``.
+        """
         metadata_server = self._metadata_server
         if metadata_server is None:
             raise RuntimeError("Metadata server is not initialized")
@@ -1412,7 +1418,7 @@ class Router(ABC):
                 logger.debug(
                     f"Using {len(server_key_map)} servers from metadata service"
                 )
-            elif not self._require_context_cancellation:
+            elif not self._require_context_cancellation and not allow_empty:
                 raise ValueError("No servers found in metadata service")
 
         except Exception as e:

@@ -256,6 +256,115 @@ class TestMonitorDrivesReadiness:
         router._check_server_health = _check
         return router
 
+    @staticmethod
+    async def _start_controlled_monitor(router: RoundRobinRouter) -> Callable[[], Awaitable[None]]:
+        """Pause before each fetch so the test can run one complete poll at a time."""
+        fetch = router.fetch_live_servers
+        waiting = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def controlled_fetch(**kwargs: bool) -> dict[str, str]:
+            waiting.set()
+            await resume.wait()
+            resume.clear()
+            return await fetch(**kwargs)
+
+        async def poll() -> None:
+            waiting.clear()
+            resume.set()
+            # The next fetch starts after the monitor updates the poll timestamp.
+            await _await_progress(waiting, "finish a poll")
+
+        router.fetch_live_servers = controlled_fetch
+        await router.start_server_monitoring(poll_interval=0)
+        await _await_progress(waiting, "start polling")
+        return poll
+
+    @pytest.mark.parametrize("cause", ["deregistration", "failed_health_checks"])
+    def test_monitors_clear_and_restore_workers(
+        self, monkeypatch: pytest.MonkeyPatch, cause: str
+    ) -> None:
+        """Both monitors publish empty lists and recover when workers register again."""
+
+        async def scenario() -> None:
+            entries = {
+                "trtllm/ctx0": {"url": "ctx0", "server_type": "context"},
+                "trtllm/gen0": {"url": "gen0", "server_type": "generation"},
+            }
+            metadata = _StubMetadataServer(entries)
+            healthy = {"ctx0", "gen0"}
+            ctx_router = self._router([], healthy, ServerRole.CONTEXT)
+            gen_router = self._router([], healthy, ServerRole.GENERATION)
+            coordinator = _coordinator([], [], metadata_server=metadata)
+            coordinator._ctx_router = ctx_router
+            coordinator._gen_router = gen_router
+            now = 0.0
+            monkeypatch.setattr(router_module, "time", SimpleNamespace(monotonic=lambda: now))
+
+            async def fetch_info(server: str, timeout: float | None) -> dict[str, str]:
+                del timeout
+                return {"url": server}
+
+            for router in (ctx_router, gen_router):
+                router._metadata_server = metadata
+                router._fetch_server_info = fetch_info
+
+            async def check_live_workers() -> None:
+                await poll_ctx()
+                await poll_gen()
+                for router, server in ((ctx_router, "ctx0"), (gen_router, "gen0")):
+                    assert router.servers == [server]
+                    assert router._prepared_ready_servers == {server}
+                    assert router._server_info == {server: {"url": server}}
+                    assert set(router._server_reg_tokens) == {server}
+                    assert router._last_successful_poll == now
+                assert await coordinator.is_ready() is True
+
+            try:
+                poll_ctx = await self._start_controlled_monitor(ctx_router)
+                poll_gen = await self._start_controlled_monitor(gen_router)
+                await check_live_workers()
+
+                now = 60.0
+                if cause == "deregistration":
+                    metadata._entries.clear()
+                else:
+                    healthy.clear()
+
+                await poll_ctx()
+                assert metadata.keys() == []
+                assert ctx_router.servers == []
+                assert gen_router.servers == ["gen0"]
+                await poll_gen()
+                for router in (ctx_router, gen_router):
+                    assert router.servers == []
+                    assert router._prepared_ready_servers == set()
+                    assert router._server_info == {}
+                    assert router._server_reg_tokens == {}
+                    assert router._last_successful_poll == now
+                    assert router.monitoring_is_stale(30.0) is False
+                    assert not router._monitor_task.done()
+                assert await coordinator.is_ready() is False
+
+                now = 120.0
+                healthy.update({"ctx0", "gen0"})
+                metadata._entries.update(entries)
+                await check_live_workers()
+            finally:
+                await ctx_router.stop_server_monitoring()
+                await gen_router.stop_server_monitoring()
+
+        asyncio.run(scenario())
+
+    def test_fetch_live_servers_requires_opt_in_for_empty_metadata(self) -> None:
+        async def scenario() -> None:
+            router = self._router([], healthy=set())
+            with pytest.raises(ValueError, match="No servers found in metadata service"):
+                await router.fetch_live_servers()
+            assert await router.fetch_live_servers(allow_empty=True) == {}
+
+        asyncio.run(scenario())
+
     def test_protected_monitor_freshness_tracks_success_not_attempts(self, monkeypatch):
         async def scenario():
             router = RoundRobinRouter(
@@ -343,7 +452,10 @@ class TestMonitorDrivesReadiness:
             calls = {"n": 0}
             polled_again = asyncio.Event()
 
-            async def flaky_fetch() -> dict[str, str]:
+            async def flaky_fetch(
+                *, matching_role_only: bool = False, allow_empty: bool = False
+            ) -> dict[str, str]:
+                del matching_role_only, allow_empty
                 calls["n"] += 1
                 if calls["n"] == 1:
                     raise RuntimeError("metadata server unreachable")
@@ -408,7 +520,10 @@ class TestMonitorDrivesReadiness:
             calls = {"n": 0}
             failed_twice = asyncio.Event()
 
-            async def always_fails():
+            async def always_fails(
+                *, matching_role_only: bool = False, allow_empty: bool = False
+            ) -> dict[str, str]:
+                del matching_role_only, allow_empty
                 calls["n"] += 1
                 # Two failures, not one: it proves the loop retried rather
                 # than merely entered once. Waiting on this is also what stops
