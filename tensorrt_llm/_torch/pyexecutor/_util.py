@@ -2673,11 +2673,21 @@ class KvCacheCreator:
                     getattr(sparse_cfg, "index_topk", 2048) or 2048)
                 index_head_dim = int(
                     getattr(sparse_cfg, "index_head_dim", 128) or 128)
+                total_dsa_layers = num_hidden_layers
+                dsa_local_layers = list(local_layers)
+                if spec_config is not None and not should_use_separate_draft_kv_cache(
+                        spec_config):
+                    num_spec_layers = int(get_num_spec_layers(spec_config) or 0)
+                    if num_spec_layers > 0:
+                        total_dsa_layers += num_spec_layers
+                        if self._mapping.is_last_pp_rank():
+                            dsa_local_layers.extend(
+                                range(num_hidden_layers, total_dsa_layers))
                 index_mask = derive_indexer_k_cache_layer_mask(
-                    sparse_cfg, pretrained_config, num_hidden_layers)
-                leader = local_layers[0]
+                    sparse_cfg, pretrained_config, total_dsa_layers)
+                leader = dsa_local_layers[0]
                 leader_of: dict[int, int] = {}
-                for local_idx, layer in enumerate(local_layers):
+                for local_idx, layer in enumerate(dsa_local_layers):
                     if index_mask[layer] or local_idx == 0:
                         leader = layer
                     leader_of[layer] = leader
@@ -2686,7 +2696,7 @@ class KvCacheCreator:
                     counts[leader_layer] = counts.get(leader_layer, 0) + 1
                 elem = 1 if has_fp8 else 2
                 index_page = ((index_head_dim + 4) * tokens_per_block)
-                for local_idx, layer in enumerate(local_layers):
+                for local_idx, layer in enumerate(dsa_local_layers):
                     ld = leader_of[layer]
                     sel_id = -(ld + 1) if counts[ld] > 1 else None
                     sc = sparse_cache_config(
@@ -2749,6 +2759,8 @@ class KvCacheCreator:
                 from ..attention.backends.sparse.deepseek_v4.cache_manager import (
                     DEEPSEEK_V4_SPARSE_RATIO, KV_CACHE_COPY_ALIGNMENT,
                     get_nvfp4_compress_residual_dim)
+                from ..attention.backends.sparse.deepseek_v4.params import \
+                    is_overlap_compressor
                 from ..attention.backends.sparse.offload import \
                     SparseOffloadState
 
@@ -2759,7 +2771,22 @@ class KvCacheCreator:
                 storage_head_dim = head_dim + residual_dim
                 index_topk = int(
                     getattr(sparse_cfg, "index_topk", 2048) or 2048)
-                compress_ratios = getattr(sparse_cfg, "compress_ratios", ())
+                compress_ratios = list(
+                    getattr(sparse_cfg, "compress_ratios", ()))
+                max_draft_len = (int(spec_config.max_draft_len)
+                                 if spec_config is not None else 0)
+                swa_window = int(getattr(sparse_cfg, "window_size", 0) or 0)
+                v4_local_layers = list(local_layers)
+                if max_draft_len > 0 and compress_ratios:
+                    compress_ratios = compress_ratios + [compress_ratios[-1]
+                                                         ] * (max_draft_len - 1)
+                if spec_config is not None and not should_use_separate_draft_kv_cache(
+                        spec_config):
+                    num_spec_layers = int(get_num_spec_layers(spec_config) or 0)
+                    if num_spec_layers > 0 and self._mapping.is_last_pp_rank():
+                        v4_local_layers.extend(
+                            range(num_hidden_layers,
+                                  num_hidden_layers + num_spec_layers))
                 sc = sparse_cache_config(
                     num_selected_units=index_topk,
                     unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
@@ -2776,7 +2803,7 @@ class KvCacheCreator:
                     getattr(sparse_cfg, "index_head_dim", 128) or 128)
                 index_page = index_dim * compressed_tokens
                 sparse_local_layers = [
-                    layer for layer in local_layers
+                    layer for layer in v4_local_layers
                     if (layer < len(compress_ratios)
                         and compress_ratios[layer] == DEEPSEEK_V4_SPARSE_RATIO)
                 ]
@@ -2788,6 +2815,7 @@ class KvCacheCreator:
                         scale_page_size, KV_CACHE_COPY_ALIGNMENT)
                     nvfp4_padding_pages = ((-len(sparse_local_layers)) %
                                            page_count_alignment)
+                next_layer_id = 0
                 for idx_in_sparse, layer in enumerate(sparse_local_layers):
                     if has_fp4:
                         data_page = (storage_head_dim // 2) * compressed_tokens
@@ -2829,17 +2857,46 @@ class KvCacheCreator:
                         ]
                     layers.append(
                         AttentionLayerConfig(
-                            layer_id=LayerId(idx_in_sparse),
+                            layer_id=LayerId(next_layer_id),
                             buffers=bufs,
                             sliding_window_size=None,
                             num_sink_tokens=None,
                             sparse_cache=sc,
                         ))
+                    next_layer_id += 1
                 if layers:
                     sparse_buf_counts = {
                         sum(b.is_sparse for b in layer.buffers)
                         for layer in layers
                     }
+                    # Include non-sparse windowed lifecycles (SWA and compressor
+                    # state) so SparseBatchShape counts all Batch page tables
+                    # and flush ranges that the serving manager allocates.
+                    non_sparse_windows: set[int] = set()
+                    for layer in v4_local_layers:
+                        if layer >= len(compress_ratios):
+                            continue
+                        ratio = compress_ratios[layer]
+                        if swa_window > 0:
+                            non_sparse_windows.add(swa_window + max_draft_len)
+                        if ratio == DEEPSEEK_V4_SPARSE_RATIO:
+                            state_factor = (2 if is_overlap_compressor(ratio)
+                                            else 1)
+                            non_sparse_windows.add(state_factor * ratio +
+                                                   max_draft_len)
+                    for window in sorted(non_sparse_windows):
+                        layers.append(
+                            AttentionLayerConfig(
+                                layer_id=LayerId(next_layer_id),
+                                buffers=[
+                                    BufferConfig(role=DataRole("swa"),
+                                                 size=tokens_per_block,
+                                                 is_sparse=False),
+                                ],
+                                sliding_window_size=window,
+                                num_sink_tokens=None,
+                            ))
+                        next_layer_id += 1
                     max_in_flight_units = sparse_max_in_flight_units(
                         sparse_max_in_flight_tokens, DEEPSEEK_V4_SPARSE_RATIO)
                     scratch_bytes = (
