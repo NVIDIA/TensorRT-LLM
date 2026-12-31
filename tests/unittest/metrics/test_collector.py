@@ -1412,6 +1412,11 @@ class TestLogIterationStatsKvCacheIteration:
             ),
         )
         collector.log_iteration_stats(stats_r0)
+        assert _get_gauge_value(collector, "kv_cache_disk_pending_write_bytes", dp_rank=0) == 4096
+        assert _get_gauge_value(collector, "kv_cache_disk_queue_depth", dp_rank=0) == 3
+        assert _get_gauge_value(collector, "kv_cache_disk_retained_copies", dp_rank=0) == 15
+        assert _get_gauge_value(collector, "kv_cache_disk_onboards_in_flight", dp_rank=0) == 2
+
         collector.log_iteration_stats(
             {
                 "attentionDpRank": 0,

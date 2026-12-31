@@ -74,6 +74,7 @@ def _manager(
     ]
     manager.impl = SimpleNamespace(
         cache_tier_list=list(cache_tier_list),
+        refresh_retention=Mock(),
         get_and_reset_disk_io_stats=Mock(return_value=_disk_io_sample()),
     )
     return manager
@@ -161,11 +162,20 @@ def test_disk_io_counters_reach_both_iteration_stats_and_periodic_log(monkeypatc
     assert stats.retained_copies == 8
     assert manager._disk_io_log_window is not None
     assert manager._disk_io_log_window.write_bytes == gib
+    assert [
+        call.kwargs["include_pool_stats"]
+        for call in manager.impl.get_and_reset_disk_io_stats.call_args_list
+    ] == [True, True, True]
 
 
-def test_secondary_manager_does_not_drain_pool_stats_and_preserves_page_window():
+def test_secondary_manager_does_not_drain_pool_stats_and_preserves_page_window(monkeypatch):
     """Secondary managers never drain process-wide pool counters and preserve local page deltas."""
     manager = _manager(owns_disk_pool_stats=False, is_draft=False)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        kv_cache_manager_v2_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    manager._disk_io_log_start = 0.0
     sample_a = _disk_io_sample(
         reserve_evicted_pages=2,
         reserve_deferred_pages=1,
@@ -243,5 +253,35 @@ def test_secondary_periodic_log_labels_role(monkeypatch, is_draft, expected_role
     manager._maybe_log_disk_io()
     line = log.info.call_args.args[0]
     assert f"KV cache manager v2 ({expected_role}) disk tier, last 65 s:" in line
+    assert "host reserve moved 2 pages (current deferred shortfall 1)" in line
+    assert "failed 3 pages; retained copies 4" in line
+
+
+def test_draft_prepare_resources_emits_periodic_disk_log(monkeypatch):
+    """Draft managers emit their periodic disk log during prepare_resources."""
+    manager = _manager(owns_disk_pool_stats=False, is_draft=True, retained_copies=4)
+    manager._prepare_draft_resources = Mock()
+    manager.impl.get_and_reset_disk_io_stats = Mock(
+        return_value=_disk_io_sample(
+            reserve_evicted_pages=2,
+            reserve_deferred_pages=1,
+            failed_pages=3,
+        )
+    )
+    clock = SimpleNamespace(now=65.0)
+    monkeypatch.setattr(
+        kv_cache_manager_v2_module, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    log = Mock()
+    monkeypatch.setattr(kv_cache_manager_v2_module, "logger", log)
+
+    batch = SimpleNamespace()
+    manager.prepare_resources(batch)
+
+    manager.impl.refresh_retention.assert_called_once_with()
+    manager._prepare_draft_resources.assert_called_once_with(batch)
+    manager.impl.get_and_reset_disk_io_stats.assert_called_once_with(include_pool_stats=False)
+    line = log.info.call_args.args[0]
+    assert "KV cache manager v2 (draft) disk tier, last 65 s:" in line
     assert "host reserve moved 2 pages (current deferred shortfall 1)" in line
     assert "failed 3 pages; retained copies 4" in line

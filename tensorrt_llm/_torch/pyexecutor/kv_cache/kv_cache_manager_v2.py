@@ -11494,6 +11494,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # Mirror the main manager. Under one-model spec decoding the
             # scheduler may already have created the context cache.
             self._prepare_draft_resources(scheduled_batch)
+            if self._disk_tier_enabled:
+                self._maybe_log_disk_io()
             return
 
         # KV pages are allocated in `KVCacheV2Scheduler`, so by this point every

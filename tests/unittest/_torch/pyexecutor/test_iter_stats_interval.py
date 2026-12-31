@@ -497,7 +497,7 @@ def test_queue_snapshot_leaves_kv_iteration_stats_to_measured_records():
 
 
 def test_v2_report_folds_secondary_draft_disk_page_stats():
-    """V2 reports fold secondary draft/cross page counters without affecting V1 dict reports."""
+    """V2 reports fold secondary draft and cross page counters without affecting V1 dict reports."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
         DiskIoIterationStats,
@@ -510,7 +510,12 @@ def test_v2_report_folds_secondary_draft_disk_page_stats():
     kv_cache_manager.get_iteration_stats.return_value = KVCacheV2IterationStatsReport(
         by_window_size={},
         by_pool_group={},
-        disk_io_stats=DiskIoIterationStats(failed_pages=2, retained_copies=3),
+        disk_io_stats=DiskIoIterationStats(
+            reserve_evicted_pages=1,
+            reserve_deferred_pages=2,
+            failed_pages=3,
+            retained_copies=4,
+        ),
     )
 
     draft_mgr = object.__new__(KVCacheManagerV2)
@@ -522,19 +527,36 @@ def test_v2_report_folds_secondary_draft_disk_page_stats():
             retained_copies=6,
         )
     )
+    cross_mgr = object.__new__(KVCacheManagerV2)
+    cross_mgr.drain_secondary_disk_page_stats = MagicMock(
+        return_value=DiskIoIterationStats(
+            reserve_evicted_pages=10,
+            reserve_deferred_pages=3,
+            failed_pages=7,
+            retained_copies=8,
+        )
+    )
     fake.draft_kv_cache_manager = draft_mgr
     fake.resource_manager.get_resource_manager.side_effect = (
-        lambda key: None if key == ResourceManagerType.CROSS_KV_CACHE_MANAGER else kv_cache_manager
+        lambda key: cross_mgr
+        if key == ResourceManagerType.CROSS_KV_CACHE_MANAGER
+        else kv_cache_manager
     )
 
     report = _update(fake, 0)
     assert isinstance(report, KVCacheV2IterationStatsReport)
     assert report.disk_io_stats is not None
-    assert report.disk_io_stats.failed_pages == 7
-    assert report.disk_io_stats.reserve_evicted_pages == 4
-    assert report.disk_io_stats.reserve_deferred_pages == 1
-    assert report.disk_io_stats.retained_copies == 9
-    assert fake._perf_metrics.latest_rank["iterDiskIo"]["failedPages"] == 7
+    assert report.disk_io_stats.reserve_evicted_pages == 15
+    assert report.disk_io_stats.reserve_deferred_pages == 6
+    assert report.disk_io_stats.failed_pages == 15
+    assert report.disk_io_stats.retained_copies == 18
+    iter_disk_io = fake._perf_metrics.latest_rank["iterDiskIo"]
+    assert iter_disk_io["reserveEvictedPages"] == 15
+    assert iter_disk_io["reserveDeferredPages"] == 6
+    assert iter_disk_io["failedPages"] == 15
+    assert iter_disk_io["retainedCopies"] == 18
+    draft_mgr.drain_secondary_disk_page_stats.assert_called_once_with()
+    cross_mgr.drain_secondary_disk_page_stats.assert_called_once_with()
 
 
 @pytest.mark.parametrize("consume_deltas", [True, False])
