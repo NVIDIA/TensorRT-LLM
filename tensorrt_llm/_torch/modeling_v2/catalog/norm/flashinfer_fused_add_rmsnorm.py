@@ -12,8 +12,14 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 
 from .._op import Arch, Cell, OpWrapper
+
+if IS_FLASHINFER_AVAILABLE:
+    from flashinfer.norm import fused_add_rmsnorm as _fused_add_rmsnorm_direct
+else:
+    _fused_add_rmsnorm_direct = None
 
 
 class FlashinferFusedAddRmsnorm(OpWrapper):
@@ -45,8 +51,11 @@ class FlashinferFusedAddRmsnorm(OpWrapper):
     note = """
     Registered only when flashinfer is importable (`IS_FLASHINFER_AVAILABLE`).
 
-    PDL is controlled by `TRTLLM_ENABLE_PDL` (default on) inside the trtllm
-    custom op; it changes scheduling, not results, and is not a cell axis.
+    When `use_pdl` is `None` (the default), PDL follows `TRTLLM_ENABLE_PDL`
+    (default on) inside the trtllm custom op. Passing `use_pdl=False` or
+    `use_pdl=True` invokes `flashinfer.norm.fused_add_rmsnorm` directly with
+    that cached choice so eager callers avoid per-call environment lookups.
+    PDL changes scheduling, not results, and is not a cell axis.
 
     Both targets pass contiguous tensors here -- the residual stream is a
     freshly allocated buffer -- so the strided-row path this kernel also has
@@ -54,29 +63,52 @@ class FlashinferFusedAddRmsnorm(OpWrapper):
     """
 
     def __call__(
-        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Writes `x` and `residual` in place and returns both, in that order
         -- the op destroys each argument's prior contents, so a caller that
         wants them has to have kept its own copy beforehand."""
-        torch.ops.trtllm.flashinfer_fused_add_rmsnorm(x, residual, weight, eps)
+        if use_pdl is None:
+            torch.ops.trtllm.flashinfer_fused_add_rmsnorm(x, residual, weight, eps)
+        else:
+            _fused_add_rmsnorm_direct(x, residual, weight, eps, enable_pdl=bool(use_pdl))
         return x, residual
 
     def reference(
-        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        use_pdl: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The two values the op writes, as (x_out, residual_out).
 
         Returns rather than mutates so a cell can drive both sides from the
         same inputs; the kernel's in-place write is what `__call__` does.
         """
+        del use_pdl
         h = x.float() + residual.float()
         normed = h * torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + eps)
         return (normed * weight.float()).to(x.dtype), h.to(residual.dtype)
 
     def is_valid(
-        self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        use_pdl: bool | None = None,
     ) -> None:
+        del use_pdl
         # Only the cases the op takes and answers wrongly. Rank and width
         # disagreements it rejects itself, loudly.
         assert x.dtype is not torch.float8_e4m3fn, (

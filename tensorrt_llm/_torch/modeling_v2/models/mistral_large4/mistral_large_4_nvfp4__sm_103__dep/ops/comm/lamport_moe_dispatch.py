@@ -306,6 +306,7 @@ class LamportMoeDispatch(OpWrapper):
         workspace: MoeCommWorkspace,
         *,
         local_experts: int = 0,
+        use_pdl: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden = codes.shape[1] * 2
         if (
@@ -322,6 +323,7 @@ class LamportMoeDispatch(OpWrapper):
                 counts,
                 workspace,
                 local_experts=local_experts,
+                use_pdl=use_pdl,
             )
         total, widest = sum(counts), max(counts)
         tile_rows = workspace.max_rows
@@ -420,7 +422,9 @@ class LamportMoeDispatch(OpWrapper):
         workspace: MoeCommWorkspace,
         *,
         local_experts: int = 0,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         assert local_experts >= 0, local_experts
         n = codes.shape[0]
         assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)

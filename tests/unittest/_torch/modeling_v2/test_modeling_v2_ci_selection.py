@@ -469,6 +469,14 @@ _NO_CI_STAGE = {
         "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
         "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
+    (
+        "unittest/_torch/modeling_v2/models/mistral_large4/"
+        "ops/dsa/test_modeling_v2_cute_hist_topk_op_matrix.py"
+    ): (
+        "8 ranks on sm_103 (TP8 MNNVL histogram top-k across two GB300 NVL4 trays); CI unit-test "
+        "stages have only 1-GPU (l0_b300) and 4-GPU (l0_gb300_multi_gpus), waiting for an 8-GPU "
+        "sm_103 unit-test stage"
+    ),
 }
 
 

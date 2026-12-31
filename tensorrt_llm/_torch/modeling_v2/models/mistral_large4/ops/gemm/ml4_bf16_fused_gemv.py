@@ -327,6 +327,10 @@ class Ml4WkvARmsnormRopeAppend(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="ML4 SM103 RoPE owner wkv_a+RMSNorm+append M=4", spec=dict(m=4, rope=True)),
         Cell(why="ML4 SM103 RoPE owner wkv_a+RMSNorm+append M=8", spec=dict(m=8, rope=True)),
+        Cell(
+            why="ML4 SM103 RoPE owner wkv_a+RMSNorm+append non-pow2 wide M=15",
+            spec=dict(m=15, rope=True),
+        ),
         Cell(why="ML4 SM103 RoPE owner wkv_a+RMSNorm+append M=16", spec=dict(m=16, rope=True)),
         Cell(why="ML4 SM103 NoPE owner wkv_a+RMSNorm+append M=4", spec=dict(m=4, rope=False)),
         Cell(why="ML4 SM103 NoPE owner wkv_a+RMSNorm+append M=8", spec=dict(m=8, rope=False)),
@@ -482,17 +486,18 @@ class Ml4WkvARmsnormRopeAppend(OpWrapper):
             ds_mla_rope_append,
         )
 
-        ref_pool = latent_pool.clone()
         kv = torch.matmul(x.float(), wkv_a_t.float()).to(torch.bfloat16)
         if is_rope:
-            c_kv = kv[:, :512].contiguous()
-            flashinfer_rmsnorm(c_kv, kv_norm, eps, out=c_kv)
+            c_kv = flashinfer_rmsnorm.reference(kv[:, :512].contiguous(), kv_norm, eps)
             lat = torch.cat([c_kv, kv[:, 512:]], dim=-1)
         else:
-            lat = torch.zeros((x.shape[0], 576), dtype=torch.bfloat16, device=x.device)
-            flashinfer_rmsnorm(kv, kv_norm, eps, out=lat[:, :512])
-        ds_mla_rope_append(
-            lat, None, positions, rope_table, req_idx, block_table, ref_pool, pool_row, is_rope
+            c_kv = flashinfer_rmsnorm.reference(kv, kv_norm, eps)
+            lat = torch.cat(
+                [c_kv, torch.zeros((x.shape[0], 64), dtype=torch.bfloat16, device=x.device)],
+                dim=-1,
+            )
+        ref_pool, _ = ds_mla_rope_append.reference(
+            lat, None, positions, rope_table, req_idx, block_table, latent_pool, pool_row, is_rope
         )
         return ref_pool
 
@@ -508,6 +513,10 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             why="ML4 SM103 ix_wk_wp+cache_update contiguous M=16", spec=dict(m=16, contiguous=True)
         ),
         Cell(why="ML4 SM103 ix_wk_wp+cache_update strided M=4", spec=dict(m=4, contiguous=False)),
+        Cell(
+            why="ML4 SM103 ix_wk_wp+cache_update strided non-pow2 wide M=15",
+            spec=dict(m=15, contiguous=False),
+        ),
         Cell(why="ML4 SM103 ix_wk_wp+cache_update strided M=16", spec=dict(m=16, contiguous=False)),
     )
 
@@ -680,30 +689,22 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         del kwargs
         from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
-            build as build_ix_k_cache,
-        )
-        from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
             cute_dsl_indexer_k_cache_update,
         )
 
-        ref_pool = k_pool.clone()
         kw = torch.matmul(x.float(), wk_wp_t.float()).to(torch.bfloat16)
-        dev = x.device.index if x.device.index is not None else torch.cuda.current_device()
-        compiled = build_ix_k_cache(
-            dev, is_neox=False, cache_contiguous=bool(ref_pool.is_contiguous())
-        )
-        cute_dsl_indexer_k_cache_update(
+        ref_pool = cute_dsl_indexer_k_cache_update.reference(
             kw[:, :128],
             k_norm_w,
             k_norm_b,
             positions,
             rope_table.view(-1, 2, 32),
-            ref_pool,
+            k_pool,
             slot_mapping_fp8,
             slot_mapping_scale,
             x.shape[0],
             is_neox=False,
-            compiled=compiled,
+            compiled=None,
             validate=False,
         )
         return (kw[:, 128:].contiguous() if include_wp else None), ref_pool

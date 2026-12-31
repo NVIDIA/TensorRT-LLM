@@ -82,6 +82,7 @@ class MoeDispatch(OpWrapper):
                 counts,
                 comm.lamport,
                 local_experts=getattr(comm, "local_experts", 0),
+                use_pdl=getattr(comm, "use_pdl", True),
             )
         scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
         a2a = get_a2a(comm)

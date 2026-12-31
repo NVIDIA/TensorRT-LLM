@@ -173,6 +173,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     hist_topk_supported,
     iss_l_thresh,
     max_shard_for_world,
+    paged_mqa_logits_metadata,
     shard_capacity,
     should_use_iss,
 )
@@ -207,7 +208,6 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_disabled
-from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -348,21 +348,32 @@ def _precompile_target_gemv(
     m_buckets = [w for w in _ML4_GEMV_MMA_WIDTHS if w <= core.max_num_tokens]
     if 0 < core.max_num_tokens <= _ML4_GEMV_MAX_TOKENS and core.max_num_tokens not in m_buckets:
         m_buckets.append(core.max_num_tokens)
+    pdl = core._use_pdl
     for m in sorted(set(m_buckets)):
-        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m)
-        precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m)
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, use_pdl=pdl)
+        precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m, use_pdl=pdl)
         if wo_ar is not None and m <= _ML4_WO_AR_PUSH_MAX_TOKENS:
-            precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m, ar=wo_ar)
+            precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m, ar=wo_ar, use_pdl=pdl)
         if dense_layer is not None:
-            precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m)
-            precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
-            precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
+            precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m, use_pdl=pdl)
+            precompile_ml4_gemv(
+                dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=True, use_pdl=pdl
+            )
+            precompile_ml4_gemv(
+                dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=False, use_pdl=pdl
+            )
         if moe_layer is not None:
-            precompile_ml4_gemv(moe_layer.mlp_gu, moe_layer.mlp_gu_s_r128c4, m)
-            precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
-            precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
+            precompile_ml4_gemv(moe_layer.mlp_gu, moe_layer.mlp_gu_s_r128c4, m, use_pdl=pdl)
+            precompile_ml4_gemv(
+                moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=True, use_pdl=pdl
+            )
+            precompile_ml4_gemv(
+                moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False, use_pdl=pdl
+            )
         if ix_layer is not None:
-            precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m)
+            precompile_ml4_gemv(
+                ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m, use_pdl=pdl
+            )
     ssmax_buckets = [w for w in (8, 16, _ML4_WQ_SSMAX_MAX_TOKENS) if w <= core.max_num_tokens]
     if (
         0 < core.max_num_tokens <= _ML4_WQ_SSMAX_MAX_TOKENS
@@ -370,8 +381,8 @@ def _precompile_target_gemv(
     ):
         ssmax_buckets.append(core.max_num_tokens)
     for m in sorted(set(ssmax_buckets)):
-        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True)
-        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False)
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True, use_pdl=pdl)
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False, use_pdl=pdl)
     if ix_layer is not None and core.max_num_tokens > 0:
         for m_ix in (4, _ML4_IXQ_DEFAULT_MAX_TOKENS):
             if m_ix == 4 or core.max_num_tokens > 4:
@@ -614,11 +625,14 @@ class MistralLarge4TepModelingV2(DecoderModel):
             add_second_input=True,
             skip_publish=True,
             twoshot_quant=True,
+            use_pdl=self._use_pdl,
         )
         # The gather's communicator flavor, as the engine's own collectives pick it.
         mapping = self.model_config.mapping
         if hist_topk_supported(mapping):
-            self._hist_workspace = build_hist_topk_workspace(self.tp_rank, self.tp_size)
+            self._hist_workspace = build_hist_topk_workspace(
+                self.tp_rank, self.tp_size, use_pdl=self._use_pdl
+            )
             if self._hist_workspace is not None and self.tp_rank == 0:
                 logger.info(
                     f"[ML4-ISS-CuTe] initialized ISS-{self.tp_size} workspace "
@@ -642,9 +656,11 @@ class MistralLarge4TepModelingV2(DecoderModel):
             self.w["final_norm"].dtype,
             self.w["final_norm"].device,
         )
-        self._mla_decode = build_ds_mla_decode(dev, num_heads=self.heads)
+        self._mla_decode = build_ds_mla_decode(dev, num_heads=self.heads, use_pdl=self._use_pdl)
         self._ix_k = {
-            contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
+            contiguous: build_ix_k_cache(
+                dev, is_neox=False, cache_contiguous=contiguous, use_pdl=self._use_pdl
+            )
             for contiguous in (False, True)
         }
 
@@ -706,7 +722,9 @@ class MistralLarge4TepModelingV2(DecoderModel):
         # one as if it were dense.
         if self._ix_k is None:
             self._ix_k = {
-                contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
+                contiguous: build_ix_k_cache(
+                    dev, is_neox=False, cache_contiguous=contiguous, use_pdl=self._use_pdl
+                )
                 for contiguous in (False, True)
             }
         max_shard = max_shard_for_world(self.tp_size)
@@ -736,11 +754,11 @@ class MistralLarge4TepModelingV2(DecoderModel):
                         md.tokens_per_block,
                         iss_l_thresh(self.tp_size, b),
                     )
-                    buf["schedule"].copy_(
-                        get_paged_mqa_logits_metadata(
-                            buf["shard_ctx"].view(-1, 1), DG_SCHEDULE_BLOCK_KV, buf["sms"]
-                        ),
-                        non_blocking=True,
+                    paged_mqa_logits_metadata(
+                        buf["shard_ctx"].view(-1, 1),
+                        DG_SCHEDULE_BLOCK_KV,
+                        buf["sms"],
+                        buf["schedule"],
                     )
         self._derived_for = md.kv_cache_manager
 
@@ -804,11 +822,11 @@ class MistralLarge4TepModelingV2(DecoderModel):
             tokens_per_block,
             l_thresh,
         )
-        buffers["schedule"].copy_(
-            get_paged_mqa_logits_metadata(
-                buffers["shard_ctx"].view(-1, 1), DG_SCHEDULE_BLOCK_KV, buffers["sms"]
-            ),
-            non_blocking=True,
+        paged_mqa_logits_metadata(
+            buffers["shard_ctx"].view(-1, 1),
+            DG_SCHEDULE_BLOCK_KV,
+            buffers["sms"],
+            buffers["schedule"],
         )
         return buffers
 
@@ -926,7 +944,7 @@ def _dspark_block(
     residual_in = noise_embedding.reshape(rows, hidden)
     residual = torch.empty_like(residual_in)
     normalized = torch.empty_like(residual_in)
-    x = flashinfer_rmsnorm(residual_in, draft._layers[0].attn_norm, core.eps)
+    x = flashinfer_rmsnorm(residual_in, draft._layers[0].attn_norm, core.eps, use_pdl=core._use_pdl)
     flat_positions = query_positions.reshape(rows)
     draft._ensure_kv_stream(noise_embedding.device)
     for i, layer in enumerate(draft._layers):
@@ -1079,9 +1097,11 @@ class PrefillTarget:
         kv = cublas_mm(x, L.wkv_a)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
-            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
+            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv, use_pdl=core._use_pdl)
             return kv
-        flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
+        flashinfer_rmsnorm(
+            kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora], use_pdl=core._use_pdl
+        )
         return nope_lat
 
     def _ctx_q_split(self, step, tc: int) -> SimpleNamespace | None:
@@ -1155,7 +1175,16 @@ class PrefillTarget:
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([n, core.idx_heads], dtype=torch.float32, device=x.device)
         out = ssmax_indexer_q_side_fused(
-            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw_w, core.idx_weight_scale, q_fp8, weights
+            q,
+            pos,
+            ix.ssmax_s,
+            ix.ssmax_b,
+            table,
+            kw_w,
+            core.idx_weight_scale,
+            q_fp8,
+            weights,
+            use_pdl=getattr(core, "_use_pdl", False),
         )
         del q
         return out
@@ -1492,7 +1521,7 @@ class PrefillTarget:
             else None
         )
 
-        x = flashinfer_rmsnorm(h, self._norm0, core.eps)
+        x = flashinfer_rmsnorm(h, self._norm0, core.eps, use_pdl=core._use_pdl)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
@@ -1643,7 +1672,16 @@ class PrefillTarget:
         q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
-        ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
+        ssmax_scaling_fused_q(
+            q3,
+            pos,
+            L.ssmax_s,
+            L.ssmax_b,
+            q3,
+            fq[..., core.kv_lora :],
+            L.rope,
+            use_pdl=core._use_pdl,
+        )
         bmm_out(
             torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
             torch.transpose(fq[..., : core.kv_lora], 0, 1),
@@ -1814,9 +1852,11 @@ class DecodeTarget:
         kv = cublas_mm(x, L.wkv_a)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
-            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
+            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv, use_pdl=core._use_pdl)
             return kv
-        flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
+        flashinfer_rmsnorm(
+            kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora], use_pdl=core._use_pdl
+        )
         return nope_lat
 
     def _indexer_keys(self, step, x, pos, L):
@@ -1878,6 +1918,7 @@ class DecodeTarget:
             q_fp8, weights = ssmax_indexer_q_side_fused(
                 q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
                 core.idx_weight_scale, q_fp8, weights,
+                use_pdl=getattr(core, "_use_pdl", False),
             )  # fmt: skip
         else:
             ml4_ix_q_fused(
@@ -1941,8 +1982,11 @@ class DecodeTarget:
 
     def _shared_mlp(self, o, L):
         """Dense layer-0 or shared-expert SwiGLU MLP using low-M tcgen05 GEMV with DeepGEMM fallback."""
-        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s_r128c4, weight_scale_dg=L.mlp_gu_s)
-        return ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s_r128c4, weight_scale_dg=L.mlp_dn_s)
+        pdl = self.core._use_pdl
+        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s_r128c4, weight_scale_dg=L.mlp_gu_s, use_pdl=pdl)
+        return ml4_mx_gemv_swiglu(
+            gu, L.mlp_dn, L.mlp_dn_s_r128c4, weight_scale_dg=L.mlp_dn_s, use_pdl=pdl
+        )
 
     def _routed_and_shared_mlp(self, o, L, xq, xs):
         """Run routed NVFP4 MoE on the main stream overlapped with shared MLP on `_shared_stream`."""
@@ -2002,13 +2046,20 @@ class DecodeTarget:
         iss = core._prepare_iss_step(step, rows, skip_gen)
         scratch = self._scratch(rows, h.dtype, dev)
 
-        x = flashinfer_rmsnorm(h, self._norm0, core.eps)
+        x = flashinfer_rmsnorm(h, self._norm0, core.eps, use_pdl=core._use_pdl)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
         wo_ar = self._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss)
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
+            partial = ml4_mx_gemv(
+                attn_out,
+                L.wo,
+                L.wo_s_r128c4,
+                weight_scale_dg=L.wo_s,
+                ar=wo_ar,
+                use_pdl=core._use_pdl,
+            )
             if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
                     partial,
@@ -2089,6 +2140,7 @@ class DecodeTarget:
                 self._latent_ready.record()
 
         def query():
+            pdl = core._use_pdl
             if rows <= _ML4_WQ_SSMAX_MAX_TOKENS and pos.dtype == torch.int32:
                 q = ml4_mx_gemv(
                     x,
@@ -2096,13 +2148,14 @@ class DecodeTarget:
                     L.wq_s_r128c4,
                     weight_scale_dg=L.wq_s,
                     ssmax=(pos, L.ssmax_s, L.ssmax_b, fq[..., core.kv_lora :], L.rope),
+                    use_pdl=pdl,
                 )
                 q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
             else:
-                q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
+                q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s, use_pdl=pdl)
                 q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
                 ssmax_scaling_fused_q(
-                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope, use_pdl=pdl
                 )
             bmm_out(
                 torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
@@ -2317,7 +2370,9 @@ class DraftModel(_BaseDraftModel):
             hidden.record_stream(torch.cuda.current_stream())
         if w_proj.shape[1] == hidden.shape[1]:
             projected = cublas_mm(hidden, w_proj.t(), None, None)
-            return flashinfer_rmsnorm(projected, w["draft_target_norm"], self.core.eps)
+            return flashinfer_rmsnorm(
+                projected, w["draft_target_norm"], self.core.eps, use_pdl=self.core._use_pdl
+            )
         k_shard = w_proj.shape[1]
         k_start = self.core.tp_rank * k_shard
         hidden_shard = hidden[:, k_start : k_start + k_shard]

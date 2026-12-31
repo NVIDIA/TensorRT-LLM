@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import quantize_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.kernels.moe.sm103_2cta_moe_runner import (  # noqa: E501
     Sm103UltraMoeExecutor,
 )
@@ -21,6 +22,9 @@ __all__ = [
 ]
 
 _NVFP4_SF_VEC = 16
+_CUTE_FC1_GROUP_SIZE = 64
+_SWIZZLE_ROWS = 128
+_SWIZZLE_COLS = 4
 _E2M1_LUT = (
     0.0,
     0.5,
@@ -53,6 +57,24 @@ def _dequant_nvfp4(codes: torch.Tensor, scales_fp8: torch.Tensor) -> torch.Tenso
     return vals * s
 
 
+def _uninterleave_w3_w1(t: torch.Tensor, group_size: int = _CUTE_FC1_GROUP_SIZE) -> torch.Tensor:
+    """Inverse of ``_interleave_w3_w1``: recover stacked ``[up ; gate]`` rows from 64-row chunks."""
+    rows, cols = t.shape
+    assert rows % (group_size * 2) == 0, (rows, group_size)
+    groups = rows // (group_size * 2)
+    return t.reshape(groups, 2, group_size, cols).transpose(0, 1).contiguous().reshape(rows, cols)
+
+
+def _unswizzle_sf(s: torch.Tensor) -> torch.Tensor:
+    """Inverse of 128x4 MMA scale-factor swizzle (``weight_table._swizzle``)."""
+    m, c = s.shape
+    assert m % _SWIZZLE_ROWS == 0 and c % _SWIZZLE_COLS == 0, (m, c)
+    tiles = s.view(torch.uint8).reshape(
+        m // _SWIZZLE_ROWS, c // _SWIZZLE_COLS, 32, 4, _SWIZZLE_COLS
+    )
+    return tiles.permute(0, 3, 2, 1, 4).reshape(m, c).view(s.dtype)
+
+
 class Sm103UltraMoe(OpWrapper):
     """Stateless OpWrapper over :class:`Sm103UltraMoeExecutor` for SM103a 2-CTA NVFP4 MoE.
 
@@ -69,7 +91,7 @@ class Sm103UltraMoe(OpWrapper):
             spec=dict(
                 tokens=256,
                 hidden=6144,
-                moe_inter=2048,
+                moe_inter=6144,
                 num_experts=128,
                 local_experts=32,
                 expert_offset=0,
@@ -77,14 +99,26 @@ class Sm103UltraMoe(OpWrapper):
             ),
         ),
         Cell(
-            why="ML4 DEP8 context worker 2-CTA Ultra MoE (16 local experts, 1024 tokens)",
+            why="ML4 DEP8 context worker 2-CTA Ultra MoE (16 local experts, 512 tokens)",
             spec=dict(
-                tokens=1024,
+                tokens=512,
                 hidden=6144,
-                moe_inter=2048,
+                moe_inter=6144,
                 num_experts=128,
                 local_experts=16,
                 expert_offset=16,
+                top_k=4,
+            ),
+        ),
+        Cell(
+            why="ML4 DEP16 context worker 2-CTA Ultra MoE (8 local experts, 1024 tokens)",
+            spec=dict(
+                tokens=1024,
+                hidden=6144,
+                moe_inter=6144,
+                num_experts=128,
+                local_experts=8,
+                expert_offset=24,
                 top_k=4,
             ),
         ),
@@ -147,13 +181,18 @@ class Sm103UltraMoe(OpWrapper):
         out: Optional[torch.Tensor] = None,
         call_tokens: int = 65536,
     ) -> torch.Tensor:
-        """Exact fp32 dequantized local-expert NVFP4 SwiGLU MoE reference (unshuffled layouts)."""
-        del fc2_input_scale, out, call_tokens
+        """Plain-PyTorch fp32 NVFP4 SwiGLU MoE reference mirroring ``__call__``'s CuTe layouts.
+
+        Un-swizzles ``fc1_s``/``fc2_s``, un-interleaves ``fc1_w``/``fc1_s`` from CuTe's 64-row
+        ``[up, gate]`` chunks, dequantizes activations and each expert's weights in fp32, applies
+        SwiGLU and NVFP4 FC1->FC2 epilogue requantization under ``fc2_input_scale``, then
+        accumulates routing-weighted local-expert outputs.
+        """
+        del out, call_tokens
         total = codes.shape[0]
         hidden = codes.shape[1] * 2
         x = _dequant_nvfp4(codes, scales.view(total, hidden // _NVFP4_SF_VEC))
-        w1 = _dequant_nvfp4(fc1_w, fc1_s)
-        w2 = _dequant_nvfp4(fc2_w, fc2_s)
+        fc2_gscale = float(fc2_input_scale.float().reshape(-1)[0].item())
         acc = torch.zeros((total, hidden), dtype=torch.float32, device=codes.device)
         lo = executor.expert_offset
         w_f32 = weights.float()
@@ -162,14 +201,20 @@ class Sm103UltraMoe(OpWrapper):
             tok_idx, slot_idx = torch.where(ids == e_global)
             if tok_idx.numel() == 0:
                 continue
+            w1_e = _dequant_nvfp4(
+                _uninterleave_w3_w1(fc1_w[e_local]),
+                _uninterleave_w3_w1(_unswizzle_sf(fc1_s[e_local]).view(torch.uint8)).view(
+                    torch.float8_e4m3fn
+                ),
+            )
+            w2_e = _dequant_nvfp4(fc2_w[e_local], _unswizzle_sf(fc2_s[e_local]))
             x_e = x[tok_idx]
-            h1 = (x_e @ w1[e_local].t()) * fc1_alpha[e_local].float()
+            h1 = (x_e @ w1_e.t()) * fc1_alpha[e_local].float()
             half = h1.shape[1] // 2
-            # CuTe FC1 layout stores [up | gate] or [gate | up] per weight table; reference
-            # assumes unshuffled [up, gate] matching weight_table.fc1_codes.
             up, gate = h1[:, :half], h1[:, half:]
             act = F.silu(gate) * up
-            h2 = (act @ w2[e_local].t()) * fc2_alpha[e_local].float()
+            act_q = quantize_nvfp4(act, fc2_gscale)
+            h2 = (act_q @ w2_e.t()) * fc2_alpha[e_local].float()
             acc.index_add_(0, tok_idx, h2 * w_f32[tok_idx, slot_idx].unsqueeze(-1))
         return acc.to(torch.bfloat16)
 

@@ -280,8 +280,10 @@ def test_decode_target_forward_enters_decode_jit_warmup_scope_only_when_tuning(
     monkeypatch.setattr(M.AutoTuner, "get", classmethod(lambda cls: tuner))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(M, "get_mla_metadata", lambda: ("sched", None))
-    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda h, w, eps: h.clone())
-    monkeypatch.setattr(M, "flashinfer_fused_add_rmsnorm", lambda x, res, w, eps: (x, res))
+    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda h, w, eps, *, use_pdl=None: h.clone())
+    monkeypatch.setattr(
+        M, "flashinfer_fused_add_rmsnorm", lambda x, res, w, eps, *, use_pdl=None: (x, res)
+    )
 
     seen_scope_max_m: list[int] = []
     target = M.DecodeTarget.__new__(M.DecodeTarget)

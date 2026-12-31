@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU wiring/guard tests and SM103 GPU parity, capture, and microbenchmark tests for
+"""CPU wiring/guard tests and SM103 GPU post-merge microbenchmark for
 ``sm_103__dep`` low-M BF16 fused GEMVs (M <= 16), zero-clone ``_dspark_block``,
-and FlashMLA ``s_q=4`` vs ``s_q=1`` crossover microbench."""
+and FlashMLA ``s_q=4`` vs ``s_q=1`` crossover microbench.
+
+Shared WKV/IX numerical parity and CUDA-graph replay tests live at family level in
+``ops/gemm/test_modeling_v2_ml4_fused_decode_ops.py``."""
 
 from __future__ import annotations
 
@@ -281,7 +284,15 @@ def test_dep_dspark_block_zero_clone_on_cuda_and_preserves_cpu_input(monkeypatch
     batch, block, hidden = 2, 3, 64
     rows = batch * block
     core = SimpleNamespace(
-        heads=4, lat_dim=16, v_dim=8, qk_dim=16, nope=8, kv_lora=8, eps=_EPS, softmax_scale=0.5
+        heads=4,
+        lat_dim=16,
+        v_dim=8,
+        qk_dim=16,
+        nope=8,
+        kv_lora=8,
+        eps=_EPS,
+        softmax_scale=0.5,
+        _use_pdl=False,
     )
     layer = SimpleNamespace(
         attn_norm=_fake_cuda(torch.ones(hidden, dtype=torch.bfloat16)),
@@ -307,7 +318,7 @@ def test_dep_dspark_block_zero_clone_on_cuda_and_preserves_cpu_input(monkeypatch
         _ensure_rope=lambda: None,
         _ensure_kv_stream=lambda dev: None,
     )
-    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda t, w, eps: t)
+    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda t, w, eps, *, use_pdl=None: t)
     monkeypatch.setattr(
         M,
         "cublas_mm",
@@ -326,7 +337,9 @@ def test_dep_dspark_block_zero_clone_on_cuda_and_preserves_cpu_input(monkeypatch
         "triton_draft_attention",
         lambda q, *a, **kw: _fake_cuda(torch.zeros((batch, block, 4, 8), dtype=q.dtype)),
     )
-    monkeypatch.setattr(M, "flashinfer_fused_add_rmsnorm", lambda a, r, w, eps: (a, r))
+    monkeypatch.setattr(
+        M, "flashinfer_fused_add_rmsnorm", lambda a, r, w, eps, *, use_pdl=None: (a, r)
+    )
     monkeypatch.setattr(
         M,
         "flashinfer_silu_and_mul",
@@ -447,7 +460,10 @@ def test_dep_decode_attention_end_to_end_lowm_dispatch(
     monkeypatch.setattr(
         M,
         "flashinfer_rmsnorm",
-        lambda x_in, w, eps, out=None: (events.append("rmsnorm"), x_in if out is None else out)[1],
+        lambda x_in, w, eps, out=None, *, use_pdl=None: (
+            events.append("rmsnorm"),
+            x_in if out is None else out,
+        )[1],
     )
     monkeypatch.setattr(
         M,
@@ -557,159 +573,6 @@ def test_dep_decode_attention_end_to_end_lowm_dispatch(
 def _make_gpu_rope_table(rows: int, g: torch.Generator) -> torch.Tensor:
     ang = torch.randn((rows, 32), generator=g, device="cuda", dtype=torch.float32)
     return torch.cat([torch.cos(ang), torch.sin(ang)], dim=-1).contiguous()
-
-
-@_SM103
-@pytest.mark.parametrize("m", [4, 8, 12, 15, 16])
-@pytest.mark.parametrize("is_rope", [True, False])
-def test_sm103_wkv_a_rmsnorm_rope_append_parity_and_graph_m16(m: int, is_rope: bool) -> None:
-    """Numerical parity and CUDA-graph capture/replay determinism for
-    ``ml4_wkv_a_rmsnorm_rope_append`` across ``M in {4, 8, 12, 15, 16}`` (RoPE & NoPE)."""
-    g = torch.Generator(device="cuda").manual_seed(5100 + m * 29 + int(is_rope))
-    k = _HIDDEN
-    n = 576 if is_rope else 512
-    tpb, owners, blocks, pool_row = 32, 4, 32, 2
-    x = (torch.randn((m, k), generator=g, device="cuda") * 0.1).to(torch.bfloat16)
-    w_row = (torch.randn((n, k), generator=g, device="cuda") * 0.05).to(torch.bfloat16)
-    wkv_a_t = w_row.t()
-    kv_norm = (1.0 + 0.1 * torch.randn((512,), generator=g, device="cuda")).to(torch.bfloat16)
-    pos = torch.arange(m, device="cuda", dtype=torch.int32) * 37 + 5
-    rope_table = _make_gpu_rope_table(2048, g)
-    req_idx = torch.arange(m, device="cuda", dtype=torch.int32)
-    block_table = (
-        torch.arange(blocks, device="cuda", dtype=torch.int32)
-        .unsqueeze(0)
-        .expand(m, -1)
-        .contiguous()
-    )
-    pool = torch.zeros((blocks, owners, tpb, 656), dtype=torch.uint8, device="cuda")
-
-    max_tokens = BF16_FUSED_MAX_TOKENS if m <= 8 else BF16_FUSED_WIDE_MAX_TOKENS
-    precompile_wkv_a_append(k, x.device, tpb=tpb, pos_dtype=torch.int32, max_tokens=max_tokens)
-    ref_pool = ml4_wkv_a_rmsnorm_rope_append.reference(
-        x, wkv_a_t, kv_norm, _EPS, pos, rope_table, req_idx, block_table, pool, pool_row, is_rope
-    )
-    ml4_wkv_a_rmsnorm_rope_append(
-        x, wkv_a_t, kv_norm, _EPS, pos, rope_table, req_idx, block_table, pool, pool_row, is_rope
-    )
-    for t in range(m):
-        p = int(pos[t].item())
-        blk = int(block_table[t, p // tpb].item())
-        got = pool[blk, pool_row, p % tpb]
-        exp = ref_pool[blk, pool_row, p % tpb]
-        assert torch.equal(got[512:528].view(torch.float32), exp[512:528].view(torch.float32))
-        torch.testing.assert_close(
-            got[:512].view(torch.float8_e4m3fn).float(),
-            exp[:512].view(torch.float8_e4m3fn).float(),
-            atol=1e-1,
-            rtol=1e-1,
-        )
-        torch.testing.assert_close(
-            got[528:656].view(torch.bfloat16),
-            exp[528:656].view(torch.bfloat16),
-            atol=2e-2,
-            rtol=2e-2,
-        )
-
-    # Capture once on wide boundary M=16 (base M<=8 graph capture is covered in ops/gemm).
-    if m == 16 and is_rope:
-        pool_cg = torch.zeros_like(pool)
-        g_x = x.clone()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            ml4_wkv_a_rmsnorm_rope_append(
-                g_x,
-                wkv_a_t,
-                kv_norm,
-                _EPS,
-                pos,
-                rope_table,
-                req_idx,
-                block_table,
-                pool_cg,
-                pool_row,
-                is_rope,
-            )
-        for _ in range(3):
-            pool_cg.zero_()
-            graph.replay()
-            assert torch.equal(pool_cg, pool)
-
-
-@_SM103
-@pytest.mark.parametrize("m", [4, 8, 12, 15, 16])
-@pytest.mark.parametrize("contiguous", [True, False])
-def test_sm103_ix_wk_wp_cache_update_parity_and_graph_m16(m: int, contiguous: bool) -> None:
-    """Numerical parity and CUDA-graph capture/replay determinism for
-    ``ml4_ix_wk_wp_cache_update`` across ``M in {4, 8, 12, 15, 16}`` (contiguous & strided pools)."""
-    g = torch.Generator(device="cuda").manual_seed(6200 + m * 31 + int(contiguous))
-    k = _HIDDEN
-    x = (torch.randn((m, k), generator=g, device="cuda") * 0.1).to(torch.bfloat16)
-    w_row = (torch.randn((160, k), generator=g, device="cuda") * 0.05).to(torch.bfloat16)
-    wk_wp_t = w_row.t()
-    k_norm_w = (1.0 + 0.1 * torch.randn((128,), generator=g, device="cuda")).to(torch.float32)
-    k_norm_b = (0.05 * torch.randn((128,), generator=g, device="cuda")).to(torch.float32)
-    pos = torch.randint(0, 1024, (m,), generator=g, device="cuda", dtype=torch.int32)
-    rope_table = _make_gpu_rope_table(1024, g)
-    blocks, tpb, stride_b = 16, 32, 132
-    if contiguous:
-        k_pool = torch.zeros((blocks, tpb, 1, stride_b), dtype=torch.uint8, device="cuda")
-    else:
-        backing = torch.zeros((blocks, 2, tpb, 1, stride_b), dtype=torch.uint8, device="cuda")
-        k_pool = backing[:, 0, :, :, :]
-    slot_tok = torch.arange(m, device="cuda", dtype=torch.int64) * 3 + 1
-    slot_fp8 = slot_tok * stride_b
-    slot_scale = slot_fp8 + 128
-
-    max_tokens = BF16_FUSED_MAX_TOKENS if m <= 8 else BF16_FUSED_WIDE_MAX_TOKENS
-    precompile_ix_wk_wp(k, x.device, pos_dtype=torch.int32, include_wp=True, max_tokens=max_tokens)
-    ref_kw_w, ref_pool = ml4_ix_wk_wp_cache_update.reference(
-        x, wk_wp_t, k_norm_w, k_norm_b, pos, rope_table, k_pool, slot_fp8, slot_scale
-    )
-    got_kw_w = ml4_ix_wk_wp_cache_update(
-        x, wk_wp_t, k_norm_w, k_norm_b, pos, rope_table, k_pool, slot_fp8, slot_scale
-    )
-    torch.testing.assert_close(got_kw_w, ref_kw_w, atol=2e-2, rtol=2e-2)
-    for t in range(m):
-        st = int(slot_tok[t].item())
-        blk, off = st // tpb, st % tpb
-        got_row = k_pool[blk, off, 0]
-        exp_row = ref_pool[blk, off, 0]
-        assert torch.equal(
-            got_row[128:132].view(torch.float32), exp_row[128:132].view(torch.float32)
-        )
-        torch.testing.assert_close(
-            got_row[:128].view(torch.float8_e4m3fn).float(),
-            exp_row[:128].view(torch.float8_e4m3fn).float(),
-            atol=1e-1,
-            rtol=1e-1,
-        )
-
-    if m == 16 and contiguous:
-        k_pool_cg = (
-            torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
-        )
-        out_cg = torch.empty((m, 32), dtype=torch.bfloat16, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            ml4_ix_wk_wp_cache_update(
-                x,
-                wk_wp_t,
-                k_norm_w,
-                k_norm_b,
-                pos,
-                rope_table,
-                k_pool_cg,
-                slot_fp8,
-                slot_scale,
-                out_kw_w=out_cg,
-            )
-        for _ in range(3):
-            k_pool_cg.zero_()
-            out_cg.fill_(float("nan"))
-            graph.replay()
-            assert torch.equal(out_cg, got_kw_w)
-            assert torch.equal(k_pool_cg.contiguous(), k_pool.contiguous())
 
 
 def _time_cuda_graph(fn, *, warmup: int = 30, iters: int = 200) -> float:

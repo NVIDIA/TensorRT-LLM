@@ -27,6 +27,7 @@ import triton
 import triton.language as tl
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_decode_kernel import (
     BASE_MAX_SHARD,
@@ -44,6 +45,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_de
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
 )
+from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata as _deep_gemm_paged_metadata
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
@@ -69,6 +71,8 @@ ISS_B3_L_THRESH: int = 16384
 ISS_COMPACT_CLUSTER_MIN_ROWS: int = 9
 #: DeepGEMM paged MQA logits schedule block granularity.
 DG_SCHEDULE_BLOCK_KV: int = 64
+#: Keys per unit of DeepGEMM paged MQA schedule work on SM100-family GPUs.
+DG_SCHEDULE_SPLIT_KV: int = 256
 
 _TOKEN_BITS = 21
 
@@ -307,12 +311,13 @@ def compile_hist_topk_kernel(
     next_n: int,
     world_size: int,
     rank: int,
-    use_pdl: bool = True,
+    use_pdl: bool | None = None,
     ctas_per_row: int = CTAS_PER_ROW,
     max_rows: int = MAX_ROWS,
     max_clusters: int | None = None,
 ) -> object:
     """Precompile ``Ml4DsaHistTopkKernel`` with symbolic row/column dims before CG capture."""
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     if max_clusters is None:
         sm_count = torch.cuda.get_device_properties(device_id).multi_processor_count
         max_clusters = max(1, sm_count // int(ctas_per_row))
@@ -321,7 +326,7 @@ def compile_hist_topk_kernel(
         int(next_n),
         int(world_size),
         int(rank),
-        bool(use_pdl),
+        pdl,
         int(ctas_per_row),
         int(max_rows),
         int(max_clusters),
@@ -352,7 +357,7 @@ def compile_hist_topk_kernel(
             next_n=next_n,
             world_size=world_size,
             rank=rank,
-            use_pdl=use_pdl,
+            use_pdl=pdl,
             ctas_per_row=ctas_per_row,
             max_rows=max_rows,
             max_clusters=max_clusters,
@@ -548,6 +553,16 @@ class CuteHistTopk(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
+            why="local bypass B=1 32K context, 4 verify rows",
+            spec=dict(group_size=1, kv_lens=(32768,), next_n=4, pattern="randn"),
+        ),
+        Cell(
+            why="local bypass B=4 ragged 2K-131K context, 4 verify rows",
+            spec=dict(
+                group_size=1, kv_lens=(2051, 32768, 65536, 131072), next_n=4, pattern="randn"
+            ),
+        ),
+        Cell(
             why="TP8 B=1 355K context, 4 verify rows",
             spec=dict(group_size=8, kv_lens=(355000,), next_n=4, pattern="randn"),
         ),
@@ -653,3 +668,141 @@ class CuteHistTopk(OpWrapper):
 
 
 cute_hist_topk = CuteHistTopk()
+
+
+class PagedMqaLogitsMetadata(OpWrapper):
+    """Stateless OpWrapper for DeepGEMM's per-SM paged MQA logits schedule on ISS shard lengths.
+
+    Writes the persistent-CTA schedule ``int32 [num_sms + 1, 2]`` into ``out`` so its device
+    address remains fixed across CUDA graph replays and returns ``out``.
+    """
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="page and split-KV boundaries (1, 32, 64, 255, 256, 257, 2048, 2049 keys)",
+            spec=dict(
+                shard_lens=(1, 32, 64, 255, 256, 257, 2048, 2049),
+                block_kv=DG_SCHEDULE_BLOCK_KV,
+            ),
+        ),
+        Cell(
+            why="TP8 B=1 355K uneven last-rank shard (44088 keys)",
+            spec=dict(shard_lens=(44088,), block_kv=DG_SCHEDULE_BLOCK_KV),
+        ),
+        Cell(
+            why="TP8 B=4 ragged bypass and uneven ISS shards including 1-key tail",
+            spec=dict(shard_lens=(32768, 131072, 44088, 1), block_kv=DG_SCHEDULE_BLOCK_KV),
+        ),
+        Cell(
+            why="TP4 B=4 ragged uneven shards crossing 256-key splits up to 262144",
+            spec=dict(shard_lens=(255, 256, 257, 262144), block_kv=DG_SCHEDULE_BLOCK_KV),
+        ),
+        Cell(
+            why="TP16 B=16 max ISS batch with mixed bypass, page edges, and uneven tail shards",
+            spec=dict(
+                shard_lens=(
+                    1,
+                    31,
+                    32,
+                    64,
+                    255,
+                    256,
+                    257,
+                    2048,
+                    2049,
+                    16384,
+                    16385,
+                    32768,
+                    44088,
+                    65536,
+                    65544,
+                    131072,
+                ),
+                block_kv=DG_SCHEDULE_BLOCK_KV,
+            ),
+        ),
+    )
+
+    def __call__(
+        self,
+        context_lens: torch.Tensor,
+        block_kv: int,
+        num_sms: int,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        out.copy_(_deep_gemm_paged_metadata(context_lens, block_kv, num_sms), non_blocking=True)
+        return out
+
+    def reference(
+        self,
+        context_lens: torch.Tensor,
+        block_kv: int,
+        num_sms: int,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact per-SM schedule partition in plain Python integers; ``block_kv`` is ignored."""
+        del block_kv
+        num_requests, next_n = context_lens.shape
+        lens = context_lens[:, next_n - 1].tolist()
+        prefix: list[int] = []
+        total = 0
+        for length in lens:
+            total += -(-max(int(length), 0) // DG_SCHEDULE_SPLIT_KV) * next_n
+            prefix.append(total)
+        quota, rem = divmod(total, num_sms)
+        rows: list[tuple[int, int]] = []
+        for sm in range(num_sms + 1):
+            w = sm * quota + min(sm, rem)
+            lo, hi = 0, num_requests
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if prefix[mid] <= w:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo < num_requests:
+                first = prefix[lo - 1] if lo else 0
+                rows.append((lo * next_n, (w - first) // next_n))
+            else:
+                rows.append((num_requests * next_n, 0))
+        return torch.tensor(rows, dtype=torch.int32, device=out.device)
+
+    def is_valid(
+        self,
+        context_lens: torch.Tensor,
+        block_kv: int,
+        num_sms: int,
+        out: torch.Tensor,
+    ) -> None:
+        if (
+            context_lens.ndim != 2
+            or context_lens.dtype != torch.int32
+            or context_lens.shape[0] <= 0
+            or context_lens.shape[1] <= 0
+        ):
+            raise ValueError(
+                "paged_mqa_logits_metadata: context_lens must be non-empty 2-D int32, "
+                f"got {context_lens.dtype} {tuple(context_lens.shape)}"
+            )
+        if block_kv <= 0 or block_kv % 32 != 0:
+            raise ValueError(
+                f"paged_mqa_logits_metadata: block_kv must be a positive multiple of 32, got {block_kv}"
+            )
+        if num_sms <= 0:
+            raise ValueError(f"paged_mqa_logits_metadata: num_sms must be positive, got {num_sms}")
+        if context_lens.is_cuda:
+            dev = context_lens.device.index if context_lens.device.index is not None else 0
+            sms = torch.cuda.get_device_properties(dev).multi_processor_count
+            if num_sms != sms:
+                raise ValueError(
+                    f"paged_mqa_logits_metadata: num_sms={num_sms} differs from device SM count {sms}"
+                )
+        if out.dtype != torch.int32 or out.shape != (num_sms + 1, 2):
+            raise ValueError(
+                f"paged_mqa_logits_metadata: out must be int32 ({num_sms + 1}, 2), "
+                f"got {out.dtype} {tuple(out.shape)}"
+            )
+
+
+paged_mqa_logits_metadata = PagedMqaLogitsMetadata()

@@ -21,6 +21,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
 )
@@ -469,6 +470,7 @@ class MoeCommHandle:
     one_shot_max_rows: int
     tiled_lamport: bool = False
     local_experts: int = 0
+    use_pdl: bool = True
     _a2a_spec: Optional[tuple[Mapping, int, int, int]] = None
     _a2a_cache: list[Optional[MoeAlltoAllWorkspace]] = field(default_factory=lambda: [None])
 
@@ -497,8 +499,11 @@ def build_moe_comm_handle(
     a2a_world: int | Sequence[int],
     dp_pg: Optional[object],
     lamport_max_rows: Optional[int] = None,
+    *,
+    use_pdl: bool | None = None,
 ) -> MoeCommHandle:
     """Build the rank's load-time MoE communication workspaces and select the large-step backend."""
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     dp_group = list(mapping.tp_group)
     ring_rows = (
         one_shot_max_rows if lamport_max_rows is None else max(one_shot_max_rows, lamport_max_rows)
@@ -528,6 +533,7 @@ def build_moe_comm_handle(
             hidden=hidden,
             world=world,
             local_experts=local_experts,
+            use_pdl=pdl,
         )
     return MoeCommHandle(
         lamport=lamport,
@@ -538,6 +544,7 @@ def build_moe_comm_handle(
         one_shot_max_rows=one_shot_max_rows,
         tiled_lamport=tiled_lamport,
         local_experts=local_experts,
+        use_pdl=pdl,
         _a2a_spec=a2a_spec,
     )
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
@@ -208,19 +209,21 @@ def _select_low_row_direct_splits(
     return None
 
 
-def build(device_id: int, *, num_heads: int, use_pdl: bool = True) -> CompiledDsMlaSparseDecode:
+def build(
+    device_id: int, *, num_heads: int, use_pdl: bool | None = None
+) -> CompiledDsMlaSparseDecode:
     """Compile the cluster variants, direct req-index variants, and SM103/SM107 low-row
     direct/combine+V-up and single-launch cooperative combine+V-up variants.
 
     The compiled object owns code and pre-allocated FP32 partial workspace slots; caller outputs
-    belong to PyTorch's allocator and CUDA graph pools.
+    belong to PyTorch's allocator and CUDA graph pools. When ``use_pdl`` is omitted, PDL follows
+    ``TRTLLM_ENABLE_PDL`` at build time.
     """
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
     with torch.cuda.device(device_id):
-        fns = {
-            ns: _kernel.compile_variant(num_heads, ns, device_id, use_pdl=use_pdl) for ns in SPLITS
-        }
+        fns = {ns: _kernel.compile_variant(num_heads, ns, device_id, use_pdl=pdl) for ns in SPLITS}
         direct_fns = {
-            ns: _kernel.compile_direct_variant(num_heads, ns, device_id, use_pdl=use_pdl)
+            ns: _kernel.compile_direct_variant(num_heads, ns, device_id, use_pdl=pdl)
             for ns in SPLITS
         }
         num_sms = torch.cuda.get_device_properties(device_id).multi_processor_count
@@ -231,7 +234,7 @@ def build(device_id: int, *, num_heads: int, use_pdl: bool = True) -> CompiledDs
         workspaces: _WorkspacePool | None = None
         if torch.cuda.get_device_capability(device_id) in ((10, 3), (10, 7)):
             global_fns = _kernel._compile_global_variant(
-                num_heads, GLOBAL_SPLITS[0], device_id, use_pdl=use_pdl
+                num_heads, GLOBAL_SPLITS[0], device_id, use_pdl=pdl
             )
             global_direct_fns = {
                 ns: _kernel.compile_global_direct_variant(
@@ -239,13 +242,13 @@ def build(device_id: int, *, num_heads: int, use_pdl: bool = True) -> CompiledDs
                     ns,
                     device_id,
                     evict_first_kv=_use_evict_first_kv(num_heads, ns),
-                    use_pdl=use_pdl,
+                    use_pdl=pdl,
                 )
                 for ns in GLOBAL_SPLITS
             }
             coop_direct_vup_fns = {
                 (ns, ev): _kernel.compile_coop_direct_vup_variant(
-                    num_heads, ns, device_id, evict_first_kv=ev, use_pdl=use_pdl
+                    num_heads, ns, device_id, evict_first_kv=ev, use_pdl=pdl
                 )
                 for ns, ev in _coop_direct_vup_modes(num_heads)
             }
@@ -262,7 +265,7 @@ def build(device_id: int, *, num_heads: int, use_pdl: bool = True) -> CompiledDs
                     vup_keys.add((GLOBAL_SPLITS[0], pick_vup_blocks(r, num_heads, num_sms)))
             combine_vup_fns = {
                 (ns, vb): _kernel.compile_combine_vup_variant(
-                    num_heads, ns, vb, device_id, use_pdl=use_pdl
+                    num_heads, ns, vb, device_id, use_pdl=pdl
                 )
                 for ns, vb in sorted(vup_keys)
             }

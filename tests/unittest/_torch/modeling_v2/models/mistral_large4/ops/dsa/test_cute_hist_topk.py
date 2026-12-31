@@ -20,6 +20,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_de
     workspace_words,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_topk import (
+    DG_SCHEDULE_BLOCK_KV,
     ISS_B1_L_THRESH_TP8,
     ISS_B1_L_THRESH_TP16,
     ISS_B2_L_THRESH,
@@ -32,6 +33,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     default_l_thresh,
     hist_topk_supported,
     iss_l_thresh,
+    paged_mqa_logits_metadata,
     shard_capacity,
     should_use_iss,
 )
@@ -189,24 +191,95 @@ def test_cute_hist_shard_meta_bypass_and_sharded(
         torch.testing.assert_close(shard_bt, ref_bt)
 
 
-@pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
-@pytest.mark.parametrize("cell", cute_hist_topk.CELLS, ids=lambda c: c.why)
-def test_cute_hist_topk_cells_local_bypass_and_reference(cell) -> None:
-    """Exercise every ``CuteHistTopk.CELLS`` entry's batch/next_n/length shape on a single GPU.
+_LOCAL_BYPASS_CELLS = tuple(c for c in cute_hist_topk.CELLS if c.spec["group_size"] == 1)
+_DISTRIBUTED_ISS_CELLS = tuple(c for c in cute_hist_topk.CELLS if c.spec["group_size"] > 1)
 
-    Multi-rank ISS cells (``kv_len > BASE_MAX_SHARD``) scale their per-rank shard width to
-    ``BASE_MAX_SHARD`` so each rank's local-bypass kernel path and reference remain verified on
-    single-GPU CI.
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cell", paged_mqa_logits_metadata.CELLS, ids=lambda c: c.why)
+def test_paged_mqa_logits_metadata_cells_reference_cpu(cell) -> None:
+    """Validate ``PagedMqaLogitsMetadata.CELLS`` invariants, reference, and guards on CPU."""
+    spec = cell.spec
+    shard_lens = torch.tensor(spec["shard_lens"], dtype=torch.int32).view(-1, 1)
+    num_sms = 152
+    out = torch.empty((num_sms + 1, 2), dtype=torch.int32)
+    paged_mqa_logits_metadata.is_valid(shard_lens, spec["block_kv"], num_sms, out)
+    ref = paged_mqa_logits_metadata.reference(shard_lens, spec["block_kv"], num_sms, out)
+    assert ref.shape == (num_sms + 1, 2) and ref.dtype == torch.int32
+    # Start at (0, 0), end at (num_reqs, 0), monotonically non-decreasing in (req, split).
+    assert tuple(ref[0].tolist()) == (0, 0)
+    assert tuple(ref[-1].tolist()) == (shard_lens.shape[0], 0)
+    for sm in range(num_sms):
+        assert tuple(ref[sm].tolist()) <= tuple(ref[sm + 1].tolist())
+
+    with pytest.raises(ValueError, match="non-empty 2-D int32"):
+        paged_mqa_logits_metadata.is_valid(shard_lens.view(-1), spec["block_kv"], num_sms, out)
+    with pytest.raises(ValueError, match="out must be int32"):
+        paged_mqa_logits_metadata.is_valid(
+            shard_lens, spec["block_kv"], num_sms, torch.empty((num_sms + 1, 2), dtype=torch.int64)
+        )
+
+
+@pytest.mark.cpu_only
+def test_paged_mqa_logits_metadata_uneven_shard_composition_cpu() -> None:
+    """Compose ``cute_hist_shard_meta`` + ``paged_mqa_logits_metadata`` across uneven TP8 ranks."""
+    kv_lens = torch.tensor([32768, 131072, 355000, 575000], dtype=torch.int32)
+    tpb = 32
+    max_pages = (575000 + tpb - 1) // tpb
+    bt = torch.arange(len(kv_lens) * max_pages, dtype=torch.int32).view(len(kv_lens), max_pages)
+    cap = max_shard_for_world(8)
+    num_sms = 152
+    schedules = []
+    for rank in (0, 3, 7):
+        shard_ctx = torch.empty(len(kv_lens), dtype=torch.int32)
+        shard_bt = torch.empty((len(kv_lens), cap // tpb), dtype=torch.int32)
+        ref_ctx, _ = cute_hist_shard_meta.reference(
+            kv_lens, bt, shard_ctx, shard_bt, 8, rank, tpb, ISS_DEFAULT_L_THRESH
+        )
+        out = torch.empty((num_sms + 1, 2), dtype=torch.int32)
+        sched = paged_mqa_logits_metadata.reference(
+            ref_ctx.view(-1, 1), DG_SCHEDULE_BLOCK_KV, num_sms, out
+        )
+        assert tuple(sched[0].tolist()) == (0, 0)
+        assert tuple(sched[-1].tolist()) == (len(kv_lens), 0)
+        schedules.append((rank, ref_ctx.tolist(), sched))
+    # Last rank receives shorter uneven shards for 355K/575K than rank 0.
+    assert schedules[0][1][2] > schedules[-1][1][2]
+
+
+@pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
+@pytest.mark.parametrize("cell", paged_mqa_logits_metadata.CELLS, ids=lambda c: c.why)
+def test_paged_mqa_logits_metadata_cells_gpu(cell) -> None:
+    """Every ``PagedMqaLogitsMetadata.CELLS`` entry matches its plain-PyTorch reference on GPU."""
+    spec = cell.spec
+    dev = torch.device("cuda")
+    num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    shard_lens = torch.tensor(spec["shard_lens"], dtype=torch.int32, device=dev).view(-1, 1)
+    out = torch.full((num_sms + 1, 2), -1, dtype=torch.int32, device=dev)
+    paged_mqa_logits_metadata.is_valid(shard_lens, spec["block_kv"], num_sms, out)
+    got = paged_mqa_logits_metadata(shard_lens, spec["block_kv"], num_sms, out)
+    assert got is out
+    ref = paged_mqa_logits_metadata.reference(shard_lens, spec["block_kv"], num_sms, out)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
+@pytest.mark.parametrize("cell", _LOCAL_BYPASS_CELLS, ids=lambda c: c.why)
+def test_cute_hist_topk_local_bypass_cells(cell) -> None:
+    """Exercise every local-bypass (``group_size=1``) cell directly without clamping.
+
+    Distributed TP8 cells (``group_size=8``) run in ``test_modeling_v2_cute_hist_topk_op_matrix.py``
+    over a real 8-rank MNNVL multicast workspace against the global multi-rank reference.
     """
+    assert _DISTRIBUTED_ISS_CELLS, "distributed TP8 cells must remain declared on CuteHistTopk"
     spec = cell.spec
     dev = torch.device("cuda")
     next_n = spec["next_n"]
     ws = build_local_hist_topk_workspace(torch.cuda.current_device(), next_n_variants=(next_n,))
-    # Clamp each sequence length to the single-rank local-bypass limit so world=1 runs locally.
-    local_kv_lens = [min(int(v), BASE_MAX_SHARD) for v in spec["kv_lens"]]
-    rows = len(local_kv_lens) * next_n
-    kv_lens = torch.tensor(local_kv_lens, dtype=torch.int32, device=dev)
-    g = torch.Generator(device=dev).manual_seed(42 + sum(local_kv_lens))
+    assert all(int(v) <= BASE_MAX_SHARD for v in spec["kv_lens"])
+    rows = len(spec["kv_lens"]) * next_n
+    kv_lens = torch.tensor(spec["kv_lens"], dtype=torch.int32, device=dev)
+    g = torch.Generator(device=dev).manual_seed(42 + sum(spec["kv_lens"]))
     logits = torch.randn((rows, MAX_SHARD), dtype=torch.float32, device=dev, generator=g)
     out = torch.empty((rows, TOP_K), dtype=torch.int32, device=dev)
     cute_hist_topk.is_valid(logits, kv_lens, out, ws, next_n=next_n, l_thresh=ISS_DEFAULT_L_THRESH)
@@ -289,7 +362,11 @@ def test_cute_hist_topk_local_bypass_cuda_graph() -> None:
         lens = pair * (num_seqs // 2)
         kv_lens.copy_(torch.tensor(lens, dtype=torch.int32, device=dev))
         logits.normal_()
+        out.fill_(-1)
         graph.replay()
+        eager = torch.full_like(out, -1)
+        cute_hist_topk(logits, kv_lens, eager, ws, next_n=next_n, l_thresh=ISS_DEFAULT_L_THRESH)
+        assert torch.equal(canonical_rows(out), canonical_rows(eager))
         ref = cute_hist_topk.reference(
             [logits], kv_lens, out, next_n=next_n, group_size=1, l_thresh=ISS_DEFAULT_L_THRESH
         )

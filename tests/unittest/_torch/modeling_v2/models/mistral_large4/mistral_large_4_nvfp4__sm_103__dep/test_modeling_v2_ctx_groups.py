@@ -354,17 +354,17 @@ def test_sparse_lamport_dispatch_helpers_and_reference(monkeypatch) -> None:
         lamport_max_rows=1024,
     )
     assert handle.local_experts == 16
-    seen: list[int] = []
+    seen: list[tuple[int, bool]] = []
     monkeypatch.setattr(
         unified_mod,
         "lamport_moe_dispatch",
-        lambda c, s, i, w, counts, ws, *, local_experts=0: (
-            seen.append(local_experts) or (c, s, i, w)
+        lambda c, s, i, w, counts, ws, *, local_experts=0, use_pdl=True: (
+            seen.append((local_experts, use_pdl)) or (c, s, i, w)
         ),
     )
     dummy = torch.empty((1, 1))
     unified_mod.moe_dispatch(dummy, dummy, dummy, dummy, (16,) * 8, handle)
-    assert seen == [16]
+    assert seen == [(16, True)]
 
 
 @pytest.mark.cpu_only

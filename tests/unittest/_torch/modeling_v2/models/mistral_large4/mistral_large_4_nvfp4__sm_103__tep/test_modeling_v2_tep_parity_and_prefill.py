@@ -212,7 +212,7 @@ def test_prefill_ctx_workspace_reclamation_and_indexer_before_q_buf(monkeypatch)
 
     monkeypatch.setattr(target, "_linear_fp8", _fake_linear_fp8)
 
-    def _fake_ssmax(q3, pos, s, b, out_q, out_pe, rope):
+    def _fake_ssmax(q3, pos, s, b, out_q, out_pe, rope, *, use_pdl=True):
         q_buf_ptrs.append(out_pe.untyped_storage().data_ptr())
         events.append("ssmax")
 
@@ -310,7 +310,7 @@ def test_prefill_fused_lamport_quant_and_inplace_add_routing(monkeypatch) -> Non
     monkeypatch.setattr(M, "allreduce_add_rmsnorm_nvfp4", _fake_ar_nvfp4)
     monkeypatch.setattr(M, "allreduce_add2_rmsnorm", _fake_ar_add2)
     monkeypatch.setattr(M, "cute_dsl_allreduce_add_rmsnorm", _fake_ar_plain)
-    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda h, w, eps: h)
+    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda h, w, eps, *, use_pdl=None: h)
 
     for rows, expected_post_moe in ((16, "ar_add2"), (M._LAMPORT_ONE_SHOT_ROWS + 1, "ar_plain")):
         calls.clear()

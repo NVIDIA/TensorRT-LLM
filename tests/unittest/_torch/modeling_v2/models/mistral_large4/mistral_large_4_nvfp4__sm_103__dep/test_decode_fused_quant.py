@@ -425,51 +425,64 @@ def test_decode_target_moe_non_sparse_combine_paths_thread_emit_fp8(
 @pytest.mark.parametrize("rows", [16, 64, 72])
 @pytest.mark.parametrize("sparse_offload", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
+@pytest.mark.parametrize("use_pdl", [False, True])
 def test_decode_target_forward_and_attention_fp8_threading(
-    monkeypatch, rows: int, sparse_offload: bool, capturing: bool
+    monkeypatch, rows: int, sparse_offload: bool, capturing: bool, use_pdl: bool
 ) -> None:
     """End-to-end host trace of ``DecodeTarget.forward`` + ``_attention`` across dense layer 0,
-    intermediate MoE layer 1, and last MoE layer 2 verifying unfused fallback for ``M <= 64``
-    and fused prologue/epilogue + ``emit_fp8`` threading for ``M >= 65``."""
+    intermediate MoE layer 1, and last MoE layer 2 verifying unfused fallback for ``M <= 64``,
+    fused prologue/epilogue + ``emit_fp8`` threading for ``M >= 65``, and ``use_pdl`` propagation."""
     hidden = 128
     expect_fused = rows >= M._DECODE_FUSED_QUANT_MIN_ROWS
     events: list[str] = []
+    seen_pdl: list[tuple[str, bool | None]] = []
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     monkeypatch.setattr(M, "get_mla_metadata", lambda: ("sched", None))
     monkeypatch.setattr(
         M,
         "flashinfer_rmsnorm",
-        lambda h, w, eps: (events.append("norm0"), h.clone())[1],
+        lambda h, w, eps, *, use_pdl=None: (
+            events.append("norm0"),
+            seen_pdl.append(("norm0", use_pdl)),
+            h.clone(),
+        )[2],
     )
     monkeypatch.setattr(
         M,
         "flashinfer_fused_add_rmsnorm",
-        lambda x_in, res, w, eps: (events.append("unfused_add_rmsnorm"), (x_in, res))[1],
+        lambda x_in, res, w, eps, *, use_pdl=None: (
+            events.append("unfused_add_rmsnorm"),
+            seen_pdl.append(("unfused_add_rmsnorm", use_pdl)),
+            (x_in, res),
+        )[2],
     )
     monkeypatch.setattr(
         M,
         "fused_add_rmsnorm_fp8_quantize",
         lambda wo, res, w, eps, *, use_pdl=True: (
             events.append("fused_dense0_prologue"),
+            seen_pdl.append(("fused_dense0_prologue", use_pdl)),
             ("d0_fp8_c", "d0_fp8_s", res),
-        )[1],
+        )[2],
     )
     monkeypatch.setattr(
         M,
         "fused_add_rmsnorm_bf16_fp8_quantize",
         lambda dense_out, res, w, eps, *, use_pdl=True: (
             events.append("fused_dense0_epilogue"),
+            seen_pdl.append(("fused_dense0_epilogue", use_pdl)),
             (dense_out, "l1_fp8_c", "l1_fp8_s", res),
-        )[1],
+        )[2],
     )
     monkeypatch.setattr(
         M,
         "fused_add_rmsnorm_fp8_fp4_quantize",
         lambda wo, res, w, gs, eps, *, use_pdl=True: (
             events.append("fused_moe_prologue"),
+            seen_pdl.append(("fused_moe_prologue", use_pdl)),
             (wo, "m_fp8_c", "m_fp8_s", "m_fp4_c", "m_fp4_s", res),
-        )[1],
+        )[2],
     )
 
     seen_prequant_q: list[tuple[int, bool]] = []
@@ -560,7 +573,7 @@ def test_decode_target_forward_and_attention_fp8_threading(
     target._layers = [_make_layer(0, False), _make_layer(1, True), _make_layer(2, True)]
     target.core = SimpleNamespace(
         eps=_EPS,
-        _use_pdl=True,
+        _use_pdl=use_pdl,
         heads=2,
         qk_dim=4,
         kv_lora=2,
@@ -670,6 +683,252 @@ def test_decode_target_forward_and_attention_fp8_threading(
             "linear_fp8(wq_2)",
             "unfused_add_rmsnorm",
             "moe(L2,prequant=False,emit_fp8=False)",
+        ]
+    assert seen_pdl and all(flag is use_pdl for _, flag in seen_pdl), seen_pdl
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_norm_wrappers_propagate_use_pdl_and_preserve_default_callers(
+    monkeypatch,
+) -> None:
+    """``flashinfer_fused_add_rmsnorm`` and ``flashinfer_rmsnorm`` honor explicit ``use_pdl``
+    without re-reading ``TRTLLM_ENABLE_PDL``, while preserving default custom-op callers."""
+    from tensorrt_llm._torch.modeling_v2.catalog.norm import flashinfer_fused_add_rmsnorm as add_mod
+    from tensorrt_llm._torch.modeling_v2.catalog.norm import flashinfer_rmsnorm as rms_mod
+
+    custom_calls: list[str] = []
+    direct_add_pdl: list[bool] = []
+    direct_rms_calls: list[tuple[bool, bool]] = []
+    env_reads: list[int] = []
+
+    def _fake_custom_add(x, res, w, eps):
+        custom_calls.append("add")
+
+    def _fake_custom_rms(x, w, eps):
+        custom_calls.append("rms")
+        return x
+
+    def _fake_direct_add(x, res, w, eps, *, enable_pdl):
+        direct_add_pdl.append(enable_pdl)
+
+    def _fake_direct_rms(x, w, eps, *, out=None, enable_pdl):
+        direct_rms_calls.append((out is not None, enable_pdl))
+        return x if out is None else out
+
+    def _spy_env_pdl() -> bool:
+        env_reads.append(1)
+        return False
+
+    monkeypatch.setattr(
+        torch.ops.trtllm, "flashinfer_fused_add_rmsnorm", _fake_custom_add, raising=False
+    )
+    monkeypatch.setattr(torch.ops.trtllm, "flashinfer_rmsnorm", _fake_custom_rms, raising=False)
+    monkeypatch.setattr(add_mod, "_fused_add_rmsnorm_direct", _fake_direct_add)
+    monkeypatch.setattr(rms_mod, "_rmsnorm_into", _fake_direct_rms)
+    monkeypatch.setattr(rms_mod, "get_env_enable_pdl", _spy_env_pdl)
+
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    res = torch.randn(4, 16, dtype=torch.bfloat16)
+    w = torch.ones(16, dtype=torch.bfloat16)
+    out_buf = torch.empty_like(x)
+
+    # Default callers (use_pdl omitted) keep existing custom-op / env paths.
+    add_mod.flashinfer_fused_add_rmsnorm(x, res, w, _EPS)
+    rms_mod.flashinfer_rmsnorm(x, w, _EPS)
+    rms_mod.flashinfer_rmsnorm(x, w, _EPS, out=out_buf)
+    assert custom_calls == ["add", "rms"]
+    assert direct_add_pdl == []
+    assert direct_rms_calls == [(True, False)]
+    assert len(env_reads) == 1
+
+    # Explicit use_pdl=False and use_pdl=True bypass env lookup completely.
+    custom_calls.clear()
+    direct_add_pdl.clear()
+    direct_rms_calls.clear()
+    env_reads.clear()
+    for flag in (False, True):
+        add_mod.flashinfer_fused_add_rmsnorm.is_valid(x, res, w, _EPS, use_pdl=flag)
+        add_mod.flashinfer_fused_add_rmsnorm(x, res, w, _EPS, use_pdl=flag)
+        rms_mod.flashinfer_rmsnorm.is_valid(x, w, _EPS, use_pdl=flag)
+        rms_mod.flashinfer_rmsnorm(x, w, _EPS, use_pdl=flag)
+        rms_mod.flashinfer_rmsnorm.is_valid(x, w, _EPS, out=out_buf, use_pdl=flag)
+        rms_mod.flashinfer_rmsnorm(x, w, _EPS, out=out_buf, use_pdl=flag)
+    assert custom_calls == []
+    assert env_reads == []
+    assert direct_add_pdl == [False, True]
+    assert direct_rms_calls == [(False, False), (True, False), (False, True), (True, True)]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("env_val,expected_pdl", [("0", False), ("1", True)])
+def test_dep_eager_small_row_fallback_and_moe_comm_propagate_load_time_pdl(
+    monkeypatch, env_val: str, expected_pdl: bool
+) -> None:
+    """Load-time ``TRTLLM_ENABLE_PDL`` propagates through DEP eager fused RMSNorm fallback,
+    ``moe_combine_epilogue``, and ``build_moe_comm_handle`` -> ``moe_dispatch`` without
+    re-reading the environment on eager calls."""
+    from tensorrt_llm._torch.modeling_v2.catalog.norm import flashinfer_fused_add_rmsnorm as add_mod
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        _moe_workspace as ws_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        moe_dispatch as disp_mod,
+    )
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", env_val)
+    load_pdl = M.get_env_enable_pdl()
+    assert load_pdl is expected_pdl
+
+    # Flip the environment after load; eager calls must still honor ``load_pdl``.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0" if expected_pdl else "1")
+    monkeypatch.setattr(
+        add_mod,
+        "_fused_add_rmsnorm_direct",
+        lambda x, res, w, eps, *, enable_pdl: seen_direct.append(enable_pdl),
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "flashinfer_fused_add_rmsnorm",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not hit env custom op")),
+        raising=False,
+    )
+
+    seen_direct: list[bool] = []
+    routed = torch.randn(4, 16, dtype=torch.bfloat16)
+    shared = torch.randn(4, 16, dtype=torch.bfloat16)
+    residual = torch.randn(4, 16, dtype=torch.bfloat16)
+    weight = torch.ones(16, dtype=torch.bfloat16)
+    moe_combine_epilogue(routed, shared, residual, weight, _EPS, use_pdl=load_pdl)
+    assert seen_direct == [expected_pdl]
+
+    # build_moe_comm_handle stores load-time use_pdl and moe_dispatch forwards it.
+    fake_ws = SimpleNamespace(buffer=torch.empty(1))
+    monkeypatch.setattr(ws_mod, "build_moe_comm_workspace", lambda *a, **kw: fake_ws)
+    mapping = SimpleNamespace(tp_group=[0, 1, 2, 3], tp_rank=0)
+    comm = ws_mod.build_moe_comm_handle(
+        mapping,
+        hidden=6144,
+        num_experts=128,
+        top_k=4,
+        max_num_tokens=1024,
+        one_shot_max_rows=1024,
+        a2a_world=(4,),
+        dp_pg=None,
+        use_pdl=load_pdl,
+    )
+    assert comm.use_pdl is expected_pdl
+
+    seen_dispatch_pdl: list[bool] = []
+    monkeypatch.setattr(
+        disp_mod,
+        "lamport_moe_dispatch",
+        lambda *a, **kw: (seen_dispatch_pdl.append(kw["use_pdl"]), (a[0], a[1], a[2], a[3]))[1],
+    )
+    codes = torch.zeros((4, 3072), dtype=torch.uint8)
+    scales = torch.zeros((4 * 384,), dtype=torch.uint8)
+    ids = torch.zeros((4, 4), dtype=torch.int32)
+    weights = torch.zeros((4, 4), dtype=torch.bfloat16)
+    disp_mod.moe_dispatch(codes, scales, ids, weights, [4, 4, 4, 4], comm)
+    assert seen_dispatch_pdl == [expected_pdl]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("env_val,expected_pdl", [("0", False), ("1", True)])
+def test_sparse_mla_builder_and_tp_tep_propagate_load_time_pdl(
+    monkeypatch, env_val: str, expected_pdl: bool
+) -> None:
+    """``cute_dsl_ds_mla_sparse_decode.build`` honors ``TRTLLM_ENABLE_PDL`` when ``use_pdl`` is
+    omitted as well as explicit ``use_pdl``, and SM103 TP/TEP forward ``self._use_pdl``."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tep import (  # noqa: E501
+        modeling as tep_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+        cute_dsl_ds_mla_sparse_decode as mla_mod,
+    )
+
+    recorded: list[tuple[str, bool]] = []
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=148),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    monkeypatch.setattr(mla_mod, "_WorkspacePool", lambda *a, **kw: object())
+
+    def _rec(name: str):
+        def _fn(*_a, **kw):
+            recorded.append((name, kw["use_pdl"]))
+            return (lambda *_x: None, lambda *_x: None) if name == "global_direct" else object()
+
+        return _fn
+
+    for attr, label in (
+        ("compile_variant", "cluster"),
+        ("compile_direct_variant", "direct"),
+        ("_compile_global_variant", "global"),
+        ("compile_global_direct_variant", "global_direct"),
+        ("compile_coop_direct_vup_variant", "coop_direct_vup"),
+        ("compile_combine_vup_variant", "combine_vup"),
+    ):
+        monkeypatch.setattr(mla_mod._kernel, attr, _rec(label))
+
+    # 1. Omitted use_pdl (existing TP/TEP/default callers) follows TRTLLM_ENABLE_PDL.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", env_val)
+    recorded.clear()
+    mla_mod.build(0, num_heads=16)
+    assert recorded and {flag for _, flag in recorded} == {expected_pdl}
+    assert {name for name, _ in recorded} == {
+        "cluster",
+        "direct",
+        "global",
+        "global_direct",
+        "coop_direct_vup",
+        "combine_vup",
+    }
+
+    # 2. Explicit use_pdl overrides flipped environment.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0" if expected_pdl else "1")
+    recorded.clear()
+    mla_mod.build(0, num_heads=16, use_pdl=expected_pdl)
+    assert recorded and {flag for _, flag in recorded} == {expected_pdl}
+
+    # 3. SM103 TP and TEP build_kernels propagate self._use_pdl to both builders.
+    for mod, cls in (
+        (tp_mod, tp_mod.MistralLarge4TpModelingV2),
+        (tep_mod, tep_mod.MistralLarge4TepModelingV2),
+    ):
+        seen_builders: list[tuple[str, bool]] = []
+        monkeypatch.setattr(mod, "_rope_tables", lambda *a, **kw: object())
+        monkeypatch.setattr(
+            mod,
+            "build_ds_mla_decode",
+            lambda dev, *, num_heads, use_pdl=None: seen_builders.append(("mla", use_pdl)),
+        )
+        monkeypatch.setattr(
+            mod,
+            "build_ix_k_cache",
+            lambda dev, *, is_neox, cache_contiguous, use_pdl=None: seen_builders.append(
+                ("ix_k", use_pdl)
+            ),
+        )
+        core = cls.__new__(cls)
+        core.model_config = SimpleNamespace(pretrained_config=object())
+        core.w = {
+            "lerope_alpha": torch.ones(1),
+            "final_norm": torch.ones(1, dtype=torch.bfloat16),
+        }
+        core.rope_rows = 32
+        core.heads = 16
+        core._use_pdl = expected_pdl
+        core.build_kernels(0)
+        assert seen_builders == [
+            ("mla", expected_pdl),
+            ("ix_k", expected_pdl),
+            ("ix_k", expected_pdl),
         ]
 
 

@@ -13,7 +13,7 @@ Each class wraps one single-launch Triton kernel in
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -25,16 +25,22 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
 )
 from tensorrt_llm._torch.speculative.vocab_parallel import _LOCAL_BLOCK_V
 
+_MARKOV_RANK = 512
+
 __all__ = [
     "LocalArgmaxSoftcap",
     "LocalSampleSoftcap",
     "RnnMarkovAddLocalArgmax",
     "RnnMarkovReduceInput",
+    "SymmFusedMarkovStep",
+    "SymmPairExchangeReduce",
     "local_argmax_softcap",
     "local_sample_softcap",
     "rnn_markov_add_local_argmax",
     "rnn_markov_reduce_input",
     "softcap_params",
+    "symm_fused_markov_step",
+    "symm_pair_exchange_reduce",
 ]
 
 
@@ -516,22 +522,83 @@ class RnnMarkovAddLocalArgmax(OpWrapper):
             raise ValueError("rnn_markov_add_local_argmax: layout.buffer rows shorter than input")
 
 
+def _gather_rank_pairs(
+    exchange, local_pairs: torch.Tensor | Sequence[torch.Tensor]
+) -> list[torch.Tensor]:
+    """Return every rank's ``local_pairs`` tensor for global multi-rank argmax reduction.
+
+    Callers may pass an explicit sequence of per-rank tensors (useful for deterministic
+    single-process reference tests) or a single rank's tensor when a distributed process
+    group is initialized.
+    """
+    if isinstance(local_pairs, (list, tuple)):
+        if not local_pairs:
+            raise ValueError("local_pairs sequence must be non-empty")
+        return list(local_pairs)
+    world = int(getattr(exchange, "tp_size", 1)) if exchange is not None else 1
+    if world > 1:
+        import torch.distributed as dist
+
+        if dist.is_initialized() and dist.get_world_size() >= world:
+            local_c = local_pairs.contiguous()
+            gathered = [torch.empty_like(local_c) for _ in range(world)]
+            dist.all_gather(gathered, local_c)
+            return gathered
+    return [local_pairs]
+
+
+def _reduce_global_argmax_pairs(
+    pairs_per_rank: Sequence[torch.Tensor], splits: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce ``[val, float(token_id)]`` pairs across all ranks matching ``_argmax_combine``.
+
+    Token IDs are stored as numeric FP32 values (decoded via ``to(torch.int32)``, never
+    bit-reinterpreted via ``view(torch.int32)``). NaN beats any finite value and equal
+    values (or multiple NaNs) resolve to the lowest token index.
+    """
+    stacked = torch.cat(
+        [t[:, : 2 * splits].reshape(t.shape[0], splits, 2) for t in pairs_per_rank],
+        dim=1,
+    )
+    vals = stacked[:, :, 0]
+    idxs = stacked[:, :, 1].to(torch.int32).to(torch.int64)
+    is_nan = torch.isnan(vals)
+    has_nan = is_nan.any(dim=1, keepdim=True)
+    finite_max = (
+        torch.where(is_nan, torch.full_like(vals, float("-inf")), vals)
+        .max(dim=1, keepdim=True)
+        .values
+    )
+    winners = torch.where(has_nan, is_nan, vals == finite_max)
+    best_idx = torch.where(winners, idxs, torch.iinfo(torch.int64).max).min(dim=1).values
+    best_val = torch.where(
+        has_nan.squeeze(1),
+        torch.full((vals.shape[0],), float("nan"), dtype=vals.dtype, device=vals.device),
+        finite_max.squeeze(1),
+    )
+    return best_val, best_idx
+
+
 class SymmPairExchangeReduce(OpWrapper):
     """Stateless OpWrapper for MNNVL symmetric-memory argmax pair exchange over a workspace handle."""
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="TP4/TP8 MNNVL multicast exchange returning reduced pair (mode=0)",
-            spec=dict(rows=4, splits=8, mode=0),
+            why="TP4 MNNVL multicast exchange returning reduced pair (mode=0)",
+            spec=dict(world=4, rows=4, splits=8, mode=0),
         ),
         Cell(
-            why="TP4/TP8 MNNVL multicast exchange returning int64 argmax token ids (mode=1)",
-            spec=dict(rows=4, splits=8, mode=1),
+            why="TP4 MNNVL multicast exchange returning int64 argmax token ids (mode=1)",
+            spec=dict(world=4, rows=4, splits=8, mode=1),
         ),
         Cell(
-            why="TP4/TP8 MNNVL multicast exchange storing int32 argmax into column (mode=2)",
-            spec=dict(rows=4, splits=8, mode=2),
+            why="TP4 MNNVL multicast exchange storing int32 argmax into column (mode=2)",
+            spec=dict(world=4, rows=4, splits=8, mode=2),
+        ),
+        Cell(
+            why="TP8 MNNVL multicast exchange returning int64 argmax token ids (mode=1)",
+            spec=dict(world=8, rows=4, splits=8, mode=1),
         ),
     )
 
@@ -565,7 +632,7 @@ class SymmPairExchangeReduce(OpWrapper):
     def reference(
         self,
         exchange,
-        local_pairs: torch.Tensor,
+        local_pairs: torch.Tensor | Sequence[torch.Tensor],
         splits: int,
         out_pairs: torch.Tensor,
         out_tok: torch.Tensor,
@@ -573,22 +640,15 @@ class SymmPairExchangeReduce(OpWrapper):
         col: int,
         mode: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del exchange
-        rows = local_pairs.shape[0]
-        p = local_pairs[:, : 2 * splits].reshape(rows, splits, 2)
-        vals = p[:, :, 0]
-        idxs = p[:, :, 1].view(torch.int32).to(torch.int64)
-        max_vals = vals.max(dim=1, keepdim=True).values
-        masked_idxs = torch.where(vals == max_vals, idxs, torch.iinfo(torch.int64).max)
-        best_idx = masked_idxs.min(dim=1).values
-        best_val = max_vals.squeeze(1)
+        pairs_per_rank = _gather_rank_pairs(exchange, local_pairs)
+        rows = pairs_per_rank[0].shape[0]
+        best_val, best_idx = _reduce_global_argmax_pairs(pairs_per_rank, splits)
         pairs_out = out_pairs.clone()
         tok_out = out_tok.clone()
         tok_i32_out = tokens_i32.clone()
-        if mode == 0:
-            pairs_out[:, 0] = best_val
-            pairs_out[:, 1] = best_idx.to(torch.int32).view(torch.float32)
-        elif mode == 1:
+        pairs_out[:rows, 0] = best_val
+        pairs_out[:rows, 1] = best_idx.to(torch.int32).to(torch.float32)
+        if mode == 1:
             tok_out[:rows] = best_idx
         elif mode == 2:
             tok_i32_out[:rows, col] = best_idx.to(torch.int32)
@@ -605,17 +665,35 @@ class SymmPairExchangeReduce(OpWrapper):
         col: int,
         mode: int,
     ) -> None:
-        del exchange, out_pairs, out_tok, tokens_i32
+        del exchange
         if local_pairs.dim() != 2 or local_pairs.dtype != torch.float32:
             raise ValueError("symm_pair_exchange_reduce: local_pairs must be 2-D fp32")
+        rows = local_pairs.shape[0]
         if splits <= 0 or local_pairs.shape[1] < 2 * splits:
             raise ValueError(
                 f"symm_pair_exchange_reduce: invalid splits={splits} for shape {tuple(local_pairs.shape)}"
             )
+        if out_pairs.dim() != 2 or out_pairs.shape[0] < rows or out_pairs.shape[1] < 2:
+            raise ValueError(
+                f"symm_pair_exchange_reduce: out_pairs must be >=({rows}, 2), got {tuple(out_pairs.shape)}"
+            )
         if mode not in (0, 1, 2):
             raise ValueError(f"symm_pair_exchange_reduce: mode must be 0, 1, or 2, got {mode}")
+        if mode == 1 and (out_tok.dtype != torch.int64 or out_tok.shape[0] < rows):
+            raise ValueError(
+                f"symm_pair_exchange_reduce: mode=1 requires int64 out_tok of length >={rows}"
+            )
         if col < 0:
             raise ValueError(f"symm_pair_exchange_reduce: col must be non-negative, got {col}")
+        if mode == 2 and (
+            tokens_i32.dtype != torch.int32
+            or tokens_i32.dim() != 2
+            or tokens_i32.shape[0] < rows
+            or col >= tokens_i32.shape[1]
+        ):
+            raise ValueError(
+                f"symm_pair_exchange_reduce: mode=2 requires 2-D int32 tokens_i32 with col={col} in bounds"
+            )
 
 
 class SymmFusedMarkovStep(OpWrapper):
@@ -624,12 +702,16 @@ class SymmFusedMarkovStep(OpWrapper):
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="DSpark Markov step 0 (anchor token, no exchange)",
-            spec=dict(rows=4, rank=16, do_exchange=False),
+            why="DSpark Markov step 0 (anchor token, no exchange, width 512)",
+            spec=dict(world=4, rows=4, splits=8, rank=_MARKOV_RANK, do_exchange=False),
         ),
         Cell(
-            why="DSpark Markov step N (MNNVL multicast exchange + GEMV + gate)",
-            spec=dict(rows=4, rank=16, do_exchange=True),
+            why="DSpark Markov step N (TP4 MNNVL multicast exchange + GEMV + gate, width 512)",
+            spec=dict(world=4, rows=4, splits=8, rank=_MARKOV_RANK, do_exchange=True),
+        ),
+        Cell(
+            why="DSpark Markov step N (TP8 MNNVL multicast exchange + GEMV + gate, width 512)",
+            spec=dict(world=8, rows=4, splits=8, rank=_MARKOV_RANK, do_exchange=True),
         ),
     )
 
@@ -681,7 +763,7 @@ class SymmFusedMarkovStep(OpWrapper):
         exchange,
         *,
         do_exchange: bool,
-        local_pairs: torch.Tensor,
+        local_pairs: torch.Tensor | Sequence[torch.Tensor],
         splits: int,
         anchor_tok: torch.Tensor,
         tokens_out: torch.Tensor,
@@ -693,29 +775,29 @@ class SymmFusedMarkovStep(OpWrapper):
         joint_bias: torch.Tensor,
         state_out: torch.Tensor,
         emitted_out: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        del exchange, tokens_out, write_col, state_out, emitted_out
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del state_out, emitted_out
+        tok_out = tokens_out.clone()
         if do_exchange:
-            rows = local_pairs.shape[0]
-            p = local_pairs[:, : 2 * splits].reshape(rows, splits, 2)
-            vals = p[:, :, 0]
-            idxs = p[:, :, 1].view(torch.int32).to(torch.int64)
-            max_vals = vals.max(dim=1, keepdim=True).values
-            tok = (
-                torch.where(vals == max_vals, idxs, torch.iinfo(torch.int64).max).min(dim=1).values
-            )
+            pairs_per_rank = _gather_rank_pairs(exchange, local_pairs)
+            rows = pairs_per_rank[0].shape[0]
+            _, tok = _reduce_global_argmax_pairs(pairs_per_rank, splits)
+            tok_out[:rows, write_col] = tok.to(torch.int32)
         else:
             tok = anchor_tok.to(torch.int64)
-        emb = emb_w[tok.clamp(0, emb_w.shape[0] - 1)].float()
+        vocab = emb_w.shape[0]
+        valid = (tok >= 0) & (tok < vocab)
+        emb = emb_w[tok.clamp(0, vocab - 1)].float()
+        emb = torch.where(valid.unsqueeze(-1), emb, torch.zeros_like(emb))
         st = torch.zeros_like(emb) if not do_exchange else state_in.float()
         se = torch.cat((st, emb), dim=-1)
         pre = se @ w_se.float().t() + h_proj.float() + joint_bias.float()
         rank = emb.shape[-1]
         z_g = torch.sigmoid(pre[:, :rank])
         cand = torch.tanh(pre[:, rank : 2 * rank])
-        next_state = (1.0 - z_g) * st + z_g * cand
-        emitted = pre[:, 2 * rank :]
-        return next_state.to(state_in.dtype), emitted.to(h_proj.dtype)
+        next_state = z_g * st + (1.0 - z_g) * cand
+        emitted = torch.tanh(pre[:, 2 * rank :])
+        return next_state.to(state_in.dtype), emitted.to(h_proj.dtype), tok_out
 
     def is_valid(
         self,
@@ -735,16 +817,55 @@ class SymmFusedMarkovStep(OpWrapper):
         state_out: torch.Tensor,
         emitted_out: torch.Tensor,
     ) -> None:
-        del local_pairs, anchor_tok, tokens_out, write_col, w_se, h_proj, joint_bias, emitted_out
+        del anchor_tok
         fn = exchange.compiled_fused_stepn if do_exchange else exchange.compiled_fused_step0
         if fn is None:
             raise ValueError("symm_fused_markov_step: exchange fused kernel is not compiled")
-        if splits <= 0:
-            raise ValueError(f"symm_fused_markov_step: splits must be positive, got {splits}")
-        if not emb_w.is_contiguous():
-            raise ValueError("symm_fused_markov_step: emb_w must be contiguous")
-        if state_in.shape != state_out.shape:
-            raise ValueError("symm_fused_markov_step: state_in and state_out shapes must match")
+        if not emb_w.is_contiguous() or emb_w.dim() != 2 or emb_w.shape[1] != _MARKOV_RANK:
+            raise ValueError(
+                f"symm_fused_markov_step: emb_w must be contiguous (vocab, {_MARKOV_RANK}), "
+                f"got {tuple(emb_w.shape)}"
+            )
+        rows = state_in.shape[0]
+        if state_in.shape != (rows, _MARKOV_RANK) or state_out.shape != (rows, _MARKOV_RANK):
+            raise ValueError(
+                f"symm_fused_markov_step: state_in/state_out must be ({rows}, {_MARKOV_RANK})"
+            )
+        if emitted_out.shape != (rows, _MARKOV_RANK):
+            raise ValueError(
+                f"symm_fused_markov_step: emitted_out must be ({rows}, {_MARKOV_RANK})"
+            )
+        if w_se.shape != (3 * _MARKOV_RANK, 2 * _MARKOV_RANK):
+            raise ValueError(
+                f"symm_fused_markov_step: w_se must be ({3 * _MARKOV_RANK}, {2 * _MARKOV_RANK}), "
+                f"got {tuple(w_se.shape)}"
+            )
+        if h_proj.shape != (rows, 3 * _MARKOV_RANK) or joint_bias.shape != (3 * _MARKOV_RANK,):
+            raise ValueError(
+                f"symm_fused_markov_step: h_proj/joint_bias must match width {3 * _MARKOV_RANK}"
+            )
+        if do_exchange:
+            if (
+                local_pairs.dim() != 2
+                or local_pairs.dtype != torch.float32
+                or local_pairs.shape[0] < rows
+            ):
+                raise ValueError(
+                    "symm_fused_markov_step: local_pairs must be 2-D fp32 with >= rows"
+                )
+            if splits <= 0 or local_pairs.shape[1] < 2 * splits:
+                raise ValueError(
+                    f"symm_fused_markov_step: invalid splits={splits} for {tuple(local_pairs.shape)}"
+                )
+            if (
+                tokens_out.dtype != torch.int32
+                or tokens_out.dim() != 2
+                or tokens_out.shape[0] < rows
+                or not (0 <= write_col < tokens_out.shape[1])
+            ):
+                raise ValueError(
+                    f"symm_fused_markov_step: tokens_out must be 2-D int32 with write_col={write_col} in bounds"
+                )
 
 
 local_argmax_softcap = LocalArgmaxSoftcap()

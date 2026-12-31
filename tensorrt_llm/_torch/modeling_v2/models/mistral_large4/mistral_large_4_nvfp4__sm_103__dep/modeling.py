@@ -702,6 +702,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 _A2A_WORLDS,
                 self.dp_pg,
                 lamport_max_rows=lamport_rows,
+                use_pdl=self._use_pdl,
             )
         if self._use_sm103_ultra_moe and self._sm103_moe is None:
             t0 = time.monotonic()
@@ -732,7 +733,9 @@ class MistralLarge4DepModelingV2(DecoderModel):
         )
         if self._ix_k is None:
             self._ix_k = {
-                contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
+                contiguous: build_ix_k_cache(
+                    dev, is_neox=False, cache_contiguous=contiguous, use_pdl=self._use_pdl
+                )
                 for contiguous in (False, True)
             }
         if (
@@ -830,7 +833,9 @@ class MistralLarge4DepModelingV2(DecoderModel):
         )
         if self._ix_k is None:
             self._ix_k = {
-                contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
+                contiguous: build_ix_k_cache(
+                    dev, is_neox=False, cache_contiguous=contiguous, use_pdl=self._use_pdl
+                )
                 for contiguous in (False, True)
             }
         if (
@@ -976,7 +981,7 @@ def _dspark_block(
     # buffer eliminates the upfront `.clone()` launch on CUDA while the CPU path above
     # retains `.clone()` for host unit tests (`test_native_dspark.py`).
     residual = noise_embedding.reshape(rows, hidden)
-    x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
+    x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps, use_pdl=core._use_pdl)
     flat_positions = query_positions.reshape(rows)
     block_kv = torch.empty(
         batch, block, core.lat_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
@@ -1029,10 +1034,14 @@ def _dspark_block(
             values.transpose(0, 1),
         )
         partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
-        o, residual = flashinfer_fused_add_rmsnorm(partial, residual, layer.ffn_norm, core.eps)
+        o, residual = flashinfer_fused_add_rmsnorm(
+            partial, residual, layer.ffn_norm, core.eps, use_pdl=core._use_pdl
+        )
         activated = flashinfer_silu_and_mul(cublas_mm(o, layer.w13, None, None))
         mlp = cublas_mm(activated, layer.down, None, None)
-        x, residual = flashinfer_fused_add_rmsnorm(mlp, residual, layer.next_norm, core.eps)
+        x, residual = flashinfer_fused_add_rmsnorm(
+            mlp, residual, layer.next_norm, core.eps, use_pdl=core._use_pdl
+        )
     return x
 
 
@@ -1176,9 +1185,11 @@ class PrefillTarget:
         kv = cublas_mm(x, L.wkv_a)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
-            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
+            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv, use_pdl=core._use_pdl)
             return kv
-        flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
+        flashinfer_rmsnorm(
+            kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora], use_pdl=core._use_pdl
+        )
         return nope_lat
 
     def _indexer(self, step, x, pos, L, topk_buf, tc: int, skip_ctx: bool, skip_gen: bool):
@@ -1742,7 +1753,7 @@ class PrefillTarget:
         )
         ctx = self._ctx_workspace(step, tc, dev) if tc else None
 
-        x = flashinfer_rmsnorm(h, self._norm0, core.eps)
+        x = flashinfer_rmsnorm(h, self._norm0, core.eps, use_pdl=core._use_pdl)
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         residual = h if inputs_embeds is None else h.clone()
         shared_buf = (
@@ -1788,7 +1799,7 @@ class PrefillTarget:
                     del x_fp8_c, x_fp8_s
                 else:
                     x, residual = flashinfer_fused_add_rmsnorm(
-                        dense_out, residual, L.next_norm, core.eps
+                        dense_out, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
                     )
                 del dense_out
             else:
@@ -1932,9 +1943,11 @@ class DecodeTarget:
         kv = cublas_mm(x, L.wkv_a)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
-            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
+            flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv, use_pdl=core._use_pdl)
             return kv
-        flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
+        flashinfer_rmsnorm(
+            kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora], use_pdl=core._use_pdl
+        )
         return nope_lat
 
     def _append_latent(self, step, x, pos, req_idx, L, nope_lat, sparse) -> None:
@@ -2393,7 +2406,7 @@ class DecodeTarget:
             s_q=s_q,
         )
 
-        x = flashinfer_rmsnorm(h, self._norm0, core.eps)
+        x = flashinfer_rmsnorm(h, self._norm0, core.eps, use_pdl=core._use_pdl)
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         residual = h if inputs_embeds is None else h.clone()
         spec_metadata = kwargs.get("spec_metadata")
@@ -2433,7 +2446,7 @@ class DecodeTarget:
                         del o_fp8, o_fp8_s
                     else:
                         o, residual = flashinfer_fused_add_rmsnorm(
-                            wo_out, residual, L.ffn_norm, core.eps
+                            wo_out, residual, L.ffn_norm, core.eps, use_pdl=core._use_pdl
                         )
                         del wo_out
                         dense_out = self._dense(o, L)
@@ -2450,7 +2463,7 @@ class DecodeTarget:
                         del x_fp8_c, x_fp8_s
                     else:
                         x, residual = flashinfer_fused_add_rmsnorm(
-                            dense_out, residual, L.next_norm, core.eps
+                            dense_out, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
                         )
                     del dense_out
                 else:
@@ -2475,7 +2488,7 @@ class DecodeTarget:
                         del o_pack
                     else:
                         o, residual = flashinfer_fused_add_rmsnorm(
-                            wo_out, residual, L.ffn_norm, core.eps
+                            wo_out, residual, L.ffn_norm, core.eps, use_pdl=core._use_pdl
                         )
                         del wo_out
                         res_moe = self._moe(o, L, residual, counts, emit_fp8=emit_next_fp8)

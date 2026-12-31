@@ -53,7 +53,7 @@ def moe_combine_epilogue(
             return out, fp8_codes, fp8_scale
         return out
     routed.add_(shared)
-    out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps)
+    out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps, use_pdl=use_pdl)
     if emit_fp8:
         fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(out)
         return out, fp8_codes, fp8_scale
