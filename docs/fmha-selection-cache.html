@@ -1,0 +1,172 @@
+<!doctype html>
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FMHA selection cache | TensorRT-LLM</title>
+<style>
+:root { --ink: #112d35; --text: #28464d; --line: #c4d5d4; --teal: #00695f; --paper: #f7f9f7 }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--paper); color: var(--text); font: 17px/1.6 system-ui, sans-serif }
+main { max-width: 960px; margin: auto; padding: 42px 5% 70px }
+header { padding: 0 0 32px; border-top: 5px solid var(--teal) }
+small, h3, .tag { font: bold 13px/1.5 ui-monospace, monospace; text-transform: uppercase; letter-spacing: .09em; color: var(--teal) }
+small { display: block; margin: 20px 0 36px }
+h1, h2 { color: var(--ink); line-height: 1.12; letter-spacing: -.035em; margin: .35em 0 }
+h1 { font-size: clamp(36px, 6vw, 66px) }
+h2 { font-size: clamp(24px, 4vw, 33px) }
+h3 { margin: 0 0 8px }
+p { margin: .6em 0; max-width: 72ch }
+header p { font-size: 1.16em; max-width: 61ch }
+section { padding: 30px 0; border-top: 1px solid var(--line) }
+.flow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 28px }
+.flow div { font-size: .92em; border-left: 3px solid var(--line); padding-left: 14px }
+code, pre { font: .9em/1.55 ui-monospace, Consolas, monospace }
+code { color: var(--teal); overflow-wrap: anywhere }
+pre { background: var(--ink); color: #e1fbf4; padding: 20px; border-radius: 8px; overflow: auto }
+.demo { background: white; border: 1px solid var(--line); border-radius: 12px; padding: clamp(12px, 3vw, 26px); margin: 22px 0 }
+.row { display: grid; grid-template-columns: 6em repeat(7, minmax(0, 1fr)); gap: 4px; margin-bottom: 6px; align-items: center; font-size: .9em }
+.row b { font-size: .9em }
+.row span { text-align: center; border-radius: 4px; background: #e5efed; padding: 9px 0 }
+.row span.on { background: #b8e5d5; color: #124f48 }
+.row.merged span { color: white; background: var(--teal); font-weight: bold }
+.row span.current { outline: 3px solid #d27222; outline-offset: -3px }
+.controls { display: flex; gap: 12px; margin: 20px 0 8px; align-items: center }
+input { accent-color: var(--teal); flex: 1; min-width: 0 }
+output { display: block; font-weight: 600; color: var(--ink) }
+table { border-collapse: collapse; width: 100%; font-size: .93em }
+th, td { text-align: left; vertical-align: top; padding: 12px 10px 12px 0; border-bottom: 1px solid var(--line) }
+th { color: var(--ink) }
+td:first-child { width: 29%; font-weight: 600 }
+li { margin: 7px 0 }
+@media (max-width: 640px) {
+  main { padding: 20px 5% }
+  .flow { grid-template-columns: 1fr }
+  .row { font-size: 13px; gap: 2px }
+  body { font-size: 16px }
+  pre { font-size: 12px }
+}
+@media print {
+  main { padding: 0; max-width: none }
+  body { font-size: 11pt; background: white }
+  .controls, output { display: none }
+  .demo, pre, tr { break-inside: avoid }
+  * { print-color-adjust: exact }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <small>TensorRT-LLM &nbsp; / &nbsp; PyTorch attention &nbsp; / &nbsp; Design</small>
+  <h1>FMHA selection cache</h1>
+  <p>Each attention library declares which request values can change its selection.
+  The manager combines those declarations into one key per layer.</p>
+  <div class="flow">
+    <div><h3>01 &nbsp; Declare</h3>Each available library supplies field functions and optional integer grids.</div>
+    <div><h3>02 &nbsp; Merge</h3>On the first cached lookup, the manager combines the grids for each shared function.</div>
+    <div><h3>03 &nbsp; Look up</h3>Each request evaluates the merged fields once. A hit reuses the selected library or phase pair.</div>
+  </div>
+</header>
+<section>
+  <div class="tag">Selection invariant</div>
+  <h2>One key must give one choice</h2>
+  <p>Two requests with the same key must select the same implementation for each phase.
+  A higher priority library can start accepting a request that a fallback served earlier.
+  The key must cover both libraries, even when the fallback wins.</p>
+  <p>The manager always records the input phase and the presence of context and generation rows.
+  This separates compacted MLA calls that share scheduler counts.
+  The shared key also covers mask, layout, cache updates, output types, sparse modes and the deferred prologue.</p>
+</section>
+<section>
+  <div class="tag">Worked example</div>
+  <h2>Two thresholds split one bucket</h2>
+  <p>The default grid groups generation batch sizes 57 through 63.
+  Library A takes batches of at least 62. Library B takes batches of at least 59.
+  The manager tries A first, then B, then the fallback.</p>
+  <div class="demo">
+    <div class="row"><b>Batch</b><span>57</span><span>58</span><span>59</span><span>60</span><span>61</span><span>62</span><span>63</span></div>
+    <div class="row"><b>A ≥ 62</b><span style="grid-column:span 5">Decline</span><span class="on" style="grid-column:span 2">Take</span></div>
+    <div class="row"><b>B ≥ 59</b><span style="grid-column:span 2">Decline</span><span class="on" style="grid-column:span 5">Take</span></div>
+    <div class="row merged"><b>Winner</b><span style="grid-column:span 2">Fallback</span><span style="grid-column:span 3">B</span><span style="grid-column:span 2">A</span></div>
+    <div class="controls"><label for="batch">Generation batch size</label>
+      <input id="batch" type="range" min="57" max="63" step="1" value="59">
+    </div>
+    <output for="batch" id="choice"></output>
+  </div>
+  <p>Each grid value starts a bucket. The sorted union preserves every boundary.
+  <code>bisect_right(grid, value)</code> includes equality in the upper bucket.
+  An exact field takes precedence over all grids for that field.</p>
+  <pre>FmhaCacheKeySpec(generation_batch_size, (62,))    # A
+FmhaCacheKeySpec(generation_batch_size, (59,))    # B
+FmhaCacheKeySpec(generation_batch_size, (59, 62)) # Combined thresholds</pre>
+  <p>Use <code>singleton_grid(8)</code> for equality with 8. The boundaries 8 and 9 isolate that value.</p>
+</section>
+<section>
+  <div class="tag">Library contracts</div>
+  <h2>Only active libraries contribute fields</h2>
+  <table>
+    <thead><tr><th>Library</th><th>Selection requirements</th></tr></thead>
+    <tbody>
+      <tr><td>Default and native libraries</td><td>Use the warmup grids for context batch size, generation batch size and generation query length.
+      The largest candidate shares a bucket with larger values.</td></tr>
+      <tr><td>FlashAttention-4 generation</td><td>Check row uniformity only when the call includes generation.
+      Rows of lengths 3 and 3 must stay separate from rows of lengths 1 and 5.
+      They have the same mean query length.</td></tr>
+      <tr><td>CuTe DSL MLA</td><td>Read the FP8 batch thresholds and query lengths for this head count.
+      Keep single-token calls separate. Split again at the 32-bit workspace index limit for the padded shape.</td></tr>
+      <tr><td>GQA decode</td><td>Selection and KV append planning both use the original GQA cell bounds.
+      A finer grid from another library only changes cache reuse.</td></tr>
+      <tr><td>Step planners</td><td>The default spec includes the exact result of <code>selection_cache_key(metadata)</code>.
+      A shared-prefix plan can change while all shapes stay the same.</td></tr>
+    </tbody>
+  </table>
+  <h2>FA4 on a mixed batch</h2>
+  <p>FA4 reads <code>TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV</code> when the library instance starts.
+  The default threshold is 2,048 tokens. A zero threshold removes the KV field.
+  Rebuild the manager to apply a new setting.</p>
+  <pre>mean = int(metadata.host_total_kv_lens[1]) // metadata.num_generations</pre>
+  <p>Only a call with both phases reads the host total. A missing total gives zero.
+  With two generation rows, 4,095 tokens fall below the default threshold and 4,096 reach it.
+  Below the threshold, another provider gets priority. FA4 can still serve generation if no alternative can.</p>
+</section>
+<section>
+  <div class="tag">Implementation guide</div>
+  <h2>Adding a field</h2>
+  <ol>
+    <li>Reuse a field function from <code>fmha/cache_key.py</code> when its meaning matches.</li>
+    <li>For a new field, return a hashable host value from <code>(q, metadata, args)</code>. Avoid device reads and tensor references.</li>
+    <li>Override <code>Fmha.cache_key_spec()</code>. Extend the inherited tuple to keep its shape, plan and phase checks.</li>
+    <li>Declare every selection boundary. Omit the grid for an exact value.</li>
+    <li>Finish list edits before the first cached lookup. After that, assign a replacement list to reset the function and cache.</li>
+  </ol>
+  <p>Use <code>TRTLLM_FMHA_CACHE_SANITY_CHECK=1</code> to compare hits with uncached selection.
+  The manager reports differences in the request inputs. Autotuning bypasses the serving cache.</p>
+  <p>The CPU tests in <code>test_fmha_manager.py</code> exercise threshold crossings, same-bucket reuse, plan changes, ragged rows and mixed dispatch.</p>
+</section>
+</main>
+<script>
+const control = document.getElementById("batch");
+const labels = ["Fallback", "B", "A"];
+const intervals = ["57–58", "59–61", "62–63"];
+function showSelection() {
+  const batch = control.valueAsNumber;
+  const choice = [59, 62].filter(edge => batch >= edge).length;
+  document.querySelectorAll(".row:first-child span").forEach((cell, index) => {
+    cell.classList.toggle("current", index === batch - 57);
+  });
+  document.querySelectorAll(".merged span").forEach((cell, index) => {
+    cell.classList.toggle("current", index === choice);
+  });
+  document.getElementById("choice").value =
+    "Batch " + batch + " → " + labels[choice] + " · same selection for " + intervals[choice];
+}
+control.addEventListener("input", showSelection);
+showSelection();
+</script>
+</body>
+</html>
