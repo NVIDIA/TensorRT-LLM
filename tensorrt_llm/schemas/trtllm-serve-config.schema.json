@@ -1990,7 +1990,10 @@
               "kv_cache_offload_config": {
                 "properties": {
                   "gpu_cache_factor": {
-                    "const": 2.0
+                    "enum": [
+                      null,
+                      2.0
+                    ]
                   },
                   "host_history_size": {
                     "const": null
@@ -2027,7 +2030,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-beam decode on a generation-only worker. DSA and DeepSeek-V4 also support fixed-length one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -2187,7 +2190,10 @@
               "kv_cache_offload_config": {
                 "properties": {
                   "gpu_cache_factor": {
-                    "const": 2.0
+                    "enum": [
+                      null,
+                      2.0
+                    ]
                   },
                   "host_history_size": {
                     "const": null
@@ -2232,7 +2238,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-beam decode on a generation-only worker. DSA and DeepSeek-V4 also support fixed-length one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -5591,6 +5597,13 @@
               "implementation": {
                 "const": "msa"
               },
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "minimum": 1
+                  }
+                }
+              },
               "sparse_block_size": {
                 "const": 128
               },
@@ -5612,7 +5625,10 @@
               "kv_cache_offload_config": {
                 "properties": {
                   "gpu_cache_factor": {
-                    "const": 2.0
+                    "enum": [
+                      null,
+                      2.0
+                    ]
                   },
                   "host_history_size": {
                     "const": null
@@ -5643,7 +5659,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-beam decode on a generation-only worker. DSA and DeepSeek-V4 also support fixed-length one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -6024,7 +6040,7 @@
         },
         "megamoe_fuse_shared_expert": {
           "default": false,
-          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is ignored otherwise.",
+          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Fusion requires MEGAMOE_CUTEDSL on SM100 or SM103, attention DP and moe_tensor_parallel_size 1. The built-in implementation supports BF16 and 16e2m1xbf16 combine. DeepSeek-V4.1 Modeling V2 requires BF16 combine for fusion. Set modeling_v2 to \"off\" to select the built-in implementation. Fusion can increase latency at some batch sizes. See the MoE performance guide for other restrictions.",
           "status": "prototype",
           "title": "Megamoe Fuse Shared Expert",
           "type": "boolean"
@@ -9114,12 +9130,19 @@
       "description": "Memory sizing for sparse attention KV cache offload.\n\nWith offload, the KV history a sparse attention layer selects from lives in\nhost memory, and each request keeps a GPU cache of the units its selections\nname.",
       "properties": {
         "gpu_cache_factor": {
-          "default": 2.0,
-          "description": "Size of each request's GPU cache for offloaded attention history, in selections: the cache holds this many times the units one decode step selects, plus the unit being written, rounded up to whole pages. A larger cache keeps more history on the GPU between decode steps, so fewer units are fetched from host memory, at the cost of GPU memory per request.",
-          "minimum": 1.0,
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "GPU cache size per request in multiples of the units selected by all query tokens in one decode step. A factor of 1 holds their selections and the units being written, rounded up to whole pages. With MTP, startup rejects a cache that cannot hold every query's selections and in-flight writes even when the selections are disjoint. A factor below 1 can fit if page rounding supplies the remaining entries. Larger values retain more history between steps. When unset, single-query decode retains two selections and multi-query decode retains one per query token. Multi-query decode caps retention at the device resolve limit.",
           "status": "prototype",
-          "title": "Gpu Cache Factor",
-          "type": "number"
+          "title": "Gpu Cache Factor"
         },
         "host_history_size": {
           "anyOf": [
@@ -10057,7 +10080,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc10/_static/schemas/trtllm-serve-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -10415,6 +10438,200 @@
           "mm_encoder_only": {
             "not": {
               "const": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "sparse_attention_config": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "exclusiveMaximum": 1,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "gpu_cache_factor"
+                ]
+              }
+            },
+            "required": [
+              "kv_cache_offload_config"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "sparse_attention_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "speculative_config": {
+            "if": {
+              "properties": {
+                "decoding_type": {
+                  "const": "MTP"
+                }
+              },
+              "required": [
+                "decoding_type"
+              ]
+            },
+            "properties": {
+              "decoding_type": {
+                "enum": [
+                  "MTP",
+                  "AUTO"
+                ]
+              }
+            },
+            "then": {
+              "properties": {
+                "max_draft_len": {
+                  "minimum": 1
+                }
+              }
+            },
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "properties": {
+              "sparse_attention_config": {
+                "properties": {
+                  "enable_kv_cache_offload": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enable_kv_cache_offload"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "sparse_attention_config"
+            ]
+          },
+          {
+            "properties": {
+              "speculative_config": {
+                "properties": {
+                  "decoding_type": {
+                    "not": {
+                      "const": "AUTO"
+                    }
+                  }
+                },
+                "required": [
+                  "decoding_type"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "speculative_config"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "if": {
+          "properties": {
+            "sparse_attention_config": {
+              "properties": {
+                "algorithm": {
+                  "const": "minimax_m3"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            }
+          },
+          "required": [
+            "sparse_attention_config"
+          ]
+        },
+        "properties": {
+          "speculative_config": {
+            "else": {
+              "properties": {
+                "num_nextn_predict_layers": {
+                  "minimum": 1
+                }
+              }
+            },
+            "if": {
+              "required": [
+                "max_draft_len"
+              ]
+            },
+            "not": {
+              "allOf": [
+                {
+                  "properties": {
+                    "acceptance_rate_window_size": {
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "acceptance_rate_window_size"
+                  ]
+                },
+                {
+                  "properties": {
+                    "acceptance_rate_threshold": {
+                      "exclusiveMinimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "acceptance_rate_threshold"
+                  ]
+                }
+              ],
+              "type": "object"
+            },
+            "properties": {
+              "decoding_type": {
+                "const": "MTP"
+              },
+              "draft_len_schedule": {
+                "type": "null"
+              },
+              "use_dynamic_tree": {
+                "const": false
+              },
+              "use_mtp_vanilla": {
+                "const": false
+              }
+            },
+            "then": {
+              "properties": {
+                "max_draft_len": {
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "speculative_config": {
+              "type": "null"
             }
           }
         }
@@ -12273,6 +12490,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve --config",
+  "title": "TensorRT-LLM 1.4.0rc10 trtllm-serve --config",
   "type": "object"
 }

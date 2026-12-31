@@ -699,8 +699,11 @@ def test_l0_fetch_repeats_only_a_failed_transfer(tmp_path: Path, status: int) ->
 def test_l0_packaged_build_reader_downloads_through_fetch_helper(reader: str) -> None:
     body = _groovy_function_body(_l0_test_code_lines(), reader)
 
-    # A download whose destination names the packaged build; an --exists probe has none.
-    assert re.search(r"\bfetchBuildArtifact\(pipeline, [^,]+, [^,)]*tarName[^,)]*\)", body)
+    if reader in ("runLLMTestlistWithAgent", "runLLMTestlistWithSbatch"):
+        assert 'fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher")' in body
+        assert "tar -zxf '${archive}'" in body
+    else:
+        assert re.search(r"\bfetchBuildArtifact\(pipeline, [^,]+, [^,)]*tarName[^,)]*\)", body)
 
 
 def test_l0_has_no_direct_download_of_packaged_builds() -> None:
@@ -800,8 +803,8 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
         "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
     ]
     assert (
-        'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
-        in body
+        "jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode,"
+        ' mode: "600", resendOnFailover: true]]' in body
     )
 
     # Before the netrc reaches the job workspace, the attempt's job is registered for the off-pod
@@ -821,7 +824,7 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     assert 'id: "${stageName}/slurm/${fields.jobUID ?: fields.nodeName}"' in register
 
     # The job script exports what the helper and slurm_install.sh read, with no condition.
-    # llmTarfile is the URL that --exists resolved on the agent, for the older slurm_install.sh
+    # llmTarfile is the worker URL that --dispatcher resolved, for the older slurm_install.sh
     # inside a package built before the helper existed.
     exports = [line.strip() for line in body_lines if re.search(r"\bexport \w+=", line)]
     for name, value in (
@@ -875,6 +878,12 @@ def _upload_entries(code: str) -> dict[str, list[str]]:
 
 
 def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
+    lines = _l0_test_code_lines()
+    body = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
+    before_failover, replay = body.split("CloudManager.withSlurmFrontendFailover(", 1)
+    assert "def uploadedBatches = [fatBuilder: false, job: false]" in before_failover
+    assert "String testListPathLocal = null" in before_failover
+    assert "boolean hasCbtsTestList = false" in before_failover
     stage_lines = _sbatch_initialize_test_lines()
     stage = "\n".join(stage_lines)
 
@@ -883,14 +892,14 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert "sshUserCmd(" not in stage
     uploads = [i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line]
     assert len(uploads) == 2
-    assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)"
-        in (stage_lines[uploads[0]])
-    )
-    assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)"
-        in (stage_lines[uploads[1]])
-    )
+    # An interrupted upload must leave its own batch eligible for a full retry.
+    for upload, batch in zip(uploads, ("fatBuilder", "job"), strict=True):
+        flag = f"uploadedBatches.{batch}"
+        assert stage_lines[upload].strip() == (
+            f"uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, {batch}Files, {flag})"
+        )
+        assert stage_lines[upload + 1].strip() == f"{flag} = true"
+        assert replay.count(f"{flag} =") == 1
 
     def first(text: str) -> int:
         return next(i for i, line in enumerate(stage_lines) if text in line)
@@ -912,8 +921,34 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
         "if (useFatBuilder) {",
     ]
 
+    # The upload can finish before sbatch runs. Recheck the BOLT pin even on replay.
+    assert replay.index("boltedTarArtifactPath(") < replay.index("if (!uploadedBatches.job)")
+
+    # A failover must not change the local inputs to the launch script or the TOT waive check.
+    for operation in (
+        'fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher")',
+        "tar -zxf",
+        "renderTestDB(",
+        'fileExists("${testListPathLocal}.cbts")',
+        "mergeWaivesTxt(",
+        "reusePassedTestResults(",
+    ):
+        assert stage.count(operation) == 1
+        assert "if (!uploadedBatches.job) {" in _enclosing_blocks(stage_lines, first(operation))
+    assert "def expectedTestLists = [testListPathLocal]" in replay
+
     entries = _upload_entries(stage)
-    # A test list that a still-active job may be reading is replaced by a rename.
+    # Both batches can supply the builder's netrc. Check every occurrence, not just one.
+    resent = {
+        "artifactoryNetrcPathNode",
+        "fatArtifactoryNetrcPathNode",
+        '"${mxEnrootConfigDirNode}/.credentials"',
+    }
+    assert resent <= entries.keys()
+    for remote, found in entries.items():
+        assert all(("resendOnFailover: true" in e) == (remote in resent) for e in found), remote
+
+    # Publish test lists only after the full batch has unpacked.
     atomic = {
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
@@ -925,7 +960,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     # The main registry file has an early upload and a no-builder upload.
     assert all("atomic: true" in entry for remote in atomic for entry in entries[remote])
     # The final name becomes visible only after tar has unpacked the complete file.
-    helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
+    helper = _groovy_function_body(lines, "slurmUploadScripts")
     assert 'String staged = file.atomic ? "${relative}.tmp" : relative' in helper
     assert (
         "renames << \"mv -f '${workspace}/${relative}.tmp' '${workspace}/${relative}'\"" in helper

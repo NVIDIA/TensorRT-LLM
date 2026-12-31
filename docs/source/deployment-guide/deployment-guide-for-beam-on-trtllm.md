@@ -15,7 +15,10 @@ The recipe uses DFlash2 speculative decoding. It stores the target's KV in FP8 w
 unit scales by default and the drafter's KV in BF16. The server provides streaming and
 non-streaming text chat completions through the native OpenAI-compatible server.
 
-Execution is eager. The host dispatches tokens to the selected experts.
+The eager recipe provides a baseline. The `-go.yaml` recipe enables grouped GPU expert dispatch,
+decode CUDA graphs and DFlash2 overlap. At startup the executor captures eligible generation
+steps for batch sizes 1, 2, 4, 8, 16, 32 and 64. A batch can replay a padded graph if its draft
+cache is eligible. Steps that include context run eagerly.
 
 Tool calling is unsupported with `reasoning_parser: beam_harmony_text`.
 Chat Completions and Responses reject nonempty `tools` lists with HTTP 400 before
@@ -38,6 +41,11 @@ or pass an empty list for text-only requests.
   | `<DRAFTER_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-DFlash2](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211). Download its `config.json` and `model.safetensors`. |
 
   Point the recipe at the local directories for these revisions. The server reads the weights directly.
+  In the shell, set `TARGET_CHECKPOINT` to the local target directory:
+
+  ```bash
+  TARGET_CHECKPOINT="/path/to/beam-target"
+  ```
 
   For the target weights, the loader reads `hf_quant_config.json` when present,
   otherwise `quantization_config` in `config.json`. It requires ModelOpt NVFP4
@@ -46,7 +54,7 @@ or pass an empty list for text-only requests.
   refused.
 
   For the [eager BF16 KV baseline](../../../examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml) on four GB300 GPUs, run
-  `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
+  `trtllm-serve "$TARGET_CHECKPOINT" --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. The recipe sets `max_batch_size: 1` and leaves `kv_cache_config.max_tokens` unset.
 
 The FP8 target uses a scale of `1.0` for keys and values in all 52 layers by default.
@@ -62,7 +70,7 @@ Run the following commands from the repository root on each worker.
 | Speculative decoding | DFlash2 drafter (`decoding_type: DFlash`), seven proposals per step (eight verification rows), TRTLLM draft attention, strict greedy verification |
 | KV cache | One `KVCacheManagerV2` holds 52 FP8 E4M3 target layers and five BF16 draft layers. Only full blocks can be reused. |
 | Attention backend | TRTLLM |
-| Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
+| Execution | Eager or native decode CUDA graphs with overlap. Chunked prefill is enabled. |
 | Server | Native OpenAI-compatible server, one frontend, text-only |
 
 Download the DFlash2 recipe for your deployment from `examples/configs/curated/`.
@@ -70,6 +78,7 @@ Download the DFlash2 recipe for your deployment from `examples/configs/curated/`
 | Recipe | Role |
 |---|---|
 | [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server |
+| [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](../../../examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode graphs and overlap |
 
 Set `max_num_tokens` to an integer from 1 through 8192; `null` is not supported.
 Paged-context attention (cache reuse, chunked prefill, or supported speculative decoding)
@@ -123,7 +132,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 
 ### Capacity and batching
 
-The aggregated recipe uses the following limits.
+Both recipes use the following limits.
 
 | Limit | Recipe value | Basis |
 |---|---|---|
@@ -151,14 +160,17 @@ The aggregated recipe uses the following limits.
 
 ### Launch the server
 
+To enable decode CUDA graphs and overlap, use `beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`
+in place of the eager recipe in the command below.
+
 Run one `trtllm-serve` process with access to all four GPUs of the node; it starts the TP4
 workers. Copy the aggregated recipe, then replace `<DRAFTER_CHECKPOINT>` in the YAML with the drafter
 directory.
 
 ```bash
-trtllm-serve <TARGET_CHECKPOINT> \
+trtllm-serve "$TARGET_CHECKPOINT" \
   --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
-  --chat_template <TARGET_CHECKPOINT>/chat_template.jinja \
+  --chat_template "$TARGET_CHECKPOINT/chat_template.jinja" \
   --served_model_name beam-nvfp4 \
   --host 127.0.0.1 --port 8000
 ```
@@ -285,7 +297,7 @@ on a smaller set of questions.
   sizes and between fresh and reused-cache execution or speculative and ordinary decoding
   because the target's own numerics differ
   across these execution shapes. Exact token parity across these modes is not established.
-- Tool calling, CUDA graphs, overlap scheduling, attention data parallelism,
+- Tool calling, attention data parallelism,
   other GPU architectures and other parallel layouts are not qualified by these recipes.
 
 The model's implementation and generated-input regression coverage are described in the
@@ -297,6 +309,12 @@ The model's implementation and generated-input regression coverage are described
 split through `/v1/chat/completions` and scores the final answers. Stage the dataset at revision
 `cc7b047b6e5bb11b4f1af84efc572db110a51b3c` as described in
 [the evaluator README](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md).
+Set these shell variables to the staged dataset directory and your desired output directory:
+
+```bash
+DATASET_DIR="/path/to/gsm8k"
+RESULTS_DIR="/path/to/results"
+```
 
 For a running server, install `lm_eval[api]==0.4.10`, `requests` and `pyarrow` on the client.
 Endpoint mode leaves the server running.
@@ -305,7 +323,7 @@ Endpoint mode leaves the server running.
 python examples/llm-api/eval_gsm8k.py \
   --endpoint http://127.0.0.1:8000 --served-model-name beam-nvfp4 \
   --chat-template-kwargs '{"reasoning_effort":128}' \
-  --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>
+  --dataset-dir "$DATASET_DIR" --num-questions 100 --output-dir "$RESULTS_DIR"
 ```
 
 With a server that the evaluator launches, owns and stops (managed mode; the aggregated recipe
@@ -313,12 +331,12 @@ with `<DRAFTER_CHECKPOINT>` replaced). The command sets the same skip flag as th
 
 ```bash
 python examples/llm-api/eval_gsm8k.py \
-  --model <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
-  --chat-template <TARGET_CHECKPOINT>/chat_template.jinja \
+  --model "$TARGET_CHECKPOINT" --config beam-nvfp4-dflash2-fp8kv-aggregated.yaml \
+  --chat-template "$TARGET_CHECKPOINT/chat_template.jinja" \
   --server-env TRTLLM_SKIP_KV_CACHE_ESTIMATION=1 \
   --monitor-gpus 0,1,2,3 \
   --chat-template-kwargs '{"reasoning_effort":128}' \
-  --dataset-dir <DATASET> --num-questions 100 --output-dir <RESULTS>
+  --dataset-dir "$DATASET_DIR" --num-questions 100 --output-dir "$RESULTS_DIR"
 ```
 
 The evaluator records each question attempt in `results.jsonl` and summarizes the run in
@@ -331,7 +349,7 @@ Endpoint mode cannot detect changes to the server's calibration.
 
 ## First-100 GSM8K regression
 
-The QA/LR functional test runs the eager recipe on one node with four GB300 GPUs.
+The QA/LR functional test runs the graph-enabled recipe on one node with four GB300 GPUs.
 It evaluates the first 100 GSM8K questions with a 45-minute timeout.
 The test requires **at least 95 correct answers** and a mean DFlash acceptance length
 of **at least 4.75** tokens per verification step across those same replies.
@@ -344,12 +362,13 @@ replies and at least one measured verification step overall.
 
 The manual commands above report accuracy. Only the QA test checks both thresholds.
 
-The eager run used the Beam Python sources with the TensorRT LLM
+Both runs used the Beam Python sources with the TensorRT LLM
 `1.4.0rc8` native wheel on four GB300 GPUs.
 
 | DFlash2 recipe with FP8 target KV and BF16 draft KV | Correct answers | Mean acceptance length |
 |---|---:|---:|
 | Eager | 98/100 | 5.082 |
+| Decode CUDA graphs and overlap | 98/100 | 5.083 |
 
 The first-100 test runs outside L0. Full GSM8K evaluation is manual only.
 

@@ -37,7 +37,7 @@ import weakref
 from abc import ABC, abstractmethod
 from concurrent import futures
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import repeat
 from typing import Any, Callable, Iterator, Optional, cast
 
@@ -773,12 +773,28 @@ class SamplerEvent:
     side_stream_event: Optional[torch.cuda.Event] = None
     worker_futures: Optional[list[futures.Future[Any]]] = None
 
+    _synchronized: bool = field(default=False, init=False, repr=False, compare=False)
+
     def synchronize(self) -> None:
+        # The executor and sampler can both need the same step's completion.
+        if self._synchronized:
+            return
         if self.worker_futures:
             futures.wait(self.worker_futures)
-        self.cuda_event.synchronize()
+        wait_event(self.cuda_event)
         if self.side_stream_event is not None:
             wait_event(self.side_stream_event)
+        self._synchronized = True
+
+    def is_ready(self) -> bool:
+        """Return whether every handle that ``synchronize`` waits on has completed, without blocking."""
+        if self.worker_futures and not all(f.done() for f in self.worker_futures):
+            return False
+        if not self.cuda_event.query():
+            return False
+        if self.side_stream_event is not None and not self.side_stream_event.query():
+            return False
+        return True
 
 
 class _SideStreamCopier:

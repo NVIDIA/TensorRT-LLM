@@ -15,7 +15,7 @@
 """DeCo-Attention for sm_120a (RTX PRO 6000): the kernel family built on the warp-level MMAs (mma.sync).
 
     workspace_size(b, s, sk, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the workspace of a call
-    prepare(q, k, v, workspace, pv, lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
+    prepare(q, k, v, workspace, pv, lens, comp, perm, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
     attention(buffers, o, sk, pv, rank, ...)              # the buffers -> BF16 o [B, SQ, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -132,6 +132,7 @@ def prepare(
     pv: str,
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
     """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v."""
@@ -143,7 +144,7 @@ def prepare(
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, lens, comp)
+    kernel.prepare(q, k, v, buffers, lens, comp, perm)
     return buffers
 
 

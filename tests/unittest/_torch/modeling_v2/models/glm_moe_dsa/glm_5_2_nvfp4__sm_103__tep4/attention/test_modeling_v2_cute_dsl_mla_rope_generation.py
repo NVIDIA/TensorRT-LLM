@@ -27,7 +27,9 @@ from tensorrt_llm._torch.metadata import KVCacheParams  # noqa: E402
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.ops.attention import (  # noqa: E402, E501
     cute_dsl_mla_rope_generation as entry,
 )
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (  # noqa: E402
+    KVCacheManagerV2,
+)
 from tensorrt_llm.bindings import DataType  # noqa: E402
 from tensorrt_llm.bindings.internal.batch_manager import CacheType  # noqa: E402
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig  # noqa: E402
@@ -84,7 +86,7 @@ class _MlaEnv:
     def __init__(self, max_batch_size: int, num_layers: int) -> None:
         self.max_batch_size = max_batch_size
         self.num_layers = num_layers
-        self.kv_cache_manager = KVCacheManager(
+        self.kv_cache_manager = KVCacheManagerV2(
             KvCacheConfig(max_tokens=65536, enable_block_reuse=False),
             CacheType.SELFKONLY,  # MLA latent cache: kv_factor=1, one kv head
             num_layers=num_layers,
@@ -104,6 +106,10 @@ class _MlaEnv:
         _, self.rotary_cos_sin = rope.create_rope_const_params()
 
     def prepare_metadata(self, request_ids, seq_lens, cached_lens) -> TrtllmAttentionMetadata:
+        self.kv_cache_manager.add_dummy_requests(request_ids, token_nums=cached_lens)
+        for rid, length in zip(request_ids, seq_lens, strict=True):
+            cache = self.kv_cache_manager.kv_cache_map[rid]
+            assert cache.resize(cache.capacity + length)
         md = TrtllmAttentionMetadata(
             max_num_requests=self.max_batch_size,
             max_num_tokens=8192,
@@ -120,15 +126,21 @@ class _MlaEnv:
     def layer(self, layer_idx: int) -> torch.Tensor:
         pool = self.kv_cache_manager.get_buffers(layer_idx)
         assert pool is not None and pool.dtype == torch.float8_e4m3fn
-        return pool
+        # The MLA pool interleaves one page per layer in each slot.
+        # Select only this layer so a write cannot appear in another layer's snapshot.
+        stride = self.kv_cache_manager.get_layer_page_index_scale(layer_idx)
+        return pool[::stride]
 
     def cache_rows(self, layer_idx: int, request_ids: List[int], positions: List[int]):
         """`([T, 576] rows, {(page, offset)} slots)` the tokens' positions address."""
         tpb = entry.TOKENS_PER_BLOCK
         pool = self.layer(layer_idx)
         out, slots = [], set()
-        for rid, pos in zip(request_ids, positions):
-            page = self.kv_cache_manager.get_batch_cache_indices([rid])[0][pos // tpb]
+        page_tables = self.kv_cache_manager.get_batch_cache_indices(
+            request_ids, layer_idx=layer_idx, raw_indices=True
+        )
+        for pages, pos in zip(page_tables, positions, strict=True):
+            page = pages[pos // tpb]
             out.append(pool[page, 0, pos % tpb, 0])
             slots.add((page, pos % tpb))
         return torch.stack(out), slots
@@ -181,10 +193,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     env = _MlaEnv(max_batch_size=max(4, n), num_layers=spec["num_layers"])
     try:
         ids = list(range(n))
-        env.kv_cache_manager.add_dummy_requests(ids, token_nums=cached)
-        for rid in ids:
-            for _ in range(p):
-                env.kv_cache_manager.impl.add_token(rid)
         md = env.prepare_metadata(ids, [p] * n, cached)
         rows = n * p
 
@@ -292,10 +300,6 @@ def test_graph_replay_is_bitwise_eager(p) -> None:
     env = _MlaEnv(max_batch_size=n, num_layers=1)
     try:
         ids = list(range(n))
-        env.kv_cache_manager.add_dummy_requests(ids, token_nums=cached)
-        for rid in ids:
-            for _ in range(p):
-                env.kv_cache_manager.impl.add_token(rid)
         md = env.prepare_metadata(ids, [p] * n, cached)
         rows = n * p
         g = torch.Generator(device="cuda").manual_seed(100 + p)

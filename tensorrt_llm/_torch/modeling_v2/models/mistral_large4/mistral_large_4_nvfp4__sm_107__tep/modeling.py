@@ -193,7 +193,7 @@ from ..common import (
 )
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel
-from ..runtime_hooks import build_tep_runtime_hooks
+from ..runtime_hooks import build_sm107_copy_plan, build_tep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 
@@ -1433,6 +1433,7 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tep(
         self.runtime_hooks = build_tep_runtime_hooks(
             model_config.mapping, use_cuda_graph=model_config.use_cuda_graph
         )
+        self.copy_plan = build_sm107_copy_plan(use_cuda_graph=model_config.use_cuda_graph)
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)
         self._image_token_ids = (

@@ -1827,6 +1827,22 @@ class TestKVCacheAwareADPRouterRouting:
         assert result_gated[0] == []
         assert result_gated[1] == [req]
 
+    def test_cached_prefix_must_offset_extra_work(self) -> None:
+        requests = [_make_request_item(i, num_tokens=8192) for i in range(2)]
+        router = self._make_router(
+            fair_share_multiplier=1.0, prefix_matches=[{0: 1024, 1: 1024}, {}]
+        )
+        router.prefer_cached_prefix = True
+
+        # A short shared prefix cannot offset the first request's 7168 uncached tokens.
+        result, _ = router.route_requests(self._rank_states(2), requests, max_num_active_requests=2)
+        assert result == {0: requests[:1], 1: requests[1:]}
+
+        # The second request can bypass fair share when its match covers that work.
+        router._all_ranks_prefix_matches[0][1] = 7168
+        result, _ = router.route_requests(self._rank_states(2), requests, max_num_active_requests=2)
+        assert result == {0: requests, 1: []}
+
     def test_fair_share_multiplier_caps_per_rank(self):
         """With 8 requests all preferring rank 0 (cache hit), a loose
         multiplier lets rank 0 absorb them all; a strict multiplier=1.0

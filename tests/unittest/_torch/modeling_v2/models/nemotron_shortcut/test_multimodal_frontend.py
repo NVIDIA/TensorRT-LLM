@@ -204,6 +204,37 @@ def test_image_grid_and_rgb_compositing(processor: ShortcutInputProcessor) -> No
     assert processor.tokenizer.tokenizer.backend_tokenizer.truncation is None
 
 
+def test_typed_image_delimiter_stays_out_of_the_item(processor: ShortcutInputProcessor) -> None:
+    # An image break or image end token typed directly next to an image is text.
+    ids, extra = create_input_processor_with_hash(processor)(
+        {
+            "prompt": "<end> <nemo:img> <row>",
+            "multi_modal_data": {"image": [Image.new("RGB", (4, 8))]},
+        },
+        SamplingParams(add_special_tokens=False),
+    )
+    assert ids == [3, 1, 2, 1, 3, 2]
+    identity = extra["multimodal_input"]
+    assert identity.multimodal_positions == [1] and identity.multimodal_lengths == [4]
+    # With EVS a video is embedding slots only, so no token closes it either.
+    processor.video_pruning_rate = 0.5
+    video = [("video", 0)]
+    _, layout = processor.find_mm_item_positions([1, 1, 3], video, MultimodalItemMetadata(video))
+    assert layout.multimodal_positions == [0] and layout.multimodal_lengths == [2]
+
+
+def test_image_that_lost_its_end_token_is_rejected(processor: ShortcutInputProcessor) -> None:
+    # An 8 x 4 image is one line of patches without an image break token, so
+    # the end token is its only framing token. Truncation that cuts it keeps
+    # both embedding slots of an image that never ends.
+    process = create_input_processor_with_hash(processor)
+    request = {"prompt": "<nemo:img>", "multi_modal_data": {"image": [Image.new("RGB", (8, 4))]}}
+    ids, _ = process(request, SamplingParams(add_special_tokens=False))
+    assert ids == [1, 1, 3]
+    with pytest.raises(ValueError, match="cannot place the media items"):
+        process(request, SamplingParams(add_special_tokens=False, truncate_prompt_tokens=2))
+
+
 def test_patch_order_follows_learned_merge(processor: ShortcutInputProcessor) -> None:
     image = torch.arange(64, dtype=torch.float32).view(1, 8, 8) / 64
     patches, size = processor.preprocess_image(image)
@@ -411,7 +442,14 @@ def test_uint8_patches_require_vision_normalization() -> None:
 def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
     frames = [Image.new("RGB", (4, 4))] * 65
     with pytest.raises(ValueError, match="at most 64 frames"):
-        processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 2})
+        processor._video_layout(frames, {"fps": 2})
+
+
+def test_pruning_rate_changes_the_cache_fingerprint(processor: ShortcutInputProcessor) -> None:
+    # EVS changes the retained video patches, so it is part of every item digest.
+    without_evs = processor.get_cache_fingerprint()
+    processor.video_pruning_rate = 0.5
+    assert processor.get_cache_fingerprint() != without_evs
 
 
 def test_chat_placeholder_and_disabled_encoder(
@@ -1490,7 +1528,7 @@ def test_encoder_cache_real_hash_full_and_partial_image_hits(
     tmp_path: Path, vision_gpu_normalize: bool
 ) -> None:
     processor = _make_processor(tmp_path, vision_gpu_normalize=vision_gpu_normalize)
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     model = _encoder_cache_test_model(max_bytes=4096)
     cache = model._initialize_multimodal_encoder_cache(4096)
     calls = _count_encoder_items(model)
@@ -1536,7 +1574,7 @@ def test_encoder_cache_real_hash_full_and_partial_image_hits(
 
 def test_encoder_cache_lru_eviction_reencodes_real_image(tmp_path: Path) -> None:
     processor = _make_processor(tmp_path)
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     row_bytes = 8 * torch.bfloat16.itemsize
     model = _encoder_cache_test_model(max_bytes=row_bytes)
     cache = model._initialize_multimodal_encoder_cache(row_bytes)
@@ -1576,7 +1614,7 @@ def test_encoder_cache_real_hash_video_hit_and_fps_miss(tmp_path: Path) -> None:
             return "".join(pieces)
 
     processor._video_prompt_processor = VideoPromptProcessor()
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     model = _encoder_cache_test_model(max_bytes=4096)
     cache = model._initialize_multimodal_encoder_cache(4096)
     calls = _count_encoder_items(model)
@@ -1630,7 +1668,7 @@ def test_encoder_cache_real_hash_non_evs_video_metadata_and_partial_hit(tmp_path
     processor = _make_processor(tmp_path)
     _enable_video(processor)
     assert processor.video_pruning_rate == 0.0
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
     model = _encoder_cache_test_model(max_bytes=4096)
     cache = model._initialize_multimodal_encoder_cache(4096)
     calls = _count_encoder_items(model)
@@ -1699,7 +1737,7 @@ def test_encoder_cache_with_encoder_dp_partial_hit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     processor = _make_processor(tmp_path)
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
 
     embed_weight = (
         torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64).to(torch.bfloat16) / 256
@@ -2077,10 +2115,8 @@ def test_temporal_video_input_processor_and_evs(processor: ShortcutInputProcesso
         SamplingParams(add_special_tokens=False),
     )
     meta_p = extra_p["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
-    unpruned_count = unpruned.get_num_tokens_per_video(
-        video=big_frames, video_metadata={"fps": 2.0}
-    )
-    pruned_count = pruned.get_num_tokens_per_video(video=big_frames, video_metadata={"fps": 2.0})
+    unpruned_count = unpruned._video_layout(big_frames, {"fps": 2.0})[-1]
+    pruned_count = pruned._video_layout(big_frames, {"fps": 2.0})[-1]
     assert unpruned_count == 12
     assert pruned_count == 8
     assert ids_p.count(1) == meta_p.output_embedding_lengths[0] == pruned_count

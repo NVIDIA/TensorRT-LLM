@@ -2,6 +2,8 @@
 
 By NVIDIA TensorRT LLM Team and UCSD Hao AI Lab
 
+> **Note:** TensorRT LLM removed Scaffolding from `main` after `v1.4.0rc7`. Check out `v1.4.0rc7` to use the Scaffolding code described in this post.
+
 ## Table of Contents
 - [Inference-Time Compute Implementation in TensorRT LLM (Part 1: Design and Implementation)](#inference-time-compute-implementation-in-tensorrt-llm)
   - [Table of Content](#table-of-contents)

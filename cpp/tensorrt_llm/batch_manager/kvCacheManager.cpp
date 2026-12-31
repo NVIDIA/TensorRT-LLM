@@ -2491,7 +2491,7 @@ bool WindowBlockManager::copyLinearAttentionBlock(GenerationRequest& sequence, L
     // edge case: promptLen % tokensPerBlock == 0, and this is the first token of decoding phase
     if (currentPosition == request.getPromptLen() + 1 && request.getPromptLen() % mTokensPerBlock == 0)
     {
-        if (TLLM_LIKELY(sequence.getBeamWidth() == 1))
+        if (sequence.getBeamWidth() == 1) [[likely]]
         {
             // the block of beam0 is inherited from context phase, no need to copy
             return false;
