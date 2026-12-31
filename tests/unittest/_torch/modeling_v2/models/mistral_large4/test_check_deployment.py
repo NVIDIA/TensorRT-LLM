@@ -1531,3 +1531,49 @@ def test_sm103_modelcore_shells_wire_copy_plan_and_numa_hooks(
     eager_shell = shell_cls(eager_mc)
     assert copy_plan_of(eager_shell) == CopyPlan()
     check_one_copy_path(eager_shell, copy_plan_of(eager_shell), runtime_hooks_of(eager_shell))
+
+
+@pytest.mark.parametrize(
+    "core_key, inner_name, layout, world",
+    [
+        ("sm107_tp", "MistralLarge4TpModelingV2", "tp", 4),
+        ("sm107_tep", "MistralLarge4TepModelingV2", "tep", 4),
+        ("sm107_dep", "MistralLarge4DepModelingV2", "dep", 4),
+    ],
+)
+def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
+    monkeypatch, core_key: str, inner_name: str, layout: str, world: int
+) -> None:
+    """Each SM107 ModelCore shell wires an active copy plan on CUDA graphs, an empty plan in
+    eager mode, and passes `check_one_copy_path` against its runtime hooks."""
+    from dataclasses import replace as dc_replace
+
+    from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+
+    subdir, cls_name = _CORES[core_key]
+    mod = importlib.import_module(f"{_PKG}.{subdir}.modeling")
+    shell_cls = getattr(mod, cls_name)
+
+    monkeypatch.setattr(mod, inner_name, lambda _mc: SimpleNamespace())
+    monkeypatch.setattr(
+        mod.DecoderModelForCausalLM,
+        "__init__",
+        lambda self, model, **kwargs: torch.nn.Module.__init__(self),
+    )
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__post_init__", lambda self: None)
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__pp_init__", lambda self: None)
+
+    m = _mapping(layout, world)
+    mc = dc_replace(_model_cfg(m), use_cuda_graph=True)
+    mc.pretrained_config.softmax_tanh_gating = 30.0
+    shell = shell_cls(mc)
+    plan = copy_plan_of(shell)
+    hooks = runtime_hooks_of(shell)
+    assert plan
+    check_one_copy_path(shell, plan, hooks)
+
+    eager_shell = shell_cls(dc_replace(mc, use_cuda_graph=False))
+    eager_plan = copy_plan_of(eager_shell)
+    assert eager_plan == CopyPlan()
+    check_one_copy_path(eager_shell, eager_plan, runtime_hooks_of(eager_shell))

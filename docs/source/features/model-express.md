@@ -95,9 +95,9 @@ the exact `Phi3ForCausalLM` / `phi3` pair; Phi-4 is the qualified canary.
 Phi-4-reasoning-plus, Phi-3-mini-4k-instruct, and Phi-3-medium-4k-instruct
 declare the same identity with BF16 weights, default RoPE, and untied
 embeddings, so they match the profile under the same runtime constraints. The
-Phi-3 4k configurations set `sliding_window`, but the Phi3 root does not apply
-it: every Phi3 checkpoint runs full attention in TensorRT LLM, so this profile
-does not constrain the sliding window. The 128k-context Phi-3 checkpoints and
+Phi-3 4k configurations use the same sliding window in every attention layer.
+The profile accepts both uniform sliding windows and full attention.
+The 128k-context Phi-3 checkpoints and
 Phi-3.5-mini-instruct use LongRoPE scaling, and Phi-4-mini-instruct also ties
 its embeddings, so these checkpoints do not match the profile. Phi-3-small
 (`Phi3SmallForCausalLM`), the Phi-3 and Phi-3.5 vision models

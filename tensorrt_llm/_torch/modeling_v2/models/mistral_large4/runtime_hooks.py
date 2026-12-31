@@ -18,11 +18,11 @@ and DEP ModelCores without cross-ModelCore imports or model-specific boolean fie
   HBM-aware admission capacity registration, and opt-in sparse handoff subclasses;
 - Single-launch Triton :func:`fused_spec_offsets_op` plugged into
   ``RuntimeHooks.spec_offsets_op``;
-- Opt-in :func:`build_ml4_copy_plan` merging per-step decoder, DSA metadata, and
-  speculative H2D/D2D copies into the in-graph early-copy pack with row-level
-  ``changed_span`` tracking on DSA block tables.
+- Opt-in :func:`build_ml4_copy_plan` (SM103) and :func:`build_sm107_copy_plan` (SM107)
+  merging per-step decoder, DSA metadata, and speculative H2D/D2D copies into the
+  in-graph early-copy pack with row-level ``changed_span`` tracking on DSA block tables.
 
-Invocation lifecycle: each SM103 ModelCore assigns ``self.runtime_hooks`` and
+Invocation lifecycle: each SM103/SM107 ModelCore assigns ``self.runtime_hooks`` and
 ``self.copy_plan`` in ``__init__``; ``PyExecutor`` / ``DecoderRunner`` read them via
 ``runtime_hooks_of(model)`` and ``copy_plan_of(model)`` at KV-cache creation
 (``pyexecutor/_util.py``, ``engine/model_setup.py``), decoder runner init
@@ -83,6 +83,7 @@ __all__ = [
     "Ml4HbmAwareAdmissionPlanner",
     "build_dep_runtime_hooks",
     "build_ml4_copy_plan",
+    "build_sm107_copy_plan",
     "build_tep_runtime_hooks",
     "build_tp_runtime_hooks",
     "fused_spec_offsets_op",
@@ -169,6 +170,22 @@ def build_ml4_copy_plan(
         merge = merge | _SPEC_RNG_SITES
     return CopyPlan(
         merge=merge,
+        changed_span=_ML4_CHANGED_SPAN_SITES,
+        parallel_scatter=True,
+        final_flush=InGraph(early_copy=True),
+    )
+
+
+def build_sm107_copy_plan(*, use_cuda_graph: bool = True) -> CopyPlan:
+    """Build the SM107 Mistral Large 4 :class:`CopyPlan`.
+
+    Returns an empty plan when CUDA graphs are disabled because ``device_copy``
+    only opens its pack on replayed CUDA graphs.
+    """
+    if not use_cuda_graph:
+        return CopyPlan()
+    return CopyPlan(
+        merge=_ML4_BASE_MERGED_SITES | _SPEC_RNG_SITES,
         changed_span=_ML4_CHANGED_SPAN_SITES,
         parallel_scatter=True,
         final_flush=InGraph(early_copy=True),
