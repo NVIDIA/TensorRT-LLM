@@ -198,7 +198,9 @@ Keep CPU inputs readable until `allocate()` returns.
 If another stream produced a GPU input, make the current stream wait for that producer.
 Call `allocate()` once after all declarations.
 It uploads CPU constants together and releases the temporary host storage.
-GPU copies run on the current CUDA stream.
+GPU copies run on the current CUDA stream and may finish after `allocate()` returns.
+Keep each GPU input alive and unchanged until its copy completes.
+If another stream will reuse the input, make it wait for the copy stream first.
 Before another stream uses a view, ensure that it waits for allocation and initialization.
 Use `wait_stream()` or `wait_event()` if the executor has not already ordered the streams.
 
@@ -295,8 +297,8 @@ Declare the launch tables for all lifecycles in the supplied `KVCCBuffers`.
 Call `buffers.allocate()` once. Return one metadata entry per lifecycle in input order.
 Custom codec states must provide writable `buffers` and `lifecycle_metadata` fields.
 Initialize them to `None` and `()`, respectively.
-The provider publishes both fields after configuration succeeds.
-A failed configuration preserves the previous tables. An empty configuration allocates no storage.
+KVCM configures each codec once. Discard the codec if configuration fails.
+An empty configuration allocates no storage.
 
 ### Connector integration
 

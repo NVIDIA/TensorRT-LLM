@@ -130,10 +130,9 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging: bool) -> None
     if not device_staging and not prefer_pinned():
         pytest.skip("host source tensors are not GPU-addressable")
 
-    pools = make_ramp_pools(3, pages=4, device="cuda")
+    *pools, draft_pool = make_ramp_pools(4, pages=4, device="cuda")
     cache = make_fake_v2(num_layers=3)
     draft = make_fake_v2(is_draft=True)
-    draft_pool = pools[0].clone()
     cache.layer_to_pool_mapping_dict = {i: 0 for i in cache.pp_layers}
     cache.max_attention_window_vec = [None, 2, 3]
     cache.max_blocks_per_seq, draft.max_blocks_per_seq = 4, 12
@@ -169,13 +168,15 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging: bool) -> None
         assert table.base_rows.shape[-1] == table.block_offsets.shape[-1] == width
     destinations = [range(4, 7), range(4, 6)]
     before = [pool.clone() for pool in pools]
+    draft_before = draft_pool.clone()
 
     def gather(live: torch.Tensor, snapshot: torch.Tensor, ids: list[int], width: int) -> None:
         snapshot[0, :, 0].copy_(live[0, ids, 0, :width])
 
-    for manager in (cache, draft):
+    target_pages, draft_pages = (1, 2), (3, 1)
+    for manager, pages in ((cache, target_pages), (draft, draft_pages)):
         manager.index_mapper.gather_k_block_offsets.side_effect = gather
-        manager.host_kv_cache_block_offsets[0, :2, 0, 0] = torch.tensor([1, 2])
+        manager.host_kv_cache_block_offsets[0, :2, 0, 0] = torch.tensor(pages)
     with use_buffers(moves.last_use) as stream:
         # Request 1's 3-token window starts at 3, inside the committed prefix.
         with pytest.raises(ValueError, match="committed history"):
@@ -194,10 +195,12 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging: bool) -> None
         moves.compact(2)
     policy.commit_eviction(batch, destinations)
     for i, kept in enumerate(([4, 6, 8], [5, 7])):
-        end, page = destinations[i].stop, i + 1
+        end, page, draft_page = destinations[i].stop, target_pages[i], draft_pages[i]
         expected = [0, 1, 2, 3, *kept, 10]
         assert torch.equal(pools[0][page, :, :, : end + 1], before[0][page, :, :, expected])
-        assert torch.equal(draft_pool[page, :, :, : end + 1], before[0][page, :, :, expected])
+        assert torch.equal(
+            draft_pool[draft_page, :, :, : end + 1], draft_before[draft_page, :, :, expected]
+        )
         for layer, window in enumerate((2, 3), 1):
             assert torch.equal(
                 pools[layer][page, :, :, end - window : end + 1],

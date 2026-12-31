@@ -1403,9 +1403,6 @@ def reserve_score_buffers(
         torch.int32,
         alignment=16,
     )
-    buffers.constant(
-        "score_pool_ids", [layout.layer_pool_ids[i] for i in layout.dense_layers], torch.int64
-    )
     buffers.reserve("segment_page_offsets", (segment_count,), torch.int64, alignment=16)
     buffers.constant(
         "segment_output_offsets",
@@ -1453,28 +1450,32 @@ def build_score_pipeline(
     anchor_pool = layer_pools[scored_layers[0]]
     device = anchor_pool.device
     request_capacity = len(score_configs)
+    num_freqs = int(q_real.shape[2])
+    if min(source_lengths.numel(), prompt_lengths.numel()) < request_capacity:
+        raise ValueError("TriAttention needs a source length and a prompt length per score row")
+    if min(mean_cos.numel(), mean_sin.numel()) < request_capacity * num_freqs:
+        raise ValueError("TriAttention needs a complete cosine and sine vector per score row")
+    if union_scores is not None and union_scores.size(0) < request_capacity:
+        raise ValueError("TriAttention needs a union output row per request")
     pools, rows, planes, width = block_offsets.shape
     if rows < request_capacity or planes != K_PLANES_PER_POOL_PAGE or not width:
         raise ValueError("TriAttention needs a nonempty K/V page table for each score row")
     if block_offsets.stride(-1) != 1:
         raise ValueError("TriAttention requires contiguous block indices within a page table row")
-    if any(not 0 <= layout.layer_pool_ids[layer] < pools for layer in scored_layers):
+    pool_ids = np.take(np.asarray(layout.layer_pool_ids, dtype=np.int64), scored_layers)
+    if pool_ids.min() < 0 or pool_ids.max() >= pools:
         raise ValueError("TriAttention page table does not cover all scored pools")
-    # Bind the K-row offsets once. The physical table can have more rows than a score round.
+    # Use the physical page-table strides even when the scoring round has fewer rows.
     pool_stride, row_stride = block_offsets.stride()[:2]
+    row_offsets = np.arange(request_capacity, dtype=np.int64) * row_stride
+    offsets = row_offsets[:, None] + pool_ids * pool_stride
     page_offsets = buffers["segment_page_offsets"]
-    torch.mul(
-        buffers["score_pool_ids"].expand(request_capacity, -1),
-        pool_stride,
-        out=page_offsets.view(request_capacity, -1),
-    )
-    page_offsets.add_(buffers["segment_request_indices"], alpha=row_stride)
+    page_offsets.copy_(torch.from_numpy(offsets.ravel()), non_blocking=True)
     span = (pools - 1) * pool_stride + (request_capacity - 1) * row_stride + width
     num_layers = len(scored_layers)
     score_token_capacity = int(score_token_capacity)
 
     num_q_heads = int(q_real.shape[1])
-    num_freqs = int(q_real.shape[2])
     _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
     num_kv_heads = int(num_kv_heads)
     tokens_per_block = int(tokens_per_block)

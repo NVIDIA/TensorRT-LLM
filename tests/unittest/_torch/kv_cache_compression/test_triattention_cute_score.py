@@ -321,8 +321,12 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase() -> None:
             buffers=buffers,
         )
         scratch, launch = build_score_pipeline(score_layout, block_offsets=page_table, **inputs)
-        assert buffers["segment_page_offsets"].dtype == torch.int64
-        assert buffers["segment_page_offsets"][1].item() == page_table.stride(0)
+        page_offsets = buffers["segment_page_offsets"]
+        assert page_offsets.dtype == torch.int64
+        pool_stride, row_stride = page_table.stride()[:2]
+        assert page_offsets.view(count, 2).tolist() == [
+            [row * row_stride, pool_stride + row * row_stride] for row in range(count)
+        ]
         launch(count)
         for invalid in (0, count + 1):
             with pytest.raises(ValueError, match="request count"):
@@ -350,6 +354,16 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase() -> None:
     for invalid in (page_table[..., :0], page_table[:, :1], page_table[:1]):
         with pytest.raises(ValueError, match="page table"):
             build_score_pipeline(score_layout, block_offsets=invalid, **inputs)
+
+    # The last plan reserves two requests. Reject short operands before compiling it.
+    for name in ("source_lengths", "prompt_lengths", "mean_cos", "mean_sin"):
+        short = {**inputs, name: inputs[name][:1]}
+        with pytest.raises(ValueError, match="per score row"):
+            build_score_pipeline(score_layout, block_offsets=page_table, **short)
+    with pytest.raises(ValueError, match="union output"):
+        build_score_pipeline(
+            score_layout, block_offsets=page_table, union_scores=outputs[-1][:1], **inputs
+        )
 
     # Compare serial eviction with a full two-request round and a one-request tail.
     from types import SimpleNamespace

@@ -8,7 +8,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Sequence, cast
 
 import torch
 
@@ -435,9 +435,10 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 scale_cursor = data_cursor + sum(packed_bytes.values())
                 cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
 
-                for buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
+                for raw_buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
                     layout, hot_buffers, element_bytes
                 ):
+                    buffer = cast(_Nvfp4BufferLayout, raw_buffer)
                     is_compressed = buffer.scales is not None
                     if is_compressed:
                         data_offset, scale_offset = data_cursor, scale_cursor

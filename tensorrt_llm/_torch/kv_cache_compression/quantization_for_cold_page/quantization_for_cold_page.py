@@ -204,7 +204,7 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
             lifecycle.cold_page_bytes = entry.cold_page_bytes
             lifecycle.page_index_location = self._page_index_location(native)
             properties.append(lifecycle)
-        # Publish only after every lifecycle has a valid layout and page size.
+        # Native code validates the returned properties after this assignment.
         codec_state.buffers, codec_state.lifecycle_metadata = buffers, metadata
         return properties
 
