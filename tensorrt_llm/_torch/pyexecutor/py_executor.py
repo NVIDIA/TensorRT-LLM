@@ -11479,6 +11479,16 @@ class PyExecutor:
                     self._stage_mark('process_prev')
                     self.perf_manager.compute_batch_gpu_times(
                         self.previous_batch.scheduled_requests.all_requests())
+                elif finished_first and self._ended_sequence_groups():
+                    # A guided error can end a group after the response pass.
+                    # Retire waiting siblings before scheduling the next prefill.
+                    survivors = self._take_ended_group_survivors(
+                        handled_inflight_ids=None,
+                        protected={
+                            id(r)
+                            for r in scheduled_batch.context_requests
+                        })
+                    self._publish_responses_and_terminate([], survivors)
                 else:
                     self._enqueue_responses([])
 

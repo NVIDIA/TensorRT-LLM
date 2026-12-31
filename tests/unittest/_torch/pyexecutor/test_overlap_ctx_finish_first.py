@@ -35,6 +35,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestQueueItem,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import SequenceGroupState
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
@@ -266,6 +267,37 @@ def test_finish_order(monkeypatch, case):
         assert (step.index("handle_responses") < step.index("forward")) == (case == "on")
         assert ("include_latest_logits" in step) == (case == "on")
     assert ex.previous_batch.scheduled_requests is batch
+
+
+@pytest.mark.parametrize("sibling_in_batch", [False, True])
+def test_finish_first_guided_error_retires_only_unscheduled_sibling(
+    monkeypatch: pytest.MonkeyPatch, sibling_in_batch: bool
+) -> None:
+    """A failed group must not start another prefill or release a sequence in flight."""
+    parent = _request(1)
+    sibling = _request(2, is_child=True, parent_request_id=1)
+    other = _request(3)
+    parent.py_client_id = 7
+    parent.py_sequence_group = sibling.py_sequence_group = SequenceGroupState(size=2)
+    sibling.is_disagg_context_transmission_state = False
+    sibling.is_disagg_context_complete_state = False
+    batch = _batch(parent, sibling) if sibling_in_batch else _batch(parent)
+    ex = _executor(monkeypatch, [], finish_first=True, previous=_pending(_request(4)), batch=batch)
+    ex.active_requests = [parent, sibling, other]
+    ex.guided_decoder = Mock()
+    ex.guided_decoder.execute.return_value = [(1, "bad grammar")]
+    del ex._handle_guided_decoder_errors
+    ex._transfer_owns_request_blocks = Mock(return_value=False)
+    ex._terminate_request = Mock()
+    ex._enqueue_responses = Mock()
+
+    ex._executor_loop_overlap()
+
+    assert ex.active_requests == ([sibling, other] if sibling_in_batch else [other])
+    retired = [call.args[0] for call in ex._terminate_request.call_args_list]
+    assert retired == ([parent] if sibling_in_batch else [parent, sibling])
+    responses = [item for call in ex._enqueue_responses.call_args_list for item in call.args[0]]
+    assert [(key, response.error_msg) for key, response in responses] == [(1, "bad grammar")]
 
 
 @pytest.mark.parametrize("case", ["both", "mixed", "mixed_fatal", "success_mixed_fatal"])
