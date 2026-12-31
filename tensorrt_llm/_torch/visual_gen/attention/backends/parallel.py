@@ -64,6 +64,7 @@ _REPLICATED_KV_KWARGS = (
     "global_generated_seq_len",
 )
 _CE_QUERY_TILE_ROWS = 256
+_STATIC_QKV_SCALE_KWARGS = ("static_q_scale", "static_k_scale", "static_v_scale")
 # On measured B300 H3 Q/K/V, BF16 SDPA groups below four change reduction kernels
 # and rounding. Apply the conservative floor to grouped Vanilla calls.
 _SDPA_MIN_GROUP_HEADS = 4
@@ -523,7 +524,14 @@ class UlyssesAttention(AttentionBackend):
         self.head_dim = inner_backend.head_dim
         self.sharded_num_heads = inner_backend.num_heads
         self.sharded_num_kv_heads = getattr(inner_backend, "num_kv_heads", self.sharded_num_heads)
-        self._head_group_backend_supported = self._supports_head_group_backend()
+        self._head_group_backend_reason = self._head_group_backend_ineligibility_reason()
+        self._head_group_backend_supported = self._head_group_backend_reason is None
+        self._whole_group_fp8 = (
+            type(inner_backend) is CuDNNAttention and inner_backend.quant_dtype == "fp8"
+        ) or (
+            type(inner_backend) is TrtllmAttention
+            and is_per_tensor_fp8(inner_backend.quant_attention_config)
+        )
         self._min_group_heads = (
             _SDPA_MIN_GROUP_HEADS if type(inner_backend) is VanillaAttention else 1
         )
@@ -533,16 +541,21 @@ class UlyssesAttention(AttentionBackend):
         self._ce_warmed_shapes: set[tuple[torch.Size, bool]] = set()
         if ulysses_head_plan is not None:
             if self._head_group_backend_supported and ulysses_head_plan != "auto":
-                resolve_ulysses_head_plan(
+                groups = resolve_ulysses_head_plan(
                     ulysses_head_plan,
                     self.sharded_num_heads,
                     min_group_heads=self._min_group_heads,
                 )
+                if self._whole_group_fp8 and len(groups) != 1:
+                    raise ValueError(
+                        f"{type(inner_backend).__name__} per-tensor FP8 needs "
+                        "ulysses_head_plan 'whole' or 'auto'"
+                    )
             if not self._head_group_backend_supported:
                 log_ulysses_ce_fallback(
                     ulysses_head_plan,
                     process_group,
-                    f"{type(inner_backend).__name__} has no CE head-group adapter",
+                    self._head_group_backend_reason,
                 )
             elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
                 log_ulysses_ce_fallback(
@@ -710,8 +723,7 @@ class UlyssesAttention(AttentionBackend):
         exchange = self._ce_exchange
         assert exchange is not None
         if type(self.inner_backend) in (CuDNNAttention, TrtllmAttention) and any(
-            kwargs.get(name) is not None
-            for name in ("static_q_scale", "static_k_scale", "static_v_scale")
+            kwargs.get(name) is not None for name in _STATIC_QKV_SCALE_KWARGS
         ):
             raise ValueError(
                 f"{type(self.inner_backend).__name__} does not consume static Q/K/V scales"
@@ -730,16 +742,9 @@ class UlyssesAttention(AttentionBackend):
         if q.device != exchange.device:
             self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
             return None
-        cudnn_fp8 = (
-            type(self.inner_backend) is CuDNNAttention and self.inner_backend.quant_dtype == "fp8"
-        )
-        trtllm_fp8 = type(self.inner_backend) is TrtllmAttention and is_per_tensor_fp8(
-            self.inner_backend.quant_attention_config
-        )
-        whole_group_fp8 = cudnn_fp8 or trtllm_fp8
         groups = (
             (self.sharded_num_heads,)
-            if whole_group_fp8 and exchange.plan == "auto"
+            if self._whole_group_fp8 and exchange.plan == "auto"
             else plan_head_groups(
                 self.sharded_num_heads,
                 q.shape[1] * self.world_size,
@@ -750,12 +755,12 @@ class UlyssesAttention(AttentionBackend):
                 min_group_heads=self._min_group_heads,
             )
         )
-        if whole_group_fp8 and len(groups) != 1:
+        if self._whole_group_fp8 and len(groups) != 1:
             # Both kernels derive Q/K/V scales from the full tensor. Splitting
             # heads changes those scales.
             self._ce_unavailable("per-tensor FP8 requires one whole head group")
             return None
-        if exchange.plan == "auto" and len(groups) == 1 and not whole_group_fp8:
+        if exchange.plan == "auto" and len(groups) == 1 and not self._whole_group_fp8:
             self._ce_unavailable("the planner selected one head group")
             return None
         if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
@@ -800,30 +805,38 @@ class UlyssesAttention(AttentionBackend):
             self._ce_warmed_shapes.add(signature)
         return output
 
-    def _supports_head_group_backend(self) -> bool:
-        """Check constructor-time properties required by the CE head-group path."""
+    def _head_group_backend_ineligibility_reason(self) -> str | None:
+        """Describe constructor-time constraints for the CE head-group path."""
         if self.sharded_num_heads != self.sharded_num_kv_heads:
-            return False
+            return "Q and K/V head counts differ"
         backend = self.inner_backend
         if type(backend) is VanillaAttention:
-            return True
+            return None
         if type(backend) is CuDNNAttention:
-            return backend.quant_dtype in (None, "fp8") and backend.dtype == torch.bfloat16
+            if backend.quant_dtype in (None, "fp8") and backend.dtype == torch.bfloat16:
+                return None
+            return "cuDNN CE head groups need dense BF16 or per-tensor FP8 attention"
         if type(backend) is TrtllmAttention:
-            return (
+            if (
                 (
                     backend.quant_attention_config is None
                     or is_per_tensor_fp8(backend.quant_attention_config)
                 )
                 and backend.sparse_params is None
                 and backend._dtype == torch.bfloat16
+            ):
+                return None
+            return (
+                "TRTLLM CE head groups need dense BF16 or per-tensor FP8 (qk_dtype=v_dtype='fp8')"
             )
         if type(backend) is not CuTeDSLAttention or backend.sparse_params is not None:
-            return False
+            return f"{type(backend).__name__} has no dense CE head-group adapter"
         if backend.skip_softmax_threshold_scale is not None:
-            return False
+            return "CuTe skip-softmax attention has no CE head-group adapter"
         quant = backend.quant_attention_config
-        return quant is None or quant.qk_dtype == quant.v_dtype == "fp8"
+        if quant is None or quant.qk_dtype == quant.v_dtype == "fp8":
+            return None
+        return "CuTe CE head groups need BF16 or per-tensor FP8 (qk_dtype=v_dtype='fp8')"
 
     def _head_group_ineligibility_reason(
         self,
@@ -837,11 +850,10 @@ class UlyssesAttention(AttentionBackend):
         if self._async_side_stream is not None:
             return "async Ulysses is enabled"
         if not self._head_group_backend_supported:
-            return f"{type(self.inner_backend).__name__} has no CE head-group adapter"
+            return self._head_group_backend_reason
         if q.shape[2:] != (self.num_heads, self.head_dim):
             return "the Q head shape does not match the configured Ulysses heads"
         # Gates, cached/replicated KV and per-head metadata need their own redistribution.
-        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
         allowed = (
             "batch_size",
             "seq_len",
@@ -850,7 +862,9 @@ class UlyssesAttention(AttentionBackend):
             "timestep",
             "token_tags",
             "kv_token_tags",
-            *scales,
+            # Only VC-Attention reads this; VC-Attention has no CE head-group adapter.
+            "grouped_tokens",
+            *_STATIC_QKV_SCALE_KWARGS,
         )
         backend = self.inner_backend
         if type(backend) is VanillaAttention:
@@ -867,14 +881,6 @@ class UlyssesAttention(AttentionBackend):
             type(backend) is VanillaAttention and attention_mask is None
         ):
             return f"attention mask {attention_mask!r} is not FULL"
-        if type(backend) is VanillaAttention:
-            return None
-        if type(backend) is CuDNNAttention:
-            return None
-        if type(backend) is TrtllmAttention:
-            return None
-        if type(backend) is not CuTeDSLAttention:
-            return f"{type(backend).__name__} has no CE head-group adapter"
         return None
 
     def _fp8_head_group_ineligibility_reason(
@@ -889,7 +895,6 @@ class UlyssesAttention(AttentionBackend):
         quant = backend.quant_attention_config
         # With one group, CuTe sees exactly the same per-rank tensor (and dynamic amax)
         # as the NCCL path. Splitting heads requires fixed per-tensor Q/K/V scales.
-        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
         single_group = len(groups) == 1
         if quant is None or all(
             (single_group and scale is None)
@@ -899,7 +904,7 @@ class UlyssesAttention(AttentionBackend):
                 and scale.device == q.device
                 and scale.dtype == torch.float32
             )
-            for scale in (kwargs.get(s) for s in scales)
+            for scale in (kwargs.get(s) for s in _STATIC_QKV_SCALE_KWARGS)
         ):
             return None
         return "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for one group"

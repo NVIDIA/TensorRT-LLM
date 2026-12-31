@@ -842,10 +842,14 @@ def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
         ):
             captured = attention(q, k, v)
         acquire.assert_called_once()
+        next_qkv = tuple(torch.randn_like(tensor) for tensor in (q, k, v))
+        next_reference = attention._forward_unfused(*next_qkv)
+        for tensor, next_tensor in zip((q, k, v), next_qkv):
+            tensor.copy_(next_tensor)
         context.before_graph_replay()
         graph.replay()
         assert inner._head_group_backends == prepared
-        torch.testing.assert_close(captured, reference, rtol=0.02, atol=0.02)
+        torch.testing.assert_close(captured, next_reference, rtol=0.02, atol=0.02)
     finally:
         graph = None
         context.close()
@@ -888,8 +892,13 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
             patch.object(
                 attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
             ) as acquire,
+            patch(
+                "tensorrt_llm._torch.visual_gen.attention.backends.parallel.plan_head_groups",
+                return_value=(1, 1),
+            ) as planner,
         ):
             actual = attention(q, k, v)
+        planner.assert_not_called()
         assert fmha.call_count == acquire.call_count == 1
         assert fmha.call_args.kwargs["q"].shape[2] == 2
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -905,22 +914,43 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
         ):
             captured = attention(q, k, v)
         acquire.assert_called_once()
+        next_qkv = tuple(torch.randn_like(tensor) for tensor in (q, k, v))
+        next_reference = attention._forward_unfused(*next_qkv)
+        for tensor, next_tensor in zip((q, k, v), next_qkv):
+            tensor.copy_(next_tensor)
         context.before_graph_replay()
         graph.replay()
-        torch.testing.assert_close(captured, reference, rtol=0, atol=0)
+        torch.testing.assert_close(captured, next_reference, rtol=0, atol=0)
     finally:
         graph = None
         context.close()
 
     context = _PreparedCEContext()
-    split = UlyssesAttention(
-        inner, dist.group.WORLD, ulysses_head_plan="per_head", ulysses_ce_context=context
-    )
     try:
-        with patch.object(split._ce_exchange, "acquire") as acquire:
-            with pytest.raises(RuntimeError, match="one whole head group"):
-                split(q, k, v)
-            acquire.assert_not_called()
+        with pytest.raises(ValueError, match="needs ulysses_head_plan 'whole' or 'auto'"):
+            UlyssesAttention(
+                inner, dist.group.WORLD, ulysses_head_plan="per_head", ulysses_ce_context=context
+            )
+    finally:
+        context.close()
+
+    # The default QK16PV8 recipe does not have a CE head-group adapter.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+        qk16pv8 = TrtllmAttention(
+            num_heads=2,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            quant_attention_config=QuantAttentionConfig(),
+            attention_metadata_state=create_attention_metadata_state(),
+        )
+    context = _PreparedCEContext()
+    try:
+        excluded = UlyssesAttention(
+            qk16pv8, dist.group.WORLD, ulysses_head_plan="auto", ulysses_ce_context=context
+        )
+        assert excluded._ce_exchange is None
+        assert "qk_dtype=v_dtype='fp8'" in excluded._head_group_backend_reason
     finally:
         context.close()
 
@@ -958,8 +988,13 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
             patch.object(
                 attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
             ) as acquire,
+            patch(
+                "tensorrt_llm._torch.visual_gen.attention.backends.parallel.plan_head_groups",
+                return_value=(1, 1),
+            ) as planner,
         ):
             actual = attention(q, k, v)
+        planner.assert_not_called()
         assert fmha.call_count == acquire.call_count == 1
         assert fmha.call_args.kwargs["q"].shape[2] == 2
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
@@ -974,24 +1009,34 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         ):
             captured = attention(q, k, v)
         acquire.assert_called_once()
+        next_qkv = tuple(torch.randn_like(tensor) for tensor in (q, k, v))
+        next_reference = attention._forward_unfused(*next_qkv)
+        for tensor, next_tensor in zip((q, k, v), next_qkv):
+            tensor.copy_(next_tensor)
         context.before_graph_replay()
         graph.replay()
-        torch.testing.assert_close(captured, reference, rtol=0, atol=0)
+        torch.testing.assert_close(captured, next_reference, rtol=0, atol=0)
     finally:
         graph = None
         context.close()
 
     for plan, kwargs, message in (
-        ("per_head", {}, "one whole head group"),
+        ("per_head", {}, "needs ulysses_head_plan 'whole' or 'auto'"),
         ("whole", {"static_q_scale": torch.ones((), device="cuda")}, "static Q/K/V scales"),
     ):
         context = _PreparedCEContext()
-        attention = UlyssesAttention(
-            inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=context
-        )
         try:
+            if plan == "per_head":
+                with pytest.raises(ValueError, match=message):
+                    UlyssesAttention(
+                        inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=context
+                    )
+                continue
+            attention = UlyssesAttention(
+                inner, dist.group.WORLD, ulysses_head_plan=plan, ulysses_ce_context=context
+            )
             with patch.object(attention._ce_exchange, "acquire") as acquire:
-                with pytest.raises(ValueError if kwargs else RuntimeError, match=message):
+                with pytest.raises(ValueError, match=message):
                     attention(q, k, v, **kwargs)
                 acquire.assert_not_called()
         finally:
@@ -1217,6 +1262,12 @@ def _logic_ce_call_eligibility(rank: int, world_size: int) -> None:
         )
         assert attention._ce_exchange is not None
         assert attention._head_group_ineligibility_reason(q, k, v, {"attention_mask": None}) is None
+        assert (
+            attention._head_group_ineligibility_reason(
+                q, k, v, {"attention_mask": None, "grouped_tokens": (0, 2)}
+            )
+            is None
+        )
         from tensorrt_llm._torch.visual_gen.utils import Modality
 
         assert (

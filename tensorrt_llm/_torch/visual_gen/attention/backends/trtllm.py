@@ -201,6 +201,19 @@ class TrtllmAttentionMetadata:
         captured_keys = self._metadata_state.get("_captured_metadata_cache_keys") or ()
         evict_lru_unpinned(self._metadata_cache, self._MAX_METADATA_CACHE_ENTRIES, captured_keys)
 
+    def has_prepared_shape(self, batch_size: int, seq_len: int) -> bool:
+        """Check whether the current cache has prepared metadata for a uniform shape.
+
+        Args:
+            batch_size: Number of sequences.
+            seq_len: Length of each sequence after Ulysses exchange.
+
+        Returns:
+            Whether the metadata is present and prepared.
+        """
+        cached = self._metadata_cache.get((batch_size, (seq_len,) * batch_size))
+        return cached is not None and cached["prepared"]
+
     def _needs_prepare(self, batch_size: int, seq_lens: torch.Tensor) -> bool:
         """Check if we need to call prepare() (current request seq_lens or shared metadata object seq_lens changed).
 
@@ -443,7 +456,6 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         self.is_dense_layer = self.layer_idx in self.dense_layers
         self._dtype = dtype
         self._head_group_backends: dict[int, TrtllmAttention] = {}
-        self._prepared_head_group_shapes: set[tuple[int, int, int]] = set()
         self._paged_kv_host_cache: OrderedDict[
             tuple[int, int, int, int], dict[str, torch.Tensor]
         ] = OrderedDict()
@@ -825,7 +837,18 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
     def prepare_head_groups(
         self, groups: tuple[int, ...], batch_size: int, seq_len: int, *, capturing: bool
     ) -> None:
-        """Prepare dense BF16 groups or a whole-group per-tensor FP8 call before CE."""
+        """Prepare dense BF16 groups or a whole-group per-tensor FP8 call before CE.
+
+        Args:
+            groups: Local head count of each group; together they cover this rank's heads.
+            batch_size: Batch size of the gathered Q/K/V.
+            seq_len: Global sequence length after the Ulysses exchange.
+            capturing: Whether the current stream is capturing a CUDA graph.
+
+        Raises:
+            ValueError: The attention recipe or FP8 group widths are unsupported.
+            RuntimeError: A group backend or its metadata was not prepared before capture.
+        """
         fp8 = is_per_tensor_fp8(self.quant_attention_config)
         if self.sparse_params is not None or (self.quant_attention_config is not None and not fp8):
             raise ValueError("TRTLLM CE requires dense BF16 or per-tensor FP8 attention")
@@ -848,19 +871,32 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     attention_metadata_state=self.metadata._metadata_state,
                 )
                 self._head_group_backends[width] = backend
-            shape = (width, batch_size, seq_len)
-            if shape not in self._prepared_head_group_shapes:
+            if not backend.metadata.has_prepared_shape(batch_size, seq_len):
                 if capturing:
                     raise RuntimeError(
                         "TRTLLM head-group metadata was not warmed before graph capture"
                     )
+                # Metadata entries may be evicted between eager CE calls. Prepare
+                # a missing entry before acquisition, not after CE has begun.
                 backend._prepare_metadata(batch_size, seq_len)
-                self._prepared_head_group_shapes.add(shape)
 
     def forward_head_group(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs
     ) -> torch.Tensor:
-        """Run dense attention with the prepared head count for this group."""
+        """Run dense attention for a head width prepared by ``prepare_head_groups``.
+
+        Args:
+            q: BF16 queries with shape ``[B, S, width, D]``.
+            k: BF16 keys with the same shape as ``q``.
+            v: BF16 values with the same shape as ``q``.
+            **kwargs: Additional arguments forwarded to the attention backend.
+
+        Returns:
+            Attention output with the same shape as ``q``.
+
+        Raises:
+            KeyError: The group width was not prepared before this call.
+        """
         width = q.shape[2]
         backend = self if width == self.num_heads else self._head_group_backends[width]
         return backend.forward(q, k, v, **kwargs).reshape(q.shape)
