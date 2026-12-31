@@ -129,6 +129,60 @@ def _time_callable_cuda(
     return _summarize_latencies_us(samples_ms), graphed
 
 
+def _resolve_pool_geometry(
+    *,
+    batch_size: int,
+    kv_seq_len: int,
+    seq_len_q: int,
+    is_generation: bool,
+    tokens_per_block: int,
+    pool_max_batch_size: int | None = None,
+    pool_max_kv_len: int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(pool_max_batch_size, max_seq_len, max_tokens)`` for KV cache allocation.
+
+    Keeping ``pool_max_batch_size`` and ``pool_max_kv_len`` fixed across a sweep stabilizes
+    the KV pool page count and attention workspace size so AutoTuner caches populated once
+    at ``max_batch_size`` hit across every ``(batch_size, kv_len)`` point.
+    """
+    eff_max_batch = max(batch_size, int(pool_max_batch_size or batch_size))
+    eff_max_kv = max(kv_seq_len, int(pool_max_kv_len or kv_seq_len))
+    eff_seq_len_q = max(1, seq_len_q) if is_generation else eff_max_kv
+    max_seq_len = eff_max_kv + eff_seq_len_q + tokens_per_block
+    blocks_per_req = (max_seq_len + tokens_per_block - 1) // tokens_per_block + 1
+    max_tokens = max(blocks_per_req * tokens_per_block * eff_max_batch, tokens_per_block * 16)
+    return eff_max_batch, max_seq_len, max_tokens
+
+
+def _fmha_uses_autotuner(fmha_libs: list[Any] | tuple[Any, ...], lib_name: str) -> bool:
+    for fmha in fmha_libs:
+        if getattr(type(fmha), "uses_autotuner", False):
+            return True
+    return lib_name == "cute_dsl_mla"
+
+
+def _maybe_prewarm_autotuner(
+    fmha_libs: list[Any] | tuple[Any, ...],
+    lib_name: str,
+    run_once: Callable[[], None],
+    *,
+    prewarm_autotuner: bool,
+    autotune_ctx_factory: Callable[[], Any] | None = None,
+) -> bool:
+    """Run one AutoTuner tuning pass when ``prewarm_autotuner`` is requested for an autotuned lib."""
+    if not prewarm_autotuner or not _fmha_uses_autotuner(fmha_libs, lib_name):
+        return False
+    if autotune_ctx_factory is None:
+        from tensorrt_llm._torch.autotuner import autotune
+
+        ctx = autotune(tune_mode=True, quiet=True)
+    else:
+        ctx = autotune_ctx_factory()
+    with ctx:
+        run_once()
+    return True
+
+
 def measure_candidate_libraries_gpu(
     sweep: dict[str, Any],
     batch_size: int,
@@ -138,6 +192,9 @@ def measure_candidate_libraries_gpu(
     warmup: int = 10,
     iters: int = 30,
     use_cuda_graph: bool = True,
+    pool_max_batch_size: int | None = None,
+    pool_max_kv_len: int | None = None,
+    prewarm_autotuner: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Measure each candidate FMHA library on the local CUDA GPU for one shape."""
     import torch
@@ -194,10 +251,15 @@ def measure_candidate_libraries_gpu(
         if is_mla
         else int(sweep.get("num_kv_heads", max(1, num_heads // 4)))
     )
-    effective_seq_len_q = max(1, seq_len_q) if is_generation else kv_seq_len
-    max_seq_len = kv_seq_len + effective_seq_len_q + tokens_per_block
-    blocks_per_req = (max_seq_len + tokens_per_block - 1) // tokens_per_block + 1
-    max_tokens = max(blocks_per_req * tokens_per_block * batch_size, tokens_per_block * 16)
+    eff_max_batch, max_seq_len, max_tokens = _resolve_pool_geometry(
+        batch_size=batch_size,
+        kv_seq_len=kv_seq_len,
+        seq_len_q=seq_len_q,
+        is_generation=is_generation,
+        tokens_per_block=tokens_per_block,
+        pool_max_batch_size=pool_max_batch_size,
+        pool_max_kv_len=pool_max_kv_len,
+    )
 
     cache_type = (
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELFKONLY
@@ -215,7 +277,7 @@ def measure_candidate_libraries_gpu(
         head_dim=kv_head_dim,
         tokens_per_block=tokens_per_block,
         max_seq_len=max_seq_len,
-        max_batch_size=batch_size,
+        max_batch_size=eff_max_batch,
         mapping=mapping,
         dtype=str_dtype_to_binding(torch_dtype_to_str(kv_dtype)),
     )
@@ -232,10 +294,11 @@ def measure_candidate_libraries_gpu(
         )
         seq_lens = [seq_len_q] * batch_size
         cached_tokens = [kv_seq_len if is_generation else 0] * batch_size
+        eff_max_kv = max(kv_seq_len, int(pool_max_kv_len or kv_seq_len))
         metadata = TrtllmAttentionMetadata(
-            max_num_requests=batch_size,
+            max_num_requests=eff_max_batch,
             max_num_tokens=max(
-                batch_size * seq_len_q, batch_size * kv_seq_len if is_generation else 0
+                eff_max_batch * seq_len_q, eff_max_batch * eff_max_kv if is_generation else 0
             ),
             kv_cache_manager=kv_cache_manager,
             runtime_features=AttentionRuntimeFeatures(),
@@ -416,6 +479,13 @@ def measure_candidate_libraries_gpu(
                     ) -> None:
                         layer.forward(q_t, k_t, v_t, meta, **fkwargs)
 
+                    _maybe_prewarm_autotuner(
+                        attn._fmha_manager.fmha_libs,
+                        lib,
+                        _run_once,
+                        prewarm_autotuner=prewarm_autotuner,
+                    )
+
                     stats, graphed = _time_callable_cuda(
                         _run_once,
                         warmup=warmup,
@@ -474,6 +544,7 @@ def run_benchmark_plan(
     warmup: int = 10,
     iters: int = 30,
     use_cuda_graph: bool = True,
+    use_autotuner: bool = True,
     bypass_perf_gates_override: bool | None = None,
 ) -> dict[str, Any]:
     """Execute all per-SM benchmark plans and return Schema v2 benchmark results."""
@@ -519,6 +590,9 @@ def run_benchmark_plan(
             kv_seq_len: int,
             *,
             _bypass: bool = bypass,
+            pool_max_batch_size: int | None = None,
+            pool_max_kv_len: int | None = None,
+            prewarm_autotuner: bool = False,
         ) -> dict[str, dict[str, Any]]:
             if measure_fn is not None:
                 return measure_fn(sweep_cfg, batch_size, kv_seq_len)
@@ -530,18 +604,44 @@ def run_benchmark_plan(
                 warmup=warmup,
                 iters=iters,
                 use_cuda_graph=use_cuda_graph,
+                pool_max_batch_size=pool_max_batch_size,
+                pool_max_kv_len=pool_max_kv_len,
+                prewarm_autotuner=prewarm_autotuner,
             )
 
         for sweep in plan.get("sweeps", []):
             raw_kv_lens = sweep.get("kv_lens") or sweep.get("kv_seq_lens") or [4096]
             kv_lens = sorted({int(v) for v in raw_kv_lens})
             batch_sizes = sorted({int(v) for v in (sweep.get("batch_sizes") or [1, 8, 32, 64])})
+            max_batch_size = max(batch_sizes)
+            max_kv_len = max(kv_lens)
+            autotuner_prewarmed = False
             measurements_by_kv: dict[int, dict[int, dict[str, dict[str, Any]]]] = {}
 
             for kv_len in kv_lens:
                 per_batch: dict[int, dict[str, dict[str, Any]]] = {}
-                for b in batch_sizes:
-                    per_batch[b] = _measure(sweep, b, kv_len)
+                # Measure max_batch_size first on the initial KV length so any AutoTuner
+                # backend populates all power-of-2 batch buckets in one pass and hits cache
+                # on every subsequent (B, KV) point.
+                ordered_batches = (
+                    list(reversed(batch_sizes))
+                    if (use_autotuner and not autotuner_prewarmed)
+                    else batch_sizes
+                )
+                for b in ordered_batches:
+                    should_prewarm = (
+                        use_autotuner and not autotuner_prewarmed and b == max_batch_size
+                    )
+                    per_batch[b] = _measure(
+                        sweep,
+                        b,
+                        kv_len,
+                        pool_max_batch_size=max_batch_size,
+                        pool_max_kv_len=max_kv_len,
+                        prewarm_autotuner=should_prewarm,
+                    )
+                    if should_prewarm:
+                        autotuner_prewarmed = True
 
                 # Binary-search refinement around adjacent winner crossovers when >=2 candidates run.
                 if (
@@ -564,7 +664,14 @@ def run_benchmark_plan(
                         if not new_points:
                             break
                         for mid in new_points:
-                            per_batch[mid] = _measure(sweep, mid, kv_len)
+                            per_batch[mid] = _measure(
+                                sweep,
+                                mid,
+                                kv_len,
+                                pool_max_batch_size=max_batch_size,
+                                pool_max_kv_len=max_kv_len,
+                                prewarm_autotuner=False,
+                            )
 
                 measurements_by_kv[kv_len] = per_batch
 
@@ -675,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--no-cuda-graph", action="store_true")
+    parser.add_argument("--no-autotuner", action="store_true")
     parser.add_argument("--no-bypass-perf-gates", action="store_true")
     parser.add_argument("--no-refine-crossovers", action="store_true")
     parser.add_argument("--max-refine-steps", type=int, default=4)
@@ -704,6 +812,7 @@ def main(argv: list[str] | None = None) -> int:
         warmup=args.warmup,
         iters=args.iters,
         use_cuda_graph=not args.no_cuda_graph,
+        use_autotuner=not args.no_autotuner,
         bypass_perf_gates_override=False if args.no_bypass_perf_gates else None,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)

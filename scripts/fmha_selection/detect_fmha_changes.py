@@ -56,6 +56,8 @@ WATCHED_FMHA_GLOBS: tuple[str, ...] = (
     "tensorrt_llm/_torch/attention/backends/fmha/*.py",
     "tensorrt_llm/_torch/attention/backends/prims_ts/*.py",
     "tensorrt_llm/_torch/attention/backends/fp4_mla/*.py",
+    "tensorrt_llm/_torch/attention/kernels/blackwell/mla/*.py",
+    "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py",
     "cpp/tensorrt_llm/thop/*attention*.h",
     "cpp/tensorrt_llm/thop/*attention*.cpp",
     "cpp/tensorrt_llm/thop/*fmha*.h",
@@ -140,6 +142,12 @@ _SUPPORT_METHODS = frozenset(
 )
 _SM_DIR_RE = re.compile(r"^sm(\d+)$")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_CUTE_DSL_CUSTOM_OPS_PATH = "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py"
+_CUTE_DSL_MLA_KERNEL_DIR = "tensorrt_llm/_torch/attention/kernels/blackwell/mla/"
+_CUTE_DSL_MLA_SYMBOL_RE = re.compile(
+    r"^(?:CuteDSL.*Mla.*Runner|cute_dsl_mla_decode_.*)$",
+    re.IGNORECASE,
+)
 
 
 def is_watched_fmha_path(rel_path: str) -> bool:
@@ -175,14 +183,92 @@ def _changed_new_line_numbers(git_diff: str) -> set[int]:
         m = _HUNK_RE.match(line)
         if m:
             cur = int(m.group(2))
-        elif line.startswith(("+++", "---", "-")):
+        elif line.startswith(("+++", "---")):
             continue
+        elif line.startswith("-"):
+            if cur > 0:
+                new_lines.add(cur)
         elif line.startswith("+"):
             new_lines.add(cur)
             cur += 1
         else:
             cur += 1
     return new_lines
+
+
+def _iter_module_statements(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """Flatten top-level statements and blocks inside conditional/try wrappers."""
+    out: list[ast.stmt] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            out.extend(_iter_module_statements(stmt.body))
+            out.extend(_iter_module_statements(stmt.orelse))
+        elif isinstance(stmt, ast.Try):
+            out.extend(_iter_module_statements(stmt.body))
+            for handler in stmt.handlers:
+                out.extend(_iter_module_statements(handler.body))
+            out.extend(_iter_module_statements(stmt.orelse))
+            out.extend(_iter_module_statements(stmt.finalbody))
+        else:
+            out.append(stmt)
+    return out
+
+
+def _find_changed_scoped_symbols(
+    source_path: Path,
+    git_diff: str,
+    symbol_re: re.Pattern[str],
+    *,
+    source_text: str | None = None,
+) -> list[str]:
+    """Return changed symbol names matching ``symbol_re`` within a shared Python module."""
+    if _is_non_functional_py_diff(git_diff):
+        return []
+    if source_text is None:
+        if not source_path.is_file():
+            return []
+        source_text = source_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source_text, filename=str(source_path))
+    except SyntaxError:
+        return ["<unparsed>"]
+
+    changed_lines = _changed_new_line_numbers(git_diff)
+    if not changed_lines:
+        return []
+
+    matched: list[str] = []
+    for node in _iter_module_statements(tree.body):
+        if isinstance(node, ast.ClassDef) and symbol_re.match(node.name):
+            cls_start = getattr(node, "lineno", 0)
+            cls_end = getattr(node, "end_lineno", cls_start) or cls_start
+            if not any(cls_start <= ln <= cls_end for ln in changed_lines):
+                continue
+            member_hits: list[str] = []
+            for member in node.body:
+                m_start = getattr(member, "lineno", 0)
+                m_end = getattr(member, "end_lineno", m_start) or m_start
+                if not any(m_start <= ln <= m_end for ln in changed_lines):
+                    continue
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    member_hits.append(f"{node.name}.{member.name}")
+                elif isinstance(member, (ast.Assign, ast.AnnAssign)):
+                    targets = member.targets if isinstance(member, ast.Assign) else [member.target]
+                    for tgt in targets:
+                        if isinstance(tgt, ast.Name):
+                            member_hits.append(f"{node.name}.{tgt.id}")
+            for sym in member_hits or [node.name]:
+                if sym not in matched:
+                    matched.append(sym)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and symbol_re.match(
+            node.name
+        ):
+            fn_start = getattr(node, "lineno", 0)
+            fn_end = getattr(node, "end_lineno", fn_start) or fn_start
+            if any(fn_start <= ln <= fn_end for ln in changed_lines):
+                if node.name not in matched:
+                    matched.append(node.name)
+    return matched
 
 
 def map_external_dep_change_to_libs(rel_path: str, git_diff: str) -> tuple[list[str], list[str]]:
@@ -594,6 +680,37 @@ def detect_changes(
                     reason=f"External dependency/kernel update ({', '.join(ext_deps)})",
                     source_file=rel_path,
                     phases=["context", "generation"],
+                    needs_benchmark=True,
+                )
+        elif rel_path == _CUTE_DSL_CUSTOM_OPS_PATH:
+            try:
+                head_source = _run_git(repo_root, ["show", f"{head_ref}:{rel_path}"])
+            except RuntimeError:
+                head_source = None
+            matched_syms = _find_changed_scoped_symbols(
+                repo_root / rel_path,
+                diff_text,
+                _CUTE_DSL_MLA_SYMBOL_RE,
+                source_text=head_source,
+            )
+            if matched_syms:
+                _record(
+                    "cute_dsl_mla",
+                    classification="potential_perf_change",
+                    reason="CuTe DSL MLA AutoTuner runner/op updated",
+                    source_file=rel_path,
+                    changed_symbols=matched_syms,
+                    phases=["generation"],
+                    needs_benchmark=True,
+                )
+        elif rel_path.startswith(_CUTE_DSL_MLA_KERNEL_DIR):
+            if not _is_non_functional_py_diff(diff_text):
+                _record(
+                    "cute_dsl_mla",
+                    classification="potential_perf_change",
+                    reason=f"CuTe DSL MLA kernel source changed ({rel_path})",
+                    source_file=rel_path,
+                    phases=["generation"],
                     needs_benchmark=True,
                 )
         elif rel_path.startswith("cpp/"):

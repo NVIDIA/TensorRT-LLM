@@ -660,6 +660,222 @@ def test_trigger_watch_mode_polls_remote_and_retries_on_failure(tmp_path: Path) 
     )
 
 
+def test_detect_cute_dsl_mla_autotuner_and_kernel_paths(tmp_path: Path) -> None:
+    repo = _init_mini_repo(tmp_path)
+    custom_ops = repo / "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py"
+    custom_ops.parent.mkdir(parents=True, exist_ok=True)
+    custom_ops.write_text(
+        "IS_CUTLASS_DSL_AVAILABLE = True\n"
+        "if IS_CUTLASS_DSL_AVAILABLE:\n"
+        "    class CuteDSLGroupedGemmRunner:\n"
+        "        def get_valid_tactics(self):\n"
+        "            return [(128, 128)]\n"
+        "\n"
+        "    class CuteDSLNVMlaDecodeBlackwellRunner:\n"
+        "        def get_valid_tactics(self):\n"
+        "            return [((128, 128), (128, 256), 1, False)]\n"
+        "\n"
+        "    def cute_dsl_mla_decode_fp8_blackwell(q):\n"
+        "        return q\n",
+        encoding="utf-8",
+    )
+    mla_kernel = repo / "tensorrt_llm/_torch/attention/kernels/blackwell/mla/mla_decode_fp8.py"
+    mla_kernel.parent.mkdir(parents=True, exist_ok=True)
+    mla_kernel.write_text("def launch_mla_fp8():\n    return 1\n", encoding="utf-8")
+    c0 = _commit(repo, "add cute dsl mla runner and kernel")
+
+    # Unrelated op inside cute_dsl_custom_ops.py -> ignored (zero false positives).
+    custom_ops.write_text(
+        custom_ops.read_text(encoding="utf-8").replace("[(128, 128)]", "[(128, 256)]"),
+        encoding="utf-8",
+    )
+    c_gemm = _commit(repo, "edit gemm runner")
+    assert (
+        detect_fmha_changes.detect_changes(repo, base_ref=c0, head_ref=c_gemm)["needs_update"]
+        is False
+    )
+
+    # AutoTuner tactic edit inside CuteDSLNVMlaDecodeBlackwellRunner -> cute_dsl_mla generation.
+    custom_ops.write_text(
+        custom_ops.read_text(encoding="utf-8").replace(
+            "[((128, 128), (128, 256), 1, False)]",
+            "[((128, 128), (128, 256), 1, False), ((128, 128), (128, 256), 1, True)]",
+        ),
+        encoding="utf-8",
+    )
+    c_tactic = _commit(repo, "add persistent tactic")
+    m_tactic = detect_fmha_changes.detect_changes(repo, base_ref=c_gemm, head_ref=c_tactic)
+    assert m_tactic["needs_benchmark"] is True
+    assert len(m_tactic["affected_backends"]) == 1
+    b_tactic = m_tactic["affected_backends"][0]
+    assert b_tactic["table_backend"] == "cute_dsl_mla"
+    assert b_tactic["affected_phases"] == ["generation"]
+    assert "CuteDSLNVMlaDecodeBlackwellRunner.get_valid_tactics" in b_tactic["changed_symbols"]
+
+    # Custom op entrypoint edit -> cute_dsl_mla generation.
+    custom_ops.write_text(
+        custom_ops.read_text(encoding="utf-8").replace("return q", "return q * 1"),
+        encoding="utf-8",
+    )
+    c_op = _commit(repo, "edit mla decode op")
+    m_op = detect_fmha_changes.detect_changes(repo, base_ref=c_tactic, head_ref=c_op)
+    assert m_op["needs_benchmark"] is True
+    assert m_op["affected_backends"][0]["changed_symbols"] == ["cute_dsl_mla_decode_fp8_blackwell"]
+
+    # Comment-only kernel edit -> ignored; functional kernel edit -> cute_dsl_mla generation.
+    mla_kernel.write_text(mla_kernel.read_text(encoding="utf-8") + "# note\n", encoding="utf-8")
+    c_k_comment = _commit(repo, "kernel comment")
+    assert (
+        detect_fmha_changes.detect_changes(repo, base_ref=c_op, head_ref=c_k_comment)[
+            "needs_update"
+        ]
+        is False
+    )
+
+    mla_kernel.write_text(
+        mla_kernel.read_text(encoding="utf-8").replace("return 1", "return 2"), encoding="utf-8"
+    )
+    c_k_perf = _commit(repo, "kernel perf")
+    m_k = detect_fmha_changes.detect_changes(repo, base_ref=c_k_comment, head_ref=c_k_perf)
+    assert m_k["needs_benchmark"] is True
+    assert m_k["affected_backends"][0]["table_backend"] == "cute_dsl_mla"
+    assert m_k["affected_backends"][0]["affected_phases"] == ["generation"]
+
+
+def test_benchmark_autotuner_single_pass_prewarm_and_fixed_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Fixed pool geometry stays identical across all (B, KV) points in a sweep.
+    geom_small = benchmark_fmha_candidates._resolve_pool_geometry(
+        batch_size=1,
+        kv_seq_len=1024,
+        seq_len_q=1,
+        is_generation=True,
+        tokens_per_block=64,
+        pool_max_batch_size=64,
+        pool_max_kv_len=16384,
+    )
+    geom_large = benchmark_fmha_candidates._resolve_pool_geometry(
+        batch_size=64,
+        kv_seq_len=16384,
+        seq_len_q=1,
+        is_generation=True,
+        tokens_per_block=64,
+        pool_max_batch_size=64,
+        pool_max_kv_len=16384,
+    )
+    assert geom_small == geom_large
+
+    # 2. _maybe_prewarm_autotuner only runs when requested and backend uses AutoTuner.
+    class _AutoTunedFmha:
+        uses_autotuner = True
+
+    class _StaticFmha:
+        uses_autotuner = False
+
+    calls: list[str] = []
+
+    class _Ctx:
+        def __enter__(self) -> None:
+            calls.append("enter")
+
+        def __exit__(self, *_exc: Any) -> None:
+            calls.append("exit")
+
+    assert (
+        benchmark_fmha_candidates._maybe_prewarm_autotuner(
+            [_StaticFmha()],
+            "prims_ts",
+            lambda: calls.append("run"),
+            prewarm_autotuner=True,
+            autotune_ctx_factory=_Ctx,
+        )
+        is False
+    )
+    assert calls == []
+    assert (
+        benchmark_fmha_candidates._maybe_prewarm_autotuner(
+            [_AutoTunedFmha()],
+            "cute_dsl_mla",
+            lambda: calls.append("run"),
+            prewarm_autotuner=True,
+            autotune_ctx_factory=_Ctx,
+        )
+        is True
+    )
+    assert calls == ["enter", "run", "exit"]
+
+    # 3. run_benchmark_plan fixes pool bounds and prewarms AutoTuner ONCE at max_batch_size.
+    repo = _init_mini_repo(tmp_path)
+    recorded_calls: list[tuple[int, int, int | None, int | None, bool]] = []
+
+    def _fake_gpu_measure(
+        sweep: dict[str, Any],
+        batch_size: int,
+        kv_seq_len: int,
+        *,
+        pool_max_batch_size: int | None = None,
+        pool_max_kv_len: int | None = None,
+        prewarm_autotuner: bool = False,
+        **_kwargs: Any,
+    ) -> dict[str, dict[str, Any]]:
+        recorded_calls.append(
+            (batch_size, kv_seq_len, pool_max_batch_size, pool_max_kv_len, prewarm_autotuner)
+        )
+        return {"cute_dsl_mla": {"status": "ok", "median_us": 10.0 + batch_size * 0.1}}
+
+    monkeypatch.setattr(
+        benchmark_fmha_candidates, "measure_candidate_libraries_gpu", _fake_gpu_measure
+    )
+    plan = {
+        "schema_version": 2,
+        "plans": [
+            {
+                "sm_versions": [100],
+                "changed_backends": ["cute_dsl_mla"],
+                "sweeps": [
+                    {
+                        **_sample_mla_sig(100, "generation"),
+                        "candidate_libs": ["cute_dsl_mla"],
+                        "batch_sizes": [1, 8, 64],
+                        "kv_lens": [1024, 4096],
+                    }
+                ],
+            }
+        ],
+    }
+    res = benchmark_fmha_candidates.run_benchmark_plan(
+        plan,
+        repo_root=repo,
+        gpu_env={"cuda_available": True, "sm_version": 100},
+        refine_crossovers=False,
+    )
+    assert len(recorded_calls) == 6
+    assert all(c[2] == 64 and c[3] == 4096 for c in recorded_calls)
+    prewarm_calls = [c for c in recorded_calls if c[4]]
+    assert len(prewarm_calls) == 1
+    assert recorded_calls[0] == (64, 1024, 64, 4096, True)
+    # Output records remain sorted ascending by (kv_len, batch_size).
+    assert [(r["kv_len"], r["batch_size"]) for r in res["records"]] == [
+        (1024, 1),
+        (1024, 8),
+        (1024, 64),
+        (4096, 1),
+        (4096, 8),
+        (4096, 64),
+    ]
+
+    recorded_calls.clear()
+    benchmark_fmha_candidates.run_benchmark_plan(
+        plan,
+        repo_root=repo,
+        gpu_env={"cuda_available": True, "sm_version": 100},
+        refine_crossovers=False,
+        use_autotuner=False,
+    )
+    assert all(not c[4] for c in recorded_calls)
+
+
 def test_workflow_and_skill_reference_valid_scripts() -> None:
     wf = _REPO_ROOT / ".github/workflows/fmha-selection-sync.yml"
     skill = _REPO_ROOT / ".devin/skills/fmha-perf-table-updater/SKILL.md"
@@ -671,3 +887,5 @@ def test_workflow_and_skill_reference_valid_scripts() -> None:
         "scripts/fmha_selection/trigger_perf_table_update.py",
     ):
         assert script in wf_text and (_REPO_ROOT / script).is_file()
+    assert "tensorrt_llm/_torch/attention/kernels/blackwell/mla/**" in wf_text
+    assert "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py" in wf_text
