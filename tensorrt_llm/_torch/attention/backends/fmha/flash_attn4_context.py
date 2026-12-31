@@ -21,10 +21,13 @@ requests retain the normal FMHA fallback. This library adds no quantization.
 
 from __future__ import annotations
 
+from itertools import accumulate
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 
 from ..interface import AttentionForwardArgs, AttentionInputType, PredefinedAttentionMask
@@ -148,6 +151,41 @@ def _layout_supported(
         and output.is_contiguous()
         and output.data_ptr() % 16 == 0
     )
+
+
+class _ContextCopySite(device_copy.CopySiteEnum):
+    OFFSETS = ("flash_attn4_context.offsets", device_copy.Direction.H2D)
+
+
+def _context_offsets(
+    metadata: TrtllmAttentionMetadata, lengths: list[int], device: torch.device
+) -> torch.Tensor:
+    """Reuse the encoder's GPU offsets or build them once for all layers in this step."""
+    cu = metadata.cu_q_seqlens
+    if (
+        cu is not None
+        and cu.device == device
+        and cu.dtype == torch.int32
+        and cu.shape == (len(lengths) + 1,)
+        and cu.is_contiguous()
+    ):
+        return cu
+
+    # Encoder-only forwards can reuse metadata with different segment boundaries.
+    key = (device, tuple(lengths))
+    caches = metadata.fmha_step_caches
+    cu = caches.get("flash_attn4_context", {}).get(key)
+    if cu is None:
+        offsets = torch.tensor(
+            list(accumulate(lengths, initial=0)),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=prefer_pinned(),
+        )
+        cu = torch.empty_like(offsets, device=device)
+        device_copy.copy(_ContextCopySite.OFFSETS, cu, offsets)
+        caches["flash_attn4_context"] = {key: cu}
+    return cu
 
 
 @fmha_lib("flash_attn4_context")
@@ -275,52 +313,31 @@ class FlashAttn4ContextFmha(Fmha):
         if fwd is None:
             raise RuntimeError("FlashAttention-4 became unavailable after FMHA selection")
         scale = 1.0 / (dim**0.5 * attn.q_scaling)
-        uniform = min_length * len(lengths) == tokens
-        if not uniform:
-            # Encoder self-attention shares Q and KV boundaries. Reuse the device
-            # offsets from prepare_encoder_attn_metadata across all vision layers.
-            cu = metadata.cu_q_seqlens
-            if (
-                cu is not None
-                and cu.device == q.device
-                and cu.dtype == torch.int32
-                and cu.shape == (len(lengths) + 1,)
-                and cu.is_contiguous()
-            ):
-                max_length = max(lengths)
-                packed_shape = (tokens, heads, dim)
-                fwd(
-                    q.view(packed_shape),
-                    k.view(packed_shape),
-                    v.view(packed_shape),
-                    cu_seqlens_q=cu,
-                    cu_seqlens_k=cu,
-                    max_seqlen_q=max_length,
-                    max_seqlen_k=max_length,
-                    softmax_scale=scale,
-                    causal=False,
-                    out=output[:tokens].view(packed_shape),
-                )
-                return
+        if min_length * len(lengths) == tokens:
+            dense_shape = (len(lengths), min_length, heads, dim)
+            fwd(
+                q.view(dense_shape),
+                k.view(dense_shape),
+                v.view(dense_shape),
+                softmax_scale=scale,
+                causal=False,
+                out=output[:tokens].view(dense_shape),
+            )
+            return
 
-        # Equal lengths need one dense call. Group runs if device offsets are unavailable.
-        offset, index = 0, 0
-        while index < len(lengths):
-            length = lengths[index]
-            end = len(lengths) if uniform else index + 1
-            while end < len(lengths) and lengths[end] == length:
-                end += 1
-            count = end - index
-            if length:
-                rows = slice(offset, offset + count * length)
-                shape = (count, length, heads, dim)
-                fwd(
-                    q[rows].view(shape),
-                    k[rows].view(shape),
-                    v[rows].view(shape),
-                    softmax_scale=scale,
-                    causal=False,
-                    out=output[rows].view(shape),
-                )
-            offset += count * length
-            index = end
+        # Encoder self-attention uses the same segment boundaries for Q and KV.
+        cu = _context_offsets(metadata, lengths, q.device)
+        max_length = max(lengths)
+        packed_shape = (tokens, heads, dim)
+        fwd(
+            q.view(packed_shape),
+            k.view(packed_shape),
+            v.view(packed_shape),
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_q=max_length,
+            max_seqlen_k=max_length,
+            softmax_scale=scale,
+            causal=False,
+            out=output[:tokens].view(packed_shape),
+        )

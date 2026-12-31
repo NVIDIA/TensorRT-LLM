@@ -89,6 +89,7 @@ def _case(
         cu_q_seqlens=torch.tensor(
             list(accumulate(lengths, initial=0)), dtype=torch.int32, device="cuda"
         ),
+        fmha_step_caches={},
         is_cuda_graph=False,
         kv_cache_manager=None,
         kv_cache_params=None,
@@ -129,19 +130,29 @@ def test_context_segments_match_reference(
     monkeypatch.setattr(flash_attn4_context, "fa4_forward", lambda: run)
     assert fmha.is_supported(*operands, metadata, args)
     fmha.forward(*operands, metadata, args)
-    assert run.call_count == (1 if offsets else 2)
-    first = run.call_args_list[0].kwargs
+    run.assert_called_once()
+    first = run.call_args.kwargs
     assert first["out"].data_ptr() == storage.data_ptr()
     assert metadata.seq_lens is not None
     segments = metadata.seq_lens.tolist()
-    if offsets and len(set(segments)) > 1:
+    if len(set(segments)) > 1:
         assert first["out"].shape == (sum(segments), 16, 72)
-        assert first["cu_seqlens_q"] is first["cu_seqlens_k"] is metadata.cu_q_seqlens
+        cu = first["cu_seqlens_q"]
+        assert cu is first["cu_seqlens_k"]
         assert first["max_seqlen_q"] == first["max_seqlen_k"] == max(segments)
+        if offsets:
+            assert cu is metadata.cu_q_seqlens
+        else:
+            assert metadata.cu_q_seqlens is None
+            assert cu.tolist() == list(accumulate(segments, initial=0))
+            # The next layer shares the offsets without updating the encoder's own fields.
+            next_layer = FlashAttn4ContextFmha(owner)
+            next_layer.forward(*operands, metadata, args)
+            assert run.call_count == 2
+            assert run.call_args.kwargs["cu_seqlens_q"] is cu
     else:
         assert "cu_seqlens_q" not in first
-        if len(set(segments)) == 1:
-            assert first["out"].shape == (len(segments), segments[0], 16, 72)
+        assert first["out"].shape == (len(segments), segments[0], 16, 72)
     offset = 0
     for length in segments:
         if not length:
@@ -220,6 +231,8 @@ def test_full_window_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+flash_attn4_context")
     attention = TrtllmAttention(layer_idx=0, num_heads=16, num_kv_heads=16, head_dim=72)
     assert FlashAttn4ContextFmha.is_available(attention)
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-flash_attn4_context")
+    baseline = TrtllmAttention(layer_idx=0, num_heads=16, num_kv_heads=16, head_dim=72)
     lengths = [8, 13]
     metadata = TrtllmAttentionMetadata(max_num_requests=8, max_num_tokens=32, kv_cache_manager=None)
     prepare_encoder_attn_metadata(lengths, metadata, max_seq_len=32)
@@ -245,7 +258,22 @@ def test_full_window_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         forward(self, q, k, v, metadata, forward_args)
 
     monkeypatch.setattr(FlashAttn4ContextFmha, "forward", record_dispatch)
+    fwd = flash_attn4_context.fa4_forward()
+    assert fwd is not None
+    run = Mock(wraps=fwd)
+    monkeypatch.setattr(flash_attn4_context, "fa4_forward", lambda: run)
+    cu = metadata.cu_q_seqlens
+    assert cu is not None and cu.is_cuda
+    reference = baseline.forward(
+        qkv,
+        None,
+        None,
+        metadata,
+        forward_args=AttentionForwardArgs(attention_mask=PredefinedAttentionMask.FULL),
+    )
+    run.assert_not_called()
     for window, expected in ((None, [32]), (4, [32]), (None, [32, 32])):
+        run.reset_mock()
         output = attention.forward(
             qkv,
             None,
@@ -258,3 +286,10 @@ def test_full_window_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         assert isinstance(output, torch.Tensor)
         assert output.shape == (sum(lengths), 16 * 72)
         assert used == expected
+        if window is None:
+            run.assert_called_once()
+            kwargs = run.call_args.kwargs
+            assert kwargs["cu_seqlens_q"] is kwargs["cu_seqlens_k"] is cu
+            torch.testing.assert_close(output, reference, atol=0.02, rtol=0.02)
+        else:
+            run.assert_not_called()
