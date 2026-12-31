@@ -2283,12 +2283,23 @@ TEST_F(KvCacheManagerV2DiskIoTest, DefaultConfigDoesNotBypassHostForCompletedRet
     EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
 
     // With bypassHostOnRetainedCopy disabled by default, GPU eviction follows the standard GPU -> Host path.
+    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const totalHotSlots = storage().getStatistics(kHotLevel, hotGroup).total;
+    auto const hostSlotBytes = static_cast<int64_t>(storage().slotSize(kHostLevel, hostGroup).at(PoolIndex{0}));
     auto const encodeBefore = codecObserver->encodeCalls;
+    static_cast<void>(mManager->getAndResetIterationStats());
     {
-        auto const apiLock = mManager->lockExclusive();
-        pressure(kHotLevel);
+        auto evictor = mManager->createKvCache({}, {}, mNextCacheId++);
+        ASSERT_TRUE(evictor->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_TRUE(evictor->resize(static_cast<int>(totalHotSlots) * mManager->tokensPerBlock()));
+        evictor->close();
     }
     EXPECT_GT(codecObserver->encodeCalls, encodeBefore);
+    auto const offloadStats = mManager->getAndResetIterationStats();
+    ASSERT_NE(offloadStats.find(mLifeCycle), offloadStats.end());
+    EXPECT_EQ(offloadStats.at(mLifeCycle).iterOffloadBlocks, 4);
+    EXPECT_EQ(offloadStats.at(mLifeCycle).iterOffloadBytes, 4 * hostSlotBytes);
     for (auto const* page : pages)
     {
         EXPECT_EQ(page->cacheLevel, kHostLevel);
@@ -2338,22 +2349,34 @@ TEST_F(KvCacheManagerV2DiskIoTest, BypassHostForCompletedRetainedDiskCopy)
     EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
 
     // Evict GPU pages. All 4 droppable pages hold completed retained Disk copies and bypass Host.
+    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const totalHotSlots = storage().getStatistics(kHotLevel, hotGroup).total;
     auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
     auto const hostFreeBefore = storage().getStatistics(kHostLevel, hostGroup).free;
     auto const encodeBefore = codecObserver->encodeCalls;
     auto const reusedBefore = storage().diskCopyCounters().reused;
     static_cast<void>(mManager->getAndResetDiskIoStats());
+    static_cast<void>(mManager->getAndResetIterationStats());
     eventSink->levelUpdates.clear();
 
     {
+        auto evictor = mManager->createKvCache({}, {}, mNextCacheId++);
+        ASSERT_TRUE(evictor->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_TRUE(evictor->resize(static_cast<int>(totalHotSlots) * mManager->tokensPerBlock()));
+        evictor->close();
+    }
+    {
         auto const apiLock = mManager->lockExclusive();
-        pressure(kHotLevel);
         storage().flushDiskIo();
     }
 
     EXPECT_EQ(codecObserver->encodeCalls, encodeBefore);
     EXPECT_EQ(storage().getStatistics(kHostLevel, hostGroup).free, hostFreeBefore);
     EXPECT_EQ(storage().diskCopyCounters().reused, reusedBefore + 4U);
+    auto const offloadStats = mManager->getAndResetIterationStats();
+    auto const statsIt = offloadStats.find(mLifeCycle);
+    EXPECT_EQ(statsIt == offloadStats.end() ? 0 : statsIt->second.iterOffloadBlocks, 0);
+    EXPECT_EQ(statsIt == offloadStats.end() ? 0 : statsIt->second.iterOffloadBytes, 0);
     auto const ioStats = mManager->getAndResetDiskIoStats();
     EXPECT_EQ(ioStats.writeBytes, 0U);
     EXPECT_EQ(ioStats.writeOps, 0U);
@@ -2372,9 +2395,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, BypassHostForCompletedRetainedDiskCopy)
     EXPECT_EQ(directTransitions, 4U);
 
     // Poison GPU storage and verify bit-exact restore from the reused Disk slots.
-    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
     auto const pageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
-    auto const totalHotSlots = storage().getStatistics(kHotLevel, hotGroup).total;
     auto const hotBase = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{0}, PoolIndex{0}));
     ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(hotBase), 0xCC, pageBytes * totalHotSlots, mStream), cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);

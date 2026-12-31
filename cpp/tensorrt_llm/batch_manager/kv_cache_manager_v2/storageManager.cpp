@@ -4648,9 +4648,47 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         updateReadyEvents.run();
 
         trimRetainedPageIndices(pageIndices);
-        if (migrationRecorder && !defrag)
+        if (migrationRecorder && !defrag && numNewSlots > 0)
         {
-            migrationRecorder(srcPages, dstSlots, srcLevel, dstLevel);
+            if (numNewSlots == numSlots)
+            {
+                migrationRecorder(srcPages, dstSlots, srcLevel, dstLevel);
+            }
+            else
+            {
+                std::vector<SharedPtr<Page>> copiedPages;
+                std::vector<Slot> copiedSlots;
+                std::vector<std::size_t> copiedIndices;
+                copiedPages.reserve(static_cast<std::size_t>(numNewSlots));
+                copiedSlots.reserve(static_cast<std::size_t>(numNewSlots));
+                copiedIndices.reserve(static_cast<std::size_t>(numNewSlots));
+                for (std::size_t i = 0; i < srcPages.size(); ++i)
+                {
+                    if (!reusedCopy.at(i))
+                    {
+                        copiedPages.push_back(srcPages.at(i));
+                        copiedIndices.push_back(i);
+                        copiedSlots.push_back(std::move(dstSlots.at(i)));
+                    }
+                }
+                auto restoreCopiedSlots = [&]() noexcept
+                {
+                    for (std::size_t k = 0; k < copiedSlots.size(); ++k)
+                    {
+                        dstSlots.at(copiedIndices.at(k)) = std::move(copiedSlots.at(k));
+                    }
+                };
+                try
+                {
+                    migrationRecorder(copiedPages, copiedSlots, srcLevel, dstLevel);
+                }
+                catch (...)
+                {
+                    restoreCopiedSlots();
+                    throw;
+                }
+                restoreCopiedSlots();
+            }
         }
         std::set<std::pair<std::string, int>> emittedCacheLevelUpdates;
         bool const emitCacheLevelUpdates
