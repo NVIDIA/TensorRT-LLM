@@ -52,6 +52,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator
 
 LOG = logging.getLogger("gateway")
 
@@ -76,6 +77,7 @@ STRIP_REQUEST_HEADERS = {
 
 MAX_HEAD_BYTES = 64 * 1024
 RELAY_CHUNK = 64 * 1024
+MAX_SSE_EVENT_BYTES = 1024 * 1024
 PENDING_VISIBILITY_GRACE = 60
 
 # Identity used when a client sends no key at all. It is an ordinary allowlist
@@ -477,10 +479,21 @@ class SseTracker:
         self._event = b""
         self.terminal = False
 
-    def feed(self, payload: bytes) -> bytes:
-        """Return the prefix that a client can consume without a partial event."""
-        if not payload:
-            return b""
+    def feed(self, payload: bytes) -> Iterator[bytes]:
+        """Yield complete prefixes, or fail if an unfinished event exceeds the limit."""
+        offset = 0
+        while offset < len(payload):
+            # Limit only the buffered event, not the total bytes in this read.
+            capacity = MAX_SSE_EVENT_BYTES - len(self._buffer)
+            if capacity <= 0:
+                raise ValueError("SSE event exceeds %d bytes" % MAX_SSE_EVENT_BYTES)
+            part = payload[offset : offset + capacity]
+            offset += len(part)
+            ready = self._feed(part)
+            if ready:
+                yield ready
+
+    def _feed(self, payload: bytes) -> bytes:
         start = len(self._buffer)
         ready = 0
         if self._after_cr and payload.startswith(b"\n"):
@@ -557,8 +570,7 @@ class BufferedUpstream:
 async def emit_sse_payload(
     writer: asyncio.StreamWriter, tracker: SseTracker, payload: bytes
 ) -> None:
-    ready = tracker.feed(payload)
-    if ready:
+    for ready in tracker.feed(payload):
         writer.write(chunk_frame(ready))
         await writer.drain()
 
