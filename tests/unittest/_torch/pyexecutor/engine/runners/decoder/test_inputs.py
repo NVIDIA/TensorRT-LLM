@@ -1339,6 +1339,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         tail = torch.full((3, 1, 2), 80, dtype=torch.int64, device="cuda")
         last = torch.full((3, 1, 1), 82, dtype=torch.int32, device="cuda")
         spans = [(0, 3, first), (3, 6, second), (7, 8, cpu), (8, 10, tail), (10, 11, last)]
+        original = tuple(spans)
         merged = list(_coalesce_device_mrope_spans(spans))
         self.assertEqual([(s, e) for s, e, _ in merged], [(0, 6), (7, 8), (8, 10), (10, 11)])
         self.assertIs(merged[1][2], cpu)
@@ -1350,7 +1351,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             context_prompt_lookahead=None,
         )
         host.lists.position_ids.extend(range(11))
-        host.lists.mrope_position_ids.extend(spans)
+        host.lists.mrope_position_ids.extend(original)
         host.total_num_tokens = 11
         positions = preparer._buffers.mrope_position_ids_cuda
         assert positions is not None
@@ -1362,15 +1363,15 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
             .expand(3, 1, 11)
             .clone()
         )
-        for start, end, source in spans:
+        for start, end, source in original:
             expected[:, :, start:end].copy_(source[:, :, : end - start])
         torch.testing.assert_close(positions[:, :, :11], expected, atol=0, rtol=0)
         self.assertTrue(torch.all(positions[:, :, 11:] == 123).item())
-        self.assertEqual(
-            [(s, e) for s, e, _ in host.lists.mrope_position_ids], [(s, e) for s, e, _ in spans]
-        )
-        for got, original in zip(host.lists.mrope_position_ids, spans):
-            self.assertIs(got[2], original[2])
+        for actual in (spans, host.lists.mrope_position_ids):
+            self.assertEqual(len(actual), len(original))
+            for got, saved in zip(actual, original, strict=True):
+                self.assertEqual(got[:2], saved[:2])
+                self.assertIs(got[2], saved[2])
 
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
         for backend in PrefillCudaGraphBackend:
