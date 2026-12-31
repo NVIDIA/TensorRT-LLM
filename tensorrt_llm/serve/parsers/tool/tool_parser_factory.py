@@ -14,7 +14,10 @@ class ToolParserFactory:
 
     @staticmethod
     def create_tool_parser(
-        tool_parser: str, *, grammar_constrained: bool = False
+        tool_parser: str,
+        *,
+        grammar_constrained: bool = False,
+        grammar_constrained_tools: frozenset[str] = frozenset(),
     ) -> BaseToolParser:
         try:
             tool_parser_class = ToolParserFactory.parsers[tool_parser.lower()]
@@ -25,4 +28,5 @@ class ToolParserFactory:
             ) from e
         parser = tool_parser_class()
         parser.grammar_constrained = grammar_constrained
+        parser.grammar_constrained_tools = grammar_constrained_tools
         return parser

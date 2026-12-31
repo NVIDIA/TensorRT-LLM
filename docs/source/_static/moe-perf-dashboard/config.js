@@ -77,6 +77,7 @@ window.MOE_DASHBOARD_CONFIG = {
     { key: "comm",          label: "Comm",     emphasis: true },
     { key: "moe_ep_size",   label: "MoE EP" },
     { key: "moe_tp_size",   label: "MoE TP" },
+    { key: "use_low_precision_moe_combine", label: "Use Low Precision Combine" },
     // num_chunks stays in the data (reserved) but is not displayed for now.
   ],
 

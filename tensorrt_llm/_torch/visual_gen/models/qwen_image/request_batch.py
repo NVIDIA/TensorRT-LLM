@@ -64,13 +64,14 @@ class QwenImageBatchLayout:
         *,
         attention_mask: torch.Tensor | None,
         timestep: torch.Tensor | None,
+        token_tags: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         text_length = max(self.text_lengths)
         packed_qkv = q.stride(1) == q.shape[-1] + k.shape[-1] + v.shape[-1]
         outputs = []
         offset = 0
-        for count, length, mask_is_none in zip(
-            self.sample_counts, self.text_lengths, self.mask_is_none, strict=True
+        for group_idx, (count, length, mask_is_none) in enumerate(
+            zip(self.sample_counts, self.text_lengths, self.mask_is_none, strict=True)
         ):
             end = offset + count
             parts = [
@@ -83,12 +84,16 @@ class QwenImageBatchLayout:
                 parts = torch.cat(parts, dim=-1).split(
                     [q.shape[-1], k.shape[-1], v.shape[-1]], dim=-1
                 )
-            token_tags = modality_tags(
-                (Modality.TEXT, length),
-                (Modality.VISUAL, parts[0].shape[1] - length),
-                device=q.device,
+            group_tags = (
+                token_tags[group_idx]
+                if token_tags is not None
+                else modality_tags(
+                    (Modality.TEXT, length),
+                    (Modality.VISUAL, parts[0].shape[1] - length),
+                    device=q.device,
+                )
             )
-            kwargs = {"token_tags": token_tags}
+            kwargs = {"token_tags": group_tags}
             if not mask_is_none:
                 if attention_mask is None:
                     raise ValueError("Qwen batch layout requires the original attention mask")
