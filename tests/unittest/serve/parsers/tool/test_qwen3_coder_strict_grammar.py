@@ -233,6 +233,26 @@ def test_named_tool_choice_returns_call_prefix_and_xml_grammar(compiler):
     ]
 
 
+@pytest.mark.parametrize("strict", [False, None, True])
+def test_named_tool_choice_uses_the_schema_whatever_strict_is(compiler, strict):
+    # A named tool_choice forces the schema, as the JSON path does.
+    tools = [_tool("get_weather", _WEATHER, strict=strict)]
+    _, guided = _build_forced_tool_call_decoding(tools, "qwen3_coder", "get_weather")
+    stag = guided.structural_tag
+    assert _accepts(compiler, stag, _GOOD_BODY)
+    assert not _accepts(
+        compiler,
+        stag,
+        "<parameter=location>\nParis\n</parameter>\n<parameter=days>\nsoon\n</parameter>\n"
+        "</function>\n</tool_call>",
+    )
+    # "days" is required.
+    assert not _accepts(
+        compiler, stag, "<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>"
+    )
+    assert Qwen3CoderToolParser().constrained_tool_names(tools, forced=True) == {"get_weather"}
+
+
 def test_named_tool_choice_without_parameters(compiler):
     tools = [_tool("ping")]
     prefix, guided = _build_forced_tool_call_decoding(tools, "qwen3_coder", "ping")
@@ -555,3 +575,18 @@ def test_strict_tools_without_a_backend_keep_the_parser_recovery(tmp_path, monke
         tool_choice="auto",
     )
     assert _calls(choice) == [("get_weather", {"location": "Paris", "days": 3})]
+
+
+def test_named_call_uses_the_first_tool_with_the_name(tmp_path, monkeypatch):
+    # The first "get_weather" has no XML grammar, so its call is not
+    # constrained. The parser must keep its recovery of an unclosed
+    # parameter, even though the second schema compiles.
+    _, _, choice = _chat(
+        tmp_path,
+        monkeypatch,
+        "xgrammar",
+        "<parameter=query>\nrain\n</function>\n</tool_call>",
+        tools=[_tool("get_weather", _OPEN), _tool("get_weather", _WEATHER)],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+    )
+    assert _calls(choice) == [("get_weather", {"query": "rain"})]

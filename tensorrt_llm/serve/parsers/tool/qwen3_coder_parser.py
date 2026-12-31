@@ -337,6 +337,9 @@ class Qwen3CoderToolParser(BaseToolParser):
         cannot express it as XML parameter blocks.
         """
         tool_dict = tool.model_dump(exclude_none=True)
+        # xgrammar drops the schema of a tool with strict=False. The callers
+        # select the tools to constrain, so the grammar always uses the schema.
+        tool_dict["function"].pop("strict", None)
         # Keep the key order: the grammar writes parameters in schema order.
         result = _parameter_grammar(json.dumps(tool_dict))
         if isinstance(result, ValueError):
