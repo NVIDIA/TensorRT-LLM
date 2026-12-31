@@ -114,6 +114,7 @@ def _executor(
     executor.iter_counter = 0
     executor._resource_governor_enabled = False
     executor._is_kv_manager_v2 = True
+    executor.kv_cache_manager = SimpleNamespace(has_pending_preemption=lambda: False)
     executor._mm_encoder_item_scheduling_enabled = False
     executor.kv_connector_manager = None
     executor.kv_cache_transceiver = Mock()
@@ -347,7 +348,6 @@ def test_finish_first_delivers_staged_responses_before_launch(monkeypatch):
     executor.force_terminate_ctx_for_partial_reuse = False
     executor.first_content_emit_iters = 1
     executor.stream_interval = 1
-    executor.kv_cache_manager = SimpleNamespace(has_pending_preemption=lambda: False)
     executor._staged_responses = []
     executor._merged_transfer_flush = None
     executor.dist.rank = 0
