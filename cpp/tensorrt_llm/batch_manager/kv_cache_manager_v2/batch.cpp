@@ -16,6 +16,8 @@
  */
 
 #include "kv_cache_manager_v2/batch.h"
+#include "kv_cache_manager_v2/utils/funcGuard.h"
+#include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 
 #include "kv_cache_manager_v2/batchedPageCopy.h"
 
@@ -176,6 +178,11 @@ Batch::Batch(KvCacheManager& manager, CUstream stream, std::vector<IndexTableSpe
     // Everything above is staged on the Batch's stream. A consumer reading this Batch from
     // another stream has nothing ordering it against that, so the state is made visible here.
     cuCheck(cuStreamSynchronize(cudaStream()));
+    auto const apiLock = mManager->lockExclusive();
+    KVCM2_REJECT_IF_POISONED();
+    TLLM_CHECK_WITH_INFO(mManager->mMemoryState == KvCacheManager::MemoryState::kActive,
+        "Cannot create a Batch while cache memory is released");
+    mManager->mLivingBatches.insert(this);
 }
 
 void Batch::_allocateCopyDesc()
@@ -199,6 +206,12 @@ void Batch::_allocateCopyDesc()
 
         for (auto const& run : runs)
         {
+            // A fetch copies such a pool's units a CTA each, so its grid needs a CTA for
+            // every item the list can hold.
+            if (run.layout.chunkBytes >= kSparseCtaCopyMinChunkBytes)
+            {
+                scratch.fetchCopiesByCta = true;
+            }
             // A run is consecutive buffers of one pool, which can span layers: a pool holds
             // every layer's buffer of one size. An index table spec covers one layer's
             // run of a pool (sparseIndexTableSpecs), so each buffer names its own table,
@@ -222,10 +235,42 @@ void Batch::_allocateCopyDesc()
                 desc.deviceBase = run.deviceBase
                     + static_cast<uint64_t>(_sparseArena(lcId).shape().bufferSlotInPool[static_cast<size_t>(buffer)])
                         * run.cellsPerBuffer * run.bufferBytes;
-                desc.leaseStride = static_cast<uint32_t>(run.cellsPerLease) * run.bufferBytes;
+                desc.cellsPerLease = static_cast<uint32_t>(run.cellsPerLease);
                 desc.cellBytes = run.bufferBytes;
                 desc.layout = run.layout;
                 desc.width = run.width;
+                auto const unitTokens = mManager->sparseCacheUnitTokens(lcId);
+                if (mManager->sparseCacheIncludesPartialUnits(lcId))
+                {
+                    for (auto const& layer : mManager->config().layers)
+                    {
+                        if (std::visit([](auto const& cfg) { return cfg.layerId; }, layer) != id.layerId)
+                        {
+                            continue;
+                        }
+                        for (auto const& config : layerBuffers(layer))
+                        {
+                            if (config.role == id.role && config.sparseWriteBackGranularity != 0)
+                            {
+                                auto const grain = config.sparseWriteBackGranularity;
+                                TLLM_CHECK_WITH_INFO(grain <= UINT16_MAX && unitTokens % grain == 0
+                                        && desc.layout.chunkBytes % unitTokens == 0,
+                                    "Sparse write-back granularity %d of layer %d buffer '%s' must divide "
+                                    "unit_tokens=%d, "
+                                    "and each %u-byte chunk must hold whole tokens",
+                                    grain, id.layerId, config.role.c_str(), unitTokens, desc.layout.chunkBytes);
+                                desc.writeBackGranularity = static_cast<uint16_t>(grain);
+                            }
+                        }
+                    }
+                }
+                if (desc.writeBackGranularity != 0)
+                {
+                    auto tokenLayout = desc.layout;
+                    tokenLayout.chunkBytes = desc.layout.chunkBytes / unitTokens * desc.writeBackGranularity;
+                    tokenLayout.unitStride = tokenLayout.chunkBytes;
+                    desc.width = sparseCopyWidth(tokenLayout, run.hostPageStride, run.bufferBytes);
+                }
 
                 auto const width = static_cast<uint64_t>(sparseCopyWidthBytes(desc.width));
                 TLLM_CHECK_WITH_INFO(desc.hostBase % width == 0 && desc.deviceBase % width == 0,
@@ -265,15 +310,14 @@ int32_t Batch::_flushCapacity(LifeCycleId lifeCycle) const
     // `maxTotalInputTokens / unitTokens + maxBatchSize`. The bound is an aggregate one, and
     // usable only because the list is compacted: indexed by row, every row's slice would
     // have to allow for that row taking the whole budget.
-    int const perPage = mManager->sparseCacheUnitsPerPage(lifeCycle);
-    int const unitTokens = perPage > 0 ? mManager->config().tokensPerBlock / perPage : 0;
+    int const unitTokens = mManager->sparseCacheUnitTokens(lifeCycle);
     if (mMaxTotalInputTokens.has_value() && unitTokens > 0)
     {
         return *mMaxTotalInputTokens / unitTokens + mMaxBatchSize;
     }
-    // Without a budget, a step is assumed to advance capacity by the in-flight headroom in
-    // every row at once, which is what a decode step does.
-    return mMaxBatchSize * mManager->_sparseCacheMaxInFlightUnits(lifeCycle);
+    // Without a budget, a step is assumed to advance history across the in-flight headroom in
+    // every row at once, which is the most a decode step can do.
+    return mMaxBatchSize * mManager->sparseCacheMaxInFlightUnits(lifeCycle);
 }
 
 Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
@@ -286,28 +330,33 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     auto const rows = static_cast<size_t>(mMaxBatchSize);
     auto& scratch = mScratch[lcId];
     scratch.selectionWidth = width;
-    scratch.maxInFlightUnits = mManager->_sparseCacheMaxInFlightUnits(lcId);
+    scratch.maxInFlightUnits = mManager->sparseCacheMaxInFlightUnits(lcId);
     scratch.numLayers = mManager->_sparseCacheLayerCount(lcId);
     auto const layers = static_cast<size_t>(scratch.numLayers);
     // One list for the fetch, holding the worst case of every row missing its whole
-    // selection; one per layer for the write-back, each holding the units the step's token
+    // selection (a growing unit's prefix is restored through restoreWork instead); one per
+    // layer for the write-back, each holding the units the step's token
     // budget can carry across a watermark. The fetch's is the life cycle's, not the
     // selection's: every layer of the selection just resolved reads it, and the next
     // resolve of any selection here overwrites it.
     scratch.fetchWork.capacity = static_cast<int32_t>(rows) * width;
     scratch.fetchWork.numLists = 1;
+    scratch.restoreWork.capacity = mManager->sparseCacheIncludesPartialUnits(lcId) ? mMaxBatchSize : 0;
+    scratch.restoreWork.numLists = 1;
     scratch.flushWork.capacity = _flushCapacity(lcId);
     scratch.flushWork.numLists = scratch.numLayers;
 
     auto const listEntries = [](SparseWorkList const& work)
     { return static_cast<size_t>(work.capacity) * static_cast<size_t>(work.numLists); };
     auto const fetchEntries = listEntries(scratch.fetchWork);
+    auto const restoreEntries = listEntries(scratch.restoreWork);
     auto const flushEntries = listEntries(scratch.flushWork);
     auto const outSlot = rows * static_cast<size_t>(width);
     auto const inFlightSlot = rows * static_cast<size_t>(scratch.maxInFlightUnits);
     auto const flushCount = rows * layers;
 
-    int32_t* cursor = co_yield outSlot + rows + inFlightSlot + 3 * fetchEntries + 3 * flushEntries + flushCount;
+    int32_t* cursor
+        = co_yield outSlot + rows + inFlightSlot + 4 * (fetchEntries + restoreEntries + flushEntries) + flushCount;
 
     auto const carve = [&cursor](size_t count)
     {
@@ -323,8 +372,13 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
         work.row = carve(entries);
         work.ordinal = carve(entries);
         work.slot = carve(entries);
+        work.mask = carve(entries);
     };
     carveList(scratch.fetchWork, fetchEntries);
+    carveList(scratch.restoreWork, restoreEntries);
+    // A restore copies a growing unit's prefix through every chunk, and its fixed list is
+    // never given masks, so the copy must read none.
+    scratch.restoreWork.mask = nullptr;
     carveList(scratch.flushWork, flushEntries);
     scratch.flushCount = carve(flushCount);
     // -1 so that "no write-back has run" stays distinguishable from "one ran and found
@@ -367,8 +421,13 @@ Batch::LayoutGenerator Batch::_layoutStepScratch()
     mHitMiss = allocateDeviceMemory<SparseHitMiss>(1);
     cuCheck(cuMemsetD32Async(
         reinterpret_cast<CUdeviceptr>(mHitMiss.get()), 0U, sizeof(SparseHitMiss) / sizeof(uint32_t), cudaStream()));
+    auto const numLifeCycles = static_cast<size_t>(mManager->numLifeCycles().value());
+    mPeakUse = allocateDeviceMemory<int32_t>(numLifeCycles);
+    cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(mPeakUse.get()), 0U, numLifeCycles, cudaStream()));
 
     mCounters = base;
+    mFetchResolved.assign(mCounterElements, 0);
+    mFetchCaptures = TypedVec<LifeCycleId, FetchCapture>(mManager->numLifeCycles());
     auto* counter = base;
     auto* cursor = base + mCounterElements;
     for (auto& [lcId, leaf] : leaves)
@@ -378,11 +437,13 @@ Batch::LayoutGenerator Batch::_layoutStepScratch()
         // The fetch takes one counter per selection against its single list, so a resolve
         // names its own by offsetting this; the write-back's counters match its lists one
         // to one.
+        mFetchCaptures[lcId].resolved.resize(layers);
         scratch.fetchWork.total = counter;
         counter += layers;
         scratch.flushWork.total = counter;
         counter += layers;
         scratch.hitMiss = mHitMiss.get();
+        scratch.peakUse = mPeakUse.get() + lcId.value();
 
         auto const elements = *leaf.value();
         leaf.send(cursor);
@@ -398,6 +459,7 @@ SparseStepScratch const& Batch::sparseStepScratch(LifeCycleId lcId) const
 
 void Batch::setCudaStream(CUstream stream)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     if (stream == cudaStream())
     {
         return;
@@ -423,30 +485,162 @@ Batch::~Batch()
     // _drain() waits on the upload stream, and the device and pinned buffers are freed with
     // cuMemFree and cuMemFreeHost: all of it needs the manager's context current.
     CudaContextScope const context(mManager->cudaContext());
-    // Both buffers are about to go, and transfers on the upload stream still name them.
-    _drain();
-    KVCM2_POISON_ON_EXCEPT(
-        [this]
-        {
-            for (auto const& kvCache : mRows)
+    // Priority callbacks may own Python objects. Drop the last cache references
+    // only after the API lock is released and the GIL is reacquired.
+    std::vector<std::shared_ptr<KvCache>> retainedCaches;
+    {
+        OptionalGilRelease const gilRelease;
+        auto const apiLock = mManager->lockExclusive();
+        // Unregister even under poison; only the row and page cleanup must be skipped.
+        mManager->mLivingBatches.erase(this);
+        KVCM2_POISON_ON_EXCEPT(
+            [this, &retainedCaches]
             {
-                if (kvCache != nullptr)
+                retainedCaches.assign(mRows.begin(), mRows.end());
+                // Both buffers are about to go, and transfers on the upload stream still name them.
+                _drain();
+                for (auto const& kvCache : mRows)
                 {
-                    removeKvCache(*kvCache);
+                    if (kvCache != nullptr)
+                    {
+                        if (mSleeping)
+                        {
+                            if (mManager->hasSparseCache())
+                            {
+                                auto const row = *kvCache->mBatchRow;
+                                // A row the device advances keeps no such record, as in
+                                // removeKvCache(): each advance issued its write-back, which
+                                // the suspension waited for.
+                                TLLM_CHECK_WITH_INFO(
+                                    mHistoryOnDevice[row] || kvCache->historyLength() == mFlushedHistory[row],
+                                    "A sleeping sparse KvCache leaving row %d has unflushed history", row.value());
+                            }
+                            // Suspended members no longer borrow the staging buffers. Their
+                            // arena is unmapped, so normal removal must not clear its lease.
+                            kvCache->mBatch = nullptr;
+                            kvCache->mBatchRow = std::nullopt;
+                            for (LifeCycleId lc{0}; lc < mManager->numLifeCycles(); ++lc)
+                            {
+                                kvCache->setBasePageIndexBuf(kDefaultBeamIndex, lc, nullptr, 0);
+                                if (mMaxScratchSlots > 0)
+                                {
+                                    kvCache->setScratchSlotBuf(lc, nullptr, 0);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            removeKvCache(*kvCache);
+                        }
+                    }
                 }
-            }
-        });
+            });
+    }
     // Released here, inside the scope, rather than by the member destructors that run after it.
     // mScratch only points into mDeviceArena, so it needs no release of its own.
     mSparseArenas.clear();
     mDeviceArena.reset();
     mHitMiss.reset();
+    mPeakUse.reset();
     mCopyDesc.reset();
     mDeviceStaging.reset();
     mMirror.reset();
     mIndexTableDescs.reset();
     mIndexTableMemory.reset();
     mStaging = StaticHostMem{};
+}
+
+void Batch::_suspendForSleep()
+{
+    waitPublished();
+    cuCheck(cuStreamSynchronize(cudaStream()));
+    mSleeping = true;
+    for (auto const& cache : mRows)
+    {
+        if (cache == nullptr)
+        {
+            continue;
+        }
+        // Suspend unbinds the staging rows but leaves this Batch's owning references
+        // and lease permutation intact. No normal removal/reset may discard dirty cells.
+        cache->mBatch = nullptr;
+        auto restoreOwner = FuncGuard([&] { cache->mBatch = this; });
+        cache->suspend();
+        for (LifeCycleId lc{0}; lc < mManager->numLifeCycles(); ++lc)
+        {
+            if (mMaxScratchSlots > 0)
+            {
+                cache->setScratchSlotBuf(lc, nullptr, 0);
+            }
+        }
+    }
+}
+
+void Batch::_prepareMemoryRelease(bool discard)
+{
+    waitPublished();
+    cuCheck(cuStreamSynchronize(cudaStream()));
+    for (auto& arena : mSparseArenas)
+    {
+        arena.prepareMemoryRelease(discard);
+    }
+}
+
+void Batch::_cancelMemoryRelease() noexcept
+{
+    for (auto& arena : mSparseArenas)
+    {
+        arena.cancelMemoryRelease();
+    }
+}
+
+void Batch::_releaseMemory(bool discard)
+{
+    for (auto& arena : mSparseArenas)
+    {
+        arena.releaseMemory(discard);
+    }
+}
+
+void Batch::_materializeMemory(bool zero)
+{
+    for (auto& arena : mSparseArenas)
+    {
+        arena.materializeMemory(zero);
+    }
+}
+
+void Batch::_resumeAfterSleep()
+{
+    if (!mSleeping)
+    {
+        return;
+    }
+    for (BatchRow row{0}; row < mRows.size(); ++row)
+    {
+        auto const& cache = mRows[row];
+        if (cache == nullptr)
+        {
+            continue;
+        }
+        cache->mBatch = nullptr;
+        auto restoreOwner = FuncGuard([&] { cache->mBatch = this; });
+        TLLM_CHECK_WITH_INFO(cache->isActive() || cache->resume(cudaStream()), "Could not restore a Batch member");
+        for (LifeCycleId lc{0}; lc < mManager->numLifeCycles(); ++lc)
+        {
+            cache->setBasePageIndexBuf(kDefaultBeamIndex, lc, _stagingRow(lc, row), mMaxBlocksPerSeq);
+            if (mMaxScratchSlots > 0)
+            {
+                cache->setScratchSlotBuf(lc, _scratchSlotRow(lc, row), mMaxScratchSlots);
+            }
+        }
+    }
+    mSleeping = false;
+    auto restoreSleeping = FuncGuard([&] { mSleeping = true; });
+    publish();
+    waitPublished();
+    cuCheck(cuStreamSynchronize(cudaStream()));
+    restoreSleeping.cancel();
 }
 
 size_t Batch::_rowElements() const noexcept
@@ -563,6 +757,8 @@ void Batch::_buildIndexTables(std::vector<IndexTableSpec> const& specs)
 Batch::LayoutGenerator Batch::_layoutFlushRanges()
 {
     mFlushedHistory = TypedVec<BatchRow, int>(BatchRow{mMaxBatchSize}, 0);
+    mHistoryOnDevice = TypedVec<BatchRow, uint8_t>(BatchRow{mMaxBatchSize}, 0);
+    mRowPublished = TypedVec<BatchRow, uint8_t>(BatchRow{mMaxBatchSize}, 0);
 
     bool anySparse = false;
     for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
@@ -574,23 +770,37 @@ Batch::LayoutGenerator Batch::_layoutFlushRanges()
         co_return;
     }
 
-    auto const elements
-        = 2 * static_cast<size_t>(mMaxBatchSize) * static_cast<size_t>(mManager->numLifeCycles().value());
-    mFlushRanges = co_yield elements;
+    auto const lifeCycles = static_cast<size_t>(mManager->numLifeCycles().value());
+    auto const elements = kFlushRangeFields * static_cast<size_t>(mMaxBatchSize) * lifeCycles;
+    mFlushRanges = co_yield elements + lifeCycles;
+    mFlushUnitTokens = mFlushRanges + elements;
     // An empty range asks for nothing, which is what a row that never flushes should read.
     cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(mFlushRanges), 0, elements, cudaStream()));
     mFlushRangeStaging.assign(elements, 0);
+
+    std::vector<int32_t> unitTokens(lifeCycles, 0);
+    for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
+    {
+        if (mManager->hasSparseFetchPath(lcId))
+        {
+            unitTokens[static_cast<size_t>(lcId.value())] = mManager->sparseCacheUnitTokens(lcId);
+        }
+    }
+    cuCheck(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(mFlushUnitTokens), unitTokens.data(),
+        sizeof(int32_t) * lifeCycles, cudaStream()));
+    // `unitTokens` does not outlive this scope, so the copy out of it has to have landed.
+    cuCheck(cuStreamSynchronize(cudaStream()));
 }
 
 int32_t const* Batch::flushFromUnits(LifeCycleId lifeCycle) const
 {
     auto* base = mFlushRanges;
-    return base + 2 * static_cast<size_t>(mMaxBatchSize) * static_cast<size_t>(lifeCycle.value());
+    return base + kFlushRangeFields * static_cast<size_t>(mMaxBatchSize) * static_cast<size_t>(lifeCycle.value());
 }
 
 int32_t const* Batch::flushToUnits(LifeCycleId lifeCycle) const
 {
-    return flushFromUnits(lifeCycle) + mMaxBatchSize;
+    return flushFromUnits(lifeCycle) + kFlushToUnit * static_cast<size_t>(mMaxBatchSize);
 }
 
 int Batch::flushedHistory(BatchRow row) const
@@ -601,6 +811,7 @@ int Batch::flushedHistory(BatchRow row) const
 
 void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     TLLM_CHECK_WITH_INFO(
         newHistoryLengths.size() == mRows.stdSize(), "Batch::flushSparseUnits: one history length per row");
     // A history past the row's capacity names units the row never wrote, so there is no cell
@@ -615,6 +826,13 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
                 "Batch::flushSparseUnits: row %d was given history %d against capacity %d; flush a history the "
                 "row can take up",
                 row.value(), newHistoryLengths[toSizeT(row)], kvCache->capacity());
+            // The host's count for such a row may be behind the device's, so a range taken
+            // from it would name units already written back, or miss ones that were not.
+            TLLM_CHECK_WITH_INFO(!mHistoryOnDevice[row] || newHistoryLengths[toSizeT(row)] == kvCache->historyLength(),
+                "Batch::flushSparseUnits: row %d's history is advanced on the device, where "
+                "advanceSparseHistory() writes back what it passes; give this call the row's current history "
+                "%d, not %d",
+                row.value(), kvCache->historyLength(), newHistoryLengths[toSizeT(row)]);
         }
     }
     if (!mFlushRanges)
@@ -632,13 +850,12 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
     bool anyWork = false;
     for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
     {
-        int const unitsPerPage = mManager->sparseCacheUnitsPerPage(lcId);
         if (!mManager->hasSparseFetchPath(lcId))
         {
             continue;
         }
-        int const unitTokens = mManager->config().tokensPerBlock / unitsPerPage;
-        auto const base = static_cast<size_t>(2 * mMaxBatchSize * lcId.value());
+        int const unitTokens = mManager->sparseCacheUnitTokens(lcId);
+        auto const base = kFlushRangeFields * static_cast<size_t>(mMaxBatchSize) * static_cast<size_t>(lcId.value());
 
         // Bounded in aggregate rather than per row, which is what the compacted list allows
         // and what in-flight batching needs: one prefilling row may cross the whole step's
@@ -650,18 +867,33 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
             auto const& kvCache = mRows[row];
             int fromUnit = 0;
             int toUnit = 0;
+            int fromToken = 0;
+            int toToken = 0;
             if (kvCache != nullptr)
             {
                 TLLM_CHECK_WITH_INFO(newHistoryLengths[toSizeT(row)] >= kvCache->historyLength(),
                     "Batch::flushSparseUnits: history length cannot be decreased");
                 fromUnit = kvCache->historyLength() / unitTokens;
                 toUnit = newHistoryLengths[toSizeT(row)] / unitTokens;
+                fromToken = kvCache->historyLength();
+                toToken = newHistoryLengths[toSizeT(row)];
+                if (mManager->sparseCacheIncludesPartialUnits(lcId))
+                {
+                    // The flush ends at the unit its last appended token reaches, whole or not.
+                    toUnit = newHistoryLengths[toSizeT(row)] == kvCache->historyLength()
+                        ? fromUnit
+                        : sparseUnitsReached(newHistoryLengths[toSizeT(row)], unitTokens, true);
+                }
 
                 crossed += toUnit - fromUnit;
                 anyWork = anyWork || toUnit > fromUnit;
             }
-            mFlushRangeStaging[base + toSizeT(row)] = fromUnit;
-            mFlushRangeStaging[base + static_cast<size_t>(mMaxBatchSize) + toSizeT(row)] = toUnit;
+            auto const stage = [&](size_t field, int value)
+            { mFlushRangeStaging[base + field * static_cast<size_t>(mMaxBatchSize) + toSizeT(row)] = value; };
+            stage(kFlushFromUnit, fromUnit);
+            stage(kFlushToUnit, toUnit);
+            stage(kFlushFromToken, fromToken);
+            stage(kFlushToToken, toToken);
         }
 
         TLLM_CHECK_WITH_INFO(crossed <= mScratch[lcId].flushWork.capacity,
@@ -692,6 +924,13 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
     auto staged = mUploadStream.recordEvent();
     staged.waitInStream(reinterpret_cast<CudaStream>(cudaStream()));
 
+    _launchSparseWriteBack();
+    mFlushCountersDirty = true;
+    mFlushRead = CachedCudaEvent{reinterpret_cast<CudaStream>(cudaStream())};
+}
+
+void Batch::_launchSparseWriteBack()
+{
     for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
     {
         if (!mManager->hasSparseFetchPath(lcId))
@@ -709,7 +948,114 @@ void Batch::flushSparseUnits(std::vector<int> const& newHistoryLengths)
         }
         writeBackSparseUnits(lcId, cudaStream());
     }
+}
+
+bool Batch::historyOnDevice(BatchRow row) const
+{
+    TLLM_CHECK_WITH_INFO(row >= 0 && row < mMaxBatchSize, "Batch::historyOnDevice: row is beyond max_batch_size");
+    return mHistoryOnDevice[row] != 0;
+}
+
+void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t const> batchRows)
+{
+    // A call whose write-back failed to launch poisons the manager below, and a repeated
+    // advance would then add its count a second time.
+    KVCM2_REJECT_IF_POISONED();
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
+    TLLM_CHECK_WITH_INFO(advances != nullptr, "Batch::advanceSparseHistory: advances must be provided");
+    TLLM_CHECK_WITH_INFO(mFlushRanges != nullptr,
+        "Batch::advanceSparseHistory: the manager has no sparse cache, so no history is written back from the "
+        "device");
+    // The kernel ends a flush at the last whole unit. A growing unit is written back by the
+    // token, which only the host's flushSparseUnits() stages.
+    for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
+    {
+        TLLM_CHECK_WITH_INFO(!mManager->hasSparseFetchPath(lcId) || !mManager->sparseCacheIncludesPartialUnits(lcId),
+            "Batch::advanceSparseHistory: life cycle %d includes partial units, whose history the device cannot "
+            "advance; use flushSparseUnits()",
+            lcId.value());
+    }
+
+    // The kernel reads a row through the watermarks and the lease the last publish carried.
+    // A member seated since then has neither on the device, so its advance would be dropped
+    // while the row was marked as holding its history there. Checked for every row before
+    // any is marked.
+    size_t numMembers = 0;
+    for (BatchRow row{0}; row < mRows.size(); ++row)
+    {
+        if (mRows[row] == nullptr)
+        {
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(mRowPublished[row],
+            "Batch::advanceSparseHistory: row %d was seated after the last publish(), so the device does not "
+            "hold its watermarks yet; publish before the step whose tokens this advances over",
+            row.value());
+        ++numMembers;
+    }
+    TLLM_CHECK_WITH_INFO(batchRows.empty() || batchRows.size() == numMembers,
+        "Batch::advanceSparseHistory: batchRows must name every published member exactly once");
+    if (numMembers == 0)
+    {
+        return;
+    }
+    // The kernel takes a row for a member by the lease the last publish carried for it,
+    // which a member that has left since still holds on the device. A map could name that
+    // row in a member's place, and in row order its entry would advance a row whose lease
+    // removeKvCache() has handed back.
+    TLLM_CHECK_WITH_INFO(static_cast<int>(numMembers) == mPublishedMembers,
+        "Batch::advanceSparseHistory: %d of the %d members the last publish() carried have left since; "
+        "publish before advancing the rest",
+        mPublishedMembers - static_cast<int>(numMembers), mPublishedMembers);
+
+    // On the Batch's stream throughout, with no upload: the ranges are written where the
+    // scans read them, behind whatever a previous write-back still has to read of them.
+    SparseHistoryAdvanceArgs args;
+    args.leases = _leaseMirror();
+    args.numRows = mMaxBatchSize;
+    args.advance = advances;
+    args.batchRows = batchRows.empty() ? nullptr : batchRows.data();
+    args.numInputs = batchRows.empty() ? mMaxBatchSize : static_cast<int32_t>(batchRows.size());
+    args.historyTokens = reinterpret_cast<int32_t*>(_mirrorAt(BufName::kHistory));
+    args.capacityTokens = reinterpret_cast<int32_t const*>(_mirrorAt(BufName::kCapacity));
+    args.unitTokens = mFlushUnitTokens;
+    args.numLifeCycles = static_cast<int32_t>(mManager->numLifeCycles().value());
+    args.flushRanges = mFlushRanges;
+    launchSparseHistoryAdvance(args, cudaStream());
+    // Only now, with the advance queued: a launch refused above leaves every row's history
+    // with the host.
+    for (BatchRow row{0}; row < mRows.size(); ++row)
+    {
+        if (mRows[row] != nullptr && !mHistoryOnDevice[row])
+        {
+            mHistoryOnDevice[row] = 1;
+            ++mHistoryOnDeviceRows;
+        }
+    }
+
+    // Launched whether or not any row crossed a unit, which only the device knows: a row
+    // whose range is empty leaves the scan at its first check.
+    //
+    // The device has taken the advance by now, so a write-back that fails to launch leaves
+    // rows whose history has passed units no copy will reach. Nothing after this tells that
+    // apart from a completed advance: removal would hand back the lease, and a repeated
+    // advance would add its count again. The failure poisons the manager instead.
+    try
+    {
+        _launchSparseWriteBack();
+    }
+    catch (std::exception const& error)
+    {
+        Poison::set(__PRETTY_FUNCTION__, error.what());
+        throw;
+    }
     mFlushCountersDirty = true;
+    // A later flushSparseUnits() uploads the same ranges from another stream, so it waits
+    // for these scans as it does for its own.
+    if (!mFlushRead.isClosed())
+    {
+        mFlushRead.close();
+    }
     mFlushRead = CachedCudaEvent{reinterpret_cast<CudaStream>(cudaStream())};
 }
 
@@ -1170,13 +1516,21 @@ void Batch::_stageRowState()
     {
         auto const& kvCache = mRows[row];
         history[toSizeT(row)] = kvCache == nullptr ? 0 : kvCache->historyLength();
+        if (mHistoryOnDevice[row])
+        {
+            // The device has advanced the row, and the member's own count may be behind it,
+            // so the device keeps what it holds.
+            history[toSizeT(row)] = kKeepSparseHistory;
+        }
         capacity[toSizeT(row)] = kvCache == nullptr ? 0 : kvCache->capacity();
         TLLM_CHECK_WITH_INFO(capacity[toSizeT(row)] <= capacityLimit,
             "Batch: row %d has capacity %d tokens, past the %lld its page table holds", row.value(),
             capacity[toSizeT(row)], static_cast<long long>(capacityLimit));
 
-        // A free row, or a member holding no reservation, publishes no lease, which the
-        // kernels read as "nothing to resolve here". One slot serves every life cycle.
+        // A free row publishes no lease, which the kernels read as "nothing to resolve here",
+        // and every member publishes its row's: a member is suspended only while the Batch
+        // sleeps, when nothing publishes. The history advance relies on this to tell members
+        // from free rows. One slot serves every life cycle.
         leases[toSizeT(row)] = kvCache == nullptr ? kNoSparseLease : leaseOf(row);
     }
 }
@@ -1205,6 +1559,7 @@ int32_t* Batch::_scratchSlotRow(LifeCycleId lifeCycleId, BatchRow row) const
 
 BatchRow Batch::addKvCache(KvCache& kvCache, std::optional<BatchRow> requestedRow)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     if (kvCache.mBatch != nullptr)
     {
         throw LogicError("A KvCache belongs to at most one Batch");
@@ -1267,6 +1622,9 @@ BatchRow Batch::addKvCache(KvCache& kvCache, std::optional<BatchRow> requestedRo
     // history names already lives in the pages behind it. Seeding from the history is what
     // lets the row be reused, since the departing member leaves this equal to its own.
     mFlushedHistory[row] = kvCache.historyLength();
+    // The device learns of the member at the next publish, which is also where its history
+    // is taken from the count above.
+    mRowPublished[row] = 0;
 
     // Joining is a stream change, so it carries the same cross-stream sync a direct move
     // would: work the member already enqueued has to retire before the Batch's stream
@@ -1295,6 +1653,7 @@ std::shared_ptr<KvCache> Batch::removeKvCache(BatchRow row)
 
 std::shared_ptr<KvCache> Batch::removeKvCache(KvCache& kvCache)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     if (kvCache.mBatch != this)
     {
         throw LogicError("KvCache is not a member of this Batch");
@@ -1307,7 +1666,12 @@ std::shared_ptr<KvCache> Batch::removeKvCache(KvCache& kvCache)
     // a member that has written back everything it means to keep looks like. The leases
     // released below discard the GPU cache, and the next occupant seeds its own watermark
     // from its own history, so anything still pending here has no later chance to be noticed.
-    if (mManager->hasSparseCache())
+    //
+    // Not for a row the device advances, which keeps no such record. Each advance issued its
+    // write-back, ahead of the lease reset below on the same stream, and the member's count
+    // is raised afterwards with no flush of its own, so it matches nothing recorded here
+    // once the host has taken a step up, and is behind the device's until then.
+    if (mManager->hasSparseCache() && !mHistoryOnDevice[row])
     {
         TLLM_CHECK_WITH_INFO(kvCache.historyLength() == mFlushedHistory[row],
             "A sparse KvCache leaving row %d has history %d against %d written back; call "
@@ -1346,12 +1710,21 @@ std::shared_ptr<KvCache> Batch::removeKvCache(KvCache& kvCache)
         }
     }
     _seedRowWatermarks(row, 0, 0);
+    // The device's history goes with the member. The next publish stages the free row's
+    // zero over it, and the next occupant's own count after that.
+    if (mHistoryOnDevice[row])
+    {
+        mHistoryOnDevice[row] = 0;
+        --mHistoryOnDeviceRows;
+    }
+    mRowPublished[row] = 0;
     mRows[row] = nullptr;
     return leaving;
 }
 
 void Batch::move(BatchRow dstRow, BatchRow srcRow)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     TLLM_CHECK_WITH_INFO(dstRow >= 0 && dstRow < mMaxBatchSize && srcRow >= 0 && srcRow < mMaxBatchSize,
         "Batch::move: row is beyond max_batch_size");
     // Checked before anything is touched, so a rejected move leaves the batch as it was.
@@ -1363,6 +1736,12 @@ void Batch::move(BatchRow dstRow, BatchRow srcRow)
     if (mRows[dstRow] != nullptr)
     {
         throw LogicError("Batch::move: destination row is already occupied");
+    }
+    if (mHistoryOnDevice[srcRow])
+    {
+        // The destination is seeded from the member's own count below, which may be behind
+        // the history the device holds for the source row.
+        throw LogicError("Batch::move: moving a row whose history the device advances is not supported yet");
     }
 
     waitPublished();
@@ -1386,6 +1765,9 @@ void Batch::move(BatchRow dstRow, BatchRow srcRow)
     }
     std::swap(mRows[dstRow], mRows[srcRow]);
     std::swap(mFlushedHistory[dstRow], mFlushedHistory[srcRow]);
+    // Neither row is on the device as it now stands until the next publish.
+    mRowPublished[dstRow] = 0;
+    mRowPublished[srcRow] = 0;
     // The member keeps the cells it already filled, so its lease travels with it rather
     // than its contents being copied into the destination row's.
     std::swap(mRowLease[dstRow], mRowLease[srcRow]);
@@ -1423,6 +1805,7 @@ void Batch::_detach(KvCache& kvCache) noexcept
 std::vector<uint8_t> Batch::resize(
     std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     TLLM_CHECK_WITH_INFO(capacities.size() == mRows.stdSize() && historyLengths.size() == mRows.stdSize(),
         "Batch::resize: one capacity and history length per row");
 
@@ -1478,6 +1861,7 @@ std::vector<uint8_t> Batch::resize(
 
 void Batch::publish()
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     // A step's work-list counters start here, all of them at once: per layer and per
     // direction they are independent, and one clear at the head of a step keeps a
     // non-kernel node out from between every resolve and whatever ran before it.
@@ -1490,6 +1874,7 @@ void Batch::publish()
         TLLM_CUDA_CHECK(cudaMemsetAsync(
             mCounters, 0, sizeof(int32_t) * mCounterElements, reinterpret_cast<cudaStream_t>(cudaStream())));
     }
+    std::fill(mFetchResolved.begin(), mFetchResolved.end(), uint8_t{0});
     mFlushCountersDirty = false;
 
     // Refusing rather than waiting, because by this point a wait would be too late to help.
@@ -1565,10 +1950,36 @@ void Batch::publish()
     // The staging now holds this step's tables, so carrying the mirror across is all that
     // is left on the Batch's stream -- one copy, because the mirror is its tail verbatim.
     mPublished.waitInStream(reinterpret_cast<CudaStream>(cudaStream()));
-    cuCheck(cuMemcpyDtoDAsync(
-        reinterpret_cast<CUdeviceptr>(mMirror.get()), _deviceBufAt(BufName::kHistory), _mirrorBytes(), cudaStream()));
+    if (mHistoryOnDeviceRows == 0)
+    {
+        cuCheck(cuMemcpyDtoDAsync(reinterpret_cast<CUdeviceptr>(mMirror.get()), _deviceBufAt(BufName::kHistory),
+            _mirrorBytes(), cudaStream()));
+    }
+    else
+    {
+        // Some rows hold a history only the device knows, which the copy above would
+        // overwrite with the member's count. The histories lead the mirror, so they go row
+        // by row and the copy takes the rest. The kernel comes first, which leaves the
+        // conversion below behind a copy, as it is on the other path.
+        SparseHistoryPublishArgs args;
+        args.staged = reinterpret_cast<int32_t const*>(_deviceBufAt(BufName::kHistory));
+        args.historyTokens = reinterpret_cast<int32_t*>(_mirrorAt(BufName::kHistory));
+        args.numRows = mMaxBatchSize;
+        launchSparseHistoryPublish(args, cudaStream());
+        cuCheck(cuMemcpyDtoDAsync(_mirrorAt(BufName::kCapacity), _deviceBufAt(BufName::kCapacity),
+            static_cast<size_t>(mBuf[BufName::kLeases].end - mBuf[BufName::kCapacity].beg), cudaStream()));
+    }
     _convertIndices(cudaStream());
     mDeviceStagingConsumed = CachedCudaEvent{reinterpret_cast<CudaStream>(cudaStream())};
+
+    // Only now, with the transfer enqueued: a publish refused above leaves a member seated
+    // since the last one still unknown to the device.
+    mPublishedMembers = 0;
+    for (BatchRow row{0}; row < mRows.size(); ++row)
+    {
+        mRowPublished[row] = mRows[row] != nullptr;
+        mPublishedMembers += mRowPublished[row];
+    }
 }
 
 void Batch::waitPublished()
@@ -1645,6 +2056,31 @@ void Batch::resetHitMissCounter()
     }
 }
 
+SparseCachePeakUse Batch::peekSparseCachePeakUse(LayerId layerId) const
+{
+    LifeCycleId const lcId = mManager->getLayerGroupId(layerId);
+    if (!mPeakUse || !mManager->hasSparseFetchPath(lcId))
+    {
+        return {};
+    }
+    // A temporary stream, synced alone, so the read does not wait on the step.
+    int32_t peak = 0;
+    TemporaryCudaStream temp{{}};
+    cuCheck(cuMemcpyDtoHAsync(
+        &peak, reinterpret_cast<CUdeviceptr>(mPeakUse.get() + lcId.value()), sizeof(peak), temp.get()));
+    cuCheck(cuStreamSynchronize(temp.get()));
+    return {peak, _sparseArena(lcId).view().entriesPerSelection};
+}
+
+void Batch::resetSparseCachePeakUse()
+{
+    if (mPeakUse)
+    {
+        auto const bytes = sizeof(int32_t) * static_cast<size_t>(mManager->numLifeCycles().value());
+        TLLM_CUDA_CHECK(cudaMemsetAsync(mPeakUse.get(), 0, bytes, reinterpret_cast<cudaStream_t>(cudaStream())));
+    }
+}
+
 size_t Batch::sparseArenaBytes() const
 {
     size_t total = 0;
@@ -1674,8 +2110,9 @@ std::optional<BatchRow> Batch::rowOf(KvCache const& kvCache) const
 }
 
 void Batch::prepareSparseWriteIndices(
-    std::vector<BufferId> const& buffers, int32_t* out, std::optional<CUstream> streamOpt)
+    std::vector<BufferId> const& buffers, int maxInFlightUnits, int32_t* out, std::optional<CUstream> streamOpt)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     CUstream const stream = streamOpt.value_or(cudaStream());
     TLLM_CHECK_WITH_INFO(out != nullptr, "prepareSparseWriteIndices: out must be a device pointer");
 
@@ -1685,6 +2122,8 @@ void Batch::prepareSparseWriteIndices(
     auto const& scratch = sparseStepScratch(lcId);
     TLLM_CHECK_WITH_INFO(
         scratch.inFlightSlot != nullptr, "prepareSparseWriteIndices: this layer group carries no sparse cache");
+    TLLM_CHECK_WITH_INFO(maxInFlightUnits == scratch.maxInFlightUnits,
+        "prepareSparseWriteIndices: maxInFlightUnits must match the manager's sparseCacheMaxInFlightUnits");
 
     int const unitsPerPage = mManager->sparseCacheUnitsPerPage(lcId);
     auto const leases = _leaseMirror();
@@ -1692,14 +2131,18 @@ void Batch::prepareSparseWriteIndices(
     auto const marks = watermarks();
     auto const numRows = maxBatchSize();
 
-    // A resolve with no selection. It makes the in-flight unit resident -- reusing its entry
-    // when a previous step already pinned it -- and does nothing else: an in-flight unit's
-    // host page is not written until the watermark passes it, so there is nothing to copy.
+    // A resolve with no selection. It makes every in-flight unit resident -- reusing the entry
+    // of one a previous step already pinned. An in-flight unit's host page is not written
+    // until the watermark passes it, so there is nothing to copy for it, with one exception:
+    // with partial units, a newly reserved growing unit restores the host prefix its history
+    // already reached, through a separate row-indexed list so a pending selection's copies
+    // remain intact. Hits never overwrite the model's live writes.
     //
-    // The selection and miss arrays are therefore left null, which the resolve tolerates only
-    // because it records a miss against the copy list under `ordinal < historyUnits`, and an
-    // in-flight ordinal never satisfies it. A change that made that write unconditional would
-    // fault here rather than quietly copying stale bytes over what the model wrote.
+    // Without partial units the selection and miss arrays are left null, which the resolve
+    // tolerates only because it lists a miss for a copy under `ordinal < historyUnits`, and
+    // checks a resident unit's chunks only at a selected position; an in-flight unit is
+    // neither. A change that made either write unconditional would fault here rather than
+    // quietly copying stale bytes over what the model wrote.
     SparseResolveArgs resolve;
     resolve.leases = leases;
     resolve.arena = arena;
@@ -1708,7 +2151,9 @@ void Batch::prepareSparseWriteIndices(
     resolve.selectionWidth = 0;
     resolve.historyTokens = reinterpret_cast<int32_t const*>(marks.historyLength);
     resolve.capacityTokens = reinterpret_cast<int32_t const*>(marks.capacity);
-    resolve.unitTokens = mManager->config().tokensPerBlock / unitsPerPage;
+    resolve.unitTokens = mManager->sparseCacheUnitTokens(lcId);
+    resolve.wideProbe = mManager->_sparseCacheShape(lcId).wideProbe;
+    resolve.includePartialUnits = mManager->sparseCacheIncludesPartialUnits(lcId);
     resolve.inFlightSlot = scratch.inFlightSlot;
     resolve.maxInFlightUnits = scratch.maxInFlightUnits;
     resolve.missCount = scratch.missCount;
@@ -1716,7 +2161,30 @@ void Batch::prepareSparseWriteIndices(
     // No selection on this path, so there is nothing to resolve into a slot.
     resolve.selected = nullptr;
     resolve.outSlot = nullptr;
+    if (resolve.includePartialUnits)
+    {
+        resolve.work = scratch.restoreWork;
+    }
     launchSparseResolve(resolve, stream);
+
+    if (resolve.includePartialUnits)
+    {
+        // A newly seated request can start inside a block whose prefix arrived by
+        // transfer. Restore it before the model appends the next token. Cache hits
+        // contribute no copy, so repeated reservations cannot overwrite live writes.
+        SparseUnitCopyArgs copy;
+        copy.leases = leases;
+        copy.arena = arena;
+        copy.numRows = numRows;
+        copy.copyDesc = scratch.copyDesc;
+        copy.bufferBase = span.bufferBase;
+        copy.numBuffers = span.numBuffers;
+        copy.direction = SparseCopyDirection::kFetch;
+        copy.unitsPerPage = unitsPerPage;
+        copy.work = resolve.work;
+        copy.gridCtas = sparseCopyGridCtas(numRows, mManager->_smCount(), scratch.fetchCopiesByCta);
+        launchSparseUnitCopy(copy, stream);
+    }
 
     // The in-flight list stands in for a selection: the resolve writes kNoSparseSlot past the
     // span, so a row with nothing in flight needs no separate signal.
@@ -1748,11 +2216,9 @@ void Batch::prepareSparseWriteIndices(
         indices.numRows = numRows;
         indices.selected = nullptr;
         indices.outSlot = scratch.inFlightSlot;
-        // One entry per request: resize() bounds capacity - history to a single token, so at
-        // most one unit is ever in flight. The scratch row is the reservation's headroom,
-        // which is wider, hence the separate stride.
-        indices.selectionWidth = 1;
-        indices.outSlotStride = scratch.maxInFlightUnits;
+        // One entry per unit the reservation can hold in flight, in ordinal order from the
+        // history watermark, which is the scratch row's own shape.
+        indices.selectionWidth = scratch.maxInFlightUnits;
         indices.out = out;
         // The row stride is the caller's: `out` keeps one entry per buffer, and an entry
         // no buffer maps to is never written.
@@ -1797,10 +2263,17 @@ void Batch::writeBackSparseUnits(LifeCycleId lifeCycle, CUstream stream)
     copy.numBuffers = scratch.numBuffers;
     copy.direction = SparseCopyDirection::kWriteBack;
     copy.unitsPerPage = mManager->sparseCacheUnitsPerPage(lifeCycle);
+    if (mManager->sparseCacheIncludesPartialUnits(lifeCycle))
+    {
+        copy.unitTokens = mManager->sparseCacheUnitTokens(lifeCycle);
+        copy.fromTokens = flushFromUnits(lifeCycle) + kFlushFromToken * static_cast<size_t>(mMaxBatchSize);
+        copy.toTokens = flushFromUnits(lifeCycle) + kFlushToToken * static_cast<size_t>(mMaxBatchSize);
+    }
     // The work list is every layer of this row, which is what a write-back crosses at once,
     // unlike a fetch, which resolves one layer across the whole batch.
     copy.work = scratch.flushWork;
-    copy.gridCtas = sparseCopyGridCtas(scratch.flushWork.capacity, mManager->_smCount());
+    // A write-back copies a warp per item whatever its chunk size.
+    copy.gridCtas = sparseCopyGridCtas(scratch.flushWork.capacity, mManager->_smCount(), /*ctaPerItem=*/false);
     launchSparseUnitCopy(copy, stream);
 }
 
@@ -1858,19 +2331,20 @@ std::vector<int> Batch::sparseOutSlots(std::vector<BufferId> const& buffers) con
 }
 
 void Batch::fetchSparsePages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-    int32_t* out, std::optional<CUstream> streamOpt)
+    int32_t* out, std::optional<CUstream> streamOpt, int32_t const* unitMask)
 {
     auto const span = mManager->_sparseLayerSpan(buffers, "fetchSparsePages");
     TLLM_CHECK_WITH_INFO(mManager->_selectionLayerCount(span.lifeCycle, span.selectionSlot) == 1,
         "fetchSparsePages: this layer shares its selection_id, so its selection is resolved once for every "
         "layer naming it; call resolveSparseSelection() then fetchResolvedPages()");
-    resolveSparseSelection(buffers, selected, selectionWidth, streamOpt);
+    resolveSparseSelection(buffers, selected, selectionWidth, streamOpt, unitMask);
     fetchResolvedPages(buffers, selected, selectionWidth, out, streamOpt);
 }
 
 void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
-    std::optional<CUstream> streamOpt)
+    std::optional<CUstream> streamOpt, int32_t const* unitMask)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     CUstream const stream = streamOpt.value_or(cudaStream());
     TLLM_CHECK_WITH_INFO(selected != nullptr, "resolveSparseSelection: selected must be a device pointer");
 
@@ -1881,9 +2355,9 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     TLLM_CHECK_WITH_INFO(
         scratch.outSlot != nullptr, "resolveSparseSelection: this layer group carries no sparse cache");
     TLLM_CHECK_WITH_INFO(selectionWidth == scratch.selectionWidth,
-        "resolveSparseSelection: selectionWidth must match the configured numSelectedBlocks");
+        "resolveSparseSelection: selectionWidth must be the configured row, numSelectedBlocks for each of "
+        "sparse_queries_per_request queries");
 
-    int const unitsPerPage = mManager->sparseCacheUnitsPerPage(lcId);
     auto const marks = watermarks();
 
     SparseResolveArgs resolve;
@@ -1893,23 +2367,62 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     resolve.selectionSlot = span.selectionSlot;
     resolve.selected = selected;
     resolve.selectionWidth = selectionWidth;
+    resolve.unitMask = unitMask;
     resolve.historyTokens = reinterpret_cast<int32_t const*>(marks.historyLength);
     resolve.capacityTokens = reinterpret_cast<int32_t const*>(marks.capacity);
-    resolve.unitTokens = mManager->config().tokensPerBlock / unitsPerPage;
+    resolve.unitTokens = mManager->sparseCacheUnitTokens(lcId);
+    resolve.wideProbe = mManager->_sparseCacheShape(lcId).wideProbe;
+    resolve.includePartialUnits = mManager->sparseCacheIncludesPartialUnits(lcId);
     resolve.outSlot = scratch.outSlot;
     resolve.inFlightSlot = scratch.inFlightSlot;
     resolve.maxInFlightUnits = scratch.maxInFlightUnits;
     resolve.work = _sparseFetchWork(scratch, span.selectionSlot);
     resolve.missCount = scratch.missCount;
     resolve.stepAge = _sparseStepAgeMirror();
-    // Every row adds its own hits and misses as it resolves them.
+    // Every row adds its own hits and misses as it resolves them, and raises the peak.
     resolve.hitMiss = scratch.hitMiss;
+    resolve.peakUse = scratch.peakUse;
+    _clearRepeatedFetchCount(lcId, span.selectionSlot, stream);
     launchSparseResolve(resolve, stream);
+}
+
+void Batch::_clearRepeatedFetchCount(LifeCycleId lifeCycle, int32_t selectionSlot, CUstream stream)
+{
+    auto const& scratch = mScratch[lifeCycle];
+    auto* const counter = scratch.fetchWork.total + selectionSlot;
+    auto& resolved = mFetchResolved[static_cast<size_t>(counter - mCounters)];
+    cudaStreamCaptureStatus status{};
+    unsigned long long captureId{};
+    TLLM_CUDA_CHECK(cudaStreamGetCaptureInfo(reinterpret_cast<cudaStream_t>(stream), &status, &captureId));
+
+    if (status == cudaStreamCaptureStatusActive)
+    {
+        auto& capture = mFetchCaptures[lifeCycle];
+        auto const slot = static_cast<size_t>(selectionSlot);
+        if (capture.id != captureId)
+        {
+            cuCheck(cuMemsetD32Async(
+                reinterpret_cast<CUdeviceptr>(scratch.fetchWork.total), 0U, capture.resolved.size(), stream));
+            std::fill(capture.resolved.begin(), capture.resolved.end(), uint8_t{0});
+            capture.id = captureId;
+        }
+        else if (capture.resolved[slot])
+        {
+            cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(counter), 0U, 1, stream));
+        }
+        capture.resolved[slot] = 1;
+    }
+    else if (resolved)
+    {
+        cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(counter), 0U, 1, stream));
+    }
+    resolved = 1;
 }
 
 void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
     int32_t* out, std::optional<CUstream> streamOpt)
 {
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     CUstream const stream = streamOpt.value_or(cudaStream());
     TLLM_CHECK_WITH_INFO(
         selected != nullptr && out != nullptr, "fetchResolvedPages: selected and out must be device pointers");
@@ -1922,7 +2435,8 @@ void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t con
     auto const& scratch = sparseStepScratch(lcId);
     TLLM_CHECK_WITH_INFO(scratch.outSlot != nullptr, "fetchResolvedPages: this layer group carries no sparse cache");
     TLLM_CHECK_WITH_INFO(selectionWidth == scratch.selectionWidth,
-        "fetchResolvedPages: selectionWidth must match the configured numSelectedBlocks");
+        "fetchResolvedPages: selectionWidth must be the configured row, numSelectedBlocks for each of "
+        "sparse_queries_per_request queries");
 
     int const unitsPerPage = mManager->sparseCacheUnitsPerPage(lcId);
     auto const leases = _leaseMirror();
@@ -1948,7 +2462,7 @@ void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t con
     copy.direction = SparseCopyDirection::kFetch;
     copy.unitsPerPage = unitsPerPage;
     copy.work = layerWork;
-    copy.gridCtas = sparseCopyGridCtas(scratch.fetchWork.capacity, mManager->_smCount());
+    copy.gridCtas = sparseCopyGridCtas(scratch.fetchWork.capacity, mManager->_smCount(), scratch.fetchCopiesByCta);
     launchSparseUnitCopy(copy, stream);
 
     // The index table the attention kernel reads is derived from the resolve's slots alone:
@@ -2034,10 +2548,16 @@ void Batch::_buildSparseArenas()
             .numBuffers = mManager->sparseCacheBufferCount(lcId),
             .entriesPerSelection = cellsPerBuffer * mManager->sparseCacheUnitsPerPage(lcId),
             .cellsPerBuffer = cellsPerBuffer,
+            .unitChunks = static_cast<int32_t>(plan.front().layout.numChunks),
             .layerSelection = mManager->_sparseLayerSelection(lcId),
         };
-        (void) checkedSparseResolveSharedBytes(shape.entriesPerSelection, mManager->_sparseCacheSelectionWidth(lcId),
-            mManager->_sparseCacheMaxInFlightUnits(lcId));
+        for (auto const& entry : plan)
+        {
+            // One validity byte per entry serves every buffer of the life cycle, so they must
+            // agree on what a chunk is.
+            TLLM_CHECK_WITH_INFO(static_cast<int32_t>(entry.layout.numChunks) == shape.unitChunks,
+                "Sparse buffers of one life cycle must share a chunk count per unit");
+        }
 
         // The arena mirrors the hot pool group: one region per pool the life cycle's sparse
         // buffers draw on, sized by that pool's cell and the buffers sharing it.

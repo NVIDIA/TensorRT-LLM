@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 import itertools
 from dataclasses import dataclass
@@ -145,7 +145,7 @@ DEFAULT_MAPPING_OPERATION: MappingOperation = default_mapping_operation
 class Tile(NamedTuple):
     in_coords: Tuple[slice, ...]
     out_coords: Tuple[slice, ...]
-    masks_1d: Tuple[Tuple[torch.Tensor, ...]]
+    masks_1d: Tuple[torch.Tensor | None, ...]
 
     def blend_mask(self, device, dtype) -> torch.Tensor:
         num_dims = len(self.out_coords)

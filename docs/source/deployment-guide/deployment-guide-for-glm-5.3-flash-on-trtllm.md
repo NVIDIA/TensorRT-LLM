@@ -2,7 +2,7 @@
 
 ## Introduction
 
-This guide describes how to deploy GLM-5.3-Flash with the TensorRT LLM PyTorch backend and the official FP8 checkpoint on NVIDIA Blackwell GPUs.
+This guide describes how to deploy GLM-5.3-Flash with the TensorRT LLM PyTorch backend on NVIDIA Blackwell GPUs. It covers the official FP8 checkpoint and the ModelOpt NVFP4 checkpoint.
 
 GLM-5.3-Flash is a 320B-parameter mixture-of-experts model with 18B active parameters. It combines KDA linear attention with sparse Multi-Latent Attention and is served through `Glm5NextForConditionalGeneration`. The model supports text, image, and video inputs, as well as Multi-Token Prediction (MTP) for speculative decoding.
 
@@ -30,27 +30,30 @@ See the [Model-Feature Support Matrix](../models/supported-models.md#model-featu
 
 ## Prerequisites
 
-* GPU: 4x NVIDIA B200 (SM100) for aggregated serving; 8x B200 for disaggregated serving.
+* GPU: 4x NVIDIA B200 (SM100) or B300 (SM103) for aggregated serving; 8x B200 or B300 for disaggregated serving.
 * OS: Linux
 * Drivers: CUDA Driver 575 or later
 * Docker with NVIDIA Container Toolkit installed
-* Minimum TensorRT LLM version: 1.3.0rc29
-* Text-only serving works with the Transformers version installed with TensorRT LLM. Image and video inputs require the native `Glm5NextProcessor` from `transformers==5.17.0`; install it in the GLM deployment environment:
+* Minimum TensorRT LLM version: 1.3.0rc29 (1.4.0rc6 or later for the NVFP4 SM100/SM103 TP4 Modeling V2 target).
+* Text-only serving works with the Transformers version installed with TensorRT LLM (`transformers==5.5.4`). Set `disable_mm_encoder: true` whenever the deployment uses the built-in `Glm5NextVLM` path. Without `disable_mm_encoder: true`, `Glm5NextVLM` initializes the vision encoder and fails at startup on older Transformers versions. The NVFP4 Modeling V2 targets skip the vision encoder regardless of `disable_mm_encoder`, while the block-FP8 Modeling V2 target requires `disable_mm_encoder: true`. Image and video inputs require the native `Glm5NextProcessor` from `transformers==5.17.0`. Install `transformers==5.17.0` in the deployment environment for multimodal serving:
 
   ```bash
   pip install "transformers==5.17.0"
   ```
-* Install `fla-core` and `einops` in the container: `pip install fla-core einops`.
+* TensorRT LLM `1.4.0rc2` and later release containers include `fla-core` and `einops`. On earlier `1.3.x` containers, run `pip install fla-core einops`.
 
 ## Models
 
 * FP8 model: [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)
+* NVFP4 model: [nvidia/GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) (ModelOpt NVFP4 routed experts and dense MLPs; BF16 attention, router, shared experts, and MTP layer)
 
 Download the checkpoint to the model directory mounted into the container:
 
 ```bash
 git lfs install
 git clone https://huggingface.co/zai-org/GLM-5.3-Flash /models/GLM-5.3-Flash
+# Or download the ModelOpt NVFP4 checkpoint:
+git clone https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4 /models/GLM-5.3-Flash-NVFP4
 ```
 
 ## MoE Backend Support Matrix
@@ -59,9 +62,10 @@ There are multiple MoE backends inside TensorRT LLM. Here is the support matrix 
 
 | Device | Checkpoint | Supported moe_backend |
 |--------|-----------|----------------------|
-| B200/GB200 | FP8 | TRTLLM, DEEPGEMM |
+| B200/GB200/B300/GB300 | FP8 | TRTLLM, DEEPGEMM |
+| B200/GB200/B300/GB300 | NVFP4 | TRTLLM, CUTLASS (built-in and SM100 default targets) |
 
-On B200, the default `moe_config.backend` (`AUTO`) selects `TRTLLM` for this checkpoint. `DEEPGEMM` is also supported.
+On B200 and B300, `moe_config.backend: AUTO` selects `TRTLLM` for the FP8 checkpoint; `DEEPGEMM` also works. For the NVFP4 checkpoint on the built-in path, `AUTO` selects `CUTLASS`, and you can also set `TRTLLM`. The NVFP4 SM100/SM103 TP4 Modeling V2 target runs its own compiled NVFP4 MoE kernels.
 
 ## Deployment Steps
 
@@ -76,7 +80,7 @@ docker run --rm -it \
     -p 8000:8000 \
     -v /path/to/your/models:/models \
     --name tensorrt_llm \
-    nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc29 \
+    nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6 \
     /bin/bash
 ```
 
@@ -92,7 +96,7 @@ If you want to use the latest main branch, you can build from source: [https://n
 
 ### Recommended Performance Settings
 
-Use these configurations as starting points for 4x B200 with FP8 weights and a BF16 KV cache. Tune the batch size and token budget for your workload.
+Use these configurations as starting points for 4x B200 with FP8 weights and a BF16 KV cache. Tune the batch size and token budget for your workload. For text-only serving with the bundled Transformers version, add `disable_mm_encoder: true` to these FP8 configurations.
 
 For low-concurrency serving of long prompts, run the routed experts tensor-parallel with `--ep_size 1` instead of `--ep_size 4`. With prompts of more than 10K tokens, short outputs, MTP (`max_draft_len: 3`) and an FP8 KV cache, EP1 raised per-user output speed at concurrency 1 by about 6% on 4x B300, with concurrency-8 throughput about the same, because it avoids the expert-parallel load imbalance in the MoE all-reduce. This applies to the tensor-parallel configurations; keep `--ep_size 4` with attention data parallelism, which targets high concurrency, where expert-parallel load evens out. The chart in [Performance](#performance) shows where each configuration is fastest.
 
@@ -154,9 +158,62 @@ EOF
 
 To use FP8 KV cache with any of these aggregated-serving configurations, add `dtype: fp8` under `kv_cache_config`. This halves latent KV storage; indexer and KDA state precision are unchanged. On SM100/SM103 GPUs with 16, 32 or 64 attention heads per rank (TP4, TP2, TP1 or attention data parallelism), sparse MLA runs directly on the FP8 cache with FP8 queries, for prefill and decode alike. Other configurations, such as TP8 or other GPU architectures, dequantize the selected KV rows in bounded query chunks and run FlashMLA; there, repeated staging can increase time to first token and reduce prefill throughput for large prefills, so prefer BF16 KV when prioritizing latency or prefill throughput. `dtype: auto` inherits the checkpoint's KV-cache quantization metadata, so BF16 also requires that metadata not to enable FP8 KV quantization. The performance results below use BF16 KV cache.
 
+#### B200/B300 NVFP4 Config (Modeling V2 TP4, Text-Only)
+
+TensorRT LLM provides the Modeling V2 target `glm_5_3_flash_nvfp4__sm_10x__tp4` (`ModelingV2Glm53FlashNvfp4Sm10xTp4`) for `nvidia/GLM-5.3-Flash-NVFP4` on 4x B200/GB200 (SM100) and 4x B300/GB300 (SM103). This target serves text only and rejects requests with image or video inputs.
+
+To route to `ModelingV2Glm53FlashNvfp4Sm10xTp4`, match these requirements:
+
+* Use 4 GPUs on one node with `--tp_size 4`, `--pp_size 1`, `enable_attention_dp: false`, and `--ep_size 4` or `--ep_size 1`.
+* Set `kv_cache_config.dtype: auto` (or `bfloat16`). This target uses a BF16 latent KV cache and rejects `dtype: fp8`.
+* Set `kv_cache_config.tokens_per_block: 128`. The default value (`32`) causes routing to reject this target.
+* Set `max_batch_size` to `256` or less. Set `max_num_tokens` to a multiple of `4`. Keep `kv_cache_config.enable_kv_pool_rebalance: false` (the default).
+* Omit `speculative_config`, or enable one-model MTP with `max_draft_len: 3` and no guided decoding.
+
+When a configuration does not satisfy the TP4 target requirements, routing behavior depends on the GPU and `modeling_v2`:
+
+* On B200 (SM100), single-stage deployments (`--pp_size 1`, `--cp_size 1`) with supported speculation route to an SM100 default Modeling V2 target when TP4 declines them. Configurations such as `--pp_size 2` or unsupported speculation raise `NoTarget` and fall back to built-in `Glm5NextVLM` under `modeling_v2: auto`.
+* On B300 (SM103), NVFP4 has only the TP4 target, so any unmet requirement raises `NoTarget` and falls back to `Glm5NextVLM` under `modeling_v2: auto`.
+* `modeling_v2: require` blocks fallback to built-in `Glm5NextVLM`, not routing between Modeling V2 targets. On B200, leaving `tokens_per_block` at `32` still starts on an SM100 default target and logs `routing to the sm100 default targets`.
+* Keep `disable_mm_encoder: true` for text-only serving so any fallback to `Glm5NextVLM` starts with the bundled Transformers version.
+
+```bash
+cat > /tmp/config_nvfp4.yml <<EOF
+modeling_v2: require
+disable_mm_encoder: true
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 64
+enable_attention_dp: false
+enable_chunked_prefill: true
+kv_cache_config:
+  dtype: auto
+  tokens_per_block: 128
+  enable_block_reuse: false
+  free_gpu_memory_fraction: 0.5
+EOF
+```
+
+Add `speculative_config` with `decoding_type: MTP` and `max_draft_len: 3` to enable MTP on this target. Launch the server with the NVFP4 checkpoint:
+
+```bash
+trtllm-serve \
+  /models/GLM-5.3-Flash-NVFP4 \
+  --served_model_name nvidia/GLM-5.3-Flash-NVFP4 \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --max_batch_size 64 \
+  --max_num_tokens 16384 \
+  --max_seq_len 16384 \
+  --tp_size 4 \
+  --ep_size 4 \
+  --pp_size 1 \
+  --config /tmp/config_nvfp4.yml
+```
+
 ### Launch the TensorRT LLM Server
 
-Below is an example command to launch the TensorRT LLM server with GLM-5.3-Flash from within the container.
+Use this command to launch the TensorRT LLM server with the FP8 checkpoint and `/tmp/config.yml`:
 
 ```bash
 trtllm-serve \
@@ -218,7 +275,9 @@ These options provide control over TensorRT LLM's behavior and are set within th
 * **Options**:
   * `enable_block_reuse`: Enables prefix reuse. Requires `mamba_state_config.periodic_snapshot_interval` (for example `256`); without this policy, reuse is disabled.
   * `free_gpu_memory_fraction`: Fraction of free GPU memory reserved for caches after loading the model. **Recommendation**: `0.5`; reduce it if you encounter OOM errors.
-  * `dtype`: Attention KV-cache data type. **Default**: `auto`, which follows the checkpoint's KV-cache quantization metadata. Set to `fp8` to reduce latent KV storage; this also works with MTP and attention data parallelism.
+  * `dtype`: Attention KV-cache data type. **Default**: `auto`, which follows the checkpoint's KV-cache quantization metadata. Set to `fp8` to reduce latent KV storage; this also works with MTP and attention data parallelism. Keep `auto` or `bfloat16` for the NVFP4 SM100/SM103 TP4 Modeling V2 target.
+  * `tokens_per_block`: Tokens per KV cache page. **Default**: `32`. Set to `128` for the NVFP4 SM100/SM103 TP4 Modeling V2 target.
+  * `mamba_ssm_cache_dtype`: GLM-5.3-Flash uses FP32 for KDA recurrent state and logs a warning when `float16` or `bfloat16` falls back to FP32. Set `auto` or `float32` to use FP32 directly.
 
 #### `cuda_graph_config`
 
@@ -247,6 +306,10 @@ These options provide control over TensorRT LLM's behavior and are set within th
 #### `enable_attention_dp`
 
 * **Description**: Enables attention data parallelism with expert-parallel MoE. **Default**: `false`. When enabled, use `--max_num_tokens 4096` for the configuration above. MTP can be enabled with the same `speculative_config` as tensor parallelism.
+
+#### `disable_mm_encoder`
+
+* **Description**: Skips building and loading the vision encoder for text-only serving. **Default**: `false`. Set to `true` when serving text-only requests on the built-in `Glm5NextVLM` path with the bundled Transformers version. Requests that contain image or video inputs fail when this option is `true`.
 
 See the [`TorchLlmArgs` class](https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs) for the full list of options which can be used in the YAML configuration file.
 
@@ -316,7 +379,7 @@ The checkpoint supports a total sequence length of 1,048,576 tokens. Set `--max_
 ### Troubleshooting Tips
 
 * **CUDA OOM errors:** Reduce `--max_batch_size`, `--max_num_tokens`, or `kv_cache_config.free_gpu_memory_fraction`. Keep `cuda_graph_config.max_batch_size` consistent with the server batch limit.
-* **Configuration or processor errors:** Check that the Transformers version in [Prerequisites](#prerequisites) is installed in the serving environment.
+* **Configuration or processor errors:** Install `transformers==5.17.0` for image or video inputs. For text-only serving on the bundled Transformers version, set `disable_mm_encoder: true`.
 * **Block reuse disabled:** Configure the periodic snapshot policy described in [`kv_cache_config`](#kv_cache_config).
 
 ## Benchmarking Performance
@@ -408,24 +471,28 @@ The typical time elapsed from when a request is sent until the first output toke
 #### Time Per Output Token (TPOT) and Inter-Token Latency (ITL)
 
 * TPOT is the typical time required to generate each token *after* the first one.
-* ITL is the typical time delay between the completion of one token and the completion of the next.
-* Both TPOT and ITL ignore TTFT. With MTP, tokens can arrive in groups, so streaming ITL depends on how tokens are delivered; use TPOT for per-token decode comparisons.
+* The streaming benchmark records ITLs as gaps between consecutive streamed response chunks. A chunk can contain multiple output tokens or no text.
+* Both TPOT and ITL exclude the initial wait represented by TTFT. With MTP or `stream_interval` greater than one, tokens can arrive in groups; use TPOT for per-token decode comparisons.
 
-For a single request, ITLs are the time intervals between tokens, while TPOT is the average of those intervals:
+For a successful streaming request with a measured TTFT and more than one output token, the benchmark computes:
 
 $$
-\text{TPOT (1 request)} = \text{Avg(ITL)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
+\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
 $$
 
-Across requests, **average TPOT** weights each request equally, while **average ITL** averages the recorded inter-token intervals:
+TPOT equals Avg(ITL) only when there is one recorded interval per output token after the first, with matching measurement endpoints. Grouped tokens, empty content chunks, and the timing of final metadata events can break this equality.
+
+Across requests, **average TPOT** weights each request with a measured TPOT equally, while **average ITL** weights each recorded interval equally, so requests with more intervals count more:
 
 $$
 \text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}
 $$
 
 $$
-\text{Avg ITL (N requests)} = \frac{\text{Sum of all ITLs across requests}}{\text{Num measured inter-token intervals}}
+\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}
 $$
+
+Requests without a measured TTFT, including `--non-streaming` requests, have no TPOT statistic and report `N/A`. Requests with at most one output token are also excluded from TPOT statistics. When there are no recorded intervals, ITL statistics are unavailable.
 
 #### End-to-End (E2E) Latency
 

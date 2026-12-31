@@ -21,11 +21,16 @@ are created in ``communication/nccl_ep.py``. ``use_internal_fp8_dispatch`` gates
 the persistent FP8 scales receive buffer.
 """
 
-from typing import TYPE_CHECKING, Optional
+import os
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
+import pynvml
 import torch
 from packaging.version import InvalidVersion, Version
 
+from tensorrt_llm._errors import RuntimeInitError
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, ProcessGroupComm
+from tensorrt_llm._torch.distributed.peer_buffers import peer_host_info
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -35,6 +40,8 @@ from .moe_comm_timeout_guard import (
 )
 
 if TYPE_CHECKING:
+    from mpi4py.MPI import Comm as MpiComm
+    from nccl.core import Communicator, UniqueId
     from nccl.ep import Group
 
 _MIN_NCCL_EP_INT32_TOPK_VERSION = "0.2"
@@ -44,23 +51,360 @@ _NCCL_AVAILABILITY_ERRORS = (ImportError,) + _NCCL_RUNTIME_ERRORS
 _nccl_ep_installed: Optional[bool] = None
 
 
-def is_nccl_ep_installed() -> bool:
-    """Return True iff the embedded ``nccl.ep`` module is usable."""
-    global _nccl_ep_installed
-    if _nccl_ep_installed is not None:
-        return _nccl_ep_installed
-    try:
-        from nccl import ep as nccl_ep
+_EpCommKey = tuple[tuple[int, ...], int]
 
-        # The embedded nccl.ep facade owns libnccl_ep version discovery.
-        # Do not use nccl4py's historical nccl.get_version() API: it is not
-        # part of the current namespace-package interface.
-        nccl_ep.get_lib_version()
-        _nccl_ep_installed = True
-    except _NCCL_AVAILABILITY_ERRORS + (AttributeError,) as e:
-        logger.info(f"NCCL EP disabled: nccl.ep is not usable ({e!r})")
-        _nccl_ep_installed = False
-    return _nccl_ep_installed
+
+class _EpCommState(NamedTuple):
+    """A pending communicator or a cached capability decision."""
+
+    comm: "Communicator | None" = None
+    mpi: "MpiComm | None" = None
+    reason: str | None = None
+
+
+_ep_comm_cache: dict[_EpCommKey, _EpCommState] = {}
+_ep_nvlink_p2p_cache: dict[_EpCommKey, str | None] = {}
+
+
+def _ep_comm_key(mapping: Mapping) -> _EpCommKey:
+    return (tuple(mapping.moe_ep_group), torch.cuda.current_device())
+
+
+def _create_ep_mpi_comm(mapping: Mapping) -> "MpiComm | None":
+    """Create an MPI communicator scoped to ``mapping.moe_ep_group``, or None when MPI is disabled."""
+    from tensorrt_llm._utils import mpi_comm, mpi_disabled
+
+    if mpi_disabled():
+        return None
+    # Create_group involves only the EP members, not every pipeline stage.
+    group = mpi_comm().Get_group()
+    try:
+        ep_group = group.Incl(mapping.moe_ep_group)
+        try:
+            return mpi_comm().Create_group(ep_group)
+        finally:
+            ep_group.Free()
+    finally:
+        group.Free()
+
+
+def _get_local_host_id() -> str:
+    """Return NCCL's host key: ``NCCL_HOSTID`` if set, else hostname plus kernel boot ID.
+
+    Unlike ``peer_host_ids()`` (which serves CUDA IPC), this matches NCCL's own
+    intra-host boundary. NCCL builds no intra-host path between ranks with
+    different host keys, leaving multi-container deployments on the inter-host path.
+    """
+    host_id = os.environ.get("NCCL_HOSTID")
+    if host_id is not None:
+        return host_id
+    hostname, boot_id = peer_host_info()
+    return hostname + boot_id
+
+
+def _check_local_nvlink_p2p(local_uuid: str, colocated_peer_uuids: list[str]) -> str | None:
+    """Verify NVLink P2P from ``local_uuid`` to every colocated EP peer GPU."""
+    peer_uuid: str | None = None
+    try:
+        MnnvlMemory._ensure_nvml_initialized()
+        self_handle = pynvml.nvmlDeviceGetHandleByUUID(local_uuid)
+        for peer_uuid in colocated_peer_uuids:
+            peer_handle = pynvml.nvmlDeviceGetHandleByUUID(peer_uuid)
+            status = pynvml.nvmlDeviceGetP2PStatus(
+                self_handle,
+                peer_handle,
+                pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+            )
+            if status != pynvml.NVML_P2P_STATUS_OK:
+                return (
+                    f"colocated EP peers {local_uuid} and {peer_uuid} lack NVLink P2P "
+                    f"(NVML P2P status={status})"
+                )
+    except pynvml.NVMLError as exc:
+        if peer_uuid is not None:
+            return (
+                f"NVML NVLink P2P query failed for colocated EP peers "
+                f"{local_uuid} and {peer_uuid}: {exc}"
+            )
+        return f"NVML NVLink P2P query failed for local GPU {local_uuid}: {exc}"
+    return None
+
+
+def get_nccl_ep_colocated_nvlink_unavailable_reason(mapping: Mapping) -> str | None:
+    """Return why AUTO should skip ``NcclEP`` for missing colocated NVLink P2P, or None.
+
+    Returns None when every pair of EP ranks sharing a host key has NVLink P2P,
+    when no two EP ranks share a host key, or when ``nccl.ep`` is absent.
+    Host keys follow NCCL (``NCCL_HOSTID``, else hostname plus kernel boot ID).
+    Ranks sharing a host key whose GPUs are hidden from NVML also return a reason.
+    Results are cached per ``(moe_ep_group, current_device)`` and cleared by
+    ``destroy_all_nccl_ep_contexts``.
+
+    Args:
+        mapping: EP membership. Every EP rank must call this at the same point
+            with its intended CUDA device current.
+
+    Returns:
+        A rank-uniform rejection reason, or None when colocated peers have NVLink P2P.
+
+    Raises:
+        RuntimeInitError: An operational MPI or torch.distributed collective error.
+    """
+    if not is_nccl_ep_installed() or mapping.moe_ep_size <= 1:
+        return None
+
+    key = _ep_comm_key(mapping)
+    if key in _ep_nvlink_p2p_cache:
+        return _ep_nvlink_p2p_cache[key]
+
+    from tensorrt_llm._torch.utils import get_device_uuid
+    from tensorrt_llm._utils import mpi_disabled
+
+    operational_errors: tuple[type[BaseException], ...] = (RuntimeError, OSError)
+    if not mpi_disabled():
+        from mpi4py.MPI import Exception as MpiException
+
+        operational_errors += (MpiException,)
+
+    local_host = _get_local_host_id()
+    local_uuid: str | None = None
+    local_reason: str | None = None
+    try:
+        local_uuid = get_device_uuid(torch.cuda.current_device())
+    except (RuntimeError, OSError) as exc:
+        local_reason = f"failed to query CUDA device UUID for colocated EP NVLink P2P check: {exc}"
+
+    ep_mpi_comm = None
+    try:
+        ep_mpi_comm = _create_ep_mpi_comm(mapping)
+        comm = ep_mpi_comm if ep_mpi_comm is not None else ProcessGroupComm(mapping.moe_ep_group_pg)
+        peers = list(comm.allgather((local_host, local_uuid)))
+        if local_reason is None:
+            assert local_uuid is not None
+            colocated_peer_uuids = sorted(
+                {
+                    peer_uuid
+                    for peer_host, peer_uuid in peers
+                    if peer_host == local_host and peer_uuid is not None and peer_uuid != local_uuid
+                }
+            )
+            if colocated_peer_uuids:
+                local_reason = _check_local_nvlink_p2p(local_uuid, colocated_peer_uuids)
+        reasons = list(comm.allgather(local_reason))
+    except Exception as exc:
+        if ep_mpi_comm is not None:
+            logger.warning(
+                "Leaving the EP MPI communicator allocated until worker exit after NVLink P2P check failure."
+            )
+        if not isinstance(exc, operational_errors):
+            raise
+        raise RuntimeInitError(f"NCCL EP colocated NVLink P2P check failed: {exc!r}") from exc
+
+    if ep_mpi_comm is not None:
+        try:
+            ep_mpi_comm.Free()
+        except Exception as exc:
+            logger.warning(f"NCCL EP MPI communicator cleanup failed: {exc!r}")
+
+    reason = next(
+        (f"EP rank {rank}: {item}" for rank, item in enumerate(reasons) if item is not None),
+        None,
+    )
+    if reason is not None:
+        logger.info(
+            f"NCCL EP disabled for AUTO selection: {reason} "
+            "(set TRTLLM_FORCE_COMM_METHOD=NCCL_EP to override)"
+        )
+    _ep_nvlink_p2p_cache[key] = reason
+    return reason
+
+
+def _release_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | None") -> None:
+    """Release resources during coordinated teardown on all EP ranks.
+
+    NCCL and MPI bindings use unrelated exception classes, so each native release
+    must tolerate any Exception to let the remaining resources be released.
+    """
+    cleanup = [] if comm is None else [comm.finalize, comm.destroy]
+    if ep_mpi_comm is not None:
+        cleanup.append(ep_mpi_comm.Free)
+    for release in cleanup:
+        try:
+            release()
+        except Exception as e:
+            logger.warning(f"NCCL EP communicator cleanup failed: {e!r}")
+
+
+def _abort_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | None") -> None:
+    """Abort failed initialization without entering normal collective teardown."""
+    if comm is not None:
+        try:
+            comm.abort()
+        except Exception as exc:
+            # Best-effort abort must not replace the original initialization error.
+            logger.warning(f"NCCL EP communicator abort failed: {exc!r}")
+    if ep_mpi_comm is not None:
+        logger.warning(
+            "Leaving the EP MPI communicator allocated until worker exit after initialization failure."
+        )
+
+
+def _broadcast_ep_unique_id(mapping: Mapping, ep_mpi_comm: "MpiComm | None") -> "UniqueId":
+    """Broadcast the unique ID or a root-failure sentinel in the same message."""
+    import nccl.core as nccl_core
+
+    rank = mapping.moe_ep_rank
+    unique_id = None
+    error: Exception | None = None
+    if rank == 0:
+        try:
+            unique_id = nccl_core.get_unique_id()
+        except Exception as exc:
+            # Every root failure must send the sentinel before model loading aborts.
+            error = exc
+            logger.error(f"NCCL EP unique ID creation failed: {exc!r}")
+    if ep_mpi_comm is not None:
+        unique_id = ep_mpi_comm.bcast(unique_id, root=0)
+    else:
+        # Ray actors have singleton MPI worlds; bootstrap from their torch EP group.
+        import torch.distributed as dist
+
+        pg = mapping.moe_ep_group_pg
+        payload = (
+            unique_id.as_bytes
+            if unique_id is not None
+            else bytes(len(nccl_core.UniqueId().as_bytes))
+        )
+        wire = torch.frombuffer(
+            bytearray([unique_id is not None]) + bytearray(payload), dtype=torch.uint8
+        )
+        if dist.get_backend(pg) == "nccl":
+            wire = wire.to(torch.cuda.current_device())
+        dist.broadcast(wire, src=dist.get_process_group_ranks(pg)[0], group=pg)
+        payload = wire.cpu().numpy().tobytes()
+        unique_id = nccl_core.UniqueId.from_bytes(payload[1:]) if payload[0] else None
+    if unique_id is None:
+        # Peers have received the failure sentinel, so no rank may retry model initialization.
+        raise RuntimeInitError(
+            "NCCL EP rank 0 could not create a communicator unique ID"
+        ) from error
+    return unique_id
+
+
+def _create_ep_nccl_comm(mapping: Mapping) -> _EpCommState:
+    """Check and retain the real communicator using its advertised capabilities."""
+    import nccl.core as nccl_core
+    from nccl.bindings.nccl import NCCLError
+    from nccl.core.typing import NcclGinType, NcclInvalid
+
+    from tensorrt_llm._utils import mpi_disabled
+
+    operational_errors = (NCCLError, NcclInvalid, RuntimeError, OSError)
+    if not mpi_disabled():
+        from mpi4py.MPI import Exception as MpiException
+
+        operational_errors += (MpiException,)
+    ep_mpi_comm = comm = None
+    try:
+        ep_mpi_comm = _create_ep_mpi_comm(mapping)
+        unique_id = _broadcast_ep_unique_id(mapping, ep_mpi_comm)
+        comm = nccl_core.Communicator.init(
+            nranks=mapping.moe_ep_size, rank=mapping.moe_ep_rank, unique_id=unique_id
+        )
+        # Rely on uniform NCCL configuration and platform capabilities across EP ranks;
+        # under that contract, capability selection needs no additional collective.
+        reason = None
+        try:
+            if not comm.device_api_support:
+                reason = "EP communicator reports NCCL Device API unavailable"
+            elif comm.n_lsa_teams > 1 and comm.gin_type == NcclGinType.NONE:
+                reason = "low-latency NCCL EP requires GIN between LSA teams"
+        except ValueError:
+            # nccl4py may decode all properties on the first read. Unknown GIN enum
+            # values indicate a nonzero transport, even when another property is read.
+            pass
+        if reason is not None:
+            logger.info(f"NCCL EP disabled: {reason}")
+            _release_ep_nccl_comm(comm, ep_mpi_comm)
+            return _EpCommState(reason=reason)
+        return _EpCommState(comm, ep_mpi_comm)
+    except Exception as exc:
+        # Every failure needs rollback, but programming errors retain their original type.
+        _abort_ep_nccl_comm(comm, ep_mpi_comm)
+        if not isinstance(exc, operational_errors):
+            raise
+        raise RuntimeInitError(
+            f"NCCL EP communicator initialization/capability query failed: {exc!r}"
+        ) from exc
+
+
+def is_nccl_ep_installed(mapping: Mapping | None = None) -> bool:
+    """Check the runtime; with EP membership, cache capabilities and the real communicator.
+
+    A supported communicator is retained for NcclEpContext. Calls without a mapping
+    only check the installed API and do not initialize CUDA or a communicator.
+    A pending communicator remains allocated until context creation or strategy
+    teardown, including on pipeline stages whose MoE layers are later skipped.
+
+    Args:
+        mapping: EP membership, or None for the module-only check. With a mapping,
+            all EP ranks must participate with their intended CUDA device current.
+
+    Returns:
+        Whether the installed runtime and, when checked, communicator support EP.
+
+    Raises:
+        RuntimeInitError: An operational communicator bootstrap or capability-query error.
+    """
+    global _nccl_ep_installed
+    if _nccl_ep_installed is None:
+        try:
+            from nccl import ep as nccl_ep
+
+            nccl_ep.get_lib_version()
+            _nccl_ep_installed = True
+        except _NCCL_AVAILABILITY_ERRORS + (AttributeError,) as e:
+            logger.info(f"NCCL EP disabled: nccl.ep is not usable ({e!r})")
+            _nccl_ep_installed = False
+    if not _nccl_ep_installed or mapping is None:
+        return bool(_nccl_ep_installed)
+    key = _ep_comm_key(mapping)
+    if key not in _ep_comm_cache:
+        _ep_comm_cache[key] = _create_ep_nccl_comm(mapping)
+    return _ep_comm_cache[key].reason is None
+
+
+def get_nccl_ep_unavailable_reason(mapping: Mapping) -> str:
+    """Return the cached rejection reason without initializing a communicator."""
+    state = _ep_comm_cache.get(_ep_comm_key(mapping))
+    return state.reason if state is not None and state.reason else "nccl.ep is unavailable"
+
+
+def _take_ep_nccl_comm(mapping: Mapping) -> tuple["Communicator", "MpiComm | None"]:
+    """Transfer a retained communicator, creating one only for another distinct context."""
+    key = _ep_comm_key(mapping)
+    if not is_nccl_ep_installed(mapping):
+        raise RuntimeError(f"NCCL EP unavailable: {get_nccl_ep_unavailable_reason(mapping)}")
+    state = _ep_comm_cache[key]
+    if state.comm is None:
+        state = _create_ep_nccl_comm(mapping)
+        if state.reason is not None:
+            raise RuntimeError(f"NCCL EP unavailable: {state.reason}")
+    assert state.comm is not None
+    _ep_comm_cache[key] = _EpCommState()
+    return state.comm, state.mpi
+
+
+def release_pending_nccl_ep_comm(key: _EpCommKey) -> None:
+    """Release the shared pending communicator during coordinated EP-rank teardown.
+
+    Args:
+        key: EP membership and CUDA device shared by participating strategies.
+    """
+    state = _ep_comm_cache.get(key)
+    if state is not None and state.comm is not None:
+        _release_ep_nccl_comm(state.comm, state.mpi)
+        _ep_comm_cache[key] = _EpCommState()
 
 
 def get_nccl_ep_version() -> Optional[Version]:
@@ -115,8 +459,7 @@ class _NcclEpGroupTimeoutProxy:
         self._group.set_timeout_ns(0 if seconds is None else seconds * 1_000_000_000)
 
 
-# Singleton EP context keyed by (ep_size, ep_rank, max_tokens, num_experts,
-# hidden, max_top_k, use_internal_fp8_dispatch, layout).
+# Share contexts only for matching EP membership, CUDA device, and buffer configuration.
 _ep_group_cache: dict = {}
 _ep_group_refcounts: dict = {}
 
@@ -143,20 +486,8 @@ class NcclEpContext:
         layout: Optional[int] = None,
         external_fp8: bool = False,
         external_nvfp4: bool = False,
-    ):
-        import nccl.core as nccl_core
-        from nccl.ep import (
-            Algorithm,
-            DispatchConfig,
-            DispatchOutputs,
-            Group,
-            GroupConfig,
-            Layout,
-            LayoutInfo,
-            Tensor,
-        )
-
-        from tensorrt_llm._utils import mpi_comm, mpi_disabled
+    ) -> None:
+        from nccl.ep import GroupConfig, Layout
 
         self.mapping = mapping
         self.ep_size = mapping.moe_ep_size
@@ -216,24 +547,31 @@ class NcclEpContext:
             use_internal_fp8_dispatch or external_fp8 or external_nvfp4
         ) and "zero_copy" in getattr(GroupConfig, "__dataclass_fields__", {})
 
-        # Ray actors have singleton MPI worlds; bootstrap from their torch EP
-        # group. MPI workers and microbenchmarks need no torch process group.
-        self._ep_mpi_comm = None
-        if mpi_disabled():
-            from nccl.ep.interop.torch import get_nccl_comm_from_group
+        self.ep_group = self._timeout_proxy = None
+        self._clear_buffers()
+        self.comm, self._ep_mpi_comm = _take_ep_nccl_comm(mapping)
+        try:
+            self._initialize_buffers()
+        except Exception:
+            self._abort_initialization()
+            raise
 
-            self.comm = get_nccl_comm_from_group(mapping.moe_ep_group_pg)
-        else:
-            self._ep_mpi_comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
-            ep_world_rank = self._ep_mpi_comm.Get_rank()
-            ep_world_size = self._ep_mpi_comm.Get_size()
-            unique_id = nccl_core.get_unique_id() if ep_world_rank == 0 else None
-            unique_id = self._ep_mpi_comm.bcast(unique_id, root=0)
-            self.comm = nccl_core.Communicator.init(
-                nranks=ep_world_size,
-                rank=ep_world_rank,
-                unique_id=unique_id,
-            )
+    def _initialize_buffers(self) -> None:
+        """Create the group and buffers after taking ownership of the communicator."""
+        from nccl.ep import (
+            Algorithm,
+            DispatchConfig,
+            DispatchOutputs,
+            Group,
+            GroupConfig,
+            LayoutInfo,
+            Tensor,
+        )
+
+        num_experts, hidden_size = self.num_experts, self.hidden_size
+        max_tokens_per_rank, max_top_k = self.max_tokens_per_rank, self.max_top_k
+        use_internal_fp8_dispatch = self.uses_internal_fp8_dispatch
+        external_fp8, external_nvfp4 = self.external_fp8, self.external_nvfp4
 
         dispatch_token_bytes = (
             hidden_size * 2
@@ -379,16 +717,46 @@ class NcclEpContext:
             topk_idx=self.recv_topk_idx_nd,
             scales=self.scales_nd,
         )
-        self.dispatch_layout_info = LayoutInfo(src_rank_counters=self.recv_rank_counter_nd)
-        if self._expert_id_kind_global is not None:
-            self.dispatch_layout_info._lowpp.recv_topk_idx_kind = self._expert_id_kind_global
+        if self._expert_id_kind_global is None:
+            self.dispatch_layout_info = LayoutInfo(src_rank_counters=self.recv_rank_counter_nd)
+        else:
+            self.dispatch_layout_info = LayoutInfo(
+                src_rank_counters=self.recv_rank_counter_nd,
+                recv_topk_idx_kind=self._expert_id_kind_global,
+            )
 
     def get_stream(self) -> int:
         """Current CUDA stream as a raw int handle (accepted by ``nccl.ep`` APIs)."""
         return torch.cuda.current_stream().cuda_stream
 
-    def destroy(self):
-        """Release EP group, NCCL comm, and MPI sub-comm in LIFO order.
+    def _clear_buffers(self) -> None:
+        """Drop descriptors and storage, including partially initialized buffers."""
+        self.output_tokens_nd = self.output_tokens_buf = None
+        self.recv_topk_idx_nd = self.recv_topk_idx_buf = None
+        self.recv_topk_weights_nd = self.recv_topk_weights_buf = None
+        self.recv_rank_counter_nd = self.recv_rank_counter_buf = None
+        self.scales_nd = self.scales_buf = None
+        self.dispatch_outputs = self.dispatch_layout_info = None
+
+    def _abort_initialization(self) -> None:
+        """Unwind a rank-local failure without waiting for peers in group destruction."""
+        if self._timeout_proxy is not None:
+            try:
+                unregister_moe_comm_timeout_proxy(self._timeout_proxy)
+            except Exception as exc:
+                logger.warning(f"NCCL EP timeout proxy unregister failed: {exc!r}")
+        self._timeout_proxy = None
+        _abort_ep_nccl_comm(self.comm, self._ep_mpi_comm)
+        if self.ep_group is not None:
+            # Group.destroy() performs a barrier and cannot follow a rank-local failure.
+            logger.warning(
+                "Abandoning the partially initialized native NCCL EP group until worker exit."
+            )
+        self.ep_group = self.comm = self._ep_mpi_comm = None
+        self._clear_buffers()
+
+    def destroy(self) -> None:
+        """Release EP group, NCCL comm, and MPI sub-comm collectively on all EP ranks.
 
         Avoids relying on Python GC ordering between the group, the comm it
         was built from, and the MPI sub-comm seeding it: the group must go
@@ -396,46 +764,19 @@ class NcclEpContext:
         (the recommended nccl4py pattern), then ``Free`` on the MPI comm.
         """
         if self.ep_group is not None:
-            unregister_moe_comm_timeout_proxy(self._timeout_proxy)
+            if self._timeout_proxy is not None:
+                unregister_moe_comm_timeout_proxy(self._timeout_proxy)
             try:
                 self.ep_group.destroy()
-            except _NCCL_RUNTIME_ERRORS as e:
+            except Exception as e:
+                # Native cleanup failures must not prevent communicator release.
                 logger.warning(f"NCCL EP group destroy error: {e}")
-            self.ep_group = None
+            self.ep_group = self._timeout_proxy = None
 
-        # Deregister windows before the comm goes away. close() is
-        # idempotent and local; the comm would auto-close any leftover
-        # windows on destroy, but explicit LIFO release matches the rest
-        # of this teardown path. Both dispatch-output and combine-input
-        # windows are registered only when zerocopy is on.
-        for attr in ("_combine_input_window",):
-            w = getattr(self, attr, None)
-            if w is not None:
-                try:
-                    w.close()
-                except _NCCL_RUNTIME_ERRORS as e:
-                    logger.warning(f"NCCL EP window close error ({attr}): {e}")
-                setattr(self, attr, None)
+        self._clear_buffers()
 
-        self.output_tokens_nd = None
-        self.output_tokens_buf = None
-
-        if self.comm is not None:
-            try:
-                self.comm.finalize()
-                self.comm.destroy()
-            except _NCCL_RUNTIME_ERRORS as e:
-                logger.warning(f"NCCL EP comm destroy error: {e}")
-            self.comm = None
-
-        if self._ep_mpi_comm is not None:
-            from mpi4py import MPI
-
-            try:
-                self._ep_mpi_comm.Free()
-            except MPI.Exception as e:
-                logger.warning(f"EP MPI sub-comm free error: {e}")
-            self._ep_mpi_comm = None
+        _release_ep_nccl_comm(self.comm, self._ep_mpi_comm)
+        self.comm = self._ep_mpi_comm = None
 
 
 def get_nccl_ep_context(
@@ -455,6 +796,7 @@ def get_nccl_ep_context(
     if layout is None:
         layout = Layout.RANK_MAJOR
     key = (
+        _ep_comm_key(mapping),
         mapping.moe_ep_size,
         mapping.moe_ep_rank,
         max_tokens_per_rank,
@@ -504,7 +846,7 @@ def release_nccl_ep_context(ctx: Optional[NcclEpContext]) -> None:
         logger.warning(f"Error destroying NCCL EP context: {e}")
 
 
-def destroy_all_nccl_ep_contexts():
+def destroy_all_nccl_ep_contexts() -> None:
     """Destroy all cached NCCL EP contexts (call at process teardown)."""
     for ctx in list(_ep_group_cache.values()):
         try:
@@ -513,3 +855,7 @@ def destroy_all_nccl_ep_contexts():
             logger.warning(f"Error destroying NCCL EP context: {e}")
     _ep_group_cache.clear()
     _ep_group_refcounts.clear()
+    for state in _ep_comm_cache.values():
+        _release_ep_nccl_comm(state.comm, state.mpi)
+    _ep_comm_cache.clear()
+    _ep_nvlink_p2p_cache.clear()

@@ -20,7 +20,8 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (  # noqa: E501
     A_LOG_RANGE,
     CONV_WIDTH,
     DT_BIAS_RANGE,
@@ -29,15 +30,17 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.gdn_
     IN_PROJ_WIDTH,
     NUM_K_HEADS,
     NUM_V_HEADS,
+    PAGE_GDN_LAYERS,
     QKV_DIM,
     SOFTPLUS_THRESHOLD,
     _engine_slots,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (  # noqa: E501
     gdn_prefill_conv_post as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "gdn_prefill_conv_post requires a CUDA device"
@@ -146,7 +149,107 @@ def _compare(out, pool, want, what=""):
     assert torch.equal(pool, pool_r), "conv pool differs"
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _rank2_cell(lengths, initial, slots) -> dict:
+    """A tp2/tep2 rank of the FP8 target: 8 k / 24 v heads over its 8240-wide projection, on the
+    stock conv page at 8192 slots, a bound on every pool such a rank binds (its last slot past
+    2^32 elements, its middle past 2^31)."""
+    hk, hv = NUM_K_HEADS // 2, NUM_V_HEADS // 2
+    return dict(
+        num_k_heads=hk,
+        num_v_heads=hv,
+        head_dim=HEAD_K_DIM,
+        x_row_stride=(2 * hk + 2 * hv) * HEAD_K_DIM + 2 * hv,
+        lengths=lengths,
+        initial=initial,
+        pool_slots=8192,
+        page_layers=PAGE_GDN_LAYERS,
+        slots=slots,
+        linear_gate=True,
+    )
+
+
+#: Qwen4's GDN layers sharing one stock conv page slot.
+QWEN4_GDN_LAYERS = 30
+
+
+def _qwen4_cell(k_heads, lengths, initial, pool_slots, slots) -> dict:
+    """A Qwen4 rank's call: `k_heads` key and twice as many value heads of 128 (16 / 32 at tp1 and
+    on a dep2 / dep4 rank, 8 / 16 at tp2 / tep2, 4 / 8 at tp4 / tep4) over its own
+    `[q|k|v|z|a|b]` projection, one layer's view of the 30-layer conv page at `pool_slots`."""
+    hv = 2 * k_heads
+    return dict(
+        num_k_heads=k_heads,
+        num_v_heads=hv,
+        head_dim=HEAD_K_DIM,
+        x_row_stride=(2 * k_heads + 2 * hv) * HEAD_K_DIM + 2 * hv,
+        lengths=lengths,
+        initial=initial,
+        pool_slots=pool_slots,
+        page_layers=QWEN4_GDN_LAYERS,
+        slots=slots,
+        linear_gate=True,
+    )
+
+
+#: The Qwen4 ModelCores' calls (the FP8 and the BF16 ModelCore make the same ones), each at the
+#: slot count of a pool such a rank binds.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1 16/32 heads: one carried 2-token context at the last of 614 slots",
+        spec=_qwen4_cell(16, (2,), (True,), 614, (613,)),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 16/32: 16 contexts of 256 (4096 rows) over 3510 slots",
+        spec=_qwen4_cell(
+            16,
+            (256,) * 16,
+            (True, False) * 8,
+            3510,
+            (3509, 0) + tuple(219 * i for i in range(1, 15)),
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1 16/32: one fresh 32768-token prompt at the last of 3037 slots",
+        spec=_qwen4_cell(16, (32768,), (False,), 3037, (3036,)),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 8/16: one carried 183-token context at the last of 6786 slots",
+        spec=_qwen4_cell(8, (183,), (True,), 6786, (6785,)),
+    ),
+    Cell(
+        why="Qwen4 tp2/tep2 8/16: one fresh 8192-token chunk at the last of 6786 slots",
+        spec=_qwen4_cell(8, (8192,), (False,), 6786, (6785,)),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 4/8: one carried 183-token context at the last of 11323 slots",
+        spec=_qwen4_cell(4, (183,), (True,), 11323, (11322,)),
+    ),
+    Cell(
+        why="Qwen4 tp4/tep4 4/8: one carried 8192-token chunk at the last of 11323 slots",
+        spec=_qwen4_cell(4, (8192,), (True,), 11323, (11322,)),
+    ),
+)
+
+#: The shapes each target calls this entry with beyond its own cells, by target directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
+        Cell(
+            why="fp8 tp2/tep2 rank: 37+1+128 tokens carry/fresh/carry at slots 8191, 0, 4096",
+            spec=_rank2_cell((37, 1, 128), (True, False, True), (8191, 0, 4096)),
+        ),
+        Cell(
+            why="fp8 tp2/tep2 rank at max_num_tokens: one carrying 8192-token chunk at slot 8191",
+            spec=_rank2_cell((8192,), (True,), (8191,)),
+        ),
+    ),
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

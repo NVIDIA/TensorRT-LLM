@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """
 Symmetric Memory AllGather
 
@@ -209,6 +209,13 @@ class SymmetricMemoryAllGather(nn.Module):
                 self._symm_mem = None
                 return
 
+            from tensorrt_llm._torch.memory.monitor import providers
+
+            providers.register_component(
+                providers.SymmMemProvider,
+                self._symm_mem,
+                torch.cuda.current_device(),
+            )
             self.disabled = False
             logger.info(
                 f"SymmetricMemoryAllGather (MULTIMEM) initialized: "

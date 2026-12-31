@@ -16,13 +16,13 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_grouped_gemm import (  # noqa: E501
+from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_grouped_gemm import (  # noqa: E501
     Fc2Expected,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_grouped_gemm import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.cute_dsl_nvfp4_grouped_gemm import (  # noqa: E501
     cute_dsl_nvfp4_grouped_gemm as op,
 )
-from tensorrt_llm._torch.autotuner import AutoTuner
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
@@ -296,6 +296,12 @@ def _cell_id(cell):
 
 # ── the certified cells ───────────────────────────────────────────────────
 
+_MAJOR, _MINOR = torch.cuda.get_device_capability()
+pytestmark = pytest.mark.skipif(
+    f"sm_{_MAJOR}{_MINOR}" not in op.ARCHS,
+    reason="the CuTe DSL FC2 op is certified only on SM103",
+)
+
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[_cell_id(c) for c in op.CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name
@@ -340,6 +346,23 @@ def test_tiles_and_tactics_agree_per_pair(certifying):  # noqa: F811
     first = seen[(128, 128, 1)]
     for key, got in seen.items():
         _assert_pairs_equal(got, first, f"T={tokens} {key} vs (128, 128, 1)")
+
+
+def test_sm103_op_selects_k2_kernel():
+    """On SM103 `cute_dsl_nvfp4_grouped_gemm` dispatches to `cd_fc2_k2` through AutoTuner."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import cd_fc2_k2
+
+    args, _ = _problem(16, 128, seed=20261215)
+    tuner = AutoTuner.get()
+    with tuner.capture() as cap:
+        out = op(**args)
+    assert any(
+        getattr(runner, "kernel_class", None)
+        is cd_fc2_k2.Sm100BlockScaledContiguousGroupedGemmKernel
+        for cfg in cap
+        for runner, _tactic in cfg
+    ), "cute_dsl_nvfp4_grouped_gemm did not select cd_fc2_k2 on SM103"
+    _compare(out, op.reference(**args))
 
 
 # ── the guard ─────────────────────────────────────────────────────────────

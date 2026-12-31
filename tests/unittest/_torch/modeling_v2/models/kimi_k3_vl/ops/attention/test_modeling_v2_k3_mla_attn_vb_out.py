@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for the k3_mla_attn_vb_out catalog entry (and its k3_mla_attn / k3_mla_attn_out forms).
+"""GPU test for the k3_mla_attn_vb_out op (and its k3_mla_attn / k3_mla_attn_out forms).
 
 The op reads the paged latent cache through addressing tensors the runtime derives from a KVCacheManager and a
 prepared TrtllmAttentionMetadata, and keeps its partials and arrival counters in a caller-owned K3MlaAttnWorkspace.
 The test builds that state for real: an MLA (SELFKONLY, kv_factor 1) KVCacheManager of three layers at Kimi K3's
 latent width (576 = 512 + 64) and page size (64), every layer's rows written through the manager's own block ids,
-a prepared TrtllmAttentionMetadata of R generation requests of T tokens, one TRTLLM MLA attention object per layer
+a prepared TrtllmAttentionMetadata of R generation requests of T tokens, one K3MlaGeometry per layer
 (k3_mla_decode_view gives the op's pool, row stride, page table, layer slot and lengths) and workspaces made by
 K3MlaAttnWorkspace.create. The reference reads each request's rows back through the manager's block ids, not
 through the op's addressing.
@@ -31,23 +31,23 @@ from typing import List
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.kernels.k3_mla.decode_view import (
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3_mla.decode_view import (
+    K3MlaGeometry,
     k3_mla_decode_view,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn_vb_out import (
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn_vb_out import (
     _attention_reference,
     k3_mla_attn,
     k3_mla_attn_out,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn_vb_out import (
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn_vb_out import (
     k3_mla_attn_vb_out as op,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn_workspace import (
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.attention.k3_mla_attn_workspace import (
     K3MlaAttnWorkspace,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.attention.backends.utils import create_attention
-from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
@@ -88,7 +88,7 @@ def _no_cluster(num_requests: int, heads: int) -> bool:
     fit on the SMs at once."""
     import cuda.bindings.driver as cuda_driver
 
-    from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.kernels.k3_mla import (
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3_mla import (
         k3_mla_attn_kernel as kernel,
     )
 
@@ -112,7 +112,7 @@ def _no_cluster(num_requests: int, heads: int) -> bool:
 class _MlaCache:
     """Real op state: an MLA (SELFKONLY) paged KV cache manager of LAYERS layers holding R requests that grow by T
     tokens per decode step, every row they will reach written through the manager's block ids, a
-    TrtllmAttentionMetadata over it and one TRTLLM MLA attention object per layer for k3_mla_decode_view."""
+    TrtllmAttentionMetadata over it and one K3MlaGeometry per layer for k3_mla_decode_view."""
 
     def __init__(self, num_requests: int, tokens: int, steps: int, heads: int, seed: int):
         self.tokens, self.heads = tokens, heads
@@ -134,18 +134,13 @@ class _MlaCache:
         )
         self.mgr.add_dummy_requests(self.request_ids, token_nums=final)
         self.attn = [
-            create_attention(
-                "TRTLLM",
-                layer_idx=layer,
+            K3MlaGeometry(
                 num_heads=heads,
-                head_dim=DQK,
-                num_kv_heads=1,
-                is_mla_enable=True,
-                q_lora_rank=QL,
                 kv_lora_rank=LAT,
                 qk_nope_head_dim=NOPE,
                 qk_rope_head_dim=PE,
-                v_head_dim=V,
+                q_scaling=1.0,
+                layer_idx=layer,
             )
             for layer in range(LAYERS)
         ]
@@ -215,7 +210,7 @@ class _MlaCache:
         self.mgr.shutdown()
 
 
-def _inputs(seed: int, m: int, heads: int):
+def _inputs(seed: int, m: int, heads: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """q (fused_q rows), the v_b weight and the gate (sigmoid values at GATE_COL0 + 128 h)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     q = (torch.randn(m, heads * DQK, generator=gen, device="cuda") * 0.5).bfloat16()
@@ -275,7 +270,7 @@ def _max_rel(a, b, tokens: int) -> float:
 
 def _counters(workspace: K3MlaAttnWorkspace) -> torch.Tensor:
     """The no-cluster arrival counters, [8 requests, groups, 2] (the (m, l) exchange's and the drain's)."""
-    from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.kernels.k3_mla import (
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3_mla import (
         k3_mla_attn_kernel as kernel,
     )
 
@@ -298,6 +293,7 @@ def _check_counters(workspace: K3MlaAttnWorkspace, num_requests: int, launches: 
 EAGER_STEPS, GRAPH_STEPS = 2, 2
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:40] for c in op.CELLS])
 def test_cells(cell):
     """One step of layer 0: the gated output within 1e-2 (per request) of the fp32 reference and rerun-identical;
@@ -345,6 +341,7 @@ def test_cells(cell):
         cache.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:40] for c in op.CELLS])
 def test_layers_by_steps_eager_then_graph(cell):
     """LAYERS layers x EAGER_STEPS decode steps on one shared workspace, eagerly; then one step's LAYERS calls
@@ -419,6 +416,7 @@ def test_layers_by_steps_eager_then_graph(cell):
         cache.shutdown()
 
 
+@pytest.mark.post_merge
 def test_two_workspaces_interleaved():
     """Two workspaces with the layers' calls alternating between them over 3 no-cluster steps (8 requests at TP16):
     every output bit-identical to the same call on a new workspace, and each workspace's counters at 16 x its own
@@ -449,6 +447,7 @@ def test_two_workspaces_interleaved():
         cache.shutdown()
 
 
+@pytest.mark.post_merge
 def test_workspace_of_another_shape_is_refused():
     """Negative control. A TP16 call (one head group) given a workspace laid out for four head groups, an fp32
     tensor of the same size, or a buffer 8 elements short raises ValueError before any launch: neither the output
@@ -490,6 +489,7 @@ def test_create_refuses_capture():
             K3MlaAttnWorkspace.create(torch.device("cuda"), 1)
 
 
+@pytest.mark.post_merge
 def test_guard_refuses_incomplete_step():
     cache = _MlaCache(2, 8, 1, H, 15)
     try:

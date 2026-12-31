@@ -29,7 +29,7 @@ class UnusedChatTemplateKwargsError(ValueError):
 #
 # `enable_thinking`, `thinking` and `force_nonempty_content` are not
 # template-only controls: the reasoning parsers read them from
-# chat_template_kwargs after generation (llmapi/reasoning_parser.py,
+# chat_template_kwargs after generation (llmapi/reasoning/,
 # serve/postprocess_handlers.py) to decide how to split reasoning from the
 # visible answer, and the servers set `enable_thinking`/`thinking` from
 # API-level fields (Responses `reasoning.effort`, Anthropic `thinking`).

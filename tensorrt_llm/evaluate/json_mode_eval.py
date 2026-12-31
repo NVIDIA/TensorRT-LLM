@@ -146,7 +146,7 @@ class JsonModeEval(Evaluator):
     def command(ctx, dataset_path: Optional[str], num_samples: int,
                 random_seed: int, system_prompt: Optional[str],
                 max_input_length: int, max_output_length: int,
-                output_dir: Optional[str]) -> None:
+                output_dir: Optional[str]) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
         sampling_params = SamplingParams(
             max_tokens=max_output_length,
@@ -157,5 +157,6 @@ class JsonModeEval(Evaluator):
                                  apply_chat_template=True,
                                  system_prompt=system_prompt,
                                  output_dir=output_dir)
-        evaluator.evaluate(llm, sampling_params)
+        score = evaluator.evaluate(llm, sampling_params)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples

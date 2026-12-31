@@ -27,8 +27,8 @@ import re
 import pytest
 from pydantic import ValidationError
 
-import tensorrt_llm.serve.anthropic_adapter as adapter
-from tensorrt_llm.serve.anthropic_adapter import (
+import tensorrt_llm.serve.api.anthropic.adapter as adapter
+from tensorrt_llm.serve.api.anthropic.adapter import (
     AnthropicRequestError,
     AnthropicResponseError,
     AnthropicStreamReframer,
@@ -38,7 +38,12 @@ from tensorrt_llm.serve.anthropic_adapter import (
     map_stop_reason,
     reframe_openai_stream,
 )
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.api.anthropic.protocol import (
+    AnthropicMessagesRequest,
+    AnthropicTextBlock,
+    AnthropicThinkingBlock,
+    AnthropicToolUseBlock,
+)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
@@ -658,14 +663,25 @@ def test_tool_choice_any_rejected_instead_of_downgraded():
         )
 
 
-def test_disable_parallel_tool_use_rejected():
-    with pytest.raises(AnthropicRequestError, match="disable_parallel_tool_use"):
-        convert_anthropic_request(
-            make_request(
-                tools=[{"name": "f", "input_schema": {"type": "object"}}],
-                tool_choice={"type": "auto", "disable_parallel_tool_use": True},
-            )
+@pytest.mark.parametrize(
+    ("tool_choice", "parallel_tool_calls"),
+    [
+        ({"type": "auto", "disable_parallel_tool_use": True}, False),
+        ({"type": "auto", "disable_parallel_tool_use": False}, None),
+        ({"type": "auto"}, None),
+        # "none" allows no call at all, so there is nothing to limit.
+        ({"type": "none", "disable_parallel_tool_use": True}, None),
+    ],
+)
+def test_disable_parallel_tool_use_asks_for_one_call(tool_choice, parallel_tool_calls):
+    """The chat pipeline then stops generation after the first tool call."""
+    chat = convert_anthropic_request(
+        make_request(
+            tools=[{"name": "f", "input_schema": {"type": "object"}}],
+            tool_choice=tool_choice,
         )
+    )
+    assert chat.parallel_tool_calls is parallel_tool_calls
 
 
 @pytest.mark.parametrize("choice", [{"type": "any"}, {"type": "tool", "name": "f"}])
@@ -766,6 +782,7 @@ def test_text_response():
     assert resp.role == "assistant"
     assert resp.stop_reason == "end_turn"
     assert resp.content[0].type == "text"
+    assert isinstance(resp.content[0], AnthropicTextBlock)
     assert resp.content[0].text == "hi there"
     assert resp.usage.input_tokens == 10
     assert resp.usage.output_tokens == 5
@@ -786,6 +803,7 @@ def test_tool_call_response():
     types = [block.type for block in resp.content]
     assert types == ["text", "tool_use"]
     tool_block = resp.content[1]
+    assert isinstance(tool_block, AnthropicToolUseBlock)
     assert tool_block.id == "call_1"
     assert tool_block.name == "get_weather"
     assert tool_block.input == {"city": "sf"}
@@ -804,6 +822,7 @@ def test_reasoning_becomes_thinking_block():
     message = ChatMessage(role="assistant", content="answer", reasoning_content="step by step")
     resp = convert_chat_response(make_chat_response(message))
     assert resp.content[0].type == "thinking"
+    assert isinstance(resp.content[0], AnthropicThinkingBlock)
     assert resp.content[0].thinking == "step by step"
     assert resp.content[1].type == "text"
 
@@ -816,6 +835,7 @@ def test_thinking_block_is_signed():
     """
     message = ChatMessage(role="assistant", content="answer", reasoning_content="step by step")
     resp = convert_chat_response(make_chat_response(message))
+    assert isinstance(resp.content[0], AnthropicThinkingBlock)
     assert resp.content[0].signature == thinking_signature("step by step")
     assert resp.model_dump(exclude_none=True)["content"][0]["signature"]
 
@@ -824,6 +844,7 @@ def test_empty_content_gets_placeholder_text_block():
     resp = convert_chat_response(make_chat_response(ChatMessage(role="assistant", content=None)))
     assert len(resp.content) == 1
     assert resp.content[0].type == "text"
+    assert isinstance(resp.content[0], AnthropicTextBlock)
     assert resp.content[0].text == ""
 
 
@@ -1446,6 +1467,7 @@ def test_stream_reframer_reads_the_upstream_to_its_end_before_message_stop():
             frames.append(frame)
             if frame.startswith("event: message_stop"):
                 break
+        assert isinstance(stream, adapter._ClosingAsyncIterator)
         await stream.aclose()
         return frames
 
@@ -1759,7 +1781,7 @@ def test_every_known_block_type_selects_its_own_model():
     catch-all -- where it would be reported as unsupported even though the
     server models it. Nothing else would notice.
     """
-    from tensorrt_llm.serve.anthropic_protocol import (
+    from tensorrt_llm.serve.api.anthropic.protocol import (
         _CONTENT_BLOCK_MODELS,
         AnthropicMessage,
         AnthropicUnknownBlock,
@@ -1859,7 +1881,7 @@ def test_cached_tokens_exceeding_prompt_tokens_is_logged(monkeypatch):
     tensorrt_llm.logger does not propagate to the stdlib root, so caplog sees
     nothing and the test would pass without the warning existing.
     """
-    import tensorrt_llm.serve.anthropic_adapter as adapter
+    import tensorrt_llm.serve.api.anthropic.adapter as adapter
 
     warnings = []
     monkeypatch.setattr(adapter.logger, "warning", warnings.append)
@@ -2051,6 +2073,7 @@ def test_a_client_that_leaves_while_a_frame_waits_closes_the_upstream(monkeypatc
         # The reader fills the queue and then waits to hand over the next frame.
         for _ in range(5):
             await asyncio.sleep(0)
+        assert isinstance(stream, adapter._ClosingAsyncIterator)
         await stream.aclose()
         return list(closed)
 
@@ -2076,6 +2099,7 @@ def test_stopping_the_stream_cancels_its_pending_read(monkeypatch):
         async for frame in stream:
             if frame.startswith("event: ping"):
                 break
+        assert isinstance(stream, adapter._ClosingAsyncIterator)
         await stream.aclose()
         # Checked while the loop still runs: asyncio.run cancels every task left at its exit.
         for _ in range(100):

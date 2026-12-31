@@ -20,11 +20,10 @@ is native TRT-LLM (``modeling_gemma4_audio.py``). Both replace the previous
 ``AutoModel.from_config()`` HF fallback (requires transformers>=5.5.0).
 """
 
-import copy
 import dataclasses
 import math
 from collections.abc import Mapping
-from itertools import accumulate, groupby
+from itertools import accumulate
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
@@ -47,10 +46,18 @@ from ...inputs import (
     TextPrompt,
     register_input_processor,
 )
-from ...inputs.multimodal import MultimodalItemMetadata, MultimodalItemPartition, MultimodalParams
+from ...inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalItemPartition,
+    MultimodalParams,
+    _call_hf_processor,
+    validate_multimodal_output_lengths,
+)
+from ...inputs.tokenization import MediaTokenizer, _tokenize_text
+from ...inputs.video import VideoFrameSampler, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
-from ..modules.embedding import Embedding
 from ..modules.linear import Linear
 from ..peft.lora.ownership import DecoderLoraOwner
 from .modeling_gemma4 import Gemma4ForCausalLM
@@ -58,8 +65,11 @@ from .modeling_gemma4_audio import Gemma4AudioModel
 from .modeling_gemma4_vision import Gemma4VisionModel
 from .modeling_multimodal_mixin import (
     EncoderCachePartition,
+    EncoderGroup,
     MultimodalModelMixin,
     PreparedLlmInputs,
+    encode_multimodal_by_groups,
+    make_multimodal_encoder_model_config,
 )
 from .modeling_multimodal_utils import (
     _MULTIMODAL_ENV_NAME,
@@ -71,6 +81,11 @@ from .modeling_multimodal_utils import (
 from .modeling_utils import ModelConfig, filter_weights, register_auto_model
 
 if TYPE_CHECKING:
+    from transformers.models.gemma4.configuration_gemma4 import (
+        Gemma4AudioConfig,
+        Gemma4VisionConfig,
+    )
+
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 _MIN_TRANSFORMERS_FOR_GEMMA4 = "5.5.0"
@@ -86,9 +101,6 @@ from transformers import (  # noqa: E402
     Gemma4Config,
     PretrainedConfig,
     PreTrainedModel,
-)
-from transformers.models.gemma4.image_processing_gemma4 import (  # noqa: E402
-    get_aspect_ratio_preserving_size,
 )
 
 
@@ -251,11 +263,72 @@ def _gemma4_input_partitions(
                     raise ValueError(
                         f"{modality}.{name} must have {field_count} entries on its leading axis"
                     )
-                modality_partitions[name] = MultimodalItemPartition(item_lengths=item_lengths)
+                modality_partitions[name] = (
+                    MultimodalItemPartition.packed(item_lengths)
+                    if item_lengths is not None
+                    else MultimodalItemPartition.batched()
+                )
             if frame_counts is not None:
-                modality_partitions["num_frames"] = MultimodalItemPartition()
+                modality_partitions["num_frames"] = MultimodalItemPartition.batched()
+            if "vision_normalization" in data:
+                modality_partitions["vision_normalization"] = MultimodalItemPartition.shared()
             partitions[modality] = modality_partitions
     return partitions
+
+
+class _Gemma4MediaTokenizer(MediaTokenizer):
+    # A model turn can contain multiple tool calls and responses.
+    _markers = (
+        "<|turn>",
+        "<|tool_call>",
+        "<|tool_response>",
+        "<|image>",
+        "<image|>",
+        "<|audio>",
+        "<audio|>",
+    )
+    _media_markers = _markers[3:]
+
+    @staticmethod
+    def _supports(processor: "transformers.ProcessorMixin") -> bool:
+        return (
+            type(processor) is transformers.Gemma4Processor
+            and type(getattr(processor, "tokenizer", None)) is transformers.GemmaTokenizer
+        )
+
+    @staticmethod
+    def _supports_backend(tokenizer: "transformers.PreTrainedTokenizerFast") -> bool:
+        from tokenizers.normalizers import Replace
+        from tokenizers.pre_tokenizers import Split
+
+        # Both operations act on the text between isolated markers.
+        backend = tokenizer.backend_tokenizer
+        return isinstance(backend.normalizer, Replace) and isinstance(backend.pre_tokenizer, Split)
+
+    @staticmethod
+    def _supports_output(tokenizer: "transformers.PreTrainedTokenizerFast") -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        # A template can repeat the input even if it adds no special tokens.
+        post = tokenizer.backend_tokenizer.post_processor
+        identity = TemplateProcessing(single="$A", pair="$A:0 $B:1")
+        return tokenizer.pad_token_id is not None and (
+            post is None or post.__getstate__() == identity.__getstate__()
+        )
+
+    def _try_encode(
+        self, prompt: str, kwargs: dict[str, Any]
+    ) -> "transformers.BatchEncoding | None":
+        side = kwargs.get("padding_side", "left")
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is True
+            and isinstance(side, str)
+            and side in ("left", "right")
+            and kwargs.keys() <= {"text", "padding", "padding_side"}
+        ):
+            return transformers.BatchEncoding(self._encode(prompt))
+        return None
 
 
 class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
@@ -266,12 +339,18 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     processing using the image processor saved in the model directory.
     """
 
+    supports_tokenization_cache = True
+    media_tokenizer = _Gemma4MediaTokenizer
+
     # Default class-level fallback. Real value computed per-instance below
     # from text_config.use_bidirectional_attention. Only 26B/31B set
     # use_bidirectional_attention="vision" — their image blocks need intact
     # bidirectional attention. E2B/E4B set None (fully causal) — audio (and
     # image, when present) can be split across chunks safely.
     mm_bidirectional_blocks = False
+
+    # The checkpoint's HF sampler, also for Gemma 4 Unified.
+    video_frame_sampler = VideoFrameSampler()
 
     @property
     def supported_modalities(self) -> frozenset[str]:
@@ -289,6 +368,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         config: PretrainedConfig,
         tokenizer: AutoTokenizer,
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -296,6 +376,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         self._config = config
@@ -327,6 +408,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 "Could not load AutoProcessor for Gemma4. "
                 "Image preprocessing will use manual fallback."
             )
+
+        if self._processor is not None:
+            self._init_media_tokenization_cache(self._processor)
 
         self._image_processor = None
         if self._processor is not None and hasattr(self._processor, "image_processor"):
@@ -390,58 +474,6 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             )
         return torch.tensor(ids, dtype=torch.int32)
 
-    def get_num_tokens_per_audio(self, *, audio, **kwargs) -> int:
-        # Gemma4 audio token count is dynamic: HF Gemma4Processor inserts
-        # placeholders via _compute_audio_num_tokens(waveform, sampling_rate),
-        # which mirrors the audio encoder's mel-frame + 2x SSCP-conv stride
-        # math and caps at audio_seq_length (=750, the 30s window). HF's
-        # `_get_num_multimodal_tokens` evaluates the formula at
-        # `feature_extractor.sampling_rate` (16 kHz), so the predicted count
-        # must use the post-resample length. Run the same
-        # `_normalize_audio_inputs` step that the prompt-side `_preprocess`
-        # path applies (mono downmix + scipy.signal.resample_poly to 16 kHz)
-        # so the predictor and the actual placeholder count agree exactly.
-        target_sr = self.processor.feature_extractor.sampling_rate
-        normalized = _normalize_audio_inputs([audio], target_sr=target_sr)
-        n_samples = len(normalized[0])
-        return self.get_num_multimodal_tokens(audio_lengths=[n_samples])["num_audio_tokens"][0]
-
-    def get_num_tokens_per_video(self, *, video, **kwargs) -> int:
-        # Gemma4 uses different token geometry for images and video frames, so the base class's
-        # image-based fallback overestimates video tokens.
-        # We therefore mirror the video processor's resize and patch-grid arithmetic without
-        # materializing the processed pixels a second time.
-        frames = getattr(video, "frames", video)
-        if len(frames) == 0:
-            raise ValueError("Got an empty frame list for a Gemma4 video input.")
-
-        first_frame = frames[0]
-        # MediaIO represents individual torch frames as CHW and NumPy frames as HWC, while PIL
-        # reports `size` as (width, height).
-        if isinstance(first_frame, torch.Tensor):
-            height, width = (int(size) for size in first_frame.shape[-2:])
-        elif isinstance(first_frame, np.ndarray):
-            height, width = (int(size) for size in first_frame.shape[:2])
-        else:
-            width, height = first_frame.size
-
-        video_processor = self._processor.video_processor
-        patch_size = int(video_processor.patch_size)
-        pooling_kernel_size = int(video_processor.pooling_kernel_size)
-        if video_processor.do_resize:
-            height, width = get_aspect_ratio_preserving_size(
-                height=height,
-                width=width,
-                patch_size=patch_size,
-                max_patches=int(video_processor.max_soft_tokens) * pooling_kernel_size**2,
-                pooling_kernel_size=pooling_kernel_size,
-            )
-
-        tokens_per_frame = (height // patch_size // pooling_kernel_size) * (
-            width // patch_size // pooling_kernel_size
-        )
-        return len(frames) * tokens_per_frame
-
     @property
     def _video_processor(self):
         return getattr(self._processor, "video_processor", None)
@@ -484,7 +516,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             )
         else:
             encoder_token_lengths, output_embedding_lengths = self._vision_item_lengths(
-                multimodal_data[modality]
+                multimodal_data[modality], modality, mm_item_order if prompt_token_ids else None
             )
         if mm_item_order:
             item_refs = [(entry["modality"], entry["index"]) for entry in mm_item_order]
@@ -501,7 +533,14 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         metadata.input_partitions.update(_gemma4_input_partitions(multimodal_data, metadata))
         return metadata
 
-    def _vision_item_lengths(self, modality_data: Dict[str, Any]) -> Tuple[List[int], List[int]]:
+    def _vision_item_lengths(
+        self,
+        modality_data: Dict[str, Any],
+        modality: str,
+        mm_item_order: list[dict] | None,
+        *,
+        pooling_area: int | None = None,
+    ) -> Tuple[List[int], List[int]]:
         """Return the patch cost and soft-token count of every image or video.
 
         An image is one frame. A video is the run of frames that its ``num_frames`` entry declares,
@@ -523,12 +562,20 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 f"Gemma4 vision input has {total_frames} frames, but declares "
                 f"{len(seq_lens)} frame lengths and {sum(frames_per_item)} frames across its items"
             )
-        pooling_area = int(self.config.vision_config.pooling_kernel_size) ** 2
+        if pooling_area is None:
+            pooling_area = int(self.config.vision_config.pooling_kernel_size) ** 2
         if any(int(seq_len) % pooling_area for seq_len in seq_lens):
             raise ValueError(
                 f"Processed Gemma4 frames must hold a multiple of {pooling_area} valid patches"
             )
         frame_starts = list(accumulate(frames_per_item, initial=0))
+        if self.mm_bidirectional_blocks and mm_item_order:
+            # Each frame attends to its last slot. Reordering embeddings must preserve
+            # the frame boundaries that the processor expanded in payload order.
+            indices = [item["index"] for item in mm_item_order if item["modality"] == modality]
+            frames = [seq_lens[a:b] for a, b in zip(frame_starts, frame_starts[1:])]
+            if [size for i in indices for size in frames[i]] != list(seq_lens):
+                raise ValueError("Multimodal item references do not match the prompt item order")
         encoder_token_lengths = [item_frames * patches_per_frame for item_frames in frames_per_item]
         output_embedding_lengths = [
             sum(int(seq_len) for seq_len in seq_lens[start:end]) // pooling_area
@@ -557,10 +604,10 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         """Report the largest legal encoder item of each modality.
 
         Every image and video frame is padded to its processor's patch count, so all images cost
-        the same. The video processor's ``num_frames`` bounds a video at startup. Under a token
-        budget, a video holds as many frames as fit, even beyond that default: preprocessing keeps
-        every frame the media loader decoded (``do_sample_frames=False``), and admission checks
-        only the budget.
+        the same. The video processor's ``num_frames`` bounds a video at startup, and sampling
+        reduces a complete clip to that count. Under a token budget, a video holds as many frames
+        as fit, even beyond that default: an already sampled clip, or one with sampling disabled,
+        keeps every delivered frame, and admission checks only the budget.
         """
         max_tokens_per_item: dict[str, int] = {}
         if self._image_processor is not None:
@@ -667,6 +714,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     ),
                     "audio_features_mask": torch.ones(num_items, num_mel_frames, dtype=torch.bool),
                 }
+        # The startup profiler selects one modality per encoder call.
+        if len(mm_data) == 1:
+            mm_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = self.get_mm_item_metadata([], mm_data)
         return mm_data
 
     @staticmethod
@@ -723,6 +773,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         image_position_ids = None
         pixel_values_videos = None
         video_position_ids = None
+        video_frame_counts = []
         input_features = None
         input_features_mask = None
         vision_normalizations: dict[str, VisionNormalization] = {}
@@ -757,11 +808,15 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         ):
             import re
 
+            decoded, prepared = prepare_video_inputs(
+                videos,
+                inputs.get("mm_processor_kwargs") or {},
+                self._video_processor,
+                self.video_frame_sampler,
+            )
+            video_frame_counts = [len(frames) for frames in decoded]
             norm_videos = []
-            for v in videos:
-                frames = getattr(v, "frames", None)
-                if frames is None:
-                    frames = v
+            for frames in decoded:
                 if len(frames) == 0:
                     raise ValueError("Got an empty frame list for a Gemma4 video input.")
                 if isinstance(frames[0], torch.Tensor):
@@ -770,8 +825,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     frames = [to_pil_image(f.cpu()) for f in frames]
                 norm_videos.append(list(frames))
 
-            # VideoMediaIO already sampled these decoded frames. Keep the HF processor from
-            # sampling them again; callers should control sampling with `media_io_kwargs`.
+            metadata = prepared.get("videos_kwargs", prepared)["video_metadata"]
             video_kwargs = {}
             if device_normalize:
                 normalization = self._get_vision_normalization(
@@ -780,28 +834,33 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 if normalization is not None:
                     vision_normalizations["video"] = normalization
                     video_kwargs = {"do_rescale": False, "do_normalize": False}
-            video_out = self._processor.video_processor(
-                videos=norm_videos,
-                do_sample_frames=False,
-                return_metadata=True,
-                **video_kwargs,
-            )
-            pixel_values_videos = video_out.get("pixel_values_videos")
-            video_position_ids = video_out.get("video_position_ids")
-            num_soft_tokens = video_out.get("num_soft_tokens_per_video", [])
-            video_metadata = video_out.get("video_metadata", [])
-
             video_token = getattr(self._processor, "video_token", "<|video|>")
             boi_token = getattr(self._processor, "boi_token", "<start_of_image>")
             eoi_token = getattr(self._processor, "eoi_token", "<end_of_image>")
             replacements = []
-            for metadata, n_tokens in zip(video_metadata, num_soft_tokens):
-                fps = metadata.fps if metadata.fps is not None else 24
-                metadata.fps = fps
-                ts_strs = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in metadata.timestamps]
+            pixels, positions = [], []
+            # HF stacks videos on a rectangular frame axis. A short or truncated clip can
+            # deliver fewer frames than its neighbors.
+            for frames, record in zip(norm_videos, metadata):
+                video_out = self._video_processor(
+                    videos=[frames],
+                    video_metadata=[record],
+                    do_sample_frames=False,
+                    return_metadata=True,
+                    **video_kwargs,
+                )
+                pixels.append(video_out["pixel_values_videos"][0])
+                positions.append(video_out["video_position_ids"][0])
+                n_tokens = video_out["num_soft_tokens_per_video"][0]
+                source = video_out["video_metadata"][0]
+                if source.fps is None:
+                    source.fps = 24
+                ts_strs = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in source.timestamps]
                 replacements.append(
                     " ".join(f"{t} {boi_token}{video_token * n_tokens}{eoi_token}" for t in ts_strs)
                 )
+            pixel_values_videos = pixels[0] if len(pixels) == 1 else torch.cat(pixels)
+            video_position_ids = positions[0] if len(positions) == 1 else torch.cat(positions)
             replacements_iter = iter(replacements)
             text_prompt = re.sub(
                 re.escape(video_token),
@@ -815,7 +874,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         # ``self._tokenizer``. The ``<|video|>`` placeholder has already
         # been expanded into the proper soft-token sequence above.
         if videos is not None and images is None and audios is None:
-            ids = self._tokenizer(text_prompt, return_tensors="pt")["input_ids"]
+            ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt")["input_ids"]
             input_ids = ids
         elif self._processor is not None and (images is not None or audios is not None):
             do_rescale = self._image_processor.do_rescale
@@ -837,14 +896,15 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     target_sr=getattr(self._processor.feature_extractor, "sampling_rate", 16000),
                 )
                 proc_kwargs["audio"] = norm_audios
-            proc_out = self._processor(**proc_kwargs).to(dtype=self.dtype)
+            proc_out = _call_hf_processor(self._processor, proc_kwargs).to(dtype=self.dtype)
             input_ids = proc_out["input_ids"]
             pixel_values = proc_out.get("pixel_values")
             image_position_ids = proc_out.get("image_position_ids")
             input_features = proc_out.get("input_features")
             input_features_mask = proc_out.get("input_features_mask")
         else:
-            input_ids = self._tokenizer(
+            input_ids = _tokenize_text(
+                self._tokenizer,
                 text_prompt,
                 return_tensors="pt",
             )["input_ids"]
@@ -891,6 +951,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             input_features_mask,
             pixel_values_videos,
             video_position_ids,
+            video_frame_counts,
             vision_normalizations,
         )
 
@@ -908,6 +969,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             input_features_mask,
             pixel_values_videos,
             video_position_ids,
+            video_frame_counts,
             vision_normalizations,
         ) = self._preprocess(inputs)
         mm_inner: Dict = {}
@@ -934,21 +996,11 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 audio_data["audio_features_mask"] = input_features_mask
             mm_inner["audio"] = audio_data
         if pixel_values_videos is not None:
-            # Reshape (B, num_frames, num_patches, C) -> per-frame
-            # (num_frames, num_patches, C) so each video frame is fed to the
-            # vision tower as if it were a separate image.  ``video_position_ids``
-            # carries the (y, x) patch coordinates per frame, identical layout
-            # to image_position_ids per image.
-            v = pixel_values_videos
             vp = video_position_ids
-            # Frames per video, so encoder item scheduling can slice whole videos
-            # out of the flattened frames.
-            num_frames = [v.shape[1]] * v.shape[0] if v.dim() == 4 else [v.shape[0]]
-            if v.dim() == 4:  # (B, F, P, C) — flatten to (B*F, P, C)
-                v = v.reshape(-1, v.shape[-2], v.shape[-1])
-            if vp is not None and vp.dim() == 4:
-                vp = vp.reshape(-1, vp.shape[-2], vp.shape[-1])
-            video_data: Dict = {"pixel_values": v, "num_frames": num_frames}
+            video_data: Dict = {
+                "pixel_values": pixel_values_videos,
+                "num_frames": video_frame_counts,
+            }
             if "video" in vision_normalizations:
                 video_data["vision_normalization"] = vision_normalizations["video"]
             if vp is not None:
@@ -982,17 +1034,91 @@ def _normalize_vision_patches(
     return pixel_values
 
 
+def _gemma4_square_grid(pixels: torch.Tensor) -> torch.Tensor:
+    side = math.isqrt(pixels.shape[1])
+    indices = torch.arange(side, device=pixels.device)
+    grid = torch.stack(torch.meshgrid(indices, indices, indexing="xy"), dim=-1)
+    return grid.reshape(1, -1, 2).expand(len(pixels), -1, -1)
+
+
+def _gemma4_encode_view(param: MultimodalParams, modality: str) -> MultimodalParams:
+    """Prepare the tower inputs for a full or selected request."""
+    data = param.multimodal_data[modality]
+    if modality == "audio":
+        features = data["audio_features"]
+        mask = data.get("audio_features_mask")
+        if features.ndim == 2:
+            features = features.unsqueeze(0)
+        if mask is not None and mask.ndim == 1:
+            mask = mask.unsqueeze(0)
+        payload = {"audio_features": features}
+        if mask is not None:
+            payload["audio_features_mask"] = mask
+    else:
+        pixels = data["pixel_values"]
+        positions = data.get("image_position_ids")
+        if (normalization := data.get("vision_normalization")) is not None:
+            pixels = _normalize_vision_patches(pixels, positions, normalization)
+        if positions is None and math.isqrt(pixels.shape[1]) ** 2 == pixels.shape[1]:
+            positions = _gemma4_square_grid(pixels)
+        seq_lens = data.get("image_seq_lens")
+        if seq_lens is None:
+            seq_lens = [pixels.shape[1]] * len(pixels)
+        elif isinstance(seq_lens, torch.Tensor):
+            seq_lens = seq_lens.tolist()
+        elif isinstance(seq_lens, tuple):
+            seq_lens = list(seq_lens)
+        payload = {"pixel_values": pixels, "image_seq_lens": seq_lens}
+        if positions is not None:
+            payload["image_position_ids"] = positions
+
+    partition = MultimodalItemPartition.batched()
+    metadata = param.item_metadata
+    if modality == "video" and metadata is not None:
+        recorded = metadata.input_partitions.get("video", {}).get("pixel_values")
+        if recorded is not None:
+            partition = recorded
+        elif (frame_counts := data.get("num_frames")) is not None:
+            partition = MultimodalItemPartition.packed(frame_counts)
+    refs, lengths = param.get_item_layout()
+    layout = MultimodalItemMetadata(
+        refs,
+        encoder_token_lengths=metadata.encoder_token_lengths if metadata is not None else None,
+        output_embedding_lengths=lengths,
+        input_partitions={modality: {name: partition for name in payload}},
+    )
+    return MultimodalParams(
+        multimodal_data={modality: payload, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: layout}
+    )
+
+
 class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
-    """Shared multimodal encoder flow for Gemma4 conditional generation models."""
+    """Shared multimodal encoder flow for Gemma4 conditional generation models.
+
+    Gemma4 declares its item-major ``pixel_values`` and ``audio_features``
+    layouts, including their per-item position, length, and mask fields, through
+    ``get_multimodal_item_partitions``, so the mixin's
+    ``build_multimodal_encoder_input`` slices them without a Gemma4 override.
+    """
+
+    supported_encoder_attention_backends = {
+        "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"}),
+        "audio": frozenset(),  # Chunked local attention with relative-position bias.
+    }
 
     supports_encoder_cache = True
+    supports_multimodal_breakable_cuda_graph = True
+    supports_mm_encoder_data_parallel = True
+    uses_dynamic_encoder_groups = True
     supports_vision_gpu_normalize: ClassVar[bool] = True
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
         """Gemma4-specific defaults — see Gemma4ForCausalLM.get_model_defaults."""
-        return Gemma4ForCausalLM.get_model_defaults(llm_args)
+        defaults = Gemma4ForCausalLM.get_model_defaults(llm_args)
+        defaults.setdefault("kv_cache_config", {})["enable_swa_scratch_reuse"] = False
+        return defaults
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:
@@ -1029,6 +1155,15 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
             "video.image_position_ids",
             "audio.audio_features",
         ]
+
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        if mm_data.get("multimodal_embedding") is not None:
+            return
+        video = mm_data.get("video")
+        if video is not None and video.get("num_frames") is None:
+            raise ValueError("Gemma4 video inputs require num_frames from LLM.preprocess().")
+        if any(mm_data.get(modality) is not None for modality in ("image", "video", "audio")):
+            validate_multimodal_output_lengths(mm_data)
 
     # TODO(TRTLLM-14981): Implement finer-grained caching for videos.
     @classmethod
@@ -1101,139 +1236,52 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         return _gemma4_input_partitions(param.multimodal_data, metadata).get(modality)
 
     def encode_multimodal_inputs(self, multimodal_params: List[MultimodalParams]) -> torch.Tensor:
-        """Encode uncached Gemma4 image, video, and audio payloads."""
-        modality_inputs = (
-            ("image", "pixel_values"),
-            ("video", "pixel_values"),
-            ("audio", "audio_features"),
-        )
-        param_modalities = [
-            [
+        """Batch compatible requests by modality on the device selected by the executor."""
+        views = []
+        dtypes = {}
+        fields = []
+        groups = {}
+        for param in multimodal_params:
+            modalities = [
                 modality
-                for modality, input_field in modality_inputs
-                if multimodal_param.multimodal_data.get(modality, {}).get(input_field) is not None
+                for modality, field in (
+                    ("image", "pixel_values"),
+                    ("video", "pixel_values"),
+                    ("audio", "audio_features"),
+                )
+                if param.multimodal_data.get(modality, {}).get(field) is not None
             ]
-            for multimodal_param in multimodal_params
-        ]
-
-        if any(len(modalities) > 1 for modalities in param_modalities):
-            raise ValueError(
-                "Gemma4 requests containing multiple multimodal input types are not supported."
-            )
-
-        # The cache helper splits this tensor by request. Preserve that order while still batching
-        # consecutive requests with the same modality.
-        if (
-            all(len(modalities) == 1 for modalities in param_modalities)
-            and len({modalities[0] for modalities in param_modalities}) > 1
-        ):
-            embeddings = []
-            for _, param_group in groupby(
-                zip(param_modalities, multimodal_params), key=lambda item: item[0][0]
-            ):
-                embeddings.append(
-                    self.encode_multimodal_inputs(
-                        [multimodal_param for _, multimodal_param in param_group]
-                    )
+            if len(modalities) > 1:
+                raise ValueError(
+                    "Gemma4 requests containing multiple multimodal input types are not supported."
                 )
-            return torch.cat(embeddings, dim=0)
-
-        pixel_values_list = []
-        image_position_ids_list = []
-        image_seq_lens_extended: List[int] = []
-        audio_features_list = []
-        audio_features_mask_list: List[Optional[torch.Tensor]] = []
-        video_pixel_values_list = []
-        video_position_ids_list = []
-        video_seq_lens_extended: List[int] = []
-
-        for multimodal_param in multimodal_params:
-            multimodal_data = multimodal_param.multimodal_data
-            image_data = multimodal_data.get("image", {})
-            pixel_values = image_data.get("pixel_values")
-            if pixel_values is not None:
-                image_position_ids = image_data.get("image_position_ids")
-                if "vision_normalization" in image_data:
-                    pixel_values = _normalize_vision_patches(
-                        pixel_values, image_position_ids, image_data["vision_normalization"]
-                    )
-                pixel_values_list.append(pixel_values)
-                if image_position_ids is not None:
-                    image_position_ids_list.append(image_position_ids)
-                image_seq_lens = image_data.get("image_seq_lens")
-                if image_seq_lens is not None:
-                    image_seq_lens_extended.extend(image_seq_lens)
-
-            audio_data = multimodal_data.get("audio", {})
-            audio_features = audio_data.get("audio_features")
-            if audio_features is not None:
-                audio_features_list.append(audio_features)
-                audio_features_mask_list.append(audio_data.get("audio_features_mask"))
-
-            video_data = multimodal_data.get("video", {})
-            video_pixel_values = video_data.get("pixel_values")
-            if video_pixel_values is not None:
-                video_position_ids = video_data.get("image_position_ids")
-                if "vision_normalization" in video_data:
-                    video_pixel_values = _normalize_vision_patches(
-                        video_pixel_values, video_position_ids, video_data["vision_normalization"]
-                    )
-                video_pixel_values_list.append(video_pixel_values)
-                if video_position_ids is not None:
-                    video_position_ids_list.append(video_position_ids)
-                video_seq_lens = video_data.get("image_seq_lens")
-                if video_seq_lens is not None:
-                    video_seq_lens_extended.extend(video_seq_lens)
-
-        multimodal_embeddings = []
-        if pixel_values_list:
-            pixel_values = torch.cat(pixel_values_list)
-            image_position_ids = (
-                torch.cat(image_position_ids_list)
-                if len(image_position_ids_list) == len(pixel_values_list)
-                else None
-            )
-            multimodal_embeddings.append(
-                self._get_image_features(
-                    pixel_values=pixel_values,
-                    image_position_ids=image_position_ids,
-                    image_seq_lens=(
-                        image_seq_lens_extended
-                        if len(image_seq_lens_extended) == pixel_values.shape[0]
-                        else None
-                    ),
+            if not modalities:
+                continue
+            modality = modalities[0]
+            if modality == "audio" and self.embed_audio is None:
+                continue
+            if modality not in groups:
+                encoder = (
+                    self._get_audio_features if modality == "audio" else self._get_image_features
                 )
-            )
-
-        if video_pixel_values_list:
-            video_pixel_values = torch.cat(video_pixel_values_list)
-            video_position_ids = (
-                torch.cat(video_position_ids_list)
-                if len(video_position_ids_list) == len(video_pixel_values_list)
-                else None
-            )
-            multimodal_embeddings.append(
-                self._get_image_features(
-                    pixel_values=video_pixel_values,
-                    image_position_ids=video_position_ids,
-                    image_seq_lens=(
-                        video_seq_lens_extended
-                        if len(video_seq_lens_extended) == video_pixel_values.shape[0]
-                        else None
-                    ),
-                )
-            )
-
-        if audio_features_list and self.embed_audio is not None:
-            per_audio_embeddings = [
-                self._get_audio_features(audio_features, audio_features_mask_list[index])
-                for index, audio_features in enumerate(audio_features_list)
-            ]
-            multimodal_embeddings.append(torch.cat(per_audio_embeddings, dim=0))
-
-        if not multimodal_embeddings:
+                groups[modality] = EncoderGroup((modality,), encoder)
+            view = _gemma4_encode_view(param, modality)
+            views.append(view)
+            if modality == "audio":
+                continue
+            payload = view.multimodal_data[modality]
+            for name, value in payload.items():
+                if isinstance(value, torch.Tensor):
+                    key = (modality, name, value.device, value.shape[1:])
+                    dtypes[key] = torch.promote_types(dtypes.get(key, value.dtype), value.dtype)
+                    fields.append((payload, name, key))
+        if not views:
             raise ValueError("Gemma4 received active multimodal parameters without encoder inputs")
-        return torch.cat(multimodal_embeddings, dim=0)
+        # Match torch.cat's dtype promotion for equal shapes after raw pixel normalization.
+        for payload, name, key in fields:
+            if payload[name].dtype != dtypes[key]:
+                payload[name] = payload[name].to(dtypes[key])
+        return encode_multimodal_by_groups(tuple(groups.values()), views, self)
 
     @staticmethod
     def get_sub_model_config(
@@ -1246,7 +1294,11 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
         )
         pretrained_config = getattr(model_config.pretrained_config, name)
         quant_config = model_config.quant_config if name == "text_config" else None
-        attn_backend = model_config.attn_backend if name == "text_config" else "TRTLLM"
+        attn_backend = (
+            model_config.attn_backend
+            if name == "text_config"
+            else model_config.get_encoder_attention_backend(name.removesuffix("_config"), "TRTLLM")
+        )
         sub_config: ModelConfig = dataclasses.replace(
             model_config,
             pretrained_config=pretrained_config,
@@ -1281,9 +1333,14 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     def load_draft_weights(self, weights, weight_mapper=None):
         self.llm.load_draft_weights(weights, weight_mapper)
 
-    @property
-    def language_model(self) -> torch.nn.Module:
-        return self.llm
+    def prepare_breakable_cuda_graph_inputs(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        prepared_inputs = super().prepare_breakable_cuda_graph_inputs(inputs)
+        if (
+            self.llm.model.hidden_size_per_layer_input
+            and prepared_inputs.get("ple_input_ids") is None
+        ):
+            prepared_inputs["ple_input_ids"] = inputs.get("input_ids")
+        return prepared_inputs
 
     def get_language_model_extra_forward_kwargs(
         self,
@@ -1301,7 +1358,6 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
 
         Generation-only batches need no multimodal token-type ids for context masking.
         """
-        del position_ids, forward_kwargs
         mm_token_type_ids = None
         if (
             attn_metadata.num_contexts > 0
@@ -1337,10 +1393,6 @@ class Gemma4MultimodalModelBase(MultimodalModelMixin, PreTrainedModel):
     @property
     def multimodal_token_ids(self) -> torch.Tensor:
         return self._mm_token_ids
-
-    @property
-    def text_embedding_layer(self) -> Embedding:
-        return self.llm.model.embed_tokens
 
     @property
     def embedding_dim(self) -> int:
@@ -1389,6 +1441,10 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
     - mm_token_type_ids-based bidirectional masking
     """
 
+    # fmt: off
+    supported_encoder_attention_backends = Gemma4MultimodalModelBase.supported_encoder_attention_backends
+    # fmt: on
+
     build_mtp_draft_model_from_config = True
     supports_mm_encoder_item_scheduling = True
 
@@ -1435,9 +1491,13 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
             _mm_ids.append(config.video_token_id)
         self._mm_token_ids = torch.tensor(_mm_ids, dtype=torch.int32)
 
-        model_config_cp = copy.deepcopy(model_config)
-        model_config_cp.extra_attrs = model_config.extra_attrs
+        model_config_cp = model_config.deepcopy_with_shared_extra_attrs()
         self.model_config = model_config_cp
+        encoder_model_config = (
+            make_multimodal_encoder_model_config(model_config_cp)
+            if config.vision_config is not None or config.audio_config is not None
+            else model_config_cp
+        )
 
         # --- Language model ---
         # Remap quantization exclude_modules patterns from HF naming to
@@ -1459,18 +1519,19 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
 
         # --- Vision tower (native TRT-LLM, see modeling_gemma4_vision.py) ---
         if config.vision_config is not None:
-            vision_model_config = self.get_sub_model_config(model_config_cp, "vision_config")
+            vision_model_config = self.get_sub_model_config(encoder_model_config, "vision_config")
             self.vision_tower = Gemma4VisionModel(vision_model_config).eval().to(self._device)
-            vision_hidden = config.vision_config.hidden_size
+            vision_config: Gemma4VisionConfig = config.vision_config
+            vision_hidden = vision_config.hidden_size
             text_hidden = config.text_config.hidden_size
-            vision_eps = config.vision_config.rms_norm_eps
+            vision_eps = vision_config.rms_norm_eps
             self.embed_vision = (
                 Gemma4MultimodalEmbedder(
                     mm_hidden_size=vision_hidden,
                     text_hidden_size=text_hidden,
                     eps=vision_eps,
                     dtype=self.model_dtype,
-                    mapping=model_config.mapping,
+                    mapping=encoder_model_config.mapping,
                 )
                 .eval()
                 .to(self._device)
@@ -1481,20 +1542,19 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
 
         # --- Audio tower (native TRT-LLM, see modeling_gemma4_audio.py) ---
         if config.audio_config is not None:
-            audio_model_config = self.get_sub_model_config(model_config_cp, "audio_config")
+            audio_model_config = self.get_sub_model_config(encoder_model_config, "audio_config")
             self.audio_tower = Gemma4AudioModel(audio_model_config).eval().to(self._device)
-            audio_hidden = getattr(
-                config.audio_config, "output_proj_dims", config.audio_config.hidden_size
-            )
+            audio_config: Gemma4AudioConfig = config.audio_config
+            audio_hidden = getattr(audio_config, "output_proj_dims", audio_config.hidden_size)
             text_hidden = config.text_config.hidden_size
-            audio_eps = config.audio_config.rms_norm_eps
+            audio_eps = audio_config.rms_norm_eps
             self.embed_audio = (
                 Gemma4MultimodalEmbedder(
                     mm_hidden_size=audio_hidden,
                     text_hidden_size=text_hidden,
                     eps=audio_eps,
                     dtype=self.model_dtype,
-                    mapping=model_config.mapping,
+                    mapping=encoder_model_config.mapping,
                 )
                 .eval()
                 .to(self._device)
@@ -1555,20 +1615,11 @@ class Gemma4ForConditionalGeneration(Gemma4MultimodalModelBase):
         pooling_k2 = self._top_config.vision_config.pooling_kernel_size**2
         target_dtype = self.embed_vision.embedding_projection.weight.dtype
 
-        batch_size, max_patches = pixel_values.shape[0], pixel_values.shape[1]
+        max_patches = pixel_values.shape[1]
 
         if image_position_ids is None:
             # Square images with implicit row-major grid coordinates.
-            side = int(math.sqrt(max_patches))
-            grid = torch.stack(
-                torch.meshgrid(
-                    torch.arange(side, device=pixel_values.device),
-                    torch.arange(side, device=pixel_values.device),
-                    indexing="ij",
-                ),
-                dim=-1,
-            ).reshape(-1, 2)
-            image_position_ids = grid.unsqueeze(0).expand(batch_size, -1, -1)
+            image_position_ids = _gemma4_square_grid(pixel_values)
 
         output_length = max_patches // pooling_k2
 

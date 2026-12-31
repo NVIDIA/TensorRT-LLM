@@ -10,14 +10,12 @@ two launches (the split projection + `causal_conv1d_update` /
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import true_fp32_matmul
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.gemm import (  # noqa: E501
-    nvfp4_gemv as nv,
-)
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import nvfp4_gemv as nv  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
     causal_conv1d_triton_update,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_update import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_update import (  # noqa: E501
     causal_conv1d_update,
 )
 
@@ -178,7 +176,7 @@ def test_split_conv1d_cells(cell) -> None:
     conv_weight = torch.randn(GDN_CONV, 4, generator=g, device=DEV).to(torch.bfloat16)
     x = torch.randn(len(slots), GDN_K, generator=g, device=DEV).to(torch.bfloat16)
     before = conv_state.clone()
-    split_conv_op.is_valid(x, packed)
+    split_conv_op.is_valid(x, packed, conv_state, conv_weight, idx, GDN_CONV, pad)
     out = split_conv_op(x, packed, conv_state, conv_weight, idx, GDN_CONV, pad)
 
     # Against the two-launch path over the same projection.
@@ -285,8 +283,8 @@ def test_split_conv1d_verify_cells(cell) -> None:
 
 def test_split_precompile_covers_the_decode_variants() -> None:
     """After `precompile_split`, no projection / conv / verify call within its rows compiles."""
-    from tensorrt_llm._torch._experimental.modeling_v2.models.qwen4_exp.ops.gemm import (  # noqa: E501
-        fp8_gemv as f8,
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import (
+        fp8_gemv as f8,  # noqa: E501
     )
 
     _, codes, scales, gscale, _ = _weight(GDN_N, GDN_K, 2)

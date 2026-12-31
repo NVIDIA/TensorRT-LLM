@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_100__tp16_moetp4ep4.spec_worker import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_100__tp16_moetp4ep4.spec_worker import (  # noqa: E501
     capture_view,
 )
 from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
@@ -42,7 +42,14 @@ def cpu_buffers(monkeypatch):
         kwargs["device"] = "cpu"
         return empty(*args, **kwargs)
 
+    zeros = torch.zeros
+
+    def cpu_zeros(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return zeros(*args, **kwargs)
+
     monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
 
 
 def _metadata(layers=(3, 1)):

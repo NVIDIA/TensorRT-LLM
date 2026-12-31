@@ -1,6 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """General-purpose CuTe DSL helpers."""
 
-from typing import Callable, Literal, Optional
+from typing import Callable, Literal, Optional, Union
 
 import cutlass
 import cutlass.cute as cute
@@ -101,17 +103,48 @@ def spin_wait(
     scope: str = "gpu",
     sleep_cycles: int = 150,
     peek_status: Optional[Boolean] = None,
+    relaxed_poll: bool = False,
 ) -> None:
-    """Wait until an acquire-loaded value satisfies the condition."""
+    """Wait until the flag at ``pointer`` satisfies ``condition`` with acquire semantics.
+
+    By default (``relaxed_poll=False``) every poll issues an acquire load. When
+    ``relaxed_poll=True``, polls after an initial acquire miss use relaxed loads
+    followed by a single trailing acquire load once the condition holds.
+    """
     wait_required = Boolean(True)
     if cutlass.const_expr(peek_status is not None):
         wait_required = not peek_status
 
     if wait_required:
-        value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
-        while not condition(value):
-            nanosleep(sleep_cycles)
+        if cutlass.const_expr(relaxed_poll):
             value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+            if not condition(value):
+                while not condition(value):
+                    if cutlass.const_expr(sleep_cycles > 0):
+                        nanosleep(sleep_cycles)
+                    value = cute.arch.load(pointer, pointer.dtype, sem="relaxed", scope=scope)
+                _ = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+        else:
+            value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+            while not condition(value):
+                if cutlass.const_expr(sleep_cycles > 0):
+                    nanosleep(sleep_cycles)
+                value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+
+
+class ReadyFlag:
+    """A counter a producer raises to ``target``, read with acquire loads at ``scope`` (see ``wait_ready``)."""
+
+    def __init__(self, pointer: Pointer, target: Union[int, Int32], scope: str = "gpu") -> None:
+        self.pointer = pointer
+        self.target = target
+        self.scope = scope
+
+
+@cute.jit
+def wait_ready(flag: ReadyFlag, sleep_cycles: int = 150) -> None:
+    """Every calling thread polls until the flag reaches its target."""
+    spin_wait(flag.pointer, lambda value: value == Int32(flag.target), scope=flag.scope, sleep_cycles=sleep_cycles)
 
 
 def _tma_multicast_pattern(
@@ -232,4 +265,13 @@ def tma_multicast_mask(
     return Int16(result)
 
 
-__all__ = ["mark_alignment", "smem_exclusive_prefix", "spin_peek", "spin_wait", "tma_multicast_mask"]
+
+__all__ = [
+    "ReadyFlag",
+    "mark_alignment",
+    "smem_exclusive_prefix",
+    "spin_peek",
+    "spin_wait",
+    "tma_multicast_mask",
+    "wait_ready",
+]

@@ -42,7 +42,7 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 template <typename F>
 void poisonOnExcept(char const* context, F&& func) noexcept
 {
-    if (TLLM_UNLIKELY(Poison::poisoned()))
+    if (Poison::poisoned()) [[unlikely]]
     {
         return;
     }
@@ -165,7 +165,7 @@ public:
 // poisoning is the one that reports it rather than some later, unrelated call.
 inline void rejectIfPoisoned(char const* context)
 {
-    if (TLLM_UNLIKELY(Poison::poisoned()))
+    if (Poison::poisoned()) [[unlikely]]
     {
         throw CorruptedError(std::string(context) + ": KV cache manager is unusable. "
             + Poison::reason().value_or("<no reason recorded>"));
@@ -218,6 +218,18 @@ class OutOfPagesError : public std::runtime_error
 {
 public:
     explicit OutOfPagesError(std::string const& msg = "Out of pages")
+        : std::runtime_error(msg)
+    {
+    }
+};
+
+// A remote cache level could not reach its donors, or a transfer to or from one failed or timed out
+// (storage/remoteMem.h). Not an out-of-pages error: the level's contents can no longer be trusted, which no retry
+// fixes.
+class RemoteMemError : public std::runtime_error
+{
+public:
+    explicit RemoteMemError(std::string const& msg)
         : std::runtime_error(msg)
     {
     }
@@ -288,7 +300,7 @@ inline void cuCheck(CUresult result)
 #define KVCM2_CHECK_FATAL_DEBUG(cond)                                                                                  \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (TLLM_UNLIKELY(::tensorrt_llm::batch_manager::kv_cache_manager_v2::gDebug))                                 \
+        if (::tensorrt_llm::batch_manager::kv_cache_manager_v2::gDebug) [[unlikely]]                                   \
         {                                                                                                              \
             KVCM2_CHECK_FATAL(cond);                                                                                   \
         }                                                                                                              \
@@ -297,7 +309,7 @@ inline void cuCheck(CUresult result)
 #define KVCM2_CHECK_FATAL_DEBUG_WITH_INFO(cond, info, ...)                                                             \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (TLLM_UNLIKELY(::tensorrt_llm::batch_manager::kv_cache_manager_v2::gDebug))                                 \
+        if (::tensorrt_llm::batch_manager::kv_cache_manager_v2::gDebug) [[unlikely]]                                   \
         {                                                                                                              \
             KVCM2_CHECK_FATAL_WITH_INFO(cond, info, ##__VA_ARGS__);                                                    \
         }                                                                                                              \

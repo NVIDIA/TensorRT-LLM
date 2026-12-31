@@ -103,6 +103,7 @@ latency/throughput budget.
 | Condition | HTTP status |
 |---|---|
 | Input longer than `--max_seq_len` | 400 |
+| An input item yields zero tokens, such as an empty token-ID list or whitespace-only text that tokenizes to nothing with `add_special_tokens=false` | 400 |
 | Request queue full (`--max_queue_size` reached) | 429 |
 | Invalid request body | 400 |
 

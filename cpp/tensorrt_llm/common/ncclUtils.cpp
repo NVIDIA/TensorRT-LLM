@@ -614,6 +614,8 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
             static_cast<void*>(comm), size);
         return NCCLWindowBuffer();
     }
+    // Recorded whatever the outcome below: every rank makes this request.
+    mBufferRequested.store(true, std::memory_order_relaxed);
 
     TLLM_CHECK_WITH_INFO(comm != nullptr, "NCCL communicator cannot be null");
     TLLM_CHECK_WITH_INFO(size > 0, "Buffer size must be greater than 0");
@@ -705,7 +707,7 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
 
     if (bestFit != commBuffers.end())
     {
-        bestFit->inUse = true;
+        setInUseLocked(*bestFit, true);
         bestFit->reusableOnAnyStream = false;
         bestFit->reusableStream.reset();
         bestFit->releaseEpoch = 0;
@@ -766,6 +768,7 @@ NCCLWindowBuffer NCCLWindowAllocator::requestBuffer(ncclComm_t comm, size_t size
     {
         buffer.leaseId = mNextLeaseId++;
         commBuffers.push_back({buffer, true, getDevice(), isCapturing ? std::make_optional(graphOwner) : std::nullopt});
+        addEntryUsageLocked(commBuffers.back());
     }
     else
     {
@@ -845,7 +848,7 @@ void NCCLWindowAllocator::releaseBuffer(ncclComm_t comm, void* ptr)
             {
                 return;
             }
-            entry.inUse = false;
+            setInUseLocked(entry, false);
             entry.reusableOnAnyStream = true;
             entry.reusableStream.reset();
             entry.releaseEpoch = 0;
@@ -880,7 +883,7 @@ bool NCCLWindowAllocator::releaseBuffer(ncclComm_t comm, void* ptr, cudaStream_t
         {
             continue;
         }
-        entry.inUse = false;
+        setInUseLocked(entry, false);
         entry.reusableOnAnyStream = false;
         entry.reusableStream = stream;
         entry.releaseEpoch = mNextReleaseEpoch++;
@@ -1033,6 +1036,49 @@ void NCCLWindowAllocator::endTensorLeaseScope(std::vector<c10::StorageImpl const
     }
 }
 
+void NCCLWindowAllocator::releaseTensorLeaseScopeLeases(
+    std::vector<c10::StorageImpl const*> const& keptStorages, int device, cudaStream_t stream)
+{
+    std::unordered_set<c10::StorageImpl const*> const kept(keptStorages.begin(), keptStorages.end());
+
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto const stackIt = mTensorLeaseScopeStacks.find(getTensorLeaseScopeKey(device));
+    if (stackIt == mTensorLeaseScopeStacks.end() || stackIt->second.empty())
+    {
+        static std::once_flag noScopeWarning;
+        std::call_once(noScopeWarning,
+            []
+            {
+                TLLM_LOG_WARNING(
+                    "[NCCLUtil] No NCCL window tensor lease scope is open on this thread, so no lease is released. "
+                    "Unscoped window tensor destructors can quarantine their buffers and abort when lifecycle "
+                    "assertions are enabled. Run eager models inside nccl_window_tensor_scope.");
+            });
+        assertLifecycleWarning();
+        return;
+    }
+    auto& scope = stackIt->second.back();
+    for (auto storageIt = scope.storages.begin(); storageIt != scope.storages.end();)
+    {
+        if (kept.find(*storageIt) != kept.end())
+        {
+            ++storageIt;
+            continue;
+        }
+        auto const leaseIt = mTensorLeases.find(*storageIt);
+        TLLM_CHECK_WITH_INFO(leaseIt != mTensorLeases.end(), "NCCL window tensor scope contains an unknown storage");
+        auto const releasedLease = leaseIt->second;
+        mTensorLeases.erase(leaseIt);
+        storageIt = scope.storages.erase(storageIt);
+        releaseTensorLeaseLocked(releasedLease, stream);
+    }
+    for (auto const& detachedLease : scope.detachedLeases)
+    {
+        releaseTensorLeaseLocked(detachedLease, stream);
+    }
+    scope.detachedLeases.clear();
+}
+
 bool NCCLWindowAllocator::releaseTensorBuffer(ncclComm_t comm, c10::StorageImpl const* storage, cudaStream_t stream)
 {
     if (!comm || !storage)
@@ -1086,7 +1132,7 @@ bool NCCLWindowAllocator::releaseTensorLeaseLocked(TensorLease const& tensorLeas
         {
             continue;
         }
-        entry.inUse = false;
+        setInUseLocked(entry, false);
         entry.reusableOnAnyStream = false;
         entry.reusableStream = stream;
         entry.releaseEpoch = mNextReleaseEpoch++;
@@ -1116,7 +1162,7 @@ void NCCLWindowAllocator::quarantineTensorLeaseLocked(TensorLease const& tensorL
         {
             continue;
         }
-        entry.inUse = false;
+        setInUseLocked(entry, false);
         entry.reusableOnAnyStream = false;
         entry.reusableStream.reset();
         entry.releaseEpoch = 0;
@@ -1173,7 +1219,7 @@ void NCCLWindowAllocator::releaseBufferFromDestructor(ncclComm_t comm, void* ptr
         {
             continue;
         }
-        entry.inUse = false;
+        setInUseLocked(entry, false);
         entry.reusableOnAnyStream = false;
         entry.reusableStream.reset();
         entry.releaseEpoch = 0;
@@ -1186,7 +1232,9 @@ void NCCLWindowAllocator::releaseBufferFromDestructor(ncclComm_t comm, void* ptr
         {
             TLLM_LOG_WARNING(
                 "[NCCLUtil] NCCL window lease %llu on comm %p was released by its tensor destructor instead of "
-                "an explicit final consumer. Quarantining this buffer until communicator teardown.",
+                "an explicit final consumer. Check for a missing enclosing NCCL window tensor lease scope or "
+                "final-consumer release. Quarantining this buffer until communicator teardown; enabled lifecycle "
+                "assertions can abort here.",
                 static_cast<unsigned long long>(leaseId), static_cast<void*>(comm));
             assertLifecycleWarning();
         }
@@ -1238,6 +1286,11 @@ size_t NCCLWindowAllocator::getBufferCount(ncclComm_t comm) const
     return commIt != mBufferPool.end() ? commIt->second.size() : 0;
 }
 
+bool NCCLWindowAllocator::hasRequestedBuffers() const noexcept
+{
+    return mBufferRequested.load(std::memory_order_relaxed);
+}
+
 size_t NCCLWindowAllocator::getBufferInUseCount(ncclComm_t comm) const
 {
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1256,6 +1309,56 @@ size_t NCCLWindowAllocator::getBufferInUseCount(ncclComm_t comm) const
         }
     }
     return count;
+}
+
+NCCLWindowAllocator::DeviceUsage NCCLWindowAllocator::getDeviceUsage(int device) const
+{
+    std::lock_guard<std::mutex> lock(mUsageMutex);
+    auto const it = mDeviceUsage.find(device);
+    return it != mDeviceUsage.end() ? it->second : DeviceUsage{};
+}
+
+void NCCLWindowAllocator::addEntryUsageLocked(BufferEntry const& entry)
+{
+    std::lock_guard<std::mutex> lock(mUsageMutex);
+    auto& usage = mDeviceUsage[entry.device];
+    ++usage.bufferCount;
+    usage.totalBytes += entry.buffer.size;
+    if (entry.inUse)
+    {
+        usage.inUseBytes += entry.buffer.size;
+    }
+}
+
+void NCCLWindowAllocator::removeEntryUsageLocked(BufferEntry const& entry)
+{
+    std::lock_guard<std::mutex> lock(mUsageMutex);
+    auto& usage = mDeviceUsage[entry.device];
+    --usage.bufferCount;
+    usage.totalBytes -= entry.buffer.size;
+    if (entry.inUse)
+    {
+        usage.inUseBytes -= entry.buffer.size;
+    }
+}
+
+void NCCLWindowAllocator::setInUseLocked(BufferEntry& entry, bool inUse)
+{
+    if (entry.inUse == inUse)
+    {
+        return;
+    }
+    entry.inUse = inUse;
+    std::lock_guard<std::mutex> lock(mUsageMutex);
+    auto& usage = mDeviceUsage[entry.device];
+    if (inUse)
+    {
+        usage.inUseBytes += entry.buffer.size;
+    }
+    else
+    {
+        usage.inUseBytes -= entry.buffer.size;
+    }
 }
 
 bool NCCLWindowAllocator::isCommValid(ncclComm_t comm) const noexcept
@@ -1478,6 +1581,10 @@ void NCCLWindowAllocator::cleanupBuffersForComm(ncclComm_t comm) noexcept
         }
     }
 
+    for (auto const& entry : commIt->second)
+    {
+        removeEntryUsageLocked(entry);
+    }
     mBufferPool.erase(commIt);
     mRegisteredComms.erase(comm);
     mMinSymmetricFailureSize.erase(comm);

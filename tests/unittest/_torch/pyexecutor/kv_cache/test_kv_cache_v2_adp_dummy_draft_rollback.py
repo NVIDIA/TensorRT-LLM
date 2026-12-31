@@ -61,12 +61,15 @@ DRAFT_LEN = 5
 
 
 def _executor(**kwargs: object) -> SimpleNamespace:
-    """The attributes ``_finalize_adp_dummy_allocation`` and ``_revert_gen_alloc`` read."""
+    """The attributes ``_finalize_adp_dummy_allocation`` and ``_revert_unexecuted_alloc`` read."""
     defaults = dict(
         _pending_adp_dummy_request=None,
         _is_kv_manager_v2=True,
+        _kv_connector_moves_kv=False,
         enable_joint_kv_cache_reuse=False,
         active_requests=[],
+        _num_skipped_forward_ctx_chunks=0,
+        _num_reverted_ctx_tokens=0,
     )
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)
@@ -147,6 +150,40 @@ def pools() -> Iterator[tuple[KVCacheManagerV2, KVCacheManagerV2]]:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates real KV cache pools")
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+def test_generation_prefix_admits_draft_mirrors(
+    pools: tuple[KVCacheManagerV2, KVCacheManagerV2], monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    target, draft = pools
+    scheduler = KVCacheV2Scheduler(
+        max_batch_size=4,
+        max_num_tokens=128,
+        kv_cache_manager=target,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        draft_kv_cache_manager=draft,
+    )
+    native = scheduler._schedule_generation_prefix
+    assert (native is not None) == enabled
+    observe = Mock(wraps=native)
+    if native is not None:
+        scheduler._schedule_generation_prefix = observe
+    requests = target.add_dummy_requests([1, 2, 3], is_gen=True, max_num_draft_tokens=DRAFT_LEN)
+    assert requests is not None
+    try:
+        output = scheduler.schedule_request(requests, set())
+        assert output.generation_requests == requests
+        if enabled:
+            observe.assert_called_once()
+        for request in requests:
+            assert draft.is_request_active(request.py_request_id)
+    finally:
+        for request in requests:
+            draft.free_resources(request)
+            target.free_resources(request)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="allocates real KV cache pools")
 def test_skipped_iteration_does_not_strand_the_dummy_draft_mirror(
     pools: tuple[KVCacheManagerV2, KVCacheManagerV2],
 ) -> None:
@@ -210,7 +247,7 @@ def test_skipped_iteration_does_not_strand_the_dummy_draft_mirror(
     # Iteration K: not queued.
     _, batch_k = pad_and_schedule()
     assert ATTENTION_DP_DUMMY_REQUEST_ID in draft.kv_cache_map
-    PyExecutor._revert_gen_alloc(executor, batch_k)
+    PyExecutor._revert_unexecuted_alloc(executor, batch_k)
     PyExecutor._finalize_adp_dummy_allocation(executor, False)
     assert ATTENTION_DP_DUMMY_REQUEST_ID not in target.kv_cache_map
 

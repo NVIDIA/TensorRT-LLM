@@ -1,4 +1,28 @@
 {
+  "L40S": {
+    "sm": 89,
+    "device_name": "L40S",
+    "device_memory_mib": 46068,
+    "max_gpu_per_node": 8,
+    "cpu_arch": "x86_64",
+    "ladder": [8]
+  },
+  "A100": {
+    "sm": 80,
+    "device_name": "A100 80GB PCIe",
+    "device_memory_mib": 81920,
+    "max_gpu_per_node": 8,
+    "cpu_arch": "x86_64",
+    "ladder": [8]
+  },
+  "RTX6000SE": {
+    "sm": 120,
+    "device_name": "RTX PRO 6000 Blackwell Server Edition",
+    "device_memory_mib": 97887,
+    "max_gpu_per_node": 8,
+    "cpu_arch": "x86_64",
+    "ladder": [8]
+  },
   "H100": {
     "sm": 90,
     "device_name": "H100 80GB HBM3",
@@ -29,6 +53,22 @@
     "device_memory_mib": 189471,
     "max_gpu_per_node": 4,
     "cpu_arch": "aarch64"
+  },
+  "R100": {
+    "sm": 107,
+    "device_name": "Graphics Device",
+    "device_memory_mib": 254688,
+    "max_gpu_per_node": 8,
+    "cpu_arch": "x86_64",
+    "ladder": [1, 4, 8]
+  },
+  "VR200": {
+    "sm": 107,
+    "device_name": "VR NVL72",
+    "device_memory_mib": 286524,
+    "max_gpu_per_node": 4,
+    "cpu_arch": "aarch64",
+    "ladder": [1, 4]
   },
   "GB300": {
     "sm": 103,

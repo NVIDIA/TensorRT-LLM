@@ -33,7 +33,7 @@ from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.bindings import executor as tllm
-from tensorrt_llm.executor.result import DetokenizedGenerationResultBase
+from tensorrt_llm.llmapi.engine_client.result import DetokenizedGenerationResultBase
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -206,6 +206,54 @@ def test_include_stop_str_in_output_keeps_stop_word(tokenizer):
     assert output.text == joined == "ข้อ ๑ ข้อ ๒"
 
 
+def test_byte_level_streaming_holds_whitespace_for_whitespace_prefixed_stop_string():
+    """Whitespace-leading excluded stop strings must not leak their whitespace prefix in deltas."""
+    from transformers import PreTrainedTokenizer
+
+    class _ByteStopTokenizer(PreTrainedTokenizer):
+        def __init__(self) -> None:
+            self.byte_decoder = {chr(i): i for i in range(256)}
+            self.vocab = {0: "Hello", 1: "\n\n", 2: "User", 3: "!"}
+            self._inv = {v: k for k, v in self.vocab.items()}
+            super().__init__(clean_up_tokenization_spaces=False)
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self.vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._inv)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            return [text]
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._inv[token]
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self.vocab[index]
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return "".join(tokens)
+
+    byte_tok = TransformersTokenizer(_ByteStopTokenizer())
+
+    # Excluded stop string starting with whitespace: "\n\n" is held until stop matches.
+    params = _sampling_params("\n\nUser", [1, 2], include_stop_str_in_output=False)
+    output, joined = _run(byte_tok, params, [[0], [1], [2]], tllm.FinishReason.STOP_WORDS)
+    assert output.text == "Hello"
+    assert joined == "Hello"
+
+    # Without a whitespace-leading stop string, "\n\n" is emitted immediately on its chunk.
+    params_plain = SamplingParams()
+    params_plain._stream_interval = 1
+    res = DetokenizedGenerationResultBase(0, params_plain, tokenizer=byte_tok, streaming=True)
+    res._handle_response(_response([0], False, tllm.FinishReason.NOT_FINISHED))
+    assert res.outputs[0].text_diff == "Hello"
+    res._handle_response(_response([1], False, tllm.FinishReason.NOT_FINISHED))
+    assert res.outputs[0].text_diff == "\n\n"
+
+
 def test_length_finish_flushes_held_bytes(tokenizer):
     """Without a stop-word trim the final flush still emits what a full decode gives."""
     generated = THAI_GENERATED[:-1]
@@ -270,3 +318,57 @@ def test_trimmed_candidate_is_decoded_once_when_siblings_stream_on(tokenizer, mo
     assert full_decodes == [THAI_GENERATED[:-3]]
     assert second.text == "ข้อ <answer>42"
     assert second.finish_reason == "length"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("special", [False, True])
+@pytest.mark.parametrize("skip", [False, True])
+def test_end_id_is_decoded_by_the_tokenizer(streaming, special, skip):
+    backend = Tokenizer(WordLevel(VOCAB, unk_token="<unk>"))
+    backend.decoder = Fuse()
+    hf = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>")
+    end = hf.eos_token_id if special else VOCAB[">"]
+    params = SamplingParams(end_id=end, skip_special_tokens=skip)
+    params._stream_interval = 1
+    output, text = _run(
+        TransformersTokenizer(hf),
+        params,
+        [[8], [end]],
+        tllm.FinishReason.END_ID,
+        streaming=streaming,
+    )
+    assert output.token_ids == [8, end]
+    expected = hf.decode([8, end], skip_special_tokens=skip)
+    assert output.text == text == expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "end,finish,include_stop,expected_suffix",
+    [
+        ("[EOS]", tllm.FinishReason.END_ID, False, ""),
+        ("[EOS]", tllm.FinishReason.END_ID, True, "[EOS]"),
+        ("[EOS]", tllm.FinishReason.LENGTH, False, "[EOS]"),
+        (">", tllm.FinishReason.END_ID, False, ">"),
+    ],
+)
+def test_chat_eos_only_omits_the_terminal_token(
+    streaming, end, finish, include_stop, expected_suffix
+):
+    # The JSON value spells the same text with ordinary tokens.
+    body = '{"value":"[EOS]"}'
+    vocab = {token: i for i, token in enumerate(dict.fromkeys([*body, "[EOS]", ">"]))}
+    backend = Tokenizer(WordLevel(vocab))
+    backend.decoder = Fuse()
+    tokenizer = TransformersTokenizer(
+        PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="[EOS]")
+    )
+    params = SamplingParams(
+        end_id=vocab[end], skip_special_tokens=False, include_stop_str_in_output=include_stop
+    )
+    params._omit_chat_eos = True
+    params._stream_interval = 1
+    chunks = [[vocab[c] for c in body], [vocab[end]]]
+    output, text = _run(tokenizer, params, chunks, finish, streaming=streaming)
+    assert output.token_ids == chunks[0] + chunks[1]
+    assert output.text == text == body + expected_suffix

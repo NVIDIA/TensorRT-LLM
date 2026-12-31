@@ -22,8 +22,9 @@ import os
 import re
 import warnings
 from enum import Enum, auto
-from typing import List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
+import numpy as _np
 import torch
 import torch.nn as nn
 from einops import rearrange
@@ -40,6 +41,9 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                                  MultimodalItemMetadata)
+from ...inputs.tokenization import _tokenize_text
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -57,6 +61,16 @@ from .modeling_multimodal_utils import (dynamic_preprocess_dispatch,
                                         preprocess_dispatch, split_chessboard)
 # yapf: enable
 from .modeling_utils import ModelConfig, register_auto_model
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+    class _VilaTokenizer(PreTrainedTokenizerBase):
+        stop_tokens: list[str]
+        stop_token_ids: list[int]
+        media_tokens: dict[str, str]
+        media_token_ids: dict[str, int]
+
 
 SENTINEL_TOKEN = "<vila/sentinel>"  # nosec B105
 MEDIA_TOKENS = {
@@ -159,10 +173,17 @@ def process_image(image: Union[Image.Image, torch.Tensor],
                   dtype=None):
 
     image_aspect_ratio = model_config.image_aspect_ratio
+    crop_size = None
     if hasattr(image_processor, "size"):
         crop_size = image_processor.size  # SIGLIP vision tower
     elif hasattr(image_processor, "crop_size"):
         crop_size = image_processor.crop_size  # CLIP vision tower
+    if crop_size is None and (
+            image_aspect_ratio == "resize" or
+        (image_aspect_ratio == "dynamic" and enable_dynamic_res) or
+        (image_aspect_ratio == "dynamic_s2" and enable_dynamic_s2)):
+        raise ValueError(
+            f"The {image_aspect_ratio} image transform requires a crop size")
 
     if image_aspect_ratio == "dynamic" and enable_dynamic_res:
         # VILA 2.0
@@ -251,18 +272,21 @@ def process_images(images: Union[List[Image.Image], List[torch.Tensor]],
         images, block_sizes = zip(*images, strict=True)
         block_sizes = list(block_sizes)
 
-    if all(x.shape[1:] == images[0].shape[1:] for x in images):
-        if len(images[0].shape) == 4:  # [num_tiles, C, H, W]
-            images = torch.cat(images, dim=0)
-        elif len(images[0].shape) == 3:
-            images = torch.stack(images, dim=0)
+    image_tensors: Sequence[torch.Tensor] = images
+    # Tiles of each image; an untiled image or a video frame counts as one.
+    counts = [x.shape[0] if x.dim() == 4 else 1 for x in image_tensors]
+    if all(x.shape[1:] == image_tensors[0].shape[1:] for x in image_tensors):
+        if len(image_tensors[0].shape) == 4:  # [num_tiles, C, H, W]
+            images = torch.cat(image_tensors, dim=0)
+        elif len(image_tensors[0].shape) == 3:
+            images = torch.stack(image_tensors, dim=0)
         else:
             raise ValueError(
-                f"images rank does not equal to 4, rank: {len(images[0].shape)}"
+                f"images rank does not equal to 4, rank: {len(image_tensors[0].shape)}"
             )
     else:
         raise ValueError("The shapes of images in the list are different!")
-    return images, block_sizes
+    return images, block_sizes, counts
 
 
 """
@@ -518,9 +542,9 @@ def infer_stop_tokens(tokenizer) -> List[str]:
     return [tokenizer.decode(tokenizer.eos_token_id)]
 
 
-def init_tokenizer(llm_path: str):
+def init_tokenizer(llm_path: str) -> "_VilaTokenizer":
     llm_cfg = AutoConfig.from_pretrained(llm_path)
-    tokenizer = AutoTokenizer.from_pretrained(
+    tokenizer: _VilaTokenizer = AutoTokenizer.from_pretrained(
         llm_path,
         model_max_length=llm_cfg.model_max_length,
         padding_side="right",
@@ -676,7 +700,8 @@ def init_llm(
             "LLM have a different vocab size than tokenizer. Consider update the LLM checkpoint with the tokenizer's vocab size with _resize_token_embeddings()."
         )
 
-    model_config.pretrained_config.hidden_size = llm.config.hidden_size
+    setattr(model_config.pretrained_config, "hidden_size",
+            llm.config.hidden_size)
     return tokenizer, llm, llm_path, llm_cfg.vocab_size
 
 
@@ -901,7 +926,7 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: Optional["_VilaTokenizer"],
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -924,15 +949,16 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         self.mm_projector = init_mm_projector(mm_projector_path, self.config)
 
         # must be fp16
-        self.vision_tower.to(device=self.device, dtype=torch.float16)
-        self.mm_projector.to(device=self.device, dtype=torch.float16)
+        modules: tuple[nn.Module, ...] = (self.vision_tower, self.mm_projector)
+        for module in modules:
+            module.to(device=self.device, dtype=torch.float16)
 
     @property
     def config(self) -> PretrainedConfig:
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> "_VilaTokenizer":
         return self._tokenizer
 
     @property
@@ -960,8 +986,13 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
     def _preprocess(self,
                     mm_data: dict[str, any],
                     processor_kwargs,
-                    use_fast: bool = True) -> Tuple[torch.Tensor, List[int]]:
-        """Preprocess multimodal data, e.g. resize, patchify, etc., into torch.Tensor"""
+                    use_fast: bool = True
+                    ) -> Tuple[torch.Tensor, Optional[List], List[int]]:
+        """Preprocess multimodal data, e.g. resize, patchify, etc., into torch.Tensor
+
+        Returns the pixels, the dynamic S2 block sizes, and how many tiles or
+        frames each media item holds.
+        """
 
         assert isinstance(
             mm_data, dict
@@ -983,7 +1014,12 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
             mm_tensors = []
             block_sizes = []
             for video in videos:
-                mm_tensor, block_sizes = process_images(
+                if isinstance(video, _np.ndarray):
+                    if video.dtype != _np.uint8:
+                        raise ValueError("Expected uint8 video frames")
+                    video = torch.from_numpy(video.astype(_np.float32)).permute(
+                        0, 3, 1, 2).mul_(1.0 / 255.0)
+                mm_tensor, block_sizes, _ = process_images(
                     video,
                     self.image_processor,
                     self.config,
@@ -993,7 +1029,8 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
                     device='cuda',
                     dtype=self.vision_tower.dtype)
                 mm_tensors.append(mm_tensor)
-            return torch.cat(mm_tensors, dim=0), block_sizes
+            return torch.cat(mm_tensors,
+                             dim=0), block_sizes, [len(t) for t in mm_tensors]
         else:
             raise RuntimeError(f"invalid mm_data: {mm_data}")
 
@@ -1042,7 +1079,7 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         return visual_features  # [M, feature_length, hidden_dim], where M is number of multimodal inputs (e.g. images or frames) in the current request; or list of [feature_length_i, hidden_dim] tensors if images have different lengths
 
     @nvtx_range("[Vision] postprocess")
-    def _postprocess(self, input_ids, mm_features):
+    def _postprocess(self, input_ids, mm_features, counts=None):
         """Postprocess multimodal features by fusing text + multimodal information"""
 
         ## find mm token positions in input_ids
@@ -1051,8 +1088,12 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         mm_token_positions = torch.where(torch.isin(input_ids, mm_tokens))[0]
         num_medias = num_mm_tokens = mm_token_positions.numel()
         if num_medias > 1 and isinstance(mm_features, torch.Tensor):
-            mm_features = list(
-                mm_features.split(mm_features.shape[0] // num_medias))
+            # Each media token takes the tiles or frames of its own item. Merged
+            # features hold one entry per item.
+            if (counts is None or len(counts) != num_medias
+                    or sum(counts) != mm_features.shape[0]):
+                counts = mm_features.shape[0] // num_medias
+            mm_features = list(mm_features.split(counts))
 
         if isinstance(mm_features, torch.Tensor):
             # 1 prompt + 1 media
@@ -1143,7 +1184,7 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
 
         # [num_frames, feature_length, hidden_dim] -> [num_frames * feature_length, hidden_dim]
         mm_features = mm_features.view(-1, mm_features.shape[-1])
-        return fused_input_ids, mm_features
+        return fused_input_ids, mm_features, mm_lengths_per_split
 
     @torch.inference_mode()  # critical to minimize memory footprint
     def call_with_text_prompt(
@@ -1173,19 +1214,27 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
 
         text_prompt = _apply_chat_template(text_prompt, self.conv_mode,
                                            self.tokenizer)
-        input_ids = self.tokenizer(
-            text_prompt, return_tensors="pt").input_ids[0].to(self.device)
+        input_ids = _tokenize_text(self.tokenizer,
+                                   text_prompt,
+                                   return_tensors="pt").input_ids[0].to(
+                                       self.device)
 
         if not mm_data:
             return input_ids.to(torch.int32).tolist(), {}
 
-        mm_tensor, block_sizes = self._preprocess(
+        mm_tensor, block_sizes, counts = self._preprocess(
             mm_data, mm_processor_kwargs, use_fast=True
         )  # use_fast uses Pytorch GPU preprocessing, otherwise uses PIL CPU preprocessing
         mm_features = self._process(mm_tensor, block_sizes)
-        fused_input_ids, mm_features = self._postprocess(input_ids, mm_features)
+        fused_input_ids, mm_features, lengths = self._postprocess(
+            input_ids, mm_features, counts)
         multimodal_data = {}
         multimodal_data["multimodal_embedding"] = mm_features
+        modality = "image" if mm_data.get("image") else "video"
+        multimodal_data[
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                [(modality, i) for i in range(len(lengths))],
+                output_embedding_lengths=lengths)
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data
         }
@@ -1206,6 +1255,10 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         content_format=ContentFormat.PASSTHROUGH,
     ))
 class VilaModel(PreTrainedModel):
+
+    # The vision encoder uses Hugging Face CLIP or SigLIP.
+    supported_encoder_attention_backends = {"vision": frozenset()}
+
     config_class = VilaConfig
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args,
@@ -1226,7 +1279,7 @@ class VilaModel(PreTrainedModel):
         if not hasattr(config, "model_dtype"):
             warnings.warn(
                 "model_dtype not found in config, defaulting to torch.float16.")
-        config.model_dtype = self.model_dtype
+        setattr(config, "model_dtype", self.model_dtype)
 
         self.llm_path, _, _ = _get_model_paths(config)
         self.tokenizer, self.llm, self.llm_path, self.vocab_size = init_llm(

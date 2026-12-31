@@ -14,7 +14,7 @@ from unittest.mock import Mock, call
 import pytest
 import zmq
 
-from tensorrt_llm.llmapi import mpi_session as mpi
+from tensorrt_llm.executor import mpi_session as mpi
 
 pytestmark = pytest.mark.cpu_only
 
@@ -434,3 +434,103 @@ def test_invalid_shutdown_grace_uses_default(monkeypatch, raw):
 def test_shutdown_grace_accepts_positive_finite_value(monkeypatch):
     monkeypatch.setenv("TLLM_MGMN_SHUTDOWN_GRACE_SECONDS", "0.5")
     assert mpi._mgmn_shutdown_grace_seconds() == 0.5
+
+
+def test_rank0_worker_main_startup_failure_publishes_worker_death_with_stuck_peer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank-0 startup failure must fail its MPI future so a wedged peer cannot stall later tasks."""
+    from tensorrt_llm.executor import worker as worker_module
+    from tensorrt_llm.executor.worker_process_monitor import WorkerProcessIdentity
+
+    identity = WorkerProcessIdentity(
+        rank=0, pid=12345, start_time=67890, hostname="localhost", pid_namespace=1
+    )
+    notified_errors = []
+
+    class _FakeComm:
+        def barrier(self) -> None:
+            pass
+
+        def allgather(self, item):
+            return [item]
+
+    class _FakeInitStatusQueue:
+        def notify_with_retry(self, message) -> bool:
+            notified_errors.append(message)
+            return True
+
+    class _FailingWorker:
+        def __init__(self, *args, **kwargs):
+            raise ValueError("kv cache quota too small")
+
+    monkeypatch.setattr(mpi, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(mpi, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(mpi, "_mgmn_shutdown_grace_seconds", lambda: 1.0)
+    monkeypatch.setattr(worker_module, "mpi_comm", lambda: _FakeComm())
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(worker_module, "capture_worker_process_identity", lambda rank: identity)
+    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda comm: None)
+    monkeypatch.setattr(
+        worker_module,
+        "IpcQueue",
+        lambda *args, name="", **kwargs: (
+            _FakeInitStatusQueue() if name == "worker_init_status_queue" else Mock()
+        ),
+    )
+    monkeypatch.setattr(worker_module, "FusedIpcQueue", lambda *args, **kwargs: Mock())
+
+    worker_queues = SimpleNamespace(
+        frontend_result_queue_addrs=None,
+        request_queue_addr=("request", b"key"),
+        worker_init_status_queue_addr=("status", b"key"),
+        resource_governor_queue_addr=None,
+        result_queue_addr=("result", b"key"),
+    )
+
+    stuck_peer_future: Future = Future()
+
+    def submit_batch(task_wrapper, sys_path, task, *args, **kwargs):
+        rank0_future: Future = Future()
+        try:
+            rank0_future.set_result(task_wrapper(sys_path, task, *args, **kwargs))
+        except BaseException as exc:
+            rank0_future.set_exception(exc)
+        return [rank0_future, stuck_peer_future]
+
+    now = [100.0]
+    monkeypatch.setattr(mpi.time, "monotonic", lambda: now[0])
+
+    first_task = mpi.RemoteTask(
+        worker_module.worker_main,
+        (),
+        {
+            "worker_queues": worker_queues,
+            "log_level": worker_module.logger.level,
+            "worker_cls": _FailingWorker,
+        },
+        sync=False,
+    )
+    follow_up_task = mpi.RemoteTask(_task, (), {}, sync=False)
+
+    def advance(q: _Queue) -> None:
+        now[0] += 0.5
+
+    queue = _Queue([first_task, follow_up_task], on_poll=advance)
+    server = object.__new__(mpi.RemoteMpiCommSessionServer)
+    server.queue = queue
+    server.session = SimpleNamespace(
+        n_workers=2, submit=Mock(side_effect=submit_batch), shutdown=Mock(), abort=Mock()
+    )
+    server._shutdown_session = Mock()
+
+    with pytest.raises(RuntimeError, match="asynchronous task failed"):
+        server.serve()
+
+    assert len(notified_errors) == 1
+    assert isinstance(notified_errors[0][0], ValueError)
+    assert len(queue.sent) == 1
+    assert isinstance(queue.sent[0], mpi.RemoteWorkerDeath)
+    assert "kv cache quota too small" in queue.sent[0].message
+    server.session.submit.assert_called_once()
+    server._shutdown_session.assert_called_once_with(0)

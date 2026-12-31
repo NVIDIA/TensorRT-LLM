@@ -13,22 +13,30 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmA
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import forward_sparse_attn_custom_op
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
     SparseOffloadState,
     allocate_sparse_offload_state,
 )
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import merge_sparse_arena_indices
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import create_cache_reuse_adapter
+from tensorrt_llm._torch.models.checkpoints.hf import rank_striped_read_ahead
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, is_sm_100f
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
-from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import (
+    DeepSeekSparseAttentionConfig,
+    KvCacheConfig,
+    MTPDecodingConfig,
+)
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode, _introspection
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    PageIndexMode,
+    _introspection,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),
@@ -40,6 +48,8 @@ FULL_INDEXER_LAYERS = (0, 1, 2, 6)
 TOPK = 64
 TOKENS_PER_BLOCK = 64
 MAX_BATCH_SIZE = 4
+# A decode step holds one token in flight, and a DSA selection unit is one token.
+MAX_IN_FLIGHT_UNITS = 1
 HEAD_DIM = 576
 INDEXER_BYTES_PER_TOKEN = 132
 # An NVFP4 latent token: 576 values and a 64-value RoPE residual, two values per
@@ -76,7 +86,9 @@ def _manager(
     dtype: DataType = DataType.FP8,
     pretrained_config: SimpleNamespace | None = None,
     kv_cache_config: KvCacheConfig | None = None,
+    spec_config: MTPDecodingConfig | None = None,
     max_batch_size: int = MAX_BATCH_SIZE,
+    max_seq_len: int = 1024,
 ) -> DSACacheManagerV2:
     sparse_config = DeepSeekSparseAttentionConfig(
         index_head_dim=128,
@@ -89,7 +101,7 @@ def _manager(
     )
     if kv_cache_config is None:
         kv_cache_config = KvCacheConfig(
-            enable_block_reuse=False, max_tokens=16384, host_cache_size=0
+            enable_block_reuse=False, max_tokens=max(16384, max_seq_len), host_cache_size=0
         )
     return DSACacheManagerV2(
         kv_cache_config=kv_cache_config,
@@ -98,11 +110,12 @@ def _manager(
         num_kv_heads=1,
         head_dim=HEAD_DIM,
         tokens_per_block=TOKENS_PER_BLOCK,
-        max_seq_len=1024,
+        max_seq_len=max_seq_len,
         max_batch_size=max_batch_size,
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=dtype,
         sparse_attention_config=sparse_config,
+        spec_config=spec_config,
         pretrained_config=pretrained_config or _pretrained_config(num_layers),
     )
 
@@ -115,6 +128,13 @@ def _request(request_id: int, prompt_len: int) -> LlmRequest:
         sampling_config=SamplingConfig(),
         is_streaming=False,
     )
+
+
+@pytest.fixture(autouse=True)
+def _ample_host_memory(monkeypatch):
+    # The manager rejects a host_history_size above this rank's share of the node's
+    # available memory, which a shared CI node cannot promise.
+    monkeypatch.setattr(rank_striped_read_ahead, "effective_available_host_memory", lambda: 1 << 40)
 
 
 @pytest.fixture
@@ -152,8 +172,12 @@ def test_offload_puts_every_latent_in_host_memory_and_keeps_the_indexer(manager)
     assert manager._sparse_offload_nvfp4_head_dim() is None
 
 
-def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent():
-    manager = _manager(dtype=DataType.NVFP4)
+@pytest.mark.parametrize("draft_len", [0, 3])
+def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent(draft_len):
+    manager = _manager(
+        dtype=DataType.NVFP4,
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len) if draft_len else None,
+    )
     try:
         for layer in manager.kv_cache_manager_py_config.layers:
             roles = {str(buffer.role): buffer for buffer in layer.buffers}
@@ -183,13 +207,19 @@ def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent():
             rows = descriptor.arena_row_counts[data]
             assert data_rows.shape == (rows, 1, NVFP4_DATA_BYTES)
             assert scale_rows.shape == (rows, 1, NVFP4_SCALE_BYTES)
-        # Attention reads the dequantized FP8 rows of each selection from offload scratch.
+        # Attention reads the dequantized FP8 rows of each selection from offload scratch:
+        # one copy for the eager metadata and one for the CUDA graph metadata.
         assert manager._sparse_offload_nvfp4_head_dim() == HEAD_DIM
         state_bytes = super(DSACacheManagerV2, manager).get_sparse_offload_scratch_bytes(
             manager.kv_cache_manager_py_config
         )
-        assert state_bytes == SPARSE_OFFLOAD_STATE_COPIES * SparseOffloadState.device_bytes(
-            max_batch_size=MAX_BATCH_SIZE, topk=TOPK, buffer_counts={2}, nvfp4_head_dim=HEAD_DIM
+        assert state_bytes == 2 * SparseOffloadState.device_bytes(
+            max_batch_size=MAX_BATCH_SIZE,
+            topk=TOPK,
+            max_in_flight_units=3 * draft_len + 1,
+            queries_per_request=1 + draft_len,
+            buffer_counts={2},
+            nvfp4_head_dim=HEAD_DIM,
         )
     finally:
         manager.shutdown()
@@ -223,6 +253,8 @@ def test_a_model_without_indexer_sharing_shares_no_selection():
     try:
         assert set(manager._selection_leaders().values()) == {None}
         for layer in manager.kv_cache_manager_py_config.layers:
+            assert isinstance(layer, AttentionLayerConfig)
+            assert layer.sparse_cache is not None
             assert layer.sparse_cache.selection_id is None
         for descriptor in manager.get_sparse_offload_descriptors().values():
             assert descriptor.selection_owner is None
@@ -242,7 +274,23 @@ def test_offload_refuses_mixed_precision_kv(manager):
 
 
 def test_decode_step_writes_fetches_and_advances_history(manager):
-    prompt_len = 3 * TOKENS_PER_BLOCK + 5
+    _check_decode_step(manager, prompt_len=3 * TOKENS_PER_BLOCK + 5)
+
+
+def test_decode_step_beyond_the_compact_probe_limit() -> None:
+    manager = _manager(num_layers=1, max_batch_size=1, max_seq_len=1 << 20)
+    try:
+        (layer,) = manager.kv_cache_manager_py_config.layers
+        assert isinstance(layer, AttentionLayerConfig)
+        assert layer.sparse_cache is not None
+        assert layer.sparse_cache.wide_probe
+        # Fetch ordinal 262,143 and reserve ordinal 262,144 for the next write.
+        _check_decode_step(manager, prompt_len=1 << 18)
+    finally:
+        manager.shutdown()
+
+
+def _check_decode_step(manager: DSACacheManagerV2, prompt_len: int) -> None:
     request = _request(7, prompt_len)
     assert manager.prepare_disagg_gen_init(request)
     assert manager.try_allocate_generation(request)
@@ -253,8 +301,9 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
     state = allocate_sparse_offload_state(
         lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
         descriptors,
-        max_batch_size=MAX_BATCH_SIZE,
+        max_batch_size=manager.max_batch_size,
         topk=TOPK,
+        max_in_flight_units=MAX_IN_FLIGHT_UNITS,
     )
     manager.prepare_sparse_batch([request.py_request_id])
     manager.prepare_sparse_offload(state, [request.py_request_id], beam_width=1)
@@ -268,10 +317,10 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
     request_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
     kv_lengths = torch.tensor([prompt_len + 1], dtype=torch.int32, device="cuda")
     out = torch.empty((1, TOPK), dtype=torch.int32, device="cuda")
-    assert state.batch_rows.tolist() == [0] + [-1] * (MAX_BATCH_SIZE - 1)
-    for layer in range(NUM_LAYERS):
+    assert state.batch_rows.tolist() == [0] + [-1] * (manager.max_batch_size - 1)
+    for layer in descriptors:
         writes = manager.prepare_sparse_write_indices(state, layer)
-        assert writes[0, 0].item() >= 0
+        assert writes[0, 0, 0].item() >= 0
         assert (writes[1:, 0] == -1).all()
         fetched = manager.fetch_sparse_indices(state, layer, topk, request_indices, kv_lengths)
         merge_sparse_arena_indices(
@@ -282,7 +331,7 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
             kv_lengths,
             state.history_lengths,
             fetched[:, 0, :],
-            writes[:, 0],
+            writes[:, 0, 0],
             out,
             unit_tokens=1,
         )
@@ -290,10 +339,13 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
         assert all(index >= 0 for index in merged)
         # Every selected token has its own arena row, the written one included.
         assert len(set(merged)) == TOPK
-        assert merged[-1] == writes[0, 0].item()
+        assert merged[-1] == writes[0, 0, 0].item()
         assert fetched[0, 0, -1].item() == -1
         rows_in_arena = descriptors[layer].arena_row_counts[0]
         assert max(merged) < rows_in_arena
+
+    resident = _introspection.sparse_cache_resident_ordinals(cache, descriptors[0].group_id)
+    assert prompt_len - 1 in resident and prompt_len in resident
 
     scheduled = SimpleNamespace(context_requests=[], generation_requests=[request])
     manager.update_forward_resources(scheduled, wait_for_input_copy=lambda: None)
@@ -380,6 +432,7 @@ def test_fetched_rows_hold_written_history_across_evictions(seed, num_layers, nu
             descriptors,
             max_batch_size=MAX_BATCH_SIZE,
             topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
         )
         active: list[LlmRequest] = []
         permuted = False
@@ -420,7 +473,7 @@ def test_fetched_rows_hold_written_history_across_evictions(seed, num_layers, nu
                 # coincide share one, and the slices no buffer maps to are never written.
                 data = state.out_slots[layer][data]
                 for row, rid, history in zip(batch_rows, request_ids, histories):
-                    write_row = writes[row, data].item()
+                    write_row = writes[row, data, 0].item()
                     assert write_row >= 0, (rid, history, layer)
                     # The token's row: its position, its layer, its request.
                     for arena in arenas[layer]:
@@ -444,7 +497,7 @@ def test_fetched_rows_hold_written_history_across_evictions(seed, num_layers, nu
                     kv_lengths,
                     state.history_lengths,
                     fetched[:, data, :],
-                    writes[:, data],
+                    writes[:, data, 0],
                     out,
                     unit_tokens=1,
                 )
@@ -511,6 +564,7 @@ def test_suspended_request_keeps_its_history_through_demotion():
             descriptors,
             max_batch_size=max_batch_size,
             topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
         )
         first = _request(1, prompt_len)
         rid = first.py_request_id
@@ -526,7 +580,7 @@ def test_suspended_request_keeps_its_history_through_demotion():
                 row = state.batch_rows[0].item()
                 writes = manager.prepare_sparse_write_indices(state, 0)
                 data = state.out_slots[0][descriptor.data_buffer_index]
-                write_row = writes[row, data].item()
+                write_row = writes[row, data, 0].item()
                 assert write_row >= 0
                 arena[write_row, :3] = torch.tensor(
                     [history, 0, rid], dtype=torch.int32, device="cuda"
@@ -547,7 +601,7 @@ def test_suspended_request_keeps_its_history_through_demotion():
                     kv_lengths,
                     state.history_lengths,
                     fetched[:, data, :],
-                    writes[:, data],
+                    writes[:, data, 0],
                     out,
                     unit_tokens=1,
                 )
@@ -621,6 +675,7 @@ def test_received_prompt_is_reused_from_host_pages():
             descriptors,
             max_batch_size=MAX_BATCH_SIZE,
             topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
         )
 
         def receive(request: LlmRequest, start: int) -> None:
@@ -660,7 +715,7 @@ def test_received_prompt_is_reused_from_host_pages():
             for layer in range(NUM_LAYERS):
                 writes = manager.prepare_sparse_write_indices(state, layer)
                 data = state.out_slots[layer][descriptors[layer].data_buffer_index]
-                write_row = writes[batch_row, data].item()
+                write_row = writes[batch_row, data, 0].item()
                 assert write_row >= 0
                 arenas[layer][write_row, :3] = torch.tensor(
                     [history, layer, rid], dtype=torch.int32, device="cuda"
@@ -676,7 +731,7 @@ def test_received_prompt_is_reused_from_host_pages():
                     kv_lengths,
                     state.history_lengths,
                     fetched[:, data, :],
-                    writes[:, data],
+                    writes[:, data, 0],
                     out,
                     unit_tokens=1,
                 )
@@ -748,6 +803,7 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
             manager.get_sparse_offload_descriptors(),
             max_batch_size=MAX_BATCH_SIZE,
             topk=TOPK,
+            max_in_flight_units=MAX_IN_FLIGHT_UNITS,
             nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
         )
         manager.prepare_sparse_batch([request.py_request_id])
@@ -801,13 +857,13 @@ def test_nvfp4_attention_reads_the_selected_rows_dequantized():
             metadata.kv_lens_cuda,
             state.history_lengths,
             state.fetched_indices[2][:, data, :],
-            writes[:, data],
+            writes[:, data, 0],
             rows,
             unit_tokens=1,
         )
         valid = rows[0] >= 0
         assert valid.sum().item() == TOPK - 6
-        assert rows[0, -1].item() == writes[0, data].item()
+        assert rows[0, -1].item() == writes[0, data, 0].item()
         flat = rows.view(-1).clamp(min=0).long()
         reference = torch.empty((1, TOPK, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
         compact = torch.where(valid, torch.arange(TOPK, device="cuda"), -1).to(torch.int32)[None]
@@ -852,6 +908,7 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
         descriptors,
         max_batch_size=MAX_BATCH_SIZE,
         topk=TOPK,
+        max_in_flight_units=MAX_IN_FLIGHT_UNITS,
     )
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
@@ -866,6 +923,11 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
         sparse_latent_write_slots=torch.full(
             (MAX_BATCH_SIZE,), -1, dtype=torch.int32, device="cuda"
         ),
+        # One query token per request, at its history watermark.
+        num_tokens=len(requests),
+        num_seqs=len(requests),
+        req_idx_per_token=torch.arange(len(requests), dtype=torch.int32, device="cuda"),
+        kv_lens_cuda=torch.zeros(len(requests), dtype=torch.int32, device="cuda"),
     )
     observed = torch.empty((2, MAX_BATCH_SIZE), dtype=torch.int32, device="cuda")
     observed_slots = torch.empty_like(observed)
@@ -921,6 +983,9 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
             manager.prepare_sparse_offload(
                 state, [request.py_request_id for request in ordered], beam_width=1
             )
+            metadata.kv_lens_cuda.copy_(
+                state.history_lengths[state.batch_rows[: len(requests)].long()] + 1
+            )
             with with_multi_stream(True):
                 if capture and graph is None:
                     forward()
@@ -939,7 +1004,7 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
                 writes = manager.prepare_sparse_write_indices(state, layer)
                 data = descriptors[layer].data_buffer_index
                 expected = torch.full_like(observed[layer], -1)
-                expected[: len(requests)] = writes[state.batch_rows[: len(requests)], data]
+                expected[: len(requests)] = writes[state.batch_rows[: len(requests)], data, 0]
                 torch.testing.assert_close(observed[layer], expected)
                 torch.testing.assert_close(
                     observed_slots[layer], (expected >= 0).to(torch.int32) - 1
@@ -950,6 +1015,13 @@ def test_overlapped_write_mapping_tracks_reordered_requests(monkeypatch, dtype, 
     finally:
         torch.cuda.synchronize()
         manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_offload_rejects_ragged_verify_before_allocating():
+    metadata = SimpleNamespace(_offloads_dsa_latent=lambda: True, enable_ragged_verification=True)
+    with pytest.raises(NotImplementedError, match="ragged speculative verification"):
+        DSAtrtllmAttentionMetadata._init_dsa_sparse_offload_state(metadata)
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP8, DataType.NVFP4])

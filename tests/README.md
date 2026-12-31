@@ -60,7 +60,7 @@ pip install -r requirements-dev.txt
 cd tests/integration/defs
 
 # example 1: run a case
-pytest "accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_dummy_load_format"
+pytest "accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_dummy_load_format"
 
 # example 2: run a test list
 pytest --rootdir . --test-list=<a txt file contains on test case per line>
@@ -141,9 +141,13 @@ Currently the yml files are manually maintained, which requires developer to upd
 
 While TensorRT LLM is GPU-centric, the specific feature covered by a unit test may not need to interact with a GPU on its own. For unit tests that do not intrinsically require a GPU, prefer the CPU-only stages to avoid reserving unnecessary GPU resources. The CPU-only option applies only to unit tests.
 
-When a test requires a GPU, choose the cheapest GPU that fulfills its requirements. In most cases, an integration test case should run on only one GPU type, unless it is especially important or behaves differently on different GPUs.
+When a test requires a GPU, choose the cheapest available GPU pool that meets its requirements. Run each test on one GPU type unless the behavior differs across hardware.
 
-The priority is A10 > A30 > L40S > A100 > H100 > B200.
+For hardware-agnostic single-GPU tests, use this priority order:
+
+`CPU (l0_cpu.yml, cpu_only)` > `A100 (l0_a100.yml)` > `H100 (l0_h100.yml)` > `B200 / B300 (l0_b200.yml / l0_b300.yml)`
+
+GPU capacity in the Blossom pool is limited for L40S, GH200, RTX Pro 6000D, RTX 5080, RTX 5090, and DGX H200. Do not place hardware-agnostic tests on these GPU pools. Use them only when the test requires that specific hardware or architecture.
 
 ## 2. Add an integration test
 
@@ -162,8 +166,8 @@ Mark a unit test that does not require a GPU to run with `@pytest.mark.cpu_only`
 For legacy and case management reason, the CI doesn't run unit tests directly. It uses a bridge to map multiple unit test cases into one integration test case, and manages these bridged cases.
 The bridge is implemented in `integration/defs/test_unittests.py` and `pytest_generate_tests` function in `tests/integration/defs/conftest.py`.
 
-In `integration/test_lists/test-db`, cases with prefix `unittest/` are treated as unit test bridges. Each of them generates an instance of `test_unittests_v2` which executes a `pytest` subprocess in `tests/unittest` directory.
-The entire line will be passed as commandline arguments of `pytest` subprocess.
+In `integration/test_lists/test-db`, cases with prefix `unittest/` are treated as unit test bridges. Each of them generates an instance of `test_unittests_v2` which executes a `pytest` subprocess in the `tests` directory.
+The bridge passes the selected entry's arguments after test-list metadata preprocessing and combines any entry-level `-m` expression with the stage's unit-test marker filter.
 
 For example, `unittest/trt/attention/test_gpt_attention.py -k "partition0"` is equivalent to `cd tests; pytest unittest/trt/attention/test_gpt_attention.py -k "partition0"`.
 
@@ -181,17 +185,21 @@ pytest unittest/an_existing_file.py -m "part0 and gpu2" # run some cases in a fi
 2. Check existing bridge cases and make sure your cases are not covered by an existing one.
 For example, you may want to add `pytest unittest/an_existing_file.py -k "some_keyword or another_keyword"`, but there is already `pytest unittest/an_existing_file.py -k "not third_keyword"` which covers your filter.
 
-3. Choose a suitable CI stage and add a line to the corresponding test list config. For example, adding `unittest/an_existing_file.py -k "some_keyword or another_keyword"` to `tests/integration/test_lists/test-db/l0_a10.yml`.
+3. Choose a suitable CI stage and add a line to the corresponding test list config. For example, adding `unittest/an_existing_file.py -k "some_keyword or another_keyword"` to `tests/integration/test_lists/test-db/l0_a100.yml`.
+
+For CPU and GPU registration or batching changes, follow the
+[test registration and batching guidance](integration/test_lists/AGENTS.md#test-registration-and-batching),
+including effective collection, worker-count, isolation and GPU-memory checks.
 
 ## 4. Run a CI stage locally
 
-Each yml file in `integration/test_lists/test-db` corresponds to a CI stage. You can run a stage locally, e.g. `l0_a10.yml`, as follows.
+Each yml file in `integration/test_lists/test-db` corresponds to a CI stage. You can run a stage locally, e.g. `l0_a100.yml`, as follows.
 
-1. Open `l0_a10.yml`, it should look like:
+1. Open `l0_a100.yml`, it should look like:
 
 ```yaml
 version: 0.0.1
-l0_a10:
+l0_a100:
 - condition:
     ranges:
       system_gpu_count:
@@ -199,64 +207,53 @@ l0_a10:
         lte: 1
     wildcards:
       gpu:
-      - '*a10*'
+      - '*a100*'
       linux_distribution_name: ubuntu*
+    terms:
+      stage: pre_merge
+      backend: "pytorch"
   tests:
-  # ------------- PyTorch tests ---------------
-  - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0]
-  - disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph[TinyLlama-1.1B-Chat-v1.0]
-  - disaggregated/test_disaggregated.py::test_disaggregated_mixed[TinyLlama-1.1B-Chat-v1.0]
-  - disaggregated/test_disaggregated.py::test_disaggregated_overlap[TinyLlama-1.1B-Chat-v1.0]
-  # ------------- CPP tests ---------------
-  - cpp/test_e2e.py::test_model[medusa-86]
-  - cpp/test_e2e.py::test_model[redrafter-86]
-  - cpp/test_e2e.py::test_model[mamba-86]
-  - cpp/test_e2e.py::test_model[recurrentgemma-86]
-  - cpp/test_e2e.py::test_model[eagle-86]
+  - unittest/llmapi/test_llm_pytorch.py
+  - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats
+  - accuracy/test_llm_api_pytorch_encode.py::TestDecoderEncode::test_decoder_encode_matches_huggingface[tinyllama-1.1b]
 ```
 
-2. Copy all items in `tests` field to a text file, for example, `a10_list.txt`. Don't forget to remove extra characters like comments and the dash marks.
+2. Copy all items in `tests` field to a text file, for example, `a100_list.txt`. Don't forget to remove extra characters like comments and the dash marks.
 
 ```
-disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0]
-disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph[TinyLlama-1.1B-Chat-v1.0]
-disaggregated/test_disaggregated.py::test_disaggregated_mixed[TinyLlama-1.1B-Chat-v1.0]
-disaggregated/test_disaggregated.py::test_disaggregated_overlap[TinyLlama-1.1B-Chat-v1.0]
-cpp/test_e2e.py::test_model[medusa-86]
-cpp/test_e2e.py::test_model[redrafter-86]
-cpp/test_e2e.py::test_model[mamba-86]
-cpp/test_e2e.py::test_model[recurrentgemma-86]
-cpp/test_e2e.py::test_model[eagle-86]
+unittest/llmapi/test_llm_pytorch.py
+unittest/llmapi/test_llm_metrics.py::test_llm_get_stats
+accuracy/test_llm_api_pytorch_encode.py::TestDecoderEncode::test_decoder_encode_matches_huggingface[tinyllama-1.1b]
 ```
 
 3. Invoke `pytest` with TRT-LLM custom option `--test-list`:
 
 ```shell
 cd tests/integration/defs
-pytest . --test-list="a10_list.txt" --output-dir=/tmp/llm_integration_test
+pytest . --test-list="a100_list.txt" --output-dir=/tmp/llm_integration_test
 ```
 
 ## 5. Set timeout for some long cases individually
 To set a timeout for specific long-running test cases, follow these steps:
 
 ### For CI (test-db YAML files):
-1. Locate the test case line in the corresponding test-db YAML file (e.g., `tests/integration/test_lists/test-db/l0_a10.yml`).
+1. Locate the test case line in the corresponding test-db YAML file (e.g., `tests/integration/test_lists/test-db/l0_a100.yml`).
 2. Append `TIMEOUT (...)` to the test case line, as shown below:
    ```yaml
-   - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0] TIMEOUT (30)
+   - disaggregated/test_disaggregated.py::test_disaggregated_single_gpu TIMEOUT (30)
    ```
    - Ensure there is **at least one space** before and after the `TIMEOUT` keyword.
    - The time value inside the parentheses `()` must be a **number** representing the timeout in **minutes**.
 
 ### For Local Testing (TXT files):
-1. If you are running the tests locally using a prepared `.txt` file (e.g., `a10_list.txt`), append the `TIMEOUT` setting to the test case line in the same way:
+1. If you are running the tests locally using a prepared `.txt` file (e.g., `a100_list.txt`), append the `TIMEOUT` setting to the test case line in the same way:
    ```
-   disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0] TIMEOUT (30)
+   disaggregated/test_disaggregated.py::test_disaggregated_single_gpu TIMEOUT (30)
    ```
 
 ## 6. Set isolated execution for cases individually
 
-Some test cases may experience intermittent failures due to resource conflicts, memory leaks, or state pollution when run together with other tests. The `ISOLATION` marker ensures these cases run in a separate pytest process, avoiding such issues.
+Some test cases may experience intermittent failures due to resource conflicts, memory leaks, or state pollution when run together. In CI, `ISOLATION` runs each marked test-list entry in a separate outer pytest process. For a `unittest/` entry, its inner cases still follow the bridge's worker policy and can share worker state; this marker does not isolate every inner case or disable inner parallelism.
 
 ### When to use the `ISOLATION` marker:
 - Tests that modify global state or environment variables
@@ -269,7 +266,7 @@ Add `ISOLATION` to the test case line with proper spacing:
 
 **For CI (test-db YAML files):**
 ```yaml
-- disaggregated/test_disaggregated.py::test_disaggregated_single_gpu[TinyLlama-1.1B-Chat-v1.0] ISOLATION
+- disaggregated/test_disaggregated.py::test_disaggregated_single_gpu ISOLATION
 ```
 
 ## 7. Combining test markers
@@ -298,6 +295,6 @@ Multiple markers can be combined for the same test case using commas. Both forma
 
 ### Important Notes:
 - **TIMEOUT**: Ensures the test terminates if it exceeds the specified time limit (in minutes). Useful for preventing stuck tests from blocking the pipeline.
-- **ISOLATION**: Runs the test in a separate pytest process to avoid resource conflicts and state pollution. Use sparingly as it increases execution time.
+- **ISOLATION**: Runs the test-list entry in a separate outer pytest process. Preserve required boundaries, and validate inner worker behavior when batching unit tests. Use sparingly as it increases process startup cost.
 - Ensure there is **at least one space** before and after each marker keyword
 - Both markers are case-sensitive and must be written exactly as `TIMEOUT` and `ISOLATION`

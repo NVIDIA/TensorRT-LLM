@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # KVCacheManagerV2 C++ Guide
 
 This directory contains the C++ implementation of KVCacheManagerV2: allocation,
-prefix reuse, eviction, GPU/host/disk movement, page locking, and KV-cache event
+prefix reuse, eviction, GPU/host/disk/remote movement, page locking, and KV-cache event
 generation. Python accesses it through the nanobind bindings in
 `cpp/tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2.cpp`.
 
@@ -64,7 +64,9 @@ them before changing `batch.*`, `sparseCache.*` or the index conversion.
   -- act on which class they caught; throw those directly:
   `OutOfMemoryError` and its `Host`/`Disk`/`Cu` forms, `LogicError`,
   `AssertionError`, `CuError`, `CorruptedError`, `ResourceBusyError`,
-  `OutOfPagesError`.
+  `OutOfPagesError`, and `RemoteMemError` (a failed remote cache level: the
+  V2 scheduler and the prefetch path catch it by class to re-match, recompute
+  or fail only the affected requests).
   Validation at the binding boundary that throws `std::invalid_argument` or
   `std::out_of_range` is legacy and should migrate to `TLLM_CHECK*` as it is
   touched, so that KVCM2 ends up on the same footing as the rest of the repo.
@@ -98,6 +100,7 @@ may have sliding-window and sink-token rules; SSM lifecycles represent a
 recurrent-state checkpoint. Both layer configs expose `reusePolicy`: `REQUIRED`
 constrains the prefix match, `OPTIONAL` offers state at the required endpoint for
 explicit selection on first resume, and `PRIVATE` never publishes reusable pages.
+Attention buffers with an effective `OPTIONAL` policy require a sliding window.
 A buffer may override its layer's default through `BufferConfig::reusePolicy`.
 This applies to attention and SSM buffers, so one model layer may span several
 lifecycle groups. Use `getBufferGroupId(layerId, role)` and `bufferGrouping()`
@@ -148,7 +151,7 @@ sizes match, which is what lets a sparse pool be backed by host memory while a
 dense pool of the same group and level is device memory; the group reports
 GPU_MEM either way. Compatible sparse buffers still coalesce. Sparse buffers place no requirement on the cold tiers.
 
-`StorageManager` coordinates GPU, host, and disk cache levels. It allocates
+`StorageManager` coordinates GPU, host, disk, and remote cache levels. It allocates
 slots, schedules pages for eviction, migrates pages between levels, and resizes
 pools. `CopyEngine` performs the actual batched transfers; C++ code calls it
 directly and must not round-trip through Python bindings.
@@ -173,10 +176,30 @@ when the previous publish has not been waited on, because waiting there would
 cover only its own write and hide a member already mutated into the hazard; the
 lock and unlock paths carry a debug check for the member side of the same rule.
 
-A sparse member writes back the units its history passes through
-`flushSparseUnits()`, and must have done so for the history it is giving up
-before it leaves, since removal returns the arena lease and discards whatever the
-GPU cache held.
+A sparse member is a request's `KvCache` seated in a `Batch` row.
+The model writes new sparse KV into that request's GPU cache. The row's history
+length counts input tokens whose KV the request keeps. Whenever that length
+crosses a sparse unit boundary, KVCM copies the completed unit to its host page
+so a later attention step can fetch it after GPU eviction. Write-back must be
+ordered before the request leaves the batch because removal releases its GPU cache.
+
+In ordinary decode, the forward processes one input token per request, so the
+host knows to call `flushSparseUnits()` with the old history length plus one.
+With MTP, the target forward processes the current token and a sequence of draft
+tokens. For example, if it processes `A B C D`, where `A` is the current token
+and verification accepts drafts `B C`, the KV for `A B C` belongs to the
+request's history. The next forward can reuse the position written for `D`.
+Verification reports `new_tokens_lens = 3` for this request on the GPU.
+
+Under overlap scheduling, the executor can enqueue the next forward before
+the host reads that count. The next forward needs the updated history length
+to locate its first write. After verification, the executor's
+`update_forward_resources()` hook passes the GPU counts to
+`Batch::advanceSparseHistory()` by batch row. On the batch's CUDA stream,
+KVCM advances each row's history length and writes back the sparse units that
+the accepted prefix completed. Subsequent calls to `publish()` preserve that
+device-side length. When the host reads the sampling results, it updates the
+request's `KvCache` history length and releases unused draft capacity.
 
 The dependency direction is broadly:
 
@@ -200,6 +223,31 @@ types/config/exceptions
 - `ACTIVE`: pages required by the request are locked at their intended storage
   levels and use the cache's CUDA stream.
 - `CLOSED`: resources are released; further use is invalid.
+- `UNMATERIALIZED`: discard sleep has released a suspended cache's pages while
+  preserving its logical state and block/beam layout. Only materialization or
+  disposal may change its storage; materialization returns it to `SUSPENDED`.
+  The manager permits discard only for stats-excluded caches with no committed
+  tokens, after user requests have drained. Reusable blocks are invalidated in
+  the same native transition. Ordinary suspend/resume preserves page contents.
+  Discard releases both GPU and HOST pool backing without migrating discarded
+  pages. HOST and GPU virtual addresses remain reserved throughout sleep.
+  Storage restores HOST pools before materializing cache pages and retains saved
+  capacities until every pool has been restored and host refill has completed.
+  Native callers can retry recoverable allocations with the same zero policy;
+  a failed host-fill latch or failed cache recovery requires a new manager.
+  Python serving controls do not expose native retries after a failed wake.
+  Wakeup uses ordinary page allocation and codec migration, with scratch slots
+  acquired by resume. Slot IDs may change. Consumers must refresh their KV and SSM
+  indices before execution; CUDA graphs read updated indices through stable
+  metadata buffers while GPU pool virtual addresses remain reserved.
+
+Manager-level sleep also suspends Batch members without ending their row or lease
+ownership. Only that internal transition permits suspended members; public
+per-cache lifecycle calls still reject membership. Batch restores the members'
+page-index and scratch bindings before publishing. Its sparse arenas use stable
+virtual mappings; preserving sleep saves their bounded working sets, including
+unflushed units, to temporary host storage. Discard sleep resets arena residency.
+Do not use normal Batch removal during sleep: it clears the lease's metadata.
 
 `commit()` finalizes full blocks. Its `isEnd=true` form is a terminal-memory
 contract: later writes to the request's KV memory are invalid, because final
@@ -208,6 +256,36 @@ live pages may be moved into the radix tree rather than copied.
 `stopCommitting()` is a distinct transition and must not call `commit()`:
 doing so would append the same tokens twice. It also releases stale held SWA
 pages and performs final commit-state bookkeeping.
+
+Cache creation records complete OPTIONAL endpoints, including partial pages, during the
+forward radix-tree walk. `optionalReuseMaxBacktrack` bounds selectable endpoints
+relative to the REQUIRED match `P`, defaulting to `P` only. Creation holds the
+union of pages needed by those endpoints. Callers
+select any endpoint in `reuse_status.endpoint_ranges` at first `resume()`. These
+half-open ranges permit different groups to share a partial recovery boundary. REQUIRED prefix reuse
+is unchanged; selected groups restore their lookback and receive private pages
+for the gap to that prefix. A partial recovery tail is copied into a private page
+at the selected group endpoint, even when GLOBAL matched farther ahead. A source
+page may cover more tokens than the selected match. Resume discards unused candidates before allocation
+and releases the selected candidate references after their page locks take over.
+Failed admission retains the selected state for retry.
+Declining an OPTIONAL group on retry releases its candidate holds and partial-copy
+retention borrows before allocation; REQUIRED and retained selections keep theirs.
+
+Selected OPTIONAL groups may start behind the REQUIRED history. Their initial
+histories survive capacity reservation, rollback, and suspend/resume. The normal
+post-forward history update advances them and reclaims stale pages using the
+same rules as REQUIRED groups. `resize(..., completeOptionalRecovery=true)`
+(Python `complete_optional_recovery=True`) explicitly completes recovery through
+the resulting history length, including at unchanged length, after all recovery
+KV accesses have been submitted on the cache stream. Capacity, history, and
+recovery state roll back together on page exhaustion. `commit()` also reports
+completed recovery. By default, `resize()` preserves recovery state even when
+updating the history marker before execution. The `history_length` setter is a
+convenience wrapper and rejects pending OPTIONAL recovery; use `resize()` to
+explicitly preserve or complete it. Complete recovery before entering decode.
+A failed model forward must close and re-create the cache before re-executing
+potentially modified state.
 
 ### Page status
 
@@ -241,7 +319,8 @@ KvCacheManager
 |- LifeCycleRegistry (value)
 |- StorageManager (shared)
 |- BlockRadixTree (shared)
-`- living KvCache registry (non-owning pointers)
+|- living KvCache registry (non-owning pointers)
+`- living Batch registry (non-owning pointers)
 
 KvCache
 |- KvCacheManager (shared; cache keeps manager alive)
@@ -263,6 +342,13 @@ Eviction controller
   `std::shared_ptr` for process-wide resources or references released outside
   that lock (for example, from Python). This overrides the generic `shared_ptr`
   advice in `CODING_GUIDELINES.md`.
+- Memory transitions and the living-Batch registry use the exclusive manager
+  API lock. Release preflight also takes it: page status checks temporarily
+  acquire non-atomic holder references. Python Batch bindings keep the manager
+  alive; native C++ callers must keep the manager alive until the Batch is destroyed.
+  The registry must not retain owning Batch references. Stop owner-thread cache
+  and Batch work before a memory transition; the API lock does not serialize all
+  owner-thread operations or GPU work.
 - Treat every ownership edge as intentional; do not replace weak edges with
   strong ones merely to simplify access.
 - `KvCache` keeps its `KvCacheManager` alive. The manager's registry of living
@@ -368,15 +454,24 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
 
 - Every cache level has storage and a per-level eviction controller; each pool
   group has a priority-sorted set of LRU queues. Lower priority is evicted first,
-  then least-recently-used within that priority.
+  then least-recently-used within that priority. Exception: best-effort live tail
+  shrink (`adjustCacheLevelBestEfforts()` / `resize(bestEfforts=true)`) discards
+  unreferenced tail `DROPPABLE` pages by slot position regardless of priority or
+  LRU, without offloading them to colder tiers, and erases any retained disk
+  copies for destroyed pages; committed chains spanning another level, pool
+  group, or locality domain are kept intact.
 - Hot-tier pool groups are sized by ratio: per-lifecycle demand (from
   `initialPoolRatio`, `typicalStep`, `constraints` or the tuner's averages)
   becomes a byte ratio that splits the GPU quota above the constraint floors in
   `mHotMinSlots`. `CacheLevelStorage::ratioToSlotCountList` does this at
-  construction, in `adjustCacheLevel()` (`resize()`/`adjust()`) and for tuner
-  targets (`constrainPoolGroupRatio()`). A region with
+  construction, in `adjustCacheLevel()` (`resize(bestEfforts=false)`/`adjust()`),
+  and for tuner targets (`constrainPoolGroupRatio()`);
+  `adjustCacheLevelBestEfforts()` (`resize(bestEfforts=true)`, non-relocating
+  tail shrink/grow while `ACTIVE` caches exist) also calls
+  `ratioToSlotCountList`, splitting each locality domain's equal share by that
+  domain's current pool-group byte ratio rather than demand ratio. A region with
   `RegionConfig::fixedSlotCount` instead gets a pool group of its own with
-  exactly that many slots (`StorageConfig::fixedSlotCounts`). All three call
+  exactly that many slots (`StorageConfig::fixedSlotCounts`). All four call
   sites take fixed groups out of the quota first and split the rest by ratio;
   their ratio entries are ignored, `adjust()` never resizes them, and their tuner
   target is their actual size. The fixed count is also the group's entry in
@@ -398,6 +493,73 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
 - CUDA virtual memory and copy operations use the driver/runtime APIs directly.
   Keep allocation granularity, stream ordering, and source/destination lifetime
   valid through asynchronous copies.
+- Retained disk copies (`disk_keep_copy_after_restore`, `disk_write_through`):
+  a disk slot can keep a copy of a page that lives in a hotter level. They are
+  tracked in `StorageManager` (`mRetainedCopies` oldest first, `mRetainedByPage`),
+  not by the eviction controller. Every path that frees, reuses, or resizes a
+  disk slot must account for them: an eviction to disk takes the copy's slot back
+  (`takeRetainedCopy`), a full last level drops LRU disk-only pages before
+  reclaiming copies, `adjustCacheLevel` releases only the copies of pool groups
+  that shrink, and `~Page` calls `onPageDestroyed` before its slot is released.
+  Copies beyond the tier's `protectedCopyFraction` share are released before
+  any disk-only page, and write-through creates none beyond it
+  (`protectedCopyShare`). Only full committed pages get copies
+  (`hasFinalContent`). A copy is reusable while its write is in flight or after
+  it completed without error (`validateRetainedCopy`); taking back an in-flight
+  copy promotes its write-through to a required write
+  (`promoteBackgroundDiskWrites`) and counts `reused_pending`. Storage
+  statistics report copies as `retainedCopies`, not as `evictable`.
+  `disk_copy_counters` keeps `retained == created - reused - reclaimed - dropped`
+  with one disk tier; tests assert it.
+- A write-through copy reads the host page while its write is in flight, and its
+  completion event lives only on the retained disk slot. Anything that releases
+  that host slot must merge `pendingDiskWrite()` into the slot's ready event.
+  Write-through takes free disk slots only, never evicts or reclaims, and a
+  failure skips the copy instead of failing the eviction that triggered it.
+- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) is a process-wide
+  pool that starts at the first nonzero value and lives for the process. A
+  transfer is split into 4 MiB pieces; the stream waits on a completion flag in
+  device-mapped host memory with `cuStreamWaitValue64`, or in a host function
+  when that is unavailable or fails. Pieces are served reads first, then
+  required writes, then background writes, with aging so no queue starves.
+
+### Remote cache levels
+
+A remote level (`RemoteCacheTierConfig`, `CacheTier::REMOTE`) keeps its slots in
+host memory other processes donate (`tensorrt_llm/_torch/pyexecutor/kv_cache/remote_donor.py`).
+
+- `storage/remoteMem.*`: `RemoteMemClient`, one per rendezvous directory and
+  `StorageManager`: the donor table, the chunks claimed with O_EXCL claim files,
+  and the transfer backend. It opens and checks the directory once
+  (`openRendezvousDirectory`) and reads every donor file through that descriptor.
+  `RemoteRange` maps a pool's slots onto claimed chunks.
+- `storage/remoteTransfer.h`: the backend interface; `remoteTransferAgent.*`
+  (NIXL, one-sided RDMA concluded on the host) and `remoteTransferFabric.*`
+  (fabric memory mapped into this process, copied on the caller's stream).
+- The default codec copies hot pools directly to and from mapped fabric chunks.
+  Encoded cold pages can also move directly within one mapped client or between
+  that client and the host tier. Distinct clients use separate staged reads and
+  writes for failure isolation. NIXL and custom codecs also need the pinned
+  page staging ring. Other fabric managers can have a null `mPageStagingManager`.
+- A host-concluded transfer
+  that misses its deadline fails the level, and its staging lease stays out of
+  use (`mUnquiescedRemoteTransfers`) until `quiesced()`. The extra timeouts in
+  `destroy()` share a start time. If a transfer still runs, the manager abandons
+  its lease, claims and backend (`RemoteMemClient::abandon`).
+- With NIXL I/O threads, each manager checks the shared pinned completion ring
+  before starting workers. Pinning OOM selects synchronous I/O for that manager.
+  Migration streams must run outside CUDA graph capture. `cuStreamAddCallback`
+  delivers the stream status even after a device error. Workers publish every
+  admitted ticket. Wait for all legs and release staging guards before reporting
+  CUDA errors on the caller thread. Device errors do not fail the donor.
+- A failed client fails its levels for good: they take no pages and give none
+  back. `dropPagesOfFailedRemoteLevels()` drops their evictable pages,
+  `KvCacheManager::_unlinkPagesOfFailedRemoteLevels()` unlinks the held ones from
+  the radix tree (from `createKvCache` with tokens, `prefetchReuse` and the
+  probes), and `prepareFreeSlots()` retries an eviction past a level whose WRITE
+  failed. Callers tell this failure apart by `RemoteMemError`.
+- A remote level cannot sit next to a file-backed disk level (rejected at
+  construction).
 
 ## Testing a change here
 
@@ -441,6 +603,19 @@ done
 from it: the radix tree, the storage manager, and the living-`KvCache` set.
 Mutating APIs take it exclusively; read-only queries take it shared, so several
 `probeReuse()` lookups run concurrently while a writer is excluded.
+
+Remote levels add two exceptions. Each `RemoteMemClient` has its own `mMutex`
+for its donor table, claims and backend; it is taken inside the manager lock
+(the storage manager calls the client), never the other way round, and the
+client never calls back into the manager. Its failure flag `mFailed` is an
+atomic, read without any lock by `StorageManager::anyRemoteLevelFailed()` /
+`numFailedRemoteClients()`: the `any_remote_level_failed` binding and the
+probes' check for newly failed levels, which then take the lock exclusively to
+unlink their pages before matching.
+
+The host-drop ring adds a third: `StorageManager::mHostDropMutex` guards its
+state. `drain_host_drops`, `release_host_drop_slots` and `host_drop_stats` take
+only that mutex, so a consumer thread never waits for the API lock.
 
 **What the lock does and does not cover.** It protects state *shared between*
 `KvCache`s, not the fields of an individual one, and it is a guarantee about the
@@ -496,7 +671,10 @@ Two exposed accessors look like they might leak shared state and do not:
   `get_life_cycle_pool_group_indices`,
   `get_page_stride`, `get_page_index_scale`, `get_page_index_converter`,
   `get_mem_pool_base_address`, `supports_index_mode`, `init_config`, and the
-  config flags. `get_page_index_upper_bound` resembles that group but reads a
+  config flags. `any_remote_level_failed` is lock-free too but reads runtime
+  state: each remote client's atomic `failed()` flag, walking `mRemoteClients`,
+  which `destroy()` clears; it is safe while no `shutdown()` runs concurrently.
+  `get_page_index_upper_bound` resembles that group but reads a
   pool's current `numSlots`, which `_adjustLevel()` changes, so it takes the
   shared lock. Anything added here that reads resize-mutable state must too.
 - `get_base_page_indices` returns a zero-copy numpy view, but into
@@ -668,6 +846,7 @@ Use extra review and tests for changes involving:
 - partial attention coverage, SSM checkpoints, SWA windows/sinks, or final
   snapshots;
 - CUDA stream/event lifetime or host-memory registration;
+- retained disk copies, write-through, or the disk I/O pool and its completion flags;
 - `KvCache` commit state, beam forks, reuse rebasing, or page-index buffers;
 - nanobind GIL release, callbacks, non-owning buffers, or exception translation.
 

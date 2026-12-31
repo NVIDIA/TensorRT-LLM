@@ -945,6 +945,8 @@ class _Layer:
     """The ConfigurableMoE state ``_decide_dwdp`` reads and writes, with ``MoE.__init__``'s
     layout under ``moe_ep_size`` 1: every expert."""
 
+    enable_dwdp: bool
+
     _decide_dwdp = ConfigurableMoE._decide_dwdp
     _init_dwdp_expert_layout = MoE._init_dwdp_expert_layout
 
@@ -1095,7 +1097,9 @@ class TestConfigurableMoEDwdpCommunication(unittest.TestCase):
         mapping = SimpleNamespace(dwdp_enabled=dwdp_enabled, enable_attention_dp=True, dp_size=4)
         return SimpleNamespace(
             backend=SimpleNamespace(
-                scheduler_kind=MoESchedulerKind.EXTERNAL_COMM, supports_alltoall=False
+                scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
+                supports_alltoall=False,
+                quant_config=None,
             ),
             enable_dwdp=enable_dwdp,
             model_config=SimpleNamespace(mapping=mapping),

@@ -1,3 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from typing import Optional, Tuple
 
 import torch
@@ -21,6 +35,21 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 
 
+def phi3_attention_window(config: Phi3Config) -> Optional[int]:
+    """Return the effective attention window for a Phi-3 decoder.
+
+    Args:
+        config: The decoder's pretrained configuration.
+
+    Returns:
+        The window size in tokens, or None for full attention.
+    """
+    window = getattr(config, "sliding_window", None)
+    if window is not None and 0 < window < config.max_position_embeddings:
+        return window
+    return None
+
+
 class Phi3Attention(Attention):
 
     def __init__(
@@ -30,7 +59,7 @@ class Phi3Attention(Attention):
     ):
         config = model_config.pretrained_config
         # Pass max_seq_len to config for LongRoPE.
-        config.max_seq_len = model_config.max_seq_len
+        setattr(config, "max_seq_len", model_config.max_seq_len)
         rope_params = RopeParams.from_config(config)
         super().__init__(
             hidden_size=config.hidden_size,
@@ -46,6 +75,8 @@ class Phi3Attention(Attention):
             dtype=config.torch_dtype,
             config=model_config,
         )
+
+        self.attention_window_size = phi3_attention_window(config)
 
 
 class Phi3DecoderLayer(DecoderLayer):
@@ -98,10 +129,13 @@ class Phi3DecoderLayer(DecoderLayer):
                 hidden_states, residual)
 
         # Self Attention
+        attention_window_size = kwargs.pop("attention_window_size",
+                                           self.self_attn.attention_window_size)
         hidden_states = self.self_attn(
-            position_ids=None,
+            position_ids=position_ids,
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
+            attention_window_size=attention_window_size,
             lora_params=lora_params,
             **kwargs,
         )
@@ -179,6 +213,8 @@ class Phi3Model(DecoderModel):
 
 @register_auto_model("Phi3ForCausalLM")
 class Phi3ForCausalLM(DecoderModelForCausalLM[Phi3Model, Phi3Config]):
+
+    supports_prompt_embeds = True
 
     def __init__(
         self,

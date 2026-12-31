@@ -45,11 +45,21 @@ _MUTATORS = {
 # Calls whose first argument is the destination they write: ``step_inputs.copy_(dst, src)`` and the H2D helpers.
 _COPY_HELPERS = {"copy_", "copy_h2d_if_changed", "copy_h2d_pool_shared"}
 _BACKEND = "attention/backends/sparse/minimax_m3/msa_backend.py"
+_FAMILY_BACKEND = "modeling_v2/models/minimax_m3/msa/msa_backend.py"
+_METADATA_V2 = "attention/metadata/minimax_m3.py"
+_UPDATE_MSA = "_update_msa_kv_lens"
 # (file relative to tensorrt_llm/_torch, enclosing function) -> writes allowed there
 _ALLOWED = {
     (_BACKEND, "_alloc_msa_proxy_scratch"),  # the allocation
     (_BACKEND, "_build_step_plans"),  # the H2D copy in prepare()
     (_BACKEND, "on_update_kv_lens"),  # the device-side correction before the forward
+    # The MiniMax-M3.1 family's MSA backend (msa/msa_backend.py) writes it at the same three places.
+    (_FAMILY_BACKEND, "_alloc_msa_proxy_scratch"),
+    (_FAMILY_BACKEND, "_build_step_plans"),
+    (_FAMILY_BACKEND, "on_update_kv_lens"),
+    # MSA metadata v2 reuses the backend allocation and H2D copy, then corrects lengths before forward.
+    (_METADATA_V2, _UPDATE_MSA),
+    (_METADATA_V2, "prepare"),  # the only caller of the v2 writer
 }
 
 
@@ -112,7 +122,9 @@ def _write_sites(tree: ast.AST):
                 if isinstance(f, ast.Name)
                 else (f.attr if isinstance(f, ast.Attribute) else "")
             )
-            if name in _COPY_HELPERS and node.args and _mentions(node.args[0], aliases):
+            if name == _UPDATE_MSA or (
+                name in _COPY_HELPERS and node.args and _mentions(node.args[0], aliases)
+            ):
                 sites.append((func, node.lineno))
         for child in ast.iter_child_nodes(node):
             visit(child, func, aliases)
@@ -125,7 +137,7 @@ def test_only_the_pre_forward_paths_write_the_valid_block_count() -> None:
     found = set()
     for path in sorted(_ROOT.rglob("*.py")):
         src = path.read_text()
-        if _NAME not in src:
+        if _NAME not in src and _UPDATE_MSA not in src:
             continue
         rel = path.relative_to(_ROOT).as_posix()
         for func, line in _write_sites(ast.parse(src)):

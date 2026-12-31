@@ -18,6 +18,7 @@
 """Shape contracts for automatic selective policy selection."""
 
 MODEL_CONFIGS = {
+    "CSA2": (32, 128, 512, 2),
     "DS-V3.2": (64, 128, 2048, 1),
     "DS-V4-Flash": (64, 128, 512, 4),
     "DS-V4-Pro": (64, 128, 1024, 4),
@@ -32,7 +33,7 @@ def resolve_model_config(heads, head_dim, top_k, compression_ratio, model_config
 
     Unrecognized configurations retain the general numerical contract. In
     particular, H4 inputs do not imply Qwen's constant weights.
-    Qwen's numerical constraints apply only to an explicitly named model.
+    Qwen weights and CSA2 reduction order require an explicitly named model.
     """
     config = (heads, head_dim, top_k, compression_ratio)
     inferred = next(
@@ -46,6 +47,6 @@ def resolve_model_config(heads, head_dim, top_k, compression_ratio, model_config
         raise ValueError(
             "cutedsl model_config must match num_heads, head_dim, top_k and compression_ratio"
         )
-    if inferred == "Qwen3.8-Flash-Next" and model_config is None:
+    if inferred in ("Qwen3.8-Flash-Next", "CSA2") and model_config is None:
         return None
     return inferred

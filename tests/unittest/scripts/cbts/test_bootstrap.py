@@ -76,6 +76,29 @@ def test_is_mpi_pool_worker_matches_the_spawn_signature(monkeypatch, orig_argv, 
     assert process_roles.is_mpi_pool_worker() is expected
 
 
+@pytest.mark.parametrize(
+    ("orig_argv", "expected"),
+    [
+        ([sys.executable, "-u", "/opt/site-packages/ray/_private/runtime_env/agent/main.py"], True),
+        ([sys.executable, "-m", "ray._private.runtime_env.agent.main"], True),
+        ([sys.executable, "/opt/site-packages/ray/_private/workers/default_worker.py"], True),
+        ([sys.executable, "/opt/myapp/main.py"], False),
+        ([sys.executable, "/opt/not-ray/_private/runtime_env/agent/main.py"], False),
+        (
+            [sys.executable, "-c", "print('x')", "/opt/ray/_private/runtime_env/agent/main.py"],
+            False,
+        ),
+        (
+            [sys.executable, "/opt/myapp/main.py", "/opt/ray/_private/runtime_env/agent/main.py"],
+            False,
+        ),
+    ],
+)
+def test_ray_infra_launch_targets(monkeypatch, orig_argv, expected):
+    monkeypatch.setattr(sys, "orig_argv", orig_argv, raising=False)
+    assert process_roles.is_ray_infra_process() is expected
+
+
 def test_note_taint_none_means_self_but_empty_string_is_preserved(tmp_path):
     """Regression: `process_uid or self.process_uid` conflated an unidentified subscriber.
 
@@ -123,6 +146,291 @@ def test_note_process_diagnostic_round_trips_through_save(tmp_path):
         ("dead-worker", "cmdline", "python3 worker.py"),
         ("dead-worker", "pytest_current_test", "unittest/foo.py::test_bar (call)"),
     ]
+
+
+def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, monkeypatch):
+    """Periodic saves skip rewriting when state is clean, and flush every mutation or fork."""
+    import sqlite3
+
+    from cbts.coverage.collection import pystart as pystart_mod
+
+    repo = tmp_path / "repo"
+    pkg = repo / "tensorrt_llm"
+    pkg.mkdir(parents=True)
+    source = pkg / "sample.py"
+    source.write_text("def first():\n    return 1\n\ndef second():\n    return 2\n")
+    namespace: dict[str, object] = {}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+
+    # Capture tmp_path roots before os.path.realpath is patched so an instrumented
+    # pytest worker's own periodic saves do not collide with this test's counters.
+    own_dirs = (str(tmp_path), os.path.realpath(tmp_path))
+    own_prefixes = tuple(root.rstrip(os.sep) + os.sep for root in own_dirs)
+    test_thread = threading.get_ident()
+
+    def _in_own_root(value: object) -> bool:
+        if not isinstance(value, (str, bytes, os.PathLike)):
+            return False
+        path_str = os.fsdecode(os.fspath(value))
+        return path_str in own_dirs or path_str.startswith(own_prefixes)
+
+    writes = 0
+    real_write = pystart_mod.write_leaf_database
+
+    def counting_write(path, *args, **kwargs):
+        nonlocal writes
+        if _in_own_root(path):
+            writes += 1
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(pystart_mod, "write_leaf_database", counting_write)
+
+    tracker = PyStartTracker([str(pkg)], str(tmp_path), stage="unit", repository_root=str(repo))
+    tracker.switch_test_context("unit/test_a.py::test_one")
+
+    # Empty tracker has nothing to persist.
+    assert tracker.save(only_if_dirty=True) is None
+    assert writes == 0
+
+    # New touch marks dirty and records a canonicalized repository-relative path.
+    tracker._on_py_start(namespace["first"].__code__, 0)
+    realpath_calls: list[str] = []
+    real_realpath = os.path.realpath
+
+    def counting_realpath(value, *args, **kwargs):
+        if threading.get_ident() == test_thread and (
+            not os.path.isabs(value) or _in_own_root(value)
+        ):
+            realpath_calls.append(os.fsdecode(os.fspath(value)))
+        return real_realpath(value, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", counting_realpath)
+        first_path = tracker.save(only_if_dirty=True)
+    assert first_path is not None
+    assert tracker._source_files[str(source)] == "tensorrt_llm/sample.py"
+    assert realpath_calls == []
+    assert writes == 1
+
+    # Repeat touch of the same function or clean periodic save does not rewrite the file.
+    tracker._on_py_start(namespace["first"].__code__, 0)
+    assert tracker.save(only_if_dirty=True) == first_path
+    assert writes == 1
+
+    # Explicit save (only_if_dirty=False) still writes a fresh atomic snapshot.
+    assert tracker.save() == first_path
+    assert writes == 2
+
+    # Each mutating API marks dirty so the next only_if_dirty save persists it.
+    mutations = [
+        lambda: tracker._on_py_start(namespace["second"].__code__, 0),
+        lambda: tracker.record_outcome("unit/test_a.py::test_one", "passed"),
+        lambda: tracker.note_taint(None, "unit/test_a.py::test_one", "incomplete", "r"),
+        lambda: tracker.note_process_diagnostic("worker-1", {"k": "v"}),
+    ]
+    expected_writes = 2
+    for mutate in mutations:
+        mutate()
+        assert tracker.save(only_if_dirty=True) == first_path
+        expected_writes += 1
+        assert writes == expected_writes
+        # Clean again immediately after save.
+        assert tracker.save(only_if_dirty=True) == first_path
+        assert writes == expected_writes
+        # Repeating the identical record does not mark dirty or rewrite.
+        mutate()
+        assert tracker.save(only_if_dirty=True) == first_path
+        assert writes == expected_writes
+
+    # Replacing an existing outcome or diagnostic value marks dirty and persists the new value.
+    replacements = [
+        lambda: tracker.record_outcome("unit/test_a.py::test_one", "failed"),
+        lambda: tracker.note_process_diagnostic("worker-1", {"k": "v2"}),
+    ]
+    for replace in replacements:
+        replace()
+        assert tracker.save(only_if_dirty=True) == first_path
+        expected_writes += 1
+        assert writes == expected_writes
+        replace()
+        assert tracker.save(only_if_dirty=True) == first_path
+        assert writes == expected_writes
+
+    with sqlite3.connect(first_path) as connection:
+        parent_outcomes = connection.execute(
+            "SELECT case_stage.test, test_result.outcome "
+            "FROM test_result JOIN case_stage ON case_stage.id = test_result.case_stage_id"
+        ).fetchall()
+        parent_diagnostics = connection.execute(
+            "SELECT process, key, value FROM process_diagnostic_rows"
+        ).fetchall()
+    assert parent_outcomes == [("test_a.py::test_one", "failed")]
+    assert parent_diagnostics == [("worker-1", "k", "v2")]
+
+    # Forked child (new PID) writes its own leaf file even when revision is unchanged.
+    # Only this thread sees the fake PID so an instrumented worker's save threads keep
+    # their real PID and do not publish a stray leaf file.
+    child_pid = os.getpid() + 100_000
+    real_getpid = os.getpid
+
+    def child_getpid():
+        return child_pid if threading.get_ident() == test_thread else real_getpid()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "getpid", child_getpid)
+        child_path = tracker.save(only_if_dirty=True)
+    assert child_path is not None and child_path != first_path
+    assert f".pid{child_pid}.sqlite" in child_path
+    assert writes == expected_writes + 1
+
+    with sqlite3.connect(child_path) as connection:
+        touches = sorted(
+            connection.execute("SELECT test, file, qualname FROM touch_rows").fetchall()
+        )
+        outcomes = connection.execute(
+            "SELECT case_stage.test, test_result.outcome "
+            "FROM test_result JOIN case_stage ON case_stage.id = test_result.case_stage_id"
+        ).fetchall()
+        diagnostics = connection.execute(
+            "SELECT process, key, value FROM process_diagnostic_rows"
+        ).fetchall()
+    assert touches == [
+        ("unit/test_a.py::test_one", "tensorrt_llm/sample.py", "first"),
+        ("unit/test_a.py::test_one", "tensorrt_llm/sample.py", "second"),
+    ]
+    assert outcomes == [("test_a.py::test_one", "failed")]
+    assert diagnostics == [("worker-1", "k", "v2")]
+
+    # Check leaf permissions under umask 0002 in an isolated subprocess so this test never
+    # changes the process-wide umask while an instrumented worker's save thread may run.
+    perm_dir = tmp_path / "perm_check"
+    perm_dir.mkdir()
+    perm_env = dict(os.environ)
+    perm_env.pop("CBTS_COVERAGE_CONFIG", None)
+    perm_env["PYTHONPATH"] = str(_CBTS_OUTER)
+    perm_probe = textwrap.dedent(f"""
+        import os
+        from cbts.coverage.collection.pystart import PyStartTracker
+
+        os.umask(0o002)
+        tracker = PyStartTracker([], {str(perm_dir)!r}, stage="unit")
+        tracker.note_process_diagnostic("worker-1", {{"k": "v"}})
+        leaf = tracker.save(only_if_dirty=True)
+        assert leaf is not None
+        mode = os.stat(leaf).st_mode & 0o777
+        assert mode == 0o644, f"expected 0644 under umask 0002, got {{oct(mode)}}"
+    """)
+    perm_result = subprocess.run(
+        [sys.executable, "-c", perm_probe],
+        env=perm_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert perm_result.returncode == 0, perm_result.stdout + perm_result.stderr
+
+
+def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):
+    """The background periodic-save thread skips clean ticks and still flushes later touches."""
+    env, workdir = cbts_env
+    (workdir / "product" / "steady.py").write_text(
+        "def step(x):\n    return x + 1\n\ndef after_idle(x):\n    return x + 2\n"
+    )
+    env["CBTS_PERIODIC_SAVE_SECONDS"] = "0.1"
+    env["CBTS_TEST_ID"] = "unit/test_steady.py::test_loop"
+    env["PYTHONPATH"] = os.pathsep.join([str(workdir / "product"), env["PYTHONPATH"]])
+    probe = textwrap.dedent(f"""
+        import glob, os, sitecustomize, sqlite3, threading, time
+        import steady
+
+        def read_qualnames(path):
+            with sqlite3.connect(path) as db:
+                return {{
+                    row[0]
+                    for row in db.execute(
+                        "SELECT qualname FROM touch_rows WHERE test = ?",
+                        ("unit/test_steady.py::test_loop",),
+                    )
+                }}
+
+        cond = threading.Condition()
+        completed_ticks = 0
+        save_errors = []
+        real_save = sitecustomize._tracker.save
+
+        def counted_save(*args, **kwargs):
+            global completed_ticks
+            try:
+                result = real_save(*args, **kwargs)
+            except BaseException as exc:
+                with cond:
+                    save_errors.append(repr(exc))
+                    cond.notify_all()
+                raise
+            with cond:
+                completed_ticks += 1
+                cond.notify_all()
+            return result
+
+        sitecustomize._tracker.save = counted_save
+
+        def wait_for_ticks(target, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            with cond:
+                while completed_ticks < target and not save_errors:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    cond.wait(remaining)
+                assert not save_errors, f"periodic save raised: {{save_errors}}"
+                return True
+
+        steady.step(1)
+        pattern = {str(workdir / ".cbtscov.*.sqlite")!r}
+        # Two completed ticks after step() guarantees at least one tick started after the touch.
+        with cond:
+            initial_target = completed_ticks + 2
+        assert wait_for_ticks(initial_target), "periodic-save worker did not complete initial ticks"
+        matches = glob.glob(pattern)
+        assert matches, "initial periodic save did not land"
+        leaf = matches[0]
+        assert "step" in read_qualnames(leaf), "initial periodic save missed steady.step"
+        stable_stat = os.stat(leaf)
+        stable_sig = (stable_stat.st_ino, stable_stat.st_mtime_ns)
+        # Call the already-recorded function and wait for multiple completed clean ticks;
+        # the leaf file must not be rewritten.
+        for i in range(5):
+            steady.step(i)
+        with cond:
+            clean_target = completed_ticks + 3
+        assert wait_for_ticks(clean_target), "periodic-save worker did not complete clean ticks"
+        after_stat = os.stat(leaf)
+        after_sig = (after_stat.st_ino, after_stat.st_mtime_ns)
+        assert after_sig == stable_sig, f"leaf rewritten while clean: {{stable_sig}} -> {{after_sig}}"
+
+        # A later new touch before shutdown must still be flushed by a subsequent periodic tick,
+        # proving the background worker remained alive through the clean ticks.
+        steady.after_idle(2)
+        with cond:
+            dirty_target = completed_ticks + 2
+        assert wait_for_ticks(dirty_target), "periodic-save worker did not complete dirty ticks"
+        assert "after_idle" in read_qualnames(leaf), (
+            "periodic-save worker did not flush a later new touch before shutdown"
+        )
+        final_stat = os.stat(leaf)
+        final_sig = (final_stat.st_ino, final_stat.st_mtime_ns)
+        assert final_sig != stable_sig, "leaf stat did not advance after flushing a new touch"
+        assert not save_errors, f"periodic save raised: {{save_errors}}"
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 _ROLE_REPORTER = """
@@ -236,10 +544,16 @@ def test_build_and_ray_processes_opt_out(cbts_env):
     (workdir / "setup.py").write_text(probe)
     (workdir / "default_worker.py").write_text(probe)
     (workdir / "regular.py").write_text(probe)
+    agent = workdir / "ray" / "_private" / "runtime_env" / "agent" / "main.py"
+    agent.parent.mkdir(parents=True)
+    agent.write_text(probe)
+    (workdir / "main.py").write_text(probe)
 
     for script, expected in (
         ("setup.py", "<unset>"),
         ("default_worker.py", "<unset>"),
+        (str(agent), "<unset>"),
+        ("main.py", env["CBTS_COVERAGE_CONFIG"]),
         ("regular.py", env["CBTS_COVERAGE_CONFIG"]),
     ):
         result = subprocess.run(
@@ -252,6 +566,23 @@ def test_build_and_ray_processes_opt_out(cbts_env):
             timeout=60,
         )
         assert result.stdout.strip() == expected, f"{script}: {result.stdout}"
+
+    agent.write_text(
+        "import os, subprocess, sys\n"
+        "print(os.environ.get('CBTS_COVERAGE_CONFIG', '<unset>'))\n"
+        "subprocess.run([sys.executable, '-c', "
+        "\"import os; print(os.environ.get('CBTS_COVERAGE_CONFIG', '<unset>'))\"], check=True, timeout=45)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(agent)],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    assert result.stdout.splitlines() == ["<unset>", "<unset>"]
 
 
 def _write_fakeprod(workdir):

@@ -26,6 +26,7 @@ from .....pyexecutor.ced_replay import (
 
 if TYPE_CHECKING:
     from .....pyexecutor.llm_request import LlmRequest
+    from ....metadata.csa2 import CSA2Metadata
     from .metadata import CSA2TrtllmMetadata
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "enter_remote_tail_decoder",
     "exit_decoder_replay",
     "gather_replayed_rows",
+    "get_csa2_metadata_v2",
     "plan_decoder_replay",
     "scatter_replayed_rows",
 ]
@@ -95,8 +97,8 @@ def plan_decoder_replay(
     """Prepare local decoder rows before the input-preparation count exchange.
 
     ADP keeps identity plans so every peer can adopt the exchanged Decoder
-    counts. This function performs no communication. Private decoder recovery
-    still applies its SWA floor when all local rows are kept.
+    counts. This function performs no communication. Final-window replay and
+    private decoder recovery apply their SWA floors even when all rows are kept.
     """
     if metadata.is_cuda_graph or window <= 0:
         return None
@@ -166,7 +168,7 @@ def plan_decoder_replay(
     # Generation and speculative verification rows keep their live endpoints
     # and every query; their cached counts must agree with the KV manager.
     compact_local = replay_lens != host_seq_lens
-    updates_local_metadata = compact_local or updates_private_metadata
+    updates_local_metadata = compact_local or updates_private_metadata or any(floors)
     if not attention_dp and not updates_local_metadata:
         return None
 
@@ -221,12 +223,28 @@ def _swa_is_reused(metadata: "CSA2TrtllmMetadata") -> bool:
     return bool(getattr(manager, "enable_block_reuse", True))
 
 
+def get_csa2_metadata_v2(metadata: object) -> Optional[CSA2Metadata]:
+    """Return the CSA2 request state for replay and attention-DP counts, if attached."""
+    # CSA2Metadata imports the replay helpers in this module.
+    from ....metadata.base import Metadata
+    from ....metadata.csa2 import CSA2Metadata
+
+    return metadata.get_metadata(CSA2Metadata) if isinstance(metadata, Metadata) else None
+
+
 def enter_decoder_replay(
     metadata: "CSA2TrtllmMetadata",
     plan: DecoderReplayPlan,
     first_layer: Optional[int] = None,
 ) -> None:
     """Rebuild query views and carry encoder publications across the boundary."""
+    request_state = get_csa2_metadata_v2(metadata)
+    if request_state is not None:
+        replay_step = request_state.begin_decoder_replay(plan, first_layer)
+        if replay_step is not None:
+            metadata.prepare_all(replay_step)
+            request_state.carry_into_decoder_replay(plan)
+        return
     if plan.replay_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.replay_all_rank_num_tokens
     if not plan.updates_local_metadata:
@@ -254,6 +272,8 @@ def enter_decoder_replay(
     if first_layer is not None:
         metadata.set_decoder_query_boundary(first_layer)
     metadata.prepare()
+    if getattr(metadata, "_csa2_pending_prepare", None) is not None:
+        metadata._prepare_deferred()
     metadata.kv_lens_cuda[: metadata.num_seqs].copy_(live_kv_lens)
     metadata.on_update_kv_lens()
     metadata.csa2_precomputed_kv_layers = precomputed
@@ -275,7 +295,7 @@ def enter_decoder_replay(
             device="cpu",
         ),
     )
-    _apply_decoder_swa_floor(metadata, starts)
+    apply_decoder_swa_floor(metadata, starts)
 
 
 def enter_remote_tail_decoder(metadata: "CSA2TrtllmMetadata", context_starts: List[int]) -> None:
@@ -296,10 +316,10 @@ def enter_remote_tail_decoder(metadata: "CSA2TrtllmMetadata", context_starts: Li
             device="cpu",
         ),
     )
-    _apply_decoder_swa_floor(metadata, starts)
+    apply_decoder_swa_floor(metadata, starts)
 
 
-def _apply_decoder_swa_floor(metadata: "CSA2TrtllmMetadata", starts: torch.Tensor) -> None:
+def apply_decoder_swa_floor(metadata: "CSA2TrtllmMetadata", starts: torch.Tensor) -> None:
     """Hide cached SWA positions below one logical floor per request from reads.
 
     Writes keep the prepared floors: query rows below the floor still store
@@ -328,6 +348,10 @@ def exit_decoder_replay(
     values: every forward rebuilds them from these inputs in ``prepare()``, and
     copying them back would cost a second rebuild to no observable end.
     """
+    request_state = get_csa2_metadata_v2(metadata)
+    if request_state is not None:
+        request_state.exit_decoder_replay(plan)
+        return
     if plan.saved_all_rank_num_tokens is not None:
         metadata.all_rank_num_tokens = plan.saved_all_rank_num_tokens
     if not plan.updates_local_metadata:

@@ -22,7 +22,7 @@ model does *not* use mRoPE).
 """
 
 import dataclasses
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -31,7 +31,12 @@ import transformers
 from packaging.version import Version
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
+from tensorrt_llm.inputs.tokenization import _tokenize_ids
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range
@@ -65,7 +70,17 @@ from .modeling_multimodal_utils import (
     get_multimodal_embeddings,
 )
 from .modeling_qwen2vl import _prepare_qwen_vl_vision_attn_metadata
-from .modeling_utils import QuantConfig, _load_weights_impl, register_auto_model
+from .modeling_utils import (
+    QuantConfig,
+    _load_weights_impl,
+    register_auto_model,
+    resolve_recurrent_kv_cache_manager_cls,
+    resolve_recurrent_state_spec,
+    resolve_text_recurrent_state_dtype,
+)
+
+if TYPE_CHECKING:
+    from ..recurrent_state_spec import RecurrentStateSpec
 
 
 def _gelu_tanh(x: torch.Tensor) -> torch.Tensor:
@@ -174,13 +189,11 @@ class MiniCPMV4_6VisionAttention(Attention):
             config=model_config,
             reduce_output=False,
             head_dim=config.hidden_size // config.num_attention_heads,
+            # Vision attention runs eagerly from the VL wrapper (outside the
+            # compiled LM region); unregistered, `forward_impl` uses the eager
+            # path with the vision-local `attn_metadata` instead of the LM's.
+            register_to_config=False,
         )
-        # Vision attention runs eagerly from the VL wrapper (outside the
-        # compiled LM region); unregister so `forward_impl` uses the eager path
-        # with the vision-local `attn_metadata` instead of the LM's.
-        if self.register_to_config:
-            model_config.extra_attrs.get("attn_layers", {}).pop(self.layer_idx_str, None)
-            self.register_to_config = False
 
     def forward(
         self,
@@ -514,9 +527,9 @@ class MiniCPMV4_6VisionModel(nn.Module, MultimodalEncoderMixin):
         self.insert_layer_id = self.vision_config.insert_layer_id
 
         # Replicated, unquantized ModelConfig for the vision sub-modules.
-        # dataclasses.replace gives a fresh extra_attrs (init=False), so the
-        # vision attention's transient layer registration can't collide with
-        # the LLM's.
+        # dataclasses.replace gives a fresh extra_attrs (init=False), apart
+        # from the LLM's; vision attention does not register in it anyway
+        # (register_to_config=False).
         # NOTE: mapping=Mapping() (tp=1) is load-bearing for correctness, not
         # just perf. It makes the whole vision tower run REPLICATED on every
         # rank (all vision Linears use tensor_parallel_mode=None and vision
@@ -526,7 +539,9 @@ class MiniCPMV4_6VisionModel(nn.Module, MultimodalEncoderMixin):
         # projection would then all-reduce data that was never sharded across
         # ranks and produce wrong output.
         vision_model_config = dataclasses.replace(
-            model_config, quant_config=QuantConfig(), mapping=Mapping()
+            model_config.with_encoder_attention_backend("vision"),
+            quant_config=QuantConfig(),
+            mapping=Mapping(),
         )
         self.model_config = vision_model_config
         self.config = self.vision_config
@@ -541,7 +556,7 @@ class MiniCPMV4_6VisionModel(nn.Module, MultimodalEncoderMixin):
         self.vit_merger = MiniCPMV4_6ViTWindowAttentionMerger(vision_model_config)
         self.merger = MiniCPMV4_6Merger(vision_model_config)
 
-        self.metadata_cls = get_attention_backend(model_config.attn_backend).Metadata
+        self.metadata_cls = get_attention_backend(vision_model_config.attn_backend).Metadata
         # Per-segment capacity required by the shared encoder metadata helper.
         # Like the Qwen-VL and Cosmos3 vision towers, default to the model's
         # token budget rather than the live grid length. The engine replaces it
@@ -701,7 +716,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         self,
         model_path: str,
         config: PretrainedConfig,
-        tokenizer: AutoTokenizer,
+        tokenizer: transformers.PreTrainedTokenizerBase | None,
         trust_remote_code: bool = True,
         **kwargs,
     ):
@@ -736,7 +751,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -771,8 +786,6 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         do_rescale = True
         if images and isinstance(images[0], torch.Tensor):
             do_rescale = False
-        # load_video hands us CHW float frames already scaled to [0, 1], so
-        # the HF rescale (x / 255) must be skipped for video.
         if videos and isinstance(videos[0][0], torch.Tensor):
             do_rescale = False
         call_kwargs = dict(
@@ -791,29 +804,6 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             call_kwargs["do_sample_frames"] = False
         return self.processor(**call_kwargs)
 
-    def get_num_tokens_per_image(self, *, image, **kwargs) -> int:
-        do_rescale = not isinstance(image, torch.Tensor)
-        processed = self.processor(
-            text=[self.image_token_str], images=[image], do_rescale=do_rescale, return_tensors="pt"
-        )
-        input_ids = processed["input_ids"][0]
-        return int((input_ids == self.config.image_token_id).sum().item())
-
-    def get_num_tokens_per_video(self, *, video, video_metadata=None, **kwargs) -> int:
-        # `video` is the list of pre-sampled frames (see find_mm_token_lengths).
-        frames = video
-        do_rescale = not (frames and isinstance(frames[0], torch.Tensor))
-        processed = self.processor(
-            text=[self.video_token_str],
-            videos=[frames],
-            video_metadata=[video_metadata] if video_metadata is not None else None,
-            do_sample_frames=False,
-            do_rescale=do_rescale,
-            return_tensors="pt",
-        )
-        input_ids = processed["input_ids"][0]
-        return int((input_ids == self.config.video_token_id).sum().item())
-
     @nvtx_range("MiniCPMV4_6InputProcessor call_with_text_prompt")
     @torch.inference_mode()
     def call_with_text_prompt(
@@ -826,8 +816,7 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
         mm_processor_kwargs = inputs.get("mm_processor_kwargs", {}) or {}
 
         if not mm_data:
-            input_ids = self.tokenizer(text_prompt, return_tensors="pt").input_ids
-            return input_ids[0].to(torch.int32).tolist(), None
+            return _tokenize_ids(self.tokenizer, text_prompt, int32=True), None
 
         images = mm_data.get("image")
         video_datas = mm_data.get("video")
@@ -853,6 +842,26 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             # load_video, mirroring the Qwen-VL input processor.
             videos = [vd.frames for vd in video_datas]
             video_metadata = [getattr(vd, "metadata", None) for vd in video_datas]
+        items = images or video_datas or []
+        processor = self.processor
+        # transformers 5.23 and later take the offsets switch as a processor
+        # kwarg and define no _defaults; 5.15 to 5.22 default it in text_kwargs.
+        switch = "return_text_replacement_offsets"
+        kwargs_cls = getattr(processor, "valid_processor_kwargs", None)
+        top_level = switch in getattr(kwargs_cls, "__annotations__", {})
+        defaults = getattr(kwargs_cls, "_defaults", {})
+        if len(items) > 1 and (top_level or switch in defaults.get("text_kwargs", {})):
+            # transformers rejects two different values of the switch.
+            text_kwargs = dict(mm_processor_kwargs.get("text_kwargs", {}))
+            text_kwargs.pop(switch, None)
+            mm_processor_kwargs = {
+                name: value
+                for name, value in mm_processor_kwargs.items()
+                if name not in (switch, "text_kwargs")
+            }
+            (mm_processor_kwargs if top_level else text_kwargs)[switch] = True
+            if text_kwargs:
+                mm_processor_kwargs["text_kwargs"] = text_kwargs
         processed_inputs = self._preprocess(
             text_prompt, images, videos, video_metadata, mm_processor_kwargs
         )
@@ -877,7 +886,39 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
                 "target_sizes": processed_inputs.get("target_sizes_videos"),
             }
 
-        fused_input_ids = self._postprocess(processed_inputs["input_ids"][0])
+        input_ids = processed_inputs["input_ids"][0]
+        if len(items) > 1:
+            modality = "image" if images else "video"
+            replacements = processed_inputs.get("text_replacement_offsets")
+            if replacements:
+                lengths = [part["replacement"].count(part["text"]) for part in replacements[0]]
+            else:
+                # Older processors open each image and each video frame with one start marker.
+                marker = getattr(processor, "image_start_token", None)
+                placeholder = getattr(processor, f"{modality}_token", None)
+                frames = [1] * len(items) if images else [len(video.frames) for video in items]
+                lengths = []
+                # They expand what the text holds, so it must name each item once.
+                if (
+                    isinstance(marker, str)
+                    and isinstance(placeholder, str)
+                    and text_prompt.count(placeholder) == len(items)
+                ):
+                    marker_id = self.tokenizer.convert_tokens_to_ids(marker)
+                    token_id = self.config.image_token_id if images else self.config.video_token_id
+                    # A marker typed into the text is not followed by a media token.
+                    opens = (input_ids[:-1] == marker_id) & (input_ids[1:] == token_id)
+                    starts = torch.where(opens)[0]
+                    if all(frames) and len(starts) == sum(frames):
+                        counts = (input_ids == token_id).cumsum(0)
+                        starts = starts[torch.tensor([0, *frames[:-1]]).cumsum(0)]
+                        lengths = torch.diff(counts[starts], append=counts[-1:]).tolist()
+            if len(lengths) == len(items):
+                multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [(modality, i) for i in range(len(items))], output_embedding_lengths=lengths
+                )
+
+        fused_input_ids = self._postprocess(input_ids)
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }
@@ -901,6 +942,33 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
     ),
 )
 class MiniCPMV4_6Model(PreTrainedModel):
+    supported_encoder_attention_backends = {
+        "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
+    }
+
+    @property
+    def mamba_metadata_cls(self):
+        """The Mamba metadata class of the language model's recurrent layers."""
+        return getattr(self.llm, "mamba_metadata_cls", None)
+
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> Optional["RecurrentStateSpec"]:
+        """Return the declaration of the language model that ``text_config`` selects."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return resolve_recurrent_state_spec(text_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> Optional[type]:
+        """Return the cache manager class of the language model that ``text_config`` selects."""
+        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        return resolve_recurrent_kv_cache_manager_cls(text_config)
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         config = model_config.pretrained_config
         super().__init__(config)

@@ -66,6 +66,10 @@ class LogicError(Exception):
     """A caller broke a precondition the API states, such as seating a cache twice."""
 
 class OutOfPagesError(Exception): ...
+class ResourceBusyError(Exception): ...
+
+class RemoteMemError(Exception):
+    """A remote cache level failed a transfer or claim; its contents can no longer be trusted."""
 
 def poison_reason() -> str | None:
     """First recorded invariant violation, or None. Never clears, so it is safe to poll."""
@@ -80,6 +84,11 @@ class CacheTier(enum.IntEnum):
     GPU_MEM = 0
     HOST_MEM = 1
     DISK = 2
+    REMOTE = 3
+
+class RemoteTransport(enum.Enum):
+    NIXL = 0
+    FABRIC = 1
 
 class PageStatus(enum.Enum):
     LOCKED = enum.auto()
@@ -122,11 +131,16 @@ CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 
 class MmItemContext:
-    def __init__(self, digest: bytes, uuid: str | None = None) -> None: ...
+    def __init__(
+        self, digest: bytes, uuid: str | None = None, prompt_embed: bool = False
+    ) -> None: ...
     @property
     def digest(self) -> bytes: ...
     @property
     def uuid(self) -> str | None: ...
+    # Keys a prompt-embedding row: hashed like any digest, but KV cache events treat it as text.
+    @property
+    def prompt_embed(self) -> bool: ...
 
 TokenIdExt = Union[TokenId, bytes, MmItemContext]
 
@@ -174,9 +188,19 @@ class StorageStatistics:
     @property
     def evictable(self) -> int: ...
     @property
+    def retained_copies(self) -> int: ...
+    @property
     def available(self) -> int: ...
     @property
     def unavailable(self) -> int: ...
+    @property
+    def restored_blocks(self) -> int: ...
+    @property
+    def evicted_blocks(self) -> int: ...
+    @property
+    def capacity_dropped_blocks(self) -> int: ...
+    @property
+    def priority_dropped_blocks(self) -> int: ...
 
 # From _stats.py
 @dataclass(slots=True)
@@ -185,6 +209,14 @@ class KVCacheStatsDelta:
     alloc_new_blocks: int = 0
     reused_blocks: int = 0
     missed_blocks: int = 0
+    def add(self, other: KVCacheStatsDelta) -> None: ...
+    def subtract(self, other: KVCacheStatsDelta) -> None: ...
+    def copy(self) -> KVCacheStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
+
+_KV_CACHE_ITERATION_STATS_DELTA_FIELDS: tuple[str, ...]
 
 @dataclass(slots=True)
 class KVCacheIterationStatsDelta:
@@ -203,6 +235,14 @@ class KVCacheIterationStatsDelta:
     iter_intra_device_copy_bytes: int = 0
     iter_host_dropped_blocks: int = 0
     iter_host_dropped_bytes: int = 0
+    def add(self, other: KVCacheIterationStatsDelta) -> None: ...
+    def subtract(self, other: KVCacheIterationStatsDelta) -> None: ...
+    def copy(self) -> KVCacheIterationStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
+    @property
+    def iter_cache_hit_rate(self) -> float: ...
 
 @dataclass(slots=True)
 class ReusedBlocksByLevel:
@@ -214,6 +254,7 @@ class ReusedBlocksByLevel:
     full: list[int]
     partial: list[int]
 
+@dataclass(slots=True)
 class SsmSnapshotIterationStatsDelta:
     iter_snapshot_lookups: int = 0
     iter_snapshot_hits: int = 0
@@ -222,6 +263,12 @@ class SsmSnapshotIterationStatsDelta:
     iter_unreused_tokens: int = 0
     iter_aligned_snapshot_hits: int = 0
     iter_unaligned_snapshot_hits: int = 0
+    def add(self, other: SsmSnapshotIterationStatsDelta) -> None: ...
+    def subtract(self, other: SsmSnapshotIterationStatsDelta) -> None: ...
+    def copy(self) -> SsmSnapshotIterationStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
     @property
     def iter_snapshot_hit_rate(self) -> float: ...
 
@@ -258,6 +305,7 @@ class CacheTierConfig(Protocol):
 @dataclass(slots=True)
 class GpuCacheTierConfig:
     quota: int
+    enable_locality_domains: bool = False
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -266,6 +314,7 @@ class GpuCacheTierConfig:
 class HostCacheTierConfig:
     quota: int
     max_quota: int | None = None
+    # Deprecated: set KVCacheManagerConfig.host_mem_backing. False still makes the placement strict.
     allow_remote_numa_fallback: bool = True
     @property
     def tier(self) -> CacheTier: ...
@@ -275,6 +324,35 @@ class HostCacheTierConfig:
 class DiskCacheTierConfig:
     quota: int
     path: str
+    num_io_threads: int = 0
+    keep_copy_after_restore: bool = False
+    write_through: bool = False
+    protected_copy_fraction: float = 1.0
+    @property
+    def tier(self) -> CacheTier: ...
+    def validate(self) -> None: ...
+
+@dataclass(slots=True)
+class RemoteTransferConfig:
+    """How a remote tier's pages move, apart from the memory it declares."""
+
+    transport: RemoteTransport = RemoteTransport.NIXL
+    timeout_ms: int = ...  # how long one batch may take before the level fails
+    backend_params: dict[str, str] = ...  # NIXL only: e.g. {"device_list": "mlx5_0"}
+
+@dataclass(slots=True)
+class RemoteCacheTierConfig:
+    quota: int
+    path: str  # the rendezvous directory
+    wait_timeout_ms: int = ...
+    expected_donors: int = 0  # 0: unknown
+    pool_ratio: list[float] = ...  # empty: the hot level's split
+    transfer: RemoteTransferConfig = ...
+    num_io_threads: int = 0
+    keep_copy_after_restore: bool = False
+    write_through: bool = False
+    protected_copy_fraction: float = 1.0
+    staging_buffer_bytes: int = 0
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -314,7 +392,7 @@ class BufferConfig:
     Device residency is a lease on the life cycle's arena owned by a :class:`Batch`.
     Each Batch row has one lease, held by its seated request. Both the unit being written
     and the selected history occupy cells in it. The selection is below the watermark;
-    the single unit in flight is above it and cannot be evicted.
+    the units in flight are at or above it and cannot be evicted.
 
     A lease holds contiguous runs of buffer-sized cells, addressed by arithmetic from
     the buffer and entry index. :meth:`Batch.fetch_sparse_pages` fills selected units.
@@ -352,6 +430,14 @@ class BufferConfig:
     """
     reuse_policy: ReusePolicy | None = None
 
+    sparse_write_back_granularity: int = 0
+    """Contiguous token group copied by partial sparse writeback, or zero for whole units.
+
+    A positive value declares that each chunk stores groups of this many tokens
+    consecutively. Dirty token ranges round outward to group boundaries. Use one
+    for token-major chunks and the swizzle group size for grouped scale buffers.
+    """
+
 @dataclass(slots=True)
 class SparseCacheConfig:
     """One layer's sparse fetch path.
@@ -364,19 +450,26 @@ class SparseCacheConfig:
     Its presence is what configures the fetch path. A sparse buffer in a layer without it
     still gets sparse storage and locking; it simply has no GPU cache to read through.
 
-    Layers sharing a life cycle must agree on width, capacity and unit size, since they
-    share one arena; their ``selection_id`` values may differ. Batch construction checks
+    Layers sharing a life cycle must agree on every field except ``selection_id``, since
+    they share one arena. Manager construction checks
     the rounded cache capacity and selection width against the resolve kernel's available
     shared memory on the current device.
     """
 
     @property
     def max_unit_ordinal(self) -> int:
-        """Largest zero-based unit ordinal supported by the sparse probe index."""
+        """Largest zero-based unit ordinal the sparse probe index supports.
+
+        262,142, or 1,048,576 with ``wide_probe``.
+        """
         ...
 
     num_selected_blocks: int
-    """Selection width: units a sparse-attention step selects for this layer."""
+    """Units one query token selects for this layer.
+
+    A request's selection row is this many positions for each query token it may feed a
+    step; see :attr:`KVCacheManagerConfig.sparse_queries_per_request`.
+    """
 
     max_cached_units: int
     """Cells one buffer gets in a request's GPU cache, counting both populations: the
@@ -401,7 +494,7 @@ class SparseCacheConfig:
     Setting both on one buffer is rejected.
     """
 
-    selection_id: int | None
+    selection_id: int | None = None
     """Layers whose selection is one selection, named so they can say so.
 
     A model running one indexer across several layers hands them all the same units every
@@ -410,9 +503,24 @@ class SparseCacheConfig:
 
     ``None`` means the layer selects for itself, and is read as the layer's own id -- so a
     layer that names nothing never shares, and an explicit id that names such a layer is
-    rejected. Layers that do share must agree on ``num_selected_blocks``,
-    ``max_cached_units`` and ``unit_tokens``.
+    rejected. Layers that do share must agree on every field except ``selection_id``.
     """
+
+    include_partial_units: bool = False
+    """Cache a growing block before its last token is written.
+
+    On reservation, the block's host prefix is restored into its cell; each flush writes
+    back only the tokens appended since the previous one, in the buffer's
+    ``sparse_write_back_granularity`` groups. False for compressed units that are produced
+    only when complete. Partial units
+    require an independent selection per layer (``selection_id=None``).
+    """
+
+    wide_probe: bool = False
+    """Use 8-byte probe-table positions, which raise ``max_unit_ordinal`` from 262,142 to
+    1,048,576 at twice the probe table's shared memory per resolve. Set it only when
+    ``max_seq_len // unit_tokens`` exceeds 262,142. Layers sharing a ``selection_id`` or a
+    life cycle must agree."""
 
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0
@@ -423,6 +531,8 @@ class ReusePolicy(enum.IntEnum):
 @dataclass(slots=True)
 class AttentionLayerConfig:
     """One attention layer's buffers and its history rules.
+
+    Buffers with an effective OPTIONAL reuse policy require a sliding window.
 
     A sparse layer may also declare a sliding window, though the combination is unusual:
     sparsity already bounds how much history a step reads. Where both apply, the window
@@ -516,6 +626,28 @@ class PoolRebalanceConfig:
     ratio_tolerance: float = 0.25
     moving_average_decay: float = 0.9999
 
+# Host bytes held by live page slabs in this process.
+def live_slab_bytes() -> int: ...
+
+# The most entries one selection's cache may hold for its resolve to fit the current device's
+# shared memory, and at most the entries the probe can name; 0 when no cache fits beside a row
+# of selection_width selected and max_in_flight_units in-flight units. Asks the device, so a
+# CUDA context must be current.
+SPARSE_MAX_CACHE_ENTRIES: int
+SPARSE_FLUSH_RANGE_FIELDS: int
+
+def sparse_max_in_flight_units(max_in_flight_tokens: int, unit_tokens: int) -> int: ...
+def sparse_resolve_max_cache_entries(
+    selection_width: int, max_in_flight_units: int, wide_probe: bool
+) -> int: ...
+
+# How the manager backs the host cache tier's memory; the tier does not read it.
+@dataclass(slots=True)
+class HostMemBackingConfig:
+    numa_node: int | None = None
+    allow_remote_numa_fallback: bool = True
+    def validate(self) -> None: ...
+
 @dataclass(slots=True)
 class KVCacheManagerConfig:
     tokens_per_block: int
@@ -551,6 +683,34 @@ class KVCacheManagerConfig:
     # Regions, each with a life cycle of its own, numbered after every layer life cycle in
     # declaration order. A (layer, role) pair belongs to one layer config or one region.
     regions: list[RegionConfig] = ...
+    host_mem_backing: HostMemBackingConfig = ...
+    # Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's
+    # per-layer-group slot-count proportions at cold page sizes.
+    cold_typical_step: BatchDesc | None = None
+    # Rounds each match candidate down to a multiple of this; must divide
+    # tokens_per_block. 1 keeps token-granular reuse.
+    reuse_match_alignment: int = 1
+    _batch_host_restores: bool = False
+    # Tokens a request with a sparse fetch path may hold between ``history_length`` and
+    # ``capacity``. Those tokens are in flight: a unit they complete has no host copy until
+    # history passes it, so its GPU cache cell is pinned until then, and every layer's
+    # ``sparse_cache`` must hold the units this many tokens span beside a full selection.
+    #
+    # One is a step that writes a single token per request and keeps it. A step that writes
+    # several tokens and keeps a prefix of them needs the widest gap a request reaches
+    # between one history advance and the next.
+    sparse_max_in_flight_tokens: int = 1
+    # Query tokens a request with a sparse fetch path may feed one step. A fetch takes one
+    # selection row per request, this many selections of ``num_selected_blocks`` back to
+    # back, and resolves the row as one list, so every unit the request's queries name is
+    # resident together.
+    #
+    # A cache must hold one query's selection beside the in-flight units, not the whole row:
+    # the queries of a request select overlapping history, and a unit they share takes one
+    # cell. A row whose distinct units outnumber the cells the cache can give them cannot be
+    # resolved, and the step that fetches it is fatal to the process. A cache of this many
+    # selections beside the in-flight units holds every row.
+    sparse_queries_per_request: int = 1
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -659,6 +819,13 @@ class StreamingEventSink:
 class KVCacheEventManager:
     @staticmethod
     def _hash_cache_salt(salt: str) -> int: ...
+    @staticmethod
+    def _hash_block_key(
+        tokens: Sequence[int],
+        parent_hash: int = 0,
+        lora_task_id: int | None = None,
+        cache_salt_id: int | None = None,
+    ) -> int: ...
     def __init__(
         self,
         max_kv_event_entries: int,
@@ -716,31 +883,31 @@ class _Status(enum.Enum):
     ACTIVE = enum.auto()
     SUSPENDED = enum.auto()
     CLOSED = enum.auto()
+    UNMATERIALIZED = enum.auto()
 
 KvCacheStatus: TypeAlias = _Status
 
 IndexSeq = array.array[int] | memoryview[int]
 
 class ReuseGroupStatus:
-    """Group availability at the initial prefix claim, not subsequent request progress."""
+    """Creation-time matches, narrowed to selected state at initial resume."""
 
-    # Lifecycle group from get_layer_group_id(layer_id), not a physical pool index.
     @property
     def group_id(self) -> LayerGroupId: ...
-    # REQUIRED constrains the match; OPTIONAL is selected at resume; PRIVATE is never reused.
     @property
     def policy(self) -> ReusePolicy: ...
-    # Exclusive token endpoint claimed by REQUIRED groups, shared by all groups.
+    # Latest available endpoint at creation; selected endpoint after resume.
     @property
     def endpoint(self) -> int: ...
-    # All needed state is available, not necessarily on GPU or selected for reuse.
-    # False for an empty prefix, PRIVATE groups, or missing/discarded OPTIONAL candidates.
+    # Complete state at endpoint, independent of the REQUIRED prefix endpoint.
     @property
     def complete(self) -> bool: ...
-    # Retained [begin, end) ranges, including block-rounded SWA windows and sinks.
-    # SSM uses (endpoint, endpoint) for its exact state; empty when complete is false.
     @property
     def coverage(self) -> Sequence[tuple[int, int]]: ...
+    # Ascending half-open ranges of selectable token endpoints, independent of page alignment.
+    # The required pages are protected until initial resume.
+    @property
+    def endpoint_ranges(self) -> Sequence[tuple[int, int]]: ...
 
 class _KVCache:
     Status: ClassVar[Type[_Status]]
@@ -755,6 +922,7 @@ class _KVCache:
         expected_prompt_length: int | None = None,
         text_only: bool | None = None,
         enable_request_stats: bool = False,
+        optional_reuse_max_backtrack: int = 0,
     ) -> None: ...
     def set_base_page_index_buf(
         self, beam_idx: BeamIndex, layer_group_id: LayerGroupId, buf: memoryview | None
@@ -778,16 +946,24 @@ class _KVCache:
     @property
     def num_blocks(self) -> int: ...
     @property
+    def page_storage_version(self) -> int:
+        """Changes whenever this cache's page indices, block count, beam width or history block change."""
+    @property
     def batch_row(self) -> BatchRow | None:
         """Row this cache occupies in its :class:`Batch`, or ``None`` when it belongs to none.
 
         Also the answer to who owns its page index buffers: a member's are the batch's
-        rows, so :meth:`set_base_page_index_buf` refuses and ``suspend()`` leaves them
-        bound rather than copying them back out.
+        rows. Both :meth:`set_base_page_index_buf` and :meth:`suspend` reject a
+        seated cache; remove it from the Batch before those operations.
         """
     def commit_pending_stats(self) -> KVCacheStatsDelta: ...
     def discard_pending_stats(self) -> None: ...
     def record_connector_reuse(self, token_begin: int, token_end: int) -> None: ...
+    def drop_cached_token_attribution(self) -> None: ...
+    def drop_partial_block_cached_token_attribution(self) -> None: ...
+    def _get_num_reusable_tokens_before_hybrid_pruning(self) -> int: ...
+    def _get_num_reusable_tokens_before_pruning(self) -> int: ...
+    def _get_num_reusable_tokens_before_alignment(self) -> int: ...
     def close(self) -> None: ...
     @property
     def beam_width(self) -> BeamIndex: ...
@@ -804,13 +980,37 @@ class _KVCache:
     def get_base_page_indices(
         self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
     ) -> IndexSeq: ...
+    def get_page_priorities(
+        self, layer_group_id: LayerGroupId, beam_index: BeamIndex = DEFAULT_BEAM_INDEX
+    ) -> list[Priority]: ...
+    def get_ssm_block_base_index(self, layer_group_id: int, beam_id: int = 0) -> int: ...
     def get_aggregated_page_indices(
         self,
         layer_group_id: LayerGroupId,
         beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
         valid_only: bool = False,
     ) -> Iterator[int]: ...
-    def resize(self, capacity: int | None, history_length: int | None = None) -> bool: ...
+    def resize(
+        self,
+        capacity: int | None = None,
+        history_length: int | None = None,
+        *,
+        complete_optional_recovery: bool = False,
+    ) -> bool:
+        """Resize capacity and/or history, preserving OPTIONAL recovery by default.
+
+        Set ``complete_optional_recovery`` only after submitting all recovery KV
+        accesses on the cache stream through the resulting history length. This
+        reclaims stale recovery pages even at unchanged history length. Returns
+        False on page exhaustion, rolling back capacity, history, and recovery
+        state together. ``commit`` also reports completed recovery.
+
+        A member of a Batch row whose history the device advances may hold a count behind
+        the device's, and a lower capacity is checked against this count only. Keep the
+        capacity at or above the history the row's queued advances can reach; see
+        :meth:`Batch.resize`.
+        """
+        ...
     @property
     def max_input_length(self) -> int | None:
         """Bound on ``capacity - history_length``: how far capacity may outrun the watermark.
@@ -819,17 +1019,11 @@ class _KVCache:
         in-flight blocks describes nothing without a cache to hold them. :meth:`resize`
         rejects a gap wider than this.
 
-        **One token**, and read-only, because it is a consequence of the supported shape
-        rather than of how wide a cache is. A sparse request contributes exactly one query
-        token per step: :meth:`Batch.fetch_sparse_pages` resolves one selection
-        per request, while an attention kernel indexes its selection per query token, and
-        the two agree only at one token each. Prefill and speculative decoding give a
-        request several query tokens per step and are out of scope; this bound is the guard
-        that keeps them out.
-
-        It follows that at most one unit is ever in flight, so essentially all of
-        :attr:`SparseCacheConfig.max_cached_units` is available to the selection rather than
-        being reserved as headroom.
+        :attr:`KVCacheManagerConfig.sparse_max_in_flight_tokens`, and read-only. Every
+        :attr:`SparseCacheConfig.max_cached_units` is checked at configuration to hold a full
+        selection beside the units that many tokens span
+        (:meth:`KVCacheManager.get_sparse_cache_max_in_flight_units`), so a gap within the
+        bound always finds a cell for each unit in flight, however wide a cache is.
         """
 
     @property
@@ -839,13 +1033,22 @@ class _KVCache:
     @property
     def history_length(self) -> int: ...
     @history_length.setter
-    def history_length(self, history_length: int) -> None: ...
+    def history_length(self, history_length: int) -> None:
+        """Set history length; pending OPTIONAL recovery requires an explicit resize call."""
+        ...
     def commit(
         self,
         accepted_input_tokens: Sequence[TokenIdExt],
         beam_search_indices: Sequence[int] | None = None,
         is_end: bool = False,
+        ssm_from_pending: bool = False,
     ) -> None: ...
+    def acquire_ssm_snapshot_slot(self) -> int | None: ...
+    @property
+    def pending_ssm_snapshot_slot(self) -> int | None: ...
+    def release_ssm_snapshot_slot(self) -> None: ...
+    @property
+    def num_committed_blocks(self) -> int: ...
     @property
     def num_committed_tokens(self) -> int: ...
     @property
@@ -855,8 +1058,12 @@ class _KVCache:
     def reuse_status(self) -> Sequence[ReuseGroupStatus]: ...
     @property
     def committed_tokens(self) -> list[TokenIdExt]: ...
+    def _get_committed_prefix_key(self, num_tokens: int, /) -> bytes | None: ...
+    def _get_committed_prefix_keys(self, token_counts: Sequence[int], /) -> list[bytes | None]: ...
     @property
     def reuse_scope(self) -> ReuseScope: ...
+    @property
+    def locality_domain_id(self) -> int | None: ...
     def plan_committed_block_drop(self) -> PlannedDropHandle | None: ...
     def stop_committing(self) -> None: ...
     def suspend(self) -> None:
@@ -871,6 +1078,7 @@ class _KVCache:
         self,
         cuda_stream: CudaStream | None = None,
         optional_reuse_groups: Sequence[LayerGroupId] | None = None,
+        optional_reuse_endpoints: dict[LayerGroupId, int] | None = None,
     ) -> bool:
         """Lock this cache's pages at their required levels.
 
@@ -920,6 +1128,7 @@ class PoolDesc:
     pool_index: PoolIndex
     base_address: MemAddress
     slot_bytes: int
+    mapped_ranges: list[tuple[int, int]]
 
     storage_medium: CacheTier
     """What this pool's pages actually are.
@@ -1076,8 +1285,7 @@ class Batch:
         sizes the write-back's work list: a row advancing ``t`` tokens crosses at most
         ``t / unit_tokens + 1`` units, so the batch crosses at most
         ``max_total_input_tokens / unit_tokens + max_batch_size`` of them. Left unset it
-        assumes a decode step, where each row advances one token and so crosses at most
-        one unit boundary.
+        assumes a decode step, where a row's history crosses only units that were in flight.
 
         ``stream`` is the stream every member runs on. A batch owns it rather than taking
         one per call: a member's own work and the batch's transfers have to be ordered
@@ -1146,8 +1354,11 @@ class Batch:
         Returns the arena lease, which **discards whatever the GPU cache held**: a lease
         comes back with every entry free, so a unit whose only copy was in a cell can no
         longer be addressed. Call :meth:`flush_sparse_units` first for anything worth
-        keeping. A batch is meant to persist across steps -- churning membership per step
-        cold-starts every request's cache.
+        keeping; a member whose history is not the one that wrote back to is refused. A row
+        the device advances keeps no such record and has nothing left to write back, so its
+        member may leave whatever its own history is (:meth:`advance_sparse_history`). A
+        batch is meant to persist across steps -- churning membership per step cold-starts
+        every request's cache.
         """
 
     def remove_row(self, row: BatchRow) -> _KVCache | None:
@@ -1166,7 +1377,8 @@ class Batch:
         also writes each life cycle's index-table row once instead of twice.
 
         Raises when either row is out of range, ``src_row`` holds nothing, or ``dst_row`` is
-        occupied. Waits for the previous staging upload. Device tables keep their addresses
+        occupied. Moving a row whose history the device advances is not supported yet and
+        raises too. Waits for the previous staging upload. Device tables keep their addresses
         and reach the new row on the next ``publish``, so a step may resize, move and publish
         once rather than publishing per operation.
         """
@@ -1253,7 +1465,9 @@ class Batch:
         """Cumulative ``(hits, misses)`` in selection units, since build or the last reset.
 
         A hit is a selected unit the GPU cache already held; a miss is one the fetch had to
-        copy from its host page. Padded selection entries and in-flight units are neither,
+        copy from its host page. Both count selection entries, so a unit several entries
+        name, as the query tokens of one request may, is a hit or a miss for each of them
+        though it is copied once. Padded selection entries and in-flight units are neither,
         so they appear in neither figure -- which is why the pair comes from the resolve
         rather than from a count the caller could keep itself.
 
@@ -1262,17 +1476,35 @@ class Batch:
         pair matters.
         """
 
+    def peek_copied_slices(self) -> int: ...
     def reset_hit_miss_counter(self) -> None:
         """Zero the cumulative pair, enqueued on the Batch's stream."""
 
+    def peek_sparse_cache_peak_use(self, layer_id: LayerId) -> tuple[int, int]:
+        """``(peak, cells)`` for the layer's sparse cache, since build or the last reset.
+
+        ``peak`` is the most cells one request had in use after a fetch: the cells holding
+        units its row named, the cells pinned in flight and the cells its misses took.
+        ``cells`` is what the cache has. A row needing more than ``cells`` cannot be
+        resolved and is fatal to the process, so the gap between the two is the room the
+        fetches so far have left. A cache narrower than
+        :attr:`KVCacheManagerConfig.sparse_queries_per_request` selections is judged by
+        it, since whether a row fits there depends on how far the request's queries
+        overlap.
+
+        Shared by the layers of one layer group, whose caches are one size. ``(0, 0)`` when
+        the layer has no sparse fetch path. Reads the way :meth:`peek_hit_miss_counter`
+        does, so the peak may be a few launches stale.
+        """
+
+    def reset_sparse_cache_peak_use(self) -> None:
+        """Zero every layer group's peak, enqueued on the Batch's stream."""
+
     @property
     def sparse_arena_bytes(self) -> int:
-        """Device bytes every life cycle's sparse arena holds, ``0`` without sparse offload.
+        """Device backing required outside the cache tiers' quota, rounded per sparse arena.
 
-        The arenas sit outside the cache tiers' quota, so a caller budgeting device memory
-        accounts for them separately and otherwise has to predict the layout to do so. This
-        reports what was actually allocated, which makes that prediction checkable rather
-        than something only a profiler disagrees with.
+        Zero without sparse offload. Unchanged during sleep; not a current residency measurement.
         """
 
     @property
@@ -1341,6 +1573,13 @@ class Batch:
         A row whose growth fails still takes its history advance, which needs no slots and
         is what lets the units below it be written back; its result stays ``0``, since the
         row is not at the state that was asked for.
+
+        For a row whose history the device advances (:meth:`history_on_device`), the
+        member's count -- all a lower capacity is checked against -- may be behind the
+        device's. Keep such a row's capacity at or above the history its queued advances can
+        reach: below it, the next resolve finds the row's in-flight span negative and stops
+        the device. Handing back only the capacity a step did not use, once its count is
+        taken up, stays above it.
         """
 
     def flush_sparse_units(self, new_history_lengths: Sequence[int]) -> None:
@@ -1365,33 +1604,95 @@ class Batch:
 
         Reads the index table as of the last :meth:`publish`, which covers the blocks in
         range because they were allocated by an earlier step.
+
+        A row whose history the device advances -- see :meth:`advance_sparse_history` --
+        may only repeat its current history here.
+        """
+
+    def advance_sparse_history(
+        self,
+        advances: DeviceArray,  # int32[rows]
+        batch_rows: DeviceArray | None = None,  # int32[rows]
+    ) -> None:
+        """Advance each row's history by a token count held on the device.
+
+        For a step that writes several tokens per request and keeps a prefix of them, where
+        the step itself produces the count kept. The host then knows neither the new history
+        nor the units it passes when the step ends, and waiting to read them would hold the
+        next step back. This is :meth:`flush_sparse_units` and the history advance in one,
+        both taken from the device, enqueued on the batch's stream behind the step.
+
+        ``advances`` is in row order: the tokens each row keeps, zero for a row that keeps
+        none or holds no member. Order the batch's stream after whatever produces it. An
+        advance that is negative or passes the row's published capacity stops the device.
+
+        With ``batch_rows``, advances are in forward order. The device int32 map names every
+        published member exactly once, excluding padding. Both arrays have the same length.
+        A row the map names twice, or one the last :meth:`publish` left free, stops the
+        device.
+
+        From this call on the device holds the row's history and the member's own count
+        follows it:
+
+        - :meth:`publish` leaves the row's history alone. Every member must have been
+          published before the call, which raises for one that has not, and for a member
+          the last :meth:`publish` carried that has left since: the device takes its row
+          for a member until the next :meth:`publish`.
+        - The member's ``resize`` may raise its history with no :meth:`flush_sparse_units`
+          for it. That is how the host takes the count up once it has read it. Nothing
+          compares it with the device's, so give both the same number.
+        - :meth:`remove_kv_cache` does not hold the member's history to a write-back
+          record, which the row no longer keeps: what the device advanced past is already in
+          its host pages, whether or not the host has taken the count up. A row is seeded
+          from its member's own history, so a member takes the count up before it is seated
+          again.
+        - :meth:`move` refuses the row.
+
+        Raises when the manager has no sparse cache, and when a life cycle with a fetch path
+        sets ``include_partial_units``, even for a one-token advance: only
+        :meth:`flush_sparse_units` writes back a growing unit, so such a cache advances with
+        :meth:`flush_sparse_units` and :meth:`_KVCache.resize`.
+
+        A write-back that fails to launch after the advance is queued poisons the manager: the
+        device has taken the count by then, so the rows' histories pass units no copy reaches,
+        and neither a removal nor a repeated advance could tell that from a completed one.
+        """
+
+    def history_on_device(self, row: BatchRow) -> bool:
+        """Whether the device has advanced this row's history since its member was seated.
+
+        The member's own count may then be behind the history the device holds.
         """
 
     def prepare_sparse_write_indices(
         self,
         buffers: Sequence[BufferId],
-        out: DeviceArray,  # int32[batch, len(buffers)]
+        out: DeviceArray,  # int32[batch, len(buffers), max in-flight units]
         stream: CudaStream | None = None,
     ) -> None:
-        """Give each request's in-flight unit a cell, and report where to write it.
+        """Give every in-flight unit of each request a cell, and report where to write it.
 
-        The unit between the two watermarks is the one the model is about to produce. It
-        has no host copy yet -- a unit reaches its page only when :meth:`_KVCache.resize`
-        carries the watermark past it -- so nothing is fetched here. The call assigns a
-        cell and leaves its bytes to the model; reading one before the model writes it
-        yields whatever the cell last held.
+        The units between the two watermarks are the ones the model is producing. They
+        have no complete host copy yet -- a unit reaches its page only when
+        :meth:`_KVCache.resize` carries the watermark past it -- so by default the call
+        assigns cells and leaves their bytes to the model; reading one before the model
+        writes it yields whatever the cell last held. With
+        ``SparseCacheConfig.include_partial_units=True``, a newly reserved partial block
+        restores its host prefix before the write index is returned. A block already
+        resident keeps its live writes.
 
         Separate from :meth:`fetch_sparse_pages` because the orders differ. A fetch needs
         the selection, which the indexer produces from the previous layer's output; a write
         needs only the watermarks. So this can run first, which is the order the model
         requires, and it needs no top-k.
 
-        Idempotent while the watermarks and the reservation hold. The resolve probes
-        residency before taking a victim, so a later call -- including the one inside
-        :meth:`fetch_sparse_pages` -- finds the entry and reuses it rather than assigning a
-        second. The entry is pinned for as long as its unit is in flight, so no fetch can
-        evict it, and a fetch never copies over it: a unit at or above the watermark has no
-        written-back host page, so there is nothing it could be refilled from.
+        Idempotent while the reservation holds. The resolve probes residency before taking
+        a victim, so a later call -- including the one inside :meth:`fetch_sparse_pages` --
+        finds a unit's entry and reuses it rather than assigning a second. An entry is
+        pinned from the call that assigns it until history passes its unit, whether or not
+        capacity still covers the unit in between. So no fetch can evict it, a unit that
+        capacity drops and later covers again is reported at the same cell, and later
+        fetches see it as a hit and never copy over the model's writes.
 
         The Batch's published rows own the arena leases; each seated cache uses its row's
         lease until it leaves the Batch.
@@ -1399,19 +1700,22 @@ class Batch:
         Args:
             buffers: exactly one layer's sparse buffers, in the cache's order -- the same
                 rule and the same order as :meth:`fetch_sparse_pages`.
-            out: int32 ``[batch.max_batch_size, len(buffers)]``. ``out[b][s]`` is the index
-                of the in-flight unit's cell, and ``BAD_PAGE_INDEX`` where the row holds no
-                reservation or has nothing in flight. ``s`` is the buffer's output slice
-                from :meth:`sparse_out_slots`, the same assignment a fetch uses: buffers
-                that share a slice are written once, and unused slices are left untouched.
-                One entry per request, not per query token: :meth:`_KVCache.resize`
-                bounds ``capacity - history_length`` to a single token, so at most one unit
-                is ever in flight.
+            out: int32 ``[batch.max_batch_size, len(buffers), units]``, where ``units`` is
+                :meth:`KVCacheManager.get_sparse_cache_max_in_flight_units` for the layer.
+                ``out[b][s][i]`` is the index of the cell of unit ``history_units + i``, and
+                ``BAD_PAGE_INDEX`` where the row holds no reservation or that unit is not
+                below ``capacity_units``. ``s`` is the buffer's output slice from
+                :meth:`sparse_out_slots`, the same assignment a fetch uses: buffers that
+                share a slice are written once, and unused slices are left untouched.
+                A row per request, not per query token: the entries follow the request's
+                watermarks, which :meth:`_KVCache.resize` keeps within
+                :attr:`_KVCache.max_input_length` tokens of each other.
 
                 ``BAD_PAGE_INDEX`` is an ordinary outcome, not an error. A unit is in flight
-                only once it is whole: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
+                only once it is whole by default: with ``SparseCacheConfig.unit_tokens`` of 4, that is one
                 step in four, which is also the only step on which a ratio-4 compressor has
-                produced anything to write. With one token per unit it is every step.
+                produced anything to write. With one token per unit or with
+                ``include_partial_units=True`` it is every step.
             stream: the CUDA stream to enqueue on.
 
         Indices are in the same expanded index space :meth:`fetch_sparse_pages` produces
@@ -1441,8 +1745,8 @@ class Batch:
     def fetch_sparse_pages(
         self,
         buffers: Sequence[BufferId],
-        selected: DeviceArray,  # int32[batch, topk]
-        out: DeviceArray,  # int32[batch, len(buffers), topk]
+        selected: DeviceArray,  # int32[batch, queries * topk]
+        out: DeviceArray,  # int32[batch, len(buffers), queries * topk]
         stream: CudaStream | None = None,
     ) -> None:
         """Resolve a batch's selections against each buffer's per-request history cache.
@@ -1459,6 +1763,10 @@ class Batch:
         early can do so on its own -- and then order it against the batch's stream
         yourself: the resolve's scratch and counters are batch state the step clears on
         that stream.
+
+        Each captured resolve clears its fetch count on replay, including after an eager
+        resolve of the same selection. Order both operations on the batch stream or with
+        stream events.
 
         ``buffers`` must be exactly one layer's sparse buffers, in the order
         :meth:`get_mem_pool_base_address` numbers them. One layer, not one layer group:
@@ -1479,10 +1787,13 @@ class Batch:
         second resolve read the first's admissions as hits, issue no copies, and leave
         the second layer's cells unfilled; it raises rather than doing that.
 
-        ``selected`` holds selection-unit ordinals, ``topk`` uniform across requests and ``-1``
-        past a request's valid count. The page table and the per-request count of
-        eligible blocks come from ``batch``, whose row order ``selected`` and ``out``
-        both inherit.
+        ``selected`` holds selection-unit ordinals, ``-1`` where a position carries none. A
+        row is ``topk`` positions for each of the
+        :attr:`KVCacheManagerConfig.sparse_queries_per_request` query tokens a request may
+        feed the step, laid back to back, so its width is the same for every request. A
+        unit several positions of a row name is made resident once, and each of them reads
+        the same index. The page table and the per-request count of eligible blocks come
+        from ``batch``, whose row order ``selected`` and ``out`` both inherit.
 
         Eligible means below the history watermark: a block at or above it holds input
         tokens whose host page has not been written back yet, so selecting it would read
@@ -1494,8 +1805,11 @@ class Batch:
         Each selected unit is looked up in the owning request's cache for that layer.
         A hit is reused in place; a miss is copied from the locked host page into a slot
         taken from the free list, evicting least-recently-used when it is empty.
-        The Batch row's lease guarantees room for a full selection and the in-flight
-        unit. Eviction is local to this selection's resident set; it cannot evict another
+        The Batch row's lease guarantees room for one query's selection beside the
+        in-flight units. A row carrying several queries' selections fits when its distinct
+        units fit that room; a fetch of one that does not stops the device, and the process
+        cannot continue. :meth:`peek_sparse_cache_peak_use` reports how close the fetches
+        so far have come. Eviction is local to this selection's resident set; it cannot evict another
         selection's entries. Layers sharing a ``selection_id`` use the split resolve/fetch
         calls described above and keep their cells in matching slots.
 
@@ -1504,8 +1818,8 @@ class Batch:
         block below the watermark is already written back and immutable. A cell holding an
         in-flight block is the one exception, and is never an eviction candidate.
 
-        The in-flight unit is reserved internally but is not appended to ``out``. Use
-        :meth:`prepare_sparse_write_indices` before the model's KV writes to obtain its
+        The in-flight units are reserved internally but are not appended to ``out``. Use
+        :meth:`prepare_sparse_write_indices` before the model's KV writes to obtain their
         per-buffer physical write indices independently of the selection.
 
         ``out`` is **compact**: entry ``[b][s][k]`` is the cache index holding
@@ -1544,9 +1858,11 @@ class Batch:
         therefore not expressible against this cache.
 
         **Decode only.** ``selected`` carries one row per batch row, so a request
-        contributes a single selection per call. Sparse attention kernels index their
-        selection by *query token*, which coincides with the request only while a request
-        contributes one token -- that is, during generation.
+        contributes one row per call. The query tokens it feeds a decode step -- the
+        sampled token and any draft tokens -- pack their selections into that row,
+        ``topk`` positions each, rather than taking rows of their own. Sparse attention
+        kernels index their selection by *query token*, and read query ``q`` of a request
+        at positions ``[q * topk, (q + 1) * topk)`` of its row in ``selected`` and ``out``.
 
         The restriction is not just the row count. The resolve makes the selected units
         resident in the request's cache, which holds ``max_cached_units``; residency is a
@@ -1563,7 +1879,7 @@ class Batch:
     def resolve_sparse_selection(
         self,
         buffers: Sequence[BufferId],
-        selected: DeviceArray,  # int32[batch, topk]
+        selected: DeviceArray,  # int32[batch, queries * topk]
         stream: CudaStream | None = None,
     ) -> None:
         """Resolve one selection, admitting what it names and listing what to copy.
@@ -1588,8 +1904,8 @@ class Batch:
     def fetch_resolved_pages(
         self,
         buffers: Sequence[BufferId],
-        selected: DeviceArray,  # int32[batch, topk]
-        out: DeviceArray,  # int32[batch, len(buffers), topk]
+        selected: DeviceArray,  # int32[batch, queries * topk]
+        out: DeviceArray,  # int32[batch, len(buffers), queries * topk]
         stream: CudaStream | None = None,
     ) -> None:
         """Copy one layer's share of a resolved selection, and write its indices.
@@ -1629,10 +1945,10 @@ class Batch:
         """
 
     def flushed_history(self, row: BatchRow) -> int:
-        """The history a row has been written back to.
+        """The history a row has been written back to by :meth:`flush_sparse_units`.
 
         A row that has never needed a flush reads its own history, so a caller may always
-        compare against it.
+        compare against it. It says nothing of a row the device advances.
         """
 
     def publish(self) -> None:
@@ -1717,13 +2033,18 @@ class Batch:
         works in units and divides by ``unit_tokens`` instead. Publishing the source rather
         than the three derived counts keeps one truth.
 
-        A free row reads zero -- a request with nothing eligible.
+        A free row reads zero -- a request with nothing eligible. A row's entry is its
+        member's own count as of the last publish, until :meth:`advance_sparse_history`
+        advances it: from then on the entry is the device's, moved by each advance and left
+        alone by a publish.
         """
 
     def capacities(self) -> DeviceArray:
         """``int32[max_batch]`` per-row capacity, in tokens. See :meth:`history_lengths`."""
 
 class KVCacheManager:
+    @property
+    def enable_swa_scratch_reuse(self) -> bool: ...
     def __init__(
         self,
         config: KVCacheManagerConfig,
@@ -1732,7 +2053,68 @@ class KVCacheManager:
     ) -> None: ...
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
-    def clear_reusable_blocks(self) -> None: ...
+    def clear_reusable_blocks(self) -> None:
+        """Invalidate every reusable block; open KV caches keep their active pages and stop committing.
+
+        Does not free pool backing.
+        """
+        ...
+    def resize_many(
+        self,
+        caches: Sequence[_KVCache],
+        capacities: Sequence[int | None],
+        history_lengths: Sequence[int | None],
+    ) -> list[bool]: ...
+    def get_ssm_block_base_indices(
+        self,
+        caches: Sequence[_KVCache],
+        layer_group_id: int,
+        out: Any,
+    ) -> None: ...
+    def release_gpu_memory(self, discard: bool = False) -> None:
+        """Release native backing after owner-thread and GPU work is quiescent.
+
+        Args:
+            discard: Drop KV contents and HOST backing as well as GPU backing.
+                Only stats-excluded, uncommitted internal caches may survive.
+                Otherwise preserve held pages through configured cold tiers;
+                reusable pages are best effort.
+
+        Repeating the same released mode is a no-op. Changing that mode raises
+        RuntimeError. Capacity or allocation failure may require recovery; check
+        is_memory_ready before reusing resources. A recovered release need not
+        preserve the prior reuse epoch. No remote registration fencing is provided.
+        """
+        ...
+    def validate_memory_release(
+        self, discard: bool = False, retiring: Sequence[_KVCache] = ()
+    ) -> None:
+        """Check ownership and held-page capacity without suspending caches.
+
+        Only pages exclusively owned by the specified retiring internal caches are discounted.
+        This does not reserve capacity or guarantee later allocations succeed.
+        Requires quiescent owners. Raises OutOfPagesError for insufficient cold
+        capacity and RuntimeError for invalid ownership or a pending transition.
+        """
+        ...
+    def is_memory_ready(self) -> bool:
+        """Whether native backing and bindings are active, not serving readiness."""
+        ...
+    def get_reuse_state_version(self) -> int:
+        """Reuse epoch; advances on reset and before preserve-mode sleep eviction."""
+        ...
+    def materialize_gpu_memory(self, zero: bool = False) -> None:
+        """Rebuild backing and graph-visible bindings while admission stays closed.
+
+        Args:
+            zero: Initialize fresh GPU backing before restoring preserved pages.
+
+        Active memory is a no-op. A retry must keep the same zero mode. Slot
+        indices may change even though reserved virtual addresses remain stable.
+        Allocation failures propagate; this call establishes no distributed
+        serving or external-registration validity.
+        """
+        ...
     def get_mem_pool_base_address(
         self, layer_id: LayerId, data_role: DataRole, index_mode: PageIndexMode | None = None
     ) -> MemAddress: ...
@@ -1740,8 +2122,20 @@ class KVCacheManager:
         """Cells a request's cache holds per buffer of this layer, in selection units.
 
         Counts both populations -- the history it caches and everything in flight -- so the
-        lease follows from this alone. Only one unit is ever in flight, so the surplus above
-        the selection width is retention rather than headroom. Zero when the layer has no
+        lease follows from this alone. What it holds above the selection width and
+        :meth:`get_sparse_cache_max_in_flight_units` is retention. Zero when the layer has
+        no sparse fetch path.
+        """
+
+    def get_sparse_cache_max_in_flight_units(self, layer_id: LayerId) -> int:
+        """Units of this layer a request can have in flight.
+
+        What :attr:`KVCacheManagerConfig.sparse_max_in_flight_tokens` can span: both
+        watermarks round down to units, so it is that many tokens divided by the layer's
+        ``unit_tokens``, rounded up. A layer with ``include_partial_units`` rounds capacity
+        up instead and is accepted only with one token in flight, which spans one unit.
+        It is the last extent of
+        :meth:`Batch.prepare_sparse_write_indices`' output. Zero when the layer has no
         sparse fetch path.
         """
 
@@ -1819,6 +2213,8 @@ class KVCacheManager:
         text_only: bool | None = None,
         enable_request_stats: bool = False,
         kv_cache_retention_config: KvCacheRetentionConfig | None = None,
+        locality_domain_id: int | None = None,
+        optional_reuse_max_backtrack: int = 0,
     ) -> _KVCache:
         """Create a suspended cache with a prefill-to-generation boundary.
 
@@ -1828,6 +2224,10 @@ class KVCacheManager:
         It defaults to the non-empty input length; without either value, the beam
         sharing boundary is zero and the statistics boundary is unset. When set,
         it also marks generation-phase allocation stats.
+
+        ``optional_reuse_max_backtrack`` bounds selectable OPTIONAL endpoints to
+        [max(1, P - max_backtrack), P], where P is the REQUIRED match. Only their
+        lookback pages are held until initial resume. Defaults to zero (P only).
         """
         ...
     def refresh_retention(self) -> None: ...
@@ -1840,14 +2240,50 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
     ) -> int: ...
+    def probe_reuse_domains(
+        self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt]
+    ) -> list[int]:
+        """GPU-resident pages of the reuse match for input_tokens, counted per locality domain."""
     def probe_first_new_block_key(
         self,
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
     ) -> bytes | None: ...
-    def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
+    def resize(
+        self,
+        cache_level: CacheLevel,
+        quota: int,
+        best_efforts: bool = False,
+        min_batch_constraints: Sequence[BatchDesc] = ...,
+    ) -> bool:
+        """Resize ``cache_level`` toward ``quota`` bytes.
+
+        When ``best_efforts`` is False, all KvCaches must be SUSPENDED and ``quota`` is quantized
+        (rounded up for one locality domain, down per domain when localized). When ``best_efforts``
+        is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, and ``quota`` is
+        rounded down to the allocation granularity (keeping the target at or below the request and
+        giving repeated unaligned calls the same target, without making the shrink reach that target
+        or making a repeat a no-op). Per locality domain, each call splits that domain's equal share
+        of the request by the domain's current pool-group ratio, with floors (min-slot constraints
+        and any optional hot-level ``min_batch_constraints``, computed like
+        ``KVCacheManagerConfig.constraints`` divided by ``max_util_for_resume``) taken off the top.
+        Tail DROPPABLE pages are discarded by slot position regardless of retention priority without
+        offloading (erasing any retained disk copies). A group that cannot shrink to its share (a
+        HELD/LOCKED tail slot, a live host registration, or a committed chain spanning another
+        level, pool group, or domain or having descendants below the cut) keeps the excess for that
+        call without another group or domain taking it over; a repeated call re-splits by the new
+        ratio and cuts again down to floors. Host-backed pools shrink only at existing CUDA
+        registration chunk boundaries. Expanding zeroes newly exposed
+        GPU slots; partial restores scale saved pre-shrink targets proportionally, falling back to
+        pool-group order on OOM or pinned-tail overshoot. Must not run while pool memory is exported
+        or registered for transfers; lockstep TP ranks must reconcile rank-local outcomes. Returns
+        True if the level reached ``quota`` or made progress toward it.
+        """
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
+    def set_gil_fast_path(self, enabled: bool) -> None: ...
+    @property
+    def gil_fast_path(self) -> bool: ...
     def get_life_cycle_pool_group_indices(
         self, cache_level: CacheLevel = ...
     ) -> list[PoolGroupIndex]: ...
@@ -1881,7 +2317,16 @@ class KVCacheManager:
     @property
     def cache_tier_list(self) -> Sequence[CacheTier]: ...
     @property
+    def any_remote_level_failed(self) -> bool:
+        """Whether any remote level failed on this rank (a transfer, or its donor went away). Lock-free."""
+        ...
+    @property
     def tokens_per_block(self) -> int: ...
+    @property
+    def num_locality_domains(self) -> int: ...
+    def get_mapped_buffer_views(
+        self, layer_id: LayerId, role: DataRole
+    ) -> list[tuple[MemAddress, int]]: ...
     @property
     def event_manager(self) -> Any | None: ...
     @property
@@ -1933,6 +2378,89 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
+    def host_drop_ring(self, ring_bytes: int) -> tuple[int, int, int, bool]:
+        """Set up the pinned ring the last host-memory level copies its drops into.
+
+        Returns `(address, slot_bytes, num_slots, kernel_copy)`. The ring holds as many slots as
+        fit in `ring_bytes`, but never fewer than 16: `host_drop_ring(0)`, or any size under 16
+        slots, still allocates 16, so the ring can exceed `ring_bytes`. From then on each dropped
+        committed page is copied into a free slot on a dedicated stream, and the consumer gets it
+        from `drain_host_drops()`. A page that finds no free slot is dropped without a hand-off
+        and counted in `ring_full`.
+
+        Copies use the batched page-copy kernel where the device offers it, and a host-callback
+        copy otherwise; `kernel_copy` says which one runs. A repeated call must pass the same
+        `ring_bytes` and returns the same ring. Must not be called from inside a manager
+        callback.
+
+        At `shutdown()` the ring closes: `drain_host_drops()` returns nothing more, records not
+        yet drained move from `handed` to `ring_full`, and shutdown waits up to 5 s for every
+        drained slot to be released. If some are still held, the ring is leaked rather than
+        freed under a reader. Releasing a drained slot after that is a no-op, so a consumer
+        should release what it holds and stop draining before shutting the manager down.
+        """
+        ...
+    def drain_host_drops(self, max_records: int = 4096) -> list[tuple[bytes, int, int, int, int]]:
+        """Ring records whose copies completed, oldest first: `(key, life_cycle, num_tokens, slot, bytes)`.
+
+        Slot `slot` of the ring holds the page's `bytes` bytes until it is released.
+        `max_records` is a soft cap: a batch is never split, so one call may return more. Runs on
+        any thread, without the manager's lock, and never waits for it. Empty once the ring is
+        closed or the manager is poisoned.
+        """
+        ...
+    def release_host_drop_slots(self, slots: Sequence[int]) -> None:
+        """Return drained ring slots once their contents are consumed.
+
+        Each slot must have come from `drain_host_drops()` and is released once; otherwise the
+        call raises and releases none of `slots`. Once the ring is closed, drained slots are
+        released and anything else is ignored. Runs without the manager's lock.
+        """
+        ...
+    def host_drop_stats(self) -> dict[str, int]:
+        """Cumulative hand-off counters, in pages. Lock-free.
+
+        Keys: `handed`, `ring_full` and `errors`.
+        """
+        ...
+    def cold_page_bytes(self, layer_group_id: int) -> int:
+        """Bytes of one page of the layer group as the cold-page codec encodes it; 0 if unknown."""
+        ...
+    def cold_page_index_location(self, layer_group_id: int) -> int:
+        """Where the codec reads page-index pairs: 0 host memory, 1 device memory, -1 unknown."""
+        ...
+    def encode_cold_pages(
+        self,
+        layer_group_id: int,
+        dst_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Encode hot pages with the cold-page codec into caller-owned memory.
+
+        ``page_indices`` addresses ``num_pages`` int32 ``(dst, src)`` pairs in the memory
+        ``cold_page_index_location`` names: ``src`` is a hot page slot, ``dst`` a slot at
+        ``dst_base``, ``cold_page_bytes`` wide. Lock-free (takes no API lock and touches no cache
+        level). Caller contract: serialize calls (codec is not reentrant), use only while the
+        manager has no cold tier of its own and never after ``shutdown()``, keep device index
+        arrays alive until ``cuda_stream`` completes, and pass only in-range indices (out-of-range
+        indices are undefined behavior).
+        """
+        ...
+    def decode_cold_pages(
+        self,
+        layer_group_id: int,
+        src_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Decode pages at ``src_base`` (``src`` slots) into hot page slots (``dst``).
+
+        Shares the same lock-free caller contract as ``encode_cold_pages``.
+        """
+        ...
     def clamp_max_seq_len_for_mem(self, batch_size: int, token_num_upper_bound: int) -> int: ...
     def adjust(self) -> None: ...
     @property

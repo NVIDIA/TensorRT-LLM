@@ -61,6 +61,7 @@ class CnnDailymail(Evaluator):
 
     def compute_score(self, outputs: List[RequestOutput],
                       references: List[str]) -> float:
+        rouge1 = None
         for beam_idx in range(len(outputs[0].outputs)):
             metrics = self.rouge.compute(
                 predictions=[output.outputs[0].text for output in outputs],
@@ -70,6 +71,8 @@ class CnnDailymail(Evaluator):
                 logger.info(f"\t{key}: {metrics[key]*100:.3f}")
             if beam_idx == 0:
                 rouge1 = metrics["rouge1"] * 100
+        if rouge1 is None:
+            raise ValueError("ROUGE scoring requires at least one output beam")
         return rouge1
 
     @click.command("cnn_dailymail")
@@ -119,7 +122,7 @@ class CnnDailymail(Evaluator):
                 random_seed: int, rouge_path: Optional[str],
                 apply_chat_template: bool, system_prompt: Optional[str],
                 max_input_length: int, max_output_length: int,
-                output_dir: Optional[str]) -> None:
+                output_dir: Optional[str]) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
         sampling_params = SamplingParams(
             max_tokens=max_output_length,
@@ -131,5 +134,6 @@ class CnnDailymail(Evaluator):
                                  apply_chat_template=apply_chat_template,
                                  system_prompt=system_prompt,
                                  output_dir=output_dir)
-        evaluator.evaluate(llm, sampling_params)
+        score = evaluator.evaluate(llm, sampling_params)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples

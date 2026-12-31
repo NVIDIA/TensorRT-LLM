@@ -21,6 +21,7 @@ import pytest
 import pytest_asyncio
 import soundfile
 import torch
+from aiohttp import TCPConnector
 from PIL import Image
 
 import tensorrt_llm.inputs.media_io as media_io_module
@@ -62,9 +63,7 @@ class TestAsyncLoadImage:
     @pytest.mark.asyncio
     async def test_load_image_from_raw_bytes_pil(self):
         encoded = _make_image_data_url().partition(",")[2]
-        image = await media_io_module.ImageMediaIO(format="pil").async_load_bytes(
-            base64.b64decode(encoded)
-        )
+        image = await media_io_module.ImageMediaIO().async_load_bytes(base64.b64decode(encoded))
         assert isinstance(image, Image.Image)
         assert image.mode == "RGB"
 
@@ -74,6 +73,15 @@ class TestAsyncLoadImage:
         image = await async_load_image(url, format="pil")
         assert isinstance(image, Image.Image)
         assert image.mode == "RGB"
+
+    @pytest.mark.asyncio
+    async def test_load_image_from_octet_stream_data_url(self) -> None:
+        image_url = _make_image_data_url()
+        generic_url = image_url.replace("image/jpeg", "application/octet-stream")
+        expected = utils_module.load_image(image_url)
+
+        np.testing.assert_array_equal(utils_module.load_image(generic_url), expected)
+        np.testing.assert_array_equal(await async_load_image(generic_url), expected)
 
     @pytest.mark.asyncio
     async def test_load_image_from_data_url_pt(self):
@@ -113,18 +121,135 @@ class TestAsyncLoadImage:
 
 
 # ──────────────────────────────────────────────────────────────
+# load_image / async_load_image: local files
+# ──────────────────────────────────────────────────────────────
+
+
+class TestLoadImageLocalFile:
+    """`load_image` and `async_load_image` resolve local files the same way."""
+
+    @staticmethod
+    def _write_image(directory, name):
+        path = directory / name
+        Image.new("RGB", (6, 4), color=(10, 20, 30)).save(path)
+        return path
+
+    @staticmethod
+    def _reference(path):
+        return np.asarray(Image.open(path).convert("RGB"))
+
+    def test_offline_image_default_and_explicit_tensor(self, tmp_path):
+        path = self._write_image(tmp_path, "offline.png")
+        kwargs = dict(
+            tokenizer=None,
+            model_dir="",
+            model_type="llava_llama",
+            modality="image",
+            prompts=["Describe the image."],
+            media=[str(path)],
+        )
+        default = utils_module.default_multimodal_input_loader(**kwargs)
+        explicit = utils_module.default_multimodal_input_loader(**kwargs, image_data_format="pt")
+        image = default[0]["multi_modal_data"]["image"][0]
+        assert isinstance(image, Image.Image) and image.mode == "RGB"
+        assert isinstance(explicit[0]["multi_modal_data"]["image"][0], torch.Tensor)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "plain.png",
+            "with space.png",
+            "hash#mark.png",
+            "question?mark.png",
+            "semi;colon.png",
+            "100%.png",
+        ],
+    )
+    @pytest.mark.parametrize("as_uri", [False, True], ids=["bare_path", "file_uri"])
+    @pytest.mark.asyncio
+    async def test_sync_and_async_load_the_same_file(self, tmp_path, name, as_uri):
+        path = self._write_image(tmp_path, name)
+        source = path.as_uri() if as_uri else str(path)
+
+        expected = self._reference(path)
+        sync_image = utils_module.load_image(source)
+        async_image = await async_load_image(source)
+
+        assert isinstance(sync_image, Image.Image) and sync_image.mode == "RGB"
+        assert isinstance(async_image, Image.Image) and async_image.mode == "RGB"
+        assert np.array_equal(np.asarray(sync_image), expected)
+        assert np.array_equal(np.asarray(async_image), expected)
+
+
+# ──────────────────────────────────────────────────────────────
 # async_load_audio
 # ──────────────────────────────────────────────────────────────
 
 
+def test_offline_image_audio_fetches_audio_once(monkeypatch):
+    source = BytesIO()
+    samples = np.zeros(16, dtype=np.float32)
+    soundfile.write(source, samples, 16000, format="WAV")
+    fetch = Mock(return_value=Mock(content=source.getvalue()))
+    monkeypatch.setattr(media_io_module, "_safe_request_get", fetch)
+    monkeypatch.setattr(
+        utils_module.MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_content_format",
+        lambda model_type: utils_module.ContentFormat.PASSTHROUGH,
+    )
+    url = "https://example.test/clip"
+    (request,) = utils_module.default_multimodal_input_loader(
+        tokenizer=None,
+        model_dir="",
+        model_type="NemotronH_Nano_Omni_Reasoning_V3",
+        prompts=["Listen"],
+        modality="image_audio",
+        media=[url],
+    )
+    fetch.assert_called_once_with(url)
+    (audio,) = request["multi_modal_data"]["audio"]
+    assert audio[1] == 16000
+    np.testing.assert_array_equal(audio[0], samples, strict=True)
+
+
 class TestAsyncLoadAudio:
     @pytest.mark.asyncio
-    async def test_load_audio_from_file(self):
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            wav_path = _make_audio_file(f.name)
-        audio_array, sample_rate = await async_load_audio(wav_path)
-        assert isinstance(audio_array, np.ndarray)
-        assert sample_rate == 16000  # matches the sr=16000 used in _make_audio_file
+    async def test_load_audio_from_file(self, tmp_path):
+        from tensorrt_llm.evaluate.audio_asr import _get_audio_data
+
+        path = tmp_path / "input.wav"
+        _make_audio_file(str(path))
+        data = path.read_bytes()
+        expected, rate = soundfile.read(str(path))
+        for samples, sample_rate in (
+            utils_module.load_audio(str(path)),
+            await async_load_audio(str(path)),
+            await async_load_audio(base64.b64encode(data).decode(), is_base64=True),
+            _get_audio_data({"bytes": data}, str(tmp_path)),
+        ):
+            assert sample_rate == rate == 16000
+            np.testing.assert_array_equal(samples, expected.astype(np.float32), strict=True)
+
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_load_audio_from_http(self, tmp_path, use_async):
+        path = tmp_path / "input.wav"
+        _make_audio_file(str(path))
+        expected, rate = utils_module.load_audio(str(path))
+        data = path.read_bytes()
+        url = "https://example.test/input.wav"
+
+        if use_async:
+            with patch.object(utils_module, "_safe_aiohttp_get", return_value=data):
+                samples, sample_rate = await async_load_audio(url)
+        else:
+            response = Mock(content=data)
+            with patch.object(media_io_module, "_safe_request_get", return_value=response):
+                samples, sample_rate = utils_module.load_audio(url)
+
+        assert sample_rate == rate == 16000
+        assert samples.dtype == np.float32
+        np.testing.assert_array_equal(samples, expected, strict=True)
 
     @pytest.mark.asyncio
     async def test_cpu_work_runs_in_executor(self):
@@ -169,6 +294,7 @@ class TestSessionReuse:
         assert first_session is second_session, (
             "Expected the same ClientSession object to be returned"
         )
+        assert isinstance(first_session.connector, TCPConnector)
         assert isinstance(first_session.connector._resolver, media_io_module._ValidatingResolver)
 
     @pytest.mark.asyncio

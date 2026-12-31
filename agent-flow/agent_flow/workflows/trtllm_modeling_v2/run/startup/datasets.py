@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The benchmark datasets, staged in the background from preflight on, never a blocker.
 
-Every accuracy gate runs offline (``HF_DATASETS_OFFLINE=1``), so the dataset must be on
-disk where the evaluator looks, before the first benchmark: ``trtllm-eval`` takes it as
-``--dataset_path``, and the tree's own accuracy tests (the disaggregated-serving one among
-them) read it under ``$LLM_MODELS_ROOT/datasets/...`` (``accuracy_core.py``). A run that
+Every benchmark runs offline (``HF_DATASETS_OFFLINE=1``), so the dataset must be on
+disk where the evaluator looks, before the first benchmark: the tree's own accuracy tests
+(the target's e2e test and the disaggregated-serving one) read it under
+``$LLM_MODELS_ROOT/datasets/...`` (``accuracy_core.py``). A run that
 found it missing there lost its benchmarks to it.
 
 :func:`start` runs beside the run's first turns: per benchmark, the spec's
@@ -19,21 +19,25 @@ holds it beside the models (:func:`models_root`) is what the tree's own tests re
 
 from __future__ import annotations
 
-import json
+import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from ...infra.files import write_text_atomic
+from ...checks import check_config, e2e
+from ...checks.harness.workload_io import KNOWN_DATASETS
+from ...infra.files import read_json, write_json_atomic
+from ...spec.verification import RUN_DISAGG
 
 DIRNAME = "datasets"
 STATUS_FILENAME = "status.json"
 #: Benchmark -> the dataset repository and where the tree's tests read it under the models root.
-KNOWN: dict[str, str] = {"gsm8k": "openai/gsm8k"}
+KNOWN = {name: info["source"] for name, info in KNOWN_DATASETS.items()}
 #: How long a gate waits for a dataset still being staged.
 WAIT_S = 30 * 60.0
 STAGING, READY, FAILED = "staging", "ready", "failed"
@@ -50,18 +54,14 @@ except Exception:
 
 
 def status(workspace: Path) -> dict[str, dict[str, Any]]:
-    try:
-        data = json.loads((Path(workspace) / DIRNAME / STATUS_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return read_json(workspace / DIRNAME / STATUS_FILENAME) or {}
 
 
 def _set(workspace: Path, benchmark: str, **entry: Any) -> None:
     data = status(workspace)
     data[benchmark] = {**entry, "at": time.time()}
     (Path(workspace) / DIRNAME).mkdir(parents=True, exist_ok=True)
-    write_text_atomic(Path(workspace) / DIRNAME / STATUS_FILENAME, json.dumps(data, indent=1))
+    write_json_atomic(workspace / DIRNAME / STATUS_FILENAME, data)
 
 
 def _holds_files(path: Path) -> bool:
@@ -74,10 +74,18 @@ def _holds_files(path: Path) -> bool:
 
 
 def benchmarks(task_data: Mapping[str, Any]) -> list[str]:
-    """The known benchmarks the run's units score."""
-    value = (task_data.get("accuracy") or {}).get("benchmark") or "gsm8k"
-    names = value.values() if isinstance(value, Mapping) else [value]
-    return sorted({str(n).lower() for n in names if str(n).lower() in KNOWN})
+    """Stage only corpora actually read through the models root or a deployment."""
+    from ..validation import contract as contract_mod
+
+    found: set[str] = set()
+    for test in contract_mod.run_tests(task_data, 1):
+        if test.runner == RUN_DISAGG:
+            found.update(test.benchmarks)
+        elif test.datasets:
+            spec = check_config.spec_for(task_data, test.feature, 1)
+            reads, _ = e2e.dataset_inputs(spec, test)
+            found.update(reads)
+    return sorted(found.intersection(KNOWN))
 
 
 def stage(
@@ -92,7 +100,13 @@ def stage(
     accuracy = task_data.get("accuracy") or {}
     repo = KNOWN[benchmark]
     given = accuracy.get("dataset_path")
-    if given and Path(str(given)).exists():
+    if given:
+        if not Path(str(given)).is_dir():
+            return {
+                "state": FAILED,
+                "path": "",
+                "detail": f"invalid accuracy.dataset_path: {given}",
+            }
         return {"state": READY, "path": str(given), "source": "accuracy.dataset_path"}
     env = (task_data.get("environment") or {}).get("env") or {}
     root = env.get("LLM_MODELS_ROOT") or os.environ.get("LLM_MODELS_ROOT")
@@ -130,18 +144,30 @@ def start(
     note: Callable[[str], None] = lambda said: None,
 ) -> threading.Thread | None:
     """Stage every benchmark's dataset in a background thread; ``None`` with nothing to stage."""
-    names = benchmarks(task_data)
+    try:
+        names = benchmarks(task_data)
+    except (OSError, ValueError) as exc:
+        note(f"dataset staging skipped: {exc}")
+        return None
     if not names:
         return None
     for name in names:
         _set(workspace, name, state=STAGING)
 
     def work() -> None:
+        copies = {}
         for name in names:
-            try:
-                entry = stage(task_data, workspace, name, python=python)
-            except Exception as exc:  # a dataset is never the run's failure
-                entry = {"state": FAILED, "path": "", "detail": f"{type(exc).__name__}: {exc}"}
+            repo = KNOWN[name]
+            if repo not in copies:
+                try:
+                    copies[repo] = stage(task_data, workspace, name, python=python)
+                except Exception as exc:  # a dataset is never the run's failure
+                    copies[repo] = {
+                        "state": FAILED,
+                        "path": "",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    }
+            entry = copies[repo]
             _set(workspace, name, **entry)
             note(
                 f"{name}: {entry['path']} ({entry.get('source')})"
@@ -172,34 +198,44 @@ def models_root(workspace: Path, root: str, benchmark: str, path: str) -> str:
     """A models root holding ``root``'s entries and the staged dataset; ``root`` if it has it.
 
     The tree's own tests read ``$LLM_MODELS_ROOT/datasets/<repo>``: where the cluster's root
-    lacks the dataset, a root of links to its entries, with the staged copy under
+    lacks the dataset (or an explicit ``accuracy.dataset_path`` overrides a partial copy there,
+    or ``root`` itself was unset), a root of links to its entries, with the dataset linked under
     ``datasets/``, stands in for it.
     """
-    repo = KNOWN[benchmark]
-    if not root or not path or _holds_files(Path(root) / DIRNAME / repo):
+    if not path:
         return root
-    overlay = Path(workspace) / DIRNAME / "models_root"
-    try:
-        overlay.mkdir(parents=True, exist_ok=True)
-        for entry in Path(root).iterdir():
-            link = overlay / entry.name
-            if entry.name != DIRNAME and not link.exists():
-                link.symlink_to(entry)
-        datasets = overlay / DIRNAME
-        datasets.mkdir(exist_ok=True)
-        original = Path(root) / DIRNAME
-        if original.is_dir():
-            for entry in original.iterdir():
-                link = datasets / entry.name
-                if entry.name != repo.split("/")[0] and not link.exists():
-                    link.symlink_to(entry)
-        owner = datasets / repo.split("/")[0]
-        owner.mkdir(exist_ok=True)
-        link = owner / repo.split("/")[1]
-        if not link.exists():
-            link.symlink_to(Path(path))
-    except OSError:
+    wanted = Path(path).resolve(strict=True)
+    source = Path(root).resolve() if root else None
+    relative = Path(DIRNAME) / KNOWN[benchmark]
+    if source and (source / relative).resolve() == wanted:
         return root
+    key = os.fsencode(f"{source or ''}\0{relative}\0{wanted}")
+    overlay = Path(workspace) / DIRNAME / "models_root" / hashlib.sha256(key).hexdigest()[:16]
+    # Construct a complete overlay off to the side. Concurrent checks for the same
+    # binding can share it; a different dataset must never retarget a live link.
+    if not overlay.exists():
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=overlay.parent) as tmp:
+            prepared = Path(tmp) / "root"
+            parent = prepared
+            for component in relative.parts:
+                parent.mkdir()
+                if source and source.is_dir():
+                    for entry in source.iterdir():
+                        if entry.name != component:
+                            (parent / entry.name).symlink_to(entry)
+                    source = source / component
+                else:
+                    source = None
+                parent = parent / component
+            parent.symlink_to(wanted)
+            try:
+                prepared.rename(overlay)
+            except OSError:
+                if not overlay.is_dir():
+                    raise
+    if (overlay / relative).resolve(strict=True) != wanted:
+        raise ValueError(f"dataset binding does not match {wanted}: {overlay / relative}")
     return str(overlay)
 
 

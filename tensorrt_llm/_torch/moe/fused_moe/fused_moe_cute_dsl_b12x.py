@@ -15,13 +15,13 @@
 
 import inspect
 from dataclasses import replace
+from weakref import WeakValueDictionary
 
 import torch
 from packaging.version import Version
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.logger import logger
-from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 from ...utils import ActivationType, Fp4QuantizedTensor
 from .activation import MoEActivationSupport
@@ -36,14 +36,54 @@ from .impl_contract import (
     MoERejectReason,
     MoERunContext,
     MoEStaticCapability,
-    canonical_quant,
-    normalize_quant,
+    check_quant_matches_identity,
     nvfp4_fc1_row_alignment_rejection,
     require_comm_plan,
-    require_layer_quant_format,
 )
 from .impl_environment import MoEDep
-from .interface import _reject
+from .impl_identity import MoEImplDescriptor, MoEImplId, register_moe_impl
+from .interface import MoESchedulerKind, _reject
+
+# Identity segments. The decode kernel is FlashInfer's CuTe DSL SM12x fused MoE
+# (``flashinfer.fused_moe.cute_dsl.blackwell_sm12x``); the NVFP4 leaf's CUTLASS
+# prefill is a per-call choice inside that one identity.
+PROVIDER_FLASHINFER = "flashinfer"
+TECHNIQUE_CUTEDSL = "cutedsl"
+KERNEL_B12X = "b12x"
+
+# The decode path reads no expert bias, fuses no LoRA and has no EPLB support;
+# the gates still decline EPLB explicitly because the inherited
+# ``_supports_load_balancer()`` answers True. Router weights folded into the
+# input are out too: the decode path hands ``token_final_scales`` straight to
+# the b12x wrapper, which has no defined behaviour for the ``None`` the fold
+# leaves there.
+_B12X_CAPABILITIES = MoEStaticCapability(
+    supports_moe_lora=False,
+    supports_dwdp=True,
+    supports_expert_bias=False,
+    supports_apply_router_weight_on_input=False,
+)
+
+# Pinned rather than inherited, so a change in the CUTLASS parent cannot
+# retarget these leaves. With CUDA graphs, ``B12xMoEWrapper`` pre-allocates
+# workspace and output buffers per instance; ``_SHARED_B12X_STATIC_WORKSPACE``,
+# ``_SHARED_B12X_DYNAMIC_WORKSPACE``, and ``_SHARED_MOE_OUTPUT_BUF`` share them
+# across layers.
+_B12X_INPUT_REQUIREMENT = MoEInputRequirement(
+    routing_scales_dtype=torch.float32, run_moe_reuses_buffers=True
+)
+
+
+def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
+    """One B12x leaf's descriptor: ``flashinfer.cutedsl.b12x.<quant>``."""
+    return MoEImplDescriptor(
+        identity=MoEImplId(PROVIDER_FLASHINFER, TECHNIQUE_CUTEDSL, KERNEL_B12X, quant),
+        scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
+        capabilities=_B12X_CAPABILITIES,
+        input_requirement=_B12X_INPUT_REQUIREMENT,
+        doc=doc,
+    )
+
 
 # Shared MoE output buffer pool, keyed by (max_num_tokens, hidden_size, dtype,
 # device). ``B12xMoEWrapper.__init__`` allocates a private
@@ -56,7 +96,26 @@ from .interface import _reject
 # scheduler runs the chunks of a multi-chunk forward on one stream and copies
 # every chunk but the last out of it -- the trailing ``torch.cat`` copies that
 # one -- because the leaves declare ``run_moe_reuses_buffers``.
-_SHARED_MOE_OUTPUT_BUF: dict = {}
+# Weak values let live wrappers and any retained output views keep each shared
+# tensor alive, so the pool drops an entry automatically once all strong
+# references are gone.
+_SHARED_MOE_OUTPUT_BUF: WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor] = (
+    WeakValueDictionary()
+)
+
+# Shared B12x CUDA-graph workspace pools, keyed by
+# (num_local_experts, num_experts, top_k, hidden_size, intermediate_size,
+# max_num_tokens, quant_mode, activation, device). MoE layers execute
+# sequentially on one CUDA stream, so matching layers reuse one static
+# workspace and one dynamic workspace. Weak values release each entry when
+# every owning wrapper is collected.
+_B12xWorkspaceKey = tuple[int, int, int, int, int, int, str, str, str]
+_SHARED_B12X_STATIC_WORKSPACE: WeakValueDictionary[_B12xWorkspaceKey, object] = (
+    WeakValueDictionary()
+)
+_SHARED_B12X_DYNAMIC_WORKSPACE: WeakValueDictionary[_B12xWorkspaceKey, object] = (
+    WeakValueDictionary()
+)
 
 # ActivationType -> b12x activation string. b12x currently exposes "relu2"
 # (Nemotron-style x * relu(x)) and "silu" (SwiGLU-style x * silu(gate)).
@@ -174,9 +233,9 @@ def _patch_flashinfer_w4a16_ultra_wide_fc2_tile_validation() -> bool:
 
 
 class CuteDslB12xFusedMoEBase:
-    """What the two B12x SM120/121 leaves share: the gates, the format check,
-    the quant method, the ``run_moe`` admission and the decode call, keyed by
-    each leaf's ``b12x_quant_algo``.
+    """What the two B12x SM120/121 leaves share: the gates, the quant method,
+    the ``run_moe`` admission and the decode call. Each leaf publishes one
+    ``flashinfer.cutedsl.b12x.<quant>`` identity.
 
     A mixin, because the NVFP4 leaf inherits the CUTLASS NVFP4 leaf (for
     prefill) while the W4A16 leaf inherits only ``CutlassFusedMoEBase``.
@@ -184,39 +243,17 @@ class CuteDslB12xFusedMoEBase:
     ``issubclass`` against it matches both leaves.
     """
 
-    #: Neither leaf publishes an identity; without this the NVFP4 leaf would
-    #: publish its CUTLASS parent's.
-    descriptor = None
-    #: The one format the leaf serves; ``None`` on this family class, which no
-    #: layer runs on. Compared as ``MoEProblem.identity_quant`` spells it, so the
-    #: NVFP4 leaf also admits the NVFP4_AWQ / NVFP4_ARC calibration aliases.
-    b12x_quant_algo: QuantAlgo | None = None
+    layer_idx: int | None
+    moe_max_num_tokens: int
+
+    #: ``None`` on this family class, which no layer runs on. Each leaf
+    #: declares its own; one that did not would get this ``None`` rather than
+    #: the identity of the CUTLASS parent it inherits.
+    descriptor: MoEImplDescriptor | None = None
     #: Whether the b12x kernel quantizes activations. It does so against the
     #: global scales ``NVFP4CuteDslB12xFusedMoEMethod.transform_weights`` fixes
     #: at load time, so the gate declines ``force_dynamic_quantization``.
     b12x_quantizes_activations: bool = False
-
-    # The decode path reads no expert bias, fuses no LoRA and has no EPLB
-    # support; the gates still decline EPLB explicitly because the inherited
-    # ``_supports_load_balancer()`` answers True. Router weights folded into the
-    # input are out too: the decode path hands ``token_final_scales`` straight to
-    # the b12x wrapper, which has no defined behaviour for the ``None`` the fold
-    # leaves there.
-    capabilities = MoEStaticCapability(
-        supports_moe_lora=False,
-        supports_dwdp=True,
-        supports_expert_bias=False,
-        supports_apply_router_weight_on_input=False,
-    )
-
-    # Pinned rather than inherited, so a change in the CUTLASS parent cannot
-    # retarget these backends. ``B12xMoEWrapper`` keeps one workspace across
-    # calls (FlashInfer caches it by shape even without CUDA graphs) and, with
-    # CUDA graphs, returns a view of its output buffer, which
-    # ``_SHARED_MOE_OUTPUT_BUF`` also shares across layers.
-    input_requirement = MoEInputRequirement(
-        routing_scales_dtype=torch.float32, run_moe_reuses_buffers=True
-    )
 
     # ``B12xMoEWrapper`` reads and writes bfloat16 only. Pinned, so the NVFP4
     # leaf does not answer with its CUTLASS parent's set.
@@ -236,22 +273,18 @@ class CuteDslB12xFusedMoEBase:
     _SUPPORTED_SM_VERSIONS = frozenset({120, 121})
 
     @classmethod
-    def _identity_quant(cls) -> str:
-        return normalize_quant(canonical_quant(cls.b12x_quant_algo))
-
-    @classmethod
     def can_implement(cls, p: MoEProblem, d: MoEDeployment) -> MoEEligibility:
-        if cls.b12x_quant_algo is None:
+        if cls.descriptor is None:
             return _reject(
                 MoERejectReason.NOT_AN_IMPL,
                 f"{cls.__name__} names the B12x family; query "
-                f"CuteDslB12xNvfp4FusedMoE or CuteDslB12xW4a16Nvfp4FusedMoE",
+                f"FlashinferCutedslNvfp4Impl or FlashinferCutedslW4a16Nvfp4Impl",
             )
-        if p.identity_quant != cls._identity_quant():
-            return _reject(
-                MoERejectReason.QUANT_UNSUPPORTED,
-                f"{cls.__name__} implements quant={cls._identity_quant()}, got {p.identity_quant}",
-            )
+        # ``MoEProblem.identity_quant`` folds the NVFP4_AWQ / NVFP4_ARC
+        # calibration aliases onto ``nvfp4``, so the NVFP4 leaf admits them.
+        rejection = check_quant_matches_identity(cls, p)
+        if rejection is not None:
+            return rejection
         sm_version = d.env.sm
         if sm_version not in cls._SUPPORTED_SM_VERSIONS:
             sm_list = "/".join(f"SM{v}" for v in sorted(cls._SUPPORTED_SM_VERSIONS))
@@ -343,8 +376,10 @@ class CuteDslB12xFusedMoEBase:
         self._b12x_weights: dict | None = None
         self.b12x_wrapper = None
 
-    def _check_quant_config_is_my_format(self) -> None:
-        require_layer_quant_format(self, self._identity_quant())
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Return the maximum token count that the b12x wrapper must support."""
+        return self.moe_max_num_tokens
 
     def _get_quant_method(self) -> object:
         """The b12x-aware NVFP4 quant method; its ``transform_weights`` attaches
@@ -462,8 +497,10 @@ class CuteDslB12xFusedMoEBase:
 CuteDslB12xFusedMoE = CuteDslB12xFusedMoEBase
 
 
-class CuteDslB12xNvfp4FusedMoE(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl):
-    """NVFP4 on SM120 / SM121: CUTLASS for prefill, b12x for decode.
+@register_moe_impl
+class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl):
+    """``flashinfer.cutedsl.b12x.nvfp4``: NVFP4 on SM120 / SM121, CUTLASS for
+    prefill, b12x for decode.
 
     Inherits the CUTLASS NVFP4 leaf because the prefill chunk it routes away is
     NVFP4 grouped GEMM, so ``super().run_moe`` / ``super().quantize_input``
@@ -476,7 +513,11 @@ class CuteDslB12xNvfp4FusedMoE(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl):
     never swaps a layout.
     """
 
-    b12x_quant_algo = QuantAlgo.NVFP4
+    descriptor = _b12x_descriptor(
+        "nvfp4",
+        "FlashInfer CuTe DSL SM12x fused MoE for decode, CUTLASS NVFP4 grouped GEMM "
+        "for prefill; SM120/SM121.",
+    )
     b12x_quantizes_activations = True
 
     # Prefill chunks (``x.shape[0] >= threshold``) route via CUTLASS NVFP4
@@ -485,6 +526,11 @@ class CuteDslB12xNvfp4FusedMoE(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl):
     # decode (m=1) and stays robust against future chunked-prefill splits
     # that might shrink prefill chunk size.
     _PREFILL_VIA_CUTLASS_THRESHOLD = 64
+
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Cap the b12x wrapper capacity below the CUTLASS prefill threshold."""
+        return max(1, min(self.moe_max_num_tokens, self._PREFILL_VIA_CUTLASS_THRESHOLD - 1))
 
     def _route_to_cutlass(self, x) -> bool:
         """Return ``True`` iff this call should take the inherited CUTLASS path.
@@ -531,24 +577,23 @@ class CuteDslB12xNvfp4FusedMoE(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl):
             # rejected at the kernel epilogue with "Invalid output type Byte").
             # ``ConfigurableMoE.forward`` always fills ``output_dtype``, so this
             # only narrows the type for anything driving ``run_moe`` without it.
-            _HIGH_PRECISION = {torch.float16, torch.bfloat16, torch.float32}
-            cutlass_output_dtype = ctx.output_dtype
-            if cutlass_output_dtype is None:
+            if ctx.output_dtype is None:
                 cutlass_output_dtype = (
                     ctx.x.dtype
-                    if isinstance(ctx.x, torch.Tensor) and ctx.x.dtype in _HIGH_PRECISION
+                    if isinstance(ctx.x, torch.Tensor)
+                    and ctx.x.dtype in (torch.float16, torch.bfloat16, torch.float32)
                     else torch.bfloat16
                 )
-            return super().run_moe(
-                replace(ctx, output_dtype=cutlass_output_dtype),
-                workspace=workspace,
-            )
+                ctx = replace(ctx, output_dtype=cutlass_output_dtype)
+            return super().run_moe(ctx, workspace=workspace)
         del workspace  # The b12x wrapper allocates its own intermediates.
         return self._run_b12x_decode(ctx)
 
 
-class CuteDslB12xW4a16Nvfp4FusedMoE(CuteDslB12xFusedMoEBase, CutlassFusedMoEBase):
-    """W4A16_NVFP4 on SM120 / SM121: b12x for every call.
+@register_moe_impl
+class FlashinferCutedslW4a16Nvfp4Impl(CuteDslB12xFusedMoEBase, CutlassFusedMoEBase):
+    """``flashinfer.cutedsl.b12x.w4a16_nvfp4``: W4A16_NVFP4 on SM120 / SM121,
+    b12x for every call.
 
     Inherits no CUTLASS leaf: this format never reaches a CUTLASS kernel (no
     prefill fallback). ``MoEWeightOwnerMixin.post_load_weights`` runs
@@ -559,7 +604,10 @@ class CuteDslB12xW4a16Nvfp4FusedMoE(CuteDslB12xFusedMoEBase, CutlassFusedMoEBase
     every instance of this class runs the W4A16 decode kernel.
     """
 
-    b12x_quant_algo = QuantAlgo.W4A16_NVFP4
+    descriptor = _b12x_descriptor(
+        "w4a16_nvfp4",
+        "FlashInfer CuTe DSL SM12x fused MoE, BF16 activations and NVFP4 weights; SM120/SM121.",
+    )
     issues_fused_moe_op = False
 
     def __init__(self, *args: object, **kwargs: object) -> None:
@@ -603,3 +651,7 @@ class CuteDslB12xW4a16Nvfp4FusedMoE(CuteDslB12xFusedMoEBase, CutlassFusedMoEBase
         del workspace  # The b12x wrapper allocates its own intermediates.
         self._admit_run_context(ctx)
         return self._run_b12x_decode(ctx)
+
+
+CuteDslB12xNvfp4FusedMoE = FlashinferCutedslNvfp4Impl
+CuteDslB12xW4a16Nvfp4FusedMoE = FlashinferCutedslW4a16Nvfp4Impl

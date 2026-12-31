@@ -8,18 +8,39 @@ assertion is about request state, transfer ownership and what the executor
 was asked to do -- not about which internal method was called.
 """
 
-from types import SimpleNamespace
+import datetime
+import threading
+import weakref
+from contextlib import nullcontext
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 from coordinator_harness import CoordinatorHarness as _Harness
 from coordinator_harness import TransferRequest as _Request
 from fake_dist import FakeDistGroup
 
+from tensorrt_llm._torch.disaggregation import transceiver as transceiver_module
+from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
+    CtxTransferStatus,
+    GenTransferStatus,
+)
+from tensorrt_llm._torch.disaggregation.native.transfer import Receiver
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
+from tensorrt_llm._torch.pyexecutor.sampler.finish_reasons import (
+    FinishReasonsHandler,
+    _StopWordAllocation,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.bindings.executor import ContextPhaseParams
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -125,20 +146,72 @@ def test_send_skips_requests_that_must_not_send() -> None:
 # -- reaping context sends ---------------------------------------------------
 
 
-def test_completed_send_releases_blocks_and_terminates_a_departed_request() -> None:
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "success",
+        "local_cancel",
+        "legacy_peer_cancel",
+        "owned_peer_cancel",
+        "peer_cancel_with_backend_failure",
+        "backend_error",
+        "native_timeout",
+    ],
+)
+def test_settled_send_releases_blocks_and_terminates_a_departed_request(outcome) -> None:
     """A request already out of active_requests (PP>1 early path) terminates
-    exactly once when its send completes."""
+    exactly once when its send settles."""
     h = _Harness()
     req = _Request(1)
     h.send(req)
-    h.transceiver.finish_send(req)
+    if outcome == "local_cancel":
+        h.coordinator._context_cancellation_drains.add(req.py_request_id)
+        h.transceiver.finish_send(req, outcome="error")
+    elif outcome == "success":
+        h.transceiver.finish_send(req)
+    elif outcome in ("backend_error", "native_timeout"):
+        h.registry.canceled = [req.py_request_id]
+        req.kv_cache_transfer_timed_out = outcome == "native_timeout"
+        h.transceiver.finish_send(req, outcome="error")
+    else:
+        errors = [req.py_request_id] if outcome == "owned_peer_cancel" else []
+        h.transceiver.check_context_transfer_status = Mock(
+            return_value=CtxTransferStatus(
+                [],
+                errors,
+                (req.py_request_id,),
+                (req.py_request_id,) if outcome == "peer_cancel_with_backend_failure" else (),
+            )
+        )
 
     h.coordinator.reap_context_sends(0)
 
+    assert h.coordinator.transfer_outcomes == (
+        int(outcome == "success"),
+        int(outcome in ("backend_error", "peer_cancel_with_backend_failure")),
+        int(outcome == "native_timeout"),
+    )
     assert not h.in_transfer(req)
     h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(1)
     assert h.effects.terminated == [req]
     assert h.effects.staged_responses == []
+
+
+@pytest.mark.parametrize("polled_before_completion", [False, True])
+def test_native_send_completion_preserves_observed_deadline(polled_before_completion) -> None:
+    h = _Harness()
+    req = _Request(1)
+    h.send(req)
+    req.py_kv_transfer_start_time = 0.0
+    if polled_before_completion:
+        h.coordinator._flag_transfer_timeout(req, "context", 10, current_time=0.011)
+    req.kv_cache_transfer_timed_out = True
+    h.transceiver.finish_send(req)
+    h.coordinator.reap_context_sends()
+
+    assert h.coordinator.transfer_outcomes == (0, 0, 1)
+    assert not h.in_transfer(req)
+    assert h.effects.terminated == [req]
 
 
 def test_fast_completion_of_an_active_request_stages_its_response_first() -> None:
@@ -161,6 +234,42 @@ def test_fast_completion_of_an_active_request_stages_its_response_first() -> Non
     assert h.effects.terminated == []
     assert h.active == []
     assert not h.in_transfer(req)
+
+
+def test_fast_completion_publishes_current_sampler_counters() -> None:
+    h = _Harness()
+    request = LlmRequest(
+        request_id=1,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=4,
+        sampling_config=SamplingConfig(1),
+        is_streaming=True,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        context_phase_params=ContextPhaseParams([4], 1, None, None, None, None),
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([4])
+    request.py_decoding_iter = 1
+    request.py_draft_tokens = [7, 8]
+    request.py_per_pos_drafted[0] = 2
+    request.py_per_pos_accepted[0] = 1
+    request.py_total_draft_tokens = 2
+    request.py_total_accepted_draft_tokens = 1
+    assert request.decoding_iter == 0
+    h.active.append(request)
+    h.send(request)
+    h.transceiver.finish_send(request)
+
+    h.coordinator.reap_context_sends(0)
+
+    ((request_id, response, terminate_after_publish),) = h.effects.staged_responses
+    assert request_id == request.py_request_id
+    assert terminate_after_publish is request
+    assert response.result.get_result().decoding_iter == 1
+    assert request.draft_tokens == [7, 8]
+    assert response.result.per_pos_drafted[0] == 2
+    assert response.result.per_pos_accepted[0] == 1
+    assert response.result.spec_dec_totals == (1, 2)
 
 
 def test_fast_completion_without_a_response_terminates_immediately() -> None:
@@ -197,6 +306,123 @@ def test_failed_send_releases_its_claim_but_leaves_the_request_to_the_error_path
     assert h.effects.failed == [("Error in kv cache transfer for context requests", [req], False)]
 
 
+@pytest.mark.parametrize("failed", [True, False])
+def test_zero_status_id_retires_the_local_send(failed: bool) -> None:
+    h = _Harness(kv_transfer_timeout_ms=60_000)
+    req = _Request(128, py_disaggregated_params=SimpleNamespace(disagg_request_id=0))
+    other = _Request(129)
+    if failed:
+        h.active.append(req)
+    h.transceiver.status_request_id = MethodType(
+        KvCacheTransceiverV2.status_request_id, h.transceiver
+    )
+    h.transceiver.respond_and_send_async = Mock()
+    h.send(req, other)
+    status_id = h.transceiver.status_request_id(req)
+    assert status_id == 0
+    status = CtxTransferStatus([], [status_id]) if failed else CtxTransferStatus([status_id], [])
+    h.transceiver.check_context_transfer_status = Mock(return_value=status)
+
+    h.coordinator.reap_context_sends(0)
+
+    assert not h.in_transfer(req) and h.in_transfer(other)
+    h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(128)
+    assert h.coordinator.take_pending_context_failures() == set()
+    if failed:
+        assert h.effects.failed == [
+            ("Error in kv cache transfer for context requests", [req], False)
+        ]
+    else:
+        assert h.effects.terminated == [req]
+
+
+def test_peer_only_send_bounds_idle_wait_until_retirement() -> None:
+    """Rank zero must wake to poll a peer's send without reporting an idle heartbeat."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+
+    def run(rank: int) -> None:
+        h = _Harness(dist=group.rank(rank))
+        req = _Request(1)
+        if rank == 1:
+            h.send(req)
+        ex = object.__new__(PyExecutor)
+        ex.dist = h.dist
+        ex.kv_cache_transceiver = h.transceiver
+        ex.kv_cache_transceiver.kv_transfer_poll_interval_ms = 250
+        ex.async_transfer_manager = h.transfers
+        ex.executor_request_queue = Mock(batch_wait_timeout_ms=0)
+        ex.executor_request_queue.get_request_queue_size.return_value = 0
+        ex.request_broadcaster = RequestBroadcaster(ex.dist, Mock())
+        ex.request_accumulated = []
+        ex.control_requests = []
+        ex.previous_batch = None
+        ex.is_shutdown = False
+        ex._fatal_error = None
+
+        assert ex._sync_context_intake(idle=True) == (True, 0)
+        assert ex._idle_kv_transfer_poll_timeout() == datetime.timedelta(milliseconds=250)
+        assert ex._has_pending_iteration_stats_work()
+
+        if rank == 1:
+            h.transceiver.finish_send(req)
+        h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+        assert ex._sync_context_intake(idle=True) == (True, 0)
+        assert ex._idle_kv_transfer_poll_timeout() is None
+        assert not ex._has_pending_iteration_stats_work()
+
+    group.run(run)
+
+
+@pytest.mark.parametrize("outcome", ["complete", "error", "missing_peer"])
+def test_context_first_shutdown_waits_for_published_send(outcome: str) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+
+    def run(rank):
+        h = _Harness(dist=group.rank(rank), kv_transfer_timeout_ms=60_000)
+        req = _Request(1)
+        if outcome != "missing_peer" or rank == 0:
+            h.send(req)
+        assert not h.coordinator.supports_logical_context_cancellation(req)
+        ex = object.__new__(PyExecutor)
+        ex.dist = h.dist
+        ex.executor_request_queue = Mock(batch_wait_timeout_ms=0)
+        ex.request_broadcaster = RequestBroadcaster(ex.dist, Mock())
+        ex.request_accumulated = []
+        ex.kv_cache_transceiver = h.transceiver
+        ex.async_transfer_manager = h.transfers
+        ex._disagg_coordinator = h.coordinator
+        ex.active_requests = h.active
+        ex.waiting_queue = []
+        ex.is_shutdown = True
+        ex._fatal_error = RuntimeError("next forward failed")
+        ex._overlap_ctx_finish_first = True
+
+        # The response is already public but GEN has not registered yet.
+        h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+        idle, _ = ex._sync_context_intake(idle=False)
+        assert not idle
+        assert not ex.should_stop_processing
+        h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+        if outcome == "missing_peer":
+            req.py_kv_transfer_timed_out = True
+            with pytest.raises(RuntimeError, match="Timed-out context sends differ"):
+                ex._sync_context_intake(idle=False)
+            h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+            return True
+        # A peer that releases first must still join the next status poll.
+        for owner in (0, 1):
+            if rank == owner:
+                h.transceiver.finish_send(req, outcome=outcome)
+            h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+            ex._sync_context_intake(idle=False)
+            assert ex.should_stop_processing == (owner == 1)
+        h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(1)
+        assert h.effects.terminated == [req]
+        return ex.should_stop_processing
+
+    assert group.run(run) == [True, True]
+
+
 def test_failure_reported_after_release_is_kept_for_the_synced_error_pass() -> None:
     """An error id the manager no longer knows cannot be applied locally; it is
     handed to the next synchronized error pass exactly once."""
@@ -229,6 +455,53 @@ def test_send_completion_does_not_release_a_claim_the_connector_still_holds() ->
 
     assert not h.in_transfer(req)
     assert h.effects.terminated == [req]
+
+
+@pytest.mark.parametrize(
+    "observed_during_receive", [False, True], ids=["clean-cancel", "observed-deadline"]
+)
+def test_connector_save_after_a_cancelled_receive_has_no_transfer_deadline(
+    clock, observed_during_receive: bool
+) -> None:
+    """Only the receive's own deadline counts; connector save time after a cancel does not."""
+    h = _Harness(kv_transfer_timeout_ms=1000)
+    req = _Request(
+        1,
+        is_context_only_request=False,
+        state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+        is_disagg_generation_transmission_in_progress=True,
+        py_kv_transfer_start_time=clock["t"],
+    )
+    h.active.append(req)
+    if observed_during_receive:
+        clock["t"] += 1.5
+        h.coordinator.check_transfer_timeouts()
+        assert req.py_kv_transfer_timed_out
+    # A client abort finishes the request: the executor's cancellation path counts
+    # an observed timeout and clears the flag, but the receive clock stays set.
+    req.py_kv_transfer_timed_out = False
+    req.is_disagg_generation_transmission_in_progress = False
+    req.is_finished = req.is_finished_due_to_cancellation = True
+    h.active.remove(req)
+    h.transfers.start_transfer(req)  # The KV connector accepts an asynchronous save.
+
+    clock["t"] += 10.0
+    for _ in range(2):
+        h.coordinator.check_transfer_timeouts()
+        h.coordinator.reap_context_sends(0)
+
+    assert h.coordinator.transfer_outcomes == ((0, 0, 1) if observed_during_receive else (0, 0, 0))
+    assert not req.py_kv_transfer_timed_out
+    assert h.in_transfer(req)
+    h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    # A late outcome vote can still flag the retired receive; the save's claim stays.
+    req.py_kv_transfer_timed_out = True
+    h.coordinator.reap_context_sends(0)
+    assert h.in_transfer(req)
+    h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    h.coordinator.release_transfer(req)  # The connector reports the save.
+    assert not h.in_transfer(req)
+    h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(1)
 
 
 def test_legacy_timeout_cancels_and_releases_a_queued_send(clock) -> None:
@@ -288,6 +561,7 @@ def test_remote_cancellation_of_a_receive_fails_the_request_unless_the_user_canc
 
     h.coordinator.reap_gen_receives(0)
 
+    assert h.coordinator.transfer_outcomes == (0, 1, 0)
     assert remote.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert user.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
     assert h.effects.failed == [
@@ -518,6 +792,56 @@ def test_timed_out_requests_under_adp_fail_only_at_the_synced_drain() -> None:
     assert len(h.effects.failed) == 1
 
 
+def test_fail_timed_out_ends_the_receive_state_of_cancelled_requests() -> None:
+    """Failing a cancelled receive ends its in-progress state.
+
+    A receive that completed after its deadline keeps its state.
+    """
+    h = _Harness()
+    cancelled = _Request(
+        1,
+        is_context_only_request=False,
+        state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+    )
+    completed_late = _Request(
+        2,
+        is_context_only_request=False,
+        state=LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+    )
+
+    h.registry.canceled = [cancelled.py_request_id, completed_late.py_request_id]
+    for request in (cancelled, completed_late):
+        request.py_kv_transfer_start_time = 1.0
+        h.coordinator._flag_transfer_timeout(request, "generation", 1000, current_time=2.5)
+    assert h.coordinator.transfer_outcomes == (0, 0, 2)
+    h.coordinator.fail_timed_out([cancelled, completed_late])
+
+    assert cancelled.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert completed_late.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    h.active.append(completed_late)
+    h.coordinator.reap_gen_receives()
+    assert h.coordinator.transfer_outcomes == (0, 0, 2)
+    assert h.effects.failed == [
+        ("Request 1 timed out", [cancelled], False),
+        ("Request 2 timed out", [completed_late], False),
+    ]
+
+
+def test_fail_timed_out_ends_the_receive_state_before_the_adp_buffer() -> None:
+    """Under multi-rank ADP the state ends when the request is buffered, not at the synced drain."""
+    h = _Harness(enable_attention_dp=True, world_size=2)
+    req = _Request(
+        1,
+        is_context_only_request=False,
+        state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+    )
+
+    h.coordinator.fail_timed_out([req])
+
+    assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert h.effects.failed == []
+
+
 def test_fatal_error_during_the_synced_drain_leaves_no_stale_pending_state() -> None:
     """If the executor's error path raises (fatal), the drained requests must
     not be re-failed by the next drain."""
@@ -536,6 +860,93 @@ def test_fatal_error_during_the_synced_drain_leaves_no_stale_pending_state() -> 
 
 
 # -- in-flight cancellation of generation receives ---------------------------
+
+
+@pytest.mark.parametrize("async_receive", [True, False])
+def test_receive_admission_fence_only_fails_the_unpublished_request(
+    monkeypatch, async_receive
+) -> None:
+    monkeypatch.setattr(coordinator_module, "uses_async_gen_transfer", lambda: async_receive)
+    monkeypatch.setattr(transceiver_module, "_chunk_bytes_by_kind", lambda *_: (0, 0))
+    h = _Harness()
+    rejected = _Request(1, is_context_only_request=False, set_kv_cache_transfer_start=Mock())
+    allowed = _Request(
+        2,
+        is_context_only_request=False,
+        set_kv_cache_transfer_start=Mock(),
+        set_kv_cache_size=Mock(),
+        set_kv_cache_transfer_local_size=Mock(),
+    )
+    h.active.extend((rejected, allowed))
+    sender = Mock(_agent_failed=False, _shutdown_requested=False, _admission_lock=threading.Lock())
+    receiver = object.__new__(Receiver)
+    receiver.__dict__.update(
+        _sessions_lock=threading.Lock(),
+        _sessions={},
+        _pre_cancelled_rids={},
+        _shutdown=False,
+        _recovery_sender=weakref.ref(sender),
+        shutdown=Mock(),
+    )
+    node = object.__new__(KvCacheTransceiverV2)
+    node.__dict__.update(
+        _agent_recovery=True,
+        _gen_need_sync=False,
+        _gen_allgather=None,
+        _gen_idle_probe=False,
+        _recv_sessions={},
+        _recv_reqs={},
+        _send_sessions={},
+        _dist=h.dist,
+        _page_table=None,
+        kv_transfer_timeout_ms=None,
+        _create_cache_extent=Mock(return_value=SimpleNamespace(local=None)),
+        _request_kv_bytes=Mock(return_value=0),
+        _need_aux_transfer=Mock(return_value=False),
+        _assert_disagg_history_declared=Mock(),
+        _validate_bridge_req=Mock(return_value=True),
+        _local_agent_ready=lambda: not sender._agent_failed,
+    )
+    node._init_gen_idle_poll(False)
+    node._init_receive_cancellation_state()
+    h.transceiver.request_and_receive_async = node.request_and_receive_async
+    h.transceiver.request_and_receive_sync = node.request_and_receive_sync
+    h.transceiver.check_gen_transfer_status = node.check_gen_transfer_status
+    h.transceiver.has_inflight_transfer = node.has_inflight_transfer
+
+    def open_source(req):
+        fetches = SimpleNamespace(session=None)
+        session = Mock(
+            _enforce_physical_ownership=False,
+            disagg_request_id=req.py_request_id,
+            status=SessionStatus.TRANSFERRED,
+            transfer_end_time=None,
+            kv_cache_size_bytes=0,
+        )
+        session.wait_complete.return_value = WaitResult.COMPLETED
+        session.kv_write_verified.return_value = True
+        session.is_completed.return_value = True
+
+        def fetch(*args, **kwargs):
+            with sender._admission_lock:
+                sender._agent_failed = req is rejected
+            receiver.setup_session(session)
+            fetches.session = session
+            return Mock()
+
+        session.close.side_effect = lambda: receiver.clear_session(req.py_request_id)
+        fetches.fetch = fetch
+        return fetches
+
+    node._open_peer_source = open_source
+    assert node._local_agent_ready()
+    h.coordinator.receive_gen_init([rejected, allowed])
+
+    assert rejected.state == LlmRequestState.DISAGG_TRANS_ERROR
+    assert allowed.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    assert [requests for _, requests, _ in h.effects.failed] == [[rejected]]
+    assert node._recv_sessions == node._recv_reqs == receiver._sessions == {}
+    assert not node._rank_info_start_failures
 
 
 def _receiving(h: _Harness, rid: int, started_at: float) -> _Request:
@@ -578,7 +989,7 @@ def test_timed_out_receive_is_cancelled_once_until_the_request_is_forgotten(
     assert "elapsed 2000ms > kv_transfer_timeout_ms=1000ms" in message
     assert "deadline_owner=executor_request" in message
 
-    h.coordinator.forget_request(1)
+    h.coordinator.forget_request(req)
     h.transceiver.request_and_receive_async(req)
     h.coordinator.poll_gen_transfers()
     assert h.transceiver.call_log.count("cancel_request:1") == 2
@@ -630,11 +1041,124 @@ def test_generation_error_consensus_fails_only_when_some_rank_needs_it(inflight_
     h.coordinator.poll_gen_transfers()
     assert h.effects.failed == []
 
+    assert h.coordinator.transfer_outcomes == (0, 0, 0)
+    fail = h.effects.fail_requests
+
+    def fail_after_count(*args, **kwargs):
+        assert h.coordinator.transfer_outcomes == (0, 1, 0)
+        h.active.remove(error_req)
+        fail(*args, **kwargs)
+
+    h.effects.fail_requests = fail_after_count
     h.dist.tp_allreduce.return_value = 1
     h.coordinator.poll_gen_transfers()
+    assert h.coordinator.transfer_outcomes == (0, 1, 0)
     assert h.effects.failed == [
         ("Error in kv cache transfer for generation requests", [error_req], False)
     ]
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected"),
+    [
+        ("timeout", (0, 0, 1)),
+        ("error", (0, 1, 0)),
+        ("native_error", (0, 1, 0)),
+        ("cancel", (0, 0, 0)),
+    ],
+)
+def test_receive_outcome_preserves_backend_failure_after_abort(cause, expected) -> None:
+    h = _Harness()
+    req = _receiving(h, 1, started_at=0.0)
+    h.coordinator._started_gen_receives[1] = req
+    h.registry.canceled = [1]
+    req.kv_cache_transfer_timed_out = cause == "timeout"
+    req.kv_cache_transfer_failed = cause == "native_error"
+    req.state = LlmRequestState.DISAGG_TRANS_ERROR
+    status = GenTransferStatus(
+        [], [1] if cause == "error" else [], [req] if cause == "cancel" else []
+    )
+    h.transceiver.check_gen_transfer_status = Mock(return_value=status)
+
+    h.coordinator.reap_gen_receives()
+    h.coordinator.reap_gen_receives()
+
+    assert h.coordinator.transfer_outcomes == expected
+
+
+@pytest.mark.parametrize(
+    ("local_status", "peer_status", "peer_timed_out", "expected"),
+    [
+        ("error", "completed", False, (0, 1, 0)),
+        ("error", "cancelled", False, (0, 1, 0)),
+        ("cancelled", "error", False, (0, 1, 0)),
+        ("cancelled", "cancelled", False, (0, 0, 0)),
+        ("cancelled", "error", True, (0, 0, 1)),
+    ],
+)
+def test_pp_receive_counts_backend_evidence_during_client_abort(
+    local_status, peer_status, peer_timed_out, expected
+) -> None:
+    h = _Harness(world_size=2, pp_size=2, supports_inflight_cancellation=True)
+    req = _receiving(h, 1, started_at=0.0)
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    h.coordinator._started_gen_receives[1] = req
+    h.registry.canceled = [1]
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._gen_need_sync = True
+    transceiver._init_gen_idle_poll(False)
+    transceiver._init_receive_cancellation_state()
+    transceiver._gen_idle_probe = False
+    transceiver._ever_had_recv_session = True
+    transceiver._pending_rank_info_admissions = None
+    transceiver._rank_info_start_failures = {}
+    transceiver._dist = h.dist
+    local_failed = local_status == "error"
+    session = SimpleNamespace(
+        status=SessionStatus.ERROR if local_failed else SessionStatus.CANCELLED,
+        wait_complete=Mock(return_value=WaitResult.FAILED if local_failed else None),
+        is_completed=lambda: False,
+        has_failed=lambda: local_failed,
+        close=Mock(return_value=True),
+    )
+    transceiver._recv_sessions = {1: session}
+    transceiver._recv_reqs = {1: req}
+    transceiver._poll_rank_info_admissions = lambda _: (list(transceiver._recv_sessions), [])
+    peer = [
+        [1] if peer_status == "cancelled" else [],
+        [1] if peer_status == "error" else [],
+        [1] if peer_status == "completed" else [],
+        [1],
+        [],
+        [1] if peer_timed_out else [],
+    ]
+    transceiver._gen_allgather = lambda local: [local, peer if local[3] else local]
+    h.transceiver.check_gen_transfer_status = transceiver.check_gen_transfer_status
+
+    h.coordinator.reap_gen_receives()
+    h.coordinator.reap_gen_receives()
+
+    assert h.coordinator.transfer_outcomes == expected
+    assert transceiver._recv_sessions == transceiver._recv_reqs == {}
+    session.close.assert_called_once_with()
+    if "cancelled" in (local_status, peer_status):
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert not h.effects.failed
+
+
+@pytest.mark.parametrize("polled_before_completion", [False, True])
+def test_native_receive_completion_preserves_observed_deadline(polled_before_completion) -> None:
+    h = _Harness()
+    req = _receiving(h, 1, started_at=0.0)
+    h.coordinator._started_gen_receives[1] = req
+    if polled_before_completion:
+        h.coordinator._flag_transfer_timeout(req, "generation", 10, current_time=0.011)
+    req.kv_cache_transfer_timed_out = True
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    h.coordinator.reap_gen_receives()
+
+    assert h.coordinator.transfer_outcomes == (0, 0, 1)
+    assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
 
 
 # -- settling cancellations and hangs ----------------------------------------
@@ -667,7 +1191,7 @@ def _executor_cleans_up(h: _Harness, req: _Request) -> None:
     """What the executor's error path does after ``fail_requests``: the request
     leaves active_requests and the coordinator drops its bookkeeping."""
     h.active.remove(req)
-    h.coordinator.forget_request(req.py_request_id)
+    h.coordinator.forget_request(req)
 
 
 def test_refused_cancellation_is_settled_once_after_the_retry_is_accepted(
@@ -847,6 +1371,7 @@ def test_a_hanging_transfer_keeps_its_resources_until_the_transceiver_settles(
         assert h.effects.history == []
 
 
+@pytest.mark.post_merge
 def test_consecutive_sends_release_every_pinned_block_exactly_once() -> None:
     """Context requests hold their blocks only while a send is in flight. With
     several sends settling out of order across polls, one of them failing,
@@ -886,11 +1411,13 @@ def test_scheduler_retirement_probe_is_local_and_fresh_under_adp() -> None:
     for h in ranks:
         manager = Mock(
             spec=KVCacheManagerV2,
+            dkv=None,
             enable_joint_kv_cache_reuse=False,
             enable_block_reuse=False,
             can_share_inflight_prefix=False,
             tokens_per_block=16,
             _has_cp_helix=False,
+            max_beam_width=1,
             inforward_snapshot_rows=0,
             has_cache_tier_below_gpu=False,
             kv_connector_manager=None,
@@ -913,6 +1440,7 @@ def test_scheduler_retirement_probe_is_local_and_fresh_under_adp() -> None:
         10,
         state_value=LlmRequestState.CONTEXT_INIT.value,
         is_generation_in_progress_state=False,
+        context_current_position=0,
     )
 
     def detect_stall(rank: int) -> None:
@@ -931,16 +1459,16 @@ def test_scheduler_retirement_probe_is_local_and_fresh_under_adp() -> None:
 
     group.run(lambda rank: ranks[rank].coordinator.handle_errors_synced())
     assert all(h.coordinator.has_retiring_gen_receives for h in ranks)
-    with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-        detect_stall(0)
+    detect_stall(0)
+    assert schedulers[0]._failed_requests == [blocked]
     detect_stall(1)
     assert schedulers[1]._stalled_schedules == 0
 
     # Local retirement is equally visible before the fleet snapshot refreshes.
     ranks[1].coordinator._retiring_gen_receives.clear()
     assert all(h.coordinator.has_retiring_gen_receives for h in ranks)
-    with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-        detect_stall(1)
+    detect_stall(1)
+    assert schedulers[1]._failed_requests == [blocked]
 
 
 def test_pace_idle_observes_off_list_receive_retirement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -959,6 +1487,15 @@ def test_pace_idle_observes_off_list_receive_retirement(monkeypatch: pytest.Monk
     sleep.assert_called_once_with(0.001)
 
     h.coordinator._retiring_gen_receives.clear()
+    # A FAILED receive can still need a poll even on a vote-only rank.
+    failed = _Request(2, is_context_only_request=False, state=LlmRequestState.DISAGG_TRANS_ERROR)
+    h.active.append(failed)
+    h.transceiver.has_inflight_transfer = Mock(return_value=True)
+    sleep.reset_mock()
+    h.coordinator.pace_idle()
+    sleep.assert_called_once_with(0.001)
+    h.transceiver.has_inflight_transfer.assert_called_once_with(failed)
+    h.transceiver.has_inflight_transfer.return_value = False
     sleep.reset_mock()
     h.coordinator.pace_idle()
     sleep.assert_not_called()
@@ -991,3 +1528,81 @@ def test_pace_idle_sleeps_only_when_a_transfer_can_unblock_the_loop(
     h.coordinator.pace_idle()
 
     assert sleep.called is expect_sleep
+
+
+@pytest.mark.parametrize("single_rank_adp", [False, True])
+def test_native_send_keeps_idle_and_shutdown_polling_until_sampler_release(
+    single_rank_adp: bool,
+) -> None:
+    executor = object.__new__(PyExecutor)
+    executor.active_requests = []
+    executor.model_engine = SimpleNamespace(model=None)
+    executor.dist = SimpleNamespace(rank=0, tp_size=1, world_size=1)
+    executor.waiting_queue = Mock()
+    executor.kv_connector_manager = None
+    executor.enable_attention_dp = single_rank_adp
+    executor.is_shutdown = False
+    executor.control_requests = []
+    executor._disable_mpi = False
+    executor.enable_iter_perf_stats = False
+    executor.request_accumulated = []
+    executor.canceled_req_ids = []
+    executor.hang_detector = SimpleNamespace(pause=nullcontext)
+    executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+    executor.executor_request_queue = Mock()
+    executor.executor_request_queue.get_from_request_queue.return_value = []
+    executor.waiting_queue.__len__ = Mock(return_value=0)
+    handler = object.__new__(FinishReasonsHandler)
+    handler._stop_word_allocations = {}
+    handler._stop_word_history_slots = set()
+    executor.sampler = SimpleNamespace(release_request=handler.release_request)
+    executor.resource_manager = SimpleNamespace(free_resources=lambda req: None)
+    executor._prefetched_request_ids = set()
+    executor.draft_model_engine = None
+
+    harness = _Harness()
+    executor.kv_cache_transceiver = harness.transceiver
+    harness.transceiver.kv_transfer_poll_interval_ms = 25
+    executor._disagg_coordinator = harness.coordinator
+    executor.async_transfer_manager = harness.transfers
+    harness.effects.terminate_request = MethodType(PyExecutor._free_request_resources, executor)
+    request = _Request(1, is_finished=True, py_seq_slot=0)
+    request.py_mrope_position_delta = torch.ones((1, 1), dtype=torch.int32)
+    request_ref = weakref.ref(request)
+    tensor_ref = weakref.ref(request.py_mrope_position_delta)
+    handler._stop_word_allocations[0] = _StopWordAllocation(request, torch.zeros(1))
+    handler._stop_word_history_slots.add(0)
+    harness.send(request)
+    harness.kv_cache_manager.reset_mock()
+
+    # Ordinary idle waits retain the configured poll interval. Shutdown drains actively.
+    executor._fetch_and_enqueue_requests(executor.waiting_queue, total_num_live_requests=0)
+    timeout = executor.executor_request_queue.get_from_request_queue.call_args.args[0]
+    assert timeout.total_seconds() == 0.025
+    executor.is_shutdown = True
+    assert not executor.should_stop_processing
+    executor._fetch_and_enqueue_requests(executor.waiting_queue, total_num_live_requests=0)
+    timeout = executor.executor_request_queue.get_from_request_queue.call_args.args[0]
+    assert timeout.total_seconds() == 0
+    assert not executor.executor_request_queue.get_from_request_queue.call_args.kwargs[
+        "wait_for_batch"
+    ]
+    executor.disagg.poll_progress_when_idle()
+    assert harness.in_transfer(request)
+    assert 0 in handler._stop_word_allocations
+
+    harness.transceiver.finish_send(request)
+    executor.disagg.poll_progress_when_idle()
+    assert request.state == LlmRequestState.DISAGG_CONTEXT_COMPLETE
+    assert not harness.in_transfer(request)
+    assert handler._stop_word_allocations == {}
+    assert handler._stop_word_history_slots == set()
+    del request
+    assert request_ref() is None
+    assert tensor_ref() is None
+    assert executor.should_stop_processing
+    executor.is_shutdown = False
+    executor._fetch_and_enqueue_requests(executor.waiting_queue, total_num_live_requests=0)
+    executor.executor_request_queue.get_from_request_queue.assert_called_with(
+        None, wait_for_batch=True
+    )

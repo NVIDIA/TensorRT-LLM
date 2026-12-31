@@ -12,13 +12,19 @@ score (``anchor: relative``). ``anchors.json`` in the workspace keeps them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Iterable, Iterator, Mapping
 
-from ...infra.files import write_text_atomic
+from ...checks import accuracy, check_config
+from ...infra.files import read_json, write_json_atomic
+from ...spec.verification import Test
 
 FILENAME = "anchors.json"
+#: Per benchmark: an anchor below this cannot tell a working target from a broken one.
+PLAUSIBLE_ANCHOR: dict[str, float] = {"gsm8k": 60.0}
 
 
 @dataclass(frozen=True)
@@ -28,37 +34,70 @@ class Anchor:
     tree: str
 
 
-def _key(unit: str, gate: str, member: str | None) -> str:
-    return f"{unit}:{gate}@{member or ''}"
+def _key(unit: str, gate: str, member: str | None, protocol: Mapping[str, Any] | None) -> str:
+    encoded = json.dumps(protocol or {}, sort_keys=True).encode()
+    return f"{unit}:{gate}@{member or ''}#{hashlib.sha256(encoded).hexdigest()[:16]}"
 
 
-def _read(workspace: Path) -> dict[str, dict]:
-    try:
-        data = json.loads((Path(workspace) / FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+def placeholders(
+    workspace: Path, spec: Mapping[str, Any], test: Test, member: str, datasets: Iterable[str]
+) -> Iterator[tuple[str, float, Anchor | None]]:
+    """Low reference rows and the graph's first passing score, if already measured."""
+    for dataset in datasets:
+        plausible = PLAUSIBLE_ANCHOR.get(dataset)
+        if plausible is None:
+            continue
+        try:
+            row = accuracy.lookup_reference_row(spec, test.feature, dataset).score
+        except (KeyError, OSError, TypeError, ValueError):
+            continue  # The gate judges missing or invalid rows, not the placeholder heuristic.
+        if row < plausible:
+            yield (
+                dataset,
+                row,
+                measured(
+                    workspace,
+                    test.feature,
+                    f"{test.name}[{dataset}]",
+                    member,
+                    protocol=check_config.evaluator_kwargs(spec, test.evaluator_kwargs),
+                ),
+            )
 
 
-def measured(workspace: Path, unit: str, gate: str, member: str | None) -> Anchor | None:
+def measured(
+    workspace: Path,
+    unit: str,
+    gate: str,
+    member: str | None,
+    *,
+    protocol: Mapping[str, Any] | None = None,
+) -> Anchor | None:
     """The unit's measured anchor for ``gate`` at ``member``, if it has one."""
-    entry = _read(workspace).get(_key(unit, gate, member))
+    entry = (read_json(workspace / FILENAME) or {}).get(_key(unit, gate, member, protocol))
     if not isinstance(entry, dict) or not isinstance(entry.get("score"), (int, float)):
         return None
     return Anchor(float(entry["score"]), str(entry.get("tree") or ""))
 
 
 def record(
-    workspace: Path, unit: str, gate: str, member: str | None, score: float, tree: str
+    workspace: Path,
+    unit: str,
+    gate: str,
+    member: str | None,
+    score: float,
+    tree: str,
+    *,
+    protocol: Mapping[str, Any] | None = None,
 ) -> bool:
     """Keep ``score`` as the anchor, unless one is kept already; whether it was kept now."""
-    data = _read(workspace)
-    key = _key(unit, gate, member)
+    data = read_json(workspace / FILENAME) or {}
+    key = _key(unit, gate, member, protocol)
     if key in data:
         return False
     data[key] = {"score": float(score), "tree": tree}
-    write_text_atomic(Path(workspace) / FILENAME, json.dumps(data, indent=1, sort_keys=True))
+    write_json_atomic(workspace / FILENAME, data)
     return True
 
 
-__all__ = ["FILENAME", "Anchor", "measured", "record"]
+__all__ = ["FILENAME", "Anchor", "measured", "placeholders", "record"]

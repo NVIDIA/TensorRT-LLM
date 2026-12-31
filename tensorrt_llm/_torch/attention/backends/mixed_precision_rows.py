@@ -14,6 +14,8 @@ import triton
 import triton.language as tl
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
     from .trtllm import TrtllmAttentionMetadata
 
 
@@ -99,12 +101,12 @@ def store_mixed_precision_low_rows(metadata: "TrtllmAttentionMetadata", layer_id
 
     Called only for a layer that has a high layer (TrtllmAttentionMetadata.mixed_precision_kv_staging).
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     local_layer = manager.layer_offsets[layer_idx]
     num_seqs = metadata.num_seqs
     if num_seqs == 0:
         return
-    pool_id = int(manager.impl.get_layer_group_id(local_layer))
+    pool_id = manager._get_layer_execution_group(local_layer)
     # Block offsets as attention used them (held blocks point at the high layer's blocks) and
     # the layer's own block offsets saved before that redirect.
     redirected_offsets = metadata.kv_cache_block_offsets[pool_id]

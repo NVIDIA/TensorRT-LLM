@@ -29,9 +29,150 @@ from cbts.coverage.collection.compact_db import (
     validate_database,
     write_leaf_database,
 )
+from cbts.coverage.selection.dedup import model_identities
+from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.selection.touch_db import TouchDB
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_file_fallback_protects_imports_and_class_bodies_in_mixed_files(tmp_path: Path) -> None:
+    path = "tensorrt_llm/kernel.py"
+    source = "class Kernel:\n    def run(self):\n        return 2\n"
+    diff = "@@ -3 +3 @@\n-        return 1\n+        return 2\n"
+    touches = {
+        "import_only": {(path, "<module>")},
+        "class_only": {(path, "Kernel")},
+        "mixed": {(path, "Kernel"), (path, "Kernel.__init__")},
+        "compiled": {(path, "run")},
+    }
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="H100-1",
+        process_uid="worker",
+        touches=touches,
+        outcomes={test: "passed" for test in touches},
+    )
+    merged = tmp_path / "merged.sqlite"
+    merge_databases([leaf], merged).close()
+    with TouchDB.open(merged) as db:
+        assert db.tests_touching_file(path) == {f"H100-1/{test}" for test in touches}
+        for policy, expected in [
+            ("file", set(touches)),
+            ("importers", {"import_only"}),
+            ("ignore", set()),
+        ]:
+            selector = CoverageSelector(
+                db, tmp_path, read_source=lambda _path: source, no_data_policy=policy, min_funcs=1
+            )
+            result = selector.decide([path], {path: diff})
+            assert result.ok, result.reason
+            assert (
+                result.impacted
+                == result.dependency_impacted
+                == ({"H100": expected} if expected else {})
+            )
+            assert result.skippable == {"H100": set(touches) - expected}
+            assert not result.changed_function_tests
+
+
+def test_model_classes_require_runtime_evidence_and_union_shards(tmp_path: Path) -> None:
+    eagle = "tensorrt_llm/_torch/models/modeling_speculative.py"
+    qwen = "tensorrt_llm/_torch/models/modeling_qwen3.py"
+    deepseek = "tensorrt_llm/_torch/models/modeling_deepseekv3.py"
+    v2 = "tensorrt_llm/_torch/modeling_v2/models/qwen3/model.py"
+    leaves = []
+    for shard, touches in [
+        (
+            1,
+            {
+                "test_composite": {
+                    (eagle, "Eagle3ForCausalLM.__init__"),
+                    (qwen, "Qwen3ForCausalLM.__init__"),
+                    (qwen, "Qwen3ForCausalLM.load_weights"),
+                },
+                "test_imports": {(deepseek, "<module>"), (deepseek, "DeepseekV3ForCausalLM")},
+                "test_wrapper": {
+                    (
+                        "tensorrt_llm/_torch/models/modeling_speculative.py",
+                        "SpecDecOneEngineForCausalLM.forward",
+                    )
+                },
+                "test_v2": {(v2, "QwenCore.forward")},
+            },
+        ),
+        (2, {"test_composite": {(deepseek, "DeepseekV3ForCausalLM.forward")}}),
+    ]:
+        leaf = tmp_path / f"{shard}.sqlite"
+        write_leaf_database(
+            leaf,
+            stage=f"H100-PyTorch-{shard}",
+            process_uid=f"worker-{shard}",
+            touches=touches,
+            outcomes={test: "passed" for test in touches},
+        )
+        leaves.append(leaf)
+    merged = tmp_path / "merged.sqlite"
+    merge_databases(leaves, merged).close()
+    with TouchDB.open(merged) as database:
+        assert model_identities(database) == {
+            ("H100-PyTorch", "test_composite"): frozenset(
+                {
+                    (eagle, "Eagle3ForCausalLM"),
+                    (qwen, "Qwen3ForCausalLM"),
+                    (deepseek, "DeepseekV3ForCausalLM"),
+                }
+            ),
+            ("H100-PyTorch", "test_v2"): frozenset({(v2, "QwenCore")}),
+        }
+
+
+@pytest.mark.parametrize(
+    "nodeid",
+    [
+        "test_unittests.py::test_unittests_v2[unittest/disaggregated/test_msgspec_route.py]",
+        "disaggregated/test_disaggregated.py::test_request",
+    ],
+)
+@pytest.mark.parametrize(
+    ("outcome", "taint_kind", "drove_inference", "unsafe"),
+    [
+        ("passed", None, False, False),
+        ("passed", "attribution", False, True),
+        ("passed", "incomplete", False, True),
+        ("failed", None, False, True),
+        (None, None, False, True),
+        ("passed", None, True, True),
+    ],
+)
+def test_disaggregated_capture_trust_uses_evidence(
+    tmp_path: Path,
+    nodeid: str,
+    outcome: str | None,
+    taint_kind: str | None,
+    drove_inference: bool,
+    unsafe: bool,
+) -> None:
+    """Paths alone do not force a worker footprint; capture failures still force a run."""
+    database_path = tmp_path / "coverage.sqlite"
+    stage = "A10-PyTorch-1"
+    touches = {("tensorrt_llm/serve/openai_server.py", f"helper_{i}") for i in range(30)}
+    if drove_inference:
+        touches.add(("tensorrt_llm/llmapi/llm.py", "LLM.generate"))
+    write_leaf_database(
+        database_path,
+        stage=stage,
+        process_uid="coordinator",
+        touches={nodeid: touches},
+        outcomes={nodeid: outcome} if outcome is not None else {},
+        taints=[("worker", nodeid, taint_kind, "subscriber_confirmed_dead")]
+        if taint_kind is not None
+        else [],
+    )
+    with TouchDB.open(database_path) as database:
+        selector = CoverageSelector(database, tmp_path)
+        assert selector.untrusted_tests() == ({f"{stage}/{nodeid}"} if unsafe else set())
 
 
 def test_report_counts_tainted_complete_tests_as_unsafe(tmp_path: Path) -> None:
@@ -72,6 +213,129 @@ def _merge(inputs: list[Path], output: Path) -> None:
     connection = merge_databases(inputs, output)
     connection.close()
     validate_database(output)
+
+
+@pytest.mark.parametrize("full_html", [False, True])
+def test_html_summary_is_default_and_full_report_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_html: bool
+) -> None:
+    """Preserve publisher/history summary fields while skipping expensive pages by default."""
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="stage",
+        process_uid="coordinator",
+        touches={"test": {("tensorrt_llm/model.py", "forward")}},
+        outcomes={"test": "passed"},
+    )
+    source = tmp_path / "tensorrt_llm"
+    source.mkdir()
+    (source / "model.py").write_text("def forward(): pass\n")
+    report = tmp_path / "report"
+    if not full_html:
+
+        def fail_full_report(*args: object, **kwargs: object) -> None:
+            raise AssertionError("default summary must not generate full HTML pages")
+
+        monkeypatch.setattr(pystart_report, "write_html_tree", fail_full_report)
+    args = ["--glob", str(leaf), "--out-dir", str(report), "--source-root", str(source)]
+    if full_html:
+        args.append("--full-html")
+    result = CliRunner().invoke(pystart_report.main, args)
+    assert result.exit_code == 0, result.output
+    summary = (report / "index.html").read_text()
+    assert "1 tests · 1 product files touched · 1 data files merged." in summary
+    assert "files 1/1 (100.0%), functions 1/1 (100.0%)" in summary
+    pages = list(report.rglob("*.html"))
+    assert len(pages) == (2 if full_html else 1)
+    if full_html:
+        assert "stage/test" in next((report / "files").glob("*.html")).read_text()
+
+
+@pytest.mark.parametrize("legacy_view", [False, True])
+@pytest.mark.parametrize(
+    ("outcomes", "taint_kind", "expected_outcome"),
+    [
+        (("passed", "skipped"), None, "passed"),
+        (("skipped", "passed"), None, "passed"),
+        (("skipped",), None, "incomplete"),
+        (("skipped", "skipped"), None, "incomplete"),
+        (("passed", "failed"), None, "incomplete"),
+        (("passed", "error"), None, "incomplete"),
+        (("passed", "skipped", "failed"), None, "incomplete"),
+        (("passed", "unknown"), None, "incomplete"),
+        (("", "skipped"), None, "incomplete"),
+        (("",), None, None),
+        (("passed", "skipped"), "incomplete", "passed"),
+        (("passed", "skipped"), "attribution", "passed"),
+    ],
+)
+def test_retry_outcomes_preserve_passes_without_hiding_failures(
+    tmp_path: Path,
+    outcomes: tuple[str, ...],
+    taint_kind: str | None,
+    expected_outcome: str | None,
+    legacy_view: bool,
+) -> None:
+    """A skipped attempt does not veto a pass; failures and taints remain unsafe."""
+    nodeid = "test_unittests.py::test_unittests_v2[unittest/_torch/debugger]"
+    stage = "DGX_H100-PyTorch-6"
+    leaves = []
+    for index, outcome in enumerate(outcomes):
+        leaf = tmp_path / f"attempt-{index}.sqlite"
+        write_leaf_database(
+            leaf,
+            stage=stage,
+            process_uid=f"attempt-{index}",
+            touches={nodeid: {("tensorrt_llm/debug.py", f"helper_{i}") for i in range(30)}},
+            outcomes={nodeid: outcome} if outcome else {},
+            taints=[(f"attempt-{index}", nodeid, taint_kind, "subscriber_confirmed_dead")]
+            if taint_kind is not None and index == len(outcomes) - 1
+            else [],
+        )
+        leaves.append(leaf)
+
+    merged = tmp_path / "merged.sqlite"
+    _merge(leaves, merged)
+    qualified_test = f"{stage}/{nodeid}"
+    if legacy_view:
+        # Existing schema-5 artifacts store the old outcome reducer in their view.
+        with sqlite3.connect(merged) as connection:
+            view_sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE name='test_case_meta'"
+            ).fetchone()[0]
+            connection.execute("DROP VIEW test_case_meta")
+            connection.execute(
+                view_sql.replace("NOT IN ('', 'passed', 'skipped')", "NOT IN ('', 'passed')")
+            )
+    else:
+        assert _rows(merged, "SELECT outcome FROM test_case_meta") == [(expected_outcome,)]
+
+    with TouchDB.open(merged) as database:
+        unsafe = expected_outcome != "passed" or taint_kind is not None
+        expected = {qualified_test} if unsafe else set()
+        assert database.incomplete_capture_tests() == expected
+        assert CoverageSelector(database, tmp_path).untrusted_tests() == expected
+
+
+def test_pass_in_another_stage_does_not_validate_a_skipped_capture(tmp_path: Path) -> None:
+    """Outcome reduction is scoped to a test and stage, not just the test name."""
+    nodeid = "test_unittests.py::test_unittests_v2[unittest/_torch/debugger]"
+    leaves = []
+    for stage, outcome in [("A10-PyTorch-1", "passed"), ("DGX_H100-PyTorch-6", "skipped")]:
+        leaf = tmp_path / f"{stage}.sqlite"
+        write_leaf_database(
+            leaf,
+            stage=stage,
+            process_uid="coordinator",
+            touches={nodeid: {("tensorrt_llm/debug.py", "helper")}},
+            outcomes={nodeid: outcome},
+        )
+        leaves.append(leaf)
+    merged = tmp_path / "merged.sqlite"
+    _merge(leaves, merged)
+    with TouchDB.open(merged) as database:
+        assert database.incomplete_capture_tests() == {f"DGX_H100-PyTorch-6/{nodeid}"}
 
 
 @pytest.mark.parametrize(
@@ -300,7 +564,6 @@ class CompactDatabaseTest(unittest.TestCase):
                     database.untrusted_tests(
                         "tensorrt_llm/worker.py",
                         (("tensorrt_llm/a.py", "run"),),
-                        (),
                         2,
                     ),
                     {sbsa_test},
@@ -495,3 +758,25 @@ class ProcessDiagnosticTest(unittest.TestCase):
                 ),
                 [("cmdline", "python3 worker.py")],
             )
+
+
+def test_uncovered_function_protects_declaration_only_file(tmp_path: Path) -> None:
+    path = "tensorrt_llm/example.py"
+    source = "class Config:\n    def run(self):\n        return 2\n"
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="H100-1",
+        process_uid="worker",
+        touches={"load": {(path, "<module>"), (path, "Config")}},
+        outcomes={"load": "passed"},
+    )
+    merged = tmp_path / "merged.sqlite"
+    merge_databases([leaf], merged).close()
+    with TouchDB.open(merged) as db:
+        result = CoverageSelector(db, tmp_path, read_source=lambda _: source, min_funcs=1).decide(
+            [path], {path: "@@ -3 +3 @@\n-        return 1\n+        return 2\n"}
+        )
+    assert result.ok, result.reason
+    assert result.impacted == result.dependency_impacted == {"H100": {"load"}}
+    assert not result.skippable["H100"]

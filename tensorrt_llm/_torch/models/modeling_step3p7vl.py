@@ -23,17 +23,21 @@ single bf16 Linear from ``4 * width`` to ``text_config.hidden_size``.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from PIL import Image
 from torch import nn
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
+from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedTokenizerBase
 from transformers.activations import ACT2FN
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
+from tensorrt_llm.inputs.tokenization import MediaTokenizer, _tokenize_ids
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range, prefer_pinned
@@ -59,7 +63,6 @@ from ..peft.lora.ownership import DecoderLoraOwner
 from ..speculative import SpecMetadata
 from .modeling_multimodal_encoder import MultimodalEncoderMixin
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     find_input_mm_embeds,
     fuse_input_embeds,
     get_multimodal_embeddings,
@@ -71,6 +74,9 @@ from .modeling_step3p7 import (
     _normalize_torch_dtype,
 )
 from .modeling_utils import register_auto_model, register_vision_encoder
+
+if TYPE_CHECKING:
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
 
 # ---------------------------------------------------------------------------
 # Vision tower
@@ -616,6 +622,7 @@ class Step3p7VisionEncoder(nn.Module, MultimodalEncoderMixin):
         if self.posemb_grid_size == grid_h and self.posemb_grid_size == grid_w:
             return self.positional_embedding[None, ...]
         pos_embed = self.positional_embedding
+        cls_token_embed = None
         if self.use_cls_token:
             cls_token_embed, pos_embed = pos_embed[:1], pos_embed[1:]
         pos_embed = (
@@ -730,7 +737,9 @@ class Step3p7VisionTower(nn.Module):
         vision_model_config = ModelConfig(
             pretrained_config=vision_config,
             mapping=Mapping(world_size=1, tp_size=1, rank=0),
-            attn_backend=getattr(model_config, "attn_backend", "TRTLLM"),
+            attn_backend=model_config.get_encoder_attention_backend(
+                "vision", model_config.attn_backend
+            ),
             skip_create_weights_in_init=False,
         )
         self.vision_model = Step3p7VisionEncoder(
@@ -987,6 +996,79 @@ class Step3p7VisionTower(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class _Step3p7MediaTokenizer(MediaTokenizer):
+    _markers = (
+        "<|im_start|>",
+        "<|im_end|>",
+        "<im_start>",
+        "<im_end>",
+        "<patch_start>",
+        "<patch_end>",
+        "<patch_newline>",
+    )
+    _media_markers = _markers[2:]
+    _added_vocab_pattern = r"<[^<>]+>"
+    _bos_id = 0
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        from transformers import PreTrainedTokenizerFast
+
+        cls = type(processor)
+        return (
+            cls.__name__ == "Step3VLProcessor"
+            and cls.__module__.endswith(".processing_step3")
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+    @classmethod
+    def _supports_normalized(cls, content: str) -> bool:
+        # The empty normalizer leaves other bracketed tokens intact between raw markers.
+        return content not in cls._markers
+
+    @staticmethod
+    def _supports_backend(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers import normalizers, pre_tokenizers
+
+        backend = tokenizer.backend_tokenizer
+        pre = backend.pre_tokenizer
+        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
+        return (
+            isinstance(backend.normalizer, normalizers.Sequence)
+            and backend.normalizer.__getstate__() == normalizers.Sequence([]).__getstate__()
+            and len(parts) == 4
+            and all(isinstance(part, pre_tokenizers.Split) for part in parts[:-1])
+            and isinstance(parts[-1], pre_tokenizers.ByteLevel)
+            and not parts[-1].add_prefix_space
+        )
+
+    @classmethod
+    def _supports_output(cls, tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        bos = "<｜begin▁of▁sentence｜>"
+        expected = TemplateProcessing(
+            single=f"{bos} $A",
+            pair=f"{bos} $A {bos}:1 $B:1",
+            special_tokens=[(bos, cls._bos_id)],
+        )
+        post = tokenizer.backend_tokenizer.post_processor
+        return (
+            isinstance(post, TemplateProcessing) and post.__getstate__() == expected.__getstate__()
+        )
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if kwargs or len(prompt) < self._min_chars:
+            return None
+        from transformers import BatchEncoding
+
+        # Apply the template once, even when the chat text already starts with BOS.
+        data = self._encode(prompt)
+        data["input_ids"][0].insert(0, self._bos_id)
+        data["attention_mask"][0].insert(0, 1)
+        return BatchEncoding(data)
+
+
 class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
     """Input processor wrapping the HF ``Step3VLProcessor`` (remote code).
 
@@ -999,12 +1081,16 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
     embeds those normally.
     """
 
+    supports_tokenization_cache = True
+    media_tokenizer = _Step3p7MediaTokenizer
+
     def __init__(
         self,
         model_path: str,
         config: PretrainedConfig,
-        tokenizer: Optional[AutoTokenizer],
+        tokenizer: Optional[PreTrainedTokenizerBase],
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -1012,9 +1098,10 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
-        self._tokenizer = (
+        self._tokenizer: PreTrainedTokenizerBase = (
             tokenizer
             if tokenizer is not None
             else AutoTokenizer.from_pretrained(model_path, trust_remote_code=trust_remote_code)
@@ -1067,7 +1154,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         self._vocab_size = int(getattr(text_config, "vocab_size", 0))
         self._tllm_multimodal_token_id = self._vocab_size + 1
 
-        hf_tok = getattr(self._tokenizer, "tokenizer", self._tokenizer)
+        hf_tok: PreTrainedTokenizerBase = getattr(self._tokenizer, "tokenizer", self._tokenizer)
         special_token_ids: List[int] = []
         for tok in ("<im_start>", "<im_end>", "<patch_start>", "<patch_end>", "<patch_newline>"):
             try:
@@ -1086,6 +1173,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
                 break
             special_token_ids.append(int(tok_id))
         self._mm_special_token_ids = special_token_ids
+        self._init_media_tokenization_cache(self._processor)
 
     # ------- BaseMultimodalInputProcessor required properties -------------
 
@@ -1094,7 +1182,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         return self._processor
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -1109,25 +1197,6 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
 
     def get_vocab_size(self) -> int:
         return self._vocab_size
-
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: Union[Image.Image, torch.Tensor],
-        **kwargs,
-    ) -> int:
-        """Total prompt tokens for one image, framing tokens included.
-
-        Delegates to the remote processor's ``get_num_image_tokens`` (which
-        accounts for ``<patch_start>``/``<patch_end>``/``<patch_newline>`` per
-        tile and ``<im_start>``/``<im_end>`` for the global features), so the
-        count matches the contiguous span produced by ``call_with_text_prompt``.
-        """
-        if isinstance(image, torch.Tensor):
-            height, width = int(image.shape[-2]), int(image.shape[-1])
-        else:
-            width, height = image.width, image.height
-        return int(self._processor.get_num_image_tokens(width, height))
 
     def get_mm_token_ids(self) -> Optional[torch.Tensor]:
         """Token ids forming one logical image unit (embed slots + framing).
@@ -1153,6 +1222,14 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
             return None
         return torch.tensor(self._mm_special_token_ids)
 
+    def get_mm_framing_token_ids(self):
+        if not self._mm_special_token_ids:
+            return {}
+        im_start, im_end, patch_start = self._mm_special_token_ids[:3]
+        # An image opens with its first patch block, or with the full image
+        # when it has none, and closes with the full image.
+        return {"image": ([[patch_start], [im_start]], [[im_end]])}
+
     @torch.inference_mode()
     def call_with_text_prompt(
         self, inputs: TextPrompt, sampling_params: SamplingParams
@@ -1162,8 +1239,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         images = mm_data.get("image", []) if isinstance(mm_data, dict) else []
 
         if not images:
-            token_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
-            return token_ids.to(torch.int32).tolist(), {}
+            return _tokenize_ids(self._tokenizer, text_prompt, int32=True), {}
 
         processed = self._processor(
             text=text_prompt,
@@ -1181,16 +1257,24 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         multimodal_data: Dict[str, Any] = {"image": {}}
         image_dict = multimodal_data["image"]
         image_dict["pixel_values"] = processed["pixel_values"].to(self._dtype)
-        if "patch_pixel_values" in processed:
-            image_dict["patch_pixel_values"] = processed["patch_pixel_values"].to(self._dtype)
-        if "num_patches" in processed:
-            np_val = processed["num_patches"]
+        if (patch_pixels := processed.get("patch_pixel_values")) is not None:
+            image_dict["patch_pixel_values"] = patch_pixels.to(self._dtype)
+        if (np_val := processed.get("num_patches")) is not None:
             image_dict["num_patches"] = (
                 np_val.tolist() if isinstance(np_val, torch.Tensor) else list(np_val)
             )
-        if "patch_newline_mask" in processed:
-            image_dict["patch_newline_mask"] = processed["patch_newline_mask"]
+        if (newline_mask := processed.get("patch_newline_mask")) is not None:
+            image_dict["patch_newline_mask"] = newline_mask
 
+        if self._mm_special_token_ids:
+            # Each item ends with its full image, after any local patch blocks.
+            image_ends = input_ids == self._mm_special_token_ids[1]
+            cumulative = (input_ids == sentinel).cumsum(0)[image_ends]
+            if len(cumulative) == len(images):
+                counts = cumulative.diff(prepend=cumulative.new_zeros(1)).tolist()
+                multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))], output_embedding_lengths=counts
+                )
         return input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 
 
@@ -1218,6 +1302,10 @@ class Step3p7VLForConditionalGeneration(nn.Module):
     benchmarks continue to use the original Step3p7 text path.
     """
 
+    supported_encoder_attention_backends = {
+        "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
+    }
+
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
@@ -1238,7 +1326,7 @@ class Step3p7VLForConditionalGeneration(nn.Module):
         # so its PerceptionEncoder / HF submodules allocate real tensors instead
         # of meta tensors. This keeps the large text LLM on the fast meta-init
         # path while avoiding leftover meta tensors that would crash at runtime.
-        # Stays None in the disaggregated decode worker.
+        # Stays None with disable_mm_encoder.
         self.mm_encoder = None
 
     # ----- engine-facing surface (delegate to the inner causal LM) -------
@@ -1301,7 +1389,11 @@ class Step3p7VLForConditionalGeneration(nn.Module):
         allow_partial_loading: bool = False,
     ):
         """Split vision/text weights and delegate to the inner LM loader."""
-        if self.mm_encoder is None and not _is_mm_disagg() and hasattr(weights, "items"):
+        if (
+            self.mm_encoder is None
+            and not self.model_config.disable_mm_encoder
+            and hasattr(weights, "items")
+        ):
             # Construct the vision tower here, outside MetaInitMode, so its
             # PerceptionEncoder / HF submodules allocate real tensors. Move it
             # straight to CUDA (model_loader already ran model.to("cuda") for

@@ -118,6 +118,7 @@ class DWDPWeightManager:
     """
 
     __slots__ = (
+        "__weakref__",
         "_weight_buffer",
         "_peer_views",
         "_peer_ranges",
@@ -309,10 +310,26 @@ class DWDPWeightManager:
             f"batched={self._use_batched_prefetch}"
         )
 
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(
+            providers.DwdpExpertWeightsProvider, self, weight_buffer.device_id
+        )
+
     @property
     def weight_buffer(self) -> WeightBuffer:
         """The underlying WeightBuffer."""
         return self._weight_buffer
+
+    @property
+    def local_bytes_outside_torch(self) -> int:
+        """Device memory of this rank's own expert shards, held outside PyTorch.
+
+        The shards live in local fabric handles once the transport is set up;
+        0 before that and after :meth:`release`.
+        """
+        transport = self._transport
+        return transport.local_bytes_outside_torch if transport is not None else 0
 
     @property
     def dwdp_rank(self) -> int:

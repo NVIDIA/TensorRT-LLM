@@ -90,7 +90,8 @@ __global__ void smallBatchSplitOutputKernel(FusedSamplingParams params)
     }
     __syncthreads();
     OnlineSoftmax const rowStats = sRowStats;
-    if (rp.needTopK || rp.needMinP)
+    // The finalize CTA of a greedy row needs only the merged statistics written above.
+    if (rp.greedy || rp.needTopK || rp.needMinP)
     {
         return;
     }
@@ -211,6 +212,19 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
     int const vocabSize = params.vocabSize;
     RowParams const rp = loadRowParams(params, row);
     __shared__ FusedSamplingShared<kWideBlock> shared;
+    float* const rowProbs = params.outputProbs + static_cast<size_t>(row) * vocabSize;
+    if (rp.greedy)
+    {
+        // The row's scratch header holds the merged statistics: read the argmax before the one-hot
+        // overwrites it.
+        if (tid == 0)
+        {
+            shared.argmax = reinterpret_cast<OnlineSoftmax const*>(rowProbs + kMergedStatsOffset)->argmax;
+        }
+        __syncthreads();
+        writeGreedyRow<NEED_TOKENS, true>(params, row, shared.argmax, rowProbs);
+        return;
+    }
     if (rp.needTopK || rp.needMinP)
     {
         fusedSamplingBody<T, kWideBlock, NEED_TOKENS, true, true>(params, shared);
@@ -218,7 +232,6 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
     }
 
     T const* rowLogits = static_cast<T const*>(params.logits) + static_cast<size_t>(row) * vocabSize;
-    float* rowProbs = params.outputProbs + static_cast<size_t>(row) * vocabSize;
     using BlockReduceF = cub::BlockReduce<float, kWideBlock>;
     using BlockScanF = cub::BlockScan<float, kWideBlock>;
     auto& temp = shared.temp;

@@ -349,6 +349,14 @@ def test_asking_for_an_hf_processor_says_why_there_is_none():
         _ = processor.processor
 
 
+def _expanded_count(processor, modality, item):
+    ids, extra = processor.call_with_text_prompt(
+        {"prompt": f"<{modality}>", "multi_modal_data": {modality: [item]}}, SamplingParams()
+    )
+    metadata = processor.get_mm_item_metadata(ids, extra["multimodal_data"])
+    return metadata.output_embedding_lengths[0]
+
+
 def test_a_still_image_counts_one_clip_not_patch_temporal_clips():
     """`patch_temporal` packs frames into a clip; it is not a clip count.
 
@@ -369,7 +377,7 @@ def test_a_still_image_counts_one_clip_not_patch_temporal_clips():
     cfg = processor.config.vision_config
 
     for width, height in ((448, 448), (640, 480), (84, 448), (1296, 968)):
-        reported = processor.get_num_tokens_per_image(image=Image.new("RGB", (width, height)))
+        reported = _expanded_count(processor, "image", Image.new("RGB", (width, height)))
         canvas_w, canvas_h = least_distortion_fit(
             width,
             height,
@@ -382,8 +390,7 @@ def test_a_still_image_counts_one_clip_not_patch_temporal_clips():
             (1, canvas_h // cfg.patch_size, canvas_w // cfg.patch_size), cfg
         )
         assert reported == truth, (
-            f"{width}x{height}: get_num_tokens_per_image says {reported}, "
-            f"the preprocessing says {truth}"
+            f"{width}x{height}: the expanded image has {reported}, the preprocessing says {truth}"
         )
 
 
@@ -621,11 +628,9 @@ def test_the_framework_asks_for_an_image_not_for_its_dimensions():
     processor = _build_processor()
     width, height = 640, 480
 
-    from_pil = processor.get_num_tokens_per_image(image=_pil(width, height))
-    from_chw = processor.get_num_tokens_per_image(image=torch.zeros(3, height, width))
-    from_hwc = processor.get_num_tokens_per_image(
-        image=np.zeros((height, width, 3), dtype=np.uint8)
-    )
+    from_pil = _expanded_count(processor, "image", _pil(width, height))
+    from_chw = _expanded_count(processor, "image", torch.zeros(3, height, width))
+    from_hwc = _expanded_count(processor, "image", np.zeros((height, width, 3), dtype=np.uint8))
 
     assert from_pil > 0
     assert from_pil == from_chw == from_hwc
@@ -641,7 +646,9 @@ def test_the_framework_can_count_a_video():
     processor = _build_processor()
     frames = [_pil(112, 112) for _ in range(8)]
 
-    counted = processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 4.0})
+    counted = _expanded_count(
+        processor, "video", SimpleNamespace(frames=frames, metadata={"fps": 4.0})
+    )
     _, grid, _ = preprocess_video(frames, 4.0, processor.config.vision_config)
     assert counted == num_placeholder_rows(grid, processor.config.vision_config)
 
@@ -668,8 +675,8 @@ def test_the_checkpoints_declared_video_budget_reaches_the_count(tmp_path):
     frames = [_pil(64, 64) for _ in range(4)]
     metadata = {"fps": 1.0}
 
-    default_count = _build_processor().get_num_tokens_per_video(
-        video=frames, video_metadata=metadata
+    default_count = _expanded_count(
+        _build_processor(), "video", SimpleNamespace(frames=frames, metadata=metadata)
     )
     assert default_count == 2 * 144, "two clips at the 144-token default"
 
@@ -679,14 +686,17 @@ def test_the_checkpoints_declared_video_budget_reaches_the_count(tmp_path):
     declared = MuseSparkInputProcessor(
         model_path=str(tmp_path), config=_tiny_vision_config(), tokenizer=_StubTokenizer()
     )
-    assert declared.get_num_tokens_per_video(video=frames, video_metadata=metadata) == 2 * 256
+    assert (
+        _expanded_count(declared, "video", SimpleNamespace(frames=frames, metadata=metadata))
+        == 2 * 256
+    )
 
 
 def test_counting_a_video_without_a_frame_rate_says_why():
     """No safe default: 2 fps out of the source rate decides the frame count."""
     processor = _build_processor()
     with pytest.raises(ValueError, match="frame rate"):
-        processor.get_num_tokens_per_video(video=[_pil(112, 112)], video_metadata={})
+        _expanded_count(processor, "video", SimpleNamespace(frames=[_pil(112, 112)], metadata={}))
 
 
 class _AudioStubTokenizer(_StubTokenizer):
@@ -715,10 +725,7 @@ def _audio_item(kind):
 
 @pytest.mark.parametrize("kind", ["bare-24k", "pair-16k", "dict-44k1"])
 def test_counting_an_audio_item_matches_its_expansion(kind):
-    """`find_mm_token_lengths` counts each item without the request's
-    processor kwargs, so the expansion must follow from the item alone: a
-    `sample_rate` kwarg must not resample a bare array behind the count's back.
-    """
+    """The audio item metadata agrees with its expanded prompt."""
     pytest.importorskip("librosa")
     from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
         MuseSparkInputProcessor,
@@ -732,7 +739,7 @@ def test_counting_an_audio_item_matches_its_expansion(kind):
     )
     item = _audio_item(kind)
 
-    ids, _ = processor.call_with_text_prompt(
+    ids, extra = processor.call_with_text_prompt(
         {
             "prompt": "describe <audio>",
             "multi_modal_data": {"audio": [item]},
@@ -740,7 +747,11 @@ def test_counting_an_audio_item_matches_its_expansion(kind):
         },
         SamplingParams(),
     )
-    assert ids.count(AUDIO_TOKEN_IDS["audio"]) == processor.get_num_tokens_per_audio(audio=item)
+    assert extra is not None
+    metadata = processor.get_mm_item_metadata(ids, extra["multimodal_data"])
+    assert metadata is not None
+    assert ids.count(AUDIO_TOKEN_IDS["audio"]) > 0
+    assert metadata.output_embedding_lengths == (ids.count(AUDIO_TOKEN_IDS["audio"]),)
 
 
 def test_the_multimodal_ids_do_not_route_through_the_absent_processor():
@@ -855,7 +866,6 @@ def test_the_geometry_only_copy_builds_without_a_tokenizer():
     processor = MuseSparkInputProcessor(
         model_path="/nonexistent/checkpoint", config=_tiny_vision_config(), tokenizer=None
     )
-    assert processor.get_num_tokens_per_image(image=_pil(448, 448)) > 0
     assert processor.get_mm_max_tokens_per_item()["image"] > 0
     assert (
         processor.get_dummy_mm_data(
@@ -875,13 +885,15 @@ def test_a_missing_tokenizer_is_built_from_the_checkpoint():
     that copy still tokenizes."""
     import os  # noqa: PLC0415
 
+    from utils.llm_data import get_checkpoint  # noqa: PLC0415
+
     from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
         MuseSparkInputProcessor,
     )
 
-    checkpoint = os.environ.get("MUSESPARK_OPEN_TOKENIZER")
-    if not checkpoint:
-        pytest.skip("MUSESPARK_OPEN_TOKENIZER unset: no checkpoint to build a tokenizer from")
+    checkpoint = os.environ.get("MUSESPARK_OPEN_TOKENIZER") or get_checkpoint(
+        "Muse-Spark-Open-816B-A42B-NVFP4"
+    )
 
     processor = MuseSparkInputProcessor(
         model_path=checkpoint, config=_tiny_vision_config(), tokenizer=None
@@ -1067,16 +1079,6 @@ def test_the_dummy_batch_fits_the_aggregate_encoder_budget():
             assert described == item["pixel_values"].shape[0]
 
 
-def test_the_model_asks_the_loaders_for_pil():
-    """The framework's default is `pt` -- a float32 CHW tensor in 0..1 -- and
-    this preprocessing is written against PIL. Declaring the format is the
-    framework's own mechanism rather than converting on every request."""
-    processor = _build_processor()
-    prefs = processor.get_preferred_media_io_kwargs()
-    assert prefs["image"]["format"] == "pil"
-    assert prefs["video"]["format"] == "pil"
-
-
 def test_the_model_declares_its_own_video_sampling():
     """The video loader defaults to `num_frames=10, fps=30` -- 10 frames per
     video regardless of length -- while this model's sampling policy is
@@ -1084,10 +1086,7 @@ def test_the_model_declares_its_own_video_sampling():
     here, a bare serve boot hands the model 10 frames per video with no error
     anywhere: a silent quality collapse on video inputs."""
     prefs = _build_processor().get_preferred_media_io_kwargs()
-    assert prefs["video"]["num_frames"] == 96
-    assert prefs["video"]["fps"] == 2.0
-    # Frame sampling is a video concept; the image loader takes neither key.
-    assert set(prefs["image"]) == {"format"}
+    assert prefs == {"video": {"num_frames": 96, "fps": 2.0}}
 
 
 def test_video_sampling_prefs_follow_the_processor_config(tmp_path):
@@ -1351,39 +1350,89 @@ def test_the_merge_hooks_are_the_raw_embedding_and_the_embed_carrying_ids():
     assert wrapper.embedding_dtype == llm.model.embed_tokens.weight.dtype
 
 
-def test_spec_metadata_and_lora_params_reach_the_decoder():
+def test_speculative_decoding_and_lora_arguments_reach_the_decoder():
     """The mixin's default `get_language_model_extra_forward_kwargs` returns `{}`.
 
-    The decoder's `forward` defaults both arguments to None rather than
-    complaining, so dropping them would be silent.
+    The decoder's `forward` defaults these arguments to None rather than
+    complaining, so dropping them would be silent. A one-engine drafter needs
+    `resource_manager` to find the KV cache manager it shares with the target,
+    and `orig_input_ids` for the prompt's tokens when media replaced
+    `input_ids` with `inputs_embeds`.
     """
     llm = _RecordingLLM()
     wrapper = _wrapper_with(llm)
 
     spec = object()
     lora = {"whatever": 1}
+    resource_manager = object()
+    raw_input_ids = torch.arange(3, dtype=torch.int32)
     extra = wrapper.get_language_model_extra_forward_kwargs(
-        raw_input_ids=None,
+        raw_input_ids=raw_input_ids,
         position_ids=None,
         mm_inputs=None,
         spec_metadata=spec,
         lora_params=lora,
+        resource_manager=resource_manager,
         text_token_indices=None,
     )
 
-    assert extra == {"spec_metadata": spec, "lora_params": lora}
+    assert extra == {
+        "spec_metadata": spec,
+        "lora_params": lora,
+        "resource_manager": resource_manager,
+        "orig_input_ids": raw_input_ids,
+    }
 
     # And end to end through the mixin's forward: the decoder stub records them.
+    input_ids = torch.arange(3, dtype=torch.int32)
     wrapper.forward(
         attn_metadata=_attn(num_contexts=0, num_generations=1),
-        input_ids=torch.arange(3, dtype=torch.int32),
+        input_ids=input_ids,
         position_ids=torch.arange(3, dtype=torch.int32),
         spec_metadata=spec,
         lora_params=lora,
+        resource_manager=resource_manager,
     )
     call = llm.calls[0]
     assert call["spec_metadata"] is spec
     assert call["lora_params"] is lora
+    assert call["resource_manager"] is resource_manager
+    assert call["orig_input_ids"] is input_ids
+
+
+def test_a_media_step_passes_the_prompt_ids_beside_the_merged_embeddings(monkeypatch):
+    """Once media is merged, the decoder gets `inputs_embeds` and no `input_ids`.
+
+    A one-engine drafter then reads the prompt's token IDs from
+    `orig_input_ids`. The merge itself is stubbed: this pins what the wrapper
+    hands the decoder after it.
+    """
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (  # noqa: PLC0415
+        PreparedLlmInputs,
+    )
+
+    llm = _RecordingLLM()
+    wrapper = _wrapper_with(llm)
+    input_ids = torch.arange(5, dtype=torch.int32)
+    merged = torch.zeros(5, llm.config.hidden_size)
+    monkeypatch.setattr(
+        wrapper,
+        "prepare_multimodal_inputs",
+        lambda **kwargs: PreparedLlmInputs(input_ids=None, inputs_embeds=merged),
+    )
+
+    wrapper.forward(
+        attn_metadata=_attn(num_contexts=1),
+        input_ids=input_ids,
+        position_ids=torch.arange(5, dtype=torch.int32),
+        spec_metadata=object(),
+        multimodal_params=[object()],
+    )
+
+    call = llm.calls[0]
+    assert call["input_ids"] is None
+    assert call["inputs_embeds"] is merged
+    assert call["orig_input_ids"] is input_ids
 
 
 def test_the_mixins_opt_in_features_stay_off():
@@ -1400,6 +1449,44 @@ def test_the_mixins_opt_in_features_stay_off():
 
     assert Omni.supports_encoder_cache is False
     assert Omni.supports_mm_encoder_item_scheduling is False
+
+
+def test_the_wrapper_opts_into_breakable_prefill_graphs():
+    """The engine refuses breakable prefill for a mixin model without the flag."""
+    from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
+        MuseSparkForConditionalGeneration as Omni,
+    )
+
+    assert vars(Omni)["supports_multimodal_breakable_cuda_graph"] is True
+
+
+def test_text_and_media_steps_stage_the_same_breakable_body_inputs():
+    """Text and media steps replay one captured decoder body.
+
+    Both stage `[num_tokens, hidden_size]` raw embeddings and no token IDs, so
+    neither kind of step falls back to eager for having a different input
+    tree. Text rows are the raw embedding: the decoder body applies its norm
+    itself.
+    """
+    llm = _RecordingLLM()
+    with torch.no_grad():
+        llm.model.embed_tokens.weight.normal_()
+    wrapper = _wrapper_with(llm)
+    input_ids = torch.tensor([1, 2, 3])
+    text = {"input_ids": input_ids, "inputs_embeds": None}
+    media = {"input_ids": None, "inputs_embeds": torch.randn(3, llm.config.hidden_size)}
+
+    staged_text = wrapper.prepare_breakable_cuda_graph_inputs(text)
+    staged_media = wrapper.prepare_breakable_cuda_graph_inputs(media)
+
+    assert staged_text.keys() == staged_media.keys()
+    assert staged_text["input_ids"] is None and staged_media["input_ids"] is None
+    assert staged_text["inputs_embeds"].shape == staged_media["inputs_embeds"].shape
+    assert staged_text["inputs_embeds"].dtype == staged_media["inputs_embeds"].dtype
+    torch.testing.assert_close(
+        staged_text["inputs_embeds"], llm.model.embed_tokens(input_ids), atol=0, rtol=0
+    )
+    assert text["input_ids"] is input_ids
 
 
 # -- encoder row order ------------------------------------------------------

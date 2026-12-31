@@ -5,7 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Vendor source toolkit
 
-These tools work with any vendor key in `3rdparty/vendor_sources.lock.yaml`.
+These tools work with any vendor key in the repository lock
+`3rdparty/vendor_sources.lock.yaml` or in a scoped vendor lock
+`<scope>/3rdparty/vendor_sources.lock.yaml`. Pass `--lock` to `promote.py` and
+`bot.py` for a vendor in a scoped vendor lock.
 They contain no operator credentials, personal repository defaults, or private
 configuration. Use Python 3.10+, Git, PyYAML, and, for GitHub promotion/monitoring,
 an authenticated `gh` CLI. Promotion and monitoring currently support GitHub.com
@@ -111,6 +114,22 @@ CI-skip path, and enable auto-merge. Review dismissal can require additional
 repository authorization. No GitHub App, repository-admin access, webhook
 server, or systemd unit is required merely to run the monitor. Repository rules,
 SSO/token policies, CI-bot authorization, and required owner reviews still apply.
+
+For `NVIDIA/TensorRT-LLM`, the publishing monitor uses `curl` to request an initial
+review of each new promotion PR. It sends the follow-up PR number and uses
+`INFERENCE_API_KEY` as the bearer token for the
+[TensorRT-LLM review agent](https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/).
+Export only an NVIDIA inference hub token authorized for this service.
+Unset `INFERENCE_API_KEY` before launch if it contains another provider's key
+or you do not want automatic reviews.
+
+The monitor makes **at most one attempt** when it creates the PR. It logs a
+warning if curl is unavailable, the request fails, or the ten-second deadline
+expires. CI skip and auto-merge continue. Dry runs, manual promotions, and
+resumed PRs do not request reviews. If the monitor stops after PR creation but
+before the request, recovery does not submit it. Check for an existing review
+before requesting a missed one. Comment `@trtllm-review-agent please help review it`
+on the promotion PR to request one manually.
 
 Run only one **publishing** monitor per consumer repository/base/vendor. If
 multiple monitors share a canonical source branch, serialize their publications
@@ -243,13 +262,35 @@ python scripts/vendor/bot.py run \
 
 For PrimTS, use vendor `flashinfer-prims-ts`, upstream
 `flashinfer-ai/flashinfer`, and the operator's current canonical fork/branch.
+For a vendor in a scoped vendor lock, add
+`--lock <scope>/3rdparty/vendor_sources.lock.yaml`.
 The canonical repository is always explicit: the bot never adopts a contributor
 fork as the publishing destination merely because it appears in a lock or PR.
 
 Omit `--once` to run continuously in the foreground. Add **both** `--daemon` and
 `--publish` to detach and enable remote writes. `--daemon` alone remains dry-run.
-The bot always enables squash auto-merge when publishing. It retains the
-complete signed-off provenance message and verifies the final merge later.
+The bot requests a squash merge when publishing. On a base branch with a
+squash merge queue, it enqueues the reviewed head if eligible or enables
+auto-merge while checks and owner reviews are pending. GitHub chooses the
+queued squash message. The follow-up head retains the signed-off provenance.
+The publisher cancels a pending merge only if it previously verified that PR's
+identity and signed promotion commit on the planned base in this session.
+It can then cancel a rejected promotion even if its head or base changes.
+It checks both queue membership and pending auto-merge, including a request
+that enters the queue during cancellation. Dry runs never cancel requests.
+
+The fork and branch alone do not authorize cancellation. After a restart,
+the publisher cannot assume that an off-base PR was a verified promotion.
+It stops and reports the PR number and merge state, or says the state is unknown.
+Inspect the PR and cancel the pending merge manually if necessary.
+
+**Unattended publishing without a merge queue:** Require server-side rules that
+let the publishing identity merge only into the planned destination branch.
+Rules on the planned branch alone do not restrict other destinations.
+GitHub checks the expected head SHA, but its merge mutation cannot bind the base branch.
+A retarget after the final check can therefore send a merge to another branch.
+The monitor cannot undo a completed merge. If you cannot enforce this restriction,
+leave the monitor in dry-run mode and publish manually without `--auto-merge`.
 
 ```bash
 python scripts/vendor/bot.py status --workdir /path/to/private/vendor-bot-state
@@ -423,6 +464,7 @@ The JSON separates process liveness from work completion:
 | --- | --- |
 | `running`, `pid`, `publish` | Process lock held, recorded PID, and whether remote writes are enabled; not a health verdict |
 | `vendor`, `base_branch`, `canonical_repo`, `canonical_branch` | Cached monitor scope and publishing destination; verify these after a restart or migration |
+| `lock` | Vendor lock the workdir monitors; settings saved without a lock report the repository lock |
 | `refresh_branches`, `migration` | Explicit refresh-target policy and last verified canonical-branch migration; not authorization to publish to a refresh target |
 | `operation`, `progress_at` | Current phase/PR/start time and last worker checkpoint |
 | `counts` | Current poll's scanned records, tracked lock PRs, relevant vendor updates, processed PRs, author-blocked PRs, and errors |
@@ -430,7 +472,7 @@ The JSON separates process liveness from work completion:
 | `last_successful_poll` | Last completed poll with no blocked PRs or processing errors; not a code-review approval or guarantee that promotions have merged |
 | `last_poll_summary` | Duration, counts, and outcome: `ok`, `needs_attention`, `failed`, or `interrupted` |
 | `last_error` | Historical error timestamp, PR, and bounded single-line diagnostic; retained after recovery |
-| `next_poll_at` | Next scheduled poll, including exponential backoff after discovery failures |
+| `next_poll_at` | Next scheduled poll, including exponential backoff after discovery or vendor-lock check failures |
 | `state_available`, `state_error` | Whether cached telemetry could be read; missing/corrupt state does not mean a held process lock is healthy |
 
 `scanned` counts PR records visited, not unique PRs (the initial open/history
@@ -452,18 +494,40 @@ authorizes publication; restart recovery still verifies Git/GitHub provenance.
 
 Git/GitHub are the source of truth; SQLite is not required to reconstruct a
 promotion. Stop the old process before replacing or discarding its database.
-Relaunch with the **same account, repositories, consumer base branch, canonical
-branch, and cutoff**, and re-supply any `--refresh-branch` policy.
+Relaunch with the **same account, repositories, vendor and `--lock`, consumer base
+branch, canonical branch, and cutoff**, and re-supply any `--refresh-branch` policy.
 The bot accepts an existing workdir containing only recognized bot artifacts
 even if SQLite is missing. It preserves those artifacts and refuses unrelated
 files and symlinks. A new empty workdir also works; existing registered Git
 worktrees are validated and reused, or recreated when their directories are gone.
 
-Recovery checks the deterministic promotion PR/branch and its signed-off commit
+Recovery checks all pages of PRs for the promotion head across all states and
+target branches. It verifies the exact publishing fork and branch. If someone
+retargets the PR, recovery stops instead of creating a second PR. Multiple
+matches require operator inspection, with one read-only exception: exactly one PR
+merged into the planned base, and all others closed unmerged against other bases.
+Recovery rechecks the selected PR and verifies its landed commit before reporting completion.
+On an ambiguous publishing retry, the publisher attempts to cancel the pending
+merge only for the open PR it verified in this session, then stops. This can
+cost a valid PR its queue position. Stop the monitor before intervening manually:
+it can request a merge again once the ambiguity clears. A concurrent merge can
+finish before cancellation. Verified completion clears the saved PR identity.
+
+Recovery checks the promotion PR and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes
 the recorded operation. Completed promotions are verified against their squash
-commit without requiring the old source fork or mutable PR metadata. Existing
+commit without requiring the old source fork or mutable PR metadata. The tool
+reads the PR's GraphQL timeline on every uncached completion check, including
+direct squashes, to select the authoritative record. If history is unavailable,
+completion stays pending: restore access and retry verification. A history
+lookup failure is reported separately from invalid provenance. For a
+queued squash it verifies the completed queue event and landed SHA, the exact
+lock-only change on the consumer base, and the signed-off record and lock
+change on the PR head. This also applies when the squash body contains a copy
+of the record. Direct squashes use the verified landed message.
+For refresh audits, fetch the follow-up PR's head commit (for example,
+`git fetch origin refs/pull/NUMBER/head`) to read the record. Existing
 feedback, reviews, CI-skip comments, and auto-merge settings are discovered from
 GitHub rather than duplicated from missing local IDs.
 
@@ -479,7 +543,15 @@ artifacts. It is not recovery from deleted remote history or a replacement
 publishing account/fork. Tampered commits, unexpected branch moves, closed-unmerged
 promotion PRs, and unrelated worktree edits still stop the operation for inspection.
 
-One process monitors one vendor; separate workdirs can monitor different vendors.
+One process monitors one vendor in one `--lock`; separate workdirs can monitor
+different vendors. Each poll fails while the vendor is not in its `--lock` on
+the base branch, so start a monitor after the vendor's lock entry has merged.
+Move a vendor to another lock only after its pending promotions have merged,
+then start a new workdir with the new `--lock` (see
+[Vendored Sources](../../3rdparty/vendor-sources.md#promotion-and-local-monitoring)).
+Open source-update PRs for the vendor conflict with the move. After they are
+rebased onto the new lock, the new monitor tracks them and takes over earlier
+bot reviews, which are keyed by vendor and base branch rather than by lock.
 `--consumer-repo`, `--base-branch`, and `--upstream-branch` also support consumers
 and upstreams whose default branch is not `main`. `--repo` selects a **trusted**
 local consumer checkout; no code or hooks from source forks are executed.
@@ -570,12 +642,19 @@ python scripts/vendor/promote.py promote \
   --publish --auto-merge
 ```
 
+Manual publication also removes `INFERENCE_API_KEY` from the environments of
+Git, `gh`, and Git hooks. Configure a separate credential setting for any
+local hook that requires one. Without a merge queue, apply the server-side
+destination restrictions above before using `--auto-merge` unattended.
+
 Omit the final flags for a dry run. Alternatively supply repeated `--upstream-pr`
 with `--auto-match`, or an explicit `--unpaired-reason`. The existing
 `--map-upstream SHA=PR` interface remains available for manual provenance
 assertions but cannot accompany automatic matching. `--source-repo` selects a
 local immutable source checkout for materialization; `--worktree` overrides the
 follow-up checkout location. `--wait` optionally waits for and verifies merge.
+`--lock` selects the lock that defines `--vendor` (default
+`3rdparty/vendor_sources.lock.yaml`).
 
 For the verified upstream-main exception, omit the attribution options
 (`--from-pr-description`, `--upstream-pr`, `--unpaired-reason`, `--map-upstream`). The engine infers

@@ -15,9 +15,10 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
     msa_package_available,
 )
 
-pytestmark = pytest.mark.skipif(
-    not msa_package_available(), reason="fmha_sm100 (MSA submodule) required"
-)
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.skipif(not msa_package_available(), reason="fmha_sm100 (MSA submodule) required"),
+]
 
 ARCH_ENV = "MINFER_FMHA_CUDA_ARCH"
 
@@ -29,6 +30,8 @@ def jit(monkeypatch, tmp_path):
     import fmha_sm100.jit as jit
 
     monkeypatch.setattr(jit, "_jit_target_value", jit._JIT_TARGET_UNSET)
+    # The OnlyScore proxy modes resolve from the current device; pin them so the faked devices are not queried.
+    monkeypatch.setattr(jit, "_proxy_modes_cache", (False, False))
     monkeypatch.setattr(jit, "CACHE_BASE", tmp_path)
     monkeypatch.setenv(ARCH_ENV, "")
     return jit

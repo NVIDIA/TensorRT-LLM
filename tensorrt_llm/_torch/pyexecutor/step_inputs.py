@@ -63,6 +63,8 @@ import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
+from ..host_completion import host_completion_event
+
 
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
 # new kernel when a step's pack first holds a new number of copies, after the warm-up.
@@ -172,12 +174,26 @@ class StepInputPack:
         early_copy: bool = False,
         step_epoch: bool = False,
         prologue_op: Optional[Callable[[torch.Tensor, Optional[torch.Tensor], int], None]] = None,
+        cpp_scatter: bool = False,
+        *,
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
+        """Create the pack for one engine.
+
+        Args:
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the pinned host
+                ring and graph window. Defaults to False.
+        """
         self.parallel_scatter = parallel_scatter
+        # No Triton launch: every eager flush takes the native serial scatter, and the in-graph prologue runs only as
+        # the model's prologue_op (without one the pack is issued eagerly before the replay).
+        self.cpp_scatter = cpp_scatter
         self.in_graph = in_graph and parallel_scatter
         self.early_copy = early_copy and self.in_graph
         # The model's one-launch prologue (see the module docstring); None: the scatter launches and the header fill.
         self.prologue_op = prologue_op if self.early_copy else None
+        if cpp_scatter and self.prologue_op is None:
+            self.in_graph = self.early_copy = False
         # The step epoch (see the module docstring); None without step_epoch.
         self.epoch: Optional[torch.Tensor] = (
             torch.zeros(1, dtype=torch.int64, device=device)
@@ -196,14 +212,20 @@ class StepInputPack:
             # would then leave the prologue's wait out of the graph. Create both now.
             self.staged_ready.record(self.copy_stream)
             self.prologue_done.record(self.copy_stream)
+        if numa_local_pinned_buffers:
+            from .numa_pinned import pinned_buffer_factories
+
+            host_empty, host_zeros = pinned_buffer_factories(device)
+        else:
+            host_empty, host_zeros = torch.empty, torch.zeros
         if self.in_graph:
-            self.ghost = torch.zeros(
+            self.ghost = host_zeros(
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = host_completion_event("fence", external=True)
         self.host = [
-            torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
+            host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
@@ -218,7 +240,8 @@ class StepInputPack:
         self._graph_staged: list[torch.Tensor] = []
         self.used = self.data_start
         if parallel_scatter:
-            self._warm_up(device)
+            if not cpp_scatter:
+                self._warm_up(device)
             if self.in_graph:
                 self._warm_up_graph_kernel()
 
@@ -376,7 +399,7 @@ class StepInputPack:
         host[: 8 * len(desc)].view(torch.int64).copy_(torch.tensor(desc, dtype=torch.int64))
         # Descriptors and data in one upload; the gap between them is unused padding.
         self.dev[: self.used].copy_(host[: self.used], non_blocking=True)
-        if self.parallel_scatter and _parallel_ok(self.h2d, self.d2d):
+        if self.parallel_scatter and not self.cpp_scatter and _parallel_ok(self.h2d, self.d2d):
             stage_i64 = self.dev.view(torch.int64)
             if self.h2d:
                 _parallel_scatter_kernel[(len(self.h2d),)](
@@ -390,7 +413,7 @@ class StepInputPack:
             torch.ops.trtllm.step_inputs_scatter(self.dev)
         event = self.events[self.parity]
         if event is None:
-            event = self.events[self.parity] = torch.cuda.Event()
+            event = self.events[self.parity] = host_completion_event("fence")
         event.record()
         self.parity = (self.parity + 1) % self.RING
         self._release_after_submission(self.staged)
@@ -468,6 +491,11 @@ def copy_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         out = dst.copy_(src, non_blocking=True)
         pack.begin()
         return out
+    return dst.copy_(src, non_blocking=True)
+
+
+def copy_metadata_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+    """Copy step metadata directly from host to device."""
     return dst.copy_(src, non_blocking=True)
 
 

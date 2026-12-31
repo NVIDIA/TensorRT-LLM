@@ -26,7 +26,7 @@ import triton.language as tl
 
 from tensorrt_llm._utils import get_sm_version
 
-from .mamba2_metadata import (
+from .replay_metadata import (
     REPLAY_WORK_CACHE_BUF_IDX,
     REPLAY_WORK_CACHE_SLOT,
     REPLAY_WORK_ITEM_WIDTH,
@@ -4058,6 +4058,7 @@ def replay_selective_state_update(
         or _use_tma_replay_write_store
         or _use_tma_replay_nowrite_load
     )
+    state_row_stride = 0
     if use_tma_state:
         state_row_stride = state.stride(2)
         tma_state_supported = (

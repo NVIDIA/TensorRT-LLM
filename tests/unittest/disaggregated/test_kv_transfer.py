@@ -60,6 +60,7 @@ from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.transfer import TransferWorker, TransferWorkerConfig
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
@@ -69,7 +70,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestTyp
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_size_in_bytes
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
-from tensorrt_llm.llmapi.llm_args import BlockReuseConfig, KvPoolRebalanceConfig
+from tensorrt_llm.llmapi.llm_args import BlockReuseConfig, KvPoolRebalanceConfig, RemoteCacheConfig
 from tensorrt_llm.logger import logger
 
 # Default to 4 worker threads for all KV transfer tests in this module.
@@ -91,8 +92,13 @@ class KvCacheConfigV2:
     sink_token_length: Optional[int] = None
     free_gpu_memory_fraction: Optional[float] = None
     host_cache_size: Optional[int] = None
+    host_cache_bind_to_gpu_numa_node: bool = False
     disk_cache_size: Optional[int] = None
     disk_cache_path: Optional[str] = None
+    disk_io_threads: int = 0
+    disk_keep_copy_after_restore: bool = False
+    disk_write_through: bool = False
+    disk_protected_copy_fraction: float = 1.0
     cross_kv_cache_fraction: Optional[float] = None
     cold_tier_offload_min_priority: Optional[int] = None
     event_buffer_max_size: int = 0
@@ -113,7 +119,14 @@ class KvCacheConfigV2:
     # tensorrt_llm/llmapi/llm_args.py; KVCacheManagerV2._build_base_config()
     # reads it unconditionally.
     kv_pool_rebalance_config: KvPoolRebalanceConfig = field(default_factory=KvPoolRebalanceConfig)
+    # Mirrors KvCacheConfig.remote_cache_config; read by KVCacheManagerV2.__init__.
+    remote_cache_config: Optional[RemoteCacheConfig] = None
     enable_kv_pool_rebalance: bool = False
+    # Stand-in for KvCacheConfig.enable_disagg_completion_reservation, which
+    # KVCacheManagerV2.__init__() reads.
+    enable_disagg_completion_reservation: bool = False
+    # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
+    disagg_gen_prealloc_tokens: int = 0
 
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -151,7 +164,11 @@ def _config_attrs_read_by_manager() -> set:
 def _stub_fields(path: Path) -> set:
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.ClassDef) and node.name == "KvCacheConfigV2":
-            return {stmt.target.id for stmt in node.body if isinstance(stmt, ast.AnnAssign)}
+            return {
+                stmt.target.id
+                for stmt in node.body
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+            }
     raise AssertionError(f"no KvCacheConfigV2 class found in {path}")
 
 
@@ -222,6 +239,7 @@ def test_chunk_construction():
 
     # Everything a reader cannot recompute has to be stated.
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         Chunk(
             block_ids_per_layer_groups=[],
             kind_per_layer_group=[],
@@ -850,6 +868,7 @@ def add_and_verify_request(
     setup, ctx_request_id, gen_request_id, request_len, send_first: bool = True
 ):
     """Helper function to add and verify a request transfer."""
+    send_aux_tasks = []
     ctx_transfer_workers = setup["ctx_transfer_workers"]
     ctx_kv_cache_managers = setup["ctx_kv_cache_managers"]
     gen_transfer_workers = setup["gen_transfer_workers"]
@@ -1056,7 +1075,6 @@ def add_and_verify_request(
         ]
         for sender_session, send_kv_slice in zip(sender_sessions, send_kv_slices):
             sender_session.send(send_kv_slice)
-        send_aux_tasks = []
         for sender_session in sender_sessions:
             sender_session.pack_aux(ctx_request)
             send_aux_tasks.append(sender_session.send_aux())
@@ -1997,7 +2015,7 @@ def test_incompatible_peer_fails_only_affected_requests(
 
     try:
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", staticmethod(raiser))
+            mp.setattr(MambaPolicy, "validate_peer_compatible", staticmethod(raiser))
 
             # (a) First request to the incompatible peer: receive() must not
             # raise; the session fails with the diagnostic preserved.
@@ -2279,7 +2297,7 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         instance_rank=cp_rank,
         self_endpoint="gen-endpoint",
     )
-    self_ri = SimpleNamespace(cp_size=1, cp_rank=0)
+    self_ri = SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1)
 
     class _BlockExtractor:
         def __init__(self, kind):
@@ -2317,17 +2335,17 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         _unique_rid=1,
         slice_id=0,
     )
-    req_info = SimpleNamespace(
+    req_info = transfer_mod.RecvReqInfo(
+        sender_req_id=task._unique_rid,
         instance_name="gen",
         instance_rank=cp_rank,
-        block_ids_per_layer_groups={0: np.asarray(dst_table, dtype=np.int64)},
-        dst_start_token=None,
+        block_ids_per_layer_groups=[np.asarray(dst_table, dtype=np.int64)],
+        unique_rid=task._unique_rid,
         slice_id=0,
-        kv_result_report_token=b"",
     )
-    meta = transfer_mod.Sender._build_kv_write_meta(
-        SimpleNamespace(_registrar=registrar), task, req_info
-    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    meta = sender._build_kv_write_meta(task, req_info)
     return list(zip(meta.src_ptrs.tolist(), meta.dst_ptrs.tolist()))
 
 
@@ -2392,7 +2410,7 @@ def _helix_ring_write_meta(
             return SimpleNamespace(memory=SimpleNamespace(ptrs=ptrs))
 
     registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0),
+        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1),
         self_extractor=_PtrExtractor(src_base),
         get_peer_rank_info=lambda name, rank: peer_ri,
         get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
@@ -2413,17 +2431,17 @@ def _helix_ring_write_meta(
         _unique_rid=1,
         slice_id=0,
     )
-    req_info = SimpleNamespace(
+    req_info = transfer_mod.RecvReqInfo(
+        sender_req_id=task._unique_rid,
         instance_name="gen",
         instance_rank=cp_rank,
-        block_ids_per_layer_groups={0: np.asarray(dst_table, dtype=np.int64)},
-        dst_start_token=None,
+        block_ids_per_layer_groups=[np.asarray(dst_table, dtype=np.int64)],
+        unique_rid=task._unique_rid,
         slice_id=0,
-        kv_result_report_token=b"",
     )
-    return transfer_mod.Sender._build_kv_write_meta(
-        SimpleNamespace(_registrar=registrar), task, req_info
-    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    return sender._build_kv_write_meta(task, req_info)
 
 
 @pytest.mark.cpu_only
@@ -2528,6 +2546,7 @@ def test_failed_write_build_reports_failure_to_the_receiver():
         instance_rank=5,
         unique_rid=42,
         slice_id=0,
+        context_first=True,
         kv_result_report_token=b"",
     )
 

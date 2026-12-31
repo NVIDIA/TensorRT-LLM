@@ -33,6 +33,9 @@ once the pin is bumped (at which point the local shim can be removed).
 
 import copy
 import json
+from types import SimpleNamespace
+from typing import TypedDict
+from unittest import mock
 
 import pytest
 import torch
@@ -255,12 +258,108 @@ class TestTransformersGuard:
 
 
 # ---------------------------------------------------------------------------
+# Per-video token counts without the processor's replacement offsets
+# ---------------------------------------------------------------------------
+# A kwargs class can define no _defaults. transformers 5.23 and later do so and
+# take the offsets switch as a processor kwarg; 5.15 to 5.22 default it in
+# text_kwargs. A processor that reports its replacements needs no start marker,
+# so one ID layout covers it. A start marker typed into the text opens no frame.
+# A frame that the text opens itself, in place of a video, gives no lengths.
+@pytest.mark.parametrize(
+    "use_image_id,kwargs",
+    [
+        (True, "absent"),
+        (False, "absent"),
+        (True, "without_defaults"),
+        (False, "without_defaults"),
+        (False, "typed_marker"),
+        (False, "typed_frame"),
+        (True, "offsets"),
+        (True, "top_level_offsets"),
+    ],
+)
+def test_video_token_counts_do_not_need_local_ids(use_image_id, kwargs):
+    from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6InputProcessor
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    # Each frame is <image> video tokens </image>; an ID prefix may open each video.
+    start, end, video, id_start, id_end = 10, 11, 7, 12, 13
+    ids = [start, 1] if kwargs == "typed_marker" else []
+    expanded = ([2, 3], [4])
+    if kwargs == "typed_frame":
+        # An older processor expands the one video that the text names.
+        ids, expanded = [start, video, end, 1], ([2, 3],)
+    for index, frame_tokens in enumerate(expanded):
+        ids += [id_start, 20 + index, id_end] if use_image_id else []
+        for count in frame_tokens:
+            ids += [start, *[video] * count, end]
+        ids.append(1)
+    processor = MiniCPMV4_6InputProcessor.__new__(MiniCPMV4_6InputProcessor)
+    processor._config = SimpleNamespace(image_token_id=6, video_token_id=video)
+    processor._dtype = torch.bfloat16
+    processor.tllm_multimodal_token_id = 99
+    processor._tokenizer = mock.Mock()
+    processor._tokenizer.convert_tokens_to_ids = {"<image>": start, "<image_id>": id_start}.get
+    attributes = {
+        "image_start_token": "<image>",
+        "image_id_start_token": "<image_id>",
+        "video_token": "<video>",
+    }
+    processed = {"input_ids": torch.tensor([ids])}
+    switch = "return_text_replacement_offsets"
+    if kwargs == "without_defaults":
+        attributes["valid_processor_kwargs"] = type("Kwargs", (dict,), {})
+    elif "offsets" in kwargs:
+        defaults = {"text_kwargs": {switch: False}}
+        attributes = {"valid_processor_kwargs": SimpleNamespace(_defaults=defaults)}
+        if kwargs == "top_level_offsets":
+            attributes = {"valid_processor_kwargs": TypedDict("Kwargs", {switch: bool})}
+        processed["text_replacement_offsets"] = [
+            [{"text": "<video>", "replacement": "<video>" * count} for count in (5, 4)]
+        ]
+    processor._processor = mock.Mock(
+        spec=["__call__", *attributes], return_value=processed, **attributes
+    )
+    clips = [VideoData([torch.zeros(3, 4, 4)] * frames, {}) for frames in (2, 1)]
+
+    prompt = {
+        "typed_marker": "<image>(<video>)(<video>)",
+        "typed_frame": "<image><|placeholder|></image>(<video>)",
+    }.get(kwargs, "(<video>)(<video>)")
+    _, extra = processor.call_with_text_prompt(
+        {
+            "prompt": prompt,
+            "multi_modal_data": {"video": clips},
+            # The caller's copy must not reach the processor at a second level.
+            "mm_processor_kwargs": {"text_kwargs": {switch: False}, switch: False},
+        },
+        None,
+    )
+
+    metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    if kwargs == "typed_frame":
+        assert metadata is None
+        return
+    assert metadata is not None
+    assert metadata.item_refs == (("video", 0), ("video", 1))
+    assert metadata.output_embedding_lengths == (5, 4)
+    passed = processor._processor.call_args.kwargs
+    requested = {
+        "offsets": ({switch: True}, None),
+        "top_level_offsets": (None, True),
+    }.get(kwargs, ({switch: False}, False))
+    assert (passed.get("text_kwargs"), passed.get(switch)) == requested
+
+
+# ---------------------------------------------------------------------------
 # Native transformers config (only once the pin is bumped to >=5.7.0)
 # ---------------------------------------------------------------------------
 @requires_native_minicpmv4_6
 def test_native_minicpmv4_6_config_available():
     # Once transformers>=5.7.0 is pinned, the local MiniCPMV4_6Config shim can
     # be dropped in favor of this native config.
+    # pyrefly: ignore [missing-module-attribute]
     from transformers import MiniCPMV4_6Config as HFMiniCPMV4_6Config
 
     assert HFMiniCPMV4_6Config.model_type == "minicpmv4_6"
@@ -273,7 +372,7 @@ def test_minicpmv46_multimodal_forward():
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6Model
     from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
-    from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
     from tensorrt_llm.inputs.multimodal import MultimodalParams
 
     raw = _minicpmv4_6_config_dict()
@@ -342,7 +441,7 @@ def test_minicpmv46_multimodal_forward():
             num_contexts=1,
             request_ids=[1],
             kv_cache_params=KVCacheParams(use_cache=False, num_cached_tokens_per_seq=[0]),
-            mamba_metadata=Mamba2Metadata(1, chunk_size=128, max_num_tokens=4),
+            mamba_metadata=GDNMambaMetadata(1, chunk_size=128, max_num_tokens=4),
         )
         metadata.prepare()
         input_ids = torch.tensor([65, 3, 7, 11], dtype=torch.int32, device="cuda")
@@ -392,6 +491,7 @@ def test_minicpmv46_multimodal_forward():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="TRTLLM attention metadata requires CUDA")
 def test_minicpmv46_vision_attn_capacity_is_stable_across_grids():
+    from tensorrt_llm._torch.attention.attention import Attention
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6VisionModel
     from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
@@ -413,6 +513,9 @@ def test_minicpmv46_vision_attn_capacity_is_stable_across_grids():
             max_num_tokens=64,
         )
     )
+    # Vision attention stays out of the registry the decoder's custom op reads.
+    attentions = [module for module in vision.modules() if isinstance(module, Attention)]
+    assert attentions and not any(module.register_to_config for module in attentions)
 
     # Grids of different resolutions share the configured capacity, not their own lengths.
     small = vision._make_attn_metadata([16, 4])

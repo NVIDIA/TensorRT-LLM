@@ -32,8 +32,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.benchmark_request_stages import (
+    BenchmarkRequestStage,
+    parse_benchmark_request_stages,
+)
 from tensorrt_llm._torch.pyexecutor.error_classification import ErrorBudget
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.scheduler import RankState, RequestScheduler, ScheduledRequests
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 
@@ -92,6 +97,7 @@ def _make_v2_kv_cache_manager() -> Mock:
     manager = Mock()
     manager.enable_block_reuse = True
     manager.disk_prefetch_num_reqs = 0
+    manager.is_preemption_pending.return_value = False
     return manager
 
 
@@ -152,6 +158,13 @@ class MockBenchmarkExecutor:
     production logic without needing a fully-initialised executor.
     """
 
+    previous_batch: object | None
+    executor_request_queue: Mock
+    _benchmark_stage_index: int
+    _benchmark_stages: list[BenchmarkRequestStage]
+    _benchmark_stage_started: bool
+    _benchmark_stage_vote_pending: bool
+
     def __init__(
         self,
         benchmark_req_queues_size: int = 0,
@@ -165,6 +178,10 @@ class MockBenchmarkExecutor:
         active_requests=None,
         max_num_active_requests: int = 8,
     ):
+        self._benchmark_sweep = False
+        self._benchmark_stage_error = None
+        self._benchmark_stage_base_fetch = 0
+        self._benchmark_gate_rearm_pending = False
         self.benchmark_req_queues_size = benchmark_req_queues_size
         self.kv_cache_transceiver = kv_cache_transceiver
         self.is_benchmark_disagg = (
@@ -173,11 +190,13 @@ class MockBenchmarkExecutor:
         self._benchmark_fill_phase_active = self.is_benchmark_disagg
         self._benchmark_transfer_progress_global = False
         self._benchmark_completed_gen_transfer_ids = set()
+        self._benchmark_first_token_finished_ids = set()
         self._fill_admit_cap = 0
         self.enable_attention_dp = enable_attention_dp
         self.max_num_active_requests = max_num_active_requests
         self.num_fetch_requests = num_fetch_requests
         self.is_warmup = is_warmup
+        self.is_shutdown = False
         self.active_requests = active_requests if active_requests is not None else []
 
         self.dist = Mock()
@@ -200,6 +219,10 @@ class MockBenchmarkExecutor:
     _dist_size = staticmethod(PyExecutor._dist_size)
     _allgather_model_parallel_status = PyExecutor._allgather_model_parallel_status
     _get_request_admission_capacity = PyExecutor._get_request_admission_capacity
+    _benchmark_stage_fetched = PyExecutor._benchmark_stage_fetched
+    _check_benchmark_schedule_request = PyExecutor._check_benchmark_schedule_request
+    _maybe_advance_benchmark_stage = PyExecutor._maybe_advance_benchmark_stage
+    _log_benchmark_stage = PyExecutor._log_benchmark_stage
     _configure_benchmark_req_queues_size = PyExecutor._configure_benchmark_req_queues_size
     _is_benchmark_disagg_fill_complete = PyExecutor._is_benchmark_disagg_fill_complete
     _check_benchmark_disagg_gate = PyExecutor._check_benchmark_disagg_gate
@@ -742,6 +765,7 @@ class MockPadDummyExecutor:
         tp_size: int = 2,
     ):
         self.is_benchmark_disagg = is_benchmark_disagg
+        self._benchmark_stage_error = None
         self._benchmark_fill_phase_active = (
             benchmark_fill_phase_active
             if benchmark_fill_phase_active is not None
@@ -890,6 +914,7 @@ class TestPrepareAndScheduleBatchNoBlock:
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         ex = object.__new__(PyExecutor)
+        ex._reset_scheduler_failure_state()
         ex.benchmark_req_queues_size = 8
         ex.kv_cache_transceiver = Mock()
         ex.kv_cache_manager = _make_v2_kv_cache_manager()
@@ -938,6 +963,7 @@ class TestBenchmarkFillAdmissionFlowControl:
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         ex = object.__new__(PyExecutor)
+        ex._reset_scheduler_failure_state()
         ex.enable_attention_dp = True
         ex.is_benchmark_disagg = True
         ex._benchmark_fill_phase_active = fill_phase_active
@@ -945,10 +971,12 @@ class TestBenchmarkFillAdmissionFlowControl:
         ex.benchmark_req_queues_size = 32
         ex.num_fetch_requests = 0
         ex.max_num_active_requests = 8
+        ex.adp_router = None
 
         ex.dist = Mock()
         ex.dist.tp_size = tp_size
         ex.adp_router = Mock()
+        ex.adp_router.pop_requests.return_value = ([], {})
         return ex
 
     @staticmethod
@@ -1122,6 +1150,10 @@ _ROUTER_CLS_PATHS = [
         "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.KVCacheAwareADPRouter",
         id="KVCacheAwareADPRouter",
     ),
+    pytest.param(
+        "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.WorkAwareADPRouter",
+        id="WorkAwareADPRouter",
+    ),
 ]
 
 
@@ -1152,9 +1184,15 @@ def _make_router(cls_path: str, tp_size: int = 4):
 def _make_unscheduled_request_item(req_id=None):
     """Create a mock RequestQueueItem with no py_scheduling_params."""
     req_item = Mock()
+    req_item.num_input_tokens = None
     req_item.request.py_scheduling_params = None
+    # No conversation: WorkAwareADPRouter charges the whole prompt.
+    req_item.request.py_conversation_params = None
     req_item.request.input_token_ids = [1, 2, 3]
     req_item.id = req_id if req_id is not None else id(req_item)
+    # RequestQueueItem.child_req_ids is Optional[list]; a bare Mock attribute
+    # is truthy and not iterable.
+    req_item.child_req_ids = None
     return req_item
 
 
@@ -1254,7 +1292,8 @@ class TestADPRouterPerRankCap:
             # ceil(2.0 * ceil(8/4)) = ceil(2.0 * 2) = 4.
             expected_natural = 4
         else:
-            # DefaultADPRouter natural value is ceil(8/4) = 2.
+            # DefaultADPRouter natural value is ceil(8/4) = 2; WorkAwareADPRouter
+            # spreads eight equal requests two per rank.
             expected_natural = 2
         assert expected == expected_natural, (
             f"{cls_name}: natural expected was {expected_natural}, got {expected}"
@@ -1299,6 +1338,7 @@ class TestFailFastDuringBenchmarkFill:
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         ex = object.__new__(PyExecutor)
+        ex._reset_scheduler_failure_state()
         ex.sampler = Mock(spec=["release_request"])
         ex.benchmark_req_queues_size = 8
         ex.kv_cache_transceiver = Mock()
@@ -1369,6 +1409,37 @@ class TestFailFastDuringBenchmarkFill:
         )
         ex._handle_errors.assert_not_called()
 
+    @pytest.mark.parametrize("held", ["writer", "failed_receive", "vote", "response_flush"])
+    def test_no_fit_waits_for_every_ranks_receive_cleanup(self, monkeypatch, held):
+        """Even a terminal peer must let local receive cleanup return capacity first."""
+        monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+        monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
+        ex = self._make_executor(fill_phase_active=True)
+        ex.dist.tp_size = ex.dist.world_size = 2
+        ex.dist.tp_allgather.side_effect = lambda local: [local, (True, True)]
+        owner = _make_active_request(in_transfer=held == "writer")
+        ex.active_requests.append(owner)
+        ex.kv_cache_transceiver.has_cancelling_gen_pages.return_value = held == "failed_receive"
+        ex.kv_cache_transceiver.has_pending_gen_cancellation_vote.return_value = held == "vote"
+        ex._pending_response_terminations = [owner] if held == "response_flush" else []
+        ex.kv_cache_manager.is_request_active.return_value = True
+
+        result, _ = ex._prepare_and_schedule_batch()
+        assert result is not None
+        ex._handle_errors.assert_not_called()
+        ex.dist.tp_allgather.assert_called_once_with((False, True))
+
+        # Once the last vote closes, a queued response without a local
+        # allocation cannot keep a true shortage alive.
+        ex.active_requests.remove(owner)
+        ex.kv_cache_transceiver.has_cancelling_gen_pages.return_value = False
+        ex.kv_cache_transceiver.has_pending_gen_cancellation_vote.return_value = False
+        ex.kv_cache_manager.is_request_active.return_value = False
+        result, _ = ex._prepare_and_schedule_batch()
+        assert result is None
+        ex._handle_errors.assert_called_once()
+        assert ex.dist.tp_allgather.call_count == 2
+
     def test_partial_transfer_admission_uses_only_admitted_requests(self) -> None:
         """Only the admitted subset is prepared for receive; the idle context
         poll still runs once regardless of the deferred candidates."""
@@ -1382,7 +1453,7 @@ class TestFailFastDuringBenchmarkFill:
 
         assert result is not None
         ex.disagg.admit.assert_called_once_with(candidates)
-        ex.disagg.receive_gen_init.assert_called_once_with([admitted_req])
+        ex.disagg.receive_gen_init.assert_called_once_with([admitted_req], defer=False)
         ex.disagg.reap_context_sends.assert_called_once_with(0)
         ex._handle_errors.assert_not_called()
 
@@ -1415,7 +1486,7 @@ class TestFailFastDuringBenchmarkFill:
             "that transfer admission temporarily deferred"
         )
         ex.disagg.admit.assert_called_once_with([fitting_req])
-        ex.disagg.receive_gen_init.assert_called_once_with([])
+        ex.disagg.receive_gen_init.assert_called_once_with([], defer=False)
         ex.disagg.reap_context_sends.assert_called_once_with(0)
         ex._handle_errors.assert_not_called()
 
@@ -1564,9 +1635,7 @@ class TestFailFastDuringBenchmarkFill:
         ex._fatal_error = None
         ex.gather_all_responses = False
         ex.dist.mapping.tp_group = [0]
-        ex.response_cv = threading.Condition()
-        ex.responses = {}
-        ex.result_wait_queues = {}
+        ex._response_channel = ResponseChannel()
         ex._pending_transfer_responses = []
         ex._pending_response_terminations = []
         ex._disagg_pp_termination_handler = None
@@ -1588,8 +1657,8 @@ class TestFailFastDuringBenchmarkFill:
         """Every active request is answered, whether it still waits for KV or is
         already generating: one error response naming the KV shortfall, the
         request finished with its resources freed once, nothing left active and
-        no batch to run. The failure is request-scoped; it does not take the
-        engine down."""
+        no batch to run. A single-fill benchmark exits its loop without
+        recording a fatal engine error."""
         ex, requests = self._executor_with_real_error_path(monkeypatch)
 
         result, _ = ex._prepare_and_schedule_batch()
@@ -1597,7 +1666,7 @@ class TestFailFastDuringBenchmarkFill:
         assert result is None
         assert ex.active_requests == []
         for request in requests:
-            (response,) = ex.responses[request.py_request_id]
+            (response,) = ex._response_channel.responses[request.py_request_id]
             assert response.has_error()
             assert "Insufficient KV cache for gen-only benchmark mode" in response.error_msg
             assert response.client_id == request.py_client_id
@@ -1608,6 +1677,50 @@ class TestFailFastDuringBenchmarkFill:
         assert released == requests
         assert ex._fatal_error is None and not ex.is_shutdown
 
+    def test_failed_stage_answers_late_arrivals_until_its_budget_drains(self, monkeypatch):
+        monkeypatch.setenv("TLLM_BENCHMARK_REQ_QUEUES_SIZE", "8/10,2")
+        ex, requests = self._executor_with_real_error_path(monkeypatch, num_ready_requests=5)
+        ex.kv_cache_transceiver.check_gen_transfer_complete.return_value = True
+        ex.max_num_active_requests = 8
+        ex.dist.pp_size = 1
+        ex._configure_benchmark_req_queues_size()
+        ex.previous_batch = None
+        ex._benchmark_completed_gen_transfer_ids = set()
+        ex._benchmark_first_token_finished_ids = set()
+        ex.executor_request_queue = Mock()
+        ex.num_fetch_requests = 0
+        ex._maybe_advance_benchmark_stage(0)
+
+        ex.num_fetch_requests = len(requests)
+        batch, _ = ex._prepare_and_schedule_batch()
+        assert batch is not None and batch.batch_size == 0
+        assert ex._check_benchmark_disagg_gate(batch, False) == (True, False)
+        assert ex._should_skip_dummy_for_benchmark_disagg(0)
+        ex._maybe_advance_benchmark_stage(0)
+        ex.executor_request_queue.enqueue_benchmark_stage_vote_request.assert_not_called()
+
+        del ex._fetch_and_activate_new_requests  # use the real admission and response paths
+        tail = [_gen_only_request(9), _gen_only_request(10)]
+        ex._fetch_new_requests = Mock(return_value=tail)
+        ex.num_fetch_requests += len(tail)
+        assert ex._fetch_and_activate_new_requests() == []
+        assert ex.active_requests == []
+        assert ex._error_budget.last_error_time is None
+        for request in requests + tail:
+            (response,) = ex._response_channel.responses[request.py_request_id]
+            assert "Insufficient KV cache for gen-only benchmark mode" in response.error_msg
+        ex._maybe_advance_benchmark_stage(0)
+        ex.executor_request_queue.enqueue_benchmark_stage_vote_request.assert_called_once()
+        ex._benchmark_stage_vote_pending = True
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 1 and ex._benchmark_gate_rearm_pending
+
+        next_requests = [_gen_only_request(11), _gen_only_request(12)]
+        ex._fetch_new_requests.return_value = next_requests
+        ex._validate_request = Mock()
+        ex._mm_encoder_item_scheduling_enabled = False
+        assert ex._fetch_and_activate_new_requests() == next_requests
+
     def test_a_fitting_init_request_keeps_the_real_error_path_quiet(self, monkeypatch):
         """Healthy fill on the same harness: no response, no termination."""
         ex, requests = self._executor_with_real_error_path(monkeypatch)
@@ -1616,7 +1729,7 @@ class TestFailFastDuringBenchmarkFill:
         result, _ = ex._prepare_and_schedule_batch()
 
         assert result is not None
-        assert ex.responses == {}
+        assert ex._response_channel.responses == {}
         assert ex.active_requests == requests
         ex.resource_manager.free_resources.assert_not_called()
         ex.sampler.release_request.assert_not_called()
@@ -1629,7 +1742,7 @@ class TestFailFastDuringBenchmarkFill:
         ``wait()`` released the condition; without the notify the consumer
         would sit out the full timeout and miss the join deadline."""
         ex, requests = self._executor_with_real_error_path(monkeypatch)
-        ex.response_cv = condition = _WaitSignallingCondition()
+        ex._response_channel.response_cv = condition = _WaitSignallingCondition()
         delivered = []
         consumer = threading.Thread(
             target=lambda: delivered.extend(
@@ -1648,7 +1761,7 @@ class TestFailFastDuringBenchmarkFill:
                 request.py_request_id for request in requests
             ]
             assert all(response.has_error() for response in delivered)
-            assert ex.responses == {}
+            assert ex._response_channel.responses == {}
         finally:
             with condition:  # release the consumer on failure; shutdown satisfies its predicate
                 ex.is_shutdown = True
@@ -1686,6 +1799,7 @@ class TestFillPhaseEndToEnd:
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         ex = object.__new__(PyExecutor)
+        ex._reset_scheduler_failure_state()
         ex.benchmark_req_queues_size = self.TOTAL_REQUESTS
         ex.kv_cache_transceiver = _make_transceiver(transfer_complete=False)
         ex.kv_cache_manager = _make_v2_kv_cache_manager()
@@ -1697,6 +1811,7 @@ class TestFillPhaseEndToEnd:
         ex.enable_attention_dp = True
         ex.num_fetch_requests = 0
         ex.max_num_active_requests = self.MAX_BATCH_SIZE
+        ex.adp_router = None
         ex.dist = Mock(rank=0, tp_size=self.TP_SIZE)
         ex.dist.tp_allreduce.return_value = 0
         ex.dist.tp_allgather.return_value = [(0, False)] * self.TP_SIZE
@@ -1730,6 +1845,7 @@ class TestFillPhaseEndToEnd:
         # pulls only tp_size requests per iteration, rather than the full
         # tp_size * max_batch_size queue.
         ex.adp_router = Mock()
+        ex.adp_router.pop_requests.return_value = ([], {})
         ex._pop_from_waiting_queue(
             waiting_queue=Mock(),
             total_num_active_requests=0,
@@ -1788,3 +1904,169 @@ class TestFillPhaseEndToEnd:
         assert result is not None
         ex.dist.tp_allgather.assert_not_called()
         ex._handle_errors.assert_not_called()
+
+
+class TestBenchmarkRequestStages:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("0", [(0, 0)]),
+            ("64", [(64, 64)]),
+            ("64,128,256", [(64, 64), (128, 128), (256, 256)]),
+            (" 8 / 16 , 4,8/8 ", [(8, 16), (4, 4), (8, 8)]),
+        ],
+    )
+    def test_parse(self, value: str, expected: list[tuple[int, int]]) -> None:
+        assert parse_benchmark_request_stages(value) == expected
+
+    @pytest.mark.parametrize("value", ["", "-1", "8,", "0,8", "8/4", "8//16", "８"])
+    def test_reject_invalid(self, value: str) -> None:
+        with pytest.raises(ValueError, match="TLLM_BENCHMARK_REQ_QUEUES_SIZE"):
+            parse_benchmark_request_stages(value)
+
+    @staticmethod
+    def _executor(monkeypatch: pytest.MonkeyPatch, value: str) -> MockBenchmarkExecutor:
+        monkeypatch.setenv("TLLM_BENCHMARK_REQ_QUEUES_SIZE", value)
+        ex = MockBenchmarkExecutor(
+            benchmark_req_queues_size=8,
+            kv_cache_transceiver=_make_transceiver(),
+            max_num_active_requests=16,
+        )
+        ex.previous_batch = None
+        # The broadcast delivers rank 0's vote request to the next call.
+        ex.executor_request_queue = Mock()
+        ex.executor_request_queue.enqueue_benchmark_stage_vote_request.side_effect = (
+            lambda: setattr(ex, "_benchmark_stage_vote_pending", True)
+        )
+        ex._configure_benchmark_req_queues_size()
+        return ex
+
+    def test_scalar_never_rearms(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ex = self._executor(monkeypatch, "8")
+        ex._allgather_model_parallel_status = Mock(side_effect=AssertionError("unexpected vote"))
+        ex.num_fetch_requests = 100
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 0
+        assert not ex._benchmark_gate_rearm_pending
+        assert ex._benchmark_stage_fetched() == 100
+
+    def test_sweep_preserves_budget_after_clamping(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ex = self._executor(monkeypatch, "8/16,64/128")
+        assert ex._benchmark_stages == [
+            BenchmarkRequestStage(8, 16),
+            BenchmarkRequestStage(16, 128),
+        ]
+
+    def test_advance_requires_budget_and_global_drain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ex = self._executor(monkeypatch, "8/16,4,8")
+        ex.is_warmup = True
+        ex.num_fetch_requests = 12
+        ex._maybe_advance_benchmark_stage(0)
+        assert not ex._benchmark_stage_started
+        ex.is_warmup = False
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_fetched() == 0
+
+        # An idle executor below the stage budget must not vote.
+        ex.num_fetch_requests += 8
+        ex._benchmark_fill_phase_active = False
+        ex._allgather_model_parallel_status = Mock(return_value=[(1, False), (0, False)])
+        ex._maybe_advance_benchmark_stage(0)
+        ex._allgather_model_parallel_status.assert_not_called()
+        assert ex._benchmark_stage_index == 0
+        ex.num_fetch_requests += 8
+        ex._maybe_advance_benchmark_stage(0)
+        ex._allgather_model_parallel_status.assert_not_called()
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 0
+        ex._allgather_model_parallel_status.return_value = [(1, False), (1, False)]
+        ex._maybe_advance_benchmark_stage(0)
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 1
+        assert ex.benchmark_req_queues_size == 4
+        assert ex._benchmark_stage_fetched() == 0
+        assert ex._benchmark_fill_phase_active
+        assert ex._benchmark_gate_rearm_pending
+        assert ex._fill_admit_cap == 0
+
+        # A new stage re-gates even if the caller says the batch can forward.
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.time.sleep"):
+            ex._allgather_model_parallel_status.side_effect = lambda status: [status]
+            assert ex._check_benchmark_disagg_gate(ScheduledRequests(), True) == (False, True)
+        ex.num_fetch_requests += 4
+        assert ex._check_benchmark_disagg_gate(ScheduledRequests(), False) == (True, False)
+        ex._maybe_advance_benchmark_stage(0)
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 2
+        assert ex.benchmark_req_queues_size == 8
+        ex.num_fetch_requests += 8
+        assert ex._check_benchmark_disagg_gate(ScheduledRequests(), True) == (True, False)
+        ex._maybe_advance_benchmark_stage(0)
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 3
+        assert not ex._benchmark_fill_phase_active
+        assert not ex._benchmark_gate_rearm_pending
+
+    def test_shutdown_opens_a_partially_filled_stage(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ex = self._executor(monkeypatch, "2/2,2/2")
+        ex._allgather_model_parallel_status = Mock(side_effect=lambda status: [status])
+        ex._maybe_advance_benchmark_stage(0)
+        ex.num_fetch_requests = 2
+        ex._benchmark_fill_phase_active = False
+        ex._maybe_advance_benchmark_stage(0)
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 1
+        ex.num_fetch_requests += 1
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.time.sleep"):
+            assert ex._check_benchmark_disagg_gate(ScheduledRequests(), True) == (False, True)
+            # Shutdown still waits for the admitted request's KV transfer.
+            ex.is_shutdown = True
+            ex.kv_cache_transceiver.check_gen_transfer_complete.return_value = False
+            assert ex._check_benchmark_disagg_gate(ScheduledRequests(), False) == (False, True)
+        ex.kv_cache_transceiver.check_gen_transfer_complete.return_value = True
+        assert ex._check_benchmark_disagg_gate(ScheduledRequests(), False) == (True, False)
+
+    @pytest.mark.parametrize("blocker", ["live", "batch", "transfer", "fill"])
+    def test_local_blocker_still_votes_symmetrically(
+        self, monkeypatch: pytest.MonkeyPatch, blocker: str
+    ) -> None:
+        ex = self._executor(monkeypatch, "8,4")
+        ex._maybe_advance_benchmark_stage(0)
+        ex.num_fetch_requests = 8
+        ex._benchmark_fill_phase_active = blocker == "fill"
+        ex.previous_batch = object() if blocker == "batch" else None
+        ex.kv_cache_transceiver.check_gen_transfer_complete.return_value = blocker != "transfer"
+        ex._allgather_model_parallel_status = Mock(side_effect=lambda status: [status])
+        ex._benchmark_stage_vote_pending = True
+        ex._maybe_advance_benchmark_stage(1 if blocker == "live" else 0)
+        assert ex._benchmark_stage_index == 0
+        ex._allgather_model_parallel_status.assert_called_once_with((0, 0))
+        ex._maybe_advance_benchmark_stage(1 if blocker == "live" else 0)
+        assert not ex._benchmark_stage_vote_pending
+
+    def test_admission_stops_at_stage_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ex = TestBenchmarkFillAdmissionFlowControl._make_executor()
+        ex._is_warmup = False
+        ex.dist.pp_size = 1
+        monkeypatch.setenv("TLLM_BENCHMARK_REQ_QUEUES_SIZE", "8/16,4")
+        ex._configure_benchmark_req_queues_size()
+        ex._benchmark_fill_phase_active = False
+        ex._benchmark_stage_base_fetch = 100
+        ex.num_fetch_requests = 115
+        states = [RankState(rank=r) for r in range(ex.dist.tp_size)]
+        ex._pop_from_waiting_queue(Mock(), 0, states)
+        assert TestBenchmarkFillAdmissionFlowControl._admitted_cap(ex) == 1
+        ex.num_fetch_requests = 116
+        ex._pop_from_waiting_queue(Mock(), 0, states)
+        assert TestBenchmarkFillAdmissionFlowControl._admitted_cap(ex) == 0
+
+    def test_schedule_rejects_child_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ex = self._executor(monkeypatch, "8,4")
+        request = Mock(
+            **{"sampling_config.beam_width": 1, "sampling_config.num_return_sequences": 2}
+        )
+        with pytest.raises(ValueError, match="n=1"):
+            MockBenchmarkExecutor.PyExecutor.enqueue_request(ex, request)
+        ex.executor_request_queue.enqueue_request.assert_not_called()

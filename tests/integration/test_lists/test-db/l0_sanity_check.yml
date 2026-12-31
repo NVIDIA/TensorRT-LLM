@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 version: 0.0.1
 l0_sanity_check:
 - condition:
@@ -19,7 +21,6 @@ l0_sanity_check:
         - '*5090*'
       linux_distribution_name: ubuntu*
   tests:
-    - llmapi/test_llm_examples.py::test_llmapi_quickstart
     - llmapi/test_llm_examples.py::test_llmapi_example_inference
     - llmapi/test_llm_examples.py::test_llmapi_example_inference_async
     - llmapi/test_llm_examples.py::test_llmapi_example_inference_async_streaming
@@ -29,14 +30,7 @@ l0_sanity_check:
     - llmapi/test_llm_examples.py::test_llmapi_sampling
     - llmapi/test_llm_examples.py::test_llmapi_runtime
     - examples/test_llm_api_with_mpi.py::test_llm_api_single_gpu_with_mpirun ISOLATION
-    - unittest/others/test_kv_cache_transceiver.py::test_kv_cache_transceiver_single_process[NIXL-mha-ctx_fp16_gen_fp16]
-    - unittest/others/test_kv_cache_transceiver.py::test_kv_cache_transceiver_single_process[UCX-mha-ctx_fp16_gen_fp16]
-    - unittest/others/test_kv_cache_transceiver.py::test_cpp_nixl_sync_transfer_stress
-    - unittest/others/test_kv_cache_transceiver.py::test_cancel_request_in_transmission[mha]
-    - unittest/others/test_kv_cache_transceiver.py::test_cancel_request_in_transmission[mla]
-    - unittest/others/test_kv_cache_transceiver.py::test_async_transfer_keeps_llm_request_alive
-    - unittest/others/test_kv_cache_transceiver.py::test_kv_transfer_timeout_warns_once_per_request
-    - unittest/others/test_kv_cache_transceiver.py::test_kv_transfer_timeout_silent_when_unset
+    - unittest/others/test_kv_cache_transceiver.py -k "test_cache_transceiver_wrapper_load_and_exit"
     - unittest/_torch/pyexecutor/test_model_loader_mx.py
     - unittest/_torch/pyexecutor/test_hang_detector_kill.py
 - condition:
@@ -59,7 +53,25 @@ l0_sanity_check:
       linux_distribution_name: ubuntu*
       cpu: x86_64
   tests:
-    # Don't run long-running and medium-/large-size model sanity tests on GH200
+    # Keep long-running speculative decoding sanity tests on x86_64 single-GPU stages.
     - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_mtp TIMEOUT (90)
     - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_eagle3
     - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_ngram
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+        - '*gb200*'
+      linux_distribution_name: ubuntu*
+      cpu: aarch64
+  tests:
+    - examples/test_llm_api_with_mpi.py::test_llm_api_single_gpu_with_mpirun ISOLATION
+    - unittest/others/test_kv_cache_transceiver.py -k "test_cache_transceiver_wrapper_load_and_exit"
+    # Lightweight 4-GPU checks covering NCCL collectives, MNNVL peer buffers, multi-process NIXL KV transfer, and PP4 LLMAPI.
+    - unittest/_torch/distributed/test_torchdist_object_collectives.py::test_nccl_subgroup_broadcast_and_gather_use_local_roots
+    - unittest/_torch/multi_gpu/test_peer_buffers.py
+    - unittest/disaggregated/test_kv_transfer_mp.py -k "test_transfer_worker_mp and mp_tp2_pp1_to_tp1_pp2"
+    - unittest/llmapi/test_llm_multi_gpu_pytorch.py::test_llm_get_stats_pp4_chunked_prefill

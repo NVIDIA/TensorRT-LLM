@@ -23,7 +23,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from transformers import PretrainedConfig
+from test_common.interface_checks import verify_instance
+from transformers import PretrainedConfig, WhisperConfig
 
 import tensorrt_llm
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -37,7 +38,12 @@ from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.model_loader import validate_encoder_decoder_kv_cache_config
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, KvCacheConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
+    CapacitySchedulerPolicy,
+    KvCacheConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
@@ -125,7 +131,7 @@ def _make_model_config(
 
 def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     """Mock ModelEngine shell; a real engine needs GPU + loaded weights."""
-    engine = Mock(spec=ModelEngine, model=Mock())
+    engine = Mock(spec=ModelEngine, model=Mock(runtime_hooks=None))
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
@@ -171,6 +177,11 @@ def _make_creator(
     creator._llm_args = llm_args
     creator._disable_overlap_scheduler = llm_args.disable_overlap_scheduler
     creator._cache_transceiver_config = None
+    verify_instance(
+        creator,
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator",
+        members=("_cache_transceiver_config", "_get_draft_cache_cost"),
+    )
     creator._speculative_config = None
     creator._sparse_attention_config = None
     creator._tokens_per_block = 64
@@ -196,6 +207,7 @@ def _make_creator(
 class TestSplitKvCacheBudgetForCross:
     """Test the budget splitting method directly."""
 
+    @pytest.mark.post_merge
     @pytest.mark.parametrize(
         "kv_quant,self_bytes_per_token,self_dtype",
         [
@@ -362,7 +374,9 @@ class TestSplitKvCacheBudgetForCross:
         with pytest.raises(ValueError, match="cross_kv_cache_fraction"):
             creator._split_kv_cache_budget_for_cross()
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     def test_split_free_fraction_when_budget_is_none(self, use_kv_cache_manager_v2: bool) -> None:
         config = _make_kv_cache_config(
             cross_kv_cache_fraction=0.5,
@@ -385,7 +399,9 @@ class TestSplitKvCacheBudgetForCross:
         assert self_config.free_gpu_memory_fraction == pytest.approx(0.4)
         assert config.free_gpu_memory_fraction == pytest.approx(0.8)
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     def test_split_free_fraction_when_budget_is_zero(self, use_kv_cache_manager_v2: bool) -> None:
         config = _make_kv_cache_config(
             cross_kv_cache_fraction=0.5,
@@ -513,7 +529,9 @@ class TestResourceManagerType:
 class TestCrossKvCacheConstruction:
     """Exercise the Steps 4 and 5 construction path beyond helper math."""
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     @pytest.mark.parametrize("kv_quant", [None, QuantAlgo.FP8, QuantAlgo.NVFP4])
     @pytest.mark.parametrize("model_dtype", [torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])
@@ -730,6 +748,60 @@ class TestCrossKvCacheConstruction:
 
         assert max_seq_len == 1536
 
+    @staticmethod
+    def _make_whisper_creator(max_input_len: int) -> KvCacheCreator:
+        """Creator for openai/whisper-large-v3 geometry with a feature encoder."""
+        config = _make_kv_cache_config(
+            cross_kv_cache_fraction=0.5,
+            max_gpu_total_bytes=8 * (1 << 30),
+        )
+        model_config = ModelConfig(
+            pretrained_config=WhisperConfig(
+                architectures=["WhisperForConditionalGeneration"],
+                d_model=1280,
+                encoder_layers=32,
+                decoder_layers=32,
+                encoder_attention_heads=20,
+                decoder_attention_heads=20,
+                max_source_positions=1500,
+                max_target_positions=448,
+            )
+        )
+        creator = _make_creator(config, model_config=model_config)
+        creator._model_engine.input_processor = SimpleNamespace(
+            requires_encoder_features=True, encoder_output_len=1500
+        )
+        creator._llm_args.max_input_len = max_input_len
+        return creator
+
+    @pytest.mark.parametrize("engine_max_seq_len", [1500, 4096])
+    @pytest.mark.parametrize("max_input_len", [512, 2048])
+    def test_cross_layout_uses_encoder_positions_for_feature_encoder(
+        self, max_input_len: int, engine_max_seq_len: int
+    ) -> None:
+        """Size a feature encoder's cross pool to its encoder output length.
+
+        Whisper's prompt is the decoder prefix, and every request emits
+        ``encoder_output_len`` encoder positions, so neither ``max_input_len``
+        nor a larger engine ``max_seq_len`` changes the cross pool.
+        """
+        creator = self._make_whisper_creator(max_input_len)
+
+        layout = creator._get_cross_kv_cache_layout(fallback_max_seq_len=engine_max_seq_len)
+
+        assert layout == (32, 20, 64, 1500)
+
+    def test_cross_layout_rejects_max_seq_len_below_feature_encoder_output(self) -> None:
+        """A max_seq_len below the encoder output fails at startup.
+
+        ``max_seq_len=448`` (Whisper's ``max_target_positions``) would
+        otherwise under-size the cross pool for every request.
+        """
+        creator = self._make_whisper_creator(max_input_len=1024)
+
+        with pytest.raises(ValueError, match=r"max_seq_len \(448\).*1500 encoder positions"):
+            creator._get_cross_kv_cache_layout(fallback_max_seq_len=448)
+
     def test_build_managers_cross_pool_ignores_mutated_self_max_seq_len(self):
         config = _make_kv_cache_config(
             cross_kv_cache_fraction=0.5,
@@ -912,7 +984,9 @@ class TestCrossKvCacheConstruction:
             (pytest.approx(0.45), expected_split),
         ]
 
-    @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+    @pytest.mark.parametrize(
+        "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+    )
     def test_build_managers_preserves_disabled_feature_encoder_reuse(
         self, use_kv_cache_manager_v2: bool
     ) -> None:
@@ -974,7 +1048,7 @@ class TestKVCacheV2SchedulerCrossParam:
     """KVCacheV2Scheduler should accept and store cross_kv_cache_manager."""
 
     def _make_mock_kv_mgr(self, tokens_per_block=64):
-        mgr = Mock(spec=KVCacheManagerV2)
+        mgr = Mock(spec=KVCacheManagerV2, dkv=None)
         mgr.tokens_per_block = tokens_per_block
         mgr._has_cp_helix = False
         mgr.enable_joint_kv_cache_reuse = False
@@ -983,6 +1057,14 @@ class TestKVCacheV2SchedulerCrossParam:
         mgr.enable_block_reuse = False
         mgr.block_reuse_policy = BlockReusePolicy.PER_REQUEST
         mgr.can_share_inflight_prefix = False
+        mgr.max_beam_width = 1
+        mgr.is_estimating_kv_cache = False
+        mgr.kv_connector_manager = None
+        verify_instance(
+            mgr,
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
+            members=("is_estimating_kv_cache", "kv_connector_manager"),
+        )
         return mgr
 
     def test_default_cross_is_none(self):
@@ -1015,7 +1097,7 @@ class TestKVCacheV2SchedulerCrossParam:
         ("cache_transceiver_config", "enable_recompute_pause"),
         [
             (None, True),
-            (SimpleNamespace(backend="NIXL"), False),
+            (CacheTransceiverConfig(backend="NIXL"), False),
         ],
     )
     def test_factory_forwards_v2_scheduler_gates(
@@ -1096,6 +1178,7 @@ class TestKVCacheV2SchedulerCrossParam:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 class TestBindCapacitySchedulerCrossParam:
     """C++-bound V1 ``BindCapacityScheduler`` exposes cross-KV wiring.
 
@@ -1153,6 +1236,7 @@ class TestBindCapacitySchedulerCrossParam:
             impl.assert_called_once_with([], kv_mgr, None, cross_mgr)
 
 
+@pytest.mark.post_merge
 class TestSimpleUnifiedSchedulerCrossParam:
     """V1 Python ``SimpleUnifiedScheduler`` exposes cross-KV wiring."""
 
@@ -1189,6 +1273,7 @@ class TestSimpleUnifiedSchedulerCrossParam:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 class TestV1DualPoolSmoke:
     """Smoke test exercising V1 dual-pool construction.
 
@@ -1254,7 +1339,12 @@ class TestCrossCacheV2Lifecycle:
     def _make_manager(encoder_length: int) -> tuple[KVCacheManagerV2, Mock]:
         cache = Mock(capacity=encoder_length, history_length=0, is_active=True)
 
-        def resize(capacity: int | None, history_length: int | None = None) -> bool:
+        def resize(
+            capacity: int | None,
+            history_length: int | None = None,
+            *,
+            complete_optional_recovery: bool = False,
+        ) -> bool:
             new_capacity = cache.capacity if capacity is None else capacity
             new_history = cache.history_length if history_length is None else history_length
             if not cache.history_length <= new_history <= new_capacity:
@@ -1265,6 +1355,8 @@ class TestCrossCacheV2Lifecycle:
 
         cache.resize.side_effect = resize
         manager = object.__new__(KVCacheManagerV2)
+        manager.kv_connector_manager = None
+        manager.is_estimating_kv_cache = False
         manager.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.CROSS
         manager.kv_cache_map = {1: cache}
         manager.enable_block_reuse = False
@@ -1272,6 +1364,7 @@ class TestCrossCacheV2Lifecycle:
         manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
         manager.conversation_manager = None
         manager.is_draft = False
+        manager._retained_generation_allocations = {}
         manager._allocated_draft_lens = {}
         manager.kv_compression_manages_history = False
         manager._has_cp_helix = False

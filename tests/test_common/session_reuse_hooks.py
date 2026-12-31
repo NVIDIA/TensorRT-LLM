@@ -116,9 +116,11 @@ def pytest_runtest_teardown(item):
 # Failure fence: a failed test's pool can pass the health probe (workers alive
 # and responsive) while still carrying worker-side state the probe cannot see,
 # and would otherwise serve up to max_uses-1 more tests. Treat any failed item
-# as untrusted and drain ALL cached pools after its teardown (by which time
-# the pool has been returned to the cache). This is a conservative fallback
-# for contamination the probe cannot detect — not a replacement for the
+# as untrusted and drain ALL cached pools after its teardown: a pool the
+# test's LLM returned before the failure was reported is cached by then and is
+# drained here; one still checked out (a fixture's LLM) is retired when it is
+# returned instead (failed_items below). This is a conservative fallback for
+# contamination the probe cannot detect — not a replacement for the
 # broken-pool retirement path — and costs nothing on the passing-test path.
 _FAILED_ITEMS: set = set()
 
@@ -126,6 +128,9 @@ _FAILED_ITEMS: set = set()
 def pytest_runtest_logreport(report):
     if report.failed:
         _FAILED_ITEMS.add(report.nodeid)
+        # Pools still checked out (a class- or module-scoped LLM's) miss the
+        # drain below; the count makes them retire when they are returned.
+        REUSE.failed_items += 1
 
 
 def pytest_runtest_logfinish(nodeid, location):

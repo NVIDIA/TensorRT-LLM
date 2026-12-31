@@ -2,13 +2,9 @@
 SPDX-License-Identifier: Apache-2.0 -#}
 ## The decision file
 
-**Your last action is to write your decision file.** Write it with the `Write` tool to:
-
-```
-<workspace>/decisions/<unit>-{{ agent }}-<turn>.yaml
-```
-
-The exact path is given at the end of your dispatch prompt. Write that file and no other: every turn gets a path no earlier turn used, and a decision written anywhere else is never read. The file is YAML with exactly these keys:
+Write the decision YAML at the exact path in this turn's dispatch. Do not
+construct the filename from the role or task ID. This is a separate file from
+any graph, report or code. Required keys:
 
 ```yaml
 summary: |

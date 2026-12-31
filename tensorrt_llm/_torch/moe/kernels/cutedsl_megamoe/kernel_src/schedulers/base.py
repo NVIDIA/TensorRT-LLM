@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
 """Scheduler façade and architecture-independent work-tile transport."""
 
 from abc import ABC, abstractmethod
@@ -106,6 +109,7 @@ class SchedulerBase(KernelComponent):
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
+        self.num_scheduler_stages = int(impl_desc.get("sched_stages", self.num_scheduler_stages))
         self.num_scheduler_consumer_threads = impl_desc["num_scheduler_consumer_threads"]
         if self.num_scheduler_consumer_threads <= 0:
             raise ValueError("num_scheduler_consumer_threads must be positive.")
@@ -181,6 +185,7 @@ class SchedulerBase(KernelComponent):
             )
         result = type(self).__new__(type(self))
         result.num_scheduler_consumer_threads = self.num_scheduler_consumer_threads
+        result.num_scheduler_stages = self.num_scheduler_stages
         result.work_tile_type = self.work_tile_type
         result._pipeline = self._pipeline
         result._smem_buffer = self._smem_buffer

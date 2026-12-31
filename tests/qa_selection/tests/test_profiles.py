@@ -12,14 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The machine catalogue: the five cluster machines, and the ladder each runs by default.
+"""The machine catalogue and the default ladder for each machine.
 
     pytest --collect-only -p qa_selection.plugin --machine=GB200 --selection-out-dir=out/
     -> out/GB200.json: "machine", "profile" (its catalogue entry), "ladder"
 
-The QA cluster pipeline names `--machine` and no `--ladder`, so a profile's
-`ladder` is the allocation policy its fleet schedules by: the bucket clusters
-get 1,4,8, and a machine always held whole has none.
+Without `--ladder`, selection uses the profile's ladder. A single rung can
+specify a whole node. Profiles without a ladder also use the whole node.
 """
 
 import json
@@ -33,10 +32,15 @@ PROFILES = Path(__file__).parents[1] / "core" / "profiles.json"
 
 #: The ladder each machine runs when `--ladder` is absent.
 DEFAULT_LADDERS = {
+    "L40S": [8],
+    "A100": [8],
+    "RTX6000SE": [8],
     "H100": [1, 4, 8],
     "B200": [1, 4, 8],
     "B300": [1, 4, 8],
     "GB200": [4],
+    "R100": [1, 4, 8],
+    "VR200": [1, 4],
     "GB300": [4],
 }
 

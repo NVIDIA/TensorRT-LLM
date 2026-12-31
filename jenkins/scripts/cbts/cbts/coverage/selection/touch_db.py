@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
@@ -34,15 +35,15 @@ from cbts.coverage.collection.compact_db import canonicalize_path
 _UNITTEST_WRAP_RE = re.compile(r"::test_unittests_v2\[(?P<inner>.+)\]$")
 
 # Trailing `-<split_id>` of a pytest-split shard name.
-_SPLIT_SUFFIX_RE = re.compile(r"-\d+$")
+_SPLIT_SUFFIX_RE = re.compile(r"-\d+(_of_\d+)?(-cbts)?$")
 
 # Completeness-heuristic constants consumed by `untrusted_tests()`.
 _WORKER_SENTINEL = "tensorrt_llm/_torch/pyexecutor/py_executor.py"
 _LAUNCH_MARKERS: tuple[tuple[str, str], ...] = (
     ("tensorrt_llm/llmapi/llm.py", "generate"),
     ("tensorrt_llm/executor/executor.py", "GenerationExecutor.generate"),
+    ("tensorrt_llm/llmapi/engine_client/executor.py", "GenerationExecutor.generate"),
 )
-_SERVING_PATH_MARKERS: tuple[str, ...] = ("disaggregated/",)
 # Stage-name markers whose GPU worker is uninstrumented, so capture is partial.
 _UNTRUSTED_STAGE_MARKERS: tuple[str, ...] = ("-Ray-",)
 _MIN_FUNCS = 30
@@ -70,6 +71,16 @@ def split_stage(test: str) -> tuple[str, str]:
 def stage_family(stage: str) -> str:
     """Collapse a pytest-split shard name to its family (`A10-PyTorch-2` -> `A10-PyTorch`)."""
     return _SPLIT_SUFFIX_RE.sub("", stage)
+
+
+def tests_by_family(tests: Iterable[str]) -> dict[str, set[str]]:
+    """Group stage-prefixed tests by family, ignoring unattributed rows."""
+    result: dict[str, set[str]] = {}
+    for test in tests:
+        stage, nodeid = split_stage(test)
+        if stage:
+            result.setdefault(stage_family(stage), set()).add(nodeid)
+    return result
 
 
 def unwrap_unittest(nodeid: str) -> Optional[str]:
@@ -176,6 +187,10 @@ class TouchDB:
 
     # -- reverse lookup (the core of selection); always `test != ''` --
 
+    def file_paths(self) -> set[str]:
+        """Return recorded paths, including files absent from the PR checkout."""
+        return {row[0] for row in self._conn.execute("SELECT path FROM file")}
+
     def tests_touching_file(self, file: str) -> set[str]:
         """Stage-prefixed tests that entered any function in `file` (file-level)."""
         return {
@@ -261,13 +276,42 @@ class TouchDB:
         return out
 
     def known_by_family(self) -> dict[str, set[str]]:
-        """`{stage family -> {bare nodeid, ...}}` — a stage's shards unioned."""
-        out: dict[str, set[str]] = {}
-        for test in self.known_tests():
-            stage, nodeid = split_stage(test)
-            if stage:
-                out.setdefault(stage_family(stage), set()).add(nodeid)
-        return out
+        """Union all known test IDs across the shards of each family."""
+        return tests_by_family(self.known_tests())
+
+    def model_classes_by_family(
+        self,
+        paths: tuple[str, ...],
+        methods: tuple[str, ...],
+        excluded: frozenset[tuple[str, str]],
+    ) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        """Collect executed classes per family and node across all shards.
+
+        Args:
+            paths: Model implementation file globs.
+            methods: Runtime method names that identify a class.
+            excluded: Shared (file, class) pairs that do not identify a model.
+        """
+        if not paths or not methods:
+            return {}
+        files = " OR ".join("file.path GLOB ?" for _ in paths)
+        calls = " OR ".join("symbol.qualname GLOB ?" for _ in methods)
+        classes: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        rows = self._conn.execute(
+            "SELECT DISTINCT stage.name, case_stage.test, file.path, symbol.qualname "
+            "FROM file JOIN symbol ON symbol.file_id=file.id "
+            "JOIN touch ON touch.symbol_id=symbol.id "
+            "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+            "JOIN stage ON stage.id=case_stage.stage_id "
+            f"WHERE case_stage.test!='' AND ({files}) AND ({calls})",
+            (*paths, *(f"*.{method}" for method in methods)),
+        )
+        for stage, nodeid, path, qualname in rows:
+            owner = qualname.rpartition(".")[0]
+            if not stage or not owner or "<locals>" in owner or (path, owner) in excluded:
+                continue
+            classes.setdefault((stage_family(stage), nodeid), set()).add((path, owner))
+        return {key: frozenset(value) for key, value in classes.items()}
 
     # -- forward lookup (debug / explain-why) --
 
@@ -301,13 +345,24 @@ class TouchDB:
         that failed outright still needs to keep running regardless of how trustworthy its
         (possibly perfectly complete) coverage is.
 
-        - ``outcome``: the test did not pass (or has no recorded outcome at all).
+        - ``outcome``: no pass was recorded, or a failure was recorded. Skipped
+          observations do not invalidate a pass from another attempt of the same stage.
         - ``tainted``: a process saved, but the context channel could not confirm it was
           recording against the right test.
         """
+        # Older schema-5 artifacts embed a view that treats any skipped observation
+        # as incomplete. Reduce their raw outcomes too, without rewriting the artifact.
         rows = self._conn.execute(
             "SELECT test FROM test_case_meta WHERE test != '' AND "
-            "(outcome IS NULL OR outcome != 'passed' OR tainted != 0)"
+            "(tainted != 0 OR test NOT IN ("
+            f"SELECT {_QUALIFIED_TEST_SQL} "
+            "FROM test_result "
+            "JOIN case_stage ON case_stage.id=test_result.case_stage_id "
+            "JOIN stage ON stage.id=case_stage.stage_id "
+            "GROUP BY case_stage.id "
+            "HAVING MAX(CASE WHEN outcome='passed' THEN 1 ELSE 0 END)=1 "
+            "AND MAX(CASE WHEN outcome NOT IN ('', 'passed', 'skipped') "
+            "THEN 1 ELSE 0 END)=0))"
         )
         # Tests that recorded nothing are not selection candidates.
         return {row[0] for row in rows} & self.known_tests()
@@ -318,7 +373,6 @@ class TouchDB:
         self,
         worker_file: str,
         launch_markers: tuple[tuple[str, str], ...],
-        serving_path_markers: tuple[str, ...],
         min_funcs: int,
         untrusted_stage_markers: tuple[str, ...] = (),
     ) -> set[str]:
@@ -337,12 +391,6 @@ class TouchDB:
                     "WHERE file.path=? AND symbol.qualname LIKE ? AND case_stage.test!=''",
                     (file, f"%{qual_substr}%"),
                 )
-            }
-        if serving_path_markers:
-            drove_execution |= {
-                test
-                for test in self.known_tests()
-                if any(marker in test for marker in serving_path_markers)
             }
         missing_worker = drove_execution - self.tests_touching_file(worker_file)
         tiny = {

@@ -30,15 +30,20 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/storageManager.h"
 #include "kv_cache_manager_v2/streamingEventSink.h"
-#include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
+#include "kv_cache_manager_v2/utils/cudaContextScope.h"
+#include "tensorrt_llm/common/envUtils.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <nanobind/nanobind.h>
@@ -53,10 +58,13 @@
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
+#include <numeric>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -296,6 +304,51 @@ static auto withTokens(nb::handle tokens, Fn&& fn)
     return fn(kv::toSpan(vec), knownNoDigest);
 }
 
+// GIL fast path for short, frequent calls (probe_reuse, KvCache.resize, get_storage_statistics), on a
+// manager a model opted in (KvCacheManager::setGilFastPath; off by default). Releasing the GIL around
+// such a call costs a GIL handoff whenever another Python thread is runnable: the caller then
+// waits up to the interpreter switch interval to run again, far longer than the call itself. So
+// when the manager's API lock is free right now, take it without waiting and run the call with
+// the GIL held; the core's own lock acquisitions nest inside. When the lock is busy, release the
+// GIL and block as usual. The GIL is never held while waiting for the API lock, so the deadlock
+// rule in kv_cache_manager_v2/AGENTS.md (a lock holder may need the GIL) still holds.
+// TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1 always releases first.
+//
+// A probe hashes and walks its prompt block by block, so its cost grows with the prompt. Up to
+// kGilFastPathMaxProbeTokens it stays well under one switch interval (a few hundred microseconds);
+// a longer probe releases the GIL and takes the shared lock, so other threads keep running and may
+// probe concurrently.
+constexpr size_t kGilFastPathMaxProbeTokens = size_t{1} << 18;
+
+static bool gilFastPathEnabled()
+{
+    static bool const enabled = !tensorrt_llm::common::getBoolEnv("TRTLLM_KVCM2_DISABLE_GIL_FASTPATH");
+    return enabled;
+}
+
+// canRunFast is checked while the lock is held, so it may read state that other API calls write
+// with the GIL released; when it says no, the lock is dropped before the GIL is released.
+template <class Fn, class CanRunFast>
+static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn, CanRunFast&& canRunFast)
+{
+    if (manager.gilFastPath() && gilFastPathEnabled())
+    {
+        auto const fast = manager.tryLockExclusive();
+        if (fast.acquired() && canRunFast())
+        {
+            return fn();
+        }
+    }
+    nb::gil_scoped_release release;
+    return fn();
+}
+
+template <class Fn>
+static auto callWithGilFastPath(kv::KvCacheManager const& manager, Fn&& fn)
+{
+    return callWithGilFastPath(manager, std::forward<Fn>(fn), [] { return true; });
+}
+
 static kv::TypedVec<kv::PoolIndex, size_t> typedPoolSizeList(std::vector<size_t> const& slotSizeList)
 {
     return kv::TypedVec<kv::PoolIndex, size_t>{slotSizeList};
@@ -462,7 +515,7 @@ static nb::list tokenList(std::vector<kv::TokenIdExt> const& tokens)
         else
         {
             auto const& context = tok.mmItemContext();
-            if (context.uuid.has_value())
+            if (context.uuid.has_value() || context.promptEmbed)
             {
                 result.append(nb::cast(context));
             }
@@ -483,6 +536,11 @@ static nb::list committedTokensList(kv::KvCache const& self)
 static nb::bytes digestBytes(kv::Digest const& digest)
 {
     return nb::bytes(reinterpret_cast<char const*>(digest.data()), digest.size());
+}
+
+static nb::object prefixKeyBytes(std::optional<kv::BlockKey> const& key)
+{
+    return key ? digestBytes(*key) : nb::none();
 }
 
 static kv::Digest castDigest(nb::handle value)
@@ -889,33 +947,8 @@ private:
 static_assert(std::is_move_constructible_v<BlockchainKeyIterator>,
     "BlockchainKeyIterator must be move-constructible (mGen captures mTokens.data())");
 
-namespace
-{
-//! Supplies kv_cache_manager_v2's GIL hooks. Py_IsInitialized() is safe without an interpreter, and
-//! PyGILState_Check() answers the question that matters: does *this* thread hold the GIL right now.
-void* releaseGilIfHeld() noexcept
-{
-    if (Py_IsInitialized() != 0 && PyGILState_Check() != 0)
-    {
-        return PyEval_SaveThread();
-    }
-    return nullptr;
-}
-
-void restoreGil(void* token) noexcept
-{
-    PyEval_RestoreThread(static_cast<PyThreadState*>(token));
-}
-
-// Static storage duration: the core holds this pointer for the lifetime of the process.
-constexpr kv::GilHooks kGilHooks{&releaseGilIfHeld, &restoreGil};
-} // namespace
-
 void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
 {
-    // Let the core release the GIL from destructors without depending on the Python C API.
-    kv::setGilHooks(&kGilHooks);
-
     // Export the C++ debug mode as an immutable Python bool snapshot.
     m.attr("NDEBUG") = nb::bool_(!kv::gDebug);
     m.attr("DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY")
@@ -931,6 +964,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     static nb::object sOutOfPagesError = nb::exception<kv::OutOfPagesError>(m, "OutOfPagesError");
     static nb::object sCuError = nb::exception<kv::CuError>(m, "CuError");
     static nb::object sCorruptedError = nb::exception<kv::CorruptedError>(m, "CorruptedError");
+    static nb::object sRemoteMemError = nb::exception<kv::RemoteMemError>(m, "RemoteMemError");
     // Default attribute so the class mirrors the pure-Python CuError surface.
     sCuError.attr("error_code") = nb::none();
 
@@ -998,18 +1032,24 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .value("GPU_MEM", kv::CacheTier::GPU_MEM)
         .value("HOST_MEM", kv::CacheTier::HOST_MEM)
         .value("DISK", kv::CacheTier::DISK)
+        .value("REMOTE", kv::CacheTier::REMOTE)
         .export_values();
+
+    nb::enum_<kv::RemoteTransport>(m, "RemoteTransport")
+        .value("NIXL", kv::RemoteTransport::kNixl)
+        .value("FABRIC", kv::RemoteTransport::kFabric);
 
     // ---- KvCache::Status enum (also accessible as _KVCache.Status) ---------
     auto kvCacheStatus = nb::enum_<kv::KvCache::Status>(m, "KvCacheStatus")
                              .value("ACTIVE", kv::KvCache::Status::ACTIVE)
                              .value("SUSPENDED", kv::KvCache::Status::SUSPENDED)
-                             .value("CLOSED", kv::KvCache::Status::CLOSED);
+                             .value("CLOSED", kv::KvCache::Status::CLOSED)
+                             .value("UNMATERIALIZED", kv::KvCache::Status::UNMATERIALIZED);
 
     nb::class_<kv::MmItemContext>(m, "MmItemContext")
         .def(
             "__init__",
-            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid)
+            [](kv::MmItemContext* self, nb::bytes digestBytes, std::optional<std::string> uuid, bool promptEmbed)
             {
                 if (nb::len(digestBytes) != kv::kDIGEST_LEN)
                 {
@@ -1017,13 +1057,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 }
                 kv::Digest digest;
                 std::memcpy(digest.data(), digestBytes.c_str(), kv::kDIGEST_LEN);
-                new (self) kv::MmItemContext{digest, std::move(uuid)};
+                new (self) kv::MmItemContext{digest, std::move(uuid), promptEmbed};
             },
-            nb::arg("digest"), nb::arg("uuid") = std::nullopt)
+            nb::arg("digest"), nb::arg("uuid") = std::nullopt, nb::arg("prompt_embed") = false)
         .def_prop_ro("digest",
             [](kv::MmItemContext const& self)
             { return nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size()); })
         .def_ro("uuid", &kv::MmItemContext::uuid)
+        .def_ro("prompt_embed", &kv::MmItemContext::promptEmbed)
         .def(
             "__eq__",
             [](kv::MmItemContext const& self, nb::handle other)
@@ -1050,7 +1091,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::MmItemContext const& self)
             {
                 auto digest = nb::bytes(reinterpret_cast<char const*>(self.digest.data()), self.digest.size());
-                return nb::make_tuple(nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid));
+                return nb::make_tuple(
+                    nb::type<kv::MmItemContext>(), nb::make_tuple(std::move(digest), self.uuid, self.promptEmbed));
             });
 
     // ---- KV cache events ----------------------------------------------------
@@ -1504,6 +1546,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_ro("total", &kv::StorageStatistics::total)
         .def_ro("free", &kv::StorageStatistics::free)
         .def_ro("evictable", &kv::StorageStatistics::evictable)
+        .def_prop_ro("restored_blocks", [](kv::StorageStatistics const& self) { return self.movement.restoredBlocks; })
+        .def_prop_ro("evicted_blocks", [](kv::StorageStatistics const& self) { return self.movement.evictedBlocks; })
+        .def_prop_ro("capacity_dropped_blocks",
+            [](kv::StorageStatistics const& self) { return self.movement.capacityDroppedBlocks; })
+        .def_prop_ro("priority_dropped_blocks",
+            [](kv::StorageStatistics const& self) { return self.movement.priorityDroppedBlocks; })
+        .def_ro("retained_copies", &kv::StorageStatistics::retainedCopies)
         .def_prop_ro("available", &kv::StorageStatistics::available)
         .def_prop_ro("unavailable", &kv::StorageStatistics::unavailable);
 
@@ -1708,7 +1757,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "What this pool's pages actually are. The same as the group's tier except for a sparse "
             "pool of the GPU tier, which is host-backed while the group still reports GPU_MEM. Ask "
             "per pool, not per group, when the medium of an address matters -- registering it for "
-            "transfer, or picking a copy implementation.");
+            "transfer, or picking a copy implementation.")
+        .def_prop_ro("mapped_ranges",
+            [](kv::PoolDesc const& self)
+            {
+                std::vector<std::pair<size_t, size_t>> ranges;
+                ranges.reserve(self.mappedRanges.size());
+                for (auto const& range : self.mappedRanges)
+                {
+                    ranges.emplace_back(range.beg, range.end);
+                }
+                return ranges;
+            });
 
     nb::class_<kv::PoolGroupDesc>(m, "PoolGroupDesc")
         .def_prop_ro("pool_group_index", [](kv::PoolGroupDesc const& self) { return self.poolGroupIndex.value(); })
@@ -1739,8 +1799,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "__deepcopy__", [](cls const& self, nb::dict) { return cls(self); }, nb::arg("memo"))
 
     nb::class_<kv::GpuCacheTierConfig>(m, "GpuCacheTierConfig")
-        .def(nb::init<size_t>(), nb::arg("quota"))
+        .def(
+            "__init__",
+            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains) {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains};
+            },
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false)
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
+        .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
@@ -1753,39 +1819,103 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("tier", &kv::HostCacheTierConfig::tier)
         .def("validate", &kv::HostCacheTierConfig::validate) DEF_COPY(kv::HostCacheTierConfig);
 
+    m.def("live_slab_bytes", &kv::liveSlabBytes, "Host bytes held by live page slabs in this process.");
+
+    nb::class_<kv::HostMemBackingConfig>(m, "HostMemBackingConfig")
+        .def(nb::init<std::optional<int>, bool>(), nb::arg("numa_node") = nb::none(),
+            nb::arg("allow_remote_numa_fallback") = true)
+        .def_rw("numa_node", &kv::HostMemBackingConfig::numaNode)
+        .def_rw("allow_remote_numa_fallback", &kv::HostMemBackingConfig::allowRemoteNumaFallback)
+        .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
+
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string>(), nb::arg("quota"), nb::arg("path"))
+        .def(nb::init<size_t, std::string, int, bool, bool, float>(), nb::arg("quota"), nb::arg("path"),
+            nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
+            nb::arg("protected_copy_fraction") = 1.0F)
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
+        .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
+        .def_rw("keep_copy_after_restore", &kv::DiskCacheTierConfig::keepCopyAfterRestore)
+        .def_rw("write_through", &kv::DiskCacheTierConfig::writeThrough)
+        .def_rw("protected_copy_fraction", &kv::DiskCacheTierConfig::protectedCopyFraction)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 
+    nb::class_<kv::RemoteTransferConfig>(m, "RemoteTransferConfig")
+        .def(nb::init<kv::RemoteTransport, int64_t, std::map<std::string, std::string>>(),
+            nb::arg("transport") = kv::RemoteTransport::kNixl,
+            nb::arg("timeout_ms") = kv::RemoteTransferConfig{}.timeoutMs,
+            nb::arg("backend_params") = std::map<std::string, std::string>{})
+        .def_rw("transport", &kv::RemoteTransferConfig::transport)
+        .def_rw("timeout_ms", &kv::RemoteTransferConfig::timeoutMs)
+        .def_rw("backend_params", &kv::RemoteTransferConfig::backendParams) DEF_COPY(kv::RemoteTransferConfig);
+
+    nb::class_<kv::RemoteCacheTierConfig>(m, "RemoteCacheTierConfig")
+        .def(nb::init<size_t, std::string, int64_t, uint32_t, std::vector<double>, kv::RemoteTransferConfig, int, bool,
+                 bool, float, size_t>(),
+            nb::arg("quota"), nb::arg("path"), nb::arg("wait_timeout_ms") = kv::RemoteCacheTierConfig{}.waitTimeoutMs,
+            nb::arg("expected_donors") = 0, nb::arg("pool_ratio") = std::vector<double>{},
+            nb::arg("transfer") = kv::RemoteTransferConfig{}, nb::arg("num_io_threads") = 0,
+            nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("staging_buffer_bytes") = size_t{0})
+        .def_rw("quota", &kv::RemoteCacheTierConfig::quota)
+        .def_rw("path", &kv::RemoteCacheTierConfig::path)
+        .def_rw("wait_timeout_ms", &kv::RemoteCacheTierConfig::waitTimeoutMs)
+        .def_rw("expected_donors", &kv::RemoteCacheTierConfig::expectedDonors)
+        .def_rw("pool_ratio", &kv::RemoteCacheTierConfig::poolRatio)
+        .def_rw("transfer", &kv::RemoteCacheTierConfig::transfer)
+        .def_rw("num_io_threads", &kv::RemoteCacheTierConfig::numIoThreads)
+        .def_rw("keep_copy_after_restore", &kv::RemoteCacheTierConfig::keepCopyAfterRestore)
+        .def_rw("write_through", &kv::RemoteCacheTierConfig::writeThrough)
+        .def_rw("protected_copy_fraction", &kv::RemoteCacheTierConfig::protectedCopyFraction)
+        .def_rw("staging_buffer_bytes", &kv::RemoteCacheTierConfig::stagingBufferBytes)
+        .def_prop_ro("tier", &kv::RemoteCacheTierConfig::tier)
+        .def("validate", &kv::RemoteCacheTierConfig::validate) DEF_COPY(kv::RemoteCacheTierConfig);
+
     nb::class_<kv::SparseCacheConfig>(m, "SparseCacheConfig")
-        .def(nb::init<int, int, int, std::optional<int>>(), nb::arg("num_selected_blocks"), nb::arg("max_cached_units"),
-            nb::arg("unit_tokens"), nb::arg("selection_id").none() = nb::none())
+        .def(nb::init<int, int, int, std::optional<int>, bool, bool>(), nb::arg("num_selected_blocks"),
+            nb::arg("max_cached_units"), nb::arg("unit_tokens"), nb::arg("selection_id").none() = nb::none(),
+            nb::arg("include_partial_units") = false, nb::arg("wide_probe") = false)
         .def_rw("num_selected_blocks", &kv::SparseCacheConfig::numSelectedBlocks)
         .def_rw("max_cached_units", &kv::SparseCacheConfig::maxCachedUnits)
         .def_rw("unit_tokens", &kv::SparseCacheConfig::unitTokens)
-        .def_prop_ro(
-            "max_unit_ordinal", [](kv::SparseCacheConfig const&) { return kv::SparseCacheConfig::kMaxUnitOrdinal; },
+        .def_rw("include_partial_units", &kv::SparseCacheConfig::includePartialUnits)
+        .def_rw("wide_probe", &kv::SparseCacheConfig::wideProbe)
+        .def_prop_ro("max_unit_ordinal", &kv::SparseCacheConfig::maxUnitOrdinal,
             "Largest zero-based unit ordinal supported by the sparse probe index.")
         .def_rw("selection_id", &kv::SparseCacheConfig::selectionId,
             "Layers whose selection is one selection share this id, and with it one resident "
             "set and one resolve. None means the layer selects for itself: it is read as the "
             "layer's own id, so a layer that names nothing never shares, and no explicit id "
             "may name a layer that named nothing.") DEF_COPY(kv::SparseCacheConfig);
+    m.attr("SPARSE_MAX_CACHE_ENTRIES") = kv::SparseCacheConfig::kMaxCacheEntries;
+    m.attr("SPARSE_FLUSH_RANGE_FIELDS") = kv::kFlushRangeFields;
+    m.def(
+        "sparse_max_in_flight_units",
+        [](int tokens, int unitTokens)
+        {
+            TLLM_CHECK_WITH_INFO(tokens >= 0 && unitTokens > 0, "Invalid sparse in-flight token bound or unit size");
+            return kv::SparseCacheConfig::maxInFlightUnits(tokens, unitTokens);
+        },
+        nb::arg("max_in_flight_tokens"), nb::arg("unit_tokens"));
+    m.def("sparse_resolve_max_cache_entries", &kv::sparseResolveMaxCacheEntries, nb::arg("selection_width"),
+        nb::arg("max_in_flight_units"), nb::arg("wide_probe"),
+        "The most entries one selection's cache may hold for its resolve to fit the current device's "
+        "shared memory with the given probe width, and at most the entries the probe can name; 0 when no "
+        "cache fits beside the row. Asks the device, so a CUDA context must be current.");
 
     nb::class_<kv::BufferConfig>(m, "BufferConfig")
-        .def(nb::init<kv::DataRole, size_t, std::optional<int>, bool, int, int, std::optional<kv::ReusePolicy>>(),
+        .def(nb::init<kv::DataRole, size_t, std::optional<int>, bool, int, int, std::optional<kv::ReusePolicy>, int>(),
             nb::arg("role"), nb::arg("size"), nb::arg("tokens_per_block_override") = std::nullopt,
             nb::arg("is_sparse") = false, nb::arg("coalescing_group") = 0, nb::arg("sparse_unit_chunks") = 1,
-            nb::arg("reuse_policy") = std::nullopt)
+            nb::arg("reuse_policy") = std::nullopt, nb::arg("sparse_write_back_granularity") = 0)
         .def_rw("role", &kv::BufferConfig::role)
         .def_rw("size", &kv::BufferConfig::size)
         .def_rw("tokens_per_block_override", &kv::BufferConfig::tokensPerBlockOverride)
         .def_rw("is_sparse", &kv::BufferConfig::isSparse)
         .def_rw("coalescing_group", &kv::BufferConfig::coalescingGroup)
         .def_rw("sparse_unit_chunks", &kv::BufferConfig::sparseUnitChunks)
+        .def_rw("sparse_write_back_granularity", &kv::BufferConfig::sparseWriteBackGranularity)
         .def_rw("reuse_policy", &kv::BufferConfig::reusePolicy) DEF_COPY(kv::BufferConfig);
 
     nb::class_<kv::AttentionLayerConfig>(m, "AttentionLayerConfig")
@@ -1958,7 +2088,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 std::optional<kv::SwaScratchReuseConfig> swaScratchReuse, bool commitMinSnapshot, bool enableStats,
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
-                std::vector<kv::RegionConfig> regions)
+                std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment, bool batchHostRestores,
+                int sparseMaxInFlightTokens, int sparseQueriesPerRequest)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -1974,6 +2106,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->maxUtilForResume = maxUtilForResume;
                 cfg->enablePartialReuse = enablePartialReuse;
                 cfg->reuseMatchBackoff = reuseMatchBackoff;
+                cfg->reuseMatchAlignment = reuseMatchAlignment;
+                cfg->batchHostRestores = batchHostRestores;
                 cfg->typicalStep = std::move(typicalStep);
                 cfg->constraints = std::move(constraints);
                 cfg->initialPoolRatio = std::move(initialPoolRatio);
@@ -1986,6 +2120,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->coldTierOffloadMinPriority = coldTierOffloadMinPriority;
                 cfg->hostSparsePoolQuota = hostSparsePoolQuota;
                 cfg->regions = std::move(regions);
+                cfg->hostMemBacking = std::move(hostMemBacking);
+                cfg->coldTypicalStep = std::move(coldTypicalStep);
+                cfg->sparseMaxInFlightTokens = sparseMaxInFlightTokens;
+                cfg->sparseQueriesPerRequest = sparseQueriesPerRequest;
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -1999,7 +2137,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("pool_rebalance") = kv::PoolRebalanceConfig{},
             nb::arg("cold_tier_offload_min_priority") = tensorrt_llm::batch_manager::kDefaultColdTierOffloadMinPriority,
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
-            nb::arg("regions") = std::vector<kv::RegionConfig>{})
+            nb::arg("regions") = std::vector<kv::RegionConfig>{},
+            nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
+            nb::arg("_batch_host_restores") = false,
+            nb::arg("sparse_max_in_flight_tokens") = kv::KVCacheManagerConfig{}.sparseMaxInFlightTokens,
+            nb::arg("sparse_queries_per_request") = kv::KVCacheManagerConfig{}.sparseQueriesPerRequest)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2009,10 +2152,33 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("max_util_for_resume", &kv::KVCacheManagerConfig::maxUtilForResume)
         .def_rw("enable_partial_reuse", &kv::KVCacheManagerConfig::enablePartialReuse)
         .def_rw("reuse_match_backoff", &kv::KVCacheManagerConfig::reuseMatchBackoff)
+        .def_rw("reuse_match_alignment", &kv::KVCacheManagerConfig::reuseMatchAlignment)
         .def_rw("enable_partial_commit", &kv::KVCacheManagerConfig::enablePartialCommit)
         .def_rw("cold_tier_offload_min_priority", &kv::KVCacheManagerConfig::coldTierOffloadMinPriority)
         .def_rw("typical_step", &kv::KVCacheManagerConfig::typicalStep)
+        .def_rw("cold_typical_step", &kv::KVCacheManagerConfig::coldTypicalStep,
+            nb::for_setter(nb::arg("value").none()),
+            "Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's "
+            "per-layer-group slot-count proportions at cold page sizes.")
         .def_rw("constraints", &kv::KVCacheManagerConfig::constraints)
+        .def_rw("sparse_max_in_flight_tokens", &kv::KVCacheManagerConfig::sparseMaxInFlightTokens,
+            "Tokens a request with a sparse fetch path may hold between history_length and capacity.\n\n"
+            "Those tokens are in flight: a unit they complete has no host copy until history passes "
+            "it, so its GPU cache cell is pinned until then, and every layer's sparse cache must hold "
+            "the units this many tokens span beside a full selection.\n\n"
+            "One is a step that writes a single token per request and keeps it. A step that writes "
+            "several tokens and keeps a prefix of them needs the widest gap a request reaches between "
+            "one history advance and the next.")
+        .def_rw("sparse_queries_per_request", &kv::KVCacheManagerConfig::sparseQueriesPerRequest,
+            "Query tokens a request with a sparse fetch path may feed one step.\n\n"
+            "A fetch takes one selection row per request, this many selections of num_selected_blocks "
+            "back to back, and resolves the row as one list, so every unit the request's queries name "
+            "is resident together.\n\n"
+            "A cache must hold one query's selection beside the in-flight units, not the whole row: "
+            "the queries of a request select overlapping history, and a unit they share takes one "
+            "cell. A row whose distinct units outnumber the cells the cache can give them cannot be "
+            "resolved, and the step that fetches it is fatal to the process. A cache of this many "
+            "selections beside the in-flight units holds every row.")
         .def_rw("host_sparse_pool_quota", &kv::KVCacheManagerConfig::hostSparsePoolQuota,
             "Host bytes the GPU tier's host-backed pools may take. None has the storage manager set it "
             "at construction to 80% of the host memory the host tiers' quotas leave, and keep that value.\n\n"
@@ -2028,8 +2194,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "One positive, normalized cache-tier quota weight per layer group.")
         .def_rw("swa_scratch_reuse", &kv::KVCacheManagerConfig::swaScratchReuse)
         .def_rw("commit_min_snapshot", &kv::KVCacheManagerConfig::commitMinSnapshot)
+        .def_rw("host_mem_backing", &kv::KVCacheManagerConfig::hostMemBacking)
         .def_rw("enable_stats", &kv::KVCacheManagerConfig::enableStats)
         .def_rw("text_only", &kv::KVCacheManagerConfig::textOnly)
+        .def_rw("_batch_host_restores", &kv::KVCacheManagerConfig::batchHostRestores)
         .def_rw("pool_rebalance", &kv::KVCacheManagerConfig::poolRebalance)
         .def_prop_ro("enable_swa_scratch_reuse", &kv::KVCacheManagerConfig::enableSwaScratchReuse)
         .def("validate", &kv::KVCacheManagerConfig::validate) DEF_COPY(kv::KVCacheManagerConfig);
@@ -2045,13 +2213,23 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_ro("policy", &kv::ReuseGroupStatus::policy)
         .def_ro("endpoint", &kv::ReuseGroupStatus::endpoint)
         .def_ro("complete", &kv::ReuseGroupStatus::complete)
-        .def_ro("coverage", &kv::ReuseGroupStatus::coverage);
+        .def_ro("coverage", &kv::ReuseGroupStatus::coverage)
+        .def_prop_ro("endpoint_ranges",
+            [](kv::ReuseGroupStatus const& s)
+            {
+                std::vector<std::pair<int, int>> ranges;
+                ranges.reserve(s.endpointRanges.size());
+                for (auto const& range : s.endpointRanges)
+                    ranges.emplace_back(range.beg, range.end);
+                return ranges;
+            });
 
     // ---- KvCache -----------------------------------------------------------
     nb::class_<kv::KvCache>(m, "_KVCache")
         .def(
             "resume",
-            [](kv::KvCache& self, nb::object stream, std::optional<std::vector<int>> groups)
+            [](kv::KvCache& self, nb::object stream, std::optional<std::vector<int>> groups,
+                std::optional<std::map<int, int>> endpoints)
             {
                 std::optional<CUstream> optStream;
                 if (!stream.is_none())
@@ -2065,10 +2243,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         selected->push_back(kv::LifeCycleId{group});
                     }
                 }
+                std::optional<std::map<kv::LifeCycleId, int>> selectedEndpoints;
+                if (endpoints)
+                {
+                    selectedEndpoints.emplace();
+                    for (auto const& [group, endpoint] : *endpoints)
+                        selectedEndpoints->emplace(kv::LifeCycleId{group}, endpoint);
+                }
                 nb::gil_scoped_release rel;
-                return self.resume(optStream, std::move(selected));
+                return self.resume(optStream, std::move(selected), std::move(selectedEndpoints));
             },
-            nb::arg("cuda_stream") = nb::none(), nb::arg("optional_reuse_groups") = nb::none())
+            nb::arg("cuda_stream") = nb::none(), nb::arg("optional_reuse_groups") = nb::none(),
+            nb::arg("optional_reuse_endpoints") = nb::none())
         .def(
             "get_page_priorities",
             [](kv::KvCache const& self, int layerGroupId, int beamIndex)
@@ -2087,23 +2273,42 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def("drop_partial_block_cached_token_attribution", &kv::KvCache::dropPartialBlockCachedTokenAttribution,
             nb::call_guard<nb::gil_scoped_release>())
-        .def(
-            "resize",
-            [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength) -> bool
-            { return self.resize(capacity, historyLength); },
-            nb::arg("capacity") = std::nullopt, nb::arg("history_length") = std::nullopt,
-            nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro(
             "max_input_length", [](kv::KvCache const& self) { return self.maxInputLength(); },
             nb::call_guard<nb::gil_scoped_release>(),
             "Bound on capacity - history_length, or None without a sparse fetch path.\n\n"
-            "One token, and read-only: a sparse request contributes exactly one query token "
-            "per step, because fetch_sparse_pages resolves one selection per request while an "
-            "attention kernel indexes its selection per query token. Prefill and speculative "
-            "decoding give a request several and are out of scope; this is the guard.")
+            "The manager's sparse_max_in_flight_tokens, and read-only: every sparse cache is "
+            "checked at configuration to hold a full selection beside the units that many tokens "
+            "span, so a gap within it always finds a cell for each unit in flight.")
+        .def(
+            "resize",
+            [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength,
+                bool completeOptionalRecovery) -> bool
+            {
+                // Only a resize that needs no new block stays on the GIL fast path: a new block may evict
+                // pages to a lower (or remote) tier, and a history change (or an optional recovery) may
+                // allocate, which must not run with the GIL held. The block check reads the current
+                // capacity, so it runs under the API lock that every resize takes.
+                auto const doResize = [&] { return self.resize(capacity, historyLength, completeOptionalRecovery); };
+                if (historyLength.has_value() || completeOptionalRecovery)
+                {
+                    nb::gil_scoped_release release;
+                    return doResize();
+                }
+                return callWithGilFastPath(self.manager(), doResize,
+                    [&]
+                    {
+                        std::int64_t const tpb = self.tokensPerBlock();
+                        return !capacity.has_value()
+                            || (*capacity + tpb - 1) / tpb <= (self.capacity() + tpb - 1) / tpb;
+                    });
+            },
+            nb::arg("capacity") = std::nullopt, nb::arg("history_length") = std::nullopt, nb::kw_only(),
+            nb::arg("complete_optional_recovery") = false)
         .def(
             "commit",
-            [](kv::KvCache& self, nb::object acceptedInputTokens, nb::object beamSearchIndices, bool isEnd)
+            [](kv::KvCache& self, nb::object acceptedInputTokens, nb::object beamSearchIndices, bool isEnd,
+                bool ssmFromPending)
             {
                 // An empty token list with is_end=True must still stop committing, so we do not
                 // early-return on empty; commit() handles it. beam_search_indices is only
@@ -2122,12 +2327,17 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         TLLM_CHECK_WITH_INFO(!(self.textOnly() && !knownNoDigest),
                             "commit() received a digest token on a text_only sequence — hashing would be corrupted");
                         nb::gil_scoped_release release;
-                        self.commit(view, isEnd);
+                        self.commit(view, isEnd, ssmFromPending);
                     });
             },
             nb::arg("accepted_input_tokens"), nb::arg("beam_search_indices").none() = nb::none(),
-            nb::arg("is_end") = false)
+            nb::arg("is_end") = false, nb::arg("ssm_from_pending") = false)
         .def("stop_committing", &kv::KvCache::stopCommitting, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "acquire_ssm_snapshot_slot", &kv::KvCache::acquireSsmSnapshotSlot, nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("pending_ssm_snapshot_slot", &kv::KvCache::pendingSsmSnapshotSlot)
+        .def(
+            "release_ssm_snapshot_slot", &kv::KvCache::releaseSsmSnapshotSlot, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_base_page_indices",
             [](kv::KvCache const& self, int layerGroupId, int beamIdx)
@@ -2189,6 +2399,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("status", [](kv::KvCache const& kvc) { return kvc.status(); })
         .def_prop_ro("is_active", &kv::KvCache::isActive)
         .def_prop_ro("num_blocks", [](kv::KvCache const& self) { return self.numBlocks().value(); })
+        .def_prop_ro("page_storage_version", &kv::KvCache::pageStorageVersion)
         .def_prop_ro(
             "batch_row",
             [](kv::KvCache const& self) -> std::optional<int>
@@ -2215,6 +2426,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("reuse_status", &kv::KvCache::reuseStatus, nb::rv_policy::copy)
         .def("_get_num_reusable_tokens_before_hybrid_pruning", &kv::KvCache::numReusableTokensBeforeHybridPruning)
         .def("_get_num_reusable_tokens_before_pruning", &kv::KvCache::numReusableTokensBeforePruning)
+        .def("_get_num_reusable_tokens_before_alignment", &kv::KvCache::numReusableTokensBeforeAlignment)
         // Both setters reach resize(), which takes the exclusive API lock: release the GIL first.
         .def_prop_rw("history_length", &kv::KvCache::historyLength,
             [](kv::KvCache& self, int hist)
@@ -2245,7 +2457,38 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "manager", [](kv::KvCache& self) -> kv::KvCacheManager& { return self.manager(); },
             nb::rv_policy::reference_internal)
         .def_prop_ro("committed_tokens", &committedTokensList)
+        .def("_get_committed_prefix_key",
+            [](kv::KvCache const& self, int numTokens) -> nb::object
+            {
+                std::optional<kv::BlockKey> key;
+                {
+                    nb::gil_scoped_release release;
+                    key = self.committedPrefixKey(numTokens);
+                }
+                return prefixKeyBytes(key);
+            })
+        .def("_get_committed_prefix_keys",
+            [](kv::KvCache const& self, std::vector<int> const& tokenCounts)
+            {
+                std::vector<std::optional<kv::BlockKey>> keys;
+                {
+                    nb::gil_scoped_release release;
+                    keys = self.committedPrefixKeys(tokenCounts);
+                }
+                nb::list result;
+                for (auto const& key : keys)
+                {
+                    result.append(prefixKeyBytes(key));
+                }
+                return result;
+            })
         .def_prop_ro("reuse_scope", &kv::KvCache::reuseScope)
+        .def_prop_ro("locality_domain_id",
+            [](kv::KvCache const& self)
+            {
+                auto const localityDomainId = self.localityDomainId();
+                return localityDomainId ? std::optional<int>{localityDomainId->value()} : std::nullopt;
+            })
         .def(
             "plan_committed_block_drop", [](kv::KvCache& self) { return self.planCommittedBlockDrop(); },
             nb::call_guard<nb::gil_scoped_release>())
@@ -2321,6 +2564,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     mIntrospection.def(
         "poison_for_testing", [](std::string const& reason) { kv::Poison::set("poison_for_testing", reason.c_str()); },
         nb::arg("reason"), "Set the KVCM2 poison latch directly, to exercise the refusal paths.");
+    mIntrospection.def(
+        "async_disk_io_enabled", []() { return kv::asyncDiskIoEnabled(); },
+        "Whether the process-wide disk I/O pool is running, so disk transfers are asynchronous.");
+    mIntrospection.def(
+        "inject_disk_write_failures_for_testing", [](uint64_t count) { kv::injectDiskWriteFailuresForTesting(count); },
+        nb::arg("count"), "Make the next `count` disk write pieces fail without writing.");
+    mIntrospection.def(
+        "delay_background_disk_writes_for_testing",
+        [](double seconds) { kv::delayBackgroundDiskWritesForTesting(seconds); }, nb::arg("seconds"),
+        "The async disk I/O pool starts a background write piece only once it has been queued for `seconds`.");
 
     nb::class_<EventManagerTestBlock>(mIntrospection, "TestBlock").def("close", &EventManagerTestBlock::close);
 
@@ -2492,13 +2745,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "drop_optional_pages",
         [](kv::KvCache& cache, int end, std::optional<std::vector<int>> groups)
         {
-            if (end <= 0 || end % cache.tokensPerBlock() || end > cache.numCommittedTokens())
+            if (end <= 0 || end > cache.numCommittedTokens())
             {
-                throw nb::value_error("Expected a committed, block-aligned checkpoint endpoint");
+                throw nb::value_error("Expected a committed checkpoint endpoint");
             }
             nb::gil_scoped_release rel;
             auto const apiLock = cache.manager().lockExclusive();
-            auto const& block = cache.blocks()[kv::BlockOrdinal{end / cache.tokensPerBlock() - 1}].treeBlock;
+            auto const match = cache.manager().radixTree().match(
+                cache.reuseScope(), kv::TokenSpan{cache.committedTokens().data(), end}, false, true);
+            auto* block = match.numTokens == end ? match.blocks.back() : nullptr;
             if (block)
             {
                 for (auto const& [lc, attention] : cache.manager().lifeCycles().attentionLifeCycles())
@@ -2534,6 +2789,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     mIntrospection.def("probe_host_mem_placement", &kv::KvCacheIntrospection::probeHostMemPlacement, nb::arg("size"),
         nb::arg("allow_remote_numa_fallback"), nb::call_guard<nb::gil_scoped_release>());
     mIntrospection.def("sparse_cache_resident_ordinals", &kv::KvCacheIntrospection::sparseCacheResidentOrdinals,
+        nb::arg("kv_cache"), nb::arg("lc_id"), nb::call_guard<nb::gil_scoped_release>());
+    mIntrospection.def("sparse_cache_valid_chunks", &kv::KvCacheIntrospection::sparseCacheValidChunks,
         nb::arg("kv_cache"), nb::arg("lc_id"), nb::call_guard<nb::gil_scoped_release>());
     mIntrospection.def("sparse_cache_base_cell", &kv::KvCacheIntrospection::sparseCacheBaseCell, nb::arg("kv_cache"),
         nb::arg("lc_id"), nb::arg("pool") = 0, nb::call_guard<nb::gil_scoped_release>());
@@ -2599,10 +2856,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         [](std::vector<int32_t> const& residentOrdinal, std::vector<int32_t> const& entryAge, int numLayers,
             int entriesPerLayer, std::vector<int32_t> const& selected, int selectionWidth,
             std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits, int maxInFlightUnits,
-            std::vector<int32_t> const& inactiveRows)
+            std::vector<int32_t> const& inactiveRows, bool wideProbe)
         {
             auto r = kv::KvCacheIntrospection::sparseResolve(residentOrdinal, entryAge, numLayers, entriesPerLayer,
-                selected, selectionWidth, historyUnits, capacityUnits, maxInFlightUnits, inactiveRows);
+                selected, selectionWidth, historyUnits, capacityUnits, maxInFlightUnits, inactiveRows, /*unitChunks=*/1,
+                /*residentValid=*/{}, /*unitMask=*/{}, /*wideProbe=*/wideProbe);
             // No gil_scoped_release call guard: the tuple below is built from the lambda body,
             // which the guard would have left running without the GIL.
             return std::make_tuple(std::move(r.residentOrdinal), std::move(r.entryAge), std::move(r.entryHit),
@@ -2611,14 +2869,37 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         },
         nb::arg("resident_ordinal"), nb::arg("entry_age"), nb::arg("num_layers"), nb::arg("entries_per_layer"),
         nb::arg("selected"), nb::arg("selection_width"), nb::arg("history_units"), nb::arg("capacity_units"),
-        nb::arg("max_in_flight_units"), nb::arg("inactive_rows"));
+        nb::arg("max_in_flight_units"), nb::arg("inactive_rows"), nb::arg("wide_probe") = false);
+    mIntrospection.def(
+        "sparse_resolve_chunks",
+        [](std::vector<int32_t> const& residentOrdinal, std::vector<int32_t> const& entryAge, int numLayers,
+            int entriesPerLayer, std::vector<int32_t> const& selected, int selectionWidth,
+            std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits, int maxInFlightUnits,
+            std::vector<int32_t> const& inactiveRows, int unitChunks, std::vector<int32_t> const& residentValid,
+            std::vector<int32_t> const& unitMask)
+        {
+            auto r = kv::KvCacheIntrospection::sparseResolve(residentOrdinal, entryAge, numLayers, entriesPerLayer,
+                selected, selectionWidth, historyUnits, capacityUnits, maxInFlightUnits, inactiveRows, unitChunks,
+                residentValid, unitMask);
+            return std::make_tuple(std::move(r.residentOrdinal), std::move(r.validChunks), std::move(r.outSlot),
+                std::move(r.missRow), std::move(r.missOrdinal), std::move(r.missSlot), std::move(r.missMask),
+                std::move(r.missTotal), r.copiedSlices);
+        },
+        nb::arg("resident_ordinal"), nb::arg("entry_age"), nb::arg("num_layers"), nb::arg("entries_per_layer"),
+        nb::arg("selected"), nb::arg("selection_width"), nb::arg("history_units"), nb::arg("capacity_units"),
+        nb::arg("max_in_flight_units"), nb::arg("inactive_rows"), nb::arg("unit_chunks"), nb::arg("resident_valid"),
+        nb::arg("unit_mask"),
+        "The sparse resolve with per-chunk residency: returns (resident ordinals, valid chunks per entry, "
+        "out slots, miss rows, miss ordinals, miss slots, miss chunk masks, miss totals, chunk copies). "
+        "resident_valid is one chunk mask per entry (empty: every chunk) and unit_mask one per selected unit "
+        "(empty: every chunk).");
     mIntrospection.def("sparse_unit_copy", &kv::KvCacheIntrospection::sparseUnitCopy, nb::arg("host_pool"),
         nb::arg("host_page_stride"), nb::arg("page_table"), nb::arg("device_arena"), nb::arg("base_cell"),
         nb::arg("num_blocks"), nb::arg("cells_per_buffer"), nb::arg("buffer_bytes"), nb::arg("num_chunks"),
         nb::arg("chunk_bytes"), nb::arg("chunk_stride"), nb::arg("unit_stride"), nb::arg("expansion"),
         nb::arg("miss_ordinal"), nb::arg("miss_slot"), nb::arg("miss_count"), nb::arg("selection_width"),
         nb::arg("buffer_layer"), nb::arg("write_back") = false, nb::arg("grid_ctas") = 1,
-        nb::call_guard<nb::gil_scoped_release>());
+        nb::arg("miss_mask") = std::vector<int32_t>{}, nb::call_guard<nb::gil_scoped_release>());
     mIntrospection.def(
         "sparse_flush_list",
         [](std::vector<int32_t> const& residentOrdinal, int numLayers, int entriesPerLayer, int fromUnits, int toUnits,
@@ -2775,6 +3056,99 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         },
         nb::arg("manager"), nb::arg("cache_level") = kv::kHotLevel.value(), nb::call_guard<nb::gil_scoped_release>());
     mIntrospection.def(
+        "remote_unquiesced_transfers",
+        // Remote transfers past their deadline whose staging is still out of use, after releasing the quiesced ones.
+        [](kv::KvCacheManager& manager) { return manager.storage().reapQuiescedRemoteTransfers(); }, nb::arg("manager"),
+        nb::call_guard<nb::gil_scoped_release>());
+    mIntrospection.def(
+        "async_remote_io_enabled", [](kv::KvCacheManager& manager) { return manager.storage().asyncRemoteIoEnabled(); },
+        nb::arg("manager"), "Whether this manager has an asynchronous remote NIXL I/O pool running.");
+    mIntrospection.def(
+        "page_staging_bytes", [](kv::KvCacheManager& manager) { return manager.storage().pageStagingBytes(); },
+        nb::arg("manager"), "Total size in bytes of the manager's pinned page staging buffer (0 if none).");
+    mIntrospection.def(
+        "delay_background_remote_writes_for_testing",
+        [](kv::KvCacheManager& manager, double seconds)
+        {
+            auto const clamped = seconds > 0.0 ? seconds : 0.0;
+            auto const delay
+                = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(clamped));
+            manager.storage().setBackgroundRemoteWriteDelayForTesting(delay);
+        },
+        nb::arg("manager"), nb::arg("seconds"),
+        "Delay background remote write-through tasks on this manager by `seconds` (woken immediately by promote).");
+    mIntrospection.def(
+        "inject_remote_write_failures_for_testing",
+        [](kv::KvCacheManager& manager, size_t count) { manager.storage().injectRemoteWriteFailuresForTesting(count); },
+        nb::arg("manager"), nb::arg("count"),
+        "Make the next `count` asynchronous remote write tasks on this manager fail without touching the transport.");
+    mIntrospection.def(
+        "wait_remote_io_idle", [](kv::KvCacheManager& manager) { manager.storage().waitRemoteIoIdle(); },
+        nb::arg("manager"), nb::call_guard<nb::gil_scoped_release>(),
+        "Wait until all asynchronous remote I/O tasks launched by this manager have completed.");
+    mIntrospection.def(
+        "level_pool_groups",
+        [](kv::KvCacheManager& manager, int cacheLevel)
+        {
+            // Per pool group of one cache level: slot count, bytes per slot, and the layer groups it holds.
+            auto const& storage = manager.storage();
+            kv::CacheLevel const level{cacheLevel};
+            TLLM_CHECK_WITH_INFO(
+                cacheLevel >= 0 && level < storage.numCacheLevels(), "cache_level %d is out of range", cacheLevel);
+            std::vector<std::tuple<int64_t, size_t, std::vector<int>>> groups(
+                static_cast<size_t>(storage.numPoolGroups(level).value()));
+            for (kv::PoolGroupIndex pg{0}; pg < storage.numPoolGroups(level); ++pg)
+            {
+                auto const& sizes = storage.slotSize(level, pg);
+                auto& group = groups[static_cast<size_t>(pg.value())];
+                std::get<0>(group) = static_cast<int64_t>(storage.numSlots(pg, level));
+                std::get<1>(group) = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
+            }
+            for (kv::LifeCycleId lc{0}; lc < storage.numLifeCycles(); ++lc)
+            {
+                std::get<2>(groups[static_cast<size_t>(storage.getPoolGroupIndex(level, lc).value())])
+                    .push_back(lc.value());
+            }
+            return groups;
+        },
+        nb::arg("manager"), nb::arg("cache_level"), nb::call_guard<nb::gil_scoped_release>());
+    mIntrospection.def(
+        "disk_copy_counters",
+        [](kv::KvCacheManager& manager)
+        {
+            auto const c = manager.storage().diskCopyCounters();
+            nb::dict counters;
+            counters["retained"] = c.retained;
+            counters["created"] = c.created;
+            counters["reused"] = c.reused;
+            counters["reused_pending"] = c.reusedPending;
+            counters["reclaimed"] = c.reclaimed;
+            counters["dropped"] = c.dropped;
+            counters["write_through_pages"] = c.writeThroughPages;
+            counters["write_through_skipped"] = c.writeThroughSkipped;
+            return counters;
+        },
+        nb::arg("manager"));
+    mIntrospection.def(
+        "locality_domain_free_slots",
+        [](kv::KvCacheManager& manager)
+        {
+            auto const& storage = manager.storage();
+            std::vector<kv::SlotCount> freeSlots;
+            for (kv::LocalityDomainId localityDomainId{0}; localityDomainId < storage.numLocalityDomains();
+                 ++localityDomainId)
+            {
+                kv::SlotCount free = 0;
+                for (kv::PoolGroupIndex pgIdx{0}; pgIdx < storage.numPoolGroups(kv::kHotLevel); ++pgIdx)
+                {
+                    free += storage.getStatistics(kv::kHotLevel, pgIdx, localityDomainId).free;
+                }
+                freeSlots.push_back(free);
+            }
+            return freeSlots;
+        },
+        nb::arg("manager"), nb::call_guard<nb::gil_scoped_release>());
+    mIntrospection.def(
         "grains_for_slots",
         [](kv::SlotCount numSlots, std::vector<size_t> const& slotSizeList, size_t granularity,
             std::optional<std::vector<int32_t>> const& pools)
@@ -2900,6 +3274,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("manager"), nb::arg("stream"), nb::arg("index_tables"), nb::arg("max_batch_size") = nb::none(),
             nb::arg("max_blocks_per_seq") = nb::none(), nb::arg("mode") = nb::none(),
             nb::arg("max_total_input_tokens") = nb::none(), nb::keep_alive<1, 2>(),
+            nb::call_guard<nb::gil_scoped_release>(),
             "The KV caches stepped together, and their device-side page tables.\n\n"
             "index_tables names what a consumer needs addressable together, and is required: pass [] "
             "to convert no indices, which is a choice about what the consumer reads rather than an "
@@ -2908,8 +3283,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "between steps, so neither can be grown later. Left unset they are derived from the "
             "manager's constraints, which fails when none were declared.\n\n"
             "max_total_input_tokens is the tokens one step may ingest across every row. It sizes the "
-            "write-back's work list; left unset it assumes a decode step, where each row advances by "
-            "one token and so crosses at most one unit boundary.\n\n"
+            "write-back's work list; left unset it assumes a decode step, where a row's history "
+            "crosses only units that were in flight.\n\n"
             "mode applies to every life cycle. Left unset, each takes the smaller table: SHARED where "
             "KVCacheManager.supports_index_mode says it is always available, PER_LAYER otherwise. Set, "
             "it overrides that answer rather than being checked against it, so SHARED may be named "
@@ -2969,7 +3344,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "add_kv_cache() - that pair hands the lease back with every entry free. It also "
             "writes each life cycle's index-table row once instead of twice.\n\n"
             "Raises when either row is out of range, src_row holds nothing, or dst_row is "
-            "occupied. Waits for the previous staging upload. Device tables reach the new row on "
+            "occupied. Moving a row whose history the device advances is not supported yet and raises too. "
+            "Waits for the previous staging upload. Device tables reach the new row on "
             "the next publish(), so a step may resize, move and publish once rather than "
             "publishing per operation.")
         .def(
@@ -3045,7 +3421,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "capacity its row already had - capacity this call grants makes room for tokens written "
             "after it. A row whose growth fails still takes its history advance, which needs no "
             "slots and lets the units below it be written back; its result is still 0, since the "
-            "row is not at the state that was asked for.")
+            "row is not at the state that was asked for.\n\n"
+            "For a row whose history the device advances, the member's count -- all a lower capacity "
+            "is checked against -- may be behind the device's. Keep such a row's capacity at or above "
+            "the history its queued advances can reach: below it, the next resolve stops the device. "
+            "Handing back only the capacity a step did not use, once its count is taken up, stays "
+            "above it.")
         .def(
             "flush_sparse_units",
             [](kv::Batch& self, std::vector<int> const& newHistoryLengths)
@@ -3059,61 +3440,129 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Call this before advancing history, not after: a block must be in its host page before it can "
             "be selected, and resize() refuses a history this has not covered. Bounded by the capacity each "
             "row started from, so a resumed request moving history across a whole prompt writes back "
-            "nothing. Reads the index table as of the last publish.")
+            "nothing. Reads the index table as of the last publish. A row whose history the device advances "
+            "may only repeat its current history here.")
+        .def(
+            "advance_sparse_history",
+            [](kv::Batch& self, DeviceArray1D const& advances, std::optional<DeviceArray1D> const& batchRows)
+            {
+                std::span<int32_t const> rows;
+                if (batchRows)
+                {
+                    TLLM_CHECK_WITH_INFO(batchRows->shape(0) > 0 && batchRows->shape(0) == advances.shape(0)
+                            && batchRows->device_id() == advances.device_id(),
+                        "advance_sparse_history: counts and batch rows must have the same positive length and device");
+                    rows = {batchRows->data(), batchRows->shape(0)};
+                }
+                else
+                {
+                    TLLM_CHECK_WITH_INFO(advances.shape(0) == static_cast<size_t>(self.maxBatchSize()),
+                        "advance_sparse_history: advances must carry one entry per batch row");
+                }
+                auto const* advancesPtr = advances.data();
+                nb::gil_scoped_release rel;
+                self.advanceSparseHistory(advancesPtr, rows);
+            },
+            nb::arg("advances").noconvert(), nb::arg("batch_rows").noconvert().none() = nb::none(),
+            "Advance each row's history by a token count held on the device, writing back the units it "
+            "passes.\n\n"
+            "For a step that writes several tokens per request and keeps a prefix of them, where the step "
+            "itself produces the count kept. It is flush_sparse_units() and the history advance in one, "
+            "both taken from the device, enqueued on the Batch's stream behind the step.\n\n"
+            "advances is int32[max_batch] on the device, in row order: the tokens each row keeps, zero for "
+            "a row that keeps none or holds no member. Order the Batch's stream after whatever produces it. "
+            "With batch_rows, advances are in forward order. batch_rows is a device int32 vector naming every "
+            "published member exactly once, excluding padding. Both vectors have the same length. "
+            "An advance that is negative or passes the row's published capacity stops the device, as does "
+            "a row batch_rows names twice or one the last publish() left free.\n\n"
+            "From this call on the device holds the row's history and the member's own count follows it. "
+            "publish() leaves the row's history alone, so every member must have been published before the "
+            "call, and none the last publish() carried may have left since: the device takes such a row for a "
+            "member until the next publish(). The member's resize() may then raise its history with no "
+            "flush_sparse_units() for it, which is how the host takes up the count once it has read it; give it "
+            "the number the device was given. remove_kv_cache() keeps no write-back record to hold the member's "
+            "history to, so the member may leave before or after taking the count up; it takes the count up "
+            "before it is seated again, since a row is seeded from its member's own history. move() refuses the "
+            "row.\n\n"
+            "Raises when the manager has no sparse cache, and when a life cycle with a fetch path sets "
+            "include_partial_units, even for a one-token advance: only flush_sparse_units() writes back a "
+            "growing unit, so such a cache advances with flush_sparse_units() and resize(). A write-back that "
+            "fails to launch after the advance is queued poisons the manager, since the device has taken the "
+            "count by then.")
+        .def(
+            "history_on_device", [](kv::Batch const& self, int row) { return self.historyOnDevice(kv::BatchRow{row}); },
+            nb::arg("row"),
+            "Whether the device has advanced this row's history since its member was seated, so the "
+            "member's own count may be behind it.")
         .def(
             "prepare_sparse_write_indices",
-            [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& out, nb::object stream)
+            [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray3D const& out, nb::object stream)
             {
                 if (static_cast<int>(out.shape(0)) != self.maxBatchSize())
                 {
                     throw std::invalid_argument(
                         "prepare_sparse_write_indices: out must carry one row per batch row, not one per "
-                        "query token. A request has at most one unit in flight; prefill and speculative "
-                        "decoding give it several and are out of scope");
+                        "query token");
                 }
                 if (out.shape(1) != buffers.size())
                 {
-                    throw std::invalid_argument("prepare_sparse_write_indices: out's last extent must be len(buffers)");
+                    throw std::invalid_argument(
+                        "prepare_sparse_write_indices: out's middle extent must be len(buffers)");
                 }
                 auto const handle = stream.is_none()
                     ? std::optional<CUstream>{}
                     : std::optional<CUstream>{reinterpret_cast<CUstream>(nb::cast<intptr_t>(stream))};
                 auto* outPtr = out.data();
+                auto const maxInFlightUnits = static_cast<int>(out.shape(2));
                 nb::gil_scoped_release rel;
-                self.prepareSparseWriteIndices(buffers, outPtr, handle);
+                self.prepareSparseWriteIndices(buffers, maxInFlightUnits, outPtr, handle);
             },
             nb::arg("buffers"), nb::arg("out").noconvert(), nb::arg("stream") = nb::none(),
-            "Give each request's in-flight unit a cell, and report where to write it.\n\n"
-            "The unit between the two watermarks is the one the model is about to produce. It has no "
+            "Give every in-flight unit of each request a cell, and report where to write it.\n\n"
+            "The units between the two watermarks are the ones the model is producing. They have no "
             "host copy yet -- a unit reaches its page only when resize() carries the watermark past "
-            "it -- so nothing is fetched: the call assigns a cell and leaves its bytes to the model.\n\n"
+            "it -- so the call assigns cells and leaves their bytes to the model. With "
+            "include_partial_units, a newly reserved cell for the growing unit restores its host "
+            "prefix before the write index is exposed; resident cells remain intact.\n\n"
             "Separate from fetch_sparse_pages because the orders differ. A fetch needs the selection, "
             "which the indexer produces from the previous layer; a write needs only the watermarks, so "
             "it can run first, which is the order the model requires.\n\n"
-            "Idempotent while the watermarks and the reservation hold: a later call, including the "
-            "fetch's own resolve, finds the entry and reuses it. The entry is pinned while its unit is "
-            "in flight, so no fetch can evict it.\n\n"
+            "Idempotent while the reservation holds: a later call, including the fetch's own resolve, "
+            "finds a unit's entry and reuses it. An entry is pinned from the call that assigns it until "
+            "history passes its unit, whether or not capacity still covers the unit in between, so no "
+            "fetch can evict it and a unit that capacity drops and later covers again is reported at "
+            "the same cell.\n\n"
             "buffers is one layer's sparse buffers, exactly as for fetch_sparse_pages. out is "
-            "int32[batch, len(buffers)], written in full, in the same expanded index space "
-            "fetch_sparse_pages produces and relative to the same get_sparse_cache_base_address "
-            "region: BAD_PAGE_INDEX where the row holds no reservation or nothing in flight.\n\n"
+            "int32[batch, len(buffers), units], in the same expanded index space fetch_sparse_pages "
+            "produces and relative to the same get_sparse_cache_base_address region, where units is "
+            "get_sparse_cache_max_in_flight_units for the layer. A buffer's indices land in the slice "
+            "sparse_out_slots gives it, the assignment a fetch uses: buffers that share a slice are "
+            "written once, and slices no buffer uses are left untouched, so read only the slices "
+            "sparse_out_slots returns. Entry i of a row is the cell of unit history_units + i, and "
+            "BAD_PAGE_INDEX where the row holds no reservation or that unit is not below "
+            "capacity_units.\n\n"
             "Device-driven and stream-ordered: enqueues and returns, and every shape is static, so a "
             "CUDA graph can capture it.")
         .def(
             "fetch_sparse_pages",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
-                DeviceArray3D const& out, nb::object stream)
+                DeviceArray3D const& out, nb::object stream, std::optional<DeviceArray2D> const& unitMasks)
             {
                 if (selected.shape(0) != out.shape(0))
                 {
                     throw std::invalid_argument("fetch_sparse_pages: selected and out must agree on the batch size");
                 }
+                if (unitMasks.has_value()
+                    && (unitMasks->shape(0) != selected.shape(0) || unitMasks->shape(1) != selected.shape(1)))
+                {
+                    throw std::invalid_argument("fetch_sparse_pages: unit_masks must have the shape of selected");
+                }
                 if (static_cast<int>(selected.shape(0)) != self.maxBatchSize())
                 {
                     throw std::invalid_argument(
                         "fetch_sparse_pages: selected must carry one row per batch row, not one per query "
-                        "token. A request contributes a single selection per step; prefill and speculative "
-                        "decoding give it several and are out of scope");
+                        "token. The queries a request feeds a step share its row, their selections back to "
+                        "back; prefill gives a request more of them than a row holds and is out of scope");
                 }
                 if (out.shape(1) != buffers.size())
                 {
@@ -3130,11 +3579,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     : std::optional<CUstream>{reinterpret_cast<CUstream>(nb::cast<intptr_t>(stream))};
                 auto* selectedPtr = selected.data();
                 auto* outPtr = out.data();
+                auto const* maskPtr = unitMasks.has_value() ? unitMasks->data() : nullptr;
                 auto const width = static_cast<int>(selected.shape(1));
                 nb::gil_scoped_release rel;
-                self.fetchSparsePages(buffers, selectedPtr, width, outPtr, handle);
+                self.fetchSparsePages(buffers, selectedPtr, width, outPtr, handle, maskPtr);
             },
             nb::arg("buffers"), nb::arg("selected"), nb::arg("out").noconvert(), nb::arg("stream") = nb::none(),
+            nb::arg("unit_masks") = nb::none(),
             "Resolve a batch's selections against each buffer's per-request history cache.\n\n"
             "buffers must be exactly one layer's sparse buffers, in the cache's order. One layer, "
             "not one layer group, because a layer's selection is normally computed from the "
@@ -3144,9 +3595,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "selection together and resolve it once between them: call resolve_sparse_selection "
             "once and fetch_resolved_pages per layer. This rejects them rather than letting the "
             "second resolve count the first's admissions as hits and leave its cells unfilled.\n\n"
-            "selected is int32[batch, topk] unit ordinals, one row per request rather than per "
+            "selected is int32[batch, width] unit ordinals, one row per request rather than per "
             "query token, negative where padded, and must name only units below the history "
-            "watermark. out is int32[batch, len(buffers), topk], "
+            "watermark. width is num_selected_blocks times the config's sparse_queries_per_request: "
+            "a request feeding several query tokens lays their selections back to back, and a unit "
+            "they share is made resident once. out is int32[batch, len(buffers), width], "
             "written in full in the expanded index space: entry k is the index holding "
             "selected[b][k], or BAD_PAGE_INDEX where that slot carries no selection. Compact, in "
             "the selection's own order, because that is the shape sparse attention kernels take.\n\n"
@@ -3159,12 +3612,26 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "stream defaults to the batch's own, which is the only correct choice while layers are "
             "fetched in order, since a layer's selection comes from the one before it. Name a stream "
             "only to run ahead of that, and then order it against the batch's stream yourself: the "
-            "resolve's scratch and counters are batch state the step clears on that stream.")
+            "resolve's scratch and counters are batch state the step clears on that stream.\n\n"
+            "Each captured resolve clears its fetch count on replay, including after an eager resolve "
+            "of the same selection. Order both operations on the batch stream or with stream events.\n\n"
+            "unit_masks is int32[batch, topk], the chunks (for M3, the KV heads) that read each selected "
+            "unit, one bit per chunk; None reads every chunk. A resident cell lacking a chunk named here is "
+            "filled for that chunk alone, and a miss copies only the chunks named, so every reader of a "
+            "unit must be named or its attention reads a cell the cache never filled. A row carrying masks "
+            "names each unit at most once: a missed unit is copied once, through the chunks of the position "
+            "that took the miss, so a second position naming it stops the device. Only an unmasked row may "
+            "repeat a unit.")
         .def(
             "resolve_sparse_selection",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
-                nb::object stream)
+                nb::object stream, std::optional<DeviceArray2D> const& unitMasks)
             {
+                if (unitMasks.has_value()
+                    && (unitMasks->shape(0) != selected.shape(0) || unitMasks->shape(1) != selected.shape(1)))
+                {
+                    throw std::invalid_argument("resolve_sparse_selection: unit_masks must have the shape of selected");
+                }
                 if (static_cast<int>(selected.shape(0)) != self.maxBatchSize())
                 {
                     throw std::invalid_argument(
@@ -3175,18 +3642,24 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     ? std::optional<CUstream>{}
                     : std::optional<CUstream>{reinterpret_cast<CUstream>(nb::cast<intptr_t>(stream))};
                 auto* selectedPtr = selected.data();
+                auto const* maskPtr = unitMasks.has_value() ? unitMasks->data() : nullptr;
                 auto const width = static_cast<int>(selected.shape(1));
                 nb::gil_scoped_release rel;
-                self.resolveSparseSelection(buffers, selectedPtr, width, handle);
+                self.resolveSparseSelection(buffers, selectedPtr, width, handle, maskPtr);
             },
-            nb::arg("buffers"), nb::arg("selected"), nb::arg("stream") = nb::none(),
+            nb::arg("buffers"), nb::arg("selected"), nb::arg("stream") = nb::none(), nb::arg("unit_masks") = nb::none(),
             "Resolve one selection, admitting what it names and listing what has to be copied.\n\n"
             "The first half of fetch_sparse_pages, split out for the layers that share a "
             "selection_id: they resolve once between them and then fetch a layer at a time. "
             "buffers names any one member layer -- the residency and the miss list belong to the "
             "selection, not to the layer that happened to name it.\n\n"
-            "The miss list it leaves behind is read by every fetch_resolved_pages that follows, "
-            "and is overwritten by the next resolve of the same selection.")
+            "The miss list and per-slot cell mapping it leaves behind are read by every "
+            "fetch_resolved_pages that follows, and they belong to the life cycle rather than to the "
+            "selection: the next resolve of any selection in the same life cycle overwrites them. "
+            "Fetch every member layer before resolving another selection there, or those fetches "
+            "copy the later selection's units.\n\n"
+            "unit_masks is as fetch_sparse_pages describes it, and a row carrying masks names each unit "
+            "at most once.")
         .def(
             "fetch_resolved_pages",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
@@ -3322,12 +3795,51 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Cumulative (hits, misses) in selection units since the Batch was built or the "
             "counters were reset.\n\n"
             "A hit is a selected unit the GPU cache already held; a miss is one the fetch copied "
-            "from its host page. Padded selection entries and in-flight units are neither, so they "
-            "are in neither figure.\n\n"
+            "from its host page. Both count selection entries, so a unit several entries name, as the "
+            "query tokens of one request may, is a hit or a miss for each of them though it is copied "
+            "once. Padded selection entries and in-flight units are neither, so they are in neither "
+            "figure.\n\n"
             "Reads on a temporary stream and syncs only that, so the pair may be a few launches "
             "stale -- which does not move a ratio. Synchronise the device first for an exact one.")
+        .def(
+            "peek_copied_slices",
+            [](kv::Batch const& self)
+            {
+                nb::gil_scoped_release rel;
+                return self.peekHitMissCounter().slices;
+            },
+            "Cumulative chunk copies the fetches asked for since the counters were reset: per unit copied, "
+            "one for each chunk (KV head) it needed. Equals the miss count for a layout with one chunk per "
+            "unit when no unit is named twice. Read the way peek_hit_miss_counter is.")
         .def("reset_hit_miss_counter", &kv::Batch::resetHitMissCounter,
             "Zero the cumulative pair, on the Batch's stream.")
+        .def(
+            "peek_sparse_cache_peak_use",
+            [](kv::Batch const& self, kv::LayerId layerId)
+            {
+                kv::SparseCachePeakUse use{};
+                {
+                    // Copies a device counter and synchronises, which is not work to hold the
+                    // GIL across; make_tuple below needs it again.
+                    nb::gil_scoped_release rel;
+                    use = self.peekSparseCachePeakUse(layerId);
+                }
+                return nb::make_tuple(use.peak, use.cells);
+            },
+            nb::arg("layer_id"),
+            "(peak, cells) for the layer's sparse cache since the Batch was built or the peaks "
+            "were reset.\n\n"
+            "peak is the most cells one request had in use after a fetch: the cells holding units "
+            "its row named, the cells pinned in flight and the cells its misses took. cells is what "
+            "the cache has. A row needing more than cells cannot be resolved and is fatal to the "
+            "process, so the gap between the two is the room the fetches so far have left. A cache "
+            "narrower than sparse_queries_per_request selections is judged by it, since whether a "
+            "row fits there depends on how far the request's queries overlap.\n\n"
+            "Shared by the layers of one layer group, whose caches are one size. (0, 0) when the "
+            "layer has no sparse fetch path. Reads on a temporary stream and syncs only that, so "
+            "the peak may be a few launches stale.")
+        .def("reset_sparse_cache_peak_use", &kv::Batch::resetSparseCachePeakUse,
+            "Zero every layer group's peak, on the Batch's stream.")
         .def_prop_ro("sparse_arena_bytes", &kv::Batch::sparseArenaBytes,
             "Device bytes every life cycle's sparse arena holds, 0 without sparse offload.\n\n"
             "The arenas sit outside the cache tiers' quota, so a caller budgeting device memory "
@@ -3418,33 +3930,61 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("refresh_retention", &kv::KvCacheManager::refreshRetention, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "prefetch_reuse",
-            [](kv::KvCacheManager& self, nb::object reuseScopeObj, nb::object inputTokens, int target)
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
             {
                 auto reuseScope = castReuseScope(std::move(reuseScopeObj));
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
                         nb::gil_scoped_release release;
-                        return self.prefetchReuse(std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
+                        return self->prefetchReuse(std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+        .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
+            nb::arg("retiring") = nb::make_tuple(), nb::call_guard<nb::gil_scoped_release>())
+        .def("is_memory_ready", &kv::KvCacheManager::isMemoryReady, nb::call_guard<nb::gil_scoped_release>())
+        .def("get_reuse_state_version", &kv::KvCacheManager::getReuseStateVersion,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("materialize_gpu_memory", &kv::KvCacheManager::materializeGpuMemory, nb::arg("zero") = false,
+            nb::call_guard<nb::gil_scoped_release>())
         .def(
             "clear_reusable_blocks", &kv::KvCacheManager::clearReusableBlocks, nb::call_guard<nb::gil_scoped_release>())
+        // Batched per-iteration entry points. Both take owning shared_ptr<KvCache> references so
+        // caches stay alive across temporary Sequence conversions and (for resize_many) GIL release;
+        // get_ssm_block_base_indices is a lock-free read and runs with the GIL held (matching
+        // get_base_page_indices / has_scratch_slots).
+        .def("resize_many", &kv::KvCacheManager::resizeMany, nb::arg("caches"), nb::arg("capacities"),
+            nb::arg("history_lengths"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "get_ssm_block_base_indices",
+            [](kv::KvCacheManager const& self, std::vector<std::shared_ptr<kv::KvCache>> const& caches,
+                int layerGroupId, nb::ndarray<int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> out)
+            {
+                TLLM_CHECK_WITH_INFO(out.shape(0) >= caches.size(),
+                    "get_ssm_block_base_indices(): out has %zu slots for %zu caches", out.shape(0), caches.size());
+                self.getSsmBlockBaseIndices(caches, kv::LayerGroupId{layerGroupId}, kv::BeamIndex{0}, out.data());
+            },
+            nb::arg("caches"), nb::arg("layer_group_id"), nb::arg("out").noconvert())
         .def(
             "create_kv_cache",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
                 std::optional<kv::RequestIdType> id, nb::object customPriorityCallback,
                 std::optional<int> expectedPromptLength, std::optional<bool> textOnly, bool enableRequestStats,
-                std::optional<executor::KvCacheRetentionConfig> retentionConfig)
+                std::optional<executor::KvCacheRetentionConfig> retentionConfig, std::optional<int> localityDomainId,
+                int optionalReuseMaxBacktrack)
             {
                 kv::ReuseScope reuseScope = castReuseScope(std::move(reuseScopeObj));
                 kv::KvCache::PriorityCb priorityCb = castPriorityCallback(*self, std::move(customPriorityCallback));
+                std::optional<kv::LocalityDomainId> const domain(localityDomainId);
                 if (inputTokens.is_none())
                 {
                     nb::gil_scoped_release release;
                     return self->createKvCache(std::move(reuseScope), kv::TokenSpan{}, id, std::move(priorityCb),
-                        expectedPromptLength, textOnly, enableRequestStats, std::move(retentionConfig));
+                        expectedPromptLength, textOnly, enableRequestStats, std::move(retentionConfig),
+                        /*inputKnownNoDigest=*/false, domain, optionalReuseMaxBacktrack);
                 }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
@@ -3461,13 +4001,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         }
                         nb::gil_scoped_release release;
                         return self->createKvCache(std::move(reuseScope), view, id, std::move(priorityCb), promptLen,
-                            textOnly, enableRequestStats, std::move(retentionConfig));
+                            textOnly, enableRequestStats, std::move(retentionConfig), knownNoDigest, domain,
+                            optionalReuseMaxBacktrack);
                     });
             },
             nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none(), nb::arg("id") = std::nullopt,
             nb::arg("custom_priority_callback") = nb::none(), nb::arg("expected_prompt_length") = std::nullopt,
             nb::arg("text_only") = std::nullopt, nb::arg("enable_request_stats") = false,
-            nb::arg("kv_cache_retention_config") = std::nullopt)
+            nb::arg("kv_cache_retention_config") = std::nullopt, nb::arg("locality_domain_id").none() = std::nullopt,
+            nb::arg("optional_reuse_max_backtrack") = 0)
         .def(
             "probe_reuse",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens)
@@ -3475,17 +4017,37 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 kv::ReuseScope reuseScope = castReuseScope(std::move(reuseScopeObj));
                 if (inputTokens.is_none())
                 {
-                    nb::gil_scoped_release release;
-                    return self->probeReuse(std::move(reuseScope), kv::TokenSpan{}, /*knownNoDigest=*/true);
+                    return callWithGilFastPath(*self,
+                        [&]
+                        { return self->probeReuse(std::move(reuseScope), kv::TokenSpan{}, /*knownNoDigest=*/true); });
                 }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
-                        nb::gil_scoped_release release;
-                        return self->probeReuse(std::move(reuseScope), view, knownNoDigest);
+                        if (static_cast<size_t>(view.size()) > kGilFastPathMaxProbeTokens)
+                        {
+                            nb::gil_scoped_release release;
+                            return self->probeReuse(std::move(reuseScope), view, knownNoDigest);
+                        }
+                        return callWithGilFastPath(
+                            *self, [&] { return self->probeReuse(std::move(reuseScope), view, knownNoDigest); });
                     });
             },
             nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none())
+        .def(
+            "probe_reuse_domains",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens)
+            {
+                kv::ReuseScope reuseScope = castReuseScope(std::move(reuseScopeObj));
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->probeReuseDomains(std::move(reuseScope), view, knownNoDigest);
+                    });
+            },
+            nb::arg("reuse_scope"), nb::arg("input_tokens"),
+            "GPU-resident pages of the reuse match for input_tokens, counted per locality domain.")
         .def(
             "probe_first_new_block_key",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens) -> nb::object
@@ -3544,10 +4106,36 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "which is what sparse loading pulls into the per-request GPU cache.")
         .def(
             "resize",
-            [](kv::KvCacheManager& self, int cacheLevel, size_t quota, bool bestEfforts)
-            { return self.resize(kv::CacheLevel{cacheLevel}, quota, bestEfforts); },
+            [](kv::KvCacheManager& self, int cacheLevel, size_t quota, bool bestEfforts,
+                std::vector<kv::BatchDesc> const& minBatchConstraints)
+            { return self.resize(kv::CacheLevel{cacheLevel}, quota, bestEfforts, minBatchConstraints); },
             nb::arg("cache_level"), nb::arg("quota"), nb::arg("best_efforts") = false,
-            nb::call_guard<nb::gil_scoped_release>())
+            nb::arg("min_batch_constraints") = std::vector<kv::BatchDesc>{}, nb::call_guard<nb::gil_scoped_release>(),
+            "Resize ``cache_level`` toward ``quota`` bytes.\n\n"
+            "When ``best_efforts`` is False, all living KvCaches must be SUSPENDED because shrinking may "
+            "defragment and relocate pages (quota is rounded up for one domain or down per domain).\n\n"
+            "When ``best_efforts`` is True, ACTIVE KvCaches are allowed: no HELD or LOCKED page is "
+            "relocated. ``quota`` is rounded down to the level's allocation granularity (keeping the "
+            "target at or below the request and giving repeated unaligned calls the same target, "
+            "without guaranteeing the shrink reaches that target or making a repeat a no-op). Per "
+            "locality domain, each call splits that domain's equal share of the request by the "
+            "domain's current pool-group ratio, with floors (min-slot constraints and any optional "
+            "hot-level ``min_batch_constraints``, computed like ``KVCacheManagerConfig.constraints`` "
+            "divided by ``max_util_for_resume``) taken off the top. Shrinking reclaims only tail free "
+            "slots and DROPPABLE pages above the highest immovable slot, discarding those tail pages "
+            "by slot position regardless of retention priority, without offloading them to colder "
+            "tiers, and erasing any retained disk copies. A group that cannot shrink to its share (a "
+            "HELD or LOCKED tail slot, a live host registration, or a committed chain spanning "
+            "another level, pool group, or domain or having descendants below the cut) keeps the "
+            "excess for that call without another group or domain taking it over; a repeated call "
+            "re-splits by the new ratio and cuts again down to floors. Host-backed pools shrink only "
+            "at existing CUDA registration chunk boundaries. Expanding steps down on allocation "
+            "failure while zeroing newly exposed GPU "
+            "slots; partial restores scale saved pre-shrink targets proportionally to the requested "
+            "budget, falling back to pool-group order on OOM or pinned-tail overshoot. Must not run "
+            "while pool memory is exported/registered for external transfers; lockstep TP ranks must "
+            "reconcile rank-local outcomes. Returns True if the level reached ``quota`` or made "
+            "progress toward it; call ``get_quota(cache_level)`` for the resulting quota.")
         .def(
             "get_quota",
             [](kv::KvCacheManager const& self, int cacheLevel) { return self.getQuota(kv::CacheLevel{cacheLevel}); },
@@ -3581,9 +4169,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             &kv::KvCacheManager::getAndResetIterationSuspendResumeStats, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_storage_statistics",
-            [](kv::KvCacheManager const& self, int cacheLevel)
-            { return self.getStorageStatistics(kv::CacheLevel{cacheLevel}).raw(); },
-            nb::arg("cache_level") = kv::kHotLevel.value(), nb::call_guard<nb::gil_scoped_release>())
+            [](kv::KvCacheManager const& self, int cacheLevel) {
+                return callWithGilFastPath(
+                    self, [&] { return self.getStorageStatistics(kv::CacheLevel{cacheLevel}).raw(); });
+            },
+            nb::arg("cache_level") = kv::kHotLevel.value())
+        .def("set_gil_fast_path", &kv::KvCacheManager::setGilFastPath, nb::arg("enabled"),
+            "Run short calls with the GIL held when the API lock is free (off by default).")
+        .def_prop_ro("gil_fast_path", &kv::KvCacheManager::gilFastPath)
         .def("get_and_reset_iteration_disk_prefetch_blocks",
             &kv::KvCacheManager::getAndResetIterationDiskPrefetchBlocks, nb::call_guard<nb::gil_scoped_release>())
         .def(
@@ -3684,11 +4277,17 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("is_stats_excluded", &kv::KvCacheManager::isStatsExcluded, nb::arg("kv_cache_id").none(),
             nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("tokens_per_block", &kv::KvCacheManager::tokensPerBlock)
+        .def_prop_ro("num_locality_domains", &kv::KvCacheManager::numLocalityDomains)
+        .def("get_mapped_buffer_views", &kv::KvCacheManager::getMappedBufferViews, nb::arg("layer_id"), nb::arg("role"),
+            nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("event_manager",
             [](kv::KvCacheManager const& self)
             { return std::dynamic_pointer_cast<kv::EventManager>(self.eventSink()); })
         .def_prop_ro("init_config", [](kv::KvCacheManager const& self) { return self.config(); })
         .def_prop_ro("cache_tier_list", [](kv::KvCacheManager const& self) { return self.cacheTierList().raw(); })
+        .def_prop_ro("any_remote_level_failed",
+            // A lock-step scheduler stops once any remote level failed on this rank. Lock-free (atomic flags).
+            [](kv::KvCacheManager& self) { return self.storage().anyRemoteLevelFailed(); })
         .def_prop_ro("all_buffer_ids", &kv::KvCacheManager::allBufferIds)
         .def_prop_ro("pool_group_descs",
             [](kv::KvCacheManager const& self)
@@ -3696,6 +4295,115 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 nb::gil_scoped_release release;
                 return self.poolGroupDescs().raw();
             })
+        .def(
+            "host_drop_ring",
+            [](kv::KvCacheManager& self, size_t ringBytes)
+            {
+                kv::HostDropRingInfo info{};
+                {
+                    // Setup shares the storage with eviction and shutdown, so it takes the exclusive API lock (after
+                    // the GIL is released) and runs in the manager's CUDA context.
+                    KVCM2_REJECT_IF_POISONED();
+                    nb::gil_scoped_release release;
+                    kv::CudaContextScope const context(self.cudaContext());
+                    TLLM_CHECK_WITH_INFO(context.usable(), "host_drop_ring: the manager's CUDA context is unusable");
+                    auto const apiLock = self.lockExclusive();
+                    TLLM_CHECK_WITH_INFO(
+                        apiLock.owns(), "host_drop_ring cannot be called from inside a KVCacheManager callback");
+                    info = self.storage().setUpHostDropRing(ringBytes);
+                }
+                return nb::make_tuple(info.address, info.slotBytes, info.numSlots, info.kernelCopy);
+            },
+            nb::arg("ring_bytes"))
+        .def(
+            "drain_host_drops",
+            [](kv::KvCacheManager& self, size_t maxRecords)
+            {
+                std::vector<kv::HostDropRingRecord> records;
+                {
+                    nb::gil_scoped_release release;
+                    records = self.storage().drainHostDrops(maxRecords);
+                }
+                // The slots are drained, so only these records can release them: if converting one fails, the
+                // slots go back to the ring rather than leave it for good.
+                try
+                {
+                    nb::list items;
+                    for (auto const& r : records)
+                    {
+                        items.append(nb::make_tuple(
+                            nb::bytes(r.key.data(), r.key.size()), r.lifeCycle, r.numTokens, r.slot, r.bytes));
+                    }
+                    return items;
+                }
+                catch (...)
+                {
+                    self.storage().returnUndeliveredHostDrops(records);
+                    throw;
+                }
+            },
+            nb::arg("max_records") = 4096)
+        .def(
+            "release_host_drop_slots",
+            [](kv::KvCacheManager& self, std::vector<int32_t> const& slots)
+            {
+                nb::gil_scoped_release release;
+                self.storage().releaseHostDropSlots(slots);
+            },
+            nb::arg("slots"))
+        .def("host_drop_stats",
+            [](kv::KvCacheManager& self)
+            {
+                auto& c = self.storage().hostDropStats();
+                nb::dict out;
+                out["handed"] = c.handed.load();
+                out["ring_full"] = c.ringFull.load();
+                out["errors"] = c.errors.load();
+                return out;
+            })
+        // The cold-page codec, run against caller-owned memory for a KV connector's store; see
+        // KvCacheManager::coldPageCodec() for when it may be called.
+        .def(
+            "cold_page_bytes",
+            [](kv::KvCacheManager& self, int layerGroupId)
+            { return self.coldPageCodec().queryColdPageBytes(kv::LayerGroupId{layerGroupId}); },
+            nb::arg("layer_group_id"),
+            "Bytes of one page of the layer group as the cold-page codec encodes it; 0 for an unknown layer group.")
+        .def(
+            "cold_page_index_location",
+            [](kv::KvCacheManager& self, int layerGroupId)
+            { return static_cast<int>(self.coldPageCodec().queryPageIndexLocation(kv::LayerGroupId{layerGroupId})); },
+            nb::arg("layer_group_id"),
+            "Where encode_cold_pages and decode_cold_pages read the page-index pairs of the layer group: 0 host "
+            "memory, 1 device memory, -1 an unknown layer group.")
+        .def(
+            "encode_cold_pages",
+            [](kv::KvCacheManager& self, int layerGroupId, std::uintptr_t dstBase, std::uintptr_t pageIndices,
+                std::size_t numPages, std::uintptr_t stream)
+            {
+                return self.coldPageCodec().encode(kv::LayerGroupId{layerGroupId}, reinterpret_cast<void*>(dstBase),
+                    reinterpret_cast<kv::PageIndexPair const*>(pageIndices), numPages,
+                    reinterpret_cast<cudaStream_t>(stream));
+            },
+            nb::arg("layer_group_id"), nb::arg("dst_base"), nb::arg("page_indices"), nb::arg("num_pages"),
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>(),
+            "Encode hot pages of the layer group with this manager's cold-page codec into caller-owned memory.\n\n"
+            "page_indices addresses num_pages (dst, src) int32 pairs in the memory cold_page_index_location names: src "
+            "is a hot page slot, dst a page slot at dst_base, which is GPU-accessible and cold_page_bytes wide per "
+            "slot. Work is enqueued on cuda_stream. Returns False for an unknown layer group or a rejected batch. "
+            "Touches no cache level of the manager, so it serves storage outside it, such as a KV connector's store.")
+        .def(
+            "decode_cold_pages",
+            [](kv::KvCacheManager& self, int layerGroupId, std::uintptr_t srcBase, std::uintptr_t pageIndices,
+                std::size_t numPages, std::uintptr_t stream)
+            {
+                return self.coldPageCodec().decode(kv::LayerGroupId{layerGroupId},
+                    reinterpret_cast<void const*>(srcBase), reinterpret_cast<kv::PageIndexPair const*>(pageIndices),
+                    numPages, reinterpret_cast<cudaStream_t>(stream));
+            },
+            nb::arg("layer_group_id"), nb::arg("src_base"), nb::arg("page_indices"), nb::arg("num_pages"),
+            nb::arg("cuda_stream"), nb::call_guard<nb::gil_scoped_release>(),
+            "The reverse of encode_cold_pages: decode pages at src_base (src slots) into hot page slots (dst).")
         .def("clamp_max_seq_len_for_mem", &kv::KvCacheManager::clampMaxSeqLenForMem, nb::arg("batch_size"),
             nb::arg("token_num_upper_bound"), nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("allow_seq_rebasing", &kv::KvCacheManager::allowSeqRebasing)
@@ -3752,8 +4460,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("layer_id"),
             "Cells a request's sparse cache holds per buffer of this layer, in selection units, "
             "counting both the cached history and everything in flight. The lease follows from "
-            "this alone. Only one unit is ever in flight, so the surplus above the selection "
-            "width is retention rather than headroom.")
+            "this alone. What it holds above the selection width and "
+            "get_sparse_cache_max_in_flight_units is retention.")
+        .def(
+            "get_sparse_cache_max_in_flight_units",
+            [](kv::KvCacheManager const& self, kv::LayerId layerId)
+            { return self.sparseCacheMaxInFlightUnits(self.getLayerGroupId(layerId)); },
+            nb::arg("layer_id"),
+            "Units of this layer a request can have in flight: what sparse_max_in_flight_tokens can "
+            "span, since both watermarks round down to units. A layer with include_partial_units "
+            "rounds capacity up instead and is accepted only with sparse_max_in_flight_tokens=1, "
+            "which spans one unit. Zero when the layer has no sparse fetch path. It is the last "
+            "extent of prepare_sparse_write_indices' output.")
         .def(
             "get_sparse_cache_units_per_page",
             [](kv::KvCacheManager const& self, kv::LayerId layerId)

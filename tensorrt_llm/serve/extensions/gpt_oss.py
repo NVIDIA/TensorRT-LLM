@@ -25,7 +25,7 @@ from tensorrt_llm.serve.serving_extensions import (
 _FINAL_CHANNEL_START = "<|start|>assistant<|channel|>final<|message|>"
 
 
-@register_serving_extension(model_types=("gpt_oss",), reasoning_parsers=("gpt_oss",))
+@register_serving_extension(model_types=("gpt_oss",))
 class GptOssServingExtension(ServingExtension):
     """Harmony prompt rendering and output mode for gpt-oss.
 
@@ -50,6 +50,10 @@ class GptOssServingExtension(ServingExtension):
     def output_mode(self) -> OutputMode:
         """Output is consumed as raw token ids by the Harmony adapter."""
         return OutputMode.HARMONY_TOKENS
+
+    def decision_unavailable_reason(self) -> Optional[str]:
+        """gpt-oss emits channel framing before answering, even without the Harmony adapter."""
+        return "gpt-oss requires channel framing before the answer token"
 
     def structured_output_format(
         self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]

@@ -26,6 +26,7 @@ and keep Mapping picklable by stripping the ProcessGroup caches.
 """
 
 import pickle
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -51,6 +52,59 @@ class _FakeMeshDim:
 
     def get_group(self):
         return self._pg
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("ep_size,moe_tp,moe_ep", [(2, [1, 3], [0, 1]), (4, [1], [0, 1, 2, 3])])
+def test_ulysses_expert_mesh_shares_the_tp_cp_world(
+    monkeypatch: pytest.MonkeyPatch, ep_size: int, moe_tp: list[int], moe_ep: list[int]
+) -> None:
+    from tensorrt_llm._torch import device_mesh
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(device_mesh, "get_process_group_ranks", lambda pg: pg._ranks)
+    for name in ("device_mesh", "tp_mesh", "moe_mesh"):
+        monkeypatch.setattr(DeviceMeshTopologyImpl, name, None)
+
+    def make_mesh(device_type, *, mesh_shape, mesh_dim_names):
+        # Rank 1 in the two factorizations of the same four physical ranks.
+        ranks = torch.arange(4).reshape(mesh_shape)
+        coord = (ranks == 1).nonzero()[0].tolist()
+        dimensions = {}
+        for axis, name in enumerate(mesh_dim_names):
+            index = list(coord)
+            index[axis] = slice(None)
+            dimensions[name] = _FakeMeshDim(_FakePg(coord[axis], ranks[tuple(index)].tolist()))
+        mesh = MagicMock(mesh_dim_names=mesh_dim_names)
+        mesh.__getitem__.side_effect = dimensions.__getitem__
+        return mesh
+
+    monkeypatch.setattr(device_mesh, "init_device_mesh", make_mesh)
+    mapping = Mapping(world_size=4, tp_size=2, cp_size=2, moe_ep_size=ep_size, rank=1)
+    mapping.build_mesh()
+    assert mapping.tp_group == [1, 3]
+    assert mapping.cp_group == [0, 1]
+    assert mapping.moe_tp_group == moe_tp
+    assert mapping.moe_ep_group == moe_ep
+
+
+@pytest.mark.cpu_only
+def test_ulysses_broadcast_reaches_the_whole_tp_cp_world(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.distributed.communicator import TorchDist
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    dist = object.__new__(TorchDist)
+    dist.mapping = Mapping(world_size=4, tp_size=2, cp_size=2, moe_ep_size=2, rank=1)
+
+    def broadcast(objects, src, group=None):
+        assert src == 0 and group is None
+        objects[0] = "request"
+
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
+    assert dist.broadcast(None, root=0, prefer_cpu=True) == "request"
 
 
 @pytest.fixture
