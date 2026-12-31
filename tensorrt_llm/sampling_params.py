@@ -310,7 +310,10 @@ class SamplingParams:
         ignore_eos (bool): Whether to ignore the EOS token and continue generating tokens after the EOS token is generated. Defaults to False.
         detokenize (bool): Whether to detokenize the output. Defaults to True.
         add_special_tokens (bool): Whether to add special tokens to the prompt. Defaults to True.
-        truncate_prompt_tokens (int, optional): If set to an integer k, will use only the last k tokens from the prompt (i.e., left truncation). Defaults to None.
+        truncate_prompt_tokens (int, optional): Keep the last k prompt tokens for a
+            positive integer k. Defaults to None. Python callers must supply final
+            IDs for raw encoder inputs and prompts with positioned embedding rows.
+            The HTTP completions endpoint rejects this option with ``prompt_embeds``.
         skip_special_tokens (bool): Whether to skip special tokens in the output. Defaults to True.
         spaces_between_special_tokens (bool): Whether to add spaces between special tokens in the output. Defaults to True.
     """  # noqa: E501

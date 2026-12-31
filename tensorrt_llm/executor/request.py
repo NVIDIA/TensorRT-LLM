@@ -91,9 +91,15 @@ def validate_profile_prefix(prefix: str | None) -> str | None:
 
 @dataclass(kw_only=True)
 class PostprocArgs:
+    """Per-request state shared by response formatters.
+
+    ``num_prompt_tokens`` counts submitted IDs. ``num_truncated_prompt_tokens``
+    counts the IDs dropped on the left that still occupy text echo positions.
+    ``num_prompt_tokens_offset`` adjusts usage only.
+    """
+
     first_iteration: bool = True
     num_prompt_tokens: Optional[int] = None
-    # Left-truncated IDs still occupy positions in an echoed text prompt.
     num_truncated_prompt_tokens: int = 0
     # Subtracted from num_prompt_tokens when reporting usage. Lets servers
     # exclude generation-prompt stub tokens the vendor accounting treats as

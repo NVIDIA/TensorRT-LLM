@@ -358,6 +358,15 @@ def test_explicit_null_token_ids_take_precedence_over_text() -> None:
     llm.input_processor.assert_not_called()
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_truncation_validates_discarded_ids(remote: bool) -> None:
+    llm = _decode_llm()
+    llm._is_remote_engine_frontend = remote
+    llm._prepare_sampling_params.return_value.truncate_prompt_tokens = 2
+    with pytest.raises(ValueError if remote else TypeError):
+        llm.preprocess({"prompt_token_ids": ["bad", 10, 20]})
+
+
 def test_aggregate_truncates_before_admission_unless_positions_are_fixed(
 ) -> None:
     llm = _decode_llm()

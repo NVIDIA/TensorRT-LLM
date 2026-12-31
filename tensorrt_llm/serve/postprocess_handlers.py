@@ -979,6 +979,9 @@ def create_completion_logprobs(
                               top_logprobs=top_logprobs_list)
 
 
+_ECHO_DECODE_WINDOW = 1024
+
+
 def create_echo_prompt_logprobs(
         prompt_token_ids: List[int],
         tokenizer: TransformersTokenizer,
@@ -1008,25 +1011,29 @@ def create_echo_prompt_logprobs(
     if num_truncated_tokens:
         # Avoid cache misses on high-diversity prefixes. Limit both the
         # duplicate check and the per-prompt cache to one window.
-        window = 1024
-        sample = prompt_token_ids[:min(unscored, window)]
+        sample = prompt_token_ids[:min(unscored, _ECHO_DECODE_WINDOW)]
         if len(set(sample)) < len(sample):
-            decode = lru_cache(maxsize=window)(decode)
+            decode = lru_cache(maxsize=_ECHO_DECODE_WINDOW)(decode)
     for i in range(unscored):
         token = decode(prompt_token_ids[i])
         tokens.append(token)
         offsets.append(offset)
         offset += len(token)
-    first_token = (tokens[-1] if scored_ids
-                   and scored_ids[0] == prompt_token_ids[unscored - 1] else
-                   None)
+    has_top = bool(prompt_logprobs) and isinstance(prompt_logprobs[0], dict)
+    if not scored_ids:
+        top_logprobs = [None] * unscored if has_top else []
+        return CompletionLogProbs(text_offset=offsets,
+                                  token_logprobs=[None] * unscored,
+                                  tokens=tokens,
+                                  top_logprobs=top_logprobs)
+    boundary_id = prompt_token_ids[unscored - 1]
+    first_token = tokens[-1] if scored_ids[0] == boundary_id else None
     scored = create_completion_logprobs(scored_ids,
                                         tokenizer,
                                         prompt_logprobs[:len(scored_ids)],
                                         initial_offset=offset,
                                         first_token=first_token)
-    top_logprobs = ([None] * unscored + scored.top_logprobs if prompt_logprobs
-                    and isinstance(prompt_logprobs[0], dict) else [])
+    top_logprobs = ([None] * unscored + scored.top_logprobs if has_top else [])
     return CompletionLogProbs(text_offset=offsets + scored.text_offset,
                               token_logprobs=[None] * unscored +
                               scored.token_logprobs,
