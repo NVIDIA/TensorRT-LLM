@@ -828,8 +828,16 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             ],
             num_extra_kv_tokens=self.kv_cache_params.num_extra_kv_tokens,
         )
-        view.prepare()
-        yield view
+        # Outside the executor, prepare() registers the view as the active
+        # metadata on this thread. Restore the caller's prepared step on exit.
+        attrs = get_global_attrs() if get_model_extra_attrs() is None else None
+        previous = attrs.attention_metadata if attrs is not None else None
+        try:
+            view.prepare()
+            yield view
+        finally:
+            if attrs is not None:
+                attrs.attention_metadata = previous
 
     def get_draft_metadata(
         self,

@@ -34,6 +34,7 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFea
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4DecoderLayer, Gemma4ForCausalLM
+from tensorrt_llm._torch.utils import get_global_attrs
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -300,6 +301,7 @@ class TestGemma4HFComparison(unittest.TestCase):
         )
         with torch.inference_mode(), _record_decoder_layer_rows(model) as layer_rows:
             attn_metadata.prepare()
+            previous_metadata = get_global_attrs().attention_metadata
             logits = model.forward(
                 input_ids=input_ids,
                 position_ids=position_ids,
@@ -307,6 +309,7 @@ class TestGemma4HFComparison(unittest.TestCase):
                 return_context_logits=return_context_logits,
             )
         # A later consumer of the same metadata must see the original packed step.
+        self.assertIs(get_global_attrs().attention_metadata, previous_metadata)
         self.assertEqual(attn_metadata.num_contexts, num_contexts)
         self.assertEqual(attn_metadata.num_generations, len(request_ids) - num_contexts)
         self.assertEqual(attn_metadata.num_tokens, input_ids.numel())
