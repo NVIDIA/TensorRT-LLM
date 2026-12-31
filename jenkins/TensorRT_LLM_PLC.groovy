@@ -438,6 +438,14 @@ def sonarScan()
                 "tensorrt_llm/grpc/openengine/_generated/**",
                 "**/*_pb2*.py",
 
+                // GPU kernel DSL code (CuTe DSL / tcgen05 / Triton). Very large, branch-heavy
+                // functions make the Python analyzer's data-flow rules take tens of minutes
+                // per file. Re-include these in a nightly full scan if coverage is required.
+                "tensorrt_llm/_torch/kernels/**",
+                "tensorrt_llm/_torch/moe/kernels/**",
+                "tensorrt_llm/_torch/attention/kernels/**",
+                "tensorrt_llm/_torch/attention/backends/fp4_mla/**",
+
                 // Generated or vendored C++ kernels
                 "cpp/kernels/fmha_v2/**",
                 "cpp/kernels/xqa/**",
