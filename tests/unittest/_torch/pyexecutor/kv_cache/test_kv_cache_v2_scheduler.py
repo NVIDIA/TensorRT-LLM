@@ -8462,6 +8462,8 @@ class TestGpuResumePressureGate:
             max_util_for_resume=max_util_for_resume
         )
         manager.impl = Mock()
+        manager._deferred_closes = deque()
+        manager._fork_windows = None
         return manager
 
     def test_can_resume_fresh_cache_float32_threshold_and_disagg_prealloc(self) -> None:
@@ -8671,6 +8673,8 @@ class TestGpuResumePressureGate:
         ]
         mgr._disagg_prealloc_credit = {99: 64}
         mgr._prealloc_floor_cpp = {}
+        mgr._deferred_closes = deque()
+        mgr._fork_windows = None
         mgr.can_resume_fresh_cache.side_effect = lambda: KVCacheManagerV2.can_resume_fresh_cache(
             mgr
         )

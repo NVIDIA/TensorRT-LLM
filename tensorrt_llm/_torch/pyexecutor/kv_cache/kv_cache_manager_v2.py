@@ -9646,11 +9646,11 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return whether a fresh cache passes the GPU utilization check in native ``KvCache::resume``.
 
         Mirrors the float32 ``unavailable / total > max_util_for_resume`` rule in
-        ``KvCache::resume``. Returns ``True`` when reclaimable disaggregated
-        preallocation blocks exist so ``_resume_with_prealloc_reclaim`` can free
-        GPU room on demand.
+        ``KvCache::resume``. Returns ``True`` when deferred closes, fork-window pins or
+        reclaimable disaggregated preallocation blocks exist, which
+        ``_resume_with_prealloc_reclaim`` frees for a failed resume.
         """
-        if KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+        if KVCacheManagerV2._can_retry_failed_allocation(self):
             return True
         max_util = np.float32(self.kv_cache_manager_py_config.max_util_for_resume)
         for stat in self._get_storage_statistics(GPU_LEVEL):
