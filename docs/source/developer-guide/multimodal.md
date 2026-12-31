@@ -385,15 +385,19 @@ video_kwargs = {
     "multimodal_config": MultimodalConfig(
         vision_gpu_normalize=True,
         encoder_scheduling_policy="EAGER",
-        encoder_cache_max_bytes=0,
     ),
     "encoder_max_num_tokens": 98304,
 }
 ```
 
-The example budgets 98,304 vision tokens before spatial merging.
+This single-GPU B300 example budgets 98,304 vision tokens before spatial merging.
 Tune `encoder_max_num_tokens` for your video sizes and available memory.
 Set the language model's `max_num_tokens` separately.
+
+The default encoder cache targets 128 MiB per rank. Requests that repeat
+the same media can reuse cached vision embeddings. If each request uses a
+different video, you can set `encoder_cache_max_bytes=0` in
+`MultimodalConfig` to disable cross-request reuse.
 
 ## Onboarding a Model
 
