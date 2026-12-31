@@ -28,7 +28,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConnectorAdmissionConfig,
 )
 from tensorrt_llm.logger import logger
-from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL, RemoteMemError
 
 from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
@@ -53,6 +53,7 @@ from .scheduler import (
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotHost
 
+    from ..kv_cache.kv_cache_manager_v2 import _ContextPreflightSpec
     from ..runtime_hooks import ContextChunkCostPass, ContextChunkCostPolicy
 
 # ---- Out-of-pages context retry gate ----
@@ -790,6 +791,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._gpu_resume_pressure = False
         self._phase2_gpu_can_resume: Optional[bool] = None
         self._ctx_prepare_failed = False
+        # Coherent invalidation epoch shared by the Phase-2 OOM watermark and
+        # ctx_oop_retry_gate. Bumped when active requests depart (or arrive on a
+        # GPU-only pool), when requests are evicted/recompute-paused/disagg-admitted,
+        # on RemoteMemError, or when a manager's pool_generation changes.
+        self._ctx_progress_epoch: int = 0
+        self._prev_active_request_ids: frozenset[int] = frozenset()
+        self._prev_pool_generations: tuple[int, ...] = self._pool_generations_snapshot()
+        # OOM admission watermark: rid -> (gpu_state_snapshot, failed_chunk, failed_replay,
+        # failed_position, fail_kind, epoch, skips).
+        # failed_chunk == 0 marks an unconditional resume failure; failed_chunk > 0 marks
+        # a chunk-dependent preflight or resize failure that retries when a smaller chunk fits.
+        self._ctx_oom_watermark: dict[
+            int, tuple[tuple[tuple[int, int, int, int], ...], int, int, int, str, int, int]
+        ] = {}
+        self._phase2_ctx_scheduled: bool = False
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
         # Otherwise it ranks on the local cache only.
@@ -1847,6 +1863,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         # re-admitting it would spend the pages its own preemption released.
         preempted_ids: set[int] = set()
 
+        # Advance the shared retry invalidation epoch when active requests depart
+        # or when a live GPU pool resize (e.g. runtime OOM KV borrow) bumps pool_generation.
+        cur_active_ids = frozenset(req.py_request_id for req in active_requests)
+        cur_pool_gens = self._pool_generations_snapshot()
+        pool_resized = cur_pool_gens != self._prev_pool_generations
+        if pool_resized:
+            self._prev_pool_generations = cur_pool_gens
+            self._bump_ctx_progress_epoch()
+        if cur_active_ids != self._prev_active_request_ids:
+            left_any = not cur_active_ids.issuperset(self._prev_active_request_ids)
+            if not pool_resized and left_any:
+                self._bump_ctx_progress_epoch()
+            if self._ctx_oom_watermark:
+                for rid in list(self._ctx_oom_watermark):
+                    if rid not in cur_active_ids:
+                        del self._ctx_oom_watermark[rid]
+            self._prev_active_request_ids = cur_active_ids
+
         # Long-prefill demotion (see __init__). Reorder here rather than on
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
@@ -1864,6 +1898,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_req_chunk_cap_active = (
             self._ctx_req_chunk_cap > 0 and waiting_ctx_count >= self._ctx_req_chunk_cap_min_waiting
         )
+        if pending_ctx and scheduled_gen and not self._adp_prefill_hold and not self.has_cp_helix:
+            pending_ctx = self._filter_oom_blocked_ctx(pending_ctx, budget)
         demoted_ids: set[int] = set()
         if self._ctx_demote_uncached_tokens and not self._adp_prefill_hold:
             pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
@@ -1923,7 +1959,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             requests_list, pending_ctx, inflight_request_ids
         )
         if self._oop_gate_track and not self._adp_prefill_hold:
-            self._oop_gate_begin_phase2(pending_ctx)
+            self._oop_gate_begin_phase2(all_pending_ctx)
         # A deferral behind an in-flight contributor leaves nothing on any of
         # the scheduled lists, so the deadlock detector below would read the
         # iteration as a stall even though the contributor is running. Deferring
@@ -2048,6 +2084,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 eligible_left -= 1
 
         self._phase2_gpu_can_resume = None
+        self._phase2_ctx_scheduled = False
         for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
             if starved_pass:
                 if not ctx_requests:
@@ -2166,6 +2203,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
                         self._phase2_gpu_can_resume = None
+                        self._bump_ctx_progress_epoch()
                         self._lost_kv_error = error
                         self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
                         continue
@@ -2187,6 +2225,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                         continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
+                    self._phase2_ctx_scheduled = True
+                    self._ctx_oom_watermark.pop(req.py_request_id, None)
                     if self._prefix_wait_planner is not None:
                         self._prefix_wait_planner.add_owner(req)
                     if len(scheduled_ctx) == 1:
@@ -2271,11 +2311,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                 }
             self._ctx_demote_released.intersection_update(active_ids)
 
+        if evicted or recompute_paused or disagg_candidates:
+            self._bump_ctx_progress_epoch()
+
         # Phase and frozen-membership deferrals are not KV capacity stalls.
         self._detect_deadlock(
             requests_list,
             inflight_request_ids,
-            all_pending_ctx if self._adp_prefill_hold else pending_ctx + starved_ctx,
+            all_pending_ctx
+            if (self._adp_prefill_hold or pending_ctx is not all_pending_ctx)
+            else pending_ctx + starved_ctx,
             preempted_ids,
             made_progress=made_progress,
             hold_ctx_admission=self._adp_prefill_hold,
@@ -3006,6 +3051,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._gpu_resume_pressure = False
             self._phase2_gpu_can_resume = None
         self._ctx_prepare_failed = False
+        self._oop_gate_fail_kind = None
+        self._oop_gate_fail_chunk = 0
+        self._oop_gate_fail_replay = 0
+        self._oop_gate_fail_position = 0
         gate = False
         if self.chunking_enabled:
             if (
@@ -3022,7 +3071,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 gated = self._oop_gate_check(req, budget, preempt_for_pages, token_cap)
                 if gated is not None:
                     return gated, 0, False
-                self._oop_gate_fail_kind = None
+                self._ctx_oom_watermark.pop(req.py_request_id, None)
+            elif self._check_ctx_oom_watermark_live(req, budget, token_cap):
+                return ScheduleAction.SKIP, 0, False
             result = self._try_schedule_context_chunked(req, budget, preempt_for_pages, token_cap)
         else:
             result = self._try_schedule_context_full(req, budget, preempt_for_pages)
@@ -3032,18 +3083,446 @@ class KVCacheV2Scheduler(RequestScheduler):
         # drop it after any other attempt.
         if not (fresh_first_chunk and self._ctx_prepare_failed):
             self._phase2_gpu_can_resume = None
-        if first_chunk and result[0] is not ScheduleAction.SCHEDULED:
-            # Failed admission must not retain prefix-reuse holds. Suspension
-            # alone cannot release them when the last cache tier is full.
-            self.release_context_admission(req)
-            if fresh_first_chunk and self._ctx_prepare_failed:
-                if not self._snapshot_gpu_can_resume():
-                    self._gpu_resume_pressure = True
+        fail_kind = self._oop_gate_fail_kind
+        fail_chunk = self._oop_gate_fail_chunk
+        fail_replay = self._oop_gate_fail_replay
+        fail_pos = self._oop_gate_fail_position
+        self._oop_gate_fail_kind = None
+        if result[0] is not ScheduleAction.SCHEDULED:
+            if first_chunk:
+                # Failed admission must not retain prefix-reuse holds. Suspension
+                # alone cannot release them when the last cache tier is full.
+                self.release_context_admission(req)
+                if fresh_first_chunk and self._ctx_prepare_failed:
+                    if not self._snapshot_gpu_can_resume():
+                        self._gpu_resume_pressure = True
+            if (
+                fail_kind is not None
+                and not self.has_cp_helix
+                and getattr(req, "py_csa2_remote_tail_mode", None) is None
+                and not self._all_pools_active(req)
+            ):
+                post_state = self._gpu_kv_state()
+                if post_state is not None:
+                    self._ctx_oom_watermark[req.py_request_id] = (
+                        post_state[0],
+                        fail_chunk,
+                        fail_replay,
+                        fail_pos,
+                        fail_kind,
+                        self._ctx_progress_epoch,
+                        0,
+                    )
+        else:
+            self._ctx_oom_watermark.pop(req.py_request_id, None)
 
         if gate:
             # After the release: the recorded page counts include what it gave back.
-            self._oop_gate_record(req, first_chunk, result[0])
+            self._oop_gate_record(
+                req, first_chunk, result[0], fail_kind, fail_chunk, fail_replay, fail_pos
+            )
         return result
+
+    _OOM_WATERMARK_MAX_SKIPS = 64
+
+    def _pool_generations_snapshot(self) -> tuple[int, ...]:
+        """Snapshot integer ``pool_generation`` counters across target and draft managers."""
+        from ..kv_cache.kv_cache_manager_v2 import _is_strict_int
+
+        gens: list[int] = []
+        managers = (
+            (self.kv_cache_manager,)
+            if self.draft_kv_cache_manager is None
+            or self.draft_kv_cache_manager is self.kv_cache_manager
+            else (self.kv_cache_manager, self.draft_kv_cache_manager)
+        )
+        for mgr in managers:
+            gen = getattr(mgr, "pool_generation", 0)
+            gens.append(gen if _is_strict_int(gen) else 0)
+        return tuple(gens)
+
+    def _bump_ctx_progress_epoch(self) -> None:
+        """Advance the shared invalidation epoch and clear stale OOM/retry-gate records."""
+        self._ctx_progress_epoch += 1
+        self._ctx_oom_watermark.clear()
+        self._oop_gate_fail.clear()
+        self._oop_gate_sig_cache = None
+
+    def _can_preempt_ctx_for_pages(self) -> bool:
+        """Whether a context resize failure can trigger recompute-pause preemption."""
+        if self._guarantees_completion or self.has_cp_helix:
+            return False
+        if self.kv_cache_manager.has_cache_tier_below_gpu:
+            return False
+        return bool(self.enable_recompute_pause or self._ctx_only_preempt)
+
+    def _effective_ctx_chunk_limit(
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        token_cap: Optional[int] = None,
+        *,
+        replay_tokens: int = 0,
+        position: Optional[int] = None,
+        pass_cap: Optional[int] = None,
+    ) -> Optional[int]:
+        """Return the active upper bound on *req*'s next chunk size, or None when uncapped."""
+        limit = budget.remaining_tokens
+        if token_cap is not None:
+            limit = token_cap if limit is None else min(limit, token_cap)
+        if limit is not None:
+            limit -= replay_tokens
+        if self.max_context_length is not None:
+            max_new = self.max_context_length - replay_tokens
+            limit = max_new if limit is None else min(limit, max_new)
+        if self._ctx_chunk_cap_applies(req):
+            req_cap = self._context_chunk_limit()
+            if req_cap is not None:
+                limit = req_cap if limit is None else min(limit, req_cap)
+            active_pass_cap = self._ctx_chunk_cap_this_pass if pass_cap is None else pass_cap
+            if active_pass_cap is not None:
+                limit = active_pass_cap if limit is None else min(limit, active_pass_cap)
+            cost_cap = self._ctx_cost_chunk_cap(req, budget, token_cap, position=position)
+            if cost_cap is not None:
+                limit = cost_cap if limit is None else min(limit, cost_cap)
+        return limit
+
+    def _build_context_preflight_spec(
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        token_cap: Optional[int],
+        *,
+        remaining_budget: Optional[int],
+        pre_prepare_remaining: int,
+        force_chunk: bool,
+        draft_len: int,
+    ) -> Optional["_ContextPreflightSpec"]:
+        """Build a chunk-sizing spec for first-chunk resume preflight, or None to bypass.
+
+        Honors remaining token budget, ``token_cap``, ``max_context_length``, per-request
+        and per-pass dynamic chunk caps, block-aligned chunk rounding, and active
+        ``context_chunk_cost_policy`` evaluated at the settled post-reuse position.
+        Bypasses when chunk size may be shrunk or reshaped after prepare (``FORCE_CHUNK``,
+        decoder hold, non-async context fill, unverified-short deferral, bidirectional MM,
+        pre-grown SWA replay, or remote tail modes).
+        """
+        from ..kv_cache.kv_cache_manager_v2 import _ContextPreflightSpec
+
+        if (
+            not req.is_first_context_chunk
+            or force_chunk
+            or self._ctx_decoder_hold_window
+            or req.py_request_id in self._ctx_unverified_short
+            or getattr(req, "py_csa2_remote_tail_mode", None) is not None
+            or self._pregrown_context_tokens(req) > 0
+        ):
+            return None
+        if self._ctx_fill and self.kv_cache_manager.connector_loads_prefix_async() is not True:
+            return None
+        mm_data = getattr(req, "py_multimodal_data", None)
+        if isinstance(mm_data, dict) and mm_data.get("mm_bidirectional_blocks", False):
+            return None
+
+        budget_cap = remaining_budget
+        if token_cap is not None:
+            budget_cap = token_cap if budget_cap is None else min(budget_cap, token_cap)
+        if self.max_context_length is not None:
+            budget_cap = (
+                self.max_context_length
+                if budget_cap is None
+                else min(budget_cap, self.max_context_length)
+            )
+        cost_cap_fn = None
+        if self._ctx_chunk_cap_applies(req):
+            req_cap = self._context_chunk_limit()
+            if req_cap is not None:
+                budget_cap = req_cap if budget_cap is None else min(budget_cap, req_cap)
+            if self._ctx_chunk_cap_this_pass is not None:
+                budget_cap = (
+                    self._ctx_chunk_cap_this_pass
+                    if budget_cap is None
+                    else min(budget_cap, self._ctx_chunk_cap_this_pass)
+                )
+            if self._cost_pass_for(req, budget) is not None:
+
+                def cost_cap_fn(pos: int) -> Optional[int]:
+                    return self._ctx_cost_chunk_cap(req, budget, token_cap, position=pos)
+
+        return _ContextPreflightSpec(
+            budget_cap=budget_cap,
+            chunk_unit_size=self.chunk_unit_size,
+            draft_len=draft_len,
+            block_aligned=self._block_aligned_context_chunks,
+            pre_prepare_remaining=(
+                None if self.enable_prefix_aware_scheduling else pre_prepare_remaining
+            ),
+            cost_cap_fn=cost_cap_fn,
+            can_preempt_on_resize=self._can_preempt_ctx_for_pages(),
+        )
+
+    def _consume_preflight_failure(self) -> tuple[int, int]:
+        """Read and clear chunk-dependent preflight failure info from the short manager.
+
+        Returns ``(failed_chunk_tokens, failed_position)``, or ``(0, 0)`` for
+        unconditional prepare/resume failures.
+        """
+        from ..kv_cache.kv_cache_manager_v2 import _is_strict_int
+
+        for mgr in (self._short_manager, self.kv_cache_manager, self._joint_draft_manager):
+            if mgr is None:
+                continue
+            chunk = getattr(mgr, "_last_preflight_failed_chunk_tokens", None)
+            pos = getattr(mgr, "_last_preflight_failed_position", None)
+            if _is_strict_int(chunk) and chunk > 0:
+                mgr._last_preflight_failed_chunk_tokens = None
+                mgr._last_preflight_failed_position = None
+                return chunk, pos if _is_strict_int(pos) and pos >= 0 else 0
+        return 0, 0
+
+    def _gpu_kv_state(self) -> Optional[tuple[tuple[tuple[int, int, int, int], ...], bool]]:
+        """Snapshot GPU ``(available, evictable, total, pool_generation)`` and resume-util gate.
+
+        Returns ``None`` when any pool lacks valid storage statistics, when reclaimable
+        disaggregated preallocation blocks exist, or when a manager has active runtime
+        OOM-borrowed KV state.
+        """
+        from ..kv_cache.kv_cache_manager_v2 import (
+            KVCacheManagerV2,
+            _is_strict_int,
+            _pool_exceeds_max_util_for_resume,
+        )
+
+        snapshot: list[tuple[int, int, int, int]] = []
+        resume_blocked = False
+        managers = (
+            (self.kv_cache_manager,)
+            if self.draft_kv_cache_manager is None
+            or self.draft_kv_cache_manager is self.kv_cache_manager
+            else (self.kv_cache_manager, self.draft_kv_cache_manager)
+        )
+        for mgr in managers:
+            if KVCacheManagerV2._has_manager_resume_bypass(mgr):
+                return None
+            max_util = KVCacheManagerV2._max_util_for_resume(mgr)
+            if max_util is None or not hasattr(mgr, "get_storage_statistics"):
+                return None
+            stats = mgr.get_storage_statistics(GPU_LEVEL)
+            if not isinstance(stats, (list, tuple)) or not stats:
+                return None
+            pool_gen = getattr(mgr, "pool_generation", 0)
+            pool_gen_int = pool_gen if _is_strict_int(pool_gen) else 0
+            for st in stats:
+                total = getattr(st, "total", None)
+                available = getattr(st, "available", None)
+                if not (_is_strict_int(total) and _is_strict_int(available) and total > 0):
+                    return None
+                evictable = getattr(st, "evictable", 0)
+                evictable_int = evictable if _is_strict_int(evictable) else 0
+                snapshot.append((available, evictable_int, total, pool_gen_int))
+                if _pool_exceeds_max_util_for_resume(st, max_util):
+                    resume_blocked = True
+        return tuple(snapshot), resume_blocked
+
+    def _all_pools_active(self, req: LlmRequest) -> bool:
+        """Whether *req* already holds active caches in every required pool."""
+        rid = req.py_request_id
+        for mgr in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if mgr is not None and (rid not in mgr.kv_cache_map or not mgr.is_request_active(rid)):
+                return False
+        return True
+
+    @staticmethod
+    def _watermark_snapshot_unchanged(
+        cur_snapshot: tuple[tuple[int, int, int, int], ...],
+        saved_snapshot: tuple[tuple[int, int, int, int], ...],
+    ) -> bool:
+        """Whether no GPU pool gained available/evictable pages or changed size/generation."""
+        if len(cur_snapshot) != len(saved_snapshot):
+            return False
+        return all(
+            c_avail <= s_avail and c_evict <= s_evict and c_total == s_total and c_gen == s_gen
+            for (c_avail, c_evict, c_total, c_gen), (s_avail, s_evict, s_total, s_gen) in zip(
+                cur_snapshot, saved_snapshot
+            )
+        )
+
+    def _oom_watermark_max_skips(self, rid: int) -> int:
+        """Max consecutive watermark skips before forcing a real retry."""
+        if self._oop_gate_track:
+            return _OOP_GATE_MAX_SKIP + (rid % _OOP_GATE_MAX_SKIP)
+        return self._OOM_WATERMARK_MAX_SKIPS
+
+    def _check_ctx_oom_watermark_live(
+        self, req: LlmRequest, budget: BudgetTracker, token_cap: Optional[int]
+    ) -> bool:
+        """Re-check a deferred chunk-dependent watermark against the live post-commit budget."""
+        rid = req.py_request_id
+        wm = self._ctx_oom_watermark.get(rid)
+        if wm is None:
+            return False
+        if self._stalled_schedules >= self._DEADLOCK_STALL_ITERS // 2 or self._all_pools_active(
+            req
+        ):
+            del self._ctx_oom_watermark[rid]
+            return False
+        (
+            saved_snapshot,
+            failed_chunk,
+            failed_replay,
+            failed_pos,
+            fail_kind,
+            saved_epoch,
+            skips,
+        ) = wm
+        kv_state = self._gpu_kv_state()
+        if (
+            kv_state is None
+            or saved_epoch != self._ctx_progress_epoch
+            or skips >= self._oom_watermark_max_skips(rid)
+            or (fail_kind == "alloc" and self._can_preempt_ctx_for_pages())
+            or not self._watermark_snapshot_unchanged(kv_state[0], saved_snapshot)
+        ):
+            del self._ctx_oom_watermark[rid]
+            return False
+        if failed_chunk > 0:
+            eff_limit = self._effective_ctx_chunk_limit(
+                req,
+                budget,
+                token_cap,
+                replay_tokens=failed_replay,
+                position=failed_pos,
+            )
+            if eff_limit is not None and eff_limit < failed_chunk:
+                del self._ctx_oom_watermark[rid]
+                return False
+        self._ctx_oom_watermark[rid] = (
+            saved_snapshot,
+            failed_chunk,
+            failed_replay,
+            failed_pos,
+            fail_kind,
+            saved_epoch,
+            skips + 1,
+        )
+        return True
+
+    def _filter_oom_blocked_ctx(
+        self, pending_ctx: RequestList, budget: BudgetTracker
+    ) -> RequestList:
+        """Skip context requests guaranteed to fail KV resume/resize while GPU pages stay tight.
+
+        In non-chunked mode (strict FCFS), stops at the first blocked head-of-line request
+        so younger context requests never overtake it. Never suppresses ``alloc`` retries
+        when ``preempt_for_pages`` can free pages on a GPU-only pool.
+        """
+        if self._stalled_schedules >= self._DEADLOCK_STALL_ITERS // 2:
+            return pending_ctx
+        kv_state = self._gpu_kv_state()
+        if kv_state is None:
+            return pending_ctx
+        cur_snapshot, resume_blocked = kv_state
+        can_preempt = self._can_preempt_ctx_for_pages()
+        preview_pass_cap = (
+            self._ctx_chunk_cap_for_share(budget.remaining_tokens, len(pending_ctx))
+            if self._ctx_request_chunk_cap is not None and len(pending_ctx) > 1
+            else None
+        )
+
+        def stamp_starvation(req: LlmRequest) -> None:
+            if self._ctx_starvation_iterations is not None and req.py_ctx_sched_since_iter is None:
+                req.py_ctx_sched_since_iter = self._sched_iter
+
+        connector_may_serve = getattr(self.kv_cache_manager, "_connector_may_serve", None)
+        runnable: RequestList = []
+        deferred_chunk_wm: list[LlmRequest] = []
+        for idx, req in enumerate(pending_ctx):
+            if (
+                req.state_value != self._context_init_state_value
+                or getattr(req, "py_csa2_remote_tail_mode", None) is not None
+                or self.kv_cache_manager.completion_admission_blocked(req)
+                or (callable(connector_may_serve) and connector_may_serve(req) is True)
+            ):
+                runnable.append(req)
+                continue
+            all_active = self._all_pools_active(req)
+            if resume_blocked and not all_active:
+                stamp_starvation(req)
+                if not self.chunking_enabled:
+                    for tail in pending_ctx[idx + 1 :]:
+                        stamp_starvation(tail)
+                    break
+                continue
+            rid = req.py_request_id
+            wm = self._ctx_oom_watermark.get(rid)
+            if wm is not None and not all_active:
+                (
+                    saved_snapshot,
+                    failed_chunk,
+                    failed_replay,
+                    failed_pos,
+                    fail_kind,
+                    saved_epoch,
+                    skips,
+                ) = wm
+                still_blocked = (
+                    saved_epoch == self._ctx_progress_epoch
+                    and skips < self._oom_watermark_max_skips(rid)
+                    and not (fail_kind == "alloc" and can_preempt)
+                    and self._watermark_snapshot_unchanged(cur_snapshot, saved_snapshot)
+                )
+                if still_blocked and failed_chunk > 0 and self.chunking_enabled:
+                    eff_limit = self._effective_ctx_chunk_limit(
+                        req,
+                        budget,
+                        replay_tokens=failed_replay,
+                        position=failed_pos,
+                        pass_cap=preview_pass_cap,
+                    )
+                    if eff_limit is not None and eff_limit < failed_chunk:
+                        still_blocked = False
+                if still_blocked:
+                    if failed_chunk > 0 and self.chunking_enabled:
+                        deferred_chunk_wm.append(req)
+                        continue
+                    self._ctx_oom_watermark[rid] = (
+                        saved_snapshot,
+                        failed_chunk,
+                        failed_replay,
+                        failed_pos,
+                        fail_kind,
+                        saved_epoch,
+                        skips + 1,
+                    )
+                    stamp_starvation(req)
+                    if not self.chunking_enabled:
+                        for tail in pending_ctx[idx + 1 :]:
+                            stamp_starvation(tail)
+                        break
+                    continue
+                del self._ctx_oom_watermark[rid]
+                self._oop_gate_fail.pop(rid, None)
+            runnable.append(req)
+
+        if deferred_chunk_wm:
+            has_other_ctx = any(
+                r.state_value == self._context_init_state_value
+                and not self.kv_cache_manager.completion_admission_blocked(r)
+                for r in runnable
+            )
+            if has_other_ctx:
+                # Another runnable context request may consume tokens and drop
+                # remaining_tokens below failed_chunk mid-pass; keep these requests
+                # in arrival order and evaluate against the live post-commit budget.
+                kept = {id(r) for r in runnable} | {id(r) for r in deferred_chunk_wm}
+                runnable = [r for r in pending_ctx if id(r) in kept]
+            else:
+                for req in deferred_chunk_wm:
+                    rid = req.py_request_id
+                    wm = self._ctx_oom_watermark[rid]
+                    self._ctx_oom_watermark[rid] = (*wm[:-1], wm[-1] + 1)
+                    stamp_starvation(req)
+        return runnable
 
     def _holds_context_cache(self, req: LlmRequest) -> bool:
         """Whether *req* holds a cache in any pool, which a failed first admission must release."""
@@ -3169,10 +3648,27 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Prepare first so block reuse updates context_remaining_length
         # before budget check.
-        if not self._prepare_context_pair(req):
+        from ..kv_cache.kv_cache_manager_v2 import _ContextPreflightSpec
+
+        preflight_spec = (
+            _ContextPreflightSpec(
+                budget_cap=None,
+                chunk_unit_size=0,
+                draft_len=draft_len,
+                can_preempt_on_resize=self._can_preempt_ctx_for_pages(),
+            )
+            if req.is_first_context_chunk and getattr(req, "py_csa2_remote_tail_mode", None) is None
+            else None
+        )
+        if not self._prepare_context_pair_with_preflight(req, preflight_spec):
             self._ctx_prepare_failed = True
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
-            self._preempt_for_resume(req, preempt_for_pages)
+            failed_chunk, failed_pos = self._consume_preflight_failure()
+            if not self._preempt_for_resume(req, preempt_for_pages):
+                self._oop_gate_fail_kind = "prepare"
+                self._oop_gate_fail_chunk = failed_chunk
+                self._oop_gate_fail_replay = 0
+                self._oop_gate_fail_position = failed_pos
             return ScheduleAction.STOP, 0, False
 
         context_tokens = req.context_remaining_length
@@ -3203,6 +3699,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             # prepare_context to resume it.
             if preempt_for_pages(req):
                 return ScheduleAction.STOP, 0, False
+            self._oop_gate_fail_kind = "alloc"
+            self._oop_gate_fail_chunk = context_tokens + draft_len
+            self._oop_gate_fail_replay = replay_tokens
+            self._oop_gate_fail_position = req.context_current_position
             return ScheduleAction.SKIP, 0, False
 
         cross_action = self._try_schedule_cross_context(req)
@@ -3374,15 +3874,29 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, False
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
-        if not self._prepare_context_pair(req):
+        preflight_spec = self._build_context_preflight_spec(
+            req,
+            budget,
+            token_cap,
+            remaining_budget=remaining_budget,
+            pre_prepare_remaining=pre_prepare_context_remaining,
+            force_chunk=force_chunk,
+            draft_len=get_draft_token_length(req),
+        )
+        if not self._prepare_context_pair_with_preflight(req, preflight_spec):
             self._ctx_prepare_failed = True
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
+            failed_chunk, failed_pos = self._consume_preflight_failure()
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
             # A first chunk never preempts here (_preempt_for_resume needs a started
             # request), so the retry gate replays this failure as a plain SKIP.
+            # Chunk-dependent preflight rejections retain their attempted chunk size
+            # and position so smaller-chunk retries are never suppressed.
             self._oop_gate_fail_kind = "prepare"
-            self._oop_gate_fail_chunk = 0
+            self._oop_gate_fail_chunk = failed_chunk
+            self._oop_gate_fail_replay = 0
+            self._oop_gate_fail_position = failed_pos
             return ScheduleAction.SKIP, 0, False
 
         if req.py_request_id in self._ctx_unverified_short:
@@ -3702,7 +4216,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         if tail_limit == 0:
             return 0
         draft_match = draft_manager.probe_context_reuse(req)
-        target_match = self.kv_cache_manager.probe_context_reuse(req)
+        rid = req.py_request_id
+        if not self._phase2_ctx_scheduled and rid in self._reuse_probes:
+            target_match = self._reuse_probes[rid]
+        else:
+            target_match = self.kv_cache_manager.probe_context_reuse(req)
+            if not self._phase2_ctx_scheduled:
+                self._reuse_probes[rid] = (
+                    min(target_match, tail_limit)
+                    if target_match is not None and tail_limit is not None
+                    else target_match
+                )
         if draft_match is None or target_match is None:
             return tail_limit
         # Claiming the minimum stops the target's lookup there, hiding where the
@@ -3732,6 +4256,27 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_manager is None or self._joint_draft_manager is not None:
             return True
         return draft_manager.admit_mirror(req)
+
+    def _prepare_context_pair_with_preflight(
+        self, req: LlmRequest, preflight_spec: Optional["_ContextPreflightSpec"]
+    ) -> bool:
+        """Prepare target/draft caches with an optional chunk spec for resume preflight."""
+        if preflight_spec is None or not req.is_first_context_chunk:
+            return self._prepare_context_pair(req)
+        self.kv_cache_manager._context_preflight_spec = preflight_spec
+        draft_manager = self._joint_draft_manager
+        apply_to_draft = (
+            draft_manager is not None
+            and draft_manager.tokens_per_block == self.kv_cache_manager.tokens_per_block
+        )
+        if apply_to_draft:
+            draft_manager._context_preflight_spec = preflight_spec
+        try:
+            return self._prepare_context_pair(req)
+        finally:
+            self.kv_cache_manager._context_preflight_spec = None
+            if apply_to_draft:
+                draft_manager._context_preflight_spec = None
 
     def _prepare_context_pair(self, req: LlmRequest) -> bool:
         """Prepare target/draft caches with one verified logical reuse depth."""
@@ -3765,6 +4310,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 return True
             self._suspend_request(req)
             return False
+
+        rid = req.py_request_id
+        for mgr in (self.kv_cache_manager, draft_manager):
+            if rid in mgr.kv_cache_map and mgr.is_request_active(rid):
+                continue
+            over_fn = getattr(mgr, "_exceeds_max_util_for_resume", None)
+            if callable(over_fn) and over_fn(req) is True:
+                self._short_manager = mgr
+                return False
 
         # Both pools claim the depth paired above, so they normally agree first
         # time; the target claim still caps to the draft's in case an eviction
@@ -5191,17 +5745,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "cap"
         else:
             if chunk_rec:
-                limit = budget.remaining_tokens
-                if token_cap is not None:
-                    limit = token_cap if limit is None else min(limit, token_cap)
-                if limit is not None:
-                    limit -= replay_rec
-                cap = self._ctx_chunk_cap_this_pass
-                if cap is not None and self._ctx_chunk_cap_applies(req):
-                    limit = cap if limit is None else min(limit, cap)
-                cost_cap = self._ctx_cost_chunk_cap(req, budget, token_cap, position=pos_rec)
-                if cost_cap is not None:
-                    limit = cost_cap if limit is None else min(limit, cost_cap)
+                limit = self._effective_ctx_chunk_limit(
+                    req,
+                    budget,
+                    token_cap,
+                    replay_tokens=replay_rec,
+                    position=pos_rec,
+                )
                 if limit is not None and limit < chunk_rec:
                     reason = "chunk"
             if reason is None:
@@ -5219,6 +5769,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             # the pass and the next pass attempts for real.
             self._oop_gate_sig_cache = None
             del self._oop_gate_fail[rid]
+            self._ctx_oom_watermark.pop(rid, None)
             return ScheduleAction.STOP
         return ScheduleAction.SKIP
 
@@ -5226,18 +5777,26 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Whether a real attempt applies a per-pass guard before it would preempt."""
         return bool(self._ctx_decoder_hold_window)
 
-    def _oop_gate_record(self, req: LlmRequest, first_chunk: bool, action: ScheduleAction) -> None:
+    def _oop_gate_record(
+        self,
+        req: LlmRequest,
+        first_chunk: bool,
+        action: ScheduleAction,
+        kind: Optional[str],
+        chunk: int,
+        replay: int,
+        position: int,
+    ) -> None:
         rid = req.py_request_id
         self._oop_gate_sig_cache = None  # the attempt may have changed the pool
-        kind, self._oop_gate_fail_kind = self._oop_gate_fail_kind, None
         if action is ScheduleAction.SCHEDULED or not first_chunk or kind is None:
             self._oop_gate_fail.pop(rid, None)
             return
         self._oop_gate_fail[rid] = (
             self._oop_gate_signature(),
-            self._oop_gate_fail_chunk if kind == "alloc" else 0,
-            self._oop_gate_fail_replay if kind == "alloc" else 0,
-            self._oop_gate_fail_position if kind == "alloc" else 0,
+            chunk,
+            replay if kind == "alloc" else 0,
+            position if chunk > 0 else 0,
             kind,
             self._oop_gate_iter,
         )
