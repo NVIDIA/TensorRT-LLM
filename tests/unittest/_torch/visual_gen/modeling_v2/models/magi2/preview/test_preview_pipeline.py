@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 from PIL import Image
 from safetensors.torch import load_file
 
@@ -19,6 +20,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.magi2.preview.pipeline im
     _fit_image,
     _scheduler,
 )
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
@@ -77,6 +79,30 @@ def _toy_transformer(video, audio, text, timestep, *_):
     """A smooth flow that depends on all that the denoising loop controls."""
     audio_flow = torch.sin(0.3 * audio - text + timestep)
     return torch.cos(0.3 * video + text + 2 * timestep + audio.mean()), audio_flow
+
+
+def test_cfg_parallel_ranks_match_one_rank(checkpoint, monkeypatch) -> None:
+    monkeypatch.setattr(BasePipeline, "__init__", lambda self, _: torch.nn.Module.__init__(self))
+    config = DiffusionPipelineConfig.from_pretrained(checkpoint)
+
+    def predict_flow(**mapping) -> tuple[torch.Tensor, torch.Tensor]:
+        monkeypatch.setattr(config, "visual_gen_mapping", SimpleNamespace(**mapping))
+        pipeline = Magi2PreviewPipeline(config)
+        pipeline.transformer = _toy_transformer
+        texts = [torch.tensor(0.5), torch.tensor(0.2)]
+        video, audio = torch.arange(8.0).view(4, 1, 1, 2), torch.arange(6.0).view(3, 2)
+        return pipeline._predict_flow(video, audio, texts, torch.tensor(0.7), 5.0, None, None)
+
+    sent = []
+    for gather in (
+        lambda out, local, group: sent.append(local.clone()),
+        lambda out, local, group: out.copy_(torch.cat(sent)),
+    ):
+        monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+        flows = [predict_flow(cfg_size=2, cfg_group="cfg", cfg_rank=rank) for rank in (0, 1)]
+    expected = predict_flow(cfg_size=1)
+    for flow in flows:
+        torch.testing.assert_close(flow, expected, rtol=0, atol=0)
 
 
 def test_denoising_matches_the_official_sampler() -> None:

@@ -634,7 +634,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 args=args,
             )
 
-        Supports two checkpoint formats:
+        Supports three checkpoint formats:
         * **Diffusers directory layout** -- ``model_index.json`` or
           ``modular_model_index.json`` with component sub-directories each
           containing ``config.json``.
@@ -643,6 +643,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
           transformer section is extracted as ``pretrained_config`` and the
           full dict is stored in ``extra_attrs["monolithic_safetensors_config"]``
           for use by component configurators.
+        * **Native layout of a registered family** -- detected by the
+          ``native_config`` of its registry entry.
 
         Args:
             checkpoint_dir: Path to checkpoint
@@ -803,8 +805,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 raise ValueError(
                     f"Config not found at {checkpoint_dir}. "
                     "Expected model_index.json or modular_model_index.json "
-                    "(Diffusers), or "
-                    "safetensors with embedded config metadata."
+                    "(Diffusers), safetensors with embedded config metadata, "
+                    "or the native layout of a registered family."
                 )
 
         user_quant = args.quant_config if args else None

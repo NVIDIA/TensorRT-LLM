@@ -313,7 +313,8 @@ class AutoPipeline:
             f"Cannot detect pipeline type for {checkpoint_dir}\n"
             "Expected model_index.json or modular_model_index.json with an "
             "'_class_name' field, "
-            f"or safetensors file(s) with embedded 'config' metadata."
+            "safetensors file(s) with embedded 'config' metadata, "
+            "or the native layout of a registered family."
         )
 
     @staticmethod

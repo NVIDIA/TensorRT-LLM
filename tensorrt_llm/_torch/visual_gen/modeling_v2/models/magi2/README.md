@@ -42,6 +42,8 @@ Ulysses splits the tokens and the attention heads, and also the 12 expert heads.
 
 Audio decoding (the audio latents are denoised with the video and dropped), the 1080p refiner, clips other than 10 seconds, quantization, CUDA graphs, caching and offloading. Unsupported engine options fail at load, and another clip length fails the request.
 
+The distilled `turbo_vae` decoder, which the official code uses, is not supported either. Videos are decoded with the Wan 2.2 VAE in `vae/`, so compare latents with the official code, or decode the official latents with that VAE.
+
 ## Tests
 
 - Unit tests: [tests/unittest/_torch/visual_gen/modeling_v2/models/magi2/](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/magi2/)

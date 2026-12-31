@@ -249,7 +249,7 @@ class Magi2PreviewPipeline(BasePipeline):
             if isinstance(image, bytes):
                 image = Image.open(BytesIO(image))
             image = ImageOps.exif_transpose(load_image(image))
-        except (OSError, Image.DecompressionBombError) as exc:
+        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
             raise ValueError(f"The first frame could not be decoded: {exc}") from exc
         image = _fit_image(image, long_side)
         pixels = VideoProcessor(vae_scale_factor=_IMAGE_STRIDE).preprocess(image)
