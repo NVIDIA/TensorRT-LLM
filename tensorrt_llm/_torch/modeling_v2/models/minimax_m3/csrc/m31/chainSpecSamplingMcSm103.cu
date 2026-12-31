@@ -257,7 +257,10 @@ __global__ void __launch_bounds__(kBlockSize, 1) chainSpecSamplingMcKernel(
         {
             float const pTarget = sPTarget[i];
             float const pDraft = sPDraft[i];
-            if (!(curand_uniform(&state) * pDraft < pTarget))
+            // curand_uniform can return 1.0f, which rejects a draft whose acceptance probability
+            // min(1, pTarget / pDraft) is 1. Consume the draw either way so the stream does not shift.
+            float const u = curand_uniform(&state);
+            if (!((pDraft > 0.0f && pTarget >= pDraft) || u * pDraft < pTarget))
             {
                 pos = i;
                 break;
@@ -528,7 +531,10 @@ __global__ void __launch_bounds__(kBlockSize, 1) chainSpecSamplingMcKernelV3(Cha
         {
             float const pTarget = sPTarget[i];
             float const pDraft = sPDraft[i];
-            if (!(curand_uniform(&state) * pDraft < pTarget))
+            // curand_uniform can return 1.0f, which rejects a draft whose acceptance probability
+            // min(1, pTarget / pDraft) is 1. Consume the draw either way so the stream does not shift.
+            float const u = curand_uniform(&state);
+            if (!((pDraft > 0.0f && pTarget >= pDraft) || u * pDraft < pTarget))
             {
                 pos = i;
                 break;
