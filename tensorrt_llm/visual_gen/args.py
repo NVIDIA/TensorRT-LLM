@@ -270,10 +270,9 @@ DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, allow_inf_nan=False)]
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
-    nvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order
-    quantization error of the scores. The two compensation terms use one shared basis or two
-    separate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the
-    per-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and
+    nvfp4 or mxfp8 Q/K are smoothed, Hadamard-rotated, and carry compensation channels for the
+    first-order quantization error of the scores. The two compensation terms use one shared basis
+    or two separate bases estimated from sampled Q/K rows. V is smoothed over blocks of keys and
     quantized to fp8, or to nvfp4 on SM120.
     """
 
@@ -338,22 +337,13 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "Gram matrix. Two active terms take a second eigensolve."
         ),
     )
-    qk_smoothing: bool = Field(
-        False,
-        strict=True,
-        status="prototype",
-        description=(
-            "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by "
-            "per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation "
-            "and quantization."
-        ),
-    )
     q_sample_rate: DeCoSampleRate = Field(
         1 / 64,
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the Q Gram "
-            "sample budget. In tagged sequences the budget applies to visual rows."
+            "sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget "
+            "applies to visual rows."
         ),
     )
     k_sample_rate: DeCoSampleRate = Field(
@@ -361,17 +351,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the K Gram "
-            "sample budget. In tagged sequences the budget applies to visual rows."
-        ),
-    )
-    min_sample_rows: int = Field(
-        1024,
-        ge=1,
-        strict=True,
-        status="prototype",
-        description=(
-            "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
-            "valid visual rows. Untagged draws may repeat rows from a short valid prefix."
+            "sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget "
+            "applies to visual rows."
         ),
     )
 

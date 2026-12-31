@@ -28,6 +28,7 @@ The things worth proving:
 
 from __future__ import annotations
 
+import platform
 import re
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
@@ -38,6 +39,7 @@ import torch
 from pydantic import ValidationError
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
@@ -60,9 +62,10 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
     registered_routes,
     resolved_mode,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing as r1_routing
 from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
-from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer
-from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import MOE_LOAD_BALANCER_MODES
+from tensorrt_llm._torch.moe.core import moe_load_balancer
+from tensorrt_llm._torch.moe.core.moe_load_balancer import MOE_LOAD_BALANCER_MODES
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     DeepSeekSparseAttentionConfig,
@@ -120,6 +123,10 @@ _MISTRAL_LARGE4_NVFP4_SM107_TP_TARGET = (
     "models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.modeling."
     "ModelingV2MistralLarge4Nvfp4Sm107Tp"
 )
+_MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET = (
+    "models.mistral_large4.mistral_large_4_nvfp4__sm_10x__default.modeling."
+    "ModelingV2MistralLarge4Nvfp4Sm10xDefault"
+)
 
 
 def _qualified(target) -> str:
@@ -135,12 +142,16 @@ def _on_sm10x(request, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: request.param)
     _set_mnnvl(monkeypatch, True)
+    monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: True)
     return request.param
 
 
-def _set_mnnvl(monkeypatch, available: bool) -> None:
-    """Whether the nodes share multi-node NVLink, as `MNNVLAllReduce.is_mnnvl` reports."""
+def _set_mnnvl(monkeypatch, available: bool, machine: str = "aarch64") -> None:
+    """Whether the nodes share multi-node NVLink, as `MNNVLAllReduce.is_mnnvl` and
+    `MnnvlMemory.supports_mnnvl` report, on hosts of the `machine` architecture."""
     monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: available))
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: available))
+    monkeypatch.setattr(platform, "machine", lambda: machine)
 
 
 def _gpt_oss_config(**overrides):
@@ -533,6 +544,29 @@ def test_adaptive_eplb_is_a_mode_of_its_own(monkeypatch):
     assert moe_load_balancer.moe_load_balancer_mode(config, config.mapping) == "adaptive"
     with pytest.raises(ValueError, match="_TargetWithStaticEplb does not support adaptive EPLB"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_eplb_factory_recognizes_the_same_architecture_as_the_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
+        PerLayerDynamicMoeLoadBalancer,
+    )
+    from tensorrt_llm._torch.pyexecutor.model_loader import maybe_create_moe_load_balancer
+
+    _balance_the_claimed_arch(monkeypatch)
+    config = _balanced(
+        _claimed_by(monkeypatch, _TargetWithStaticEplb, **_DEP4), "per_layer_dynamic"
+    )
+    assert _router_index.moe_eplb_mode(config) == "per_layer_dynamic"
+    # The V2 target declines this mode, and the factory creates a per-layer dynamic balancer.
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with maybe_create_moe_load_balancer(config, config.mapping) as balancer:
+        assert balancer is not None
+        try:
+            assert isinstance(balancer, PerLayerDynamicMoeLoadBalancer)
+        finally:
+            balancer.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -1069,11 +1103,21 @@ _R1_DEFAULT_LAYOUTS = {
     "dep8-moetp8": _layout(8, True, 8, 1),
     "dep8-moetp2-ep4": _layout(8, True, 2, 4),
     "dep16": _layout(16, True, 1, 16),
+    "dep32": _layout(32, True, 1, 32),
 }
 
 # The layouts the MTP layer's acceptance was measured at: each residual-norm
 # path and each expert split.
-_R1_MTP_LAYOUTS = ("dep4", "tp4", "tp4-ep4", "dep4-moetp4", "tp8-moetp2-ep4", "dep8")
+_R1_MTP_LAYOUTS = (
+    "dep4",
+    "tp4",
+    "tp4-ep4",
+    "dep4-moetp4",
+    "tp8-moetp2-ep4",
+    "dep8",
+    "dep16",
+    "dep32",
+)
 
 
 @pytest.mark.parametrize(
@@ -2298,7 +2342,6 @@ def test_r1_per_layer_dynamic_eplb_keeps_the_builtin_model():
         pytest.param(_layout(4, False, 1, 4), id="tp4_ep4"),
         pytest.param(_layout(4, True, 2, 2), id="dep4_moetp2_ep2"),
         pytest.param(_layout(2, True, 1, 2), id="dep2"),
-        pytest.param(_layout(16, True, 1, 16), id="dep16"),
     ],
 )
 @pytest.mark.parametrize("eplb_mode", ["static", "online"])
@@ -2309,6 +2352,194 @@ def test_r1_eplb_is_refused_where_it_was_not_measured(mapping_kwargs, eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match=f"{eplb_mode} EPLB at parallel layout"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+_R1_WIDE_EP_EPLB_LAYOUTS = {
+    "dep16": _layout(16, True, 1, 16),
+    "dep32": _layout(32, True, 1, 32),
+    "dep36": _layout(36, True, 1, 36),
+}
+
+
+@pytest.mark.parametrize("eplb_mode", ["static", "online"])
+@pytest.mark.parametrize("spec_config", [None, _MTP3], ids=["no_spec", "mtp3"])
+@pytest.mark.parametrize(
+    "mapping_kwargs", list(_R1_WIDE_EP_EPLB_LAYOUTS.values()), ids=list(_R1_WIDE_EP_EPLB_LAYOUTS)
+)
+def test_r1_eplb_matches_at_wide_ep(mapping_kwargs, spec_config, eplb_mode):
+    """From dep16 on the routed experts exchange tokens with an alltoall, and EPLB was measured
+    with it at dep16, dep32 and dep36, with and without the MTP layer: 288 slots, 18, 9 and 8
+    a rank."""
+    config = _balanced(
+        _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs), eplb_mode
+    )
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+
+def test_r1_dep36_runs_only_as_eplb_slots():
+    """256 experts do not split over 36 ranks; 288 slots do, 8 a rank."""
+    config = _model_config(_r1_config(), **_layout(36, True, 1, 36))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="256 routed experts do not split over 36 EP ranks"):
+        modeling_v2_resolve(config, _llm_args("require"))
+    balanced = _balanced(config, "static", num_slots=288)
+    assert _qualified(modeling_v2_resolve(balanced, _llm_args("require"))) == _R1_DEFAULT_TARGET
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, num_slots",
+    [
+        pytest.param(_layout(36, True, 1, 36), 256, id="dep36-256"),
+        pytest.param(_layout(32, True, 1, 32), 300, id="dep32-300"),
+        pytest.param(_layout(8, True, 1, 8), 260, id="dep8-260"),
+    ],
+)
+def test_r1_eplb_slots_that_do_not_split_over_the_ranks_are_refused(mapping_kwargs, num_slots):
+    """Each EP rank holds an equal share of the slots: a slot count the EP size does not divide
+    keeps the built-in model rather than failing when the target lays its slots out."""
+    config = _balanced(_model_config(_r1_config(), **mapping_kwargs), "static", num_slots)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match=f"{num_slots} slots at parallel layout"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, eplb_mode",
+    [
+        pytest.param(_layout(32, True, 1, 32), None, id="dep32"),
+        pytest.param(_layout(36, True, 1, 36), "static", id="dep36-static"),
+        pytest.param(_layout(16, True, 1, 16), "online", id="dep16-online"),
+        pytest.param(_layout(16, True, 1, 16), "mtp3", id="dep16-mtp3"),
+    ],
+)
+def test_r1_wide_ep_without_multi_node_nvlink_keeps_the_builtin_model(
+    monkeypatch, mapping_kwargs, eplb_mode
+):
+    """Wide expert parallelism, and EPLB from dep16 on, were measured only over the routed
+    experts' alltoall, which needs multi-node NVLink."""
+    _set_mnnvl(monkeypatch, False)
+    spec_config = _MTP3 if eplb_mode == "mtp3" else None
+    config = _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs)
+    if eplb_mode not in (None, "mtp3"):
+        config = _balanced(config, eplb_mode)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="no multi-node NVLink"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "method, mapping_kwargs, eplb_mode, admitted",
+    [
+        pytest.param("ALLGATHER", _layout(16, True, 1, 16), None, True, id="allgather-dep16"),
+        pytest.param("allgather", _layout(32, True, 1, 32), None, False, id="allgather-dep32"),
+        pytest.param(
+            "ALLGATHER", _layout(16, True, 1, 16), "online", False, id="allgather-dep16-online"
+        ),
+        pytest.param(
+            "NVLINK_ONE_SIDED", _layout(32, True, 1, 32), None, True, id="one_sided-dep32"
+        ),
+        pytest.param("DEEPEP", _layout(16, True, 1, 16), None, False, id="deepep-dep16"),
+        pytest.param("DEEPEP", _layout(8, True, 1, 8), None, True, id="deepep-dep8"),
+    ],
+)
+def test_r1_forced_comm_method_from_dep16_on(
+    monkeypatch, method, mapping_kwargs, eplb_mode, admitted
+):
+    """From dep16 on the target exchanges over NVLINK_ONE_SIDED, or gathers at dep16 without
+    EPLB or MTP; a forced method it cannot run there keeps the built-in model."""
+    monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", method)
+    config = _model_config(_r1_config(), **mapping_kwargs)
+    if eplb_mode is not None:
+        config = _balanced(config, eplb_mode)
+    if admitted:
+        assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+        return
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="TRTLLM_FORCE_COMM_METHOD"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, admitted",
+    [
+        pytest.param(_layout(16, True, 1, 16), False, id="dep16"),
+        pytest.param(_layout(32, True, 1, 32), False, id="dep32"),
+        pytest.param(_layout(8, True, 1, 8), True, id="dep8"),
+    ],
+)
+def test_r1_low_precision_combine_from_dep16_on_keeps_the_builtin_model(mapping_kwargs, admitted):
+    """The target combines the routed experts in bf16; from dep16 on, where it exchanges
+    tokens instead of reducing them, a requested low-precision combine keeps the built-in
+    model."""
+    config = replace(
+        _model_config(_r1_config(), **mapping_kwargs), use_low_precision_moe_combine=True
+    )
+    if admitted:
+        assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
+        return
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="use_low_precision_moe_combine"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize("layout", ["dep4", "dep16"])
+def test_r1_mtp_with_a_dynamic_tree_keeps_the_builtin_model(layout):
+    """The target's attention verifies a linear chain of draft tokens; a dynamic draft tree
+    keeps the built-in model."""
+    spec = MTPDecodingConfig(
+        max_draft_len=3, max_total_draft_tokens=3, use_dynamic_tree=True, dynamic_tree_max_topK=2
+    )
+    config = _model_config(_r1_config(), spec_config=spec, **_R1_DEFAULT_LAYOUTS[layout])
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="use_dynamic_tree"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize("layout", ["dep4", "dep16"])
+def test_r1_mtp_with_nvfp4_draft_experts_keeps_the_builtin_model(layout):
+    """The target loads BF16 MTP experts; NVFP4 draft experts keep the built-in model."""
+    spec = MTPDecodingConfig(max_draft_len=3, draft_moe_dtype="nvfp4")
+    config = _model_config(_r1_config(), spec_config=spec, **_R1_DEFAULT_LAYOUTS[layout])
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="draft_moe_dtype"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_r1_mtp_over_the_alltoall_needs_the_oss_cutlass_kernels(monkeypatch):
+    """From dep16 on the MTP layer's experts run `fused_moe` over the alltoall, which a build
+    without the open-source CUTLASS MoE kernels refuses."""
+    monkeypatch.setattr(r1_routing, "_oss_cutlass_moe", lambda: False)
+    config = _model_config(_r1_config(), spec_config=_MTP3, **_layout(16, True, 1, 16))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="USING_OSS_CUTLASS_MOE_GEMM=ON"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs, eplb_mode",
+    [
+        pytest.param(_layout(32, True, 1, 32), None, id="dep32"),
+        pytest.param(_layout(16, True, 1, 16), "online", id="dep16-online"),
+    ],
+)
+def test_r1_wide_ep_on_x86_hosts_keeps_the_builtin_model(monkeypatch, mapping_kwargs, eplb_mode):
+    """NVLink up on an x86 host reaches the GPUs of that host only: `MnnvlMemory` shares by
+    file descriptor there, so the routed experts' alltoall cannot span hosts."""
+    _set_mnnvl(monkeypatch, True, machine="x86_64")
+    config = _model_config(_r1_config(), **mapping_kwargs)
+    if eplb_mode is not None:
+        config = _balanced(config, eplb_mode)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="no multi-node NVLink"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_r1_dep16_without_eplb_keeps_the_allgather_without_multi_node_nvlink(monkeypatch):
+    """dep16 without EPLB was measured over the allgather too, which needs no multi-node
+    NVLink, so it keeps the target."""
+    _set_mnnvl(monkeypatch, False)
+    config = _model_config(_r1_config(), **_layout(16, True, 1, 16))
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
 
 
 def test_r1_static_eplb_with_warmup_placement_keeps_the_builtin_model():
@@ -2799,11 +3030,13 @@ def test_minimax_m3_1_checkpoint_is_not_taken_by_the_m3_targets(_m31_route):
 
 
 @pytest.fixture
-def _mistral_large4_sm(_on_sm10x):
+def _mistral_large4_sm(_on_sm10x, monkeypatch):
     """The Mistral-Large-4 targets are certified on sm_103 and sm_107; on sm_100 they route
-    nowhere. `_on_sm10x` covers sm_100 and sm_103, so the sm_107 cases set the capability."""
+    nowhere. `_on_sm10x` covers sm_100 and sm_103, so the sm_107 cases set the capability.
+    Also clears TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET so tests start from the default-off state."""
     if _on_sm10x != (10, 3):
         pytest.skip("the Mistral-Large-4 targets are certified on sm_103 and sm_107 only")
+    monkeypatch.delenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", raising=False)
 
 
 _ML4_VISION = dict(
@@ -2977,8 +3210,6 @@ def test_mistral_large4_nvfp4_near_misses_do_not_match(config_kwargs, mapping_kw
     [
         (dict(_TEP8, world_size=16, tp_size=16, moe_ep_size=16), r"4 ranks|8 ranks"),
         (dict(_TEP8, tp_size=4, pp_size=2, moe_ep_size=4), r"pp=2"),
-        (dict(_TEP4, moe_ep_size=2, moe_tp_size=2), r"moe_ep=2"),
-        (dict(_DEP4, enable_lm_head_tp_in_adp=True), r"lm_head_tp_in_adp=True"),
         (dict(_DEP8, enable_lm_head_tp_in_adp=True), r"dep is attention data parallel"),
         (dict(_TEP4, world_size=2, tp_size=2, moe_ep_size=2), r"4 ranks|8 ranks"),
     ],
@@ -3022,33 +3253,9 @@ def test_mistral_large4_nvfp4_refuses_sm100_and_non_native_speculation(monkeypat
 def test_mistral_large4_native_dspark_routes_each_topology(
     tmp_path, monkeypatch, world, parallel, target, sm, with_images
 ):
-    import json
-
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (sm // 10, sm % 10))
     target = _ml4_target_for_sm(target, sm)
-    (tmp_path / "params.json").write_text(
-        json.dumps(
-            {
-                "vocab_size": 204800,
-                "mtp": {
-                    "n_layers": 3,
-                    "depth": 3,
-                    "target_activation_layers": "1,18,36,54,71",
-                    "ragged_attention": "2048,2048,2048",
-                    "norm_strategy": "eagle",
-                    "dspark": {
-                        "markov_rank": 512,
-                        "head_type": "rnn",
-                        "draft_input": "position_specific",
-                    },
-                },
-            }
-        )
-    )
-    spec = DSparkDecodingConfig(max_draft_len=3)
-    from tensorrt_llm._torch.models.checkpoints.dspark_config import resolve_dspark_checkpoint
-
-    resolve_dspark_checkpoint(spec, str(tmp_path))
+    spec = _ml4_native_dspark_spec(tmp_path)
     config = _model_config(
         _mistral_large4_nvfp4_config(
             **({"vision_config": SimpleNamespace(**_ML4_VISION)} if with_images else {})
@@ -3118,4 +3325,177 @@ def test_mistral_large4_nvfp4_with_another_vision_encoder_does_not_match():
     vision = SimpleNamespace(**dict(_ML4_VISION, patch_size=16))
     config = _model_config(_mistral_large4_nvfp4_config(vision_config=vision), **_TEP4)
     with pytest.raises(ValueError, match="vision encoder or projector geometry"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+def _ml4_native_dspark_spec(tmp_path) -> DSparkDecodingConfig:
+    """Resolve the checkpoint's native DSpark speculative config from a synthetic params.json."""
+    import json
+
+    from tensorrt_llm._torch.models.checkpoints.dspark_config import resolve_dspark_checkpoint
+
+    (tmp_path / "params.json").write_text(
+        json.dumps(
+            {
+                "vocab_size": 204800,
+                "mtp": {
+                    "n_layers": 3,
+                    "depth": 3,
+                    "target_activation_layers": "1,18,36,54,71",
+                    "ragged_attention": "2048,2048,2048",
+                    "norm_strategy": "eagle",
+                    "dspark": {
+                        "markov_rank": 512,
+                        "head_type": "rnn",
+                        "draft_input": "position_specific",
+                    },
+                },
+            }
+        )
+    )
+    spec = DSparkDecodingConfig(max_draft_len=3)
+    resolve_dspark_checkpoint(spec, str(tmp_path))
+    return spec
+
+
+_ML4_DEP4_LM_HEAD_TP = dict(_DEP4, enable_lm_head_tp_in_adp=True)
+_ML4_TP4_MOETP2_EP2 = dict(_TEP4, moe_tp_size=2, moe_ep_size=2)
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize(
+    "mapping,sm,dspark,expected",
+    [
+        (_TEP4, 103, False, _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+        (_TP4, 103, False, _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+        (_DEP4, 103, False, _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+        (_TEP4, 107, False, _MISTRAL_LARGE4_NVFP4_TEP_TARGET),
+        (_TP8, 103, False, _MISTRAL_LARGE4_NVFP4_TP_TARGET),
+        (_DEP4, 103, True, _MISTRAL_LARGE4_NVFP4_DEP_TARGET),
+    ],
+    ids=["tep4", "tp4", "dep4", "sm107", "eight_ranks", "dspark"],
+)
+def test_mistral_large4_default_target_switch_matrix(
+    tmp_path, monkeypatch, mapping, sm, dspark, expected
+):
+    """Default-off routing is covered above. With the switch on, vary one exclusion at a time."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (sm // 10, sm % 10))
+    monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
+    config = _model_config(
+        _mistral_large4_nvfp4_config(),
+        spec_config=_ml4_native_dspark_spec(tmp_path) if dspark else None,
+        **mapping,
+    )
+    assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _ml4_target_for_sm(
+        expected, sm
+    )
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize("value", ["0", "false", "true", ""])
+def test_mistral_large4_default_target_switch_requires_one(monkeypatch, value):
+    """Only TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET=1 enables the switch; other values keep the
+    per-layout targets."""
+    monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", value)
+    config = _model_config(_mistral_large4_nvfp4_config(), **_TEP4)
+    assert (
+        _qualified(modeling_v2_resolve(config, _llm_args("require")))
+        == _MISTRAL_LARGE4_NVFP4_TEP_TARGET
+    )
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize(
+    "env,override,expected",
+    [
+        ("1", "0", _MISTRAL_LARGE4_NVFP4_TEP_TARGET),
+        ("0", "1", _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET),
+    ],
+)
+def test_mistral_large4_default_target_override_wins(monkeypatch, env, override, expected):
+    switch = "TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET"
+    monkeypatch.setenv(switch, env)
+    args = _llm_args("require", env_overrides={switch: override})
+    config = _model_config(_mistral_large4_nvfp4_config(), **_TEP4)
+    assert _qualified(modeling_v2_resolve(config, args)) == expected
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("with_vision", [False, True], ids=["text_only_cfg", "with_vision_cfg"])
+@pytest.mark.parametrize(
+    "mapping",
+    [_ML4_DEP4_LM_HEAD_TP, _ML4_TP4_MOETP2_EP2],
+    ids=["dep4_lm_head_tp", "tp4_moetp2_ep2"],
+)
+def test_mistral_large4_default_target_sm103_fallbacks_without_switch(mode, with_vision, mapping):
+    """Without the validation switch, validated sm_103 4-rank layouts refused by the six
+    per-layout targets fall back to the unified default target (including on the checkpoint whose
+    params.json carries vision_config)."""
+    cfg = _mistral_large4_nvfp4_config(
+        **({"vision_config": SimpleNamespace(**_ML4_VISION)} if with_vision else {})
+    )
+    config = _model_config(cfg, **mapping)
+    assert (
+        _qualified(modeling_v2_resolve(config, _llm_args(mode)))
+        == _MISTRAL_LARGE4_NVFP4_DEFAULT_TARGET
+    )
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize(
+    "mapping,opt_in",
+    [(_TEP4, True), (_ML4_DEP4_LM_HEAD_TP, False), (_ML4_TP4_MOETP2_EP2, False)],
+    ids=["switch", "dep4_lm_head_tp", "tp4_moetp2_ep2"],
+)
+def test_mistral_large4_default_target_checks_checkpoint_and_kv_cache(monkeypatch, mapping, opt_in):
+    """Both fallback layouts and the opt-in path must satisfy the family and deployment checks."""
+    if opt_in:
+        monkeypatch.setenv("TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET", "1")
+    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
+    args = _llm_args("require", kv_cache_config=KvCacheConfig(dtype="bfloat16"))
+    with pytest.raises(ValueError, match="sm_10x__default.*fp8_ds_mla"):
+        modeling_v2_resolve(config, args)
+    config.pretrained_config.quantization_config = {}
+    with pytest.raises(ValueError, match="quantization differs"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize(
+    "mapping, detail",
+    [
+        (_ML4_DEP4_LM_HEAD_TP, r"lm_head_tp_in_adp=True.*sm_107 is not validated"),
+        (_ML4_TP4_MOETP2_EP2, r"moe_ep=2 moe_tp=2.*sm_107 is not validated"),
+    ],
+    ids=["dep4_lm_head_tp_sm107", "tp4_moetp2_ep2_sm107"],
+)
+def test_mistral_large4_default_target_sm107_fallbacks_raise_no_target(
+    monkeypatch, mapping, detail
+):
+    """The sm_107 forms of the fallback layouts are not validated for the default target and raise
+    NoTarget saying so (under auto, modeling_v2_resolve returns None; under require, ValueError)."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match=detail):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize(
+    "mapping",
+    [_ML4_DEP4_LM_HEAD_TP, _ML4_TP4_MOETP2_EP2],
+    ids=["dep4_lm_head_tp", "tp4_moetp2_ep2"],
+)
+def test_mistral_large4_default_target_fallbacks_refuse_dspark(tmp_path, mapping):
+    """The unified default target is speculation off: native DSpark on the fallback layouts raises
+    NoTarget rather than routing to the default target."""
+    config = _model_config(
+        _mistral_large4_nvfp4_config(),
+        spec_config=_ml4_native_dspark_spec(tmp_path),
+        **mapping,
+    )
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="speculative decoding DSPARK"):
         modeling_v2_resolve(config, _llm_args("require"))

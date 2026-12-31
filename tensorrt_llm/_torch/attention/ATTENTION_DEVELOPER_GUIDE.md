@@ -364,7 +364,11 @@ buffer, declare its per-token cost via
 `runtime_workspace_bytes_per_token(model_config, mapping)` (default `0`): the
 estimator reserves it from the KV budget and the scheduler caps the driving sum.
 Keep the declared cost identical to the runtime allocation's when possible, or
-use a documented conservative upper bound. The current instances are the fp8
+use a documented conservative upper bound. Runtime OOM KV-cache borrowing
+(`resize_tensor_with_oom_kv_borrow`) is only a last-resort fallback that logs
+the under-declared site and permanently lowers that rank's KV quota; declare
+capacity-bounded workspaces up front through this contract rather than relying
+on runtime borrowing. The current instances are the fp8
 context-MLA K/V dequant workspace and
 the NVFP4 DSA and DeepSeek-V4 context gather workspaces. They are sized by
 summed attended KV length (`total_kv_len`), which cached prefixes can decouple
@@ -406,7 +410,7 @@ metadata and cache behavior.
 
 ### 3.1 Metadata families
 
-All backend metadata types inherit from `AttentionMetadata`. The base contract
+In v1, backend metadata types inherit from `AttentionMetadata`. The base contract
 includes sequence-length and request-level state, KV-cache manager and
 parameters, runtime feature flags, and optional CUDA-graph buffer management.
 A backend may declare graph variants (`GraphVariant`), further dimensions its
@@ -490,6 +494,33 @@ Uniform indexer scheduling uses the runtime query width, not the persistent
 draft-cap allocation width. Ragged generation is not supported with FlashMLA:
 its tile schedule uses a request-major scalar query width, so the backend
 rejects that combination before scheduling or dispatch.
+
+#### 3.1.2 Attention metadata v2
+
+Set `TRTLLM_ATTENTION_METADATA_VERSION=v2` before engine construction to use
+the [v2 metadata package](metadata/). The default is `v1`.
+[The engine builder](../pyexecutor/engine/metadata.py) selects one metadata
+class per feature and returns `TrtllmCoreMetadata` to the decoder.
+
+- Put engine settings in `MetadataConfig` and step inputs in `BatchInputs`.
+  Declare dependencies in the feature class's `requires` tuple.
+  [The registry](metadata/base.py) constructs dependencies first.
+  Each step, `prepare_all(inputs)` calls each feature's `prepare(inputs)`
+  in dependency order.
+- Give each public field one owner. The registry routes reads and writes
+  by field name to that owner. Use `get_metadata(FeatureClass)` to access
+  an attached instance. It returns `None` for an absent feature.
+- Declare draft dependencies on each [draft subclass](metadata/draft/).
+  The worker calls the `_all` dispatchers for the draft loop and each step.
+  They call the `begin_*` hooks in dependency order and the `end_*` hooks
+  in reverse order.
+
+The builder supports dense TRTLLM attention, MLA, DeepSeek-V4, CSA2 and
+MiniMax-M3. Supported draft modes include one-model MTP-Eagle and Eagle3,
+DFlash, DSpark and suffix automata. The builder raises
+`UnsupportedMetadataConfiguration` for unsupported combinations, including
+CSA2 with MTP-Eagle, tree drafting, ragged verification, beam search and Helix.
+Multi-query speculative attention requires an SM100-family GPU.
 
 ### 3.2 KV-cache and decode-time semantics
 
@@ -701,11 +732,21 @@ cache arena (§3.2.5).
 
 Each FMHA library exposes `is_available()`
 for module/static environment checks and `is_supported()` for per-forward
-request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
-per-call lowered sparse runtime carrier and defaults to an empty
-`SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
-leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
-`BlockSparseForwardInputs` in its nested `block_sparse_inputs` field.
+request checks. Create a new `AttentionForwardArgs` for each backend call.
+Its default factory creates a separate `SparseRuntimeParams` for that call.
+If you supply `sparse_runtime_params`, give each call its own instance.
+The backend can update both objects in place, even if the call fails.
+Copy any reusable template before the call, including its sparse parameters.
+Read fields back only when the backend writes them on the original arguments.
+For DeepSeek V4, use the returned output.
+
+The sparse hooks return predictions. `prepare_sparse_runtime_params` writes
+them to `sparse_runtime_params`, which holds flat `AttentionOp` parameters and
+optional `BlockSparseForwardInputs` in `block_sparse_inputs`.
+The tensors can still share storage with metadata. For example, RocketKV
+returns offsets that view a reusable buffer. Clone the offsets before the
+next step if you need to keep them.
+
 `Fmha.is_supported()` rejects a request that carries routes for every library
 that does not declare `supports_block_sparse_inputs`, so no dense kernel can
 silently drop the routing semantics. Likewise a generation call whose
@@ -1020,18 +1061,25 @@ their own non-evicting lifecycle with the FP4 MLA page size, and
 `fmha/cute_dsl_mla.py` serves their generation phase, including in mixed
 batches.
 
-##### 3.2.2.8 Opt-in SM90 and SM100 generation libraries
+##### 3.2.2.8 Opt-in generation libraries
 
-Two libraries are off by default and enabled together with
-`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`; see
+Two libraries are off by default. `TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
+attention on every supported GPU; on SM90 and SM100, add `+flash_attn4_generation` to run the
+remaining decode batches through FlashAttention-4 as well
+(`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`). See
 [Shared-Prefix Attention for n-Sample Requests](../../../docs/source/features/sampling-shared-prefix-attention.md).
 
 - `flash_attn4_generation` (`fmha/flash_attn4_generation.py`): FlashAttention-4
   decode and linear speculative verification, with the kernels in
   `fmha/flash_attn4_kernels.py`.
-- `sampling_shared_prefix` (`fmha/sampling_shared_prefix.py`,
-  `fmha/shared_prefix_fa4.py`): plans each step (`plan_step`) by grouping rows
-  that share leading KV pages, and attends each group's shared pages once.
+- `sampling_shared_prefix` (`fmha/sampling_shared_prefix.py`): plans each step (`plan_step`)
+  by grouping rows that share leading KV pages, and attends each group's shared pages once.
+  `_kernel_backend` picks the kernels from the GPU, head size and data type:
+  `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90 and SM100) where they run, otherwise
+  `fmha/shared_prefix_triton.py` (Triton paged attention for GPUs with bf16 tensor cores,
+  validated on SM120; split-KV for the shared prefix and none for a sample's own tokens). Only the Triton kernels
+  plan the one-model EAGLE-3 draft layer (`_plan_draft_buffers`, from the draft KV cache
+  manager's own block table).
 
 #### 3.2.3 MLA cached-context semantics
 
@@ -1091,14 +1139,15 @@ Each offloaded layer runs three steps in a generation step:
 1. **Write.** The new latent row goes to the request's reserved arena row, not
    to the paged cache. DSA passes an `MlaLatentWriteTarget`
    (`backends/trtllm.py`) to `mla_rope_generation`. Pool 0 starts at the
-   arena, each request owns a one-token page whose block offset is its row,
-   and `write_slots` is -1 for padding tokens. An NVFP4 latent's pointers also
+   arena. Each of a request's Q query tokens has a one-token page. Its block
+   offset names its reserved arena row and its write slot selects the page
+   within the request. Padding takes slot -1. An NVFP4 latent's pointers also
    name the scale arena. The DeepSeek-V4 compressor writes compressed rows
    through the state's write indices. Attention raises unless
    `sparse_offload_state.write_layer` is the current layer.
 2. **Fetch.** `fetch_sparse_indices` makes the selected history resident in
-   the arena and returns arena rows. These rows, merged with the row written
-   this step, replace the global KV-pool indices that the predictor would
+   the arena using one row of Q × K selections per request. Shared ordinals
+   resolve once. The fetched rows, merged with the in-flight write rows, replace the global KV-pool indices that the predictor would
    otherwise hand to attention.
 3. **Attend.** `sparse_runtime_params.aux_kv_cache_pool_ptr` names the arena
    base of the layer's data buffer, so the sparse MLA kernel reads arena rows

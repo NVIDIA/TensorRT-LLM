@@ -43,7 +43,7 @@ def _l2_normalize(x: torch.Tensor) -> torch.Tensor:
 class GdpReplayDecode(OpWrapper):
     """Fused conv + gate + replay recurrence + gated RMSNorm decode op."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="MTP speculative replay decode with active and inactive (-1) slots",
@@ -70,7 +70,7 @@ class GdpReplayDecode(OpWrapper):
         rand_seed: torch.Tensor | None,
         scale: float,
         flush_min: int,
-        workspace: torch.Tensor,
+        workspace: torch.Tensor | None,
         z: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
@@ -134,7 +134,7 @@ class GdpReplayDecode(OpWrapper):
         rand_seed: torch.Tensor | None,
         scale: float,
         flush_min: int,
-        workspace: torch.Tensor,
+        workspace: torch.Tensor | None,
         z: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
@@ -215,7 +215,7 @@ class GdpReplayDecode(OpWrapper):
         rand_seed: torch.Tensor | None,
         scale: float,
         flush_min: int,
-        workspace: torch.Tensor,
+        workspace: torch.Tensor | None,
         z: torch.Tensor,
         norm_weight: torch.Tensor,
         eps: float,
@@ -223,10 +223,23 @@ class GdpReplayDecode(OpWrapper):
         out: torch.Tensor,
         launch_dependents: bool = True,
     ) -> None:
-        del rand_seed, workspace
+        del rand_seed
         assert conv_in.is_cuda and out.is_cuda and out.ndim == 4
         batch, tokens, heads, dv = out.shape
         assert 1 <= tokens <= _MAX_REPLAY_TOKENS
+        if workspace is not None:
+            assert (
+                workspace.is_cuda
+                and workspace.device == conv_in.device
+                and workspace.dtype == torch.uint8
+                and workspace.ndim == 1
+                and workspace.is_contiguous()
+                and workspace.data_ptr() % 128 == 0
+                and (
+                    _GDP_OP is None
+                    or workspace.numel() >= int(_GDP_OP.workspace_bytes(tokens, batch, heads))
+                )
+            )
         assert conv_in.shape[0] == batch * tokens and ab.shape[0] == batch * tokens
         assert (
             ab.stride(0) == conv_in.stride(0)

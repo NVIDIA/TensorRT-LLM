@@ -101,14 +101,17 @@ _WEIGHT_LOAD_THREADS_ENV = "TLLM_WEIGHT_LOAD_THREADS"
 # TorchLlmArgs fields that only the model classes listing them in
 # `model_specific_llm_args` implement.
 _MODEL_SPECIFIC_LLM_ARGS = ("replicate_embedding",
-                            "mnnvl_allreduce_fp8_payload")
+                            "mnnvl_allreduce_fp8_payload", "engram_config")
 
 
 def _reject_unsupported_model_llm_args(llm_args: TorchLlmArgs,
                                        model_cls: type) -> None:
     supported = getattr(model_cls, "model_specific_llm_args", frozenset())
     for name in _MODEL_SPECIFIC_LLM_ARGS:
-        if getattr(llm_args, name) and name not in supported:
+        value = getattr(llm_args, name, None)
+        if name == "engram_config":
+            value = value.fabric_sharing if value is not None else None
+        if value and name not in supported:
             raise ValueError(f"{name} is not supported by {model_cls.__name__}")
 
 
@@ -431,10 +434,9 @@ def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
                                              kv_cache_config) -> None:
     """Validate encoder-decoder KV-cache requirements for the PyTorch runtime.
 
-    Both V1 (``KVCacheManager``, default and production target) and V2
-    (``KVCacheManagerV2``, additive secondary path) are supported for
-    encoder-decoder models.  Both paths require ``cross_kv_cache_fraction``
-    so the cross-attention pool can be sized.
+    The default V2 manager and the deprecated V1 manager both require
+    ``cross_kv_cache_fraction`` to size the cross-attention pool.
+    V2 disables block reuse for both pools.
     """
     if model_config.is_encoder_decoder:
         if kv_cache_config.cross_kv_cache_fraction is None:
@@ -980,7 +982,8 @@ def _reject_node_shared_engram_update(model: torch.nn.Module,
                 "refit in place because importers map the host-NUMA table "
                 "read-only and every process on the node shares it (reloading "
                 "would remap its UVA pointer under captured CUDA graphs). "
-                "Launch with TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
+                "Remove engram_config.fabric_sharing and launch with "
+                "TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
                 "private refittable tables (adds one pinned host copy per "
                 "process, ~98 GB per FP8 table).")
 
@@ -2298,6 +2301,7 @@ class ModelLoader:
         if self.spec_config is not None:
             object.__setattr__(self.spec_config, "_k31_trust_remote_code",
                                bool(self.llm_args.trust_remote_code))
+        config.extra_attrs["engram_config"] = self.llm_args.engram_config
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs[

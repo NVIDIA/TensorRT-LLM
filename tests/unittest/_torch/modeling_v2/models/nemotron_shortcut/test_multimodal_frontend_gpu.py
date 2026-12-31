@@ -16,6 +16,16 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.vision import (
     ShortcutVisionFrontend,
     _apply_rotary_pos_emb,
 )
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    VisionNormalization,
+    normalize_vision_pixels,
+)
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalItemPartition,
+    MultimodalParams,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
@@ -117,3 +127,57 @@ def test_cuda_thop_attention_matches_per_segment_reference_and_chunks(
     chunked = frontend.encode_tower_batched(patches, grid, seq_lens)
     torch.testing.assert_close(chunked, actual, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(chunked.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+def test_cuda_vision_gpu_normalize_matches_cpu() -> None:
+    device = torch.device("cuda")
+    frontend = ShortcutVisionFrontend(_gpu_media_config()).to(device)
+    frontend._vision_gpu_normalize = True
+    norm = VisionNormalization(
+        1.0 / 255.0,
+        (0.48145466, 0.4578275, 0.40821073),
+        (0.26862954, 0.26130258, 0.27577711),
+        torch.bfloat16,
+        torch.float32,
+    )
+    frontend._vision_normalization = norm
+    frontend.setup_attn_metadata(64)
+    assert frontend._vision_lut_warmed is True
+
+    for noncontiguous in (False, True):
+        base = torch.arange(16 * 12, dtype=torch.uint8, device=device).reshape(12, 16)
+        patches = base.t() if noncontiguous else base.reshape(16, 12)
+        assert patches.shape == (16, 12)
+        assert patches.is_contiguous() != noncontiguous
+        metadata = MultimodalItemMetadata(
+            [("image", 0)],
+            encoder_token_lengths=[16],
+            output_embedding_lengths=[4],
+            input_partitions={
+                "image": {
+                    "patches": MultimodalItemPartition.packed([16]),
+                    "image_sizes": MultimodalItemPartition(),
+                    "vision_normalization": MultimodalItemPartition.shared(),
+                }
+            },
+        )
+        param = MultimodalParams(
+            multimodal_data={
+                "image": {
+                    "patches": patches,
+                    "image_sizes": [(8, 8)],
+                    "vision_normalization": norm,
+                },
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata,
+            }
+        )
+
+        packed = frontend.build_batched_input([param])
+
+        assert packed["patches"].is_cuda
+        assert packed["patches"].dtype == torch.bfloat16
+        cpu_patches = patches.cpu()
+        expected = normalize_vision_pixels(cpu_patches.reshape(-1, 3, 4), norm).reshape(
+            cpu_patches.shape
+        )
+        torch.testing.assert_close(packed["patches"].cpu(), expected, rtol=0, atol=0)

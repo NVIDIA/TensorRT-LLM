@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import gc
-import importlib
 import threading
 import time
 from collections.abc import Sequence
@@ -16,32 +15,6 @@ import numpy as np
 import pytest
 
 pytestmark = pytest.mark.cpu_only
-
-
-@pytest.fixture(scope="module")
-def ring_mod() -> ModuleType:
-    absent = (
-        "tensorrt_llm",
-        "tensorrt_llm.bindings",
-        "tensorrt_llm.bindings.internal",
-        "tensorrt_llm.bindings.internal._direct_ring",
-        "direct_ring_standalone",
-    )
-    for mod in ("tensorrt_llm.bindings.internal._direct_ring", "direct_ring_standalone"):
-        try:
-            return importlib.import_module(mod)
-        except ModuleNotFoundError as exc:
-            if exc.name not in absent:
-                raise
-    try:
-        import tensorrt_llm.bindings  # noqa: F401
-    except ModuleNotFoundError as exc:
-        if exc.name not in absent:
-            raise
-        pytest.skip("neither tensorrt_llm.bindings nor direct_ring_standalone imports")
-        raise AssertionError("unreachable")
-    pytest.fail("tensorrt_llm.bindings imports but has no internal._direct_ring")
-    raise AssertionError("unreachable")
 
 
 def test_layout_constants_and_invalid_parameters(ring_mod: ModuleType) -> None:
@@ -517,3 +490,57 @@ def test_push_step_rows_retains_python_references(ring_mod: ModuleType) -> None:
             assert row.tokens == list(range(i, i + 12))
             assert row.row_extra == f"r{round_idx:02d}-i{i:03d}".encode() * 4
             assert ob_mt.ack_bytes(row.accounted_bytes)
+
+
+def test_empty_extra_clears_flag_and_row_sidecar_roundtrip(ring_mod: ModuleType) -> None:
+    """Verify empty row_extra clears HAS_EXTRA and RowSidecar scalars survive the ring round trip."""
+    m, st = ring_mod, ring_mod.PushStatus
+    assert (m.FRAME_ROW_SIZE, m.FRAME_ROW_ALIGN) == (64, 64)
+
+    ob = m.SessionOutbox(16, 1 << 16, 1 << 18)
+    # Passing ROW_FLAG_HAS_EXTRA with empty row_extra must clear the bit.
+    row_empty_extra = m.StepRow(
+        handle=11,
+        tokens=[101, 102],
+        finish_reason=0,
+        seq=0,
+        row_flags=m.ROW_FLAG_FIRST_ROW | m.ROW_FLAG_HAS_EXTRA,
+        row_extra=b"",
+    )
+    # Sidecar populates cum_logprob, logprobs, decoding_iter, and cached_tokens without growing FrameRow.
+    row_sidecar = m.StepRow(
+        handle=12,
+        tokens=[201, 202],
+        finish_reason=1,
+        seq=0,
+        row_flags=m.ROW_FLAG_SEQ_FINAL | m.ROW_FLAG_REQUEST_DONE,
+        cum_logprob=-1.25,
+        decoding_iter=7,
+        cached_tokens=64,
+        avg_decoded_tokens_per_iter=1.5,
+        lp_sampled=[-0.5, -0.75],
+        lp_rank=[1, 2],
+        lp_topk_offsets=[0, 1, 2],
+        lp_topk_ids=[201, 202],
+        lp_topk_logprobs=[-0.5, -0.75],
+    )
+    assert ob.push_step_rows([row_empty_extra, row_sidecar], step_seq=9) == (2, st.OK)
+    drained = ob.drain_egress(8)
+    assert len(drained) == 2
+
+    d0, d1 = drained
+    assert (d0.row_flags & m.ROW_FLAG_HAS_EXTRA) == 0
+    assert (d0.row_flags & m.ROW_FLAG_FIRST_ROW) != 0
+    assert d0.accounted_bytes == m.FRAME_ROW_SIZE
+    assert d0.cum_logprob is None
+    assert d0.decoding_iter == 0
+    assert d0.cached_tokens == 0
+
+    assert (d1.row_flags & m.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+    assert (d1.row_flags & m.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert d1.cum_logprob == pytest.approx(-1.25)
+    assert d1.decoding_iter == 7
+    assert d1.cached_tokens == 64
+    assert d1.accounted_bytes > m.FRAME_ROW_SIZE
+    assert ob.ack_bytes(d0.accounted_bytes + d1.accounted_bytes)
+    assert ob.stats().pending_bytes == 0

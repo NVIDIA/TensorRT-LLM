@@ -33,11 +33,11 @@ import pytest
 import torch
 from _torch.attention.multi_gpu.helix_test_utils import parse_comms_medium, run_single_rank
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from utils.util import skip_pre_blackwell
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.attention import _helix_post_process
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import CpType, Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -225,7 +225,7 @@ def _launch(
         withhold_mask,
         is_lse,
     )
-    with MPIPoolExecutor(max_workers=WORLD_SIZE) as executor:
+    with create_mpi_pool_executor(max_workers=WORLD_SIZE) as executor:
         return list(executor.map(run_single_rank, *zip(*[args] * WORLD_SIZE)))
 
 

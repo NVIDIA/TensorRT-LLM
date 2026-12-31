@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the\nper-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are smoothed, Hadamard-rotated, and carry compensation channels for the\nfirst-order quantization error of the scores. The two compensation terms use one shared basis\nor two separate bases estimated from sampled Q/K rows. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
       "not": {
         "properties": {
           "qk_dtype": {
@@ -460,20 +460,12 @@
         },
         "k_sample_rate": {
           "default": 0.015625,
-          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget applies to visual rows.",
           "exclusiveMinimum": 0.0,
           "maximum": 1.0,
           "status": "prototype",
           "title": "K Sample Rate",
           "type": "number"
-        },
-        "min_sample_rows": {
-          "default": 1024,
-          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix.",
-          "minimum": 1,
-          "status": "prototype",
-          "title": "Min Sample Rows",
-          "type": "integer"
         },
         "q_channels": {
           "anyOf": [
@@ -493,7 +485,7 @@
         },
         "q_sample_rate": {
           "default": 0.015625,
-          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget, with a fixed minimum of 1,024 rows. In tagged sequences the budget applies to visual rows.",
           "exclusiveMinimum": 0.0,
           "maximum": 1.0,
           "status": "prototype",
@@ -510,13 +502,6 @@
           "status": "prototype",
           "title": "Qk Dtype",
           "type": "string"
-        },
-        "qk_smoothing": {
-          "default": false,
-          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization.",
-          "status": "prototype",
-          "title": "Qk Smoothing",
-          "type": "boolean"
         },
         "v_dtype": {
           "default": "fp8",
@@ -1355,7 +1340,7 @@
     },
     "SolAttentionConfig": {
       "additionalProperties": false,
-      "description": "SOL sparse attention configuration for visual generation.\n\nSOL (Sol-Attn, arXiv:2607.24027) routes attention blocks dynamically and\ncorrects the approximation of the blocks it skips. Two backends serve it:\n\n- ``TRTLLM`` runs SOL in two stages. A TRT-LLM-owned predictor derives an\n  exact block bitmask and K/V proxy summaries from Q/K/V, then the generic\n  PrimTS block-sparse FMHA executes that route. Unsupported runtime tensor\n  envelopes raise instead of silently falling back to dense attention.\n- ``CUTEDSL`` runs the fused kernel vendored from the reference\n  implementation, which folds routing, sparse computation and correction\n  into one online-softmax pass on datacenter Blackwell (sm100/sm103) with\n  head_dim=128, bf16 and MHA. Inputs the kernel cannot serve fall back to\n  dense attention and are counted; GQA/MQA raises at construction.\n\nContext parallelism (cp_size > 1) is rejected for both backends in\nvisual_gen/attention/attention.py.",
+      "description": "SOL sparse attention configuration for visual generation.\n\nSOL (Sol-Attn, arXiv:2607.24027) routes attention blocks dynamically and\ncorrects the approximation of the blocks it skips. Two backends serve it:\n\n- ``TRTLLM`` runs SOL in two stages. A TRT-LLM-owned predictor derives an\n  exact block bitmask and K/V proxy summaries from Q/K/V, then the generic\n  PrimTS block-sparse FMHA executes that route. Unsupported runtime tensor\n  envelopes raise instead of silently falling back to dense attention.\n- ``CUTEDSL`` runs the fused kernel vendored from the reference\n  implementation, which folds routing, sparse computation and correction\n  into one online-softmax pass on Blackwell (sm100/sm103/sm120) with\n  head_dim=128, bf16 and MHA. Inputs the kernel cannot serve fall back to\n  dense attention and are counted; GQA/MQA raises at construction.\n\nContext parallelism (cp_size > 1) is rejected for both backends in\nvisual_gen/attention/attention.py.",
       "properties": {
         "algorithm": {
           "const": "sol_attn",
@@ -1625,7 +1610,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc10/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -1951,6 +1936,6 @@
       "status": "prototype"
     }
   },
-  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve --visual_gen_args",
+  "title": "TensorRT-LLM 1.4.0rc10 trtllm-serve --visual_gen_args",
   "type": "object"
 }

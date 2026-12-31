@@ -42,5 +42,10 @@ def _(
     sh_gl=None,
     sh_dn=None,
     top_k=10,
+    lamport_counters=None,
+    lamport_p0=0,
+    lamport_p1=0,
+    lamport_p2=0,
+    lamport_p3=0,
 ):
     return logits.new_empty((logits.shape[0], xq.shape[1]))

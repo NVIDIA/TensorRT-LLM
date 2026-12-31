@@ -31,13 +31,13 @@ if [ "${#NODES[@]}" -lt 2 ]; then
     echo "ERROR: need 2 nodes, got ${#NODES[@]}" >&2
     exit 1
 fi
-CTX_NODE="${NODES[0]}"
-GEN_NODE="${NODES[1]}"
+CTX_HOST="${NODES[0]}"
+GEN_HOST="${NODES[1]}"
 ZMQ_PORT=$((20000 + (SLURM_JOB_ID % 20000)))
 CONTAINER_NAME="ctt_${SLURM_JOB_ID}"
 DRIVER="python3 ${HERE}/run_cache_transceiver_test.py"
 
-echo "ctx_node=${CTX_NODE} gen_node=${GEN_NODE} zmq_port=${ZMQ_PORT}"
+echo "ctx_node=${CTX_HOST} gen_node=${GEN_HOST} zmq_port=${ZMQ_PORT}"
 
 # ---------------------------------------------------------------------------
 # One-time TensorRT-LLM install (mirrors benchmark/disaggr_torch.slurm).
@@ -72,6 +72,36 @@ if ! srun --container-image="${IMAGE}" --container-name="${CONTAINER_NAME}" \
 fi
 echo "Install OK."
 
+# Resolve the context node's local unicast IPv4 inside the container (falling
+# back to CTX_HOST if none passes verification) over srun stdout so gen avoids
+# stale compute-node /etc/hosts entries without writing an address file under
+# ${WORK}/logs. Clear inherited Slurm output/label env vars for this step and
+# forward untagged stdout lines to stderr (the batch log) on success or failure.
+# Keep CTX_HOST/GEN_HOST as scheduler node names for --nodelist placement, and
+# export CTX_NODE before srun so Slurm's --export=ALL inherits the destination.
+CTX_ADDR_RC=0
+CTX_ADDR_OUT="$(env -u SLURM_LABELIO -u SRUN_OUTPUT -u SRUN_ERROR \
+    srun --container-image="${IMAGE}" --container-name="${CONTAINER_NAME}" \
+        --container-mounts="${MOUNTS}" --mpi=pmix --nodelist="${CTX_HOST}" -N1 --ntasks=1 \
+        python3 "${HERE}/report.py" "${CONFIG}" --resolve-ctx-addr "${CTX_HOST}")" || CTX_ADDR_RC=$?
+if [ -n "${CTX_ADDR_OUT}" ]; then
+    printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 != "CTT_CTX_ADDR" && $1 != "CTT_CTX_CANDIDATES"' >&2
+fi
+if [ "${CTX_ADDR_RC}" -ne 0 ]; then
+    echo "ERROR: failed to resolve ctx address on ${CTX_HOST}" >&2
+    exit 1
+fi
+CTX_ADDR="$(printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 == "CTT_CTX_ADDR" {val = substr($0, index($0, "=") + 1)} END {print val}' | tr -d '[:space:]')"
+CTX_CANDIDATES="$(printf '%s\n' "${CTX_ADDR_OUT}" | awk -F= '$1 == "CTT_CTX_CANDIDATES" {val = substr($0, index($0, "=") + 1)} END {print val}' | tr -d '[:space:]')"
+if [ -z "${CTX_ADDR}" ]; then
+    echo "ERROR: resolved ctx address is empty" >&2
+    exit 1
+fi
+export CTX_NODE="${CTX_ADDR}"
+export CTT_CTX_HOST="${CTX_HOST}"
+export CTT_CTX_CANDIDATES="${CTX_CANDIDATES}"
+echo "ctx_addr=${CTX_ADDR}"
+
 # ---------------------------------------------------------------------------
 # Sweep loop.
 # ---------------------------------------------------------------------------
@@ -105,7 +135,7 @@ for SWEEP_IDX in $(seq 0 $((NUM_SWEEPS - 1))); do
 export UCX_PROTO_INFO=${PROTO_INFO_VALUE}"
     fi
 
-    EXPORTS="ALL,CTX_NODE=${CTX_NODE},ZMQ_PORT=${ZMQ_PORT},CTT_CONFIG=${CONFIG},CTT_SWEEP=${SWEEP_IDX}"
+    EXPORTS="ALL,CTX_NODE=${CTX_ADDR},ZMQ_PORT=${ZMQ_PORT},CTT_CONFIG=${CONFIG},CTT_SWEEP=${SWEEP_IDX}"
 
     # `timeout -k 60 --signal=TERM`: send SIGTERM at PER_SWEEP_TIMEOUT, then
     # SIGKILL 60s later. Without --kill-after, a srun/native process that
@@ -114,14 +144,14 @@ export UCX_PROTO_INFO=${PROTO_INFO_VALUE}"
     # One combined log per rank: omit --error so srun merges stderr into
     # --output (stdout + stderr, incl. UCX_PROTO_INFO, in a single .log file).
     timeout -k 60 --signal=TERM "${PER_SWEEP_TIMEOUT}" srun ${COMMON} --export="${EXPORTS}" \
-        --nodelist="${CTX_NODE}" -N1 --ntasks-per-node="${N}" \
+        --nodelist="${CTX_HOST}" -N1 --ntasks-per-node="${N}" \
         --output="${WORK}/logs/sweep${SWEEP_IDX}_ctx_rank%t.log" \
         bash -c "${PRELUDE}
 ${DRIVER} --role ctx" &
     CTX_PID=$!
 
     timeout -k 60 --signal=TERM "${PER_SWEEP_TIMEOUT}" srun ${COMMON} --export="${EXPORTS}" \
-        --nodelist="${GEN_NODE}" -N1 --ntasks-per-node="${N}" \
+        --nodelist="${GEN_HOST}" -N1 --ntasks-per-node="${N}" \
         --output="${WORK}/logs/sweep${SWEEP_IDX}_gen_rank%t.log" \
         bash -c "${PRELUDE}
 ${DRIVER} --role gen" &

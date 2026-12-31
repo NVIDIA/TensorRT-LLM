@@ -105,3 +105,15 @@ class StartProfileRequest(OpenAIBaseModel):
         return [
             name.upper() if isinstance(name, str) else name for name in value
         ]
+
+
+class ContextCancellationReservationRequest(OpenAIBaseModel):
+    disagg_request_id: int = Field(gt=0, strict=True)
+    authorization_id: str = Field(min_length=32,
+                                  max_length=32,
+                                  pattern=r"^[0-9a-f]{32}$")
+    authorization_expires_at_ms: int = Field(ge=0, strict=True)
+
+
+class ContextCancellationRequest(OpenAIBaseModel):
+    token: str = Field(min_length=1, max_length=512, repr=False)

@@ -97,7 +97,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 ‡ FastH3 runs text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
 
-SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
+SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` backend (SM100/SM103) and the `CUTEDSL` backend (SM100/SM103/SM120), for bfloat16 self-attention with `head_dim=128`; it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
 ## Quick Start
 
@@ -178,8 +178,8 @@ Conditioning references are supplied through the typed fields `image_reference`,
 
 | `format` | Content | Notes |
 |---|---|---|
-| `path` | A local file readable by the coordinator process | Bare path or `file://` URI. Over HTTP, only a regular file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`, of at most 200 MiB, and at most 512 MiB across the `path` references of one request; send a larger file as a multipart upload. |
-| `url` | An `http(s)` URL | Fetched on the coordinator through the SSRF-guarded loader. |
+| `path` | A local file readable by the coordinator process | Bare path or `file://` URI. Over HTTP, only a regular file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`. Video routes allow up to 200 MiB per file and 512 MiB across the `path` references of one request; send a larger file as a multipart upload. `/v1/images/edits` caps every input form (multipart upload, `path`, and `base64`) at 16 images, 50 MiB per image, and 256 MiB total. |
+| `url` | An `http(s)` URL | Fetched on the coordinator through the SSRF-guarded loader. Accepted on video routes; `/v1/images/edits` rejects `format="url"` with HTTP 400. |
 | `base64` | Base64 text | A `data:` URI is also accepted. |
 | `bytes` | Raw `bytes` | Python API only. |
 
@@ -430,6 +430,9 @@ Projections that are not eligible run the regular GEMM and then an all-reduce. T
 - At load, no binding is free, the memory is not sufficient or NVLS is not supported.
 - The output of a call is larger than the output buffer.
 - An `FP8_PER_CHANNEL_PER_TOKEN` call has fewer than 128 rows (tokens).
+- An `FP8_BLOCK_SCALES` call matches an H100 eager fallback shape: 4096 rows, output width 3072, and
+  `(TP size, global input width)` of `(2, 3072)`, `(2, 12288)`, or `(4, 12288)` (see
+  `Linear._fused_gemm_allreduce_applies`).
 
 ### Quantized Attention
 
@@ -536,7 +539,7 @@ MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It require
 Attention dominates a denoising step at high resolution or long video length. VisualGen ships three sparse attention algorithms, all configured through `attention_config.sparse_attention_config` and all served by the `TRTLLM` and `CUTEDSL` attention backends:
 
 - **Skip Softmax Attention** (`algorithm: skip_softmax`) skips negligible softmax blocks inside the FlashAttention-style kernel. It is plug-and-play for existing checkpoints; a ModelOpt-calibrated checkpoint can additionally map a `target_sparsity` to the kernel threshold.
-- **SOL Attention** (`algorithm: sol_attn`) routes attention blocks at runtime: blocks whose scores stand out are computed exactly and the rest are folded in from compact K/V proxies. It needs no dedicated checkpoint and applies to bfloat16 self-attention with `head_dim=128` on SM100/SM103 GPUs.
+- **SOL Attention** (`algorithm: sol_attn`) routes attention blocks at runtime: blocks whose scores stand out are computed exactly and the rest are folded in from compact K/V proxies. It needs no dedicated checkpoint and applies to bfloat16 self-attention with `head_dim=128`: the `TRTLLM` backend runs it on SM100/SM103 GPUs, the `CUTEDSL` backend on SM100/SM103/SM120. On SM120 the dense steps run torch SDPA, so `backend: VANILLA` is the dense baseline there.
 - **Video Sparse Attention (VSA)** (`algorithm: vsa`) combines a coarse mean-pooled branch with a top-K block-sparse fine branch and requires a VSA-fine-tuned checkpoint such as [`FastVideo/Wan2.1-VSA-T2V-14B-720P-Diffusers`](https://huggingface.co/FastVideo/Wan2.1-VSA-T2V-14B-720P-Diffusers).
 
 Skip Softmax and SOL share the `disabled_until_timestep` schedule that keeps the high-noise prefix dense, and every algorithm participates in the CUDA Graph key so dense and sparse phases never share a graph. Configuration, requirements and Python/YAML examples for each algorithm are in [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md).
@@ -559,7 +562,7 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
       With the MiniMax-H3 BF16 configuration, the cross-host receive buffers reserve about 3.12 GiB per rank at Ulysses size 2, 1.56 GiB at size 4, and 0.78 GiB at size 8.
 
 - **Parallel VAE** (`parallel_vae_size: N`): Parallelizes the final VAE decode (constraint: `parallel_vae_size ≤ world_size`). WAN/Cosmos3 shard along a spatial axis; LTX-2, LTX-2.3, and MiniMax-H3 distribute independent tiles.
-- **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL` without DeCo-Attention, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
+- **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL`, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
     - **Attention2D** (`attn2d_size: [N, M]`): Shards the sequence axis across an `N × M` device mesh (CP degree = `N · M`; total SP degree = `N · M · ulysses_size`).
     - **Ring Attention** (`ring_size: N`): Shards the sequence axis across a 1D ring of `N` ranks, streaming K/V blocks (CP degree = `N`; total SP degree = `N · ulysses_size`; mutually exclusive with Attention2D).
 - **Tensor Parallelism** (`tp_size: N`): Splits attention heads and transformer MLPs across GPUs for faster compute and reduced memory usage.

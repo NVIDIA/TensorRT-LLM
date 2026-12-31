@@ -454,6 +454,11 @@ ModelingV2ErgoMxfp4Sm103Default::dspark8:
   ref_al: 6.4137
   min_al: 6.0930
 
+# TEP16 uses the same TEP4 reference and minimum. Keep separate entries for baseline updates.
+ModelingV2ErgoMxfp4Sm103Tep16::dspark8:
+  ref_al: 6.4137
+  min_al: 6.0930
+
 # Read by TestMuseSparkOpen::test_nvfp4_4gpus_dflash2: GSM8K on 4x GB300 (TP4/EP4) with the
 # DFlash2 drafter of examples/musespark_open/spec_dflash.yaml (K=7), 5.0516 in each of two runs.
 # min_al is 95% of ref_al.
@@ -479,3 +484,12 @@ ModelingV2Qwen3527BFp8Sm120Tp4::mtp3:
 ModelingV2Qwen3527BFp8Sm120Tp4::dflash7:
   ref_al: 5.408
   min_al: 5.1376
+
+# Beam NVFP4 TP4, DFlash2 on four GB300s at reasoning_effort=128.
+# Keep the original all-FP8 KV baseline for the FP8 target and BF16 draft recipe.
+# The pinned GSM8K first 100 scored 98/100. Across those 100 completed requests,
+# 21,896 accepted draft tokens / 5,474 verification steps + 1 target token = 5.0.
+# The minimum is 95% of that measured reference.
+BeamNVFP4TP4::dflash2_fp8kv_gsm8k_first100:
+  ref_al: 5.0
+  min_al: 4.75

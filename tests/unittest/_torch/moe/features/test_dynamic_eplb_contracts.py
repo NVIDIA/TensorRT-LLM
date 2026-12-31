@@ -794,6 +794,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         shared_expert_module,
         SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
     )
+    process_hooks = [lambda: events.append(("k3_rope", True))]
     live_executors = [False]
     csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
     monkeypatch.setitem(
@@ -814,6 +815,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             "__package__": "tensorrt_llm._torch.pyexecutor",
             "sys": sys,
             "has_live_py_executors": lambda: live_executors[0],
+            "_PROCESS_CACHE_RELEASE_HOOKS": process_hooks,
         },
     )
 
@@ -848,14 +850,22 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("cache", 3, 99),
         ("o_a", 3, None),
         ("shared_act",),
+        ("k3_rope", True),
     ]
     assert executor._terminal_model_engines == ()
 
-    # When another open executor exists in the process, shared activation buffers stay live.
+    # When another open executor exists in the process, shared activation buffers and K3 RoPE tables stay live.
     events.clear()
     live_executors[0] = True
     executor.release_rank_local_caches()
     assert events == [("cache", 3, 99), ("o_a", 3, None)]
+
+    # Empty process-cache release hooks are ignored cleanly when no executors remain live.
+    events.clear()
+    live_executors[0] = False
+    process_hooks.clear()
+    executor.release_rank_local_caches()
+    assert events == [("cache", 3, 99), ("o_a", 3, None), ("shared_act",)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):
@@ -964,6 +974,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable(monkeypatch: pytest.Monke
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
+            "ResourceManagerType": SimpleNamespace(KV_CACHE_COMPRESSION_MANAGER="kv_compression"),
             "_LIVE_EXECUTORS": weakref.WeakSet(),
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "monitor_providers": SimpleNamespace(
@@ -2560,9 +2571,9 @@ def test_post_moe_hook_releases_a_replica_plan_every_chunk():
 
 
 def test_iteration_context_aborts_the_iteration_of_a_failed_forward():
-    source = _TORCH_ROOT / "moe/fused_moe/moe_load_balancer.py"
-    context_cls = _extract_class(source, "MoeLoadBalancerIterContext", None, {})
-    base_cls = _extract_class(source, "BaseMoeLoadBalancer", {"abort_iter"}, {})
+    eplb = _TORCH_ROOT / "moe/core/eplb"
+    context_cls = _extract_class(eplb / "context.py", "MoeLoadBalancerIterContext", None, {})
+    base_cls = _extract_class(eplb / "base.py", "BaseMoeLoadBalancer", {"abort_iter"}, {})
     events = []
 
     class Manager:
@@ -3173,7 +3184,7 @@ def test_ray_worker_partial_init_without_llm_args_still_checks_background():
 
 def test_standard_load_balancer_unsafe_preflight_skips_destructive_cleanup():
     manager_cls = _extract_class(
-        _TORCH_ROOT / "moe/fused_moe/moe_load_balancer.py",
+        _TORCH_ROOT / "moe/core/eplb/standard/manager.py",
         "MoeLoadBalancer",
         {"shutdown"},
         {},
@@ -3201,7 +3212,7 @@ def test_standard_load_balancer_unsafe_preflight_skips_destructive_cleanup():
 
 def test_standard_load_balancer_finalizer_releases_it_as_on_main():
     manager_cls = _extract_class(
-        _TORCH_ROOT / "moe/fused_moe/moe_load_balancer.py",
+        _TORCH_ROOT / "moe/core/eplb/standard/manager.py",
         "MoeLoadBalancer",
         {"__del__"},
         {},

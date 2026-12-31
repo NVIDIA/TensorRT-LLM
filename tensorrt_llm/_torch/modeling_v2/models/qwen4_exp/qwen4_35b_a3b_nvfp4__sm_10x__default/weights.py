@@ -446,6 +446,61 @@ def mtp_expert_window(w, d: SimpleNamespace) -> Bf16ExpertWindow:
     return Bf16ExpertWindow(w[f"{p}fc1_w"], w[f"{p}fc2_w"], start, count)
 
 
+#: An NVFP4 tensor's global scale is `NVFP4_AMAX_TO_GLOBAL / amax`: e2m1's largest value (6) times
+#: e4m3's (448), so the block scales stay inside e4m3's range.
+NVFP4_AMAX_TO_GLOBAL = 448.0 * 6.0
+
+
+def mtp_experts_to_nvfp4(fc1_w, fc2_w, d: SimpleNamespace, chunk: int = 32) -> tuple:
+    """Quantize the MTP module's bf16 experts (this rank's window, `bf16_moe_runner` layout) to
+    NVFP4 in the trunk's trtllm-gen layout (`_expert_fc1_w/_s`, `_expert_fc2_w/_s`).
+
+    Per expert and projection (FC1's up and gate share one, as the fused FC1's alpha requires):
+    the global scale `NVFP4_AMAX_TO_GLOBAL / amax`, then `fp4_quantize` (16-element blocks, e4m3
+    block scales, linear order) and the trunk's pack. Returns `(fc1_w [E, 2I, H/2], fc1_s
+    [E, 2I, H/16], fc2_w [E, H, I/2], fc2_s [E, H, I/16])` uint8 and the fp32 `[E]` weight global
+    scales `(g1, g2)`: a weight's value is its NVFP4 reconstruction over its global scale."""
+    experts = fc1_w.shape[0]
+    two_i, hidden = 2 * d.moe_inter, d.hidden
+    inter = d.moe_inter
+    dev = fc1_w.device
+    u8 = torch.uint8
+    out = (
+        torch.empty(experts, two_i, hidden // 2, dtype=u8, device=dev),
+        torch.empty(experts, two_i, hidden // SF_VEC, dtype=u8, device=dev),
+        torch.empty(experts, hidden, inter // 2, dtype=u8, device=dev),
+        torch.empty(experts, hidden, inter // SF_VEC, dtype=u8, device=dev),
+    )
+    g1 = torch.empty(experts, dtype=torch.float32, device=dev)
+    g2 = torch.empty(experts, dtype=torch.float32, device=dev)
+    for e0 in range(0, experts, chunk):
+        e1 = min(e0 + chunk, experts)
+        # `[E, 2I, H]` gate rows first, and `[E, H, I]`: the checkpoint's orientation.
+        gate_up = _bf16_moe.gate_up_from_gemm1_weights(fc1_w[e0:e1])
+        down = _bf16_moe.down_from_gemm2_weights(fc2_w[e0:e1])
+        g1[e0:e1] = NVFP4_AMAX_TO_GLOBAL / gate_up.float().abs().amax(dim=(1, 2)).clamp_min(1e-30)
+        g2[e0:e1] = NVFP4_AMAX_TO_GLOBAL / down.float().abs().amax(dim=(1, 2)).clamp_min(1e-30)
+        for j, e in enumerate(range(e0, e1)):
+            gate, up = gate_up[j, :inter], gate_up[j, inter:]
+            qg, sg = torch.ops.trtllm.fp4_quantize(
+                gate.contiguous(), g1[e : e + 1], SF_VEC, False, False
+            )
+            qu, su = torch.ops.trtllm.fp4_quantize(
+                up.contiguous(), g1[e : e + 1], SF_VEC, False, False
+            )
+            sg = sg.view(inter, hidden // SF_VEC)
+            su = su.view(inter, hidden // SF_VEC)
+            out[0][e] = _expert_fc1_w((qu, qg), d)
+            out[1][e] = _expert_fc1_s((su, sg), d)
+            q, sc = torch.ops.trtllm.fp4_quantize(
+                down[j].contiguous(), g2[e : e + 1], SF_VEC, False, False
+            )
+            out[2][e] = _expert_fc2_w(q, d)
+            out[3][e] = _expert_fc2_s(sc.view(hidden, inter // SF_VEC), d)
+        del gate_up, down
+    return (*out, g1, g2)
+
+
 def attention_tp_size(mapping) -> int:
     """Ranks attention and K/V pool heads split over: the TP group, or 1 under attention DP."""
     return 1 if mapping.enable_attention_dp else mapping.tp_size

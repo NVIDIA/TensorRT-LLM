@@ -23,7 +23,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from _torch.moe.megamoe_ugpu_test_utils import (
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_ugpu_helpers import (
     MockVmm,
     _backend,
     _localized,
@@ -38,6 +38,23 @@ from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as back
 __all__ = ["env"]
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize("layout", ["none", "expert_half", "n_split"])
+def test_combine_format(env, monkeypatch, layout):
+    monkeypatch.setenv("MEGAMOE_UGPU_LAYOUT", layout)
+    assert _backend().combine_format == "bf16"
+    target = _backend(use_low_precision_moe_combine=True)
+    assert target.combine_format == ("16e2m1xbf16" if layout == "none" else "bf16")
+    if layout != "none":
+        target.ep_size = 2
+        target._configure_ugpu_localization(layout)
+    for fmt in ("bf16", "16e2m1xbf16", "32e4m3xe8m0"):
+        monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", fmt)
+        assert _backend().combine_format == fmt
+        assert _backend(use_low_precision_moe_combine=True).combine_format == fmt
+        draft = _backend(is_speculative_draft=True, use_low_precision_moe_combine=True)
+        assert draft.combine_format == "bf16"
 
 
 def test_default_off_and_invalid_layout_rejected(env, monkeypatch) -> None:

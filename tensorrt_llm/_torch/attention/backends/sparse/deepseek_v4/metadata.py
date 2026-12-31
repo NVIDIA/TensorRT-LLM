@@ -10,13 +10,14 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import prefer_pinned
 
 from ..dsa.metadata import DSAtrtllmAttentionMetadata
 from ..offload import (
+    SparseOffloadCacheMixin,
     SparseOffloadState,
-    allocate_sparse_offload_state,
     get_sparse_offload_metadata_layers,
 )
 from .indexer import DeepseekV4Indexer
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
 
 
 class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
+    kv_cache_manager: DeepseekV4CacheManager | None
+    _footer_scale_pools: dict[tuple[int, DeepseekV4AttentionType, int, int], torch.Tensor]
     # The set of compress ratios for the layers
     compress_ratio_set: Set[int]
     # The set of (compress ratio, attention type) for the layers
@@ -383,14 +386,21 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         if not self.sparse_metadata_params.enable_kv_cache_offload:
             return
         manager = self.kv_cache_manager
-        # Descriptors include every sparse role in native fetch order.
+        assert isinstance(manager, SparseOffloadCacheMixin)
+        if self.enable_ragged_verification:
+            raise NotImplementedError(
+                "DeepSeek-V4 KV cache offload does not support ragged speculative verification"
+            )
+        # Descriptors include every sparse role in native fetch order. The attention
+        # merge and the compressor address every query token of a request, so one-model
+        # MTP can verify over offloaded history; its draft layers keep no offloaded KV.
         layers = get_sparse_offload_metadata_layers(self)
         if not layers:
             # This PP stage has no ratio-4 main KV to stage.
             return
         # Native fetch always processes every Batch row, including for smaller
         # graph profiles. Its selection width is fixed by BufferConfig.
-        self.sparse_offload_state = allocate_sparse_offload_state(
+        self.sparse_offload_state = manager.allocate_sparse_offload_state(
             lambda name, shape, dtype: self.get_empty(
                 self.cuda_graph_buffers,
                 shape,
@@ -399,10 +409,7 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
                 capture_graph=self.is_cuda_graph,
             ),
             layers,
-            max_batch_size=manager.max_batch_size,
-            topk=self.sparse_mla_topk,
-            # The hook the device reservation counts the scratch by.
-            nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
+            self.sparse_mla_topk,
         )
 
     def mla_prepare_fused_q_gen_cu_seqlens(self) -> Optional[torch.Tensor]:
@@ -457,14 +464,12 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
             num_contexts=self.num_contexts,
             num_seqs=self.num_seqs,
         )
-        self.indexer_k_cache_block_offsets[: self.num_seqs].copy_(
+        self._copy_clamped_rows(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            self.indexer_k_cache_block_offsets,
             self.host_indexer_k_cache_block_offsets[: self.num_seqs],
-            non_blocking=True,
+            self.num_seqs,
         )
-        # Columns beyond each sequence's allocated indexer blocks contain BAD_PAGE_INDEX (-1).
-        # CUDA-graph padded token slots may still compute scatter addresses from those columns
-        # before being ignored, so map them to block 0, matching the base DSA metadata path.
-        self.indexer_k_cache_block_offsets.clamp_(min=0)
 
     def prepare_for_block_tables(self):
         """Prepare block tables for sliding-window and compressed attention."""
@@ -728,10 +733,10 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
     def validate_sparse_offload_batch(self) -> None:
         """Reject batches offload cannot run, on the host before any model writes.
 
-        An offloading worker only decodes, one query token per request, as DSA's
-        does, so the check is DSA's. It runs during prepare(), outside capture and
-        replay; fixed configuration is validated when the offload metadata is
-        initialized.
+        An offloading worker only decodes, each request feeding one query token or,
+        with MTP, its sampled token and drafts, as DSA's does, so the check is DSA's.
+        It runs during prepare(), outside capture and replay; fixed configuration is
+        validated when the offload metadata is initialized.
         """
         if self.sparse_offload_state is not None:
             self._validate_dsa_sparse_offload_batch()
@@ -753,12 +758,13 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # its block offsets, and populate the dedicated DSv4 draft sparse table.
         draft_mgr = self.draft_kv_cache_manager
         if draft_mgr is not None and hasattr(draft_mgr, "compute_sliding_block_tables"):
-            draft_mgr.compute_sliding_block_tables(
+            sliding_manager: DeepseekV4CacheManager = draft_mgr
+            sliding_manager.compute_sliding_block_tables(
                 self.request_ids,
                 self.num_contexts,
             )
             if self.draft_sliding_block_tables is not None:
-                draft_mgr.copy_batch_sliding_block_tables(
+                sliding_manager.copy_batch_sliding_block_tables(
                     self.draft_sliding_block_tables,
                     self.request_ids,
                     self.num_contexts,

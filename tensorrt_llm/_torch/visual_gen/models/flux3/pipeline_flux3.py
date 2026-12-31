@@ -18,8 +18,10 @@ import numpy as np
 import PIL.Image
 import torch
 import torch.distributed as dist
-from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.models.autoencoders.autoencoder_kl_flux2 import AutoencoderKLFlux2
+from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
 from diffusers.utils.torch_utils import randn_tensor
 from PIL import ImageOps
 from torch import Tensor, nn

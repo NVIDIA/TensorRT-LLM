@@ -99,6 +99,9 @@ class _StubRequest:
         num_draft_tokens: int = 0,
         py_draft_tokens=None,
         py_num_accepted_draft_tokens=None,
+        is_last_context_chunk: bool = True,
+        streaming: bool = False,
+        py_batch_idx: int | None = None,
     ):
         _StubRequest._next_id += 1
         self.py_request_id = _StubRequest._next_id
@@ -130,6 +133,9 @@ class _StubRequest:
         self.num_draft_tokens = num_draft_tokens
         self.py_draft_tokens = py_draft_tokens
         self.py_num_accepted_draft_tokens = py_num_accepted_draft_tokens
+        self.is_last_context_chunk = is_last_context_chunk
+        self.streaming = streaming
+        self.py_batch_idx = py_batch_idx
 
     @property
     def is_dummy(self) -> bool:
@@ -671,6 +677,120 @@ def test_queued_excludes_current_overlap_batch():
     ifb = collect(None).inflight_batching_stats
     assert ifb.num_queued_context_requests == 4
     assert ifb.num_queued_ctx_tokens == 64 + 700 + 900 + 300
+
+
+def test_early_context_retirement_excludes_scheduled_prefill_from_queued_stats() -> None:
+    """Early context retirement excludes already-scheduled prefills from queued stats."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.py_executor import (
+        BatchState,
+        PyExecutor,
+        ScheduledBatchStats,
+    )
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler import SampleState
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
+    from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+
+    prev_ctx = _StubRequest(
+        context_chunk_size=100,
+        num_tokens=100,
+        is_context_init_state=False,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        streaming=True,
+        py_batch_idx=3,
+    )
+
+    scheduled_ctx = _StubRequest(
+        is_context_init_state=True,
+        context_remaining_length=500,
+        state=LlmRequestState.CONTEXT_INIT,
+    )
+
+    waiting_ctx = _StubRequest(
+        is_context_init_state=True,
+        context_remaining_length=300,
+        state=LlmRequestState.CONTEXT_INIT,
+    )
+
+    prev_batch = ScheduledRequests()
+    prev_batch.append_context_request(prev_ctx)
+    next_batch = ScheduledRequests()
+    next_batch.append_context_request(scheduled_ctx)
+
+    iter_stats = IterationStats()
+    iter_stats.inflight_batching_stats = InflightBatchingStats()
+    fake = _build_fake_self(
+        [],
+        {"num_ctx_tokens": 100},
+        active_requests=[prev_ctx, scheduled_ctx, waiting_ctx],
+    )
+    fake.dist = types.SimpleNamespace(rank=0, world_size=1, pp_size=1, tp_size=1)
+    fake.disable_overlap_scheduler = False
+    fake.enable_attention_dp = False
+    fake.enable_iter_perf_stats = True
+    fake.enable_iter_req_stats = False
+    fake.enable_early_first_token_response = False
+    fake.should_exclude_last_generation_logits = True
+    fake.kv_cache_transceiver = None
+    fake.kv_connector_manager = None
+    fake.kv_cache_manager = None
+    fake.speculation_gate = None
+    fake._defer_generation_only_release = False
+    fake._is_kv_manager_v2 = False
+    fake._pending_num_completed_requests = 0
+    fake._pending_num_new_active_requests = 0
+    fake._has_close_outs_pending_iter_stats = False
+    fake._pending_close_out_requests = []
+    fake._latest_host_step_time_ms = None
+    fake._latest_prev_device_step_time_ms = None
+    fake._moe_load_balancer = None
+    fake.perf_manager.try_compute_gpu_elapsed_time_ms.return_value = None
+    fake.model_engine = types.SimpleNamespace(
+        iter_states={"num_ctx_tokens": 100},
+        attn_metadata=None,
+        kv_cache_dtype_byte_size=2,
+        spec_config=None,
+    )
+    fake._handle_responses = MagicMock(return_value=[])
+    emitted: list[IterationStats] = []
+    fake._append_iter_stats = lambda stats, *_args, **_kwargs: emitted.append(stats)
+    for name in (
+        "_maybe_retire_ready_context_batch",
+        "_retire_inflight_batch_for_control",
+        "_process_previous_batch",
+        "_process_iter_stats",
+        "_update_iter_stats",
+    ):
+        setattr(fake, name, types.MethodType(getattr(PyExecutor, name), fake))
+    fake._dist_size = PyExecutor._dist_size
+    fake.previous_batch = BatchState(
+        scheduled_requests=prev_batch,
+        sample_state=SampleState(
+            requests=[prev_ctx],
+            device=None,
+            sampler_event=SamplerEvent(
+                cuda_event=types.SimpleNamespace(query=lambda: True, synchronize=lambda: None)
+            ),
+        ),
+        iter_stats=iter_stats,
+        iter_id=1,
+        scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=100),
+    )
+
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        return_value=(1 << 30, 1 << 30),
+    ):
+        retired = fake._maybe_retire_ready_context_batch(next_batch)
+
+    assert retired is True
+    assert len(emitted) == 1
+    ifb = emitted[0].inflight_batching_stats
+    assert emitted[0].num_queued_requests == 1
+    assert ifb.num_queued_context_requests == 1
+    assert ifb.num_queued_ctx_tokens == 300
+    assert fake._handle_responses.call_args.kwargs["include_latest_logits"] is True
+    assert prev_ctx.py_batch_idx is None
 
 
 @pytest.mark.parametrize("enable_attention_dp,rank", [(False, 0), (True, 1)])

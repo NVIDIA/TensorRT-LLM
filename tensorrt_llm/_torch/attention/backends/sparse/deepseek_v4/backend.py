@@ -45,7 +45,7 @@ from .metadata import DeepseekV4TrtllmAttentionMetadata
 from .params import DeepseekV4AttentionType, DeepSeekV4Params
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import SparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig
 
 
 def _alloc_nvfp4_compress_fp8_scratch(
@@ -115,7 +115,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         mla_params: Optional[MLAParams] = None,
         skip_create_weights_in_init: bool = False,
         attention_chunk_size: Optional[int] = None,
-        sparse_attention_config: Optional["SparseAttentionConfig"] = None,
+        sparse_attention_config: Optional["DeepSeekV4SparseAttentionConfig"] = None,
         sparse_params: Optional[DeepSeekV4Params] = None,
         dtype: Optional[torch.dtype] = None,
         aux_stream: Optional[torch.cuda.Stream] = None,
@@ -349,14 +349,17 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                     data_slot = sparse_state.out_slots[layer_idx][data_index]
                     sparse_index_kwargs = dict(
                         compressed_fetched_indices=fetched[:, data_slot, :],
+                        # Entry i is the unit i past the history watermark; this step
+                        # writes the ones its tokens complete.
                         compressed_write_indices=sparse_state.write_indices[
                             len(descriptor.buffer_ids)
-                        ][:, data_slot],
+                        ][:, data_slot, :],
                         compressed_history_lengths=sparse_state.history_lengths,
                         compressed_lengths=compressed_lengths,
                         compressed_batch_rows=sparse_state.batch_rows,
                         active_request_count=sparse_state.active_request_count,
                         compressed_coverage=sparse_state.coverage,
+                        queries_per_request=sparse_state.queries_per_request,
                     )
                     compress_pool_base_ptr = descriptor.arena_base_addresses[data_index]
                     forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = (
@@ -432,7 +435,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
 
         if self.use_fp8_ds_mla:
             return result
-        global_indices = result
+        global_indices: torch.Tensor = result
 
         if (
             self.compress_ratio > 1

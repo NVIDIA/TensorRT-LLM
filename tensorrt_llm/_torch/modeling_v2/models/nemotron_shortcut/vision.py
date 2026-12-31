@@ -14,16 +14,21 @@ from transformers.activations import ACT2FN
 
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    VisionNormalization,
+    normalize_vision_pixels,
+)
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.evs import compute_retention_mask
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 from .decoder import rms_norm
-from .deployment import VISION_CALL_MAX_PATCHES, check_vision_config
+from .deployment import VISION_CALL_MAX_PATCHES, check_vision_config, video_temporal_patch_size
 from .manifest import load_unquantized, row_window
 
 _VISION_PREFIX = "model.vision_tower."
 _PROJECTOR_PREFIX = "model.multi_modal_projector."
+_VIDEO_PATCH_PREFIX = "model.video_patch_conv."
 _PIXTRAL_EPS = 1e-5
 _VISION_MASK_PADDING = 0
 
@@ -104,10 +109,16 @@ _VISION_CALL_CONSTANTS = dict(
 )
 
 
+def _cat_or_none(chunks: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    if not chunks:
+        return None
+    return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+
+
 def _frame_calls(
     grid: Sequence[tuple[int, int, int]], max_rows: int
 ) -> list[list[tuple[int, int, int]]]:
-    """Pack whole items and split long videos at frame boundaries under max_rows."""
+    """Pack whole items and split long videos at tubelet boundaries under max_rows."""
     calls: list[list[tuple[int, int, int]]] = [[]]
     room = max_rows
     for frames, height, width in grid:
@@ -246,6 +257,8 @@ def _manifest(vision: "ShortcutVisionFrontend") -> dict:
         "proj_1": [(_PROJECTOR_PREFIX + "linear_1.weight", None, None, None)],
         "proj_2": [(_PROJECTOR_PREFIX + "linear_2.weight", None, None, None)],
     }
+    if vision.has_video_patch_conv:
+        out["video_patch"] = [(_VIDEO_PATCH_PREFIX + "weight", None, None, None)]
     for i in range(vision.num_layers):
         p = f"{_VISION_PREFIX}transformer.layers.{i}."
         a, f = p + "attention.", p + "feed_forward."
@@ -270,9 +283,10 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
     multimodal_data_device_paths = ("image.patches", "video.patches")
     supported_encoder_attention_backends = frozenset()
     max_call_tokens = VISION_CALL_MAX_PATCHES
-    supports_encoder_cache = False
+    # ModelEngine initializes and reserves this cache on PP rank 0 only.
+    supports_encoder_cache = True
     supports_mm_encoder_item_scheduling = False
-    supports_vision_gpu_normalize = False
+    supports_vision_gpu_normalize = True
 
     def __init__(self, config: Any, dtype: torch.dtype = torch.bfloat16) -> None:
         super().__init__()
@@ -294,6 +308,9 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         self.num_layers = vision.num_hidden_layers
         self.patch = vision.patch_size
         self.merge_size = cfg.spatial_merge_size
+        self.video_temporal_patch_size = video_temporal_patch_size(cfg)
+        self.has_video_patch_conv = self.video_temporal_patch_size > 1
+        self.video_patch_width = 3 * self.video_temporal_patch_size * self.patch**2
         self.side = vision.image_size // self.patch
         self.theta = vision.rope_parameters["rope_theta"]
         self.proj_eps = cfg.projector_norm_eps
@@ -313,6 +330,10 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
                 "proj_2": parameter(text_width, text_width),
             }
         )
+        if self.has_video_patch_conv:
+            self.w["video_patch"] = parameter(
+                hidden, 3 * self.video_temporal_patch_size, self.patch, self.patch
+            )
         for i in range(self.num_layers):
             prefix = f"l{i}_"
             self.w.update(
@@ -331,6 +352,9 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         self._pos_cache: dict[
             tuple[int, int, torch.device, torch.cuda.Stream | None], torch.Tensor
         ] = {}
+        self._vision_gpu_normalize = False
+        self._vision_normalization: VisionNormalization | None = None
+        self._vision_lut_warmed = False
 
     def set_text_embedding(self, text_embedding: Callable[[torch.Tensor], torch.Tensor]) -> None:
         # A module here must stay unregistered: the decoder already owns its table.
@@ -350,6 +374,23 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         self, max_num_tokens: int, attention_metadata_capacity: dict[str, int] | None = None
     ) -> None:
         """Each tower call builds encoder-only attention arguments from its frames."""
+        if self._vision_gpu_normalize and self.w["patch"].is_cuda and not self._vision_lut_warmed:
+            normalize_vision_pixels(
+                torch.zeros(
+                    (1, 3, self.patch * self.patch),
+                    dtype=torch.uint8,
+                    device=self.w["patch"].device,
+                ),
+                self._vision_normalization
+                or VisionNormalization(
+                    1.0 / 255.0,
+                    (0.0, 0.0, 0.0),
+                    (1.0, 1.0, 1.0),
+                    torch.bfloat16,
+                    torch.float32,
+                ),
+            )
+            self._vision_lut_warmed = True
 
     def _merge_positions(self, h: int, w: int, device: torch.device) -> torch.Tensor:
         stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
@@ -379,7 +420,11 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
     @torch.no_grad()
     def load_weights(self, weights: Mapping) -> None:
         entries = _manifest(self)
-        actual = {key for key in weights if key.startswith((_VISION_PREFIX, _PROJECTOR_PREFIX))}
+        actual = {
+            key
+            for key in weights
+            if key.startswith((_VISION_PREFIX, _PROJECTOR_PREFIX, _VIDEO_PATCH_PREFIX))
+        }
         expected = {key for tensors in entries.values() for key, *_ in tensors}
         if actual != expected:
             raise ValueError(
@@ -482,32 +527,89 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
                 "Image patches and grid dimensions are inconsistent with the vision tower."
             )
 
-    def _encode_chunk(
+    def _encode_embedded_chunk(
         self,
-        patches: torch.Tensor,
+        embedded: torch.Tensor,
         grid: Sequence[tuple[int, int, int]],
         seq_lens: list[int],
     ) -> torch.Tensor:
-        cosine, sine = self._rope_for_grid(grid, patches.device, patches.dtype)
+        cosine, sine = self._rope_for_grid(grid, embedded.device, embedded.dtype)
         attention_args = None
         workspace = None
         attn_out = None
-        if patches.is_cuda:
-            attention_args = _frame_attention_args(seq_lens, patches.device)
-            stream = torch.cuda.current_stream(patches.device)
+        if embedded.is_cuda:
+            attention_args = _frame_attention_args(seq_lens, embedded.device)
+            stream = torch.cuda.current_stream(embedded.device)
             workspace = self._workspaces.get(stream)
             if workspace is None:
-                workspace = torch.empty(0, dtype=torch.int8, device=patches.device)
+                workspace = torch.empty(0, dtype=torch.int8, device=embedded.device)
                 self._workspaces[stream] = workspace
             attn_out = torch.empty(
-                (patches.shape[0], self.num_heads * self.head_dim),
-                dtype=patches.dtype,
-                device=patches.device,
+                (embedded.shape[0], self.num_heads * self.head_dim),
+                dtype=embedded.dtype,
+                device=embedded.device,
             )
-        x = rms_norm(F.linear(patches, self.w["patch"]), self.w["ln_pre"], _PIXTRAL_EPS)
+        x = rms_norm(embedded, self.w["ln_pre"], _PIXTRAL_EPS)
         for i in range(self.num_layers):
             x = self._block(x, i, cosine, sine, attention_args, workspace, attn_out, seq_lens)
         return x
+
+    def _embed_slice(
+        self,
+        image_patches: torch.Tensor | None,
+        video_patches: torch.Tensor | None,
+        start: int,
+        end: int,
+    ) -> torch.Tensor:
+        image_rows = 0 if image_patches is None else len(image_patches)
+        parts = []
+        if start < image_rows:
+            parts.append(F.linear(image_patches[start : min(end, image_rows)], self.w["patch"]))
+        if end > image_rows:
+            weight = (
+                self.w["video_patch"].flatten(1) if self.has_video_patch_conv else self.w["patch"]
+            )
+            parts.append(
+                F.linear(
+                    video_patches[max(start, image_rows) - image_rows : end - image_rows], weight
+                )
+            )
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+    def _encode_batched(
+        self,
+        image_patches: torch.Tensor | None,
+        video_patches: torch.Tensor | None,
+        grid: Sequence[tuple[int, int, int]],
+        seq_lens: list[int],
+    ) -> torch.Tensor:
+        for patches in (image_patches, video_patches):
+            if patches is not None and patches.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"Vision patches must be normalized to bfloat16, got {patches.dtype}."
+                )
+        total_rows = (0 if image_patches is None else len(image_patches)) + (
+            0 if video_patches is None else len(video_patches)
+        )
+        self._validate_grid(grid, seq_lens, total_rows)
+        calls = _frame_calls(grid, self.max_call_tokens)
+        if len(calls) == 1:
+            embedded = self._embed_slice(image_patches, video_patches, 0, total_rows)
+            return self._encode_embedded_chunk(embedded, calls[0], seq_lens)
+        outputs = []
+        row_offset = 0
+        seg_offset = 0
+        for call in calls:
+            num_segs = sum(frames for frames, _, _ in call)
+            call_seq_lens = seq_lens[seg_offset : seg_offset + num_segs]
+            rows = sum(call_seq_lens)
+            embedded = self._embed_slice(
+                image_patches, video_patches, row_offset, row_offset + rows
+            )
+            outputs.append(self._encode_embedded_chunk(embedded, call, call_seq_lens))
+            row_offset += rows
+            seg_offset += num_segs
+        return torch.cat(outputs, dim=0)
 
     def encode_tower_batched(
         self,
@@ -516,23 +618,7 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
         seq_lens: list[int],
     ) -> torch.Tensor:
         """Return pre-projector features in merge order for a ragged batch."""
-        self._validate_grid(grid, seq_lens, len(patches))
-        calls = _frame_calls(grid, self.max_call_tokens)
-        if len(calls) == 1:
-            return self._encode_chunk(patches, calls[0], seq_lens)
-        outputs = []
-        row_offset = 0
-        seg_offset = 0
-        for call in calls:
-            num_segs = sum(frames for frames, _, _ in call)
-            call_seq_lens = seq_lens[seg_offset : seg_offset + num_segs]
-            rows = sum(call_seq_lens)
-            outputs.append(
-                self._encode_chunk(patches[row_offset : row_offset + rows], call, call_seq_lens)
-            )
-            row_offset += rows
-            seg_offset += num_segs
-        return torch.cat(outputs, dim=0)
+        return self._encode_batched(patches, None, grid, seq_lens)
 
     def encode_tower(self, patches: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
         """Return pre-projector features in merge order for one image."""
@@ -559,6 +645,15 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
                 patches = metadata.input_partitions[modality]["patches"].select(
                     data["patches"], [index]
                 )
+                if patches.dtype == torch.uint8:
+                    norm = data.get("vision_normalization")
+                    if not isinstance(norm, VisionNormalization):
+                        raise ValueError(
+                            "Raw uint8 vision patches require VisionNormalization metadata."
+                        )
+                    patches = normalize_vision_pixels(
+                        patches.reshape(-1, 3, self.patch * self.patch), norm
+                    ).reshape(patches.shape)
                 if modality == "image":
                     images.append((patches, data["image_sizes"][index]))
                 else:
@@ -571,55 +666,112 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
                         )
                     )
 
-        chunks = []
+        image_chunks = []
+        video_chunks = []
         image_sizes = []
         video_specs = []
         for patches, size in images:
-            chunks.append(patches)
+            image_chunks.append(patches)
             image_sizes.append(size)
         for patches, size, template, rate in videos:
-            rows_per_frame = (size[0] // self.patch) * (size[1] // self.patch)
+            rows_per_tubelet = (size[0] // self.patch) * (size[1] // self.patch)
             if (
                 size[0] % self.patch
                 or size[1] % self.patch
-                or rows_per_frame <= 0
-                or len(patches) % rows_per_frame
+                or rows_per_tubelet <= 0
+                or len(patches) % rows_per_tubelet
+                or patches.ndim != 2
+                or patches.shape[1] != self.video_patch_width
             ):
                 raise ValueError(
                     "Video patches and frame dimensions are inconsistent with the vision tower."
                 )
-            chunks.append(patches)
-            video_specs.append((size, len(patches) // rows_per_frame, template, rate))
-        patches = None
-        if chunks:
-            patches = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
-        return {"patches": patches, "image_sizes": image_sizes, "video_specs": video_specs}
+            video_chunks.append(patches)
+            video_specs.append((size, len(patches) // rows_per_tubelet, template, rate))
+        if self.has_video_patch_conv:
+            return {
+                "patches": _cat_or_none(image_chunks),
+                "video_patches": _cat_or_none(video_chunks),
+                "image_sizes": image_sizes,
+                "video_specs": video_specs,
+            }
+        return {
+            "patches": _cat_or_none(image_chunks + video_chunks),
+            "image_sizes": image_sizes,
+            "video_specs": video_specs,
+        }
 
     def forward(
         self,
-        patches: torch.Tensor | None,
+        patches: torch.Tensor | None = None,
         image_sizes: Sequence[tuple[int, int]] = (),
         video_specs: Sequence[tuple[tuple[int, int], int, Sequence[int], float]] = (),
         text_embedding: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        video_patches: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if patches is None or not (image_sizes or video_specs):
+        """Encode image and video patches into projected embeddings in modality-major order.
+
+        Args:
+            patches: Normalized ``bfloat16`` image patch rows of shape
+                ``[image_rows, 3 * patch**2]`` (followed by video rows on ``T == 1``
+                towers when ``video_patches`` is omitted).
+            image_sizes: ``(height, width)`` in pixels for each image item.
+            video_specs: ``(frame_size, num_tubelets, template_ids, pruning_rate)`` per video.
+            text_embedding: Optional embedding lookup for fusing EVS video templates.
+            video_patches: Normalized ``bfloat16`` video tubelet patch rows of shape
+                ``[tubelet_rows, 3 * video_temporal_patch_size * patch**2]``.
+        """
+        if (patches is None and video_patches is None) or not (image_sizes or video_specs):
             raise ValueError("The vision frontend requires at least one image or video.")
 
         grid = []
         seq_lens = []
         item_rows = []
+        image_rows = 0
         for size in image_sizes:
             h, w = (edge // self.patch for edge in size)
             grid.append((1, h, w))
             seq_lens.append(h * w)
+            image_rows += h * w
             item_rows.append((h // self.merge_size) * (w // self.merge_size))
-        for size, frames, _template, _rate in video_specs:
+        video_rows = 0
+        for size, tubelets, _template, _rate in video_specs:
             h, w = (edge // self.patch for edge in size)
-            grid.append((frames, h, w))
-            seq_lens.extend([h * w] * frames)
-            item_rows.append(frames * (h // self.merge_size) * (w // self.merge_size))
+            grid.append((tubelets, h, w))
+            seq_lens.extend([h * w] * tubelets)
+            video_rows += tubelets * h * w
+            item_rows.append(tubelets * (h // self.merge_size) * (w // self.merge_size))
 
-        projected = self.project(self.encode_tower_batched(patches, grid, seq_lens))
+        image_width = 3 * self.patch**2
+        if video_patches is None and not self.has_video_patch_conv:
+            if (
+                patches is None
+                or patches.ndim != 2
+                or patches.shape != (image_rows + video_rows, image_width)
+            ):
+                raise ValueError(
+                    "Image patches and grid dimensions are inconsistent with the vision tower."
+                )
+            image_patches = patches[:image_rows] if image_rows else None
+            vid_patches = patches[image_rows:] if video_rows else None
+        else:
+            image_patches = patches if image_rows else None
+            vid_patches = video_patches if video_rows else None
+            bad_image = image_rows and (
+                image_patches is None or image_patches.shape != (image_rows, image_width)
+            )
+            bad_video = video_rows and (
+                vid_patches is None or vid_patches.shape != (video_rows, self.video_patch_width)
+            )
+            extra = (not image_rows and patches is not None and len(patches)) or (
+                not video_rows and video_patches is not None and len(video_patches)
+            )
+            if bad_image or bad_video or extra:
+                raise ValueError(
+                    "Visual patches and grid dimensions are inconsistent with the vision tower."
+                )
+
+        projected = self.project(self._encode_batched(image_patches, vid_patches, grid, seq_lens))
         if not any(template for _, _, template, _ in video_specs):
             return projected
 
@@ -630,7 +782,7 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
             rows.append(projected[offset : offset + row_count])
             offset += row_count
         embedding = text_embedding or self._text_embedding
-        for row_count, (_size, frames, template, rate) in zip(
+        for row_count, (_size, tubelets, template, rate) in zip(
             item_rows[image_count:], video_specs, strict=True
         ):
             item = projected[offset : offset + row_count]
@@ -638,7 +790,7 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
             if template:
                 h, w = (edge // self.patch for edge in _size)
                 item = fuse_video_template(
-                    item, (frames, h, w), self.merge_size, rate, template, embedding
+                    item, (tubelets, h, w), self.merge_size, rate, template, embedding
                 )
             rows.append(item)
         return torch.cat(rows, dim=0)

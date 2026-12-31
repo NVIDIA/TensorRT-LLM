@@ -1745,6 +1745,94 @@ def test_prims_ts_packed_context_and_output(
     assert bool((main_storage[:, 288:] == 73).all())
 
 
+@skip_prims_ts_unsupported
+@torch.inference_mode()
+def test_prims_ts_warmup_precompiles_marked_bank_siblings() -> None:
+    """Unmarked MAIN-bank warmup calls precompile marked siblings so serving hits the cache."""
+    from tensorrt_llm._torch.attention.backends.fmha import prims_ts_precompile
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
+        _prims_ts_bank,
+        _prims_ts_metadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2PrimsTSMainBank
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2BackendForwardArgs
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.prims_ts import _allocate_metadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
+
+    device = torch.device("cuda")
+    count, bank_rows = 4, 256
+    swa = pack_rows(torch.randn(128, 512, device=device, dtype=torch.bfloat16), "swa_fp8")
+    main = pack_rows(torch.randn(bank_rows, 512, device=device, dtype=torch.bfloat16), "main")
+    main_pages = torch.tensor([[1, 0]], device=device, dtype=torch.int32)
+    swa_indices = torch.arange(128, device=device, dtype=torch.int64).expand(count, -1).contiguous()
+    main_logical = torch.full((count, 512), -1, device=device, dtype=torch.int32)
+    main_logical[:, :64] = torch.arange(64, device=device, dtype=torch.int32)
+    inputs = CSA2BackendForwardArgs(
+        swa_pool=swa,
+        swa_indices=swa_indices,
+        main_pool=main,
+        topk_indices=main_logical,
+        main_logical_indices=main_logical,
+        main_mapping=(
+            main_pages,
+            128,
+            bank_rows,
+            torch.zeros(count, device=device, dtype=torch.int64),
+            torch.full((count,), bank_rows, device=device, dtype=torch.int64),
+        ),
+    )
+    prepared = _allocate_metadata(device, count, 640)
+    bank_plan = CSA2PrimsTSMainBank(
+        offsets=torch.tensor([5, 5 + bank_rows], device=device, dtype=torch.int64),
+        base=5,
+        rows=bank_rows,
+        pages=main_pages,
+        page_size=128,
+        num_requests=1,
+        selected_only=False,
+    )
+    bank_buf = torch.empty((bank_rows, 512), device=device, dtype=torch.uint8)
+    marks = torch.zeros(bank_rows, device=device, dtype=torch.uint8)
+
+    # Reset the autouse warmup fixture so the control and serving checks run outside warmup.
+    outside_warmup = prims_ts_precompile._WARMUP_WORKERS.set(False)
+    try:
+        assert not prims_ts_precompile.in_warmup()
+        # Control: outside warmup, unmarked calls compile only the unmarked variant.
+        _prims_ts_metadata._compiled.cache_clear()
+        _prims_ts_bank._compiled.cache_clear()
+        _prims_ts_metadata.prepare_prims_ts_metadata(inputs, prepared, bank_plan)
+        _prims_ts_bank.decode_main_bank(main, bank_plan, bank_buf)
+        assert _prims_ts_metadata._compiled.cache_info().currsize == 1
+        assert _prims_ts_bank._compiled.cache_info().currsize == 1
+
+        # Inside warmup, unmarked calls also precompile their marked siblings.
+        _prims_ts_metadata._compiled.cache_clear()
+        _prims_ts_bank._compiled.cache_clear()
+        with prims_ts_precompile.warmup_workers():
+            assert prims_ts_precompile.in_warmup()
+            _prims_ts_metadata.prepare_prims_ts_metadata(inputs, prepared, bank_plan)
+            _prims_ts_bank.decode_main_bank(main, bank_plan, bank_buf)
+        assert _prims_ts_metadata._compiled.cache_info().currsize == 2
+        assert _prims_ts_bank._compiled.cache_info().currsize == 2
+
+        meta_misses = _prims_ts_metadata._compiled.cache_info().misses
+        bank_misses = _prims_ts_bank._compiled.cache_info().misses
+
+        # Subsequent marked serving calls outside warmup hit the cache with zero misses.
+        assert not prims_ts_precompile.in_warmup()
+        marked_buf = torch.full_like(bank_buf, 0x5A)
+        _prims_ts_metadata.prepare_prims_ts_metadata(inputs, prepared, bank_plan, marks)
+        _prims_ts_bank.decode_main_bank(main, bank_plan, marked_buf, marks)
+        assert _prims_ts_metadata._compiled.cache_info().misses == meta_misses
+        assert _prims_ts_bank._compiled.cache_info().misses == bank_misses
+        torch.testing.assert_close(marked_buf[:64], bank_buf[:64], atol=0, rtol=0)
+        assert bool((marked_buf[64:] == 0x5A).all())
+        assert torch.count_nonzero(marks) == 0
+    finally:
+        prims_ts_precompile._WARMUP_WORKERS.reset(outside_warmup)
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("heads", [8, 64])
@@ -4113,12 +4201,14 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
     sink = torch.zeros(heads)
     plans = []
 
+    seen_workspaces = []
+
     class Paged:
         def __init__(self, workspace, **kwargs):
-            pass
+            seen_workspaces.append(workspace)
 
         def plan(self, qo, indptr, page_indices, *args, **kwargs):
-            plans.append(qo.numel() - 1)
+            plans.append(("paged", qo.numel() - 1))
             self._paged_kv_indices_buf = page_indices.clone()
             self._custom_mask_buf = torch.empty(
                 (qo.numel() - 1) * ((width + 7) // 8), dtype=torch.uint8
@@ -4127,31 +4217,53 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
         def run(self, query, pools, *, return_lse):
             return torch.zeros_like(query), torch.zeros(query.shape[:2])
 
+    class Ragged:
+        def __init__(self, workspace, **kwargs):
+            seen_workspaces.append(workspace)
+
+        def plan(self, qo, kv, *args, **kwargs):
+            plans.append(("ragged", qo.numel() - 1))
+            self._custom_mask_buf = torch.empty(
+                (qo.numel() - 1) * ((width + 7) // 8), dtype=torch.uint8
+            )
+
+        def run(self, query, k, v, *, return_lse):
+            return torch.zeros_like(query), torch.zeros(query.shape[:2])
+
     monkeypatch.setitem(
         sys.modules,
         "flashinfer.prefill",
-        SimpleNamespace(BatchPrefillWithPagedKVCacheWrapper=Paged),
+        SimpleNamespace(
+            BatchPrefillWithPagedKVCacheWrapper=Paged,
+            BatchPrefillWithRaggedKVCacheWrapper=Ragged,
+        ),
     )
     capturing = [False]
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     helper = CSA2FlashInfer()
     selection = [None]
-    helper.attention = SimpleNamespace(
-        prepare_selected=lambda query, metadata, args: (
-            query.view(-1, heads, 512),
-            bank,
-            selection[0],
-            sink,
-            512**-0.5,
-        )
-    )
+    ragged_kv = [None]
 
-    def phase(n, contexts, graph_reserved=False):
-        selection[0] = torch.arange(n * width, dtype=torch.int32).reshape(n, width) % 7
+    def _prepare_selected(query, metadata, args):
+        q_view = query.view(-1, heads, 512)
+        if metadata.shared_plan is not None:
+            return (q_view, bank, selection[0], sink, 512**-0.5)
+        return (q_view, ragged_kv[0], selection[0], sink, 512**-0.5)
+
+    helper.attention = SimpleNamespace(prepare_selected=_prepare_selected)
+
+    def phase(n, contexts, graph_reserved=False, *, shared_plan=True):
+        if shared_plan:
+            selection[0] = torch.arange(n * width, dtype=torch.int32).reshape(n, width) % 7
+        else:
+            ragged_kv[0] = torch.zeros(n, width, 512, dtype=torch.bfloat16)
+            selection[0] = torch.ones(n, width, dtype=torch.bool)
         query = torch.zeros(n, heads * 512, dtype=torch.bfloat16)
         metadata = SimpleNamespace(
-            num_contexts=contexts, shared_plan=True, _csa2_graph_reserved=graph_reserved
+            num_contexts=contexts,
+            shared_plan=True if shared_plan else None,
+            _csa2_graph_reserved=graph_reserved,
         )
         if contexts:
             args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
@@ -4167,13 +4279,69 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
     captured = helper._paged_plans[key(3)]
     phase(1, contexts=0, graph_reserved=True)  # graph generation plan is protected as well
     generation = helper._paged_plans[key(1)]
-    phase(6, contexts=0)  # eager generation (e.g. a mixed step) is not protected
+    # A 3-count eager generation cycle fits in _MAX_EAGER_GENERATION_PLANS without rebuilding.
+    for n in (6, 7, 8, 6, 7, 8):
+        phase(n, contexts=0)
+    assert set(helper._paged_plans) == {key(3), key(1), key(6), key(7), key(8)}
+    # Context misses evict previous unprotected context plans while keeping generation plans,
+    # so two prefills leave at most one unprotected context plan.
     for n in (2, 4, 5):
         phase(n, contexts=1)
-        assert set(helper._paged_plans) == {key(3), key(1), key(n)}
+        assert set(helper._paged_plans) == {key(3), key(1), key(6), key(7), key(8), key(n)}
+    # A ragged generation miss overflows _MAX_EAGER_GENERATION_PLANS across paged+ragged caches,
+    # clearing the three unprotected paged generation plans while preserving context and protected plans.
+    phase(9, contexts=0, shared_plan=False)
+    assert set(helper._paged_plans) == {key(3), key(1), key(5)}
+    assert set(helper._plans) == {key(9)}
+    # Hits on protected and cached eager plans must not scan or evict cached plans.
+    evict_calls = []
+    orig_evict = helper._evict_unprotected_plans
+    monkeypatch.setattr(
+        helper,
+        "_evict_unprotected_plans",
+        lambda *a, **kw: (evict_calls.append(a), orig_evict(*a, **kw))[1],
+    )
+    for _ in range(3):
+        phase(1, contexts=0)
+        phase(3, contexts=1)
+        phase(9, contexts=0, shared_plan=False)
+    assert evict_calls == []
     assert helper._paged_plans[key(3)] is captured
     assert helper._paged_plans[key(1)] is generation
-    assert plans == [3, 1, 6, 2, 4, 5]
+    assert plans == [
+        ("paged", 3),
+        ("paged", 1),
+        ("paged", 6),
+        ("paged", 7),
+        ("paged", 8),
+        ("paged", 2),
+        ("paged", 4),
+        ("paged", 5),
+        ("ragged", 9),
+    ]
+    assert seen_workspaces and all(
+        ws.nbytes == CSA2FlashInfer._FLOAT_WORKSPACE_PLACEHOLDER_BYTES for ws in seen_workspaces
+    )
+
+    # Layers sharing a kv_cache_manager share one plan store per geometry (1 build instead of N).
+    shared_kvm = SimpleNamespace()
+    layer_a, layer_b = CSA2FlashInfer(), CSA2FlashInfer()
+    layer_a.attention = helper.attention
+    layer_b.attention = helper.attention
+    plans.clear()
+    selection[0] = torch.arange(4 * width, dtype=torch.int32).reshape(4, width) % 7
+    shared_meta = SimpleNamespace(
+        num_contexts=0,
+        shared_plan=True,
+        _csa2_graph_reserved=False,
+        kv_cache_manager=shared_kvm,
+    )
+    gen_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    q4 = torch.zeros(4, heads * 512, dtype=torch.bfloat16)
+    layer_a.forward_generation(q4, shared_meta, gen_args)
+    layer_b.forward_generation(q4, shared_meta, gen_args)
+    assert plans == [("paged", 4)]
+    assert getattr(shared_kvm, CSA2FlashInfer._SHARED_PLAN_STORE_ATTR)[1].keys() == {key(4)}
 
 
 @skip_pre_blackwell

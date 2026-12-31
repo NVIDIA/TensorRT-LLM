@@ -210,7 +210,7 @@ def test_lean_pair_is_bitwise_the_stock_pair(batch, graph) -> None:
             stock["page"].permute(1, 0, 2, 3), stock["snaps"], rows, acc, slots,
             num_accepted_tokens=acc, replay_pnat=stock["meta"][:, 0],
             replay_cache_buf_idx=stock["meta"][:, 1], dummy_request_mask=dummy,
-            replay_step_width=t, replay_history_size=history, replay_indices=replay,
+            step_width=t, replay_history_size=history, replay_indices=replay,
             position_source_is_token_count=True,
         )  # fmt: skip
         return outs

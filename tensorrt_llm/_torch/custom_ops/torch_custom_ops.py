@@ -43,7 +43,8 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
-from ..modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
+from ..modules.low_m_gemm import (LOWM_FP8_MMA_MAX_M, sm103_mhc_build_available,
+                                  sm103_router_supported)
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -2665,11 +2666,50 @@ class RouterGemmRunner(TunableRunner):
         return bf16_lowm_linear(input, weight, torch.float32)
 
 
+def _sm103_router_bucket(m: int) -> int:
+    # Isolate M=6 without rounding a five-row call up to a native-only shape.
+    return m if m in (5, 6) else next_positive_power_of_2(m)
+
+
+class Sm103RouterGemmRunner(RouterGemmRunner):
+    """Profile the native tactic at exactly two and six rows, retaining both alternatives."""
+
+    tuning_config = replace(RouterGemmRunner.tuning_config,
+                            dynamic_tensor_specs=(DynamicTensorSpec(
+                                0, 0, (1, 2, 4, 5, 6, 8, 16, 32, 64),
+                                _sm103_router_bucket), ))
+
+    @staticmethod
+    def _native_applies(inputs: List[torch.Tensor]) -> bool:
+        x, weight = inputs
+        return (weight.shape == (384, 5120) and weight.dtype == torch.bfloat16
+                and sm103_router_supported(x, weight))
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor],
+                          profile: OptimizationProfile, **kwargs) -> List[int]:
+        tactics = super().get_valid_tactics(inputs, profile, **kwargs)
+        if self._native_applies(inputs):
+            tactics.append(1)
+        return tactics
+
+    def forward(self,
+                inputs: List[torch.Tensor],
+                tactic: int = -1) -> torch.Tensor:
+        if tactic == 1:
+            # Cached tactics can outlive the alignment or PDL setting used to tune them.
+            if self._native_applies(inputs):
+                return torch.ops.trtllm.low_m_router_sm103(*inputs)
+            tactic = 0 if self.small_m_applies(inputs) else -1
+        return super().forward(inputs, tactic)
+
+
 _ROUTER_GEMM_AUTOTUNED_OP = "trtllm::router_gemm_autotuned::gemm"
 
 
 def small_m_applies_on_tuning_group(
-        runner: TunableRunner, inputs: List[Optional[torch.Tensor]]) -> bool:
+        runner: Union[FP8BlockScaleGemmRunner, RouterGemmRunner,
+                      "FP8BlockScaleSwigluGemmRunner"],
+        inputs: List[Optional[torch.Tensor]]) -> bool:
     """``runner.small_m_applies(inputs)``; while tuning, on every rank of the tuning group, whose
     ``choose_one`` all-gathers and so must run on all of them or none."""
     applies = runner.small_m_applies(inputs)
@@ -2681,9 +2721,16 @@ def small_m_applies_on_tuning_group(
 
 
 def router_gemm_autotuned(input: torch.Tensor,
-                          weight: torch.Tensor) -> torch.Tensor:
-    """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
-    if is_torch_compiling():
+                          weight: torch.Tensor,
+                          *,
+                          use_sm103_low_m: bool = False) -> torch.Tensor:
+    """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel.
+
+    ``use_sm103_low_m`` opts DeepSeek V4.1 into the PDL-only SM103 candidate
+    and its separate tuning buckets. Other models keep their existing cache keys.
+    """
+    if is_torch_compiling() or (use_sm103_low_m
+                                and torch.compiler.is_compiling()):
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
                                                     weight.t(),
                                                     bias=None,
@@ -2695,12 +2742,26 @@ def router_gemm_autotuned(input: torch.Tensor,
                                                     weight.t(),
                                                     bias=None,
                                                     out_dtype=torch.float32)
+    op = _ROUTER_GEMM_AUTOTUNED_OP
     runner = RouterGemmRunner()
+    if use_sm103_low_m and weight.shape == (384, 5120):
+        if sm103_mhc_build_available(input.device) and get_env_enable_pdl():
+            runner = Sm103RouterGemmRunner()
+            op += "::sm103"
     inputs = [input, weight]
-    if not small_m_applies_on_tuning_group(runner, inputs):
+    capturing = (use_sm103_low_m and input.is_cuda
+                 and torch.cuda.is_current_stream_capturing())
+    # Graph capture cannot run tuning collectives or start another capture.
+    applies = (runner.small_m_applies(inputs) if capturing else
+               small_m_applies_on_tuning_group(runner, inputs))
+    if not applies:
         return runner(inputs)
-    _, tactic = tuner.choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
-                                 runner.tuning_config, inputs)
+    _, tactic = tuner.choose_one(op, [runner],
+                                 runner.tuning_config,
+                                 inputs,
+                                 lookup_only=capturing)
+    if tactic == 1 and isinstance(runner, Sm103RouterGemmRunner):
+        return runner(inputs, tactic=1)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
 
 
@@ -4088,7 +4149,9 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
     def _quantize_trtllm(
             self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """TensorRT-LLM backend."""
-        return torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(input)
+        quantized_data, scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(
+            input)
+        return quantized_data, scale.to(torch.float32)
 
     def _quantize_te(self,
                      input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -4105,7 +4168,7 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
         quantized_data = fp8_tensor._data.view(torch.float8_e4m3fn)
 
         scale_shape = [1] * input.dim()
-        scale = fp8_tensor._scale_inv.to(input.dtype).reshape(scale_shape)
+        scale = fp8_tensor._scale_inv.to(torch.float32).reshape(scale_shape)
 
         return quantized_data, scale
 
@@ -4120,7 +4183,7 @@ def quantize_e4m3_per_tensor(
         input: Input tensor to quantize
 
     Returns:
-        (quantized_tensor, scale): Quantized FP8 tensor and per-tensor scale
+        (quantized_tensor, scale): Quantized FP8 tensor and FP32 per-tensor scale
 
     Note:
         - AutoTuner will profile all backends and select the faster one
@@ -4147,7 +4210,7 @@ def _(input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     scale_shape = [1] * input.dim()
     return (
         input.new_empty(input.shape, dtype=torch.float8_e4m3fn),
-        input.new_empty(scale_shape, dtype=input.dtype),
+        input.new_empty(scale_shape, dtype=torch.float32),
     )
 
 

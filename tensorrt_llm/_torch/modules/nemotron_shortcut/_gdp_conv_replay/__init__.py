@@ -16,6 +16,12 @@ LOCAL_CHANGES = (
     "by source_rows to avoid out-of-bounds tTR_rAcc reads when 3 * T <= 16.",
     "Pending upstream (FlashInfer #10771 follow-up): scale silu_gate in gated_norm.py by 0.25 "
     "before rcp_approx to avoid FTZ underflow at extreme z near -88.",
+    "Pending upstream (FlashInfer #10771 follow-up): evaluate negative-tail softplus via log1p in "
+    "_ptx.py and gdp_stages.py to prevent underflow at extreme negative gate inputs.",
+    "Pending upstream (FlashInfer #10771 follow-up): pass a non-owning seed view into cached "
+    "launchers in op.py so callers can free rand_seed storage on cache teardown.",
+    "Pending upstream (FlashInfer #10771 follow-up): accept SM107 (GR100) devices alongside "
+    "SM100 and SM103 in host.py and op.py.",
 )
 
 __all__ = [

@@ -38,8 +38,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Un
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
+from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheManagerV2,
@@ -72,11 +72,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     PageIndexMode,
 )
 
-from ..offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
-    SparseOffloadCacheMixin,
-    SparseOffloadLayerDescriptor,
-)
+from ..offload import SparseOffloadCacheMixin, SparseOffloadLayerDescriptor
 from .common import get_sparse_layer_ids
 
 if TYPE_CHECKING:
@@ -340,6 +336,11 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
     ``get_sparse_arena_buffers``, whose rows are sparse cache arena cells.
     """
 
+    if TYPE_CHECKING:
+        sparse_layer_ids: list[int]
+
+        def is_nvfp4_layer(self, layer_idx: int) -> bool: ...
+
     _m3_offloaded_layer_ids: frozenset[int] = frozenset()
     # A head-major page holds one chunk per KV head, so the fetch moves only the heads that read a unit.
     _sparse_offload_unit_masks: bool = True
@@ -366,6 +367,8 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
         config = super()._build_cache_config(config)
         if not self._enable_kv_cache_offload:
             return config
+        offload = self._sparse_kv_offload
+        assert offload is not None
         if self.tokens_per_block != 128:
             raise ValueError("MiniMax-M3 KV cache offload requires 128-token pages")
         if self.dtype not in (DataType.FP8, DataType.NVFP4, DataType.BF16, DataType.HALF):
@@ -402,7 +405,9 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
                 num_selected_units=self._sparse_offload_topk,
                 unit_tokens=self.tokens_per_block,
                 tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
+                max_seq_len=self.max_seq_len,
+                gpu_cache_factor=offload.gpu_cache_factor,
+                max_in_flight_tokens=config.sparse_max_in_flight_tokens,
                 include_partial_units=True,
             )
             layers.append(sparse_layer)
@@ -508,11 +513,11 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
         if not shared:
             return 0
         # Deduplicated per-head selections, write slots, request IDs, unit lengths,
-        # and the logical-block to arena-page table, for eager and graph metadata.
+        # and the logical-block to arena-page table, for each metadata holding the state.
         entries = self.max_batch_size * (
             self._sparse_offload_topk + 3 + self._get_max_blocks_per_seq(self.max_seq_len)
         )
-        return shared + SPARSE_OFFLOAD_STATE_COPIES * entries * torch.int32.itemsize
+        return shared + self._sparse_offload_state_copies() * entries * torch.int32.itemsize
 
 
 class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
@@ -1181,7 +1186,9 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         )
         if self.skip_unchanged_block_offsets:
             address = dst_tensor.untyped_storage().data_ptr()
-            guard = self._unchanged_copies.setdefault(address, DeviceCopyBuffer(dst_tensor))
+            guard = self._unchanged_copies.setdefault(
+                address, DeviceCopyBuffer(dst_tensor, site=None)
+            )
             if num_contexts != 0 or (
                 dst_tensor.is_cuda and torch.cuda.is_current_stream_capturing()
             ):
@@ -1876,7 +1883,9 @@ class MiniMaxM3DraftKVCacheView:
         )
         if manager.skip_unchanged_block_offsets:
             address = dst_tensor.untyped_storage().data_ptr()
-            guard = self._unchanged_copies.setdefault(address, DeviceCopyBuffer(dst_tensor))
+            guard = self._unchanged_copies.setdefault(
+                address, DeviceCopyBuffer(dst_tensor, site=None)
+            )
             if num_contexts != 0 or (
                 dst_tensor.is_cuda and torch.cuda.is_current_stream_capturing()
             ):

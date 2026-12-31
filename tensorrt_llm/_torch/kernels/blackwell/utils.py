@@ -55,12 +55,25 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
+from cutlass.pipeline import NamedBarrier
 
 TRTLLM_ENABLE_PDL = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
 # Leave room for SM107 direct attention and small-row mHC CTAs to share an SM.
 SM107_DECODE_SMEM_CARVEOUT = 58
 # A memory clobber, as in CUTLASS C++: no memory access moves across the asm.
 _PDL_ASM_CONSTRAINTS = "~{memory}"
+
+
+@dsl_user_op
+def wait_for_tmem_alloc(barrier: NamedBarrier, *, loc=None, ip=None) -> None:
+    """Wait for the TMEM pointer across warp-specialized branches."""
+    # The allocator and readers reach different instructions. An aligned
+    # barrier would require the whole CTA to execute the same instruction.
+    prims.barrier_cta_sync(barrier.barrier_id,
+                           thread_count=barrier.num_threads,
+                           loc=loc,
+                           ip=ip)
 
 
 def set_smem_carveout(compiled: Any, percent: int) -> None:

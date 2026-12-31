@@ -17,7 +17,7 @@
 import ast
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -34,6 +34,72 @@ def select_regions(monkeypatch: pytest.MonkeyPatch, *regions: "ProfilerRegion") 
     from tensorrt_llm import _profiler
 
     monkeypatch.setattr(_profiler, "_CUSTOM_REGIONS", frozenset(regions))
+
+
+def _kv_hooks() -> dict[str, Callable]:
+    from tensorrt_llm._torch.disaggregation import kv_transfer_hooks as hooks
+
+    return {
+        "respond_and_send_async": hooks.submit("send"),
+        "request_and_receive_async": hooks.submit("recv"),
+        "request_and_receive_sync": hooks.submit("recv", synchronous=True),
+        "check_context_transfer_status": hooks.context_poll,
+        "check_gen_transfer_status": hooks.generation_poll,
+        "cancel_request": hooks.cancel,
+        "reap_sync_receives": hooks.reap,
+        "shutdown": hooks.shutdown,
+    }
+
+
+def select_kv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply the startup decorators to classes imported before this test selected KV."""
+    from tensorrt_llm import _profiler
+    from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import BindKvCacheTransceiver
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+    if _profiler.custom_region_enabled("kv"):
+        return
+    select_regions(monkeypatch, "kv")
+    for name, decorate in _kv_hooks().items():
+        for cls in (KvCacheTransceiverV2, BindKvCacheTransceiver):
+            monkeypatch.setattr(cls, name, decorate(getattr(cls, name)))
+
+
+def mock_kv_transport(
+    monkeypatch: pytest.MonkeyPatch, owner: object, name: str, operation: Callable
+) -> None:
+    """Replace the operation inside the real hook without bypassing observation."""
+
+    def transport(self: object, *args: Any, **kwargs: Any) -> Any:
+        return operation(*args, **kwargs)
+
+    with monkeypatch.context() as selection:
+        select_regions(selection, "kv")
+        decorated = _kv_hooks()[name](transport)
+    monkeypatch.setattr(owner, name, decorated.__get__(owner))
+
+
+def mock_profiler(monkeypatch: pytest.MonkeyPatch, on_record: Callable[[str, str], None]) -> None:
+    """Report each scope name and its encoded arguments to the test callback."""
+
+    @contextmanager
+    def record(name: str, args: str = "") -> Iterator[None]:
+        on_record(name, args)
+        yield
+
+    monkeypatch.setattr(torch.autograd, "_profiler_enabled", lambda: True)
+    monkeypatch.setattr(torch.profiler, "record_function", record)
+
+
+@contextmanager
+def capture_cpu_event_names(*prefixes: str) -> Iterator[list[str]]:
+    """Populate the list with matching CPU event names when the profiler stops."""
+    names: list[str] = []
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        yield names
+    names.extend(
+        event.name for event in profile.events() if not prefixes or event.name.startswith(prefixes)
+    )
 
 
 @contextmanager

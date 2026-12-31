@@ -47,8 +47,10 @@ def _patch_cpu_init(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
-    def _fake_register(slots: Any, topk: int, repeat_count: int = 1, *, aux_stream: Any = None):
-        del topk, repeat_count, aux_stream
+    def _fake_register(
+        slots: Any, topk: int, repeat_count: int = 1, *, view: Any = None, aux_stream: Any = None
+    ):
+        del topk, repeat_count, view, aux_stream
         return SimpleNamespace(slots=slots, _order=None, online=False)
 
     monkeypatch.setattr(ep_mod.EplbLayer, "register", staticmethod(_fake_register))
