@@ -3096,6 +3096,13 @@ def test_flat_aliases_drive_runtime_and_schema(
             (None, 0, 0.5),
             (-0.1, 1, "bad"),
         ),
+        (
+            "mm_preprocessor_cache_max_bytes",
+            "MultimodalConfig",
+            "preprocessor_cache_max_bytes",
+            (0, 1 << 32),
+            (-1, 1.5, None, "4GiB"),
+        ),
     ],
 )
 def test_disagg_flat_fields_reuse_nested_schemas(

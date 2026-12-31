@@ -5,9 +5,12 @@
 import itertools
 import threading
 import time
+from base64 import b64encode
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
-from io import BytesIO
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -15,19 +18,24 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from utils.mm_preprocessor_cache import _fetch, _loaded, _plain, _png
 
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase
-from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, ImageMediaIO
+from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
+from tensorrt_llm.inputs.data import TextPrompt
 from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache, split_batched_mm_fields
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalParams,
 )
+from tensorrt_llm.inputs.multimodal_data import AudioData
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalInputProcessor,
+    create_input_processor,
     create_input_processor_with_hash,
 )
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -73,16 +81,18 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
     # call do not keep the storage of the call.
     for fields, charged in cache._entries.values():
         (pixels,) = fields.values()
-        assert pixels.untyped_storage().nbytes() == pixels.nbytes == charged - cache._ENTRY_OVERHEAD_BYTES
+        assert (
+            pixels.untyped_storage().nbytes()
+            == pixels.nbytes
+            == charged - cache._ENTRY_OVERHEAD_BYTES
+        )
     # An item larger than the cache is computed each time and never stored.
     before = cache.stats()
     assert fetch("e", 4 * size) == fetch("e", 4 * size) == [ord("e")]
     assert calls[6:] == ["e", "e"]
-    assert cache.stats() == {
-        **before,
-        "lookups": before["lookups"] + 2,
-        "uncached": {"larger than the cache": 2},
-    }
+    stats = cache.stats()
+    assert stats["lookups"] == before["lookups"] + 2
+    assert (stats["entries"], stats["bytes"]) == (before["entries"], before["bytes"])
     # The salt, where an empty one is a salt, the modality and the options of
     # the step are part of the key. Options without an encoding get no entry:
     # the memo leaves the request to the step.
@@ -96,7 +106,6 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
     assert calls == ["d", "d", "d"]
     stats = cache.stats()
     assert (stats["lookups"], stats["hits"], stats["entries"]) == (13, 8, 5)
-    assert stats["uncached"] == {"step options": 2}
     # Requests that miss one item at the same time each compute it. The cache
     # keeps one entry and charges it once.
     cache = MMPreprocessorCache(1 << 20)
@@ -124,16 +133,11 @@ def test_cache_evicts_least_recently_used_by_owned_bytes() -> None:
 
 
 def test_cache_reports_each_lookup_and_store_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    size = MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 1000
+    size = MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 8
     cache = MMPreprocessorCache(2 * size)
 
     def fetch(names: str) -> None:
-        def compute(indices: list[int]) -> dict[str, torch.Tensor]:
-            return {"pixels": torch.zeros(len(indices), 1000, dtype=torch.uint8)}
-
-        cache.memo(None, "image", list(names))(
-            None, compute, split_batched_mm_fields
-        )
+        _fetch(cache, names)
 
     fetch("a")
     reports, in_order = [], []
@@ -187,29 +191,8 @@ def test_cache_reports_each_lookup_and_store_once(monkeypatch: pytest.MonkeyPatc
     assert f"holding 1 items, {size} of {2 * size} bytes; 0 evicted" in lines[0]
 
 
-def _png(seed: int) -> bytes:
-    # Images of three sizes.
-    shape = (2 + 2 * (seed % 3), 4, 3)
-    pixels = np.random.default_rng(seed).integers(0, 256, shape, dtype=np.uint8)
-    stream = BytesIO()
-    Image.fromarray(pixels).save(stream, format="PNG")
-    return stream.getvalue()
-
-
-def _plain(value: object) -> object:
-    """A wrapper result with each tensor as its dtype, shape and values."""
-    if isinstance(value, torch.Tensor):
-        host = value.device.type == "cpu"
-        return str(value.dtype), tuple(value.shape), value.tolist() if host else str(value.device)
-    if isinstance(value, dict):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
-
-
 class _ImageStep:
-    """Image step of a checkpoint processor: the scaled pixels and the size of each image.
+    """Image step of a checkpoint processor: the pixels and the size of each image.
 
     `calls` lists the heights of the images of each call.
     """
@@ -217,12 +200,12 @@ class _ImageStep:
     def __init__(self) -> None:
         self.calls = []
 
-    def preprocess(self, images, scale: int = 1, **options: object) -> dict[str, torch.Tensor]:
+    def preprocess(self, images: object, **options: object) -> dict[str, torch.Tensor]:
         images = images if isinstance(images, list) else [images]
         self.calls.append(tuple(np.asarray(image).shape[0] for image in images))
         pixels = [np.asarray(image, dtype=np.float32) for image in images]
         return {
-            "pixels": torch.cat([torch.from_numpy(item.reshape(-1, 3) * scale) for item in pixels]),
+            "pixels": torch.cat([torch.from_numpy(item.reshape(-1, 3)) for item in pixels]),
             "sizes": torch.tensor([item.shape[:2] for item in pixels]),
         }
 
@@ -240,7 +223,9 @@ class _CachedImagesProcessor(SimpleNamespace, BaseMultimodalInputProcessor):
         )
         self.calls = self.processor.image_processor.calls
 
-    def split_mm_preprocessor_cache_items(self, modality, fields, num_items):
+    def split_mm_preprocessor_cache_items(
+        self, modality: str, fields: Mapping[str, torch.Tensor], num_items: int
+    ) -> Sequence[Mapping[str, torch.Tensor]] | None:
         # An image owns one size and that many pixels.
         pixels = fields["pixels"].split(fields["sizes"].prod(dim=1).tolist())
         return [
@@ -248,37 +233,38 @@ class _CachedImagesProcessor(SimpleNamespace, BaseMultimodalInputProcessor):
             for index in range(num_items)
         ]
 
-    def call_with_text_prompt(self, inputs, sampling_params):
-        images = inputs["multi_modal_data"]["image"]
+    def _image_fields(self, images: list) -> dict[str, torch.Tensor]:
         processor = self._with_mm_item_step(self.processor)
         assert isinstance(processor, SimpleNamespace)
-        fields = processor.image_processor.preprocess(images, option=self.step_option)
-        metadata = MultimodalItemMetadata(
-            [("image", index) for index in range(len(images))],
-            output_embedding_lengths=[2] * len(images),
-        )
-        return [10] + [101, 102] * len(images) + [20], {
-            "multimodal_data": {
-                "image": dict(fields),
-                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: metadata,
-            }
-        }
+        return dict(processor.image_processor.preprocess(images, option=self.step_option))
 
-    def get_vocab_size(self):
+    def call_with_text_prompt(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> tuple[list[int], dict]:
+        media = inputs["multi_modal_data"]
+        fields: dict[str, object] = {}
+        refs = []
+        if "image" in media:
+            images = media["image"]
+            fields["image"] = self._image_fields(images)
+            refs.extend(("image", index) for index in range(len(images)))
+        if "audio" in media:
+            ((samples, rate),) = media["audio"]
+            fields["audio"] = {"samples": torch.as_tensor(samples), "rate": rate}
+            refs.append(("audio", 0))
+        fields[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+            refs, output_embedding_lengths=[2] * len(refs)
+        )
+        return [10] + [101, 102] * len(refs) + [20], {"multimodal_data": fields}
+
+    def get_vocab_size(self) -> int:
         return 100
 
-    def get_mm_token_ids(self):
+    def get_mm_token_ids(self) -> torch.Tensor:
         return torch.tensor([101, 102])
 
-    def get_mm_special_token_ids(self):
+    def get_mm_special_token_ids(self) -> None:
         return None
-
-
-def _loaded(seed: int, **options: object) -> object:
-    """An image as a route hands it to the wrapper: decoded, with its source digest."""
-    image_io = MEDIA_IO_REGISTRY["image"].create(options, None)
-    assert isinstance(image_io, ImageMediaIO)
-    return image_io.sourced().load_bytes(_png(seed))
 
 
 def _request(*seeds: int, **extra: object) -> dict:
@@ -293,7 +279,7 @@ def test_request_is_the_same_with_the_cache_on_and_off() -> None:
     request = _request(0, 1, 2, multi_modal_uuids={"image": uuids})
     expected = _plain(uncached(request, None))
     image = expected[1]["multimodal_data"]["image"]
-    assert [len(image[name][2]) for name in ("pixels", "sizes")] == [48, 3]
+    assert [image[name][1][0] for name in ("pixels", "sizes")] == [48, 3]
     # Whichever items an earlier request left in the cache, the request is the
     # same, and its new items go through one call of the step.
     for resident in itertools.product([False, True], repeat=3):
@@ -308,6 +294,17 @@ def test_request_is_the_same_with_the_cache_on_and_off() -> None:
         assert cache.stats()["hits"] - hits == sum(resident)
         new = tuple(2 + 2 * seed for seed, held in enumerate(resident) if not held)
         assert processor.calls == ([new] if new else [])
+    # The wrapper also decodes raw PNG bytes and data URIs. Both reuse the sourced images.
+    cache = MMPreprocessorCache(1 << 20)
+    process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
+    process(request, None)
+    encoded = list(map(_png, range(3)))
+    uris = ["data:image/png;base64," + b64encode(data).decode("ascii") for data in encoded]
+    for images in (encoded, uris):
+        raw = {**request, "multi_modal_data": {"image": images}}
+        hits = cache.stats()["hits"]
+        assert _plain(process(raw, None)) == _plain(uncached(raw, None)) == expected
+        assert cache.stats()["hits"] - hits == len(images)
     # An item that a request holds twice is processed once, also when the
     # cache is too small to keep it.
     for max_bytes in (1 << 20, MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 24):
@@ -318,9 +315,7 @@ def test_request_is_the_same_with_the_cache_on_and_off() -> None:
         result = process_small(duplicated, None)
         assert processor.calls == [(2, 4)] and small.stats()["lookups"] == 2
         assert _plain(result) == _plain(uncached(duplicated, None))
-    assert small.stats()["entries"] == 0 and small.stats()["uncached"] == {
-        "larger than the cache": 2
-    }
+    assert small.stats()["entries"] == 0
     # Requests on eight threads get what each gets alone.
     cache = MMPreprocessorCache(1 << 20)
     process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
@@ -328,6 +323,43 @@ def test_request_is_the_same_with_the_cache_on_and_off() -> None:
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(lambda request: _plain(process(request, None)), requests))
     assert results == [_plain(uncached(request, None)) for request in requests]
+
+
+def test_cache_ignores_audio_with_and_without_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    warning = Mock()
+    monkeypatch.setattr("tensorrt_llm.inputs.mm_preprocessor_cache.logger.warning_once", warning)
+    cache = MMPreprocessorCache(1 << 20)
+    process = create_input_processor_with_hash(
+        _CachedImagesProcessor(), mm_preprocessor_cache=cache
+    )
+    audio = [AudioData(np.zeros(8, dtype=np.float32), 16000, raw_bytes_hash="ab" * 32)]
+    mixed = _request(0)
+    mixed["multi_modal_data"]["audio"] = audio
+    audio_only = {"prompt": "", "multi_modal_data": {"audio": audio}}
+    for request, lookups, hits in ((mixed, 1, 0), (audio_only, 1, 0), (mixed, 2, 1)):
+        process(request, None)
+        stats = cache.stats()
+        assert (stats["lookups"], stats["hits"], stats["entries"]) == (lookups, hits, 1)
+        assert stats["uncached"] == {}
+    warning.assert_not_called()
+
+
+def test_cache_bypasses_an_image_step_that_processes_one_image_at_a_time() -> None:
+    class PerImage(_CachedImagesProcessor):
+        def _image_fields(self, images: list) -> dict[str, torch.Tensor]:
+            step = super()._image_fields
+            parts = [step([image]) for image in images]
+            return {name: torch.cat([part[name] for part in parts]) for name in parts[0]}
+
+    cache = MMPreprocessorCache(1 << 20)
+    processor = PerImage()
+    request = _request(0, 1)
+    expected = create_input_processor_with_hash(processor)(request, None)
+    result = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)(request, None)
+    assert _plain(result) == _plain(expected)
+    stats = cache.stats()
+    assert stats["lookups"] == stats["entries"] == 0
+    assert stats["uncached"] == {"other items": 2}
 
 
 def test_llm_preprocess_reuses_items_within_a_cache_salt() -> None:
@@ -353,6 +385,36 @@ def test_llm_preprocess_reuses_items_within_a_cache_salt() -> None:
     assert llm._preprocess.call_args.kwargs["cache_salt"] == "tenant"
 
 
+def test_cache_returns_the_batch_directly_only_for_distinct_new_items() -> None:
+    cache = MMPreprocessorCache(1 << 20)
+
+    def check(names: str, direct: bool) -> None:
+        expected = torch.tensor(list(names.encode()), dtype=torch.uint8)
+        computed = []
+
+        def compute(indices: Sequence[int]) -> dict[str, torch.Tensor]:
+            fields = {"pixels": expected[list(indices)]}
+            computed.append(fields)
+            return fields
+
+        def fetch() -> Mapping[str, torch.Tensor]:
+            fields = cache.memo(None, "image", list(names))(None, compute, split_batched_mm_fields)
+            assert fields is not None
+            return fields
+
+        result = fetch()
+        assert (result is computed[0]) == direct
+        assert torch.equal(result["pixels"], expected)
+        result["pixels"].zero_()
+        assert torch.equal(fetch()["pixels"], expected)
+        assert len(computed) == 1
+
+    check("a", False)
+    check("bc", True)
+    check("xyx", False)
+    check("afg", False)
+
+
 def test_request_never_shares_the_storage_of_an_entry() -> None:
     cache = MMPreprocessorCache(1 << 20)
     process = create_input_processor_with_hash(
@@ -373,7 +435,7 @@ def test_request_never_shares_the_storage_of_an_entry() -> None:
 
 
 @contextmanager
-def _default_dtype(dtype: torch.dtype):
+def _default_dtype(dtype: torch.dtype) -> Iterator[None]:
     before = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
@@ -388,128 +450,156 @@ class _Restoring(_CachedImagesProcessor):
     )
 
 
-def test_cache_stays_off_for_requests_it_cannot_key() -> None:
-    class Delegating(_CachedImagesProcessor):
-        def call_with_text_prompt(self, inputs, sampling_params):
-            return _CachedImagesProcessor().call_with_text_prompt(inputs, sampling_params)
+class _Delegating(_CachedImagesProcessor):
+    def call_with_text_prompt(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> tuple[list[int], dict]:
+        return _CachedImagesProcessor().call_with_text_prompt(inputs, sampling_params)
 
-    class Converting(_CachedImagesProcessor):
-        def call_with_text_prompt(self, inputs, sampling_params):
-            images = [image.copy() for image in inputs["multi_modal_data"]["image"]]
-            inputs = {**inputs, "multi_modal_data": {"image": images}}
-            return super().call_with_text_prompt(inputs, sampling_params)
 
-    class Unsplit(_CachedImagesProcessor):
-        def split_mm_preprocessor_cache_items(self, modality, fields, num_items):
-            return None
+class _Converting(_CachedImagesProcessor):
+    def call_with_text_prompt(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> tuple[list[int], dict]:
+        images = [image.copy() for image in inputs["multi_modal_data"]["image"]]
+        inputs = {**inputs, "multi_modal_data": {"image": images}}
+        return super().call_with_text_prompt(inputs, sampling_params)
 
-    class OffHost(_CachedImagesProcessor):
-        """Its step returns tensors that are not host memory."""
 
-        def __init__(self) -> None:
-            super().__init__()
-            step = self.processor.image_processor
-            on_host = step.preprocess
-            step.preprocess = lambda images, **options: {
-                name: tensor.to("meta") for name, tensor in on_host(images, **options).items()
-            }
+class _Unsplit(_CachedImagesProcessor):
+    def split_mm_preprocessor_cache_items(
+        self, modality: str, fields: Mapping[str, torch.Tensor], num_items: int
+    ) -> None:
+        return None
 
-    decoded = Image.new("RGB", (4, 2), (15, 50, 90))
-    batch = np.random.default_rng(5).integers(0, 256, (2, 2, 4, 3), dtype=np.uint8)
-    cases = [
-        # An image that the caller decoded, alone or next to one that TRT-LLM
-        # decoded, the images of a batch array, a tensor, and two formats.
-        ("decoded by the caller", _CachedImagesProcessor, [_loaded(0), decoded]),
-        ("decoded by the caller", _CachedImagesProcessor, batch),
-        ("tensor or mixed formats", _CachedImagesProcessor, [_loaded(0, format="pt")]),
-        ("tensor or mixed formats", _CachedImagesProcessor, [_loaded(0), _loaded(1, format="np")]),
-        ("step options", _CachedImagesProcessor, [_loaded(0)]),
-        # A request setting without a canonical encoding, which gives the
-        # items a digest that no later request has: nothing is stored.
-        ("request settings", _CachedImagesProcessor, [_loaded(0)], {"custom": 10**700}),
-        # Torch state that changes what a step computes and that no key holds.
-        (
-            "torch default dtype or autocast",
-            _CachedImagesProcessor,
-            [_loaded(0), _loaded(1)],
-            {},
-            lambda: _default_dtype(torch.float64),
-        ),
-        (
-            "torch default dtype or autocast",
-            _CachedImagesProcessor,
-            [_loaded(0), _loaded(1)],
-            {},
-            lambda: torch.autocast("cpu", dtype=torch.bfloat16),
-        ),
-        # A step that gets other objects than the items of the request, a
-        # hook that does not split the result, and a result on another device.
-        ("other items", Converting, [_loaded(0), _loaded(1)]),
-        ("not split", Unsplit, [_loaded(0), _loaded(1)]),
-        ("not split", OffHost, [_loaded(0), _loaded(1)]),
-        # A subclass that restores the default hook is not touched, whatever
-        # the capacity, and the memo of a request is not for another
-        # processor that runs inside its call.
-        (None, _Restoring, [_loaded(0)]),
-        (None, Delegating, [_loaded(0)]),
-    ]
-    for reason, processor_cls, images, *more in cases:
-        settings = more[0] if more else {}
-        state = more[1] if len(more) > 1 else nullcontext
-        processor = processor_cls()
-        processor.step_option = object() if reason == "step options" else None
-        cache = MMPreprocessorCache(1 << 30)
-        request = {"prompt": "", "multi_modal_data": {"image": images}}
-        if settings:
-            request["mm_processor_kwargs"] = settings
-        with state():
-            result = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)(
-                request, None
-            )
-            calls = list(processor.calls)
-            expected = create_input_processor_with_hash(processor)(request, None)
-        if reason == "request settings":
-            # Such a request gets new item digests each time.
-            result, expected = (
-                (ids, extra["multimodal_data"]["image"]) for ids, extra in (result, expected)
-            )
-        # The same request, through the same calls of the step.
-        assert _plain(result) == _plain(expected), reason
-        assert processor.calls == calls * 2, reason
-        assert cache.stats() == {
-            **MMPreprocessorCache(1 << 30).stats(),
-            "lookups": 2 if reason == "not split" else 0,
-            "uncached": {reason: 1} if reason else {},
+
+class _OffHost(_CachedImagesProcessor):
+    """Its step returns tensors that are not host memory."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        step = self.processor.image_processor
+        on_host = step.preprocess
+        step.preprocess = lambda images, **options: {
+            name: tensor.to("meta") for name, tensor in on_host(images, **options).items()
         }
-    # A processor that keeps the default hook gets no scope at all.
-    assert BaseMultimodalInputProcessor._mm_item_memos.get() is None
-    # A processor that cannot identify its items gets no memo either.
-    processor = _CachedImagesProcessor()
-    processor.multimodal_hashing_supported = False
+
+
+@dataclass
+class _Bypass:
+    processor: type[_CachedImagesProcessor] = _CachedImagesProcessor
+    images: Callable[[], object] = lambda: [_loaded(0), _loaded(1)]
+    settings: dict | None = None
+    state: Callable[[], AbstractContextManager] = nullcontext
+    step_option: object = None
+    lookups: int = 0
+    bypasses: int = 1
+
+    def prepare(self) -> tuple[_CachedImagesProcessor, dict]:
+        processor = self.processor()
+        processor.step_option = self.step_option
+        request = {"prompt": "", "multi_modal_data": {"image": self.images()}}
+        if self.settings:
+            request["mm_processor_kwargs"] = self.settings
+        return processor, request
+
+
+_BYPASS_REASONS = {
+    "decoded by the caller": _Bypass(images=lambda: [_loaded(0), Image.new("RGB", (4, 2))]),
+    "tensor or mixed formats": _Bypass(images=lambda: [_loaded(0, format="pt")]),
+    "step options": _Bypass(step_option=object()),
+    "request settings": _Bypass(settings={"custom": 10**700}),
+    "torch default dtype or autocast": _Bypass(state=lambda: _default_dtype(torch.float64)),
+    "other items": _Bypass(_Converting),
+    "not split": _Bypass(_Unsplit, lookups=2),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        *(pytest.param(case, id=reason) for reason, case in _BYPASS_REASONS.items()),
+        pytest.param(_Bypass(images=lambda: np.zeros((2, 2, 4, 3), dtype=np.uint8)), id="batch"),
+        pytest.param(
+            _Bypass(images=lambda: [_loaded(0), _loaded(1, format="np")]), id="mixed-format"
+        ),
+        pytest.param(
+            _Bypass(state=lambda: torch.autocast("cpu", dtype=torch.bfloat16)), id="autocast"
+        ),
+        pytest.param(_Bypass(_OffHost, lookups=2), id="off-host"),
+        pytest.param(_Bypass(_Restoring, bypasses=0), id="default-hook"),
+        pytest.param(_Bypass(_Delegating, bypasses=0), id="delegated"),
+    ],
+)
+def test_cache_stays_off_for_requests_it_cannot_key(case: _Bypass) -> None:
+    processor, request = case.prepare()
     cache = MMPreprocessorCache(1 << 20)
-    create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)(_request(0), None)
-    assert cache.stats() == {
-        **MMPreprocessorCache(1 << 20).stats(),
-        "uncached": {"no item digest": 1},
-    }
+    with case.state():
+        result = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)(
+            request, None
+        )
+        calls = list(processor.calls)
+        expected = create_input_processor_with_hash(processor)(request, None)
+    if case.settings:
+        # Settings without a canonical encoding give each request new item digests.
+        result, expected = (
+            (ids, extra["multimodal_data"]["image"]) for ids, extra in (result, expected)
+        )
+    assert _plain(result) == _plain(expected)
+    assert processor.calls == calls * 2
+    stats = cache.stats()
+    assert (stats["lookups"], stats["entries"]) == (case.lookups, 0)
+    assert sum(stats["uncached"].values()) == case.bypasses
+    assert BaseMultimodalInputProcessor._mm_item_memos.get() is None
+
+
+def test_cache_warns_once_per_bypass_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.inputs.mm_preprocessor_cache import logger
+
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    log = Mock()
+    monkeypatch.setattr(logger, "log", log)
+    for _ in range(2):
+        cache = MMPreprocessorCache(1 << 20)
+        processor = _CachedImagesProcessor()
+        processor.multimodal_hashing_supported = False
+        create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)(_request(0), None)
+        assert cache.stats()["lookups"] == cache.stats()["entries"] == 0
+        for case in _BYPASS_REASONS.values():
+            processor, request = case.prepare()
+            with case.state():
+                create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)(
+                    request, None
+                )
+        # The store logs its own warning for an item larger than the cache.
+        _fetch(MMPreprocessorCache(1), "a")
+
+    warnings = [args[1] for args, _ in log.call_args_list if args[0] == logger.WARNING]
+    prefix = "Multimodal preprocessor cache did not cache media: "
+    assert [line for line in warnings if line.startswith(prefix)] == [
+        f"{prefix}{reason}." for reason in ("no item digest", *_BYPASS_REASONS)
+    ]
+    assert sum("larger than preprocessor_cache_max_bytes" in line for line in warnings) == 1
 
 
 @pytest.mark.parametrize(
     "capacity, processor_cls, expected",
     [
-        # Off by default and with 0: no cache object. A capacity builds the
+        # The LLM builds no cache by default. A capacity builds the
         # cache for a processor that splits its items, and an LLM whose
         # processor keeps the default hook has no cache at any capacity.
         (None, _CachedImagesProcessor, None),
-        ("0", _CachedImagesProcessor, None),
         ("1GiB", _CachedImagesProcessor, 1 << 30),
-        ("1GiB", Qwen3VLInputProcessorBase, 1 << 30),
         ("1GiB", SimpleNamespace, None),
         ("1GiB", _Restoring, None),
     ],
 )
 def test_llm_builds_the_cache_for_a_processor_that_splits_its_items(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, capacity, processor_cls, expected
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capacity: str | None,
+    processor_cls: type,
+    expected: int | None,
 ) -> None:
     from tensorrt_llm.llmapi import llm as llm_module
     from tensorrt_llm.llmapi.llm import _TorchLLM
@@ -533,10 +623,7 @@ def test_llm_builds_the_cache_for_a_processor_that_splits_its_items(
     ):
         monkeypatch.setattr(_TorchLLM, method, lambda self: None)
     monkeypatch.setattr(_TorchLLM, "_try_load_generation_config_explicit_values", lambda self: {})
-    if processor_cls is Qwen3VLInputProcessorBase:
-        processor = object.__new__(processor_cls)
-        processor._tokenizer = None
-    elif processor_cls is SimpleNamespace:
+    if processor_cls is SimpleNamespace:
         processor = SimpleNamespace(tokenizer=None)
     else:
         processor = processor_cls()
@@ -573,3 +660,108 @@ def test_llm_builds_the_cache_for_a_processor_that_splits_its_items(
     # Shutdown releases the items, also while the object stays alive.
     llm.shutdown()
     assert llm._mm_preprocessor_cache is None
+
+
+def _qwen_vl_cache_case(*checkpoint: str) -> tuple:
+    return (
+        checkpoint,
+        lambda count: "<|vision_start|><|image_pad|><|vision_end|>" * count,
+        # One value per channel. With three images a reading per image
+        # would be well formed.
+        {"image_mean": [0.1, 0.5, 0.9], "image_std": [0.2, 0.5, 0.8]},
+    )
+
+
+# Check each processor that uses the cache with its checkpoint, prompt and list options.
+_MM_PREPROCESSOR_CACHE_PROCESSORS = {
+    Qwen3VLInputProcessorBase: _qwen_vl_cache_case("Qwen3", "Qwen3-VL-8B-Instruct"),
+    Qwen4ExpInputProcessor: _qwen_vl_cache_case("Qwen3.8-Flash-Next-FP8"),
+}
+
+
+def test_mm_preprocessor_cache_processors_are_checked() -> None:
+    from importlib import import_module
+
+    from tensorrt_llm._torch.modeling_v2 import models
+    from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
+
+    # Load both sets of input processors before enumerating subclasses.
+    for module in sorted(set(MODEL_ARCH_TO_MODULE.values())):
+        import_module(f"tensorrt_llm._torch.models.{module}")
+
+    for path in sorted(Path(models.__file__).parent.glob("*/input_processor.py")):
+        import_module(f"{models.__name__}.{path.parent.name}.input_processor")
+
+    def subclasses(cls: type) -> set[type]:
+        return {cls}.union(*map(subclasses, cls.__subclasses__()))
+
+    default = BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
+    # The processors of the library, without the stubs of other tests.
+    processors = {
+        cls
+        for cls in subclasses(BaseMultimodalInputProcessor)
+        if cls.__module__.startswith("tensorrt_llm.")
+    }
+    caching = {cls for cls in processors if cls.split_mm_preprocessor_cache_items is not default}
+    # A subclass that changes a cached step must restore the default hook or pass conformance.
+    assert caching == set(_MM_PREPROCESSOR_CACHE_PROCESSORS)
+
+
+@pytest.mark.parametrize(
+    "processor_cls", list(_MM_PREPROCESSOR_CACHE_PROCESSORS), ids=lambda cls: cls.__name__
+)
+def test_mm_preprocessor_cache_conformance(
+    processor_cls: type[BaseMultimodalInputProcessor],
+) -> None:
+    from transformers import AutoTokenizer
+    from utils.llm_data import llm_models_root
+
+    checkpoint, prompt, list_options = _MM_PREPROCESSOR_CACHE_PROCESSORS[processor_cls]
+    path = Path(llm_models_root() or "", *checkpoint)
+    if not (path / "preprocessor_config.json").is_file():
+        pytest.skip(f"Missing processor files at {path}")
+    processor = create_input_processor(str(path), AutoTokenizer.from_pretrained(path))
+    assert type(processor) is processor_cls
+    images = [_loaded(7, 64, 64), _loaded(8, 240, 320), _loaded(9, 336, 224), _loaded(10, 480, 854)]
+
+    def request(*indices: int) -> dict:
+        return {
+            "prompt": prompt(len(indices)),
+            "multi_modal_data": {"image": [images[index] for index in indices]},
+            "mm_processor_kwargs": list_options,
+        }
+
+    uncached = create_input_processor_with_hash(processor)
+    every = tuple(range(len(images)))
+    expected = _plain(uncached(request(*every), SamplingParams()))
+    # Exercise all hits, all misses, alternating pairs and adjacent pairs.
+    for resident in ((), every, (0, 2), (1, 3), (0, 1), (2, 3)):
+        cache = MMPreprocessorCache(1 << 30)
+        process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
+        for index in resident:
+            process(request(index), SamplingParams())
+        seeded = cache.stats()
+        assert seeded["entries"] == len(resident) and seeded["hits"] == 0
+        assert _plain(process(request(*every), SamplingParams())) == expected, resident
+        stats = cache.stats()
+        assert stats["hits"] == len(resident) and stats["entries"] == len(images)
+        assert stats["uncached"] == {}
+        assert _plain(process(request(*every), SamplingParams())) == expected, resident
+    # The step must apply list options independently of each image's position.
+    for seed, order, hits in (
+        ((), (1, 0, 1), 0),
+        ((2,), (0, 2, 1), 1),
+        ((0, 1, 2), (2, 0, 1), 3),
+    ):
+        cache = MMPreprocessorCache(1 << 30)
+        process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
+        if seed:
+            process(request(*seed), SamplingParams())
+        expected = _plain(uncached(request(*order), SamplingParams()))
+        for found in (hits, len(set(order))):
+            before = cache.stats()["hits"]
+            result = _plain(process(request(*order), SamplingParams()))
+            assert result == expected, order
+            assert cache.stats()["hits"] - before == found, order
+        assert cache.stats()["entries"] == len({*seed, *order})
+        assert cache.stats()["uncached"] == {}

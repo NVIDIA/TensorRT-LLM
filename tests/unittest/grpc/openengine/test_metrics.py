@@ -285,13 +285,12 @@ async def _serving() -> None:
 
 
 async def _multiprocess(attached: bool) -> None:
-    import torch
+    # This worker runs as a script outside the pytest import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from utils.mm_preprocessor_cache import _fetch
 
     from tensorrt_llm.grpc.openengine.metrics import OpenEngineMetrics
-    from tensorrt_llm.inputs.mm_preprocessor_cache import (
-        MMPreprocessorCache,
-        split_batched_mm_fields,
-    )
+    from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
 
     def get_stats(timeout):
         del timeout
@@ -317,11 +316,7 @@ async def _multiprocess(attached: bool) -> None:
     metrics = OpenEngineMetrics(llm, "test-model", "127.0.0.1", 0, owner=not attached)
     metrics.record_result(SimpleNamespace(candidate_metrics=[_result_metrics(1, 2)]))
     for _ in range(2):  # One miss, then one hit.
-        cache.memo(None, "image", ["a"])(
-            None,
-            lambda indices: {"pixels": torch.zeros(1, 8, dtype=torch.uint8)},
-            split_batched_mm_fields,
-        )
+        _fetch(cache, "a")
     await metrics.start()
     try:
         if attached:

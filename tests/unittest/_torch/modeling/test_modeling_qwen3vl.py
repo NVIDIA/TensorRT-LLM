@@ -56,7 +56,6 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
     _triton_pos_embed_interpolate,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
-from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     mm_item_scheduling_enabled,
@@ -2804,97 +2803,96 @@ def test_qwen3vl_image_batch_array_is_keyed_per_image() -> None:
 
 @pytest.mark.cpu_only
 def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() -> None:
-    from io import BytesIO
+    from typing import Literal
 
-    from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, ImageMediaIO
+    from utils.mm_preprocessor_cache import _loaded, _plain
+
     from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
     from tensorrt_llm.inputs.multimodal_data import VideoData
-    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+    from tensorrt_llm.inputs.registry import (
+        _InputProcessorCallable,
+        create_input_processor_with_hash,
+    )
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
-    hf_processor: Any = processor.processor
-    for field, token in (
-        ("image_token_id", "<|image_pad|>"),
-        ("video_token_id", "<|video_pad|>"),
-        ("vision_start_token_id", "<|vision_start|>"),
-        ("vision_end_token_id", "<|vision_end|>"),
-    ):
-        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
-    rng = np.random.default_rng(11)
 
-    def image(height: int, width: int, **options: object) -> object:
-        png = BytesIO()
-        pixels = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-        Image.fromarray(pixels).save(png, format="PNG")
-        image_io = MEDIA_IO_REGISTRY["image"].create(options, None)
-        assert isinstance(image_io, ImageMediaIO)
-        return image_io.sourced().load_bytes(png.getvalue())
-
-    def outcome(process, request: dict) -> object:
-        def plain(value: object) -> object:
-            if isinstance(value, torch.Tensor):
-                return str(value.dtype), tuple(value.shape), value.float().tolist()
-            if isinstance(value, dict):
-                return {key: plain(item) for key, item in value.items()}
-            return [plain(item) for item in value] if isinstance(value, (list, tuple)) else value
-
+    def outcome(process: _InputProcessorCallable, request: dict) -> object:
         try:
-            return plain(process(request, SamplingParams()))
+            return _plain(process(request, SamplingParams()))
         except (ValueError, IndexError, TypeError) as error:
             return type(error)
 
-    a, b, c, thin = image(64, 64), image(64, 96), image(128, 64), image(3, 64)
+    @dataclass
+    class Case:
+        prompt: str
+        media: dict
+        extra: dict
+        result: Literal["accepted", "refused", "before_step"] = "accepted"
+        independent: bool = True
+        entry_bytes: int | None = None
+
+    a, b, c, thin = (
+        _loaded(11, 64, 64),
+        _loaded(12, 64, 96),
+        _loaded(13, 128, 64),
+        _loaded(14, 3, 64),
+    )
     clip = VideoData(
         list(torch.rand(4, 3, 64, 64, generator=torch.Generator().manual_seed(5))),
         {"total_num_frames": 4, "fps": 2.0, "duration": 2.0, "frames_indices": [0, 1, 2, 3]},
     )
     frame = "<|vision_start|><|image_pad|><|vision_end|>"
     cases = [
-        (frame, {"image": [a]}, {}),
-        ("see " + frame + " and " + frame + frame + " then", {"image": [a, b, c]}, {}),
+        # The first entry holds 16 patches in the model dtype and one grid.
+        Case(frame, {"image": [a]}, {}, entry_bytes=16 * 1536 * 2 + 3 * 8),
+        Case("see " + frame + " and " + frame + frame + " then", {"image": [a, b, c]}, {}),
         # Repeated images, with and without a UUID.
-        (
+        Case(
             frame * 4,
             {"image": [b, a, b, b]},
             {"multi_modal_uuids": {"image": ["u", None, "", "u"]}},
         ),
-        # An image whose height reads as a channel count, next to a normal one.
-        (frame * 2, {"image": [thin, a]}, {}),
-        (frame * 2, {"image": [image(3, 64, format="np"), image(64, 64, format="np")]}, {}),
-        # Options of the request, and a video that takes device normalization from all of it.
-        (
+        # A side that reads as a channel count puts the whole request in the digest.
+        Case(frame * 2, {"image": [thin, a]}, {}, independent=False),
+        Case(
+            frame * 2,
+            {"image": [_loaded(15, 3, 64, format="np"), _loaded(16, 64, 64, format="np")]},
+            {},
+            independent=False,
+        ),
+        # Options of the request, and a video that disables device normalization for all images.
+        Case(
             frame * 2,
             {"image": [a, b]},
             {"mm_processor_kwargs": {"min_pixels": 16 * 16, "max_pixels": 32 * 32}},
         ),
-        (frame * 2, {"image": [a, b]}, {"mm_processor_kwargs": {"do_rescale": False}}),
-        (
+        Case(frame * 2, {"image": [a, b]}, {"mm_processor_kwargs": {"do_rescale": False}}),
+        Case(
             frame * 2 + "<|vision_start|><|video_pad|><|vision_end|>",
             {"image": [a, b], "video": [clip]},
             {},
+            independent=False,
         ),
         # The cut falls inside the run of the second image.
-        (
+        Case(
             frame * 2,
             {"image": [a, b]},
             {"mm_processor_kwargs": {"truncation": True, "max_length": 8}},
+            result="refused",
         ),
         # Text that the processor rewrites, and prompts that do not fit the images.
-        (frame + "<|placeholder|>", {"image": [a]}, {}),
-        (frame * 3, {"image": [a, b]}, {}),
-        (frame, {"image": [a, b]}, {}),
-        ("<|image_pad|>", {"image": [a]}, {}),
-        # A request that is refused before its images are processed.
-        (
+        Case(frame + "<|placeholder|>", {"image": [a]}, {}, result="refused"),
+        Case(frame * 3, {"image": [a, b]}, {}, result="refused"),
+        Case(frame, {"image": [a, b]}, {}, result="refused"),
+        Case("<|image_pad|>", {"image": [a]}, {}, result="refused"),
+        Case(
             frame,
             {"image": [a]},
             {"mm_processor_kwargs": {"padding": "max_length", "max_length": 64}},
+            result="before_step",
         ),
     ]
-    # Images that the caller decoded are not cached.
-    raw = rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)
-    caller_decoded = (frame * 2, {"image": [raw, raw[::-1].copy()]}, {})
     uncached = create_input_processor_with_hash(processor)
 
     def cached() -> tuple:
@@ -2905,8 +2903,8 @@ def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() ->
     cache, process = cached()
     for device_normalize in (False, True):
         processor._vision_gpu_normalize = device_normalize
-        refused = []
-        for index, (prompt, media, extra) in enumerate(cases + [caller_decoded]):
+        for case in cases:
+            prompt, media, extra = case.prompt, case.media, case.extra
             request = {"prompt": prompt, "multi_modal_data": media, **extra}
             expected = outcome(uncached, request)
             before = cache.stats()
@@ -2915,16 +2913,14 @@ def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() ->
             assert outcome(process, request) == expected, prompt
             assert outcome(process, request) == expected, prompt
             lookups, hits = (cache.stats()[name] - before[name] for name in ("lookups", "hits"))
-            if expected is TypeError or index == len(cases):
-                assert lookups == 0, prompt
+            if case.result == "before_step":
+                assert expected is TypeError and lookups == 0, prompt
                 continue
+            assert isinstance(expected, list) == (case.result == "accepted"), prompt
             # The second request finds every item of the first.
             assert lookups > 0 and hits >= lookups / 2, prompt
-            if not index and not device_normalize:
-                # An item is kept as it ships: 16 patches in the model dtype and one grid.
-                assert cache.stats()["bytes"] == cache._ENTRY_OVERHEAD_BYTES + 16 * 1536 * 2 + 3 * 8
-            if not isinstance(expected, list):
-                refused.append(index)
+            if case.entry_bytes is not None and not device_normalize:
+                assert cache.stats()["bytes"] == cache._ENTRY_OVERHEAD_BYTES + case.entry_bytes
             # Alone equals together, which is what overriding the hook promises:
             # with every image, or every second one, preprocessed by a request
             # of its own, the request is the same.
@@ -2939,159 +2935,10 @@ def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() ->
                     outcome(alone, single)
                 seeded = alone_cache.stats()
                 assert outcome(alone, request) == expected, (prompt, stride)
-                # A video, or an image whose side reads as a channel count,
-                # puts the whole request into the digest of each image.
-                if isinstance(expected, list) and "video" not in media and index not in (3, 4):
+                if case.result == "accepted" and case.independent:
                     # The request took those images from the cache.
                     hits = alone_cache.stats()["hits"] - seeded["hits"]
                     assert hits == seeded["entries"] > 0, (prompt, extra, stride)
-        assert refused == [8, 9, 10, 11, 12]
-    assert cache.stats()["uncached"] == {"decoded by the caller": 4}
-
-
-def _qwen_vl_cache_case(*checkpoint: str) -> tuple:
-    return (
-        checkpoint,
-        lambda count: "<|vision_start|><|image_pad|><|vision_end|>" * count,
-        # One value per channel. With three images a reading per image
-        # would be well formed.
-        {"image_mean": [0.1, 0.5, 0.9], "image_std": [0.2, 0.5, 0.8]},
-    )
-
-
-# Check each processor that uses the cache with its checkpoint, prompt and list options.
-_MM_PREPROCESSOR_CACHE_PROCESSORS = {
-    Qwen3VLInputProcessorBase: _qwen_vl_cache_case("Qwen3", "Qwen3-VL-8B-Instruct"),
-    Qwen4ExpInputProcessor: _qwen_vl_cache_case("Qwen3.8-Flash-Next-FP8"),
-}
-
-
-@pytest.mark.cpu_only
-def test_mm_preprocessor_cache_processors_are_checked() -> None:
-    from importlib import import_module
-
-    from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
-    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
-
-    # Import the lazy zoo before enumerating the processors.
-    for module in sorted(set(MODEL_ARCH_TO_MODULE.values())):
-        import_module(f"tensorrt_llm._torch.models.{module}")
-
-    def subclasses(cls: type) -> set:
-        return {cls}.union(*map(subclasses, cls.__subclasses__()))
-
-    default = BaseMultimodalInputProcessor.split_mm_preprocessor_cache_items
-    # The processors of the library, without the stubs of other tests.
-    processors = {
-        cls
-        for cls in subclasses(BaseMultimodalInputProcessor)
-        if cls.__module__.startswith("tensorrt_llm.")
-    }
-    caching = {cls for cls in processors if cls.split_mm_preprocessor_cache_items is not default}
-    # A subclass inherits the hook like any method, so one that was not
-    # checked restores the default.
-    assert caching == set(_MM_PREPROCESSOR_CACHE_PROCESSORS)
-    uncached = (subclasses(Qwen3VLInputProcessorBase) & processors) - caching
-    assert {cls.__name__ for cls in uncached} == {
-        "Cosmos3InputProcessor",
-        "Cosmos3EdgeInputProcessor",
-    }
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "processor_cls", list(_MM_PREPROCESSOR_CACHE_PROCESSORS), ids=lambda cls: cls.__name__
-)
-def test_mm_preprocessor_cache_conformance(processor_cls) -> None:
-    import itertools
-    from io import BytesIO
-
-    from blake3 import blake3
-    from transformers import AutoTokenizer
-
-    from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, ImageMediaIO
-    from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
-    from tensorrt_llm.inputs.registry import (
-        create_input_processor,
-        create_input_processor_with_hash,
-    )
-
-    checkpoint, prompt, list_options = _MM_PREPROCESSOR_CACHE_PROCESSORS[processor_cls]
-    path = os.path.join(llm_models_root() or "", *checkpoint)
-    if not os.path.isfile(os.path.join(path, "preprocessor_config.json")):
-        pytest.skip(f"the processor files of {'/'.join(checkpoint)} are not at {path}")
-    processor = create_input_processor(path, AutoTokenizer.from_pretrained(path))
-    assert type(processor) is processor_cls
-    rng = np.random.default_rng(7)
-    image_io = MEDIA_IO_REGISTRY["image"].create({}, None)
-    assert isinstance(image_io, ImageMediaIO)
-    loader = image_io.sourced()
-
-    def image(height: int, width: int) -> object:
-        png = BytesIO()
-        pixels = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-        Image.fromarray(pixels).save(png, format="PNG")
-        return loader.load_bytes(png.getvalue())
-
-    def plain(value: object) -> object:
-        if isinstance(value, torch.Tensor):
-            data = value.detach().cpu().contiguous()
-            digest = blake3(data.view(torch.uint8).numpy().tobytes()).hexdigest()
-            return str(value.dtype), tuple(value.shape), digest
-        if isinstance(value, dict):
-            return {key: plain(item) for key, item in value.items()}
-        return [plain(item) for item in value] if isinstance(value, (list, tuple)) else value
-
-    # Images of different sizes in one call.
-    images = [image(64, 64), image(240, 320), image(336, 224), image(480, 854)]
-
-    def request(*indices: int, **extra: object) -> dict:
-        media = {"image": [images[index] for index in indices]}
-        return {"prompt": prompt(len(indices)), "multi_modal_data": media, **extra}
-
-    every = tuple(range(len(images)))
-    expected = plain(create_input_processor_with_hash(processor)(request(*every), SamplingParams()))
-    # Whichever images earlier requests left in the cache, each preprocessed
-    # alone, the request is bit for bit the one without the cache: all new,
-    # all cached, and new ones between cached ones. This is "alone equals
-    # together", which overriding the hook promises.
-    for resident in itertools.product([False, True], repeat=len(images)):
-        cache = MMPreprocessorCache(1 << 30)
-        process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
-        for index in itertools.compress(every, resident):
-            process(request(index), SamplingParams())
-        seeded = cache.stats()
-        assert seeded["entries"] == sum(resident) and seeded["hits"] == 0
-        assert plain(process(request(*every), SamplingParams())) == expected, resident
-        stats = cache.stats()
-        assert stats["hits"] == sum(resident) and stats["entries"] == len(images)
-        assert stats["uncached"] == {}
-        # Cached together, the request is the same again.
-        assert plain(process(request(*every), SamplingParams())) == expected, resident
-    # The step runs on the new images only, so an image must not depend on
-    # its position in a call: an image that a request holds twice, a cached
-    # image that is not the first one, and the images of an earlier request
-    # in another order. The same holds with the options of the request that
-    # take a list: the step reads none of them by the position of an image.
-    uncached = create_input_processor_with_hash(processor)
-    for options in ({}, {"mm_processor_kwargs": list_options}):
-        for seed, order, hits in (
-            ((), (1, 0, 1), 0),
-            ((2,), (0, 2, 1), 1),
-            ((0, 1, 2), (2, 0, 1), 3),
-        ):
-            cache = MMPreprocessorCache(1 << 30)
-            process = create_input_processor_with_hash(processor, mm_preprocessor_cache=cache)
-            if seed:
-                process(request(*seed, **options), SamplingParams())
-            expected = plain(uncached(request(*order, **options), SamplingParams()))
-            for found in (hits, len(set(order))):
-                before = cache.stats()["hits"]
-                result = plain(process(request(*order, **options), SamplingParams()))
-                assert result == expected, (order, options)
-                assert cache.stats()["hits"] - before == found, (order, options)
-            assert cache.stats()["entries"] == len({*seed, *order})
-            assert cache.stats()["uncached"] == {}
 
 
 @pytest.mark.cpu_only

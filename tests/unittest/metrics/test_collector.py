@@ -19,13 +19,13 @@ from types import SimpleNamespace
 from typing import Dict
 
 import pytest
-import torch
 from prometheus_client import REGISTRY
+from utils.mm_preprocessor_cache import _fetch
 
 from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm.bindings.executor import IterationStats
-from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache, split_batched_mm_fields
+from tensorrt_llm.inputs.mm_preprocessor_cache import MMPreprocessorCache
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.collector import MAX_SPEC_DECODE_POSITION_LABELS, MetricsCollector
 from tensorrt_llm.metrics.enums import MetricNames, RequestEventTiming
@@ -199,8 +199,10 @@ class TestIterationStatsTopLevel:
             "trtllm_input_processing_queue_seconds_sum", collector.labels
         ) == pytest.approx(0.1)
 
-    def test_mm_preprocessor_cache_series_follow_the_attached_cache(self, collector):
-        def sample(name):
+    def test_mm_preprocessor_cache_series_follow_the_attached_cache(
+        self, collector: MetricsCollector
+    ) -> None:
+        def sample(name: str) -> float | None:
             return REGISTRY.get_sample_value(
                 f"trtllm_multimodal_preprocessor_cache_{name}", collector.labels
             )
@@ -212,19 +214,11 @@ class TestIterationStatsTopLevel:
         size = MMPreprocessorCache._ENTRY_OVERHEAD_BYTES + 8
         cache = MMPreprocessorCache(2 * size)
 
-        def fetch(names):
-            memo = cache.memo(None, "image", list(names))
-            memo(
-                None,
-                lambda indices: {"pixels": torch.zeros(len(indices), 8, dtype=torch.uint8)},
-                split_batched_mm_fields,
-            )
-
-        fetch("a")
+        _fetch(cache, "a")
         collector.observe_mm_preprocessor_cache(cache)
         assert [sample(name) for name in names] == [0, 0, 0, size, 1, 2 * size]
-        fetch("ab")
-        fetch("c")
+        _fetch(cache, "ab")
+        _fetch(cache, "c")
         assert [sample(name) for name in names] == [1, 2, 1, 2 * size, 2, 2 * size]
 
     def test_media_processing_is_labeled_per_item(self, collector):

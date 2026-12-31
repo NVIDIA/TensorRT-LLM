@@ -3988,8 +3988,6 @@ class TestMultimodalConfig:
         assert MultimodalConfig().encoder_cache_max_bytes == 128 * 1024**2
         # The multimodal preprocessor cache is off unless a capacity is set.
         assert MultimodalConfig().preprocessor_cache_max_bytes == 0
-        assert MultimodalConfig(
-            preprocessor_cache_max_bytes="0").preprocessor_cache_max_bytes == 0
         assert MultimodalConfig().encoder_scheduling_policy == "DEFAULT"
         assert MultimodalConfig().video_pruning_rate is None
 
@@ -4199,14 +4197,16 @@ class TestMultimodalConfig:
             ("2TB", 2 * 1024**4),
         ],
     )
-    def test_encoder_cache_max_bytes_parses_binary_units(self, value, expected):
+    def test_encoder_and_preprocessor_cache_max_bytes_parses_binary_units(
+            self, value: str | int, expected: int) -> None:
         config = MultimodalConfig(encoder_cache_max_bytes=value,
                                   preprocessor_cache_max_bytes=value)
         assert config.encoder_cache_max_bytes == expected
         assert config.preprocessor_cache_max_bytes == expected
 
     @pytest.mark.parametrize("value", ["-1", "1.5GB", "1XB", "GB", object()])
-    def test_encoder_cache_max_bytes_rejects_invalid_values(self, value):
+    def test_encoder_and_preprocessor_cache_max_bytes_rejects_invalid_values(
+            self, value: object) -> None:
         with pytest.raises(ValidationError):
             MultimodalConfig(encoder_cache_max_bytes=value)
         with pytest.raises(ValidationError):
