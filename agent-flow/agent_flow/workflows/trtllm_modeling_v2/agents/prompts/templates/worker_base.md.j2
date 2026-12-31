@@ -27,13 +27,15 @@ work and write.
   target and reports failed checks.
 - **The workflow's checks are the reference, not the only checks.** Start
   from `trtllm-modeling-v2 gate <test>` and the checks it runs: they use the
-  settings the verdicts use. The `e2e` and `boot` tests run the target's
+  settings the verdicts use. Dataset checks run the target's
   generated `test_e2e.py` (the flow writes it and its `e2e_cases.yaml` from the
-  spec; do not edit either), as CI does; `--datasets` runs a part of one. The
+  spec; do not edit either), as CI does. If the check specifies `pytest`,
+  `--datasets generate` still runs the configured nodes in full. The
   checks you name run when your work lands: do not run them first only to see
-  them pass. To debug, run the cheapest datasets that show what you are
-  debugging: `--datasets generate` for a load or an answer, the benchmark only
-  for a score. When they do not fit what the user asked for (a
+  them pass. To debug a generated case, run the cheapest dataset that shows
+  the problem. Use `--datasets generate` for a load or answer only if the
+  case includes `generate`. Run the benchmark only for a score. When they do
+  not fit what the user asked for (a
   benchmark subset, another benchmark or scoring, a check suited to this
   model), or do not reach a path your work changes, write a check of your
   own. Commit it with your work, and say in your summary what it checks, the
