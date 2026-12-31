@@ -284,6 +284,11 @@ class MMPreprocessorCache:
         """Count media that a caching processor handled without the cache."""
         with self._lock:
             self._uncached[reason] += 1
+        if reason != "larger than the cache":
+            logger.warning_once(
+                f"Multimodal preprocessor cache did not cache media: {reason}.",
+                key=f"mm_preprocessor_cache_bypass_{reason}",
+            )
 
     def stats(self) -> dict[str, Any]:
         """Return the counters of this cache.

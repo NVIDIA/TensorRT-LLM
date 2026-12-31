@@ -2991,7 +2991,12 @@ class _TorchLLM(BaseLLM):
         if self.args.enable_tokenization_cache_split_encode:
             enable_cache_split_encode(self.input_processor)
         capacity = self.args.multimodal_config.preprocessor_cache_max_bytes
-        if capacity:
+        if capacity and self.args.disable_mm_encoder:
+            logger.warning(
+                "multimodal_config.preprocessor_cache_max_bytes has no effect "
+                "on this worker. disable_mm_encoder=True disables the "
+                "multimodal preprocessor cache.")
+        elif capacity:
             processor_cls = type(self.input_processor)
             split = getattr(processor_cls, "split_mm_preprocessor_cache_items",
                             None)
