@@ -1359,7 +1359,13 @@ def test_prepare_for_indexer_k_cache_allocates_zero_copy_state_when_not_merged()
         torch.cuda.synchronize()
     assert getattr(pool, "_dsa_copy_state", None) is None
     assert getattr(md, "_dsa_copy_state", None) is None
-    assert pool._release_hooks == []
+    rings = list(getattr(pool, "_dsa_staging_rings", {}).values())
+    assert rings and any(r.allocated_bytes() > 0 for r in rings)
+    pool.clear_all()
+    assert getattr(pool, "_dsa_staging_rings", {}) == {}
+    assert all(r.allocated_bytes() == 0 for r in rings)
+    assert getattr(pool, "_dsa_copy_state", None) is None
+    assert getattr(md, "_dsa_copy_state", None) is None
 
 
 def test_draft_snapshot_paths_barrier_before_clamp_and_forget_draft_buffers():

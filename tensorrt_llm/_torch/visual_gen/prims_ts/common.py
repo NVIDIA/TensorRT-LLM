@@ -118,6 +118,8 @@ def _gemm_config(
         has_qkv_scale=qkv_scale,
         tile_k=128 if operand_format == "fp8_e4m3" else 256,
     )
+    if not clc_scheduler_supported():
+        kwargs.update(scheduler="static")
     tactic = _TACTICS.get((operand_format, epilogue, k, n), {}).get(bucket)
     if tactic is not None:
         cluster, overlap, stages, warps, tma = tactic
@@ -163,9 +165,46 @@ def config_for(
     )
 
 
+@lru_cache(maxsize=None)
+def clc_scheduler_supported() -> bool:
+    """Whether FlashInfer's CLC GEMM scheduler runs correctly with the installed CuTe DSL.
+
+    From CuTe DSL 4.9, the CLC work-queue tail no longer drains CTA 0's barriers before a CTA
+    exits, so a cluster peer can still arrive on the shared memory of a CTA that has exited.
+    FlashInfer 0.7.8 and later add an exit barrier for this (``clc_exit_cluster_barrier_required``).
+    """
+    from flashinfer.prims_ts import cutlass_dsl as flashinfer_dsl
+
+    if hasattr(flashinfer_dsl, "clc_exit_cluster_barrier_required"):
+        return True
+    import cutlass
+    from cutlass.experimental.task_scheduling.resources import WorkQueue
+
+    drains = getattr(WorkQueue, "CLC_PRODUCER_TAIL_DRAINS", None)
+    if drains is not None:
+        return bool(drains)
+    try:
+        major, minor = (int(p) for p in cutlass.__version__.split(".")[:2])
+    except (AttributeError, ValueError):
+        return False
+    return (4, 7) <= (major, minor) < (4, 9)
+
+
 def autotune_enabled() -> bool:
-    """Whether FlashInfer autotunes the Prims-TS GEMMs (``TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1``)."""
-    return os.environ.get("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "0") == "1"
+    """Whether FlashInfer autotunes the Prims-TS GEMMs (``TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1``).
+
+    Off when the CLC scheduler cannot run: FlashInfer's tuner also profiles CLC tactics.
+    """
+    if os.environ.get("TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE", "0") != "1":
+        return False
+    if not clc_scheduler_supported():
+        logger.warning_once(
+            "TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1 is ignored: FlashInfer's CLC GEMM scheduler does "
+            "not run with this CuTe DSL; the Prims-TS GEMMs keep their pinned tiles",
+            key="flux3_prims_ts_autotune_clc",
+        )
+        return False
+    return True
 
 
 def autotune_context(

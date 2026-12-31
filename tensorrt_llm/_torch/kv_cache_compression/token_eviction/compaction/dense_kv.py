@@ -20,11 +20,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
+from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
+from tensorrt_llm._utils import CUASSERT, cudart, current_cuda_stream
 from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
     copy_base_page_rows_to_device,
     copy_batch_block_offsets_to_device,
@@ -33,7 +34,8 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
 from ....host_completion import host_completion_event
 from ....pyexecutor.config_utils import get_layer_attention_window
 from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
-from .dense_kv_kernels import build_compaction_params, compact
+from ...buffers import KVCCBuffers
+from .dense_kv_kernels import build_compaction_params, compact, reserve_move_buffers
 
 if TYPE_CHECKING:
     from ....pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -49,6 +51,17 @@ class KVLayout:
     dense_layers: tuple[int, ...]
     sliding_layers: dict[int, tuple[int, ...]] = field(default_factory=dict)
     global_layer_ids: tuple[int, ...] = ()
+
+    @cached_property
+    def move_groups(self) -> tuple[tuple[int | None, tuple[int, ...]], ...]:
+        """Share the same layer order between pointer tables and native launches."""
+        groups = {}
+        for window, layers in ((None, self.dense_layers), *self.sliding_layers.items()):
+            for layer in layers:
+                pool = self.layer_pools[layer]
+                key = window, self.layer_pool_ids[layer], pool.dtype, pool.device, pool.shape[1:]
+                groups.setdefault(key, []).append(layer)
+        return tuple((key[0], tuple(layers)) for key, layers in groups.items())
 
 
 def build_dense_kv_layout(
@@ -166,80 +179,94 @@ _SLIDING_ROWS = slice(len(_MetadataRow), None)
 class DenseKVCompaction:
     """Move selected positions in paired K/V pages. The caller owns the position rows."""
 
+    @staticmethod
+    def reserve(
+        buffers: KVCCBuffers,
+        caches: Sequence[tuple[KVCacheManagerV2, KVLayout]],
+        keep_count: int,
+        decision_rows: int,
+        request_capacity: int,
+    ) -> None:
+        target, layout = caches[0]
+        if not 0 < request_capacity <= target.max_batch_size:
+            raise ValueError("Invalid number of requests per compaction round")
+        if not 0 < request_capacity * decision_rows * keep_count < 2**31:
+            raise ValueError("Selected position rows must fit the positive int32 range")
+        shape = (len(_MetadataRow) + 2 * len(layout.sliding_layers), request_capacity + 1)
+        buffers.reserve("move_metadata_device", shape)
+        buffers.reserve("move_metadata_host", shape, host=True)
+        for index, (cache, local) in enumerate(caches):
+            if index and local.sliding_layers:
+                raise ValueError("Dense draft compaction requires full-attention layers")
+            protected_tail_capacity = cache._generation_kv_capacity_headroom
+            if (
+                request_capacity
+                * (max((keep_count, *local.sliding_layers)) + protected_tail_capacity)
+                >= 2**31
+            ):
+                raise ValueError("KV compaction offsets exceed the int32 range")
+            # Completion reservations can shorten max_seq_len after KVCM sized the live table.
+            blocks_per_request = min(
+                cache.max_blocks_per_seq, cache._get_max_blocks_per_seq(cache.max_seq_len)
+            )
+            if blocks_per_request <= 0:
+                raise ValueError("KV compaction needs a nonempty page table")
+            shape = (cache.num_pools, request_capacity, 2, blocks_per_request)
+            # The native page-table copy reads and writes int4, including mapped host rows.
+            buffers.reserve(("block_offsets", index), shape, alignment=16)
+            buffers.reserve(("host_rows", index), shape, host=True, alignment=16)
+            if cache.uses_device_page_table:
+                buffers.reserve(("device_rows", index), shape, alignment=16)
+            host = not cache.uses_device_page_table
+            buffers.reserve(("copy_indices", index), (request_capacity,), host=host)
+            buffers.constant(("index_scales", index), cache.index_scales, host=host)
+            buffers.constant(("kv_offset", index), cache.kv_offset, host=host)
+            reserve_move_buffers(
+                buffers,
+                local,
+                request_capacity,
+                keep_count,
+                decision_rows,
+                protected_tail_capacity,
+                index,
+            )
+
     def __init__(
         self,
-        target: KVCacheManagerV2,
-        draft: KVCacheManagerV2 | None,
-        layout: KVLayout,
-        *,
+        buffers: KVCCBuffers,
+        caches: Sequence[tuple[KVCacheManagerV2, KVLayout]],
         kept_positions: torch.Tensor,
-        draft_layout: KVLayout | None = None,
-        max_requests_per_round: int | None = None,
     ) -> None:
-        self.layout = layout
-        self.swa_windows = tuple(layout.sliding_layers)
-        device = layout.layer_pools[0].device
-        if (
-            kept_positions.ndim != 2
-            or not kept_positions.numel()
-            or kept_positions.device != device
-        ):
-            raise ValueError("Expected non-empty position rows on the KV device")
+        """Build the mover once the policy and both caches have their final views."""
+        target, self.layout = caches[0]
+        self.swa_windows = tuple(self.layout.sliding_layers)
+        request_capacity = len(buffers["copy_indices", 0])
+        device = self.layout.layer_pools[0].device
+        if kept_positions.ndim != 2 or kept_positions.device != device:
+            raise ValueError("Position rows must be a matrix on the KV device")
         if kept_positions.dtype != torch.int32 or not kept_positions.is_contiguous():
             raise ValueError("Expected contiguous int32 position rows")
-        if kept_positions.numel() >= 2**31:
-            raise ValueError("Selected position rows exceed the int32 range")
         self.position_capacity = kept_positions.shape[1]
-        capacity = target.max_batch_size
-        if max_requests_per_round is None:
-            max_requests_per_round = capacity
-        if not 0 < max_requests_per_round <= capacity:
-            raise ValueError("Invalid number of requests per compaction round")
-        self.max_requests_per_round = max_requests_per_round
-        max_tail = max(
-            target._generation_kv_capacity_headroom,
-            draft._generation_kv_capacity_headroom if draft is not None else 0,
-        )
-        if capacity * (max((self.position_capacity, *self.swa_windows)) + max_tail) >= 2**31:
-            raise ValueError("KV compaction offsets exceed the int32 range")
-        # One upload. Cumulative offsets need a final boundary after the last request.
-        row_count = len(_MetadataRow) + 2 * len(self.swa_windows)
-        shape = (row_count, capacity + 1)
-        host = dict(dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
-        self.metadata_host = torch.zeros(shape, **host)
+        self.max_requests_per_round = request_capacity
+        self.metadata_device = rows = buffers["move_metadata_device"].zero_()
+        self.metadata_host = buffers["move_metadata_host"].zero_()
         self.metadata_host_np = self.metadata_host.numpy()
-        self.metadata_device = rows = torch.zeros(shape, dtype=torch.int32, device=device)
-        self.logical_lengths = rows[_MetadataRow.LOGICAL_LENGTH, :capacity]
-        self.source_lengths = rows[_MetadataRow.SOURCE_LENGTH, :capacity]
-        self.prefix_lengths = rows[_MetadataRow.PREFIX_LENGTH, :capacity]
-        swa_offsets, swa_starts = rows[_SLIDING_ROWS].view(2, len(self.swa_windows), capacity + 1)
+        self.logical_lengths = rows[_MetadataRow.LOGICAL_LENGTH, :request_capacity]
+        self.source_lengths = rows[_MetadataRow.SOURCE_LENGTH, :request_capacity]
+        self.prefix_lengths = rows[_MetadataRow.PREFIX_LENGTH, :request_capacity]
+        swa_offsets, swa_starts = rows[_SLIDING_ROWS].view(
+            2, len(self.swa_windows), request_capacity + 1
+        )
 
         self.page_tables = []
         params = []
-        for cache in (target, draft):
-            if cache is None:
-                continue
-            cache_layout = (
-                layout if cache is target else draft_layout or build_dense_kv_layout(cache)
-            )
-            if cache is draft and cache_layout.sliding_layers:
-                raise ValueError("Dense draft compaction requires full-attention layers")
-            # Completion reservations can reduce max_seq_len after KVCM sized the live table.
-            width = min(cache.max_blocks_per_seq, cache._get_max_blocks_per_seq(cache.max_seq_len))
-            source_shape = (cache.num_pools, max_requests_per_round, 2, width)
-            host_rows = torch.empty(source_shape, **host)
-            # Compiled readers keep the full batch shape even when the policy runs serially.
-            offsets = torch.empty(
-                cache.num_pools, capacity, 2, width, dtype=torch.int32, device=device
-            )
-            # Both paths expand the same K indices. On systems without mapped host memory,
-            # stage only the active base rows on the device before expansion.
-            if cache.uses_device_page_table:
-                base_rows = torch.empty(source_shape, dtype=torch.int32, device=device)
-                indices = torch.arange(max_requests_per_round, dtype=torch.int32, device=device)
-            else:
-                base_rows = host_rows
-                indices = torch.arange(max_requests_per_round, **host)
+        for index, (cache, cache_layout) in enumerate(caches):
+            offsets = buffers["block_offsets", index]
+            host_rows = buffers["host_rows", index]
+            indices = buffers["copy_indices", index]
+            torch.arange(len(indices), device=indices.device, out=indices)
+            base_rows = buffers.get(("device_rows", index), host_rows)
+            if base_rows is host_rows:
                 _check_page_table_is_gpu_addressable(host_rows=host_rows, copy_idx=indices)
             self.page_tables.append(
                 _PageTable(
@@ -247,9 +274,9 @@ class DenseKVCompaction:
                     host_rows,
                     base_rows,
                     offsets,
-                    [indices[:n] for n in range(max_requests_per_round + 1)],
-                    cache.index_scales.to(base_rows.device),
-                    cache.kv_offset.to(base_rows.device),
+                    [indices[:n] for n in range(len(indices) + 1)],
+                    buffers["index_scales", index],
+                    buffers["kv_offset", index],
                 )
             )
             if cache is target:
@@ -260,9 +287,11 @@ class DenseKVCompaction:
             params.append(
                 build_compaction_params(
                     cache_layout,
+                    buffers=buffers,
+                    cache_index=index,
                     block_offsets=offsets,
                     kept_ordinals=kept_positions,
-                    selected_counts=rows[_MetadataRow.SELECTED_COUNT, :capacity],
+                    selected_counts=rows[_MetadataRow.SELECTED_COUNT, :request_capacity],
                     source_lengths=self.source_lengths,
                     dense_destination_bases=self.prefix_lengths,
                     dense_move_offsets=rows[offset_row],
@@ -272,7 +301,7 @@ class DenseKVCompaction:
                 )
             )
         self._params = tuple(params)
-        self.last_use = torch.cuda.current_stream(device).record_event()
+        self.last_use = current_cuda_stream(device.index).record_event()
         self.host_copy_done = host_completion_event("fence")
 
     def prepare_inputs(

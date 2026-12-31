@@ -75,6 +75,10 @@ DEFAULT_AIPERF_REF = (
 # tensorrt_llm/serve/openai_server.py).
 AIPERF_HTTP_KEEPALIVE_TIMEOUT_S = 4
 
+# aiperf's TCP_USER_TIMEOUT, in milliseconds: the time that a keep-alive probe or
+# sent data can stay unacknowledged before the kernel aborts the connection.
+AIPERF_HTTP_TCP_USER_TIMEOUT_MS = 900000
+
 # aiperf's CLI/serialization/UI dependencies. The TRT-LLM container already
 # carries its ML stack (numpy/pandas/torch/huggingface-hub/aiohttp); installing
 # only this set has been verified to add packages without reinstalling the
@@ -656,6 +660,12 @@ def _run(args: argparse.Namespace, artifact_dir: str) -> int:
     # which fails as ClientOSError "Connection reset by peer". Dropping idle
     # connections on the client side first avoids that.
     os.environ.setdefault("AIPERF_HTTP_KEEPALIVE_TIMEOUT", str(AIPERF_HTTP_KEEPALIVE_TIMEOUT_S))
+    # An AgentX request can wait minutes in the server queue for its first byte,
+    # and its connection is idle during that time. With aiperf's default user
+    # timeout (30 s), the kernel aborts such a connection with ETIMEDOUT 30 s
+    # after one lost keep-alive probe. The AgentX reference configuration uses
+    # 900 s.
+    os.environ.setdefault("AIPERF_HTTP_TCP_USER_TIMEOUT", str(AIPERF_HTTP_TCP_USER_TIMEOUT_MS))
 
     ensure_aiperf(url, args.model)
     verify_endpoint(url, args.model)
