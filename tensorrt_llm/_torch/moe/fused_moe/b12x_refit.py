@@ -19,15 +19,19 @@ caches. Captured CUDA graphs address these copies. This module writes new weight
 into the same GPU memory, so the captured graphs stay valid and use the new weights.
 
 FlashInfer has no public function for this operation. This module thus uses private
-names of ``flashinfer.fused_moe.cute_dsl.blackwell_sm12x``. A FlashInfer update that
-changes these names makes the refit raise an error.
+names of ``flashinfer.fused_moe.cute_dsl.blackwell_sm12x`` in flashinfer-python 0.7.3.
+A FlashInfer update that adds another copy or cache can leave stale data without an
+error. ``test_b12x_refit_updates_captured_graph`` detects such a change.
 """
 
 import dataclasses
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from flashinfer import B12xMoEWrapper
 
 # The keyword arguments of ``B12xMoEWrapper.run`` that hold weight data.
 B12xWeights = dict[str, torch.Tensor | None]
@@ -40,6 +44,8 @@ _PACKED_INPUTS = (
     "w2_weight_sf",
     "w2_alpha",
 )
+# The refit writes only these entries. Extend the refit before you add an entry.
+_REFIT_INPUTS = frozenset({*_PACKED_INPUTS, "fc2_input_scale"})
 _W4A16_PACKED_FIELDS = (
     "w13",
     "w13_scale",
@@ -54,9 +60,10 @@ def can_refit_in_place(live: B12xWeights | None, updated: B12xWeights) -> bool:
     """Return whether ``updated`` fits into the memory of ``live``.
 
     The FP4 weights are views of module parameters, so a refit already wrote them.
-    If the parameters moved, the packed copies cannot be reused.
+    If the parameters moved, the refit cannot reuse the packed copies. An entry that
+    the refit does not know also needs a new wrapper.
     """
-    if live is None or live.keys() != updated.keys():
+    if live is None or live.keys() != updated.keys() or not updated.keys() <= _REFIT_INPUTS:
         return False
     for name, new in updated.items():
         old = live[name]
@@ -69,7 +76,7 @@ def can_refit_in_place(live: B12xWeights | None, updated: B12xWeights) -> bool:
     )
 
 
-def refit_in_place(wrapper: Any, live: B12xWeights, updated: B12xWeights) -> None:
+def refit_in_place(wrapper: "B12xMoEWrapper", live: B12xWeights, updated: B12xWeights) -> None:
     """Write ``updated`` into the memory that ``wrapper`` and its graphs address.
 
     The caller must make sure that no batch uses the weights.
@@ -92,25 +99,26 @@ def refit_in_place(wrapper: Any, live: B12xWeights, updated: B12xWeights) -> Non
 def _copy_inputs(live: B12xWeights, updated: B12xWeights) -> None:
     for name, new in updated.items():
         if new is not None:
-            _copy_if_moved(live[name], new)
+            _copy_into(live[name], new)
 
 
-def _copy_if_moved(old: torch.Tensor, new: torch.Tensor) -> None:
-    if old.data_ptr() == new.data_ptr():
+def _copy_into(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Copy ``src`` into ``dst`` unless both are the same memory."""
+    if dst.data_ptr() == src.data_ptr():
         return
-    if old.shape != new.shape or old.dtype != new.dtype:
+    if dst.shape != src.shape or dst.dtype != src.dtype:
         raise RuntimeError(
-            f"b12x refit cannot write {new.dtype} {tuple(new.shape)} into "
-            f"{old.dtype} {tuple(old.shape)}."
+            f"b12x refit cannot write {src.dtype} {tuple(src.shape)} into "
+            f"{dst.dtype} {tuple(dst.shape)}."
         )
-    if old.dtype == torch.float4_e2m1fn_x2:
+    if dst.dtype == torch.float4_e2m1fn_x2:
         # This dtype does not support ``copy_``.
-        old, new = old.view(torch.uint8), new.view(torch.uint8)
-    old.copy_(new)
+        dst, src = dst.view(torch.uint8), src.view(torch.uint8)
+    dst.copy_(src)
 
 
 def _refit_w4a16(
-    moe_dispatch: ModuleType, wrapper: Any, live: B12xWeights, updated: B12xWeights
+    moe_dispatch: ModuleType, wrapper: "B12xMoEWrapper", live: B12xWeights, updated: B12xWeights
 ) -> None:
     options = dict(
         activation=wrapper.activation,
@@ -126,11 +134,11 @@ def _refit_w4a16(
         *(live[name] for name in _PACKED_INPUTS), **options
     )
     for name in _W4A16_PACKED_FIELDS:
-        _copy_if_moved(getattr(packed, name), getattr(fresh, name))
+        _copy_into(getattr(packed, name), getattr(fresh, name))
 
 
 def _refit_nvfp4(
-    moe_dispatch: ModuleType, wrapper: Any, live: B12xWeights, updated: B12xWeights
+    moe_dispatch: ModuleType, wrapper: "B12xMoEWrapper", live: B12xWeights, updated: B12xWeights
 ) -> None:
     caches = (
         moe_dispatch._WEIGHT_CACHE,
@@ -144,13 +152,16 @@ def _refit_nvfp4(
     _drop_cached_copies(caches, pointers)
     if views is None:
         return
+    # FlashInfer attaches cache eviction hooks to the tensors that it gets. Short-lived
+    # views have the same addresses, and their hooks do not accumulate on ``live``.
+    source = {name: live[name].detach() for name in _PACKED_INPUTS}
     fresh = moe_dispatch._prepare_weight_views(
-        w1_fp4=live["w1_weight"],
-        w1_blockscale=live["w1_weight_sf"],
-        w2_fp4=live["w2_weight"],
-        w2_blockscale=live["w2_weight_sf"],
-        w1_alphas=live["w1_alpha"],
-        w2_alphas=live["w2_alpha"],
+        w1_fp4=source["w1_weight"],
+        w1_blockscale=source["w1_weight_sf"],
+        w2_fp4=source["w2_weight"],
+        w2_blockscale=source["w2_weight_sf"],
+        w1_alphas=source["w1_alpha"],
+        w2_alphas=source["w2_alpha"],
         n=wrapper.intermediate_size,
         k=wrapper.hidden_size,
         quant_mode=wrapper.quant_mode,
@@ -166,7 +177,7 @@ def _refit_nvfp4(
         if isinstance(old, torch.Tensor):
             if not isinstance(new, torch.Tensor):
                 raise RuntimeError(f"b12x refit found no new data for {field.name}.")
-            _copy_if_moved(old, new)
+            _copy_into(old, new)
     # The next user of these caches must not get the temporary copies.
     _drop_cached_copies(caches, pointers)
 

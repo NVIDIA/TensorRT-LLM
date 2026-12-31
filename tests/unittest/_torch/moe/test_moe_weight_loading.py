@@ -14,6 +14,7 @@
 # limitations under the License.
 """Shared MoE checkpoint formats, scale handling and weight refit."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +27,13 @@ from _torch.moe.moe_test_utils import (
     refit_moe_in_buckets,
 )
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import quantization
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl_b12x import (
+    FlashinferCutedslNvfp4Impl,
+    FlashinferCutedslW4a16Nvfp4Impl,
+)
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoECommPlan, MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     NVFP4CuteDslFusedMoEMethod,
@@ -35,6 +42,8 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
     NVFP4PlusCuteDslFusedMoEMethod,
     NVFP4TRTLLMGenFusedMoEMethod,
 )
+from tensorrt_llm._torch.moe.fused_moe.routing import RenormalizeMoeRoutingMethod
+from tensorrt_llm._utils import is_sm_120f
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 # The loader must swizzle MXFP8 block scales exactly once, even when a later
@@ -716,3 +725,126 @@ def test_nvfp4_cutedsl_finalize_of_shared_experts() -> None:
             resident = getattr(module, _LAYOUT_PARTS[part])[0]
             assert not torch.equal(shared[part], resident), part
             assert torch.equal(shared[part].roll(1, dims=0), resident), part
+
+
+class _B12xRefitCase:
+    """Build small B12x layers, checkpoints and inputs for the real kernels."""
+
+    NUM_EXPERTS, HIDDEN, NUM_TOKENS = 4, 256, 8
+    # The kernel adds the expert outputs in any order. Two terms give the same bits
+    # in each order, so the test can compare the outputs exactly.
+    TOP_K = 2
+
+    def __init__(self, quant_algo: QuantAlgo, intermediate: int) -> None:
+        self.quant_algo, self.intermediate = quant_algo, intermediate
+
+    def checkpoint(self, seed: int) -> dict[str, torch.Tensor]:
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+
+        def uniform(low: float, high: float, *shape: int) -> torch.Tensor:
+            return low + (high - low) * torch.rand(shape, device="cuda", generator=gen)
+
+        fc1_input_scale, fc2_input_scale = uniform(0.001, 0.002), uniform(0.02, 0.04)
+        weights = {}
+        for expert in range(self.NUM_EXPERTS):
+            fc1_scale, fc2_scale = uniform(0.08, 0.12), uniform(0.08, 0.12)
+            for name, rows, cols in (
+                ("w1", self.intermediate, self.HIDDEN),
+                ("w3", self.intermediate, self.HIDDEN),
+                ("w2", self.HIDDEN, self.intermediate),
+            ):
+                key = f"{expert}.{name}"
+                weights[f"{key}.weight"] = torch.randint(
+                    0, 256, (rows, cols // 2), dtype=torch.uint8, device="cuda", generator=gen
+                )
+                block_scale = uniform(0.25, 1.25, rows, cols // 16)
+                weights[f"{key}.weight_scale"] = block_scale.to(torch.float8_e4m3fn)
+                weights[f"{key}.weight_scale_2"] = fc2_scale if name == "w2" else fc1_scale
+                if self.quant_algo == QuantAlgo.NVFP4:
+                    weights[f"{key}.input_scale"] = (
+                        fc2_input_scale if name == "w2" else fc1_input_scale
+                    )
+        return weights
+
+    def layer(self, seed: int) -> FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl:
+        """Do a full load of the checkpoint for ``seed`` into a new layer."""
+        w4a16 = self.quant_algo == QuantAlgo.W4A16_NVFP4
+        leaf_cls = FlashinferCutedslW4a16Nvfp4Impl if w4a16 else FlashinferCutedslNvfp4Impl
+        layer = leaf_cls(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=self.TOP_K),
+            num_experts=self.NUM_EXPERTS,
+            hidden_size=self.HIDDEN,
+            intermediate_size=self.intermediate,
+            dtype=torch.bfloat16,
+            model_config=ModelConfig(
+                quant_config=QuantConfig(quant_algo=self.quant_algo),
+                max_num_tokens=self.NUM_TOKENS,
+                use_cuda_graph=True,
+            ),
+        ).cuda()
+        layer.load_weights([self.checkpoint(seed)])
+        layer.post_load_weights()
+        return layer
+
+    def run_context(self) -> MoERunContext:
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        shape = (self.NUM_TOKENS, self.TOP_K)
+        experts = torch.arange(self.NUM_TOKENS * self.TOP_K, device="cuda", dtype=torch.int32)
+        return MoERunContext(
+            x=torch.randn(self.NUM_TOKENS, self.HIDDEN, device="cuda", generator=gen).bfloat16(),
+            x_sf=None,
+            token_selected_experts=(experts % self.NUM_EXPERTS).view(shape),
+            token_final_scales=torch.full(shape, 0.5, device="cuda"),
+            output_dtype=torch.bfloat16,
+            comm_plan=MoECommPlan(
+                input_sf_swizzled=True,
+                enable_alltoall=False,
+                moe_output=None,
+                payload_in_workspace=False,
+            ),
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_sm_120f(), reason="The B12x kernels need SM120 or SM121"
+)
+@pytest.mark.parametrize(
+    "quant_algo,intermediate",
+    [
+        (QuantAlgo.W4A16_NVFP4, 256),
+        # FlashInfer pads these sizes and keeps the padded copies. It makes the
+        # copies for 192 only at the first run.
+        (QuantAlgo.NVFP4, 128),
+        (QuantAlgo.NVFP4, 192),
+    ],
+)
+@torch.inference_mode()
+def test_b12x_refit_updates_captured_graph(quant_algo: QuantAlgo, intermediate: int) -> None:
+    """A graph that was captured before a refit gives the output of a new load."""
+    case = _B12xRefitCase(quant_algo, intermediate)
+    ctx = case.run_context()
+    expected = case.layer(seed=1).run_moe(ctx).clone()
+
+    layer = case.layer(seed=0)
+    old_output = layer.run_moe(ctx).clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_output = layer.run_moe(ctx)
+    wrapper, live = layer.b12x_wrapper, layer._b12x_weights
+    if intermediate == 192:
+        assert wrapper._weight_views.legacy_materialized
+        assert wrapper._weight_views._padded_w13_sf_storage is not None
+
+    # A leaked cache eviction hook is a weak reference to a live tensor.
+    hooks = []
+    for _ in range(2):
+        refit_moe_in_buckets(layer, [case.checkpoint(seed=1)])
+        hooks.append({name: weakref.getweakrefcount(t) for name, t in live.items()})
+        graph_output.zero_()
+        graph.replay()
+        assert torch.equal(graph_output, expected)
+    assert hooks[0] == hooks[1]
+
+    assert layer.b12x_wrapper is wrapper and layer._b12x_weights is live
+    assert torch.isfinite(expected).all() and not torch.equal(old_output, expected)
+    assert torch.equal(layer.run_moe(ctx), expected)

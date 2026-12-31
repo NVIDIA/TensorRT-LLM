@@ -1048,15 +1048,52 @@ def test_shared_output_buffer_released_after_last_wrapper_is_collected(
         _SHARED_MOE_OUTPUT_BUF.clear()
 
 
+def _refit_b12x_leaf(leaf: FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl) -> None:
+    """Run the load and post-load hooks of a refit without the CUTLASS weight steps."""
+    with (
+        patch.object(NVFP4CutlassFusedMoEMethod, "load_expert_weights_to_dst", return_value=None),
+        patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
+        patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
+    ):
+        leaf.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
+        leaf.post_load_weights()
+
+
+@pytest.mark.parametrize("moved", [None, "w3_w1_weight", "w2_weight"])
+def test_refit_keeps_the_wrapper_only_if_no_parameter_moved(
+    moved: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One moved FP4 parameter is sufficient to need a new wrapper."""
+    _install_fake_flashinfer_with_output_buf(monkeypatch)
+    leaf = _build_b12x_leaf(
+        leaf_cls=FlashinferCutedslNvfp4Impl,
+        quant_algo=QuantAlgo.NVFP4,
+        max_num_tokens=64,
+        use_cuda_graph=False,
+    )
+    wrapper, live = leaf.b12x_wrapper, leaf._b12x_weights
+    if moved is not None:
+        parameter = torch.nn.Parameter(getattr(leaf, moved).clone(), requires_grad=False)
+        setattr(leaf, moved, parameter)
+
+    with patch.object(quantization, "refit_in_place", autospec=True) as refit:
+        _refit_b12x_leaf(leaf)
+
+    assert refit.called == (moved is None)
+    assert (leaf.b12x_wrapper is wrapper) == (moved is None)
+    assert (leaf._b12x_weights is live) == (moved is None)
+
+
 @pytest.mark.parametrize("leaf_cls,quant_algo", B12X_LEAVES, ids=LEAF_IDS)
 def test_shared_output_buffer_keeps_address_across_same_layer_refit(
     leaf_cls: type[FlashinferCutedslNvfp4Impl | FlashinferCutedslW4a16Nvfp4Impl],
     quant_algo: QuantAlgo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A refit keeps the wrapper and writes the new weights into the live tensors.
+    """A refit calls ``refit_in_place`` with the live wrapper and the new scales.
 
-    The pooled output buffer keeps its address, and the teardown releases it.
+    The layer keeps the wrapper and the live weights. The pooled output buffer keeps
+    its address, and the teardown releases it.
     """
     _install_fake_flashinfer_with_output_buf(monkeypatch)
     _SHARED_MOE_OUTPUT_BUF.clear()
@@ -1071,21 +1108,41 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
         old_addr = leaf.b12x_wrapper._moe_output.data_ptr()
         buf_ref = weakref.ref(leaf.b12x_wrapper._moe_output)
 
-        with (
-            patch.object(
-                NVFP4CutlassFusedMoEMethod, "load_expert_weights_to_dst", return_value=None
-            ),
-            patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
-            patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
-            patch.object(quantization, "refit_in_place") as refit,
+        fc1_alpha, fc2_alpha = torch.tensor([0.5, 1.0]), torch.tensor([0.25, 0.125])
+        for name, value in (
+            ("fc31_input_scale", torch.tensor(4.0)),
+            ("fc2_input_scale", torch.tensor(8.0)),
+            ("fc31_alpha", fc1_alpha),
+            ("fc2_alpha", fc2_alpha),
         ):
-            leaf.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)
-            leaf.post_load_weights()
+            getattr(leaf, name).data.copy_(value)
+        with patch.object(quantization, "refit_in_place", autospec=True) as refit:
+            _refit_b12x_leaf(leaf)
 
         refit.assert_called_once()
         assert refit.call_args.args[0] is wrapper and refit.call_args.args[1] is live
         assert leaf.b12x_wrapper is wrapper and leaf._b12x_weights is live
-        del wrapper, live
+        updated = refit.call_args.args[2]
+        for name in ("w1_weight", "w2_weight"):
+            assert updated[name].data_ptr() == live[name].data_ptr()
+        # All block scales are 1, so each expected value is a product of the new scales.
+        w1_scale, w2_scale = fc1_alpha * 4, fc2_alpha * 8
+        if quant_algo == QuantAlgo.W4A16_NVFP4:
+            expected = dict(w1_alpha=w1_scale, w2_alpha=w2_scale)
+            w1_scale, w2_scale = torch.ones(2), torch.ones(2)
+            assert updated["fc2_input_scale"] is None
+        else:
+            expected = dict(
+                w1_alpha=torch.full((2,), 1 / 4),
+                w2_alpha=torch.full((2,), 1 / 8),
+                fc2_input_scale=torch.tensor(1 / 8),
+            )
+        for name, value in expected.items():
+            assert torch.equal(updated[name], value), name
+        for name, value in (("w1_weight_sf", w1_scale), ("w2_weight_sf", w2_scale)):
+            block_scales = updated[name].float()
+            assert torch.equal(block_scales, value.view(2, 1, 1).expand_as(block_scales)), name
+        del wrapper, live, updated
         refit.reset_mock()
         assert leaf.b12x_wrapper._moe_output.data_ptr() == old_addr
         assert leaf.b12x_wrapper._moe_output is buf_ref()
@@ -1305,7 +1362,7 @@ def test_shared_workspaces_reused_across_layers_refit_and_released(
             ),
             patch.object(NVFP4CutlassFusedMoEMethod, "load_quant_scales", return_value=None),
             patch.object(NVFP4CutlassFusedMoEMethod, "transform_weights", return_value=None),
-            # The parameters moved, so the layer needs a new wrapper.
+            # Force a new wrapper, as when the FP4 parameters move.
             patch.object(quantization, "can_refit_in_place", return_value=False),
         ):
             layer_one.load_weights([{"refit": torch.empty(0)}], allow_partial_loading=True)

@@ -4277,8 +4277,10 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
     to them on decode-shape inputs without holding any kernel-prep logic
     of its own.
 
-    A refit keeps the wrapper and the weight tensors. It writes the new data into
-    their memory and into the packed copies of FlashInfer.
+    If ``can_refit_in_place`` accepts the new tensors, a refit keeps the wrapper and
+    the weight tensors. It writes the new data into their memory and into the packed
+    copies of FlashInfer. Otherwise, it builds a new wrapper, and captured CUDA graphs
+    keep the old copies.
     """
 
     # b12x exposes two activation strings today: ``relu2`` (Nemotron-style
@@ -4444,7 +4446,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         )
 
         # Pass existing shared CUDA-graph resources before wrapper construction
-        # so later layers and same-layer refits allocate no duplicate buffers.
+        # so later layers and same-layer replacements allocate no duplicate buffers.
         shared_kwargs: dict[str, object] = {}
         if use_cuda_graph:
             init_params = inspect.signature(B12xMoEWrapper).parameters
