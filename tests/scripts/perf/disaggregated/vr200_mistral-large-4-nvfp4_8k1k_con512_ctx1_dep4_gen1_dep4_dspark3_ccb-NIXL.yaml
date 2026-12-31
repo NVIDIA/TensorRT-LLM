@@ -1,0 +1,114 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# This experimental VR200 (SM107) config targets mistral_large_4_nvfp4__sm_107__dep at large batch (b=128).
+# GPU validation remains pending for this experimental config.
+# It adapts gb300_mistral-large-4-nvfp4_8k1k_con64_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL.yaml for two 4-GPU VR200 nodes (1x DEP4 ctx, 1x DEP4 gen).
+# Changed parameters set supported_gpus to VR200, multi_round to 5, dataset_file to <dataset_file>, and use_kv_cache_manager_v2 to true.
+# Large-batch scaling sets concurrency_list to 512, gen.max_batch_size to 128, gen.max_num_tokens to 512, and gen.cuda_graph_config.max_batch_size to 128.
+# Using b=128 keeps estimated per-rank HBM near 230.8 GiB of 268.2 GiB with 37.4 GiB headroom.
+metadata:
+  model_name: mistral_large_4_nvfp4
+  precision: fp4
+  model_dir_name: Mistral-Large-4-1T-A52B-NVFP4
+  supported_gpus:
+  - VR200
+  script_file: disaggr_torch.slurm
+  benchmark_type: 8k1k
+slurm:
+  script_file: disaggr_torch.slurm
+  partition: <partition>
+  account: <account>
+  job_time: 02:00:00
+  job_name: unified-benchmark
+  extra_args: --gres=gpu:4
+  numa_bind: true
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  multi_round: 5
+  benchmark_ratio: 0.0
+  streaming: true
+  concurrency_list: '512'
+  input_length: 8192
+  output_length: 1024
+  dataset_file: <dataset_file>
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 1
+  num_gen_servers: 1
+environment:
+  container_mount: <container_mount>
+  container_image: <container_image>
+  model_path: <model_path>
+  trtllm_repo: ''
+  build_wheel: false
+  work_dir: <full_path_to_work_dir>
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1
+profiling:
+  nsys_on: false
+worker_config:
+  gen:
+    checkpoint_format: mistral
+    modeling_v2: require
+    tensor_parallel_size: 4
+    moe_tensor_parallel_size: 1
+    moe_expert_parallel_size: 4
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    enable_lm_head_tp_in_adp: false
+    attention_dp_config:
+      enable_balance: true
+      batching_wait_iters: 0
+      timeout_iters: 60
+    max_batch_size: 128
+    max_num_tokens: 512
+    max_seq_len: 32768
+    print_iter_log: true
+    stream_interval: 1
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 128
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+      dtype: fp8_ds_mla
+    cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
+      backend: NIXL
+      transceiver_runtime: PYTHON
+    speculative_config: &dspark
+      decoding_type: DSpark
+      max_draft_len: 3
+      speculative_model: Mistral-Large-4-1T-A52B-NVFP4
+  ctx:
+    checkpoint_format: mistral
+    modeling_v2: require
+    tensor_parallel_size: 4
+    moe_tensor_parallel_size: 1
+    moe_expert_parallel_size: 4
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    enable_lm_head_tp_in_adp: false
+    attention_dp_config:
+      enable_balance: true
+      batching_wait_iters: 0
+      timeout_iters: 60
+    max_batch_size: 16
+    max_num_tokens: 16384
+    max_seq_len: 32768
+    enable_chunked_prefill: true
+    print_iter_log: true
+    cuda_graph_config: null
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+      dtype: fp8_ds_mla
+    cache_transceiver_config:
+      kv_transfer_timeout_ms: 600000
+      backend: NIXL
+      transceiver_runtime: PYTHON
+    speculative_config: *dspark
