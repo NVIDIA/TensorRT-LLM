@@ -519,8 +519,8 @@ def test_grpc_cli_propagates_rank_info_key(tmp_path, monkeypatch, protocol, key,
     assert "internal_request_auth_key" not in llm_args
 
 
-@pytest.mark.parametrize("initial_adp", [False, True])
-def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp):
+@pytest.mark.parametrize("initial_adp,engine_routing", [(False, True), (True, False), (True, True)])
+def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp, engine_routing):
     import yaml
 
     from tensorrt_llm.llmapi.worker_profiles import ATTENTION_LAYOUT_START
@@ -569,8 +569,11 @@ def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp):
         "--grpc-protocol",
         "openengine",
     ]
+    if engine_routing:
+        cli.extend(["--openengine-worker-routing", "engine"])
     serve.main(args=cli, standalone_mode=False)
     kwargs = launch.call_args.kwargs
+    assert kwargs["engine_managed_routing"] is engine_routing
     assert [p.enable_attention_dp for p in kwargs["worker_profiles"]] == [
         initial_adp,
         not initial_adp,
@@ -581,3 +584,13 @@ def test_openengine_worker_profile_launch(tmp_path, monkeypatch, initial_adp):
     assert prepared["env_overrides"][ATTENTION_LAYOUT_START] == ("DEP2" if initial_adp else "TEP2")
     assert prepared["cache_transceiver_config"]._track_profile_writers
     assert "runtime_control_api_key" not in prepared
+
+    if engine_routing:
+        with pytest.raises(ValueError, match="KV events"):
+            serve.main(args=[*cli, "--openengine-enable-load-metrics"], standalone_mode=False)
+        data = yaml.safe_load(config.read_text())
+        data["alternative"][0]["role"] = "GENERATION"
+        config.write_text(yaml.safe_dump(data))
+        with pytest.raises(ValueError, match="fixed CONTEXT or GENERATION"):
+            serve.main(args=cli, standalone_mode=False)
+        launch.assert_called_once()

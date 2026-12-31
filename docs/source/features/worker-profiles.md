@@ -106,8 +106,38 @@ Only workers with configured profiles register it.
 Check `GetServerInfo().extra["trtllm_worker_profile_control"]` to discover support.
 Sign each call with `POST`, the full RPC path and the deterministic protobuf bytes before gRPC framing.
 
-Withdraw the worker from routing before you run this example.
-The server drains admitted streams and waits for the executor to verify all rank receipts.
+### Choose how to route requests
+
+The default mode, `explicit`, requires a router that tracks worker epochs.
+Withdraw the worker before you switch profiles. Refresh its role, epoch, DP ranks and load before restoring routes.
+
+For a sidecar that caches the worker topology, add `--openengine-worker-routing engine` to the launch command.
+Use a single local frontend and keep all profiles in the same role.
+Use ordinary prefill and decode routing. Each decode request must carry its prefill KV session.
+Disable KV events and OpenEngine KV load reporting.
+
+| Behavior | `explicit` | `engine` |
+|---|---|---|
+| Worker assignment on `Generate` | Required | The server supplies the current epoch if omitted. |
+| Public DP size | Active layout | One logical worker with no rank targeting |
+| Rank selection | Router can target a rank | TRT-LLM selects the physical rank. Logical target 0 leaves placement open. |
+| During a switch | Router withdraws the worker | New requests fail with gRPC `FAILED_PRECONDITION` before admission. |
+
+Both modes reject stale assignments and drain admitted streams.
+In `engine` mode, `GetServerInfo` reports the lowest scheduler limits across profiles.
+The instance ID, aggregate `GetLoad` service and gRPC `liveness` remain available during a normal switch.
+The `inference` health check reports that the worker is not ready.
+A health probe that sends inference requests can fail during this interval.
+
+If decode rejects a request after prefill, the prefill worker can retain KV until the transfer times out and cleanup completes.
+This can delay a subsequent switch. Switch one worker at a time and check outstanding transfers.
+The public DP size does not change the source rank in a KV session.
+
+### Switch and verify the active profile
+
+Use the same signed commands in both modes. `GetWorkerProfile` reports the actual attention DP size.
+The server resumes admission after all ranks confirm the new profile.
+A confirmed drain timeout reopens the previous profile without advancing its epoch.
 
 ```python
 import os
@@ -144,13 +174,11 @@ with grpc.insecure_channel("127.0.0.1:18112") as channel:
     assignment = f"{current.worker_id}/{current.profile_epoch}"
 ```
 
-Send `("x-trtllm-worker-profile", assignment)` in the gRPC metadata of every `Generate` call to this worker.
+In `explicit` mode, send `("x-trtllm-worker-profile", assignment)` in the gRPC metadata of every `Generate` call.
 Use the matching disaggregated phase. Target only ranks below `current.data_parallel_size`.
 After a lost reply, retry the same command with a fresh signature. A retry returns the original operation result.
 A switch to the active profile preserves the epoch and returns no receipts.
 Keep the worker offline if the outcome is uncertain or the state is `FAILED`.
-Refresh the worker identity, epoch, role, DP ranks and load before restoring routes.
-Dynamo sidecar routing needs separate integration to perform these steps.
 
 ## Start the workers and coordinator
 

@@ -116,3 +116,20 @@ class ExecutionProfile:
     enable_attention_dp: bool
     max_batch_size: int
     max_num_tokens: int
+
+
+def validate_engine_managed_routing(
+    profiles: list[ExecutionProfile] | None, *, kv_routing: bool
+) -> None:
+    """One public route must describe every layout throughout a switch."""
+    if not profiles:
+        raise ValueError("Engine-managed worker routing requires worker profiles")
+    roles = {profile.role for profile in profiles}
+    if roles not in ({"CONTEXT"}, {"GENERATION"}):
+        raise ValueError(
+            "Engine-managed worker routing requires a fixed CONTEXT or GENERATION role"
+        )
+    if kv_routing:
+        raise ValueError(
+            "Engine-managed worker routing requires KV events and KV load reporting to be disabled"
+        )

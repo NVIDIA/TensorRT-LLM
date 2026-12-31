@@ -17,6 +17,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Optional
 
 import grpc
@@ -151,6 +152,16 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         self._model = model
         self._inference = inference
         self._profiles = getattr(inference, "worker_profiles", None)
+        self._routing_facts = None
+        if self._profiles is not None and inference.engine_managed_routing:
+            # A sidecar can cache discovery for the lifetime of the worker.
+            profiles = self._profiles.profiles.values()
+            self._routing_facts = replace(
+                resolve_engine_facts(llm),
+                dp_targeting=False,
+                max_batch_size=min(p.max_batch_size for p in profiles),
+                max_num_tokens=min(p.max_num_tokens for p in profiles),
+            )
         self._kv_transfer_backend = kv_transfer_backend
         self._probe: Optional[asyncio.Future] = None
         self._load_snapshot: dict = {}
@@ -200,7 +211,15 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
     # -- Runtime metadata ---------------------------------------------------
 
+    async def _check_routing_available(self, context: grpc.aio.ServicerContext) -> None:
+        if self._profiles is None or self._profiles.state == "ACTIVE":
+            return
+        if self._routing_facts is None or self._profiles.state == "FAILED":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "Worker profile is not active")
+
     async def _engine_facts(self, context: grpc.aio.ServicerContext) -> OpenEngineFacts:
+        if self._routing_facts is not None:
+            return self._routing_facts
         try:
             return resolve_engine_facts(
                 self._llm, self._profiles.current if self._profiles else None
@@ -236,9 +255,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         facts = await self._engine_facts(context)
         kv_transfer_backend = self._live_kv_transfer_backend(facts)
         profiles = self._profiles
-        if profiles is not None and profiles.state != "ACTIVE":
-            await context.abort(grpc.StatusCode.UNAVAILABLE, "Worker profile is not active")
-        epoch = profiles.epoch if profiles is not None else None
+        await self._check_routing_available(context)
+        epoch = profiles.epoch if profiles is not None and self._routing_facts is None else None
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
@@ -303,7 +321,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         block_size = _positive_int(facts.tokens_per_block)
         if block_size is not None:
             capacity.kv_block_size = block_size
-        executor = getattr(self._llm, "_executor", None)
+        # Physical KV capacity and publisher endpoints can change with the layout.
+        executor = getattr(self._llm, "_executor", None) if self._routing_facts is None else None
         capacity_getter = getattr(executor, "get_kv_cache_capacity", None)
         if callable(capacity_getter):
             kv_capacity = await asyncio.to_thread(capacity_getter)
@@ -365,7 +384,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                     "Per-rank KV capacity is unavailable",
                 )
 
-        if profiles is not None and (profiles.state != "ACTIVE" or profiles.epoch != epoch):
+        if epoch is not None and (profiles.state != "ACTIVE" or profiles.epoch != epoch):
             await context.abort(
                 grpc.StatusCode.UNAVAILABLE, "Worker profile changed during discovery"
             )
@@ -451,8 +470,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         request: server_pb2.GetLoadRequest,
         context: grpc.aio.ServicerContext,
     ) -> server_pb2.LoadInfo:
-        if self._profiles is not None and self._profiles.state != "ACTIVE":
-            await context.abort(grpc.StatusCode.UNAVAILABLE, "Worker profile is not active")
+        await self._check_routing_available(context)
         snapshot = await self._get_kv_cache_load() if self._load_reporting_enabled else {}
         if self._load_reporting_enabled and not snapshot.get("ranks"):
             detail = (
@@ -462,7 +480,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
             await context.abort(grpc.StatusCode.UNAVAILABLE, detail)
         try:
-            facts_for_load = resolve_engine_facts(
+            facts_for_load = self._routing_facts or resolve_engine_facts(
                 self._llm, self._profiles.current if self._profiles else None
             )
             is_remote = facts_for_load.remote is not None

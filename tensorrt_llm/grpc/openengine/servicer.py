@@ -336,11 +336,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         max_media_preparations: int = 4,
         worker_profiles: "WorkerProfileServing | None" = None,
         media_io_kwargs: dict[str, Any] | None = None,
+        engine_managed_routing: bool = False,
     ) -> None:
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
         self.worker_profiles = worker_profiles
+        self.engine_managed_routing = engine_managed_routing
         self._input_executor = input_executor
         self._media_executor = media_executor
         self._media_defaults = _media_options(media_io_kwargs, from_server=True)
@@ -499,6 +501,8 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     for key, value in context.invocation_metadata()
                     if key == "x-trtllm-worker-profile"
                 ]
+                if not assignments and self.engine_managed_routing:
+                    assignments = [profiles.assignment]
                 admitted = len(assignments) == 1 and profiles.admit(assignments[0])
                 if not admitted:
                     await context.abort(
@@ -609,6 +613,11 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 allowed_guides=facts.guided_modes if facts.remote is not None else None,
             )
             trace_headers, target_dp_rank, affinity_headers = _metadata_from_context(context)
+            if self.engine_managed_routing:
+                if target_dp_rank not in (None, 0):
+                    raise ValueError("Engine-managed routing accepts only logical DP target 0")
+                # Logical target 0 addresses the worker. The engine chooses the physical rank.
+                target_dp_rank = None
             conversation_params = conversation_params_from_request(request)
             disaggregated_params = disaggregated_params_from_request(
                 request, is_remote=facts.remote is not None
@@ -617,6 +626,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 phase = "context_only" if profiles.current.role == "CONTEXT" else "generation_only"
                 if disaggregated_params is None or disaggregated_params.request_type != phase:
                     raise ValueError("Request does not match the active worker role")
+                # Admission pins the epoch until Generate releases the stream.
                 disaggregated_params.worker_assignment = profiles.assignment
             is_prefill = (
                 disaggregated_params is not None

@@ -2225,18 +2225,28 @@ def test_generate_worker_event_loop_error_reports_internal() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.threadleak(enabled=False)
-async def test_worker_profile_control_drains_and_fences_generate():
+@pytest.mark.parametrize(
+    "engine_routing,role", [(False, "CONTEXT"), (True, "CONTEXT"), (True, "GENERATION")]
+)
+async def test_worker_profile_control_drains_and_fences_generate(engine_routing, role):
+    from threading import Event
+
+    from grpc_health.v1 import health_pb2
+    from health_client import AsyncHealthStub
+
     from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2 as pb
     from tensorrt_llm.grpc.openengine.bindings import worker_profile_pb2_grpc
     from tensorrt_llm.grpc.openengine.server import OpenEngineServer
     from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
     from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
+    prefill = role == "CONTEXT"
     profiles = [
-        ExecutionProfile(name, "CONTEXT", adp, 8, 1024)
-        for name, adp in (("dep", True), ("tep", False))
+        ExecutionProfile("dep", role, True, 8, 1024),
+        ExecutionProfile("tep", role, False, 4, 1024),
     ]
     started, finish = asyncio.Event(), asyncio.Event()
+    commit = Event()
     activations = []
 
     class StreamingHandle(_FakeResultHandle):
@@ -2253,18 +2263,21 @@ async def test_worker_profile_control_drains_and_fences_generate():
         assert method == "switch_worker_profile"
         name, epoch, _ = args
         activations.append((name, epoch))
-        if name == "dep":
+        if epoch == 3:
+            if activations.count((name, epoch)) == 1:
+                return [None]  # No rank committed before the KV drain deadline.
             raise RuntimeError("uncertain rank commit")
+        assert commit.wait(10)
         return [
             [
                 dict(
                     rank=i,
                     epoch=epoch,
                     profile_name=name,
-                    role="CONTEXT",
-                    enable_attention_dp=False,
-                    attention_tp=2,
-                    attention_dp_rank=0,
+                    role=role,
+                    enable_attention_dp=name == "dep",
+                    attention_tp=1 if name == "dep" else 2,
+                    attention_dp_rank=i if name == "dep" else 0,
                 )
                 for i in range(2)
             ]
@@ -2279,6 +2292,7 @@ async def test_worker_profile_control_drains_and_fences_generate():
     llm.check_health = lambda: True
     llm._collective_rpc = collective
     handoff = oe_disagg.DisaggregatedParams(
+        ctx_dp_rank=1,
         request_type="context_only",
         ctx_request_id=99,
         ctx_info_endpoint="tcp://1.2.3.4:5555",
@@ -2291,7 +2305,7 @@ async def test_worker_profile_control_drains_and_fences_generate():
         logprobs=[],
         finish_reason="length",
         stop_reason=None,
-        disaggregated_params=handoff,
+        disaggregated_params=handoff if prefill else None,
     )
     llm.result_handle = StreamingHandle(
         [SimpleNamespace(prompt_token_ids=[1], outputs=[output], cached_tokens=0, error=None)]
@@ -2302,6 +2316,7 @@ async def test_worker_profile_control_drains_and_fences_generate():
         llm,
         "model",
         worker_profiles=profiles,
+        engine_managed_routing=engine_routing,
         runtime_control_api_key="test-control",
     )
     await server.start()
@@ -2356,23 +2371,76 @@ async def test_worker_profile_control_drains_and_fences_generate():
                 prompt="hi",
                 stopping=generation_pb2.StoppingOptions(max_tokens=1),
             )
-            request.extra.update({"request_type": "context_only"})
+            if prefill:
+                request.extra.update({"request_type": "context_only"})
+            else:
+                ready = oe_disagg.prefill_ready_response("ctx", handoff, "NIXL")
+                request.kv.session.CopyFrom(ready.prefill_ready.kv_session)
             old = (("x-trtllm-worker-profile", f"{initial.worker_id}/0"),)
-            stream = inference.Generate(request, metadata=old, timeout=10)
+            info_req = server_pb2.GetServerInfoRequest()
+            before = await control.GetServerInfo(info_req)
+            assert before.parallelism.data_parallel_size == (1 if engine_routing else 2)
+            assert before.capacity.max_running_requests == (4 if engine_routing else 8)
+            assert before.extra["trtllm_supports_dp_rank_targeting"] is (not engine_routing)
+
+            async def check_health(service, serving):
+                status = await AsyncHealthStub(channel).Check(
+                    health_pb2.HealthCheckRequest(service=service), timeout=5
+                )
+                assert status.status == (
+                    health_pb2.HealthCheckResponse.SERVING
+                    if serving
+                    else health_pb2.HealthCheckResponse.NOT_SERVING
+                )
+
+            async def check_transition(state, running):
+                async with asyncio.timeout(5):
+                    while (await get()).state != state:
+                        await asyncio.sleep(0.01)
+                await rejected(
+                    inference.Generate(request, metadata=() if engine_routing else old).read(),
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                )
+                if engine_routing:
+                    await server._refresh_inference_health()
+                    await check_health("liveness", True)
+                    await check_health("inference", False)
+                    assert await control.GetServerInfo(info_req) == before
+                    load = await control.GetLoad(server_pb2.GetLoadRequest(include_per_rank=True))
+                    assert load.instance_id == before.instance_id
+                    assert load.running_requests == running and not load.ranks
+                    assert load.timestamp_unix_nanos > 0
+
+            if engine_routing:
+                await rejected(
+                    inference.Generate(
+                        request, metadata=(("openengine-target-dp-rank", "1"),)
+                    ).read(),
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                )
+            else:
+                await rejected(
+                    inference.Generate(request).read(), grpc.StatusCode.FAILED_PRECONDITION
+                )
+            metadata = (("openengine-target-dp-rank", "0"),) if engine_routing else old
+            stream = inference.Generate(request, metadata=metadata, timeout=15)
             await asyncio.wait_for(started.wait(), 5)
             assert llm.generate_kwargs["disaggregated_params"].worker_assignment == old[0][1]
+            assert llm.generate_kwargs["scheduling_params"] is None
+            if not prefill:
+                assert llm.generate_kwargs["disaggregated_params"].ctx_dp_rank == 1
             pending = switch(cmd)
-            async with asyncio.timeout(5):
-                while (await get()).state != "DRAINING":
-                    await asyncio.sleep(0.01)
+            await check_transition("DRAINING", running=1)
             assert not activations
-            await rejected(
-                inference.Generate(request, metadata=old).read(),
-                grpc.StatusCode.FAILED_PRECONDITION,
-            )
             pending.cancel()
             finish.set()
-            assert [r.WhichOneof("event") async for r in stream][-1] == "prefill_ready"
+            ready = [r async for r in stream][-1]
+            event = "prefill_ready" if prefill else "finished"
+            assert ready.WhichOneof("event") == event
+            if prefill:
+                assert ready.prefill_ready.kv_session.dp_rank == 1
+            await check_transition("SWITCHING", running=0)
+            commit.set()
             result = await switch(cmd)
             assert activations == [("tep", 1)]
             assert result.worker == await get()
@@ -2384,7 +2452,9 @@ async def test_worker_profile_control_drains_and_fences_generate():
             assert await switch(cmd) == result
             info = await control.GetServerInfo(server_pb2.GetServerInfoRequest())
             assert info.parallelism.data_parallel_size == 1
-            assert info.engine_role == server_pb2.ENGINE_ROLE_PREFILL
+            assert info.engine_role == (
+                server_pb2.ENGINE_ROLE_PREFILL if prefill else server_pb2.ENGINE_ROLE_DECODE
+            )
             await rejected(
                 inference.Generate(request, metadata=old).read(),
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -2396,20 +2466,37 @@ async def test_worker_profile_control_drains_and_fences_generate():
                 ).read(),
                 grpc.StatusCode.INVALID_ARGUMENT,
             )
-            resumed = inference.Generate(request, metadata=new, timeout=5)
-            assert [r.WhichOneof("event") async for r in resumed][-1] == "prefill_ready"
+            if engine_routing:
+                assert info == before
+                await server._refresh_inference_health()
+                await check_health("inference", True)
+            resumed = inference.Generate(request, metadata=() if engine_routing else new, timeout=5)
+            assert [r.WhichOneof("event") async for r in resumed][-1] == event
             assert llm.generate_kwargs["disaggregated_params"].worker_assignment == new[0][1]
             cmd.target_profile = "dep"
             await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
             cmd.operation_id = "next"
             await rejected(switch(cmd), grpc.StatusCode.FAILED_PRECONDITION)
             cmd.expected_epoch = 1
+            restored = await switch(cmd)
+            assert restored.worker.profile_epoch == 2 and restored.worker.data_parallel_size == 2
+            assert await control.GetServerInfo(info_req) == before
+            cmd.target_profile = "tep"
+            cmd.expected_epoch = 2
+            cmd.operation_id = "drain-timeout"
+            await rejected(switch(cmd), grpc.StatusCode.DEADLINE_EXCEEDED)
+            assert await get() == restored.worker
+            cmd.operation_id = "uncertain"
             await rejected(switch(cmd), grpc.StatusCode.INTERNAL)
             assert (await get()).state == "FAILED"
+            if engine_routing:
+                await server._refresh_inference_health()
+                await check_health("liveness", False)
             await rejected(
-                inference.Generate(request, metadata=new).read(),
+                inference.Generate(request, metadata=() if engine_routing else new).read(),
                 grpc.StatusCode.FAILED_PRECONDITION,
             )
     finally:
+        commit.set()
         finish.set()
         await server.stop(grace=0)

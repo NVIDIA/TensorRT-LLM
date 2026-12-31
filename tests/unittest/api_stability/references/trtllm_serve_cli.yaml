@@ -413,6 +413,15 @@ commands:
         is_flag: false
         flags:
         - "--openengine-metrics-port"
+      openengine_worker_routing:
+        type: Choice(['engine', 'explicit'])
+        default: explicit
+        status: prototype
+        required: false
+        multiple: false
+        is_flag: false
+        flags:
+        - "--openengine-worker-routing"
       otlp_traces_endpoint:
         type: str
         default: null

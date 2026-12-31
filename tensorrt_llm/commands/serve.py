@@ -84,10 +84,9 @@ from tensorrt_llm.llmapi.reasoning import (ReasoningParserFactory,
                                            detect_auto_reasoning_parser)
 from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
 from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
-from tensorrt_llm.llmapi.worker_profiles import (ATTENTION_LAYOUT_START,
-                                                 ExecutionProfile,
-                                                 WorkerProfiles,
-                                                 pop_worker_profiles)
+from tensorrt_llm.llmapi.worker_profiles import (
+    ATTENTION_LAYOUT_START, ExecutionProfile, WorkerProfiles,
+    pop_worker_profiles, validate_engine_managed_routing)
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
@@ -1906,6 +1905,13 @@ def _validate_parser_choice(value: str, choices: list[str],
     help="Bind address for OpenEngine Prometheus (default: --host).",
     status="prototype")
 @stability_option(
+    "--openengine-worker-routing",
+    type=click.Choice(["explicit", "engine"]),
+    default="explicit",
+    help="Require a worker and epoch on Generate (explicit), or expose one "
+    "fixed-role worker and let the engine choose the rank (engine).",
+    status="prototype")
+@stability_option(
     "--openengine-enable-load-metrics",
     is_flag=True,
     default=False,
@@ -2021,6 +2027,7 @@ def serve(
     grpc: bool,
     grpc_protocol: str,
     openengine_enable_load_metrics: bool,
+    openengine_worker_routing: str,
     openengine_metrics_port: Optional[int],
     openengine_metrics_host: Optional[str],
     enable_visual_gen: bool,
@@ -2099,6 +2106,12 @@ def serve(
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")
+    engine_managed_routing = openengine_worker_routing == "engine"
+    if engine_managed_routing and (not grpc or grpc_protocol != "openengine"
+                                   or engine_endpoint is not None):
+        raise click.UsageError(
+            "--openengine-worker-routing engine requires local --grpc --grpc-protocol openengine"
+        )
     if openengine_enable_load_metrics and (not grpc
                                            or grpc_protocol != "openengine"):
         raise click.UsageError(
@@ -2239,6 +2252,9 @@ def serve(
         llm_args_extra_dict = dict(raw_llm_args_extra_dict)
         worker_profiles = pop_worker_profiles(llm_args_extra_dict,
                                               extra_llm_api_options)
+        if engine_managed_routing and worker_profiles is None:
+            raise ConfigInputError(
+                "--openengine-worker-routing engine requires worker profiles")
         if worker_profiles is not None and grpc and (
                 grpc_protocol != "openengine" or engine_endpoint is not None):
             raise ConfigInputError(
@@ -2521,9 +2537,14 @@ def serve(
                     "Worker profiles require a single OpenEngine frontend")
             prepared_profiles, profile_key = _prepare_worker_profiles(
                 worker_profiles, server_role, llm_args, runtime_control_api_key)
-            if any(not p.enable_attention_dp for p in prepared_profiles) and (
-                    openengine_enable_load_metrics
-                    or _kv_events_enabled(llm_args.get("kv_cache_config"))):
+            kv_routing_enabled = (openengine_enable_load_metrics
+                                  or _kv_events_enabled(
+                                      llm_args.get("kv_cache_config")))
+            if engine_managed_routing:
+                validate_engine_managed_routing(prepared_profiles,
+                                                kv_routing=kv_routing_enabled)
+            elif kv_routing_enabled and any(not p.enable_attention_dp
+                                            for p in prepared_profiles):
                 raise ConfigInputError(
                     "DEP2/TEP2 switching requires KV events and OpenEngine KV load reporting to be disabled"
                 )
@@ -2636,7 +2657,8 @@ def serve(
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key,
                         worker_profiles=prepared_profiles,
-                        runtime_control_api_key=profile_key)
+                        runtime_control_api_key=profile_key,
+                        engine_managed_routing=engine_managed_routing)
         else:
             if engine_endpoint is not None:
                 try:

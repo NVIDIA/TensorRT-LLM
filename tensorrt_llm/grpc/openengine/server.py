@@ -30,7 +30,7 @@ from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm.commands.serve_cli._net import _listener_address_family
 from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
 from tensorrt_llm.inputs.media_io import _close_aiohttp_session
-from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
+from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile, validate_engine_managed_routing
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._frontend_processes import (
     FrontendStartupCancelled,
@@ -112,6 +112,7 @@ class OpenEngineServer:
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
         worker_profiles: Validated profiles for one local disaggregated worker.
         runtime_control_api_key: Key for signed profile queries and switches.
+        engine_managed_routing: Let the engine place requests for the profiled worker.
         max_media_preparations: Concurrent media preparation requests. Defaults to
             TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT, or four when unset.
     """
@@ -128,15 +129,26 @@ class OpenEngineServer:
         subagent_affinity_auth_key: str | None = None,
         worker_profiles: list[ExecutionProfile] | None = None,
         runtime_control_api_key: str | None = None,
+        engine_managed_routing: bool = False,
         max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
         media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
+        remote = remote_engine_capabilities(llm)
+        if engine_managed_routing:
+            kv_events = getattr(
+                getattr(llm.args, "kv_cache_config", None), "kv_events_config", None
+            )
+            validate_engine_managed_routing(
+                worker_profiles,
+                kv_routing=getattr(llm.args, "_enable_routing_load", False)
+                or getattr(kv_events, "enable_kv_cache_events", False),
+            )
         profile_control = None
         if worker_profiles is not None:
             if not runtime_control_api_key:
                 raise ValueError("Worker profile control requires authentication")
-            if frontend is not None or remote_engine_capabilities(llm) is not None:
+            if frontend is not None or remote is not None:
                 raise ValueError("Worker profiles require one frontend and a local executor")
             from tensorrt_llm.serve.api.ops.worker_profiles.serving import WorkerProfileServing
 
@@ -147,7 +159,7 @@ class OpenEngineServer:
                 runtime_control_api_key,
                 llm.args.tensor_parallel_size,
             )
-        if remote_engine_capabilities(llm) is not None:
+        if remote is not None:
             if events_config(llm) is not None:
                 raise ValueError(
                     "Remote OpenEngine does not support "
@@ -199,6 +211,7 @@ class OpenEngineServer:
             media_io_kwargs=media_io_kwargs,
             max_media_preparations=max_media_preparations,
             worker_profiles=profile_control.worker if profile_control is not None else None,
+            engine_managed_routing=engine_managed_routing,
         )
         openengine_pb2_grpc.add_InferenceServicer_to_server(inference, self._server)
         self._inference = inference
@@ -289,6 +302,12 @@ class OpenEngineServer:
             if self._stopping:
                 return
             profiles = self._inference.worker_profiles
+            if (
+                profiles is not None
+                and self._inference.engine_managed_routing
+                and profiles.state == "FAILED"
+            ):
+                self._fatal_engine_failure = True
             ready = (
                 ready
                 and not self._fatal_engine_failure
@@ -415,6 +434,7 @@ def launch_server(
     media_io_kwargs: dict[str, Any] | None = None,
     worker_profiles: list[ExecutionProfile] | None = None,
     runtime_control_api_key: str | None = None,
+    engine_managed_routing: bool = False,
 ) -> None:
     """Launch the dedicated OpenEngine gRPC server.
 
@@ -428,6 +448,7 @@ def launch_server(
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
         worker_profiles: Validated profiles for one local disaggregated worker.
         runtime_control_api_key: Key for signed profile queries and switches.
+        engine_managed_routing: Let the engine place requests for the profiled worker.
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus.
         media_io_kwargs: Server defaults for media decoding.
@@ -638,6 +659,7 @@ def launch_server(
                 subagent_affinity_auth_key=subagent_affinity_auth_key,
                 worker_profiles=worker_profiles,
                 runtime_control_api_key=runtime_control_api_key,
+                engine_managed_routing=engine_managed_routing,
                 metrics=metrics,
             )
             _disable_gc_if_requested()
