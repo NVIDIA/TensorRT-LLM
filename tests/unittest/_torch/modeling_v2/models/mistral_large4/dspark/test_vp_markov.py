@@ -312,17 +312,53 @@ def test_build_symm_pair_exchange_coordinates_setup_failure(
     mapping = SimpleNamespace(
         tp_size=2, tp_rank=0, world_size=2, enable_attention_dp=False, has_cp=lambda: False
     )
-    calls = 0
 
-    def _peer_fails(t, op=None, group=None):
-        nonlocal calls
-        calls += 1
-        if calls == 4:
-            t.zero_()
+    def _run_stage(fail_stage: int, local: bool) -> None:
+        calls = 0
+        rdzv_entered = False
+        compile_entered = False
 
-    monkeypatch.setattr(dist, "all_reduce", _peer_fails)
-    assert vp_markov.build_symm_pair_exchange(mapping, object(), use_pdl=False) is None
-    assert calls == 4
+        def _empty(s, dtype, device):
+            if local and fail_stage == 1:
+                raise RuntimeError("alloc boom")
+            return orig_z(s, dtype=dtype)
+
+        def _rendezvous(_b, group):
+            nonlocal rdzv_entered
+            rdzv_entered = True
+            if local and fail_stage == 2:
+                raise RuntimeError("rdzv boom")
+            return hdl
+
+        def _compile(*a, **k):
+            nonlocal compile_entered
+            compile_entered = True
+            if local and fail_stage == 4:
+                raise RuntimeError("compile boom")
+            return object()
+
+        def _vote(t, op=None, group=None):
+            nonlocal calls
+            calls += 1
+            if calls == fail_stage:
+                assert int(t.item()) == (0 if local else 1)
+                if not local:
+                    t.zero_()
+            elif calls != 3:
+                assert int(t.item()) == 1
+
+        symm.empty, symm.rendezvous = _empty, _rendezvous
+        cut.cute.compile = _compile
+        monkeypatch.setattr(dist, "all_reduce", _vote)
+        assert vp_markov.build_symm_pair_exchange(mapping, object(), use_pdl=False) is None
+        assert calls == fail_stage
+        assert rdzv_entered is (fail_stage >= 2)
+        assert compile_entered is (fail_stage >= 4)
+
+    for stage in (1, 2, 4):
+        _run_stage(stage, local=True)
+        _run_stage(stage, local=False)
+    symm.empty = lambda s, dtype, device: orig_z(s, dtype=dtype)
     monkeypatch.setattr(dist, "all_reduce", MagicMock(side_effect=RuntimeError("nccl")))
     with pytest.raises(RuntimeError, match="nccl"):
         vp_markov.build_symm_pair_exchange(mapping, object(), use_pdl=False)

@@ -300,6 +300,8 @@ def test_single_row_identity_table_and_odd_k_tiles_inline_wp() -> None:
         IxQFusedConfig("l2", 16, 3, False, False, False),
         IxQFusedConfig("l2", 16, 3, True, False, False),
     ):
+        q_o.fill_(float("nan"))
+        w_o.fill_(float("nan"))
         assert ml4_ix_q_fused(*b_args, wp=b["wp"], cfg=c)
         _assert_parity(q_o, w_o, rq, rw)
 

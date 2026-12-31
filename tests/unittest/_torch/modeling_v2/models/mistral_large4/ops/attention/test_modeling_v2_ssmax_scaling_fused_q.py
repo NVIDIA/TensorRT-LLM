@@ -250,12 +250,14 @@ def _guard_inputs():
         "out partly overlapping q",
         "tail inside q",
         "q with a strided head dim",
+        "empty rope_table",
     ],
 )
 def test_guard_refuses(case) -> None:
     spec, q, positions, s, b, fq = _guard_inputs()
     heads = spec["heads"]
     out, tail = q, fq[:, :heads, LATENT:]
+    rope_table = None
     if case == "s of the unsliced 64 heads":
         s = torch.cat([s] * 4)
     elif case == "positions of length 1":
@@ -269,12 +271,14 @@ def test_guard_refuses(case) -> None:
         out = flat[64:].view_as(q)
     elif case == "tail inside q":
         tail = q[..., TAIL:]
+    elif case == "empty rope_table":
+        rope_table = torch.empty((0, TAIL), dtype=torch.float32, device="cuda")
     else:
         q = torch.empty(*q.shape, 2, dtype=q.dtype, device="cuda")[..., 0]
         out = q
     with validating(op):
         with pytest.raises(ValueError, match="ssmax_scaling_fused_q"):
-            op(q, positions, s, b, out, tail, True)
+            op(q, positions, s, b, out, tail, True, rope_table=rope_table)
 
 
 def _unfused(q, positions, s, b, rope: bool, fq_heads: int = FQ_HEADS):
@@ -374,8 +378,13 @@ def test_use_pdl_forwarded_to_is_valid_and_call(use_pdl: bool) -> None:
     spec, q, positions, s, b, fq = _guard_inputs()
     heads = spec["heads"]
     out, tail = q.clone(), fq[:, :heads, LATENT:]
+    one_row_rope = torch.cat(
+        [torch.ones((1, 32), device="cuda"), torch.zeros((1, 32), device="cuda")], dim=1
+    ).contiguous()
     with validating(op):
-        op(q, positions, s, b, out, tail, True, use_pdl=use_pdl)
-    ref_out, ref_tail = op.reference(q, positions, s, b, out, tail, True, use_pdl=use_pdl)
+        op(q, positions, s, b, out, tail, True, rope_table=one_row_rope, use_pdl=use_pdl)
+    ref_out, ref_tail = op.reference(
+        q, positions, s, b, out, tail, True, rope_table=one_row_rope, use_pdl=use_pdl
+    )
     _bits_equal(out, ref_out, f"out use_pdl={use_pdl}")
     _bits_equal(tail, ref_tail, f"tail use_pdl={use_pdl}")

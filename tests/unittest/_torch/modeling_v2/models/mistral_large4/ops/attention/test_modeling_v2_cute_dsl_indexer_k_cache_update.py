@@ -482,7 +482,7 @@ def _code_excess(args, expected, is_neox: bool) -> dict:
         partner = (rc + ROPE_DIM // 2) % ROPE_DIM if is_neox else rc ^ 1
         col = rc % (ROPE_DIM // 2) if is_neox else rc // 2
         rr = rows[rotated]
-        pos = args[3][rr].long()
+        pos = args[3][rr].long().clamp(0, args[4].shape[0] - 1)
         cos = args[4][pos, 0, col].double().abs()
         sin = args[4][pos, 1, col].double().abs()
         xc, xp = normed[rr, rc].abs(), normed[rr, partner].abs()

@@ -382,8 +382,12 @@ def test_sm103_ultra_moe_executor_parity_and_chunking() -> None:
     x_args = (codes[64 : 64 + d_n], scales[64 * sf_k : (64 + d_n) * sf_k], ids[64 : 64 + d_n])
     sm103_ultra_moe(executor, *x_args, weights[64 : 64 + d_n], *w_args, out=out_d, call_tokens=d_n)
     ref_d = ref_out[64 : 64 + d_n].float().reshape(1, -1)
-    d_cos = torch.nn.functional.cosine_similarity(out_d.float().reshape(1, -1), ref_d).item()
-    assert torch.isfinite(out_d).all() and d_cos >= 0.9999, f"decode cos={d_cos}"
+    out_df = out_d.float().reshape(1, -1)
+    d_cos = torch.nn.functional.cosine_similarity(out_df, ref_d).item()
+    d_rel_l2 = (torch.linalg.norm(out_df - ref_d) / torch.linalg.norm(ref_d).clamp_min(1e-6)).item()
+    assert torch.isfinite(out_d).all() and d_cos >= 0.9999 and d_rel_l2 <= 0.01, (
+        f"decode cos={d_cos}, rel_l2={d_rel_l2}"
+    )
 
 
 @_REQUIRES_SM103

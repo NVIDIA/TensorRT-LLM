@@ -697,11 +697,14 @@ class SSMaxScalingFusedQ(OpWrapper):
             raise ValueError("ssmax_scaling_fused_q: tail must not overlap q or out")
         if rope_table is not None and (
             rope_table.dim() != 2
+            or rope_table.shape[0] < 1
             or rope_table.shape[1] != HALF
             or rope_table.dtype != torch.float32
             or not rope_table.is_contiguous()
         ):
-            raise ValueError("ssmax_scaling_fused_q: rope_table must be contiguous fp32 [pos, 64]")
+            raise ValueError(
+                "ssmax_scaling_fused_q: rope_table must be contiguous fp32 [pos, 64] with pos >= 1"
+            )
 
 
 def _overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
