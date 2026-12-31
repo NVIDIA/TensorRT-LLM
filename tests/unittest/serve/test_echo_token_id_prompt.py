@@ -37,6 +37,8 @@ class _Tokenizer:
     """Stand-in whose token 1 is a special token."""
 
     def decode(self, token_ids, skip_special_tokens=False, **kwargs):
+        if isinstance(token_ids, int):
+            token_ids = [token_ids]
         return "".join(f"<{t}>" for t in token_ids if not (skip_special_tokens and t == 1))
 
 
@@ -95,3 +97,34 @@ def test_echoed_token_id_prompt_follows_skip_special_tokens(skip_special_tokens,
     args = _args([1, 2, 3], skip_special_tokens=skip_special_tokens)
 
     assert _response(args).choices[0].text == echoed
+
+
+def test_logprob_offsets_start_after_the_decoded_prompt():
+    # Token 1 is skipped in the echo, so the prompt is "<2><3>": 6 characters.
+    args = _args([1, 2, 3], logprobs=1, stream=True)
+    logprobs = [-0.5, -0.5]
+    output = SimpleNamespace(
+        index=0,
+        text="ab",
+        text_diff="ab",
+        token_ids=[7, 8],
+        token_ids_diff=[7, 8],
+        logprobs=logprobs,
+        logprobs_diff=logprobs,
+        length=2,
+        disaggregated_params=None,
+        stop_reason=None,
+        finish_reason=None,
+    )
+    rsp = SimpleNamespace(outputs=[output], context_logits=None, cached_tokens=0, id=1, _done=False)
+
+    def stream_offsets():
+        frame = completion_stream_post_processor(rsp, args)[0]
+        return json.loads(frame.removeprefix("data: "))["choices"][0]["logprobs"]["text_offset"]
+
+    assert stream_offsets() == [6, 9]
+    assert stream_offsets() == [12, 15]
+
+    output.finish_reason = "length"
+    response = completion_response_post_processor(rsp, _args([1, 2, 3], logprobs=1))
+    assert response.choices[0].logprobs.text_offset == [6, 9]

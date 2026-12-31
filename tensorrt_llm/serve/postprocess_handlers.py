@@ -1124,8 +1124,9 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
                 # in the non-streamed response. The detokenized text can be
                 # shorter: it leaves out skipped special tokens and the bytes
                 # of an unfinished character.
-                offset = args.logprob_text_offsets.get(
-                    i, _echoed_text_length(args))
+                offset = args.logprob_text_offsets.get(i)
+                if offset is None:
+                    offset = _echoed_text_length(args)
             choice.logprobs = create_completion_logprobs(
                 token_ids, args.tokenizer, logprobs, offset)
             args.logprob_text_offsets[i] = offset + _token_text_length(
