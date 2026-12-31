@@ -78,6 +78,11 @@ llm_perf_multinode:
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_glm-5.3-flash-fp8_1k1k_con8_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL]
   # GB300 GLM-5.3-Flash FP8 single-node stress
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_stress-glm-5.3-flash-fp8_8k1k_ctx1_tep2_gen1_dep2_eplb0_mtp3_ccb-NIXL]
+  # GB300 Mistral Large 4 NVFP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_mistral-large-4-nvfp4_8k1k_con64_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL]
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_mistral-large-4-nvfp4_8k1k_con1024_ctx1_dep4_gen1_dep4_dspark3_ccb-NIXL]
+  # GB300 Kimi-K3.1-Pro MXFP4
+  - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k31-pro-mxfp4_8k1k_con128_ctx2_tep8_gen1_dep16_eplb0_dflash2w5_ccb-NIXL]
   # GB300 Kimi-K3
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k3-fp4_8k1k_con512_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
   - perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_kimi-k3-fp4-nvfp4kv_8k1k_con512_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
