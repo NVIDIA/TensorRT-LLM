@@ -551,9 +551,23 @@ def native_control(protected_engine):
     return _native_control(protected_engine)
 
 
+_TP1_PREPARE_ERRORS = {
+    "negative_history": "invalid history length",
+    "history_over_capacity": "invalid history length",
+    "zero_beams": "invalid beam width",
+    "too_many_beams": "invalid beam width",
+    "wrong_block_count": "invalid block count",
+    "negative_row": "row -1) has an out-of-range scheduler row",
+    "row_at_limit": "row 4) has an out-of-range scheduler row",
+    "duplicate_row": "owner 43 (row 0) shares a scheduler row",
+    "missing_live_page": "group 0, beam 0: missing live page at block 0",
+}
+
+
 @pytest.mark.parametrize(
     "change,error",
     [
+        *_TP1_PREPARE_ERRORS.items(),
         ("unused_tail", None),
         ("missing_backing", "backing"),
         ("orphan_row", "owners do not match"),
@@ -567,7 +581,6 @@ def native_control(protected_engine):
         ("evictable_prefix", "evictable"),
         ("stale_table", "page table"),
         ("stale_host_row", "page table"),
-        ("missing_live_page", "group 0, beam 0: missing live page at block 0"),
         ("expired_window_page", None),
         ("scaled_guard", None),
         ("wrong_guard", "guard"),
@@ -650,7 +663,7 @@ def test_resident_tp1_restore_gates_admission(
         get_base_page_indices=lambda group, beam: table,
     )
     manager.kv_cache_map = {owner: cache}
-    if change == "swapped_rows":
+    if change in ("swapped_rows", "duplicate_row"):
         rows[43] = 1
         runner.retiring_padding_ids.return_value = set(rows)
         manager.index_mapper.size.return_value = 2
@@ -662,6 +675,23 @@ def test_resident_tp1_restore_gates_admission(
         manager.kv_cache_map[other.id] = other
         manager.host_kv_cache_block_offsets[0, 1, 0] = array("i", [4, -1])
         pool.free -= 1
+    # Reject malformed source state before it can become the comparison baseline.
+    if change == "negative_history":
+        cache.history_length = -1
+    elif change == "history_over_capacity":
+        cache.history_length = cache.capacity + 1
+    elif change == "zero_beams":
+        cache.beam_width = 0
+    elif change == "too_many_beams":
+        cache.beam_width = manager.max_beam_width + 1
+    elif change == "wrong_block_count":
+        cache.num_blocks += 1
+    elif change == "negative_row":
+        rows[owner] = -1
+    elif change == "row_at_limit":
+        rows[owner] = 4
+    elif change == "duplicate_row":
+        rows[43] = rows[owner]
     control.profile = CheckpointProfile(profile_digest="a" * 64, cohort_digest="b" * 64, ranks=[0])
     queue.open_checkpoint_admission("source")
     assert queue.can_enqueue_request()
@@ -687,9 +717,8 @@ def test_resident_tp1_restore_gates_admission(
         }
     )
     assert not queue.can_enqueue_request()
-    if change == "missing_live_page":
-        # Agreement between three invalid tables must not establish a capture baseline.
-        assert error is not None and error in prepared["error"]
+    if change in _TP1_PREPARE_ERRORS:
+        assert error is not None and error in (prepared["error"] or "")
         assert control._baseline is None
         assert queue.admission_state is RequestAdmissionState.FAILED
         return
