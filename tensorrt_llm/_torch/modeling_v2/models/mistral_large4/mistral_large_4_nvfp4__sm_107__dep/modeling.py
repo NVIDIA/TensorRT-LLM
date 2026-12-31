@@ -1519,15 +1519,7 @@ class ModelingV2MistralLarge4Nvfp4Sm107Dep(
             use_cuda_graph=model_config.use_cuda_graph,
             enable_attention_dp=model_config.mapping.enable_attention_dp,
         )
-        self.copy_plan = build_sm107_copy_plan(
-            use_cuda_graph=model_config.use_cuda_graph,
-            max_batch_size=model_config.max_batch_size,
-            max_draft_len=(
-                getattr(model_config.spec_config, "max_draft_len", 0)
-                if model_config.spec_config is not None
-                else 0
-            ),
-        )
+        self.copy_plan = build_sm107_copy_plan(use_cuda_graph=model_config.use_cuda_graph)
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)
         self._image_token_ids = (

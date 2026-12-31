@@ -58,23 +58,10 @@ _LOG = "ML4 runtime"
 # Python thread switch interval while serving (interpreter default is 5000 us).
 GIL_SWITCH_US = 200.0
 
-# Keep each int64 speculative RNG upload within 8 KiB (1024 int64 entries),
-# including expanded verify rows, so the in-graph replay window (16 KiB) does
-# not overflow on large batches.
-_MAX_MERGED_RNG_ROWS = 1024
-
-_SPEC_RNG_SITES: frozenset[CopySite] = frozenset(
-    {
-        CopySite.SPEC_RNG_REQUEST_SEEDS,
-        CopySite.SPEC_RNG_REQUEST_OFFSETS,
-        CopySite.SPEC_RNG_SEEDS,
-        CopySite.SPEC_RNG_OFFSETS,
-    }
-)
-
 # Per-step copies that no device work reads before the decode graph replay (or
-# before DSA/decoder internal device_copy.barrier() points).
-_SM107_BASE_MERGED_SITES: frozenset[CopySite] = frozenset(
+# before DSA/decoder internal device_copy.barrier() points). Oversized copies
+# fall back eagerly inside device_copy without adding copies ahead of replay.
+_SM107_MERGED_SITES: frozenset[CopySite] = frozenset(
     {
         CopySite.GRAPH_INPUT_IDS,
         CopySite.GRAPH_POSITION_IDS,
@@ -94,6 +81,10 @@ _SM107_BASE_MERGED_SITES: frozenset[CopySite] = frozenset(
         CopySite.DSA_SLOT_MAPPING_SCALE,
         CopySite.SPEC_REAL_DRAFT_ROWS,
         CopySite.SPEC_DRAFT_PROB_LENS,
+        CopySite.SPEC_RNG_REQUEST_SEEDS,
+        CopySite.SPEC_RNG_REQUEST_OFFSETS,
+        CopySite.SPEC_RNG_SEEDS,
+        CopySite.SPEC_RNG_OFFSETS,
         CopySite.SPEC_BATCH_SLOT_IDS,
         CopySite.SPEC_SLOT_TABLE,
         CopySite.SPEC_LOGPROB_DIVISORS,
@@ -142,30 +133,16 @@ class Ml4ExecutorEvents:
             self._prev_switch_interval = None
 
 
-def build_sm107_copy_plan(
-    *,
-    use_cuda_graph: bool = True,
-    max_batch_size: Optional[int] = None,
-    max_draft_len: Optional[int] = None,
-) -> CopyPlan:
+def build_sm107_copy_plan(*, use_cuda_graph: bool = True) -> CopyPlan:
     """Build the SM107 Mistral Large 4 :class:`CopyPlan`.
 
     Returns an empty plan when CUDA graphs are disabled because ``device_copy``
-    only opens its pack on replayed CUDA graphs. Drops speculative RNG sites
-    from ``merge`` when expanded verify rows exceed ``_MAX_MERGED_RNG_ROWS``
-    so the 16 KiB in-graph replay window stays bounded.
+    only opens its pack on replayed CUDA graphs.
     """
     if not use_cuda_graph:
         return CopyPlan()
-    merge = _SM107_BASE_MERGED_SITES
-    if (
-        max_batch_size is not None
-        and max_batch_size > 0
-        and max_batch_size * (1 + max(int(max_draft_len or 0), 0)) <= _MAX_MERGED_RNG_ROWS
-    ):
-        merge = merge | _SPEC_RNG_SITES
     return CopyPlan(
-        merge=merge,
+        merge=_SM107_MERGED_SITES,
         changed_span=_SM107_CHANGED_SPAN_SITES,
         parallel_scatter=True,
         final_flush=InGraph(early_copy=True),

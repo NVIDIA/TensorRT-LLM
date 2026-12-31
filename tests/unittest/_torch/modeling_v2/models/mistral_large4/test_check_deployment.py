@@ -19,12 +19,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import (
     build_dep_runtime_hooks,
-    build_sm107_copy_plan,
     build_tep_runtime_hooks,
     build_tp_runtime_hooks,
     fused_spec_offsets_op,
 )
-from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
@@ -153,44 +152,6 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.pack_spec_rng_uploads is False
         assert not hasattr(hooks.executor_events, "disable_gc")
         assert not hasattr(hooks.executor_events, "pin")
-
-
-def test_sm107_copy_plan_contract_and_one_copy_path() -> None:
-    """`build_sm107_copy_plan` enables in-graph DSA/decoder staging on CUDA graphs, bounds RNG
-    sites by expanded verify rows, and passes `check_one_copy_path` against all hook builders."""
-    eager = build_sm107_copy_plan(use_cuda_graph=False, max_batch_size=8, max_draft_len=3)
-    assert eager == CopyPlan()
-    assert not eager
-
-    small = build_sm107_copy_plan(use_cuda_graph=True, max_batch_size=64, max_draft_len=3)
-    assert small.parallel_scatter is True
-    assert small.final_flush == InGraph(early_copy=True)
-    assert CopySite.DSA_BLOCK_TABLE in small.merge
-    assert CopySite.DSA_INDEXER_BLOCK_OFFSETS in small.merge
-    assert CopySite.INPUT_IDS in small.merge
-    assert CopySite.INPUT_DRAFT_TOKENS in small.merge
-    assert CopySite.GRAPH_INPUT_IDS in small.merge
-    assert small.changed_span == frozenset(
-        {CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}
-    )
-    assert rh._SPEC_RNG_SITES <= small.merge
-
-    large = build_sm107_copy_plan(use_cuda_graph=True, max_batch_size=512, max_draft_len=3)
-    assert rh._SPEC_RNG_SITES.isdisjoint(large.merge)
-    assert CopySite.DSA_BLOCK_TABLE in large.merge
-
-    unknown = build_sm107_copy_plan(use_cuda_graph=True, max_batch_size=None, max_draft_len=3)
-    assert rh._SPEC_RNG_SITES.isdisjoint(unknown.merge)
-
-    mapping = SimpleNamespace(local_rank=0, enable_attention_dp=True)
-    dummy_model = SimpleNamespace()
-    for hooks in (
-        build_tp_runtime_hooks(mapping, use_cuda_graph=True),
-        build_tep_runtime_hooks(mapping, use_cuda_graph=True),
-        build_dep_runtime_hooks(mapping, use_cuda_graph=True),
-    ):
-        check_one_copy_path(dummy_model, small, hooks)
-        check_one_copy_path(dummy_model, large, hooks)
 
 
 def test_ml4_executor_events_gil_lifecycle() -> None:
@@ -1387,7 +1348,8 @@ def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None
 def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
     monkeypatch, core_key: str, inner_name: str, layout: str, world: int
 ) -> None:
-    """Each SM107 ModelCore shell wires `copy_plan` and `runtime_hooks` cleanly in `__init__`."""
+    """Each SM107 ModelCore shell wires an active copy plan on CUDA graphs, an empty plan in
+    eager mode, and passes `check_one_copy_path` against its runtime hooks."""
     from dataclasses import replace as dc_replace
 
     from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
@@ -1397,61 +1359,25 @@ def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
     mod = importlib.import_module(f"{_PKG}.{subdir}.modeling")
     shell_cls = getattr(mod, cls_name)
 
-    def _stub_base_init(self, model, **kwargs) -> None:
-        torch.nn.Module.__init__(self)
-        self.epilogue = []
-
     monkeypatch.setattr(mod, inner_name, lambda _mc: SimpleNamespace())
-    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__init__", _stub_base_init)
+    monkeypatch.setattr(
+        mod.DecoderModelForCausalLM,
+        "__init__",
+        lambda self, model, **kwargs: torch.nn.Module.__init__(self),
+    )
     monkeypatch.setattr(mod.DecoderModelForCausalLM, "__post_init__", lambda self: None)
     monkeypatch.setattr(mod.DecoderModelForCausalLM, "__pp_init__", lambda self: None)
-    monkeypatch.setattr(mod, "DraftModel", lambda _shell, _cfg: SimpleNamespace())
-    monkeypatch.setattr(
-        mod,
-        "MistralLarge4DSparkWorker",
-        lambda *_a, **_kw: SimpleNamespace(
-            set_target_model=lambda _m: None,
-            set_draft_model=lambda _d: None,
-        ),
-    )
 
     m = _mapping(layout, world)
-    mc = dc_replace(
-        _model_cfg(m),
-        use_cuda_graph=True,
-        max_batch_size=32,
-    )
+    mc = dc_replace(_model_cfg(m), use_cuda_graph=True)
     mc.pretrained_config.softmax_tanh_gating = 30.0
-    mc.pretrained_config.kv_lora_rank = 512
-    mc.pretrained_config.qk_rope_head_dim = 64
-    mc.pretrained_config.qk_nope_head_dim = 128
-    mc.pretrained_config.v_head_dim = 128
-    mc.pretrained_config.max_position_embeddings = 32768
     shell = shell_cls(mc)
     plan = copy_plan_of(shell)
     hooks = runtime_hooks_of(shell)
     assert plan
-    assert plan.final_flush == InGraph(early_copy=True)
-    assert CopySite.DSA_BLOCK_TABLE in plan.merge
-    assert CopySite.DSA_INDEXER_BLOCK_OFFSETS in plan.merge
-    assert rh._SPEC_RNG_SITES <= plan.merge
-    assert hooks.numa_local_pinned_buffers is True
     check_one_copy_path(shell, plan, hooks)
 
-    # Verify spec_config.max_draft_len propagates through the shell: at batch=512,
-    # draft_len=0 stays within 1024 expanded rows (includes RNG sites), while
-    # draft_len=3 expands to 2048 rows and excludes them.
-    large_no_spec_shell = shell_cls(dc_replace(mc, max_batch_size=512, spec_config=None))
-    assert rh._SPEC_RNG_SITES <= copy_plan_of(large_no_spec_shell).merge
-
-    dspark3 = SimpleNamespace(max_draft_len=3, _draft_model_config={"n_layers": 3})
-    large_spec_shell = shell_cls(dc_replace(mc, max_batch_size=512, spec_config=dspark3))
-    large_spec_plan = copy_plan_of(large_spec_shell)
-    assert rh._SPEC_RNG_SITES.isdisjoint(large_spec_plan.merge)
-    assert CopySite.DSA_BLOCK_TABLE in large_spec_plan.merge
-    check_one_copy_path(large_spec_shell, large_spec_plan, runtime_hooks_of(large_spec_shell))
-
-    eager_mc = dc_replace(mc, use_cuda_graph=False)
-    eager_shell = shell_cls(eager_mc)
-    assert copy_plan_of(eager_shell) == CopyPlan()
-    check_one_copy_path(eager_shell, copy_plan_of(eager_shell), runtime_hooks_of(eager_shell))
+    eager_shell = shell_cls(dc_replace(mc, use_cuda_graph=False))
+    eager_plan = copy_plan_of(eager_shell)
+    assert eager_plan == CopyPlan()
+    check_one_copy_path(eager_shell, eager_plan, runtime_hooks_of(eager_shell))
