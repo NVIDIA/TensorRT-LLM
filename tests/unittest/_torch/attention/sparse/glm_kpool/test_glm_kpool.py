@@ -248,12 +248,15 @@ def test_nope_mla_geometry_uses_shared_factory(monkeypatch):
     )
     backend = create_attention(**kwargs)
     assert isinstance(backend, GlmKpoolSparseAttention)
-    mla = backend.attn_layer_config.mla_params
+    config = backend.attn_layer_config
+    mla = config.mla_params
     assert mla is not None
     assert mla.qk_rope_head_dim == 0
     assert mla.rope_append is False
-    assert (mla.q_lora_rank, mla.kv_lora_rank, mla.v_head_dim) == (1536, 512, 256)
-    assert backend.attn_layer_config.softmax_scale == 256**-0.5
+    assert config.qk_rope_head_dim == 0
+    assert config.rope_append is False
+    assert (config.q_lora_rank, config.kv_lora_rank, config.v_head_dim) == (1536, 512, 256)
+    assert config.softmax_scale == 256**-0.5
     with pytest.raises(ValueError, match="must equal kv_lora_rank"):
         create_attention(**{**kwargs, "head_dim": 256})
     with pytest.raises(ValueError, match="fully NoPE"):

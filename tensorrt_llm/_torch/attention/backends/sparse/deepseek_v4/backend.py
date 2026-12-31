@@ -87,7 +87,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         )
         attn_layer_config._uses_nvfp4_compress = source_quant_mode.has_fp4_kv_cache()
         if attn_layer_config._uses_nvfp4_compress:
-            attn_layer_config.quant_mode = int(
+            attn_layer_config.set_quant_mode(
                 (source_quant_mode & ~QuantMode.NVFP4_KV_CACHE) | QuantMode.FP8_KV_CACHE
             )
             attn_layer_config._nvfp4_global_scale = 448.0 * 6.0 / _get_nvfp4_mla_kv_cache_amax()

@@ -99,7 +99,9 @@ def test_fp4_mla_reuses_the_fp8_view_after_first_prefill(monkeypatch, cpu_layer_
         num_heads=1,
         head_dim=8,
         mla_params=MLAParams(),
-        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES, kv_cache_quant_algo=QuantAlgo.NVFP4
+        ),
         fmha_libs=["fp4_mla", trtllm.FallbackFmha],
         use_fmha_libs_env=False,
     )
@@ -118,6 +120,8 @@ def test_fp4_mla_reuses_the_fp8_view_after_first_prefill(monkeypatch, cpu_layer_
     assert views[0] is views[1]
     assert views[1].rotary_cos_sin is config.rotary_cos_sin
     assert views[0].has_fp8_kv_cache and views[0].layer_idx == 0
+    assert views[0].has_fp8_block_wise
+    assert views[0].get_quantize_output_dtype(use_nvfp4_output=False) == torch.float8_e4m3fn
     assert config.has_fp4_kv_cache and config.layer_idx == 7
 
 

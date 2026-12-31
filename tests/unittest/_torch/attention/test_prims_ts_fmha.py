@@ -21,7 +21,6 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
-from fmha_test_utils import FakeAttention
 from packaging.version import Version
 
 import tensorrt_llm._torch.attention.backends.fmha.prims_ts as prims_ts_module
@@ -42,6 +41,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
     DSACacheManager,
     DSACacheManagerV2,
@@ -96,7 +96,7 @@ class _TensorSpec:
 
 class _Attention:
     get_local_layer_idx: Callable[[AttentionMetadata], int]
-    out_head_size = FakeAttention.out_head_size
+    out_head_size = AttentionLayerConfig.out_head_size
 
     def __init__(
         self,

@@ -44,8 +44,8 @@ _Extension = TypeVar("_Extension", bound=AttentionLayerConfigExtension)
 class AttentionLayerConfig:
     """Describe one layer independently of its attention implementation.
 
-    The native FMHA reader accesses MLA settings through typed properties.
-    Without MLA parameters, these properties return dense attention defaults.
+    The constructor computes the MLA settings and quantization flags once.
+    Callers that overwrite inputs directly must also set the corresponding fields.
     Extensions expose their dataclass fields directly on this config.
     Extension types and field names must be unique within a layer.
     """
@@ -60,44 +60,20 @@ class AttentionLayerConfig:
     extensions: tuple[AttentionLayerConfigExtension, ...] = ()
 
     # The native schema generator reads fields and properties in declaration order.
-    @property
-    def is_mla_enable(self) -> bool:
-        return self.mla_params is not None
-
-    @property
-    def v_head_dim(self) -> int:
-        return self.mla_params.v_head_dim if self.mla_params is not None else self.head_dim
+    is_mla_enable: bool = field(init=False)
+    v_head_dim: int = field(init=False)
 
     # Native FMHA reads max_positions here. Forward can increase it as the RoPE tables grow.
     rope_params: RopeParams = field(default_factory=RopeParams)
     q_scaling: float = 1.0
-
-    @property
-    def predicted_tokens_per_seq(self) -> int:
-        return self.mla_params.predicted_tokens_per_seq if self.mla_params is not None else 1
-
+    predicted_tokens_per_seq: int = field(init=False)
     skip_correction_threshold: float = 0.0
     uses_spcompress: bool = False
-
-    @property
-    def q_lora_rank(self) -> int | None:
-        return self.mla_params.q_lora_rank if self.mla_params is not None else None
-
-    @property
-    def kv_lora_rank(self) -> int | None:
-        return self.mla_params.kv_lora_rank if self.mla_params is not None else None
-
-    @property
-    def qk_nope_head_dim(self) -> int | None:
-        return self.mla_params.qk_nope_head_dim if self.mla_params is not None else None
-
-    @property
-    def qk_rope_head_dim(self) -> int | None:
-        return self.mla_params.qk_rope_head_dim if self.mla_params is not None else None
-
-    @property
-    def rope_append(self) -> bool | None:
-        return self.mla_params.rope_append if self.mla_params is not None else None
+    q_lora_rank: int | None = field(init=False)
+    kv_lora_rank: int | None = field(init=False)
+    qk_nope_head_dim: int | None = field(init=False)
+    qk_rope_head_dim: int | None = field(init=False)
+    rope_append: bool | None = field(init=False)
 
     # Native FMHA reads both tensors here. Forward can replace them as the tables grow.
     rotary_inv_freq: torch.Tensor | None = None
@@ -108,11 +84,7 @@ class AttentionLayerConfig:
     skip_softmax_stat: torch.Tensor = cpp_field()
     quant_mode: QuantMode = QuantMode(0)
     kv_cache_dtype: str = "auto"
-
-    @property
-    def use_fp8_ds_mla(self) -> bool:
-        return self.kv_cache_dtype == "fp8_ds_mla"
-
+    use_fp8_ds_mla: bool = field(init=False)
     attention_chunk_size: int | None = None
     sparse_params: SparseParams | None = None
     kv_scale_quant_orig: torch.Tensor | None = None
@@ -126,6 +98,15 @@ class AttentionLayerConfig:
     # reads it directly during FMHA selection.
     local_layer_idx: int | None = None
     gqa_decode: GqaDecodeSetup | None = None
+
+    has_fp4_kv_cache: bool = field(init=False)
+    has_fp8_kv_cache: bool = field(init=False)
+    has_fp8_qdq: bool = field(init=False)
+    has_fp8_block_wise: bool = field(init=False)
+    has_fp8_rowwise: bool = field(init=False)
+    has_nvfp4: bool = field(init=False)
+    has_w4a8_nvfp4_fp8: bool = field(init=False)
+
     # Temporary workaround for legacy DSA dispatch order.
     # New code must not depend on this snapshot of enabled FMHA classes.
     _legacy_fmha_lib_classes: tuple[type[Fmha], ...] = field(default=(), init=False, repr=False)
@@ -139,6 +120,20 @@ class AttentionLayerConfig:
             raise ValueError(
                 f"context_fmha_head_dim_per_stage_kv={stage} must be 0 or divide head_dim={self.head_dim}."
             )
+
+        # Store derived fields for direct reads on each FMHA call.
+        mla = self.mla_params
+        self.is_mla_enable = mla is not None
+        self.v_head_dim = mla.v_head_dim if mla is not None else self.head_dim
+        self.predicted_tokens_per_seq = mla.predicted_tokens_per_seq if mla is not None else 1
+        self.q_lora_rank = mla.q_lora_rank if mla is not None else None
+        self.kv_lora_rank = mla.kv_lora_rank if mla is not None else None
+        self.qk_nope_head_dim = mla.qk_nope_head_dim if mla is not None else None
+        self.qk_rope_head_dim = mla.qk_rope_head_dim if mla is not None else None
+        self.rope_append = mla.rope_append if mla is not None else None
+        self.use_fp8_ds_mla = self.kv_cache_dtype == "fp8_ds_mla"
+        self.set_quant_mode(self.quant_mode)
+
         seen = set()
         for extension in self.extensions:
             if not isinstance(extension, AttentionLayerConfigExtension) or not is_dataclass(
@@ -154,11 +149,24 @@ class AttentionLayerConfig:
                     raise ValueError(f"Duplicate layer field {name!r}.")
                 self._owners[name] = extension
 
+    def set_quant_mode(self, mode: QuantMode | int) -> None:
+        """Set the layer mode and precompute the KV cache and output quantization flags."""
+        mode = QuantMode(mode)
+        self.quant_mode = mode
+        self.has_fp4_kv_cache = mode.has_fp4_kv_cache()
+        self.has_fp8_kv_cache = mode.has_fp8_kv_cache()
+        self.has_fp8_qdq = mode.has_fp8_qdq()
+        self.has_fp8_block_wise = mode.has_fp8_block_scales()
+        self.has_fp8_rowwise = mode.has_fp8_rowwise()
+        self.has_nvfp4 = mode.has_nvfp4()
+        self.has_w4a8_nvfp4_fp8 = mode.has_w4a8_nvfp4_fp8()
+
     def __getattr__(self, name: str) -> Any:
-        owners = self.__dict__.get("_owners")
-        if not owners or name not in owners:
-            raise AttributeError(name)
-        return getattr(owners[name], name)
+        try:
+            owner = self.__dict__["_owners"][name]
+        except KeyError:
+            raise AttributeError(name) from None
+        return getattr(owner, name)
 
     def __setattr__(self, name: str, value: object) -> None:
         owners = self.__dict__.get("_owners")
@@ -179,18 +187,15 @@ class AttentionLayerConfig:
 
     def out_head_size(self, is_gen_only: bool) -> int:
         """Return the per-head output width for the selected phase."""
-        mla = self.mla_params
-        if mla is None or not is_gen_only:
+        if not self.is_mla_enable:
+            return self.head_dim
+        if not is_gen_only:
             return self.v_head_dim
-        return mla.kv_lora_rank if mla.rope_append else mla.kv_lora_rank + mla.qk_rope_head_dim
-
-    @property
-    def has_fp4_kv_cache(self) -> bool:
-        return QuantMode(self.quant_mode).has_fp4_kv_cache()
-
-    @property
-    def has_fp8_kv_cache(self) -> bool:
-        return QuantMode(self.quant_mode).has_fp8_kv_cache()
+        assert self.kv_lora_rank is not None
+        if self.rope_append:
+            return self.kv_lora_rank
+        assert self.qk_rope_head_dim is not None
+        return self.kv_lora_rank + self.qk_rope_head_dim
 
     @property
     def uses_fp4_mla_attention(self) -> bool:
@@ -211,13 +216,12 @@ class AttentionLayerConfig:
     def get_quantize_output_dtype(self, use_nvfp4_output: bool) -> torch.dtype | None:
         if use_nvfp4_output:
             return torch.uint8
-        mode = QuantMode(self.quant_mode)
-        if (mode.has_fp8_kv_cache() or mode.has_fp4_kv_cache()) and (
-            mode.has_fp8_qdq()
-            or mode.has_nvfp4()
-            or mode.has_fp8_block_scales()
-            or mode.has_fp8_rowwise()
-            or mode.has_w4a8_nvfp4_fp8()
+        if (self.has_fp8_kv_cache or self.has_fp4_kv_cache) and (
+            self.has_fp8_qdq
+            or self.has_nvfp4
+            or self.has_fp8_block_wise
+            or self.has_fp8_rowwise
+            or self.has_w4a8_nvfp4_fp8
         ):
             return torch.float8_e4m3fn
         return None

@@ -4239,8 +4239,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 quant_config: Optional[QuantConfig]) -> None:
         self.quant_config = quant_config or QuantConfig()
         attn_layer_config = self.attn_layer_config
-        attn_layer_config.quant_mode = self.quant_config.layer_quant_mode
-        self.has_nvfp4 = attn_layer_config.quant_mode.has_nvfp4()
+        attn_layer_config.set_quant_mode(self.quant_config.layer_quant_mode)
+        self.has_nvfp4 = attn_layer_config.has_nvfp4
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         self._set_layer_quant_config(new_quant_config)
@@ -4986,27 +4986,26 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 assert v.shape[0] == num_tokens
         else:
             assert not forward_args.is_fused_qkv
-            mla = attn_layer_config.mla_params
-            assert mla is not None
             sparse_attn_indices = forward_args.sparse_runtime_params.sparse_attn_indices
             is_sparse_attn = sparse_attn_indices is not None and sparse_attn_indices.numel(
             ) > 0
             if attention_input_type == AttentionInputType.context_only and is_sparse_attn:
                 assert k is None and v is None
-                qkv_hidden_size = attn_layer_config.num_heads * (
-                    mla.kv_lora_rank + mla.qk_rope_head_dim)
+                q_nope_dim = attn_layer_config.kv_lora_rank
             elif attention_input_type == AttentionInputType.context_only:
                 assert k is not None and v is not None
-                qkv_hidden_size = attn_layer_config.num_heads * (
-                    mla.qk_nope_head_dim + mla.qk_rope_head_dim)
+                q_nope_dim = attn_layer_config.qk_nope_head_dim
             elif attention_input_type == AttentionInputType.generation_only:
                 assert k is None and v is None
-                qkv_hidden_size = attn_layer_config.num_heads * (
-                    mla.kv_lora_rank + mla.qk_rope_head_dim)
+                q_nope_dim = attn_layer_config.kv_lora_rank
             else:
                 raise ValueError(
                     "In MLA, TrtllmAttention can only support context_only or generation_only, not mixed."
                 )
+            assert q_nope_dim is not None
+            assert attn_layer_config.qk_rope_head_dim is not None
+            qkv_hidden_size = attn_layer_config.num_heads * (
+                q_nope_dim + attn_layer_config.qk_rope_head_dim)
             assert q.shape[
                 1] == qkv_hidden_size, f"q.shape[1] must be equal to qkv_hidden_size, got {q.shape[1]=}, {qkv_hidden_size=}"
 

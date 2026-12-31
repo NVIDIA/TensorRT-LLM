@@ -32,6 +32,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
+from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfig
 from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
@@ -145,8 +146,7 @@ def test_proxy_reference_weights_present_tokens(kv_seq_len: int, exact_block: in
 
 
 class _Attention:
-    def out_head_size(self, is_gen_only: bool) -> int:
-        return self.head_dim
+    out_head_size = AttentionLayerConfig.out_head_size
 
     def __init__(self) -> None:
         self.sparse_params = None

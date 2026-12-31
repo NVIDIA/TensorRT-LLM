@@ -327,7 +327,10 @@ def _build_fp8_mla_context_attn(attn: "TrtllmAttention") -> "TrtllmAttention":
     """Build a direct-attribute FP8 view without per-access Python forwarding."""
     fp8_attn = copy.copy(attn)
     fp8_attn.attn_layer_config = copy.copy(attn.attn_layer_config)
+    # The FP8 mode describes the scratch KV cache. Keep the source layer's output quantization flags.
     fp8_attn.attn_layer_config.quant_mode = int(QuantMode(0).set_fp8_kv_cache())
+    fp8_attn.attn_layer_config.has_fp4_kv_cache = False
+    fp8_attn.attn_layer_config.has_fp8_kv_cache = True
     # This branch resolves local cache layers through layer_idx. The
     # disposable cache has exactly one layer, so bind the copied view to it.
     fp8_attn.layer_idx = 0
