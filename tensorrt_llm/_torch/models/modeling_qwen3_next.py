@@ -1493,10 +1493,11 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
     def _can_fuse_post_attention_block_quant(
             self, hidden_states: torch.Tensor, residual: torch.Tensor,
             lora_params: Optional[dict], kept_rows: Optional[DraftKeptRows],
-            spec_metadata: Optional[SpecMetadata]) -> bool:
-        """Whether this dense layer can pass block FP8 directly from norm to MLP."""
-        if (torch.compiler.is_compiling() or bool(lora_params)
-                or kept_rows is not None
+            spec_metadata: Optional[SpecMetadata],
+            attn_metadata: AttentionMetadata) -> bool:
+        """Fuse residual RMSNorm with block FP8 quantization for batches with prefill."""
+        if (torch.compiler.is_compiling() or attn_metadata.num_contexts == 0
+                or bool(lora_params) or kept_rows is not None
                 or not isinstance(hidden_states, torch.Tensor)
                 or isinstance(self, Qwen3NextMTP)
                 or not single_rank_projection(self.mapping)
@@ -1550,7 +1551,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                     enable_allreduce=not self.disable_attn_allreduce), **kwargs)
             if self._can_fuse_post_attention_block_quant(
                     hidden_states, residual, lora_params, kept_rows,
-                    spec_metadata):
+                    spec_metadata, attn_metadata):
                 from ..kernels.fused_ops.fp8_block_quant import \
                     gemma_residual_norm_fp8_block_quant
                 logger.info_once("Using residual norm/block-FP8 input fusion",

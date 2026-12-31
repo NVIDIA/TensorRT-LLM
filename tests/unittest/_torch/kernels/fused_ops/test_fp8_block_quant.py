@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.attention.kernels.fused_qk_norm_rope_gate import fused_sigmoid_mul_inplace
 from tensorrt_llm._torch.kernels.fused_ops.fp8_block_quant import (
@@ -454,25 +455,46 @@ def test_dense_decoder_forwards_tuple_once_and_preserves_fallback(
     layer.mixer_forward = lambda _pos, hidden, *args, **kwargs: hidden
     x = torch.randn((1025, hidden), device="cuda", dtype=torch.bfloat16)
     residual = torch.randn_like(x)
+    prefill = Mock(
+        spec=AttentionMetadata, num_contexts=1, num_generations=0, all_rank_num_tokens=None
+    )
 
-    def forward(*, lora_params: dict | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        metadata: AttentionMetadata = prefill, *, lora_params: dict | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return _Qwen3NextDecoderLayerBase.forward(
-            layer, None, x.clone(), None, residual.clone(), lora_params=lora_params
+            layer, None, x.clone(), metadata, residual.clone(), lora_params=lora_params
         )
 
     norm = layer.post_attention_layernorm
-    expected_q, expected_sf = gemma_residual_norm_fp8_block_quant(
-        x.clone(), residual.clone(), norm.weight, norm.variance_epsilon
-    )
     _, residual_out = forward()
     assert mlp.calls == 1
-    assert isinstance(mlp.received, tuple)
-    q, sf = mlp.received
-    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
-    assert torch.equal(sf, expected_sf)
-    native, native_residual = layer.post_attention_layernorm(x.clone(), residual.clone())
+    native, native_residual = norm(x.clone(), residual.clone())
     torch.testing.assert_close(residual_out, native_residual, rtol=0, atol=0)
-    assert q.shape == (1025, hidden) and sf.stride() == (1, 1028)
+    if torch.cuda.get_device_capability() == (10, 7):
+        # SM107 requires CuTe DSL for fused SwiGLU quantization. This fixture selects DeepGEMM.
+        assert isinstance(mlp.received, torch.Tensor) and mlp.received.dtype == torch.bfloat16
+        torch.testing.assert_close(mlp.received, native, rtol=0, atol=0)
+    else:
+        assert isinstance(mlp.received, tuple)
+        q, sf = mlp.received
+        expected_q, expected_sf = gemma_residual_norm_fp8_block_quant(
+            x.clone(), residual.clone(), norm.weight, norm.variance_epsilon
+        )
+        assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+        assert torch.equal(sf, expected_sf)
+        assert q.shape == (1025, hidden) and sf.stride() == (1, 1028)
+        mixed = Mock(
+            spec=AttentionMetadata, num_contexts=1, num_generations=1, all_rank_num_tokens=None
+        )
+        forward(mixed)
+        assert isinstance(mlp.received, tuple)
+    decode = Mock(
+        spec=AttentionMetadata, num_contexts=0, num_generations=x.shape[0], all_rank_num_tokens=None
+    )
+    _, decode_residual = forward(decode)
+    torch.testing.assert_close(mlp.received, native, rtol=0, atol=0)
+    torch.testing.assert_close(decode_residual, native_residual, rtol=0, atol=0)
     monkeypatch.setenv(_DISABLE, "1")
     forward()
     torch.testing.assert_close(mlp.received, native, rtol=0, atol=0)
@@ -480,14 +502,16 @@ def test_dense_decoder_forwards_tuple_once_and_preserves_fallback(
     forward(lora_params={"active": True})
     assert isinstance(mlp.received, torch.Tensor) and mlp.received.dtype == torch.bfloat16
     torch.testing.assert_close(mlp.received, native, rtol=0, atol=0)
-    assert not layer._can_fuse_post_attention_block_quant(x, residual, None, object(), None)
-    assert not layer._can_fuse_post_attention_block_quant(x, x, None, None, None)
+    assert not layer._can_fuse_post_attention_block_quant(
+        x, residual, None, object(), None, prefill
+    )
+    assert not layer._can_fuse_post_attention_block_quant(x, x, None, None, None, prefill)
     mtp = object.__new__(Qwen3NextMTP)
     assert not _Qwen3NextDecoderLayerBase._can_fuse_post_attention_block_quant(
-        mtp, x, residual, None, None, None
+        mtp, x, residual, None, None, None, prefill
     )
     projection.use_cute_dsl_blockscaling_mm = True
-    assert not layer._can_fuse_post_attention_block_quant(x, residual, None, None, None)
+    assert not layer._can_fuse_post_attention_block_quant(x, residual, None, None, None, prefill)
     projection.use_cute_dsl_blockscaling_mm = False
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
