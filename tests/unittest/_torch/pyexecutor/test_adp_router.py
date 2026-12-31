@@ -4253,25 +4253,74 @@ class TestConversationAwareHybridPrefixRouting:
         assert len(router._conv_to_rank) == 0
 
     def test_clamped_matched_len_never_makes_token_load_negative_and_breaks_ties(self):
-        """Even if a backend reports matched_len >= req_tokens, token_load stays >= 0
-        and equal-score ties rotate cleanly across ranks."""
-        router, _, _ = self._make_hybrid_router(
+        """Oversized match lengths clamp to req_tokens without making token_load negative,
+        and equal-score ties rotate across ranks via the round-robin cursor."""
+        # Upper clamp: 1500 and 1000 on a 1000-token prompt both clamp to 1000, so with
+        # equal active counts and load_balance_weight=0.0, lower-load rank 1 must win.
+        clamp_router, _, _ = self._make_hybrid_router(
             tp_size=2,
-            matches_by_rank={0: {1: 1500, 2: 1500}, 1: {1: 1500, 2: 1500}},
+            matches_by_rank={0: {1: 1500}, 1: {1: 1000}},
+            new_conv_placement="least_tokens",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+        )
+        req_clamp = self._make_prompt_item(1, "clamp-1", range(1000))
+        clamp_router.gather_prefix_matches([req_clamp])
+        all_new, _ = clamp_router.route_requests(
+            all_rank_states=[
+                RankState(rank=0, num_active_requests=1, num_active_tokens=100),
+                RankState(rank=1, num_active_requests=1, num_active_tokens=0),
+            ],
+            new_requests=[req_clamp],
+            max_num_active_requests=8,
+        )
+        assert req_clamp in all_new[1]
+
+        # Non-negative token_load update: oversized match on rank 0 leaves token_load[0]=100
+        # (never negative or reduced below its pre-batch load). After req_over lands on rank 0,
+        # both ranks sit at 1 active request under soft_cap=2, so req_next is decided solely by
+        # token_load and must pick lower-load rank 1.
+        load_router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 1500, 2: 0}, 1: {1: 0, 2: 0}},
+            new_conv_placement="least_tokens",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+        )
+        req_over = self._make_prompt_item(1, "over-1", range(1000))
+        req_next = self._make_prompt_item(2, "over-2", range(1000))
+        load_router.gather_prefix_matches([req_over, req_next])
+        all_new, _ = load_router.route_requests(
+            all_rank_states=[
+                RankState(rank=0, num_active_requests=0, num_active_tokens=100),
+                RankState(rank=1, num_active_requests=1, num_active_tokens=50),
+            ],
+            new_requests=[req_over, req_next],
+            max_num_active_requests=8,
+        )
+        assert req_over in all_new[0]
+        assert req_next in all_new[1]
+
+        # Isolated cursor rotation: successive single-request batches with equal matches and
+        # identical idle rank states must alternate across ranks.
+        rot_router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 600, 2: 600, 3: 600}, 1: {1: 600, 2: 600, 3: 600}},
             new_conv_placement="least_tokens",
             load_balance_weight=0.5,
             match_rate_threshold=0.1,
         )
-        req1 = self._make_prompt_item(1, "tie-1", range(1000))
-        req2 = self._make_prompt_item(2, "tie-2", range(1000))
-        router.gather_prefix_matches([req1, req2])
-        all_new, _ = router.route_requests(
-            all_rank_states=[RankState(rank=0), RankState(rank=1)],
-            new_requests=[req1, req2],
-            max_num_active_requests=8,
-        )
-        assert len(all_new[0]) == 1
-        assert len(all_new[1]) == 1
+        selected_ranks = []
+        for req_id in (1, 2, 3):
+            req = self._make_prompt_item(req_id, f"rot-{req_id}", range(1000))
+            rot_router.gather_prefix_matches([req])
+            all_new, _ = rot_router.route_requests(
+                all_rank_states=[RankState(rank=0), RankState(rank=1)],
+                new_requests=[req],
+                max_num_active_requests=8,
+            )
+            selected_ranks.append(0 if req in all_new[0] else 1)
+        assert selected_ranks == [0, 1, 0]
 
     def test_load_balance_weight_can_override_small_prefix_advantage(self):
         """When the matched rank is heavily loaded and load_balance_weight > 0,
@@ -4481,6 +4530,7 @@ class TestConversationAwareHybridPrefixRouting:
         assert captured["tokens"].dtype == np.int32
         assert len(captured["tokens"]) == 199
         assert np.shares_memory(captured["tokens"], backing)
+        np.testing.assert_array_equal(captured["tokens"], backing[:-1])
         assert captured["scope"].lora_id == 5
         assert captured["scope"].salt == "tenant-salt"
 
