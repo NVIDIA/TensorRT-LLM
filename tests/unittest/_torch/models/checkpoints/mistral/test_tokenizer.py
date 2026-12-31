@@ -593,8 +593,64 @@ def test_fast_encode_chat_v15_version_and_signature_gating(
     assert v15_tokenizer._fast_encode_chat_v15(req) is None
 
 
+def test_fast_encode_chat_v15_cache_eviction_and_accounting(v15_tokenizer, monkeypatch):
+    """Per-message cache enforces entry/token limits, rejects oversized entries, and keeps accounting exact."""
+
+    def _assert_accounting():
+        assert v15_tokenizer._msg_token_cache_tokens == sum(
+            len(v) for v in v15_tokenizer._msg_token_cache.values()
+        )
+
+    m1 = [{"role": "user", "content": "alpha one"}]
+    m2 = [{"role": "user", "content": "beta two"}]
+    m3 = [{"role": "user", "content": "gamma three"}]
+
+    # 1. Entry-limit LRU eviction: promote m1 before inserting m3 so m2 is evicted.
+    monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_ENTRIES", 2)
+    monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_TOKENS", 10_000)
+    t1 = v15_tokenizer.render_chat(m1)
+    k1 = next(iter(v15_tokenizer._msg_token_cache))
+    t2 = v15_tokenizer.render_chat(m2)
+    k2 = [k for k in v15_tokenizer._msg_token_cache if k != k1][0]
+    assert v15_tokenizer.render_chat(m1) == t1  # promote m1 to MRU
+    t3 = v15_tokenizer.render_chat(m3)
+    assert len(v15_tokenizer._msg_token_cache) == 2
+    assert k1 in v15_tokenizer._msg_token_cache and k2 not in v15_tokenizer._msg_token_cache
+    _assert_accounting()
+    assert v15_tokenizer.render_chat(m2) == _reference_v15_tokens(v15_tokenizer, m2) == t2
+    _assert_accounting()
+
+    # 2. Token-limit eviction: budget fits one message (minus BOS) but not two.
+    v15_tokenizer._msg_token_cache.clear()
+    v15_tokenizer._msg_token_cache_tokens = 0
+    msg_tok_len = len(t1) - 1
+    monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_ENTRIES", 100)
+    monkeypatch.setattr(mistral_tokenizer_mod, "_MSG_TOKEN_CACHE_MAX_TOKENS", msg_tok_len + 1)
+    assert v15_tokenizer.render_chat(m1) == t1
+    assert v15_tokenizer.render_chat(m3) == t3
+    assert len(v15_tokenizer._msg_token_cache) == 1
+    assert k1 not in v15_tokenizer._msg_token_cache
+    assert v15_tokenizer._msg_token_cache_tokens <= msg_tok_len + 1
+    _assert_accounting()
+    assert v15_tokenizer.render_chat(m1) == _reference_v15_tokens(v15_tokenizer, m1)
+    _assert_accounting()
+
+    # 3. Oversized single message is not cached and does not evict existing entries.
+    before_keys = list(v15_tokenizer._msg_token_cache)
+    before_tokens = v15_tokenizer._msg_token_cache_tokens
+    m_big = [{"role": "user", "content": "oversized payload " * 20}]
+    assert v15_tokenizer.render_chat(m_big) == _reference_v15_tokens(v15_tokenizer, m_big)
+    assert list(v15_tokenizer._msg_token_cache) == before_keys
+    assert v15_tokenizer._msg_token_cache_tokens == before_tokens
+    _assert_accounting()
+
+
 def test_chat_tekken_handles_long_text_and_surrogates(v15_tokenizer):
-    """_chat_tekken matches Tekkenizer.encode bit-for-bit on long text and lone surrogates."""
+    """_chat_tekken matches Tekkenizer.encode bit-for-bit and _TekkenSegments enforces LRU limits."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
     raw = v15_tokenizer.tokenizer
     wrapped = mistral_tokenizer_mod._chat_tekken(raw, cache_segments=True)
     long_text = "Tekken NumPy offset verification 巴黎 🙂 " * 20
@@ -606,3 +662,28 @@ def test_chat_tekken_handles_long_text_and_surrogates(v15_tokenizer):
     assert wrapped.encode(surrogate_text, bos=False, eos=False) == raw.encode(
         surrogate_text, bos=False, eos=False
     )
+
+    # Entry-limit LRU eviction: accessing the older entry keeps it over the newer untouched one.
+    entry_cache = mistral_tokenizer_mod._TekkenSegments(
+        SimpleNamespace(min_chars=1, max_entries=2, max_total_chars=100)
+    )
+    entry_cache.put("aaa", np.array([1, 2]))
+    entry_cache.put("bbb", np.array([3, 4]))
+    cached_a = entry_cache.get("aaa")
+    assert cached_a is not None and not cached_a.flags.writeable
+    entry_cache.put("ccc", np.array([5, 6]))
+    assert list(entry_cache._entries) == ["aaa", "ccc"]
+    assert entry_cache.get("bbb") is None
+    assert entry_cache._chars == 6
+
+    # Character-limit LRU eviction independent of entry limit.
+    char_cache = mistral_tokenizer_mod._TekkenSegments(
+        SimpleNamespace(min_chars=1, max_entries=10, max_total_chars=6)
+    )
+    char_cache.put("aaaa", np.array([1]))
+    char_cache.put("bb", np.array([2]))
+    assert char_cache.get("aaaa") is not None
+    char_cache.put("cc", np.array([3]))
+    assert list(char_cache._entries) == ["aaaa", "cc"]
+    assert char_cache.get("bb") is None
+    assert char_cache._chars == 6
