@@ -32,9 +32,10 @@ work and write.
   spec; do not edit either), as CI does. If the check specifies `pytest`,
   `--datasets generate` still runs the configured nodes in full. The
   checks you name run when your work lands: do not run them first only to see
-  them pass. To debug a generated case, run the cheapest datasets that show
-  the problem: `--datasets generate` for a load or an answer, the benchmark only
-  for a score. When they do not fit what the user asked for (a
+  them pass. To debug a generated case, run the cheapest dataset that shows
+  the problem. Use `--datasets generate` for a load or answer only if the
+  case includes `generate`. Run the benchmark only for a score. When they do
+  not fit what the user asked for (a
   benchmark subset, another benchmark or scoring, a check suited to this
   model), or do not reach a path your work changes, write a check of your
   own. Commit it with your work, and say in your summary what it checks, the

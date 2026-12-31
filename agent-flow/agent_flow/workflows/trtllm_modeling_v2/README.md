@@ -87,7 +87,7 @@ from ModelCores of other families that have similar parts.
 trtllm-modeling-v2 intake e2e --task "$TASK"
 ```
 
-If the task runs a dataset check, this writes `test_e2e.py` and `e2e_cases.yaml` into
+If at least one check uses the `datasets` runner, this writes `test_e2e.py` and `e2e_cases.yaml` into
 `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`. Do not edit them by hand.
 Run the command again after each change to the task.
 
@@ -100,7 +100,8 @@ to find problems early. It runs one check of the task on the checkout as it is, 
 environment and launch settings as `accept`.
 
 If `e2e` specifies `pytest`, `--datasets generate` still runs the configured nodes in full.
-Use this shortcut only for a generated case that includes `generate`:
+For pytest, omit `--datasets` and keep `--tree "$REPO"`. Use this shortcut only for a generated
+case that includes `generate`:
 
 ```bash
 trtllm-modeling-v2 gate e2e --task "$TASK" --unit core --member tp1 \
