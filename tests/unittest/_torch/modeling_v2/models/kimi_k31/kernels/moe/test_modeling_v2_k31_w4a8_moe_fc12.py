@@ -177,12 +177,20 @@ def test_fc12_matches_two_launch(layout) -> None:
 
 
 class _MulticastUnsupported(Exception):
-    """The device or driver does not support a single-device multicast object."""
+    """The device or driver does not support a multicast object for this test."""
+
+
+class _MulticastRefused(Exception):
+    """The driver refused a multicast object of one device; a two-device object may work."""
 
 
 class _SingleDeviceMulticast:
-    """A multicast object of this device alone bound to ``nbytes`` of device memory: ``mc`` (the multicast
-    address the kernel stores to with ``multimem.st``) and ``uc`` (a tensor view of the same memory)."""
+    """A multicast object bound to ``nbytes`` of this device's memory: ``mc`` (the multicast address the
+    kernel stores to with ``multimem.st``) and ``uc`` (a tensor view of the same memory).
+
+    Only this device maps the object. Drivers that refuse a multicast object of one device
+    (``CUDA_ERROR_INVALID_VALUE``) get one of two devices: the next device joins and binds its own memory
+    and maps nothing, so a store lands in both memories and the test reads this device's."""
 
     def __init__(self, nbytes: int):
         self._undo = []
@@ -195,8 +203,24 @@ class _SingleDeviceMulticast:
         )
         if not supported:
             raise _MulticastUnsupported("the device has no multicast support")
+        count = torch.cuda.device_count()
+        for ids in ([dev_id], [dev_id, (dev_id + 1) % count] if count > 1 else None):
+            if ids is None:
+                raise _MulticastUnsupported(
+                    "the driver needs a second device for a multicast object"
+                )
+            try:
+                self._create(nbytes, ids)
+            except _MulticastRefused:
+                continue
+            return
+        raise AssertionError("unreachable")
+
+    def _create(self, nbytes: int, ids: list) -> None:
+        dev_id = ids[0]
+        devs = [self._ok(cu.cuDeviceGet(i)) for i in ids]
         mc_prop = cu.CUmulticastObjectProp()
-        mc_prop.numDevices = 1
+        mc_prop.numDevices = len(ids)
         mc_prop.size = nbytes
         mc_prop.handleTypes = 0
         mc_prop.flags = 0
@@ -207,17 +231,20 @@ class _SingleDeviceMulticast:
                 )
             )
         )
-        alloc_prop = cu.CUmemAllocationProp()
-        alloc_prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-        alloc_prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-        alloc_prop.location.id = dev_id
-        alloc_prop.requestedHandleTypes = 0
+        alloc_props = []
+        for i in ids:
+            alloc_prop = cu.CUmemAllocationProp()
+            alloc_prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+            alloc_prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+            alloc_prop.location.id = i
+            alloc_prop.requestedHandleTypes = 0
+            alloc_props.append(alloc_prop)
         gran = max(
             gran,
             int(
                 self._ok(
                     cu.cuMemGetAllocationGranularity(
-                        alloc_prop,
+                        alloc_props[0],
                         cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
                     )
                 )
@@ -230,25 +257,31 @@ class _SingleDeviceMulticast:
             err, mc = cu.cuMulticastCreate(mc_prop)
             if err == cu.CUresult.CUDA_ERROR_NOT_SUPPORTED:
                 raise _MulticastUnsupported(f"cuMulticastCreate: {err}")
+            if err == cu.CUresult.CUDA_ERROR_INVALID_VALUE and len(ids) == 1:
+                raise _MulticastRefused(f"cuMulticastCreate for one device: {err}")
             self._ok((err, mc))
             self._undo.append(lambda: cu.cuMemRelease(mc))
-            self._ok(cu.cuMulticastAddDevice(mc, dev))
-            mem = self._ok(cu.cuMemCreate(size, alloc_prop, 0))
-            self._undo.append(lambda: cu.cuMemRelease(mem))
-            self._ok(cu.cuMulticastBindMem(mc, 0, mem, 0, size, 0))
-            self._undo.append(lambda: cu.cuMulticastUnbind(mc, dev, 0, size))
+            for d in devs:
+                self._ok(cu.cuMulticastAddDevice(mc, d))
+            mems = []
+            for d, alloc_prop in zip(devs, alloc_props):
+                mem = self._ok(cu.cuMemCreate(size, alloc_prop, 0))
+                self._undo.append(lambda m=mem: cu.cuMemRelease(m))
+                self._ok(cu.cuMulticastBindMem(mc, 0, mem, 0, size, 0))
+                self._undo.append(lambda d=d: cu.cuMulticastUnbind(mc, d, 0, size))
+                mems.append(mem)
             access = cu.CUmemAccessDesc()
-            access.location = alloc_prop.location
+            access.location = alloc_props[0].location
             access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
             ptrs = []
-            for handle in (mem, mc):
+            for handle in (mems[0], mc):
                 ptr = self._ok(cu.cuMemAddressReserve(size, gran, 0, 0))
                 self._undo.append(lambda p=ptr: cu.cuMemAddressFree(p, size))
                 self._ok(cu.cuMemMap(ptr, size, 0, handle, 0))
                 self._undo.append(lambda p=ptr: cu.cuMemUnmap(p, size))
                 self._ok(cu.cuMemSetAccess(ptr, size, [access], 1))
                 ptrs.append(int(ptr))
-        except (RuntimeError, _MulticastUnsupported):
+        except (RuntimeError, _MulticastUnsupported, _MulticastRefused):
             self.close()
             raise
         self.mc = ptrs[1]
