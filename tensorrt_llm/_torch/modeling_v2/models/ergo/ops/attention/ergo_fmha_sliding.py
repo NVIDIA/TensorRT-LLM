@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sliding-window verification attention of many requests per rank on the native trtllm-gen decode FMHA.
-
-One Triton launch writes the BF16 K/V rows to their window pages and the queries to a dense buffer. The
-FMHA then reads the TRT-LLM page table and KV lengths directly.
-"""
+"""Sliding-window verify attention of many requests per rank on trtllm-gen's decode FMHA.
+One Triton launch writes K/V to window pages; the FMHA reads TRT-LLM's page table directly."""
 
 from __future__ import annotations
 

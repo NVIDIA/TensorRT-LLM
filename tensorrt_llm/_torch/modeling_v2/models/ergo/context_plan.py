@@ -17,14 +17,12 @@ QUERY_TILE = 256
 MIN_SHARED_QUERY_ROWS = 256
 INT32_MAX = 2**31 - 1
 
-# Costs of the head exchange in causal pairs of a 64-head local cuDNN call on SM103. A rank's
-# shared heads, batched in cuDNN calls or alone on FA4 split-KV, run at 17/16 of that rate.
+# Costs are in causal pairs of a local 64-head cuDNN call; shared heads run at 17/16 that rate.
 _UNIT_RATE = (17, 16)
 # Fixed costs of one local request and of one shared head (launches and copy latency).
 _LOCAL_REQUEST = 1 << 20
 _UNIT_FIXED = 4 << 20
-# Moving one head's E4M3 K/V token, or its BF16 Q and O row, to another rank; staging one sent
-# head's K/V token on the owner.
+# Moving one head's E4M3 K/V token or BF16 Q/O row to a peer; staging a sent one on the owner.
 _UNIT_TOKEN = 48
 _UNIT_ROW = 768
 _STAGE_TOKEN = 24
@@ -105,8 +103,7 @@ def balanced_head_plan(
     batches: Sequence[tuple[list[int], list[int]]], send_pages: int, staging_pages: int
 ) -> tuple[SharedRequest, ...]:
     """Move whole KV heads of the slowest ranks' requests so that every rank finishes together.
-
-    All ranks compute the same plan. An owner's send pages and local staging share `send_pages`."""
+    All ranks compute the same plan; an owner's send pages and staging share `send_pages`."""
     ranks = len(batches)
     costs = []
     pages = []
@@ -412,7 +409,6 @@ def plan_context(
     group_pages: int | None = None,
 ) -> ContextPlan:
     """Group complete KV histories by staging capacity, and partition only query rows for FMHA.
-
     `token_major` stages whole requests token-major; `group_pages` caps every staging group."""
     if len(query_lengths) != len(kv_lengths) or len(query_lengths) > limits.max_requests:
         raise ValueError("invalid context count")

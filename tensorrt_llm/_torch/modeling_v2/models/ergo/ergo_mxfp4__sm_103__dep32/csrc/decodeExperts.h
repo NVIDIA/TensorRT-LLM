@@ -8,8 +8,7 @@ TRTLLM_MV2_NAMESPACE_BEGIN
 
 namespace kernels
 {
-//! DEP16's paired decode experts over 32 ranks, eight local experts per rank: the routed experts of a uniform
-//! verification step and this rank's half of the paired BF16 shared expert, whose partner's rows the launch returns.
+//! DEP16's paired decode experts at 32 ranks and eight local experts per rank, for a uniform verification step.
 struct PairedDecodeExperts : ExpertGroup<32, 256, 4>
 {
     static constexpr int kAlignment = 256;

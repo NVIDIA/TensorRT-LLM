@@ -280,8 +280,7 @@ def _attend_tokens(
         )
 
 
-# A head of a short query over a long history fills too few cuDNN tiles to share a call; alone in
-# its batch, it runs on FA4 split-KV.
+# 256K: a short query head over a longer history runs alone on FA4 split-KV (few cuDNN tiles).
 LONG_HISTORY_KEYS = 1 << 18
 
 
@@ -386,8 +385,7 @@ class _HeadExchange:
         self.group = list(range(8))
         self.scratch_pages = limits.scratch_pages
         pages, rows = limits.scratch_pages, limits.max_query_tokens
-        # Local BF16 staging shares this buffer with the E4M3 send planes at the top of its
-        # K/V part. An owner that sends heads stages its local requests below its send planes.
+        # Local BF16 staging sits below the E4M3 send planes at the top of this buffer's K/V part.
         history = pages * 8 * 32 * 128
         features = rows * 64 * 128
         words = 2 * (history + features)
@@ -395,8 +393,7 @@ class _HeadExchange:
             comm, words * 2, mapping, use_mnnvl_fabric_handle(mapping)
         )
 
-        # The two BF16 planes per head hold 32 single-head FP8 planes in total; send planes use
-        # the first 30. The planner's send capacity is this bound, so changing it changes plans.
+        # Sends use 30 of the 32 FP8 planes; the planner's send capacity is this bound.
         self.send_pages = 15 * pages // 8
 
         def peer(rank: int) -> _Peer:

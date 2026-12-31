@@ -208,12 +208,8 @@ def draft_context_blocks(
     spec_metadata: DFlashSpecMetadata,
     accepted_tokens: torch.Tensor,
 ) -> torch.Tensor | None:
-    """Return int32 [contexts, 8] first blocks of a context-only step, or None for placeholders.
-
-    A context-only request whose chunk ends its prompt gets the block a generation step would
-    draft next: the sampled token, then mask tokens, greedily through the Markov chain. Other
-    rows keep zero placeholders. The attention-DP drafter runs no collective.
-    """
+    """Return int32 [contexts, 8] first blocks (a prompt-ending chunk gets the next generation
+    step's draft, other rows zeros), or None for placeholders; no collective runs."""
     handoff = spec_metadata.context_only_last_chunk_ids
     ids = spec_metadata.request_ids
     mask = worker._resolved_mask_token_id

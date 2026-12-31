@@ -1491,10 +1491,8 @@ class LayerTarget:
         padding: tuple[torch.Tensor, int] | None = None,
         l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
-        the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
-        `captured` is whether the step runs for a CUDA graph. `layer` is the index of `L`.
-        `padding` (`_padding_slots`) keeps padding requests' rows out of an expert exchange."""
+        """A MoE layer's feed-forward sublayer on `x` `[T, H]` and stream `h`: the next stream
+        and the next sublayer's input. `padding` keeps padding rows out of an expert exchange."""
         core = self.core
         cfg = core.checkpoint
         d = core.dims
@@ -1556,8 +1554,7 @@ class LayerTarget:
                 elif joint is None:
                     up = self._activate(up, pdl)
                 if joint is not None:
-                    # The joint projection activates the shared units. One launch then projects
-                    # them down and routes the logits.
+                    # After the joint projection, one launch projects shared units down and routes.
                     ready = self._route_ready(joint, num_tokens)
                     shared, ids, weights = ergo_shared_route(
                         x,
@@ -1616,8 +1613,7 @@ class LayerTarget:
                     expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
                     offset, local = 0, d.local_slots
                 else:
-                    # Only an exchange of local rows can tell this rank's padding requests apart.
-                    # Gathered rows are every rank's: they are placed and not counted.
+                    # Padding shows only in local rows; gathered rows are placed, not counted.
                     placement = core._decode_placement
                     ids, weights = ergo_router(
                         logits,

@@ -12,15 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A temperature-only Markov draft over TP8 vocabulary shards, one packet round per position.
-
-``ShardedDrawKernel`` draws one position by Gumbel-max: each temperature-scaled score plus its own
-Gumbel noise, the largest wins, so one round of per-rank maxima settles the token (a sample of the
-softmax over the scores). Greedy rows and rows without a finite maximum take the lowest-index largest
-score. The round also carries the plain maxima, and ``ShardedProbsKernel`` then writes every
-position's proposal probabilities in one launch: two of filtered_markov_kernel's sixteen CTA slices
-per rank, in its order, so they match the replicated sampler bit for bit.
-"""
+"""Temperature-only Markov drafting over TP8 vocabulary shards: a Gumbel-max draw settles each position in one
+packet round, and the proposal probabilities follow filtered_markov_kernel's CTA slices, matching it bit for bit."""
 
 from __future__ import annotations
 
@@ -50,8 +43,7 @@ PCV = PER_CTA // 4
 GCTAS = RANKS * CTAS
 BIG = 0x7FFFFFFF
 
-# Packets of one (position, row): word q of rank r's draw at RA + 4 * r + q, the proposal mass of
-# global CTA c at RB + 2 * c.
+# Per (position, row): rank r's draw word q at RA + 4 * r + q; global CTA c's proposal mass at RB + 2 * c.
 RA = 0
 RB = 2 * GCTAS
 ROW_PACKETS = 72
@@ -130,11 +122,8 @@ def _gumbel(x):
 
 
 class ShardedDrawKernel:
-    """Draw one Markov position from this rank's shard with one packet round (Gumbel-max).
-
-    ``ranks``: ranks sharing the vocabulary (8 for TP8, 4 for a DEP16 tray), each with ``VOCAB / ranks``.
-    ``ctas_per_sm``: a launch bound of that many CTAs per SM (0: none).
-    """
+    """Draw one Markov position from this rank's ``VOCAB / ranks`` shard in one packet round (Gumbel-max).
+    ``ranks``: 8 for TP8, 4 for a DEP16 tray; ``ctas_per_sm``: CTAs-per-SM launch bound (0: none)."""
 
     def __init__(
         self,
@@ -338,8 +327,7 @@ class ShardedDrawKernel:
         S.cluster_sync()
         if crank == 0:
             if warp == 0:
-                # Lane t sends word t % 4 to rank t / 4, then reads word t % 4 of rank t / 4; with
-                # four ranks the upper half of the warp repeats the lower half's packets.
+                # Lane t swaps word t % 4 with rank t / 4; four ranks: the upper half-warp repeats the lower half.
                 slot_lane = lane % Int32(DRAW_PACKETS * self.ranks)
                 q = slot_lane % DRAW_PACKETS
                 word = P.ld_s_s32(cp + 4 * q)
@@ -387,16 +375,10 @@ class ShardedDrawKernel:
                 P.griddep_launch()
 
 
-# A CTA waits on the CTAs of its row and position on every rank: TP8 plans check at init that the whole grid
-# fits on a GPU at once; a larger grid claims its items in order (``claim``).
+# CTAs wait on their row's peers on every rank, so the grid must fit at once (TP8 checks) or claim items in order.
 class ShardedProbsKernel:
-    """Proposal probabilities of all eight positions, bit for bit those of the replicated sampler.
-
-    ``ranks`` share the vocabulary with ``16 / ranks`` CTAs each (the replicated sampler's sixteen).
-    ``local``: the proposal store holds only this rank's columns, ``[slots, 8, VOCAB / ranks]``.
-    ``claim``: CTAs take (position, row, CTA) items in order from the counters at ``ctl`` words 4-5,
-    so a grid larger than the GPU holds still makes progress; the work of each item is unchanged.
-    """
+    """Proposal probabilities of all eight positions, matching the replicated sampler's 16 CTAs bit for bit.
+    ``claim``: take items in order from ``ctl`` words 4-5, so a grid larger than the GPU still progresses."""
 
     def __init__(
         self,

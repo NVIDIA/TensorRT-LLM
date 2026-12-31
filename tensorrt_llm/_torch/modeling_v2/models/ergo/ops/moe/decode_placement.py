@@ -1,12 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Load-following placement of routed experts over the ranks of the DEP16 or DEP32 generation
-worker. Rank `r` holds the experts of slots `[n r, n r + n)`, `n = 256 / ranks`; routed sums stay
-bit-exact on the fused expert path.
-
-With replica slots, each rank also holds copies of hot experts that other ranks own, after its
-own experts, and the router splits an expert's rows over its copies.
-"""
+"""Load-following placement of routed experts over the DEP16/DEP32 generation ranks, bit-exact.
+Replica slots hold copies of hot experts, and the router splits an expert's rows over them."""
 
 from __future__ import annotations
 
@@ -40,8 +35,7 @@ _MAX_SWAPS = 8
 _MIN_GAIN = 0.03
 # Copies of one expert, its primary included: the router's copy table holds this many slots.
 _MAX_COPIES = 4
-# Primaries moved and copies made per rebalance with replica slots; leaving static owners takes
-# about four rebalances.
+# Moves per rebalance with replica slots; leaving the static owners takes about four rebalances.
 _MAX_MOVES = 4096
 
 
@@ -60,8 +54,7 @@ def _cycles(current: np.ndarray, target: np.ndarray, ranks: int) -> list[list[in
                 cycles.append([x, y])
                 leaving[a].remove(x)
                 leaving[b].remove(y)
-    # Every rank sends as many experts as it receives, so a walk from `a` ends back at `a`; it is
-    # cut into a cycle whenever it returns to a rank it has left.
+    # Sends equal receives per rank, so a walk from `a` returns to `a`; cut it at each revisit.
     for a in range(ranks):
         while leaving[a]:
             path, at, r = [], {a: 0}, a
@@ -115,9 +108,8 @@ def plan_replicas(
     max_moves: int,
     min_gain: float,
 ) -> int:
-    """Pack the primaries of `expert_at` (slot -> expert) and copies of hot experts in `replica_at`
-    (replica slot -> expert or -1) by `load`. Returns the primaries moved plus the copies made: 0
-    when the busiest rank would drop by less than `min_gain`, -1 above `max_moves`."""
+    """Pack primaries (`expert_at`) and hot-expert copies (`replica_at`) by `load`; return moves
+    made, 0 if the busiest rank drops by less than `min_gain`, -1 above `max_moves`."""
     per_rank = len(expert_at) // ranks
     replicas = len(replica_at) // ranks
     # Copies go to the experts with the most routes per copy.
@@ -134,8 +126,7 @@ def plan_replicas(
     units = []
     for e in np.lexsort((np.arange(len(load)), -share)):
         units += [(int(e), k) for k in range(copies[e])]
-    # Heaviest first, a primary before its copies: the lightest rank with a free slot of the
-    # unit's kind that does not hold the expert yet.
+    # Heaviest first, primary first: lightest rank with a free slot of its kind, not holding it.
     for e, k in units:
         # The heap orders the bins by load; skip those without room for this copy.
         skipped, b = [], None
@@ -234,8 +225,7 @@ class DecodePlacement:
         self._iterations = 0
         self.moved = 0
         self._stalled_ms = 0.0
-        # Weights move through the workspace's per-launch region: after the route inputs,
-        # before the paired shared expert's rows.
+        # Weights move through the per-launch region, between route inputs and shared-expert rows.
         local = plan.peer_buffers[self._rank]
         inputs_end = plan.weights.data_ptr() + plan.weights.nbytes - local.data_ptr()
         self._stage = (inputs_end + 4095) // 4096 * 4096
@@ -362,8 +352,7 @@ class DecodePlacement:
         skews = self._skews(total, after, replica_at)
         # Layers with the hottest expert first: copies help them most.
         for j in np.argsort(-total.max(axis=1), kind="stable"):
-            # A packing costs host time and moves many experts: repack a layer once its busiest rank
-            # has drifted twice the minimum gain since its last packing.
+            # Packing is costly: repack a layer once its busiest rank drifts 2x the minimum gain.
             if not total[j].any() or skews[j] < planned[j] + 2 * _MIN_GAIN:
                 continue
             min_gain = _MIN_GAIN * total[j].sum() / self._ranks
@@ -482,9 +471,8 @@ class DecodePlacement:
         self._stalled_ms += (time.perf_counter() - start) * 1000.0
 
     def _move_round(self, transfers: list[tuple[int, int, int]]) -> None:
-        """Owners write each `(j, src, dst)` expert into the staging of slot `dst`'s rank, which
-        copies it into the slot. Peers write their expert outputs into the same region, so every
-        rank finishes its copies before any rank runs a step."""
+        """Owners write each `(j, src, dst)` expert to `dst`'s rank's staging, which copies it in.
+        Peers reuse the region for expert outputs, so all copies finish before any rank steps."""
         staged, count = {}, np.zeros(self._ranks, dtype=np.int64)
         for j, _, dst in transfers:
             rank = self._rank_of(dst)

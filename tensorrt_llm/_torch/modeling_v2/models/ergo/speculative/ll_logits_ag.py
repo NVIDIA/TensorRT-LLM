@@ -268,9 +268,8 @@ class AttentionDPLogitsProcessor(LogitsProcessor):
         beside_exchange: Callable[[], None] | None = None,
         tray_quarter: bool = False,
     ) -> torch.Tensor:
-        """``beside_exchange`` is issued between a sharded projection and its exchange, and not
-        at all when the call does not shard. ``tray_quarter``: project on the tray at every batch
-        and return this rank's FP32 columns of every member's rows (a tray-verified step)."""
+        """``beside_exchange`` runs between a sharded projection and its exchange, if it shards;
+        ``tray_quarter`` projects on the tray and returns this rank's FP32 columns of every row."""
         head = self._head()
         n = hidden_states.shape[0]
         # The graph runner agrees on the padded batch and the draft length across all ranks.
@@ -353,9 +352,8 @@ def _tray_head_plans(
 def bind_attention_dp_logits(
     model: SpecDecOneEngineForCausalLM,
 ) -> AttentionDPLogitsProcessor | None:
-    """Use the same processor for both DSpark projections on every rank of a DEP16 or DEP32 worker
-    and return it. Their rows and shards move through peer memory where every rank can set it up,
-    else through NCCL."""
+    """Share one processor between both DSpark projections on every DEP16 or DEP32 rank and return
+    it; rows and shards move through peer memory where every rank can set it up, else NCCL."""
     mapping = model.model_config.mapping
     head, draft, spec = model.lm_head, model.draft_model, model.spec_config
     processor = model.logits_processor

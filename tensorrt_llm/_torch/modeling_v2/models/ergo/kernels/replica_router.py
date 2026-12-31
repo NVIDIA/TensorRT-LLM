@@ -36,8 +36,7 @@ SENTINEL = 255
 LOG2E = 1.4426950408889634
 #: shared memory: counts [256] int32, slot table [256] int32
 SMEM_BYTES = 2048
-#: Statistics row of a dynamic plan: tiles per expert, then peak rank tiles before and after
-#: balancing, total tiles and steps.
+#: Statistics row of a dynamic plan: tiles per expert, peak rank tiles before and after balancing, tiles, steps.
 STATS_PEAK_BEFORE, STATS_PEAK_AFTER, STATS_TILES, STATS_STEPS = range(EXPERTS, EXPERTS + 4)
 STATS_WORDS = EXPERTS + 4
 
@@ -694,8 +693,7 @@ class _ReplicaRouter:
             t0, t1, t2, t3 = ld_g_cg_v4b32(table + Int64(32) * Int64(lane))
             t4, t5, t6, t7 = ld_g_cg_v4b32(table + Int64(32) * Int64(lane) + 16)
             rs = [t0, t1, t2, t3, t4, t5, t6, t7]
-            # Only this layer's launch of the previous step wrote its statistics row, so the
-            # placement warp adds with plain loads and stores: atomics would delay grid completion.
+            # Only this layer's previous-step launch wrote this row, so plain adds suffice (atomics delay completion).
             tiles_lo = ld_g_cg_v4b32(stats + Int64(32) * Int64(lane))
             tiles_hi = ld_g_cg_v4b32(stats + Int64(32) * Int64(lane) + 16)
             summary = ld_g_cg_v4b32(stats + Int64(4 * STATS_PEAK_BEFORE))
@@ -983,8 +981,7 @@ class _BalancedSlots:
 
     def __init__(self, dynamic: bool = False, on_ready: bool = False):
         self.dynamic = dynamic
-        # Start on `expected` release-adds to `ready` from the routing CTAs; wait for their whole
-        # grid only before storing the slots.
+        # Start on `expected` release-adds to `ready`; wait for the routing grid only before storing the slots.
         self.on_ready = on_ready
         # Histogram and owner totals, maxima and masks; dynamic plans add movable totals and the table.
         self.words = EXPERTS + 24 + (8 + EXPERTS if dynamic else 0)

@@ -538,8 +538,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 fused=True,
             ),
         ),
-        # A TEP8 generation rank claims expert units dynamically for up to three verification
-        # blocks (`short_rows`), over its own experts or its replica slots.
+        # TEP8 ranks claim expert units for up to three verify blocks, own or replica slots.
         Cell(
             why="one verification block claims units on a TEP8 generation rank's 32 experts",
             spec=dict(
@@ -645,8 +644,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 short_rows=27,
             ),
         ),
-        # A TEP16 decode rank claims expert units for one verification block, over its own
-        # experts or its static replica slots.
+        # TEP16 ranks claim expert units for one verify block, own or static replica slots.
         Cell(
             why="one TEP16 verification block claims units on a rank's 16 experts",
             spec=dict(
@@ -708,8 +706,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_routes=(1, 0, 0),
             ),
         ),
-        # The native DEP8 context exchange: rank r of eight sends `exchange_rows[r]` rows.
-        # Skewed routes give every route to the experts of ranks 2 and 3 and none to the others.
+        # DEP8: rank r sends `exchange_rows[r]` rows; skewed routes all go to ranks 2 and 3.
         Cell(
             why="every DEP8 context rank sends a full step, all of it to two ranks' experts",
             spec=dict(

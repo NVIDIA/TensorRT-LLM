@@ -1,18 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Verify and draft temperature-only DEP16 blocks of one tray (four attention-DP ranks) on vocabulary quarters.
-
-The tray-split LM head leaves each member the FP32 logits of all four members' rows over its quarter of
-the vocabulary. Instead of scattering columns to the row owners, every member runs the TP8 sharded
-chain's kernels (``sharded_verify``, ``sharded_markov_kernel``) over all tray requests, with four ranks of
-two native splits each, and exchanges 8-byte packets. Per-request state comes from its owner through the
-same packets (``share``). Proposal probabilities live in a member-major store: member ``m`` keeps quarter
-``m`` of every member's slots. Each owner flags its slots whose latest proposals are in the store
-(``in_store``). A request whose proposals are elsewhere (its owner's slot row, e.g. a request that just
-joined) is verified against point masses at its drafted tokens, which keeps the target distribution. Each
-owner also sends the tokens that its requests' bad words ban on every row (at most ``BANS``); each member
-bans those in its quarter.
-"""
+"""Verify and draft temperature-only DEP16 blocks of one tray (four attention-DP ranks) on vocabulary quarters:
+each member runs the TP8 sharded kernels over all tray requests; drafts not in the store verify as point masses."""
 
 from __future__ import annotations
 
@@ -50,8 +39,7 @@ TILES = NCOL // 1024
 # Packets of one request's one-round emission: two words per tile of every member.
 EMIT = 2 * RANKS * TILES
 _COMPILED: dict[tuple, Callable] = {}
-# Packet stride of one request in the state exchange (17 words: tray slot, eight draft tokens, proposal
-# length, target and draft temperature, shift, seed and acceptance offset as two words each).
+# Share packets per request (17 words: slot, 8 drafts, length, 2 temperatures, shift, 2-word seed and offset).
 SHARE_STRIDE = 32
 # Bad words a tray request may carry (the vote's budget): tokens banned per row, -1 for none.
 BANS = 8
@@ -137,12 +125,8 @@ def _share_state(
     RANKS: tl.constexpr,
     PDL: tl.constexpr,
 ):
-    """One program: send this member's ``batch`` requests' state to every member, then unpack every
-    member's (member-major) once all packets of the exchange carry its epoch.
-
-    Tray slots are ``member * capacity + slot``; padding maps to the last tray slot. A proposal length is
-    zeroed unless ``in_store`` flags its slot: the member-major store holds the request's latest drafts.
-    """
+    """Send this member's requests' state to every member and unpack all members' (member-major) once the epoch lands;
+    a proposal length stays nonzero only if ``in_store`` flags its slot (its latest drafts are in the store)."""
     start_program(PDL)
     epoch, half = _share_open(ctl, CAP, RANKS)
     i = tl.arange(0, CAP)[:, None]
@@ -258,9 +242,8 @@ def _push_bans(
     HISTORY: tl.constexpr,
     PDL: tl.constexpr,
 ):
-    """One program per row of this member's requests: the tokens the slot's first ``BANS`` bad-word rules ban
-    there (``logit_edits.apply_bad_words``'s matching on the tail and the drafts before the row; -1 for none),
-    sent to every member under the bans epoch the state exchange after this launch advances to."""
+    """Per row: the tokens the slot's first ``BANS`` bad-word rules ban (``apply_bad_words`` matching; -1 for none),
+    sent to every member under the bans epoch that the following state exchange advances to."""
     start_program(PDL)
     row = tl.program_id(0)
     request = row // 9
@@ -311,9 +294,8 @@ def _open_rows(
     BANS: tl.constexpr,
     PDL: tl.constexpr,
 ):
-    """``sharded_verify._shard_edit_rows`` for rows whose only edits are bans, one program per row: opens the
-    step's epoch, sets the row's banned tokens in this member's quarter to ``-inf`` (never over NaN, as the
-    editor) and stores each tile's peak of a shifted row (``-inf`` otherwise)."""
+    """``sharded_verify._shard_edit_rows`` for ban-only rows: opens the step's epoch, sets the row's banned tokens in
+    this quarter to ``-inf`` (never over NaN) and stores each tile's peak of a shifted row (``-inf`` otherwise)."""
     start_program(PDL)
     row = tl.program_id(0)
     if row == 0:
@@ -350,10 +332,8 @@ def _open_rows(
 
 @dataclass
 class TrayState:
-    """Per-request inputs of all tray requests, member-major (member ``m``'s requests at ``m * batch``).
-
-    ``slots`` are tray slots: ``member * slot_capacity + slot``, padding at the last tray slot.
-    """
+    """Per-request inputs of all tray requests, member-major (member ``m``'s requests at ``m * batch``);
+    ``slots`` are tray slots ``member * slot_capacity + slot``, padding at the last tray slot."""
 
     slots: torch.Tensor  # int64 [4B]
     tokens: torch.Tensor  # int32 [4B, 8]
@@ -366,13 +346,8 @@ class TrayState:
 
 
 class TraySampling:
-    """Exchange memory, scratch and launches of one member's tray verification and drafting.
-
-    ``peers`` holds the int64 addresses of the four members' receive buffers (``packet_bytes``),
-    filled with 0xFF bytes. All members issue the same calls with the same shapes. ``w1`` and ``w2``
-    are the drafter's Markov tables ``[VOCAB, 256]``; this member uses its quarter of ``w2``.
-    ``slot_capacity`` (slot rows per member, padding row last) can be bound later with ``bind_slots``.
-    """
+    """Exchange memory, scratch and launches of one member's tray verification and drafting; all four members
+    issue the same calls with the same shapes, and ``peers`` are their 0xFF-filled receive buffers."""
 
     def __init__(
         self,
@@ -407,8 +382,7 @@ class TraySampling:
         self.peers = torch.tensor(peers, dtype=torch.int64, device=device)
         self.local = peers[member]
         self.regions, _ = _regions(self.cap)
-        # [verification epoch, state-exchange epoch, bans epoch, -, then the claim and done counters of the proposal
-        # and mass launches]; epochs stay in [0, 2^31) (K._next_epoch), so the 0xFF fill's tag -1 never matches.
+        # Verify, share and bans epochs, unused, then claim/done counters (proposals, masses); epochs < 2^31 skip 0xFF.
         self.ctl = torch.tensor([1, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32, device=device)
         rows = 9 * self.cap
         f32 = dict(dtype=torch.float32, device=device)
@@ -437,8 +411,7 @@ class TraySampling:
         self.full_lengths = torch.full((max_rows,), DEPTH, **i32)
         self.slot_capacity = 0
         self.bind_slots(slot_capacity or max_rows + 1)
-        # Drafting: every position's Markov bias on this quarter, the anchors, the drawn tokens and
-        # each position's (largest score, index) from the one-round draw.
+        # Drafting: per-position Markov bias on this quarter, anchors, drawn tokens and each draw's (max score, index).
         self.bias = torch.empty((DEPTH, self.cap, NCOL), dtype=torch.bfloat16, device=device)
         self.anchor = torch.empty((2, self.cap, WIDTH), dtype=torch.bfloat16, device=device)
         self.tokens = torch.empty((self.cap, DEPTH), **i32)
@@ -602,14 +575,8 @@ class TraySampling:
         seeds: torch.Tensor,
         offsets: torch.Tensor,
     ) -> TrayState:
-        """Every tray request's state, member-major, from each owner's ``batch`` requests, and the tokens
-        their bad words ban on each row (read by ``verify``).
-
-        ``slots`` [B] this member's slot rows (its padding row last), ``tokens`` [B, 8] draft tokens,
-        ``lengths`` [B] proposal lengths, ``temperatures`` [9B] per row, ``draft_temperatures`` [B],
-        ``edits`` the slot rows' ``LogitEditState`` (shift flags, bad-word rules and tails),
-        ``seeds`` / ``offsets`` [B] int64 acceptance RNG.
-        """
+        """Every tray request's state, member-major, from each owner's ``batch`` requests, and the tokens their bad
+        words ban on each row (read by ``verify``); ``slots`` ends with the padding row, temperatures are per row."""
         batch = slots.numel()
         if not 1 <= batch <= self.max_rows or tokens.shape != (batch, 8) or tokens.stride(1) != 1:
             raise ValueError("Unexpected tray state layout")
@@ -951,13 +918,8 @@ class TraySampling:
         proposals: torch.Tensor | None = None,
         after_exchange: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Accepted tokens [4B, 9] and counts [4B] of every tray request from this member's quarter.
-
-        ``logits``: FP32 [9 x 4B, NCOL], member-major rows, whose banned tokens (``share``) it sets to
-        ``-inf`` in place; ``proposals``: this member's store
-        [tray slots, 8, NCOL] (default ``store``). ``after_exchange`` runs once the last kernel that
-        waits on peers is launched.
-        """
+        """Accepted tokens [4B, 9] and counts [4B] of every tray request from this member's quarter; sets the banned
+        tokens of ``logits`` to ``-inf`` in place and calls ``after_exchange`` after the last peer-waiting launch."""
         if proposals is None:
             proposals = self.store
         requests = state.slots.numel()
@@ -992,14 +954,8 @@ class TraySampling:
         offsets: torch.Tensor,
         proposals: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Draw eight Markov positions of every tray request from this member's draft quarter.
-
-        ``logits``: FP32 [4B, 8, NCOL]; ``previous``: each request's last token; ``slots``: tray slots;
-        ``temperatures``, ``seeds``: per request; ``offsets``: int64 [4B, 8], each position's RNG
-        offset. Writes this member's columns of the proposals into ``proposals`` [tray slots, 8, NCOL]
-        (default ``store``; the caller flags its slots with ``drafted_on_tray``) and returns the int32
-        tokens [4B, 8].
-        """
+        """Draw eight Markov positions of every tray request from this member's quarter and return the tokens [4B, 8];
+        writes this member's proposal columns to ``proposals``; the caller flags the slots with ``drafted_on_tray``."""
         import cuda.bindings.driver as cuda
         import cutlass
 

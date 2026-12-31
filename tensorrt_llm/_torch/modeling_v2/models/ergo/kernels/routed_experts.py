@@ -1550,8 +1550,7 @@ class DecodeExpertPlan:
                 else _compile_routed_experts(
                     _SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl, preload_ids=preload_ids
                 ),
-                # A balanced launch hands each CTA many units of two sizes: claiming evens out
-                # the last round.
+                # A balanced launch hands each CTA many units of two sizes; claiming evens out the last round.
                 _compile_routed_experts(
                     _LARGE_TILE,
                     local_experts,

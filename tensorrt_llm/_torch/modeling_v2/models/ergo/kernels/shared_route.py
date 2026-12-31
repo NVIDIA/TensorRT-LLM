@@ -1,14 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TEP8 shared-expert down projection with top-8 routing in one SM103 launch.
-
-The first 64 CTAs run the shared-down projection of `ErgoSmallProjectionKernel`. Each later CTA
-routes one token per warp from the joint projection's FP32 logits with `_ReplicaRouter`'s arithmetic
-(the Triton router's bits): global expert ids and renormalized weights. The routing hides behind
-the projection; the balancer that follows stays a light grid, so the cooperative expert launch
-after it can become resident early. Given a `ready` counter, each routing CTA release-adds one
-to it, and the balancer starts before the shared-down CTAs end.
-"""
+"""TEP8 shared-expert down projection (first 64 CTAs) and top-8 routing (one token per warp) in one SM103 launch.
+Routing matches the Triton router's bits; with `ready`, routing CTAs release-add to it so the balancer starts early."""
 
 from __future__ import annotations
 

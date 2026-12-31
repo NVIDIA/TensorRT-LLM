@@ -29,8 +29,7 @@ class DecodeTarget(GenerationDecodeTarget):
 
     ranks = 32
     expert_plan = Dep32DecodeExperts
-    # With eight experts per rank the hottest expert alone loads a rank past the mean, so copies of
-    # hot experts pay off here.
+    # With eight experts per rank one hot expert overloads its rank, so replicas pay off here.
     replica_plan = Dep32ReplicaExperts
 
     @staticmethod

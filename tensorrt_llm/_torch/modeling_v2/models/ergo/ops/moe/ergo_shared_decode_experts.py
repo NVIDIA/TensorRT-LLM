@@ -24,8 +24,7 @@ class ErgoSharedDecodeExperts(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
 
-    # Each of the sixteen ranks verifies `requests` requests of nine rows. Skewed routes give
-    # every route to the experts of ranks 4 to 6, so the other ranks run only shared tiles.
+    # Each rank verifies `requests` nine-row requests; skewed routes all go to ranks 4 to 6.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="six requests per rank, the fewest on the cooperative kernel: the pair's 108 "
@@ -141,9 +140,8 @@ class ErgoSharedDecodeExperts(OpWrapper):
         *,
         exchange: DecodeExperts,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`ergo_mxfp4_experts.reference` of the routes, on its checkpoint-layout expert weights,
-        and the shared expert half in fp32, rounded to BF16 where its GEMMs and `ergo_relu2` round.
-        With replica slots the routes name slots, and the weights hold every slot of this rank."""
+        """`ergo_mxfp4_experts.reference` of the routes plus the shared half in fp32, BF16-rounded
+        where its GEMMs and `ergo_relu2` round; with replicas, routes name this rank's slots."""
         local = 256 // exchange.ep_size + exchange.replicas
         routed = ergo_mxfp4_experts.reference(
             x,

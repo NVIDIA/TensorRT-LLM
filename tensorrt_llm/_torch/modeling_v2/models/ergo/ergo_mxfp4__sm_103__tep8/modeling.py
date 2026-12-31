@@ -44,8 +44,7 @@ if TYPE_CHECKING:
 _MAX_VERIFY = 16
 # The fused sliding kernel holds one SM per CTA, so its clusters fit one wave up to ten requests.
 _MAX_FUSED_SLIDING = 10
-# At five to ten requests, the joint projection's CTAs that fit beside the whole-row attention join
-# stage their weights under the join. They do not wait for room for the whole grid.
+# At 5-10 requests, joint CTAs that fit beside the attention join stage weights under it.
 _LOOSE_JOINT_ROWS = range(5 * QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
 
 
@@ -98,8 +97,7 @@ class DecodeTarget(PagedTarget):
     _early_shared_joins = True
     _fold_preload = True
     _oneshot_routed = True
-    # The cooperative joint and QKV projections of two to four requests need the full carveout.
-    # An SM takes their CTAs beside a short join's CTAs only if the join uses the same carveout.
+    # 2-4 request projections need the full carveout; joins match it so their CTAs share SMs.
     _join_carveout = 100
     # The whole-row joins' spare CTAs bring the next QKV, joint and shared-down weights into L2.
     _row_prefetch = True
@@ -119,8 +117,7 @@ class DecodeTarget(PagedTarget):
         bind_attention: Callable,
     ) -> None:
         last = QUERY_ROWS * _verify_requests(core.model_config.max_batch_size)
-        # The uniform verification paths serve every verification step, and balanced slots and
-        # online replicas those from five requests up.
+        # Uniform paths serve every verify step; balanced slots and online replicas from 5 requests.
         self._verify_rows = range(QUERY_ROWS, last + 1, QUERY_ROWS)
         self._balance_rows = range(BALANCED_ROWS.start, last + 1, QUERY_ROWS)
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
@@ -184,16 +181,14 @@ class DecodeTarget(PagedTarget):
                 # Static replicas keep the replica router below five requests.
                 first = self._balance_rows[0]
             else:
-                # Steps below five requests also route jointly. Online replicas then hand
-                # replicated experts over.
+                # Steps below five requests also route jointly; online replicas hand experts over.
                 first = QUERY_ROWS
             if d.online_replicas:
                 from ..kernels.replica_router import BalancedSlotPlan
 
                 self._short_balance = BalancedSlotPlan.build(device, dynamic=True)
             route_rows = range(first, last + 1, QUERY_ROWS)
-            # Steps of two to four requests also project QKV, and steps from two requests up the
-            # attention output.
+            # 2-4 requests also project QKV, and 2 or more the attention output.
             qkv_rows = range(2 * QUERY_ROWS, min(4 * QUERY_ROWS, last) + 1, QUERY_ROWS)
             output_rows = range(2 * QUERY_ROWS, last + 1, QUERY_ROWS)
             if graph_pdl and (route_rows or output_rows):
@@ -290,9 +285,7 @@ class DecodeTarget(PagedTarget):
 
 class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
     step_targets = (PrefillTarget, DecodeTarget)
-    # Between decode replays: the overlap loop's stream work on the forward's stream, the
-    # executor's timing events on side streams, and page-table copies bounded to their live
-    # columns. None of them changes what a forward computes.
+    # These hooks only reshape work between decode replays; none changes what a forward computes.
     runtime_hooks = replace(
         PagedTPModel.runtime_hooks,
         loop_on_execution_stream=True,

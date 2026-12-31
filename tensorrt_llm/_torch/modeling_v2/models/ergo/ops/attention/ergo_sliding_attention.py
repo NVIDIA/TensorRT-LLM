@@ -65,9 +65,7 @@ def window_pools(
 
 class SlidingAttention:
     """Prepare the launch at load and bind each manager's BF16 target pools on first use.
-
-    With `fused` (TEP8 geometry), the kernel applies the local q/k norm and RoPE to the raw rows.
-    """
+    With `fused` (TEP8 geometry), the kernel does the local q/k norm and RoPE on the raw rows."""
 
     def __init__(
         self,

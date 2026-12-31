@@ -168,8 +168,7 @@ class ShardedSampling:
         plan, compiled = None, None
         try:
             _TIMEOUT.register()
-            # A row's draw clusters wait on its clusters on the other ranks; one CTA per SM always fits.
-            # If each GPU holds more than (RANKS - 1) / RANKS of the rows, draws finish in any order.
+            # Draws wait on peer clusters on other ranks; holding over (RANKS - 1) / RANKS of rows avoids deadlock.
             info = HardwareInfo(w1.device.index)
             resident = info.get_max_active_clusters(DRAW_CTAS)
             # The proposal launch's CTAS CTAs per row and position all fit at once.

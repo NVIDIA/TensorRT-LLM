@@ -74,9 +74,8 @@ class _ExchangeOverlap:
 
 @dataclass(frozen=True)
 class _Tray:
-    """DEP16 tray verification and drafting (enable_tray_sampling): the plan, the DEP16 logits
-    processor that projects on the tray's vocabulary quarters, and the proposal lengths of owner-chain
-    steps whose engine passes none."""
+    """Tray verification and drafting (enable_tray_sampling): the plan, the logits processor on the
+    tray's vocabulary quarters, and proposal lengths for owner-chain steps that pass none."""
 
     plan: TraySampling
     processor: AttentionDPLogitsProcessor
@@ -129,22 +128,17 @@ class ErgoDSparkWorker(DSparkWorker):
     _sharded: "ShardedSampling | None" = None
     # A context worker drafts the first block of each context-only request (enable_context_blocks).
     _context_blocks: bool = False
-    # TP8 and DEP16 (enable_batched_draft_inputs): the first draft layer keeps its residual in the
-    # noise block.
+    # enable_batched_draft_inputs: the first draft layer keeps its residual in the noise block.
     _reuses_draft_noise: bool = False
-    # DEP16 (enable_early_context) and TP8 (enable_sharded_side_work). Not the processor itself:
-    # this nn.Module would register it as a submodule, and reads would keep returning the class
-    # default.
+    # Set by enable_early_context (DEP16) or enable_sharded_side_work (TP8). A wrapper: a stored
+    # processor would register as a submodule, and reads would keep returning the class default.
     _overlap: _ExchangeOverlap | None = None
     # DEP16 (enable_tray_sampling): temperature-only steps verify and draft on vocabulary quarters.
     _tray: _Tray | None = None
 
     def enable_early_context(self, processor: AttentionDPLogitsProcessor) -> None:
         """Project a decode step's captured rows and their context K/V while ``processor`` moves the
-        target logits between ranks (load time).
-
-        Neither reads the acceptance: the store masks the rejected rows afterwards.
-        """
+        target logits between ranks (load time); the store masks the rejected rows afterwards."""
         self._bind_side_stream(processor)
 
     def enable_sharded_side_work(self) -> None:
@@ -535,9 +529,8 @@ class ErgoDSparkWorker(DSparkWorker):
         rows = attn_metadata.all_rank_num_tokens
         return bool(
             tray is not None
-            # Captured steps only: every rank of the group replays the same graph variant. The vote
-            # leaves temperature-only batches whose requests carry at most BANS bad words and no
-            # penalty, bias, logprobs or logits post-processor.
+            # Captured steps only: every rank replays one graph variant. The temperature-only vote
+            # also rules out penalties, biases, logprobs, post-processors and over BANS bad words.
             and attn_metadata.is_cuda_graph
             and spec_metadata.is_all_temperature_only
             and attn_metadata.num_contexts == 0
@@ -637,8 +630,7 @@ class ErgoDSparkWorker(DSparkWorker):
             spec_metadata,
             seed,
             offset,
-            # Once no kernel waits on a peer, the projection's all-reduce holds no SMs that a peer's
-            # exchange kernel needs.
+            # After the exchange, so its all-reduce holds no SMs a peer's exchange kernel needs.
             after_exchange=None
             if draft_model is None
             else partial(self._fork_target_rows, attn_metadata, spec_metadata, draft_model),
@@ -711,8 +703,7 @@ class ErgoDSparkWorker(DSparkWorker):
         tokens, counts = plan.verify(
             logits,
             state,
-            # Once no kernel waits on a peer, the drafter's context projection (with its own
-            # exchange) holds no SMs that a peer's exchange kernel needs.
+            # After the exchange: the context projection then holds no SMs a peer's exchange needs.
             after_exchange=None
             if draft_model is None
             else partial(self._fork_target_rows, attn_metadata, spec_metadata, draft_model),
@@ -775,8 +766,7 @@ class ErgoDSparkWorker(DSparkWorker):
             return super()._try_fused_draft_head_and_refine(
                 draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
             )
-        # The stock draft head, with the first Markov position beside its exchange. The logits stay
-        # without the Markov bias, which the filtered Markov sampler adds.
+        # Stock draft head, first Markov step beside its exchange; the Markov sampler adds the bias.
         logits = overlap.processor.forward(
             hidden,
             draft_model.draft_lm_head,
@@ -846,8 +836,7 @@ class ErgoDSparkWorker(DSparkWorker):
         batch_size: int,
         spec_metadata: SpecMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # skip_drafting commits a single token for its side effects and returns the local sample.
-        # Sharded steps reach the same decision on every rank from the same exchanged values.
+        # skip_drafting commits one token and returns the local sample; sharded ranks decide alike.
         if (
             not spec_metadata.sharded_target_logits
             and self._tp_sample_mapping is not None
@@ -1299,8 +1288,7 @@ class ErgoDSparkWorker(DSparkWorker):
                     self, draft_model, attn_metadata, spec_metadata, accepted_tokens
                 )
             if blocks is not None:
-                # Rows without a block keep their placeholder proposals; the base
-                # worker writes those only when no block is returned.
+                # The base worker writes placeholder proposals only when no block is returned.
                 self.write_context_onehot_draft_probs(
                     spec_metadata, contexts, 0, spec_metadata.runtime_draft_len
                 )

@@ -12,9 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Verify temperature-only TP8 blocks on vocabulary shards. Tile peaks, split statistics,
-drafted-token probabilities and residual masses decide the acceptance in the replicated verifier's
-arithmetic order; one round of tile draws (Gumbel-max) emits the next token."""
+"""Verify temperature-only TP8 blocks on vocabulary shards in the replicated verifier's arithmetic
+order; one round of Gumbel-max tile draws emits the next token."""
 
 from __future__ import annotations
 
@@ -47,8 +46,7 @@ SHARD = VOCAB // RANKS
 EDIT_TILE = 8192
 THREADS = 512
 
-# Packets per receive-buffer half of each verification exchange, per request of capacity. The
-# emission takes two (noisy maximum, column) per 1024-column tile.
+# Packets per receive-buffer half, per request; the emission takes two per 1024-column tile.
 STATS_PACKETS = 9 * RANKS * 8
 MASS_PACKETS = 8 * 2 + 256 * 8 * 2
 EMIT_PACKETS = 2 * VOCAB // 1024
@@ -90,8 +88,7 @@ def _store_packet(peers, r, offs, packet, mask):
     poll could pair the new epoch with the old word; a relaxed system-scope store is."""
     addr = tl.load(peers + r) + offs.to(tl.int64) * 8
     if offs.numel <= 32:
-        # Inline PTX runs in every thread holding an element, and every warp holds all of a short vector: the first
-        # warp alone stores it (its lanes' copies of one packet coalesce), as tl.store would.
+        # Every warp holds a short vector whole, so only the first warp stores it, as tl.store does.
         tl.inline_asm_elementwise(
             "{\n\t.reg .pred p, q;\n\t.reg .u32 t;\n\tmov.u32 t, %tid.x;\n\tsetp.ne.b32 p, $2, 0;\n\t"
             "setp.lt.u32 q, t, 32;\n\tand.pred p, p, q;\n\t@p st.relaxed.sys.global.b64 [$1], $3;\n\t"
@@ -351,8 +348,7 @@ def _fold_column(m, s, i, x, j, shift, peak, pad, t_inv, ones, lanes, col0, THRE
     return _combine(m, s, i, x * t_inv, ones, j * THREADS + lanes + col0)
 
 
-# A program waits on the programs of its row on every rank: TP8 plans check at init that the whole grid fits on
-# a GPU at once.
+# Programs wait on their row on every rank, so TP8 plans check at init that the grid fits at once.
 @triton.jit(do_not_specialize=["region", "rank", "timeout", "dummy"])
 def _shard_stats(
     edited,
@@ -376,12 +372,8 @@ def _shard_stats(
     SPR: tl.constexpr = 1,
     PER_SPLIT: tl.constexpr = False,
 ):
-    """Shift, pad and normalize one target row's shard with the native split statistics.
-
-    ``SPR``: native splits in this rank's ``NCOL`` columns, each folded and sent on its own.
-    ``PER_SPLIT``: program (row, split) folds and normalizes only its split (grid [rows, SPR]). The
-    merge reads every split's packets in the same order, so each split's probabilities are unchanged.
-    """
+    """Shift, pad and normalize one target row's shard with the native split statistics; with
+    ``PER_SPLIT`` program (row, split) does only its split and the merge order is unchanged."""
     start_program(PDL)
     row = tl.program_id(0)
     mine = tl.program_id(1)
@@ -418,8 +410,7 @@ def _shard_stats(
         tl.where(temperature > 0.0, tl.math.div_rn(1.0, temperature), tl.math.div_rn(1.0, 1e-6)),
     )
 
-    # smallBatchSplitStatsKernel: each of 512 threads folds a strided online softmax. The lanes load
-    # four of their columns at once and fold them in column order.
+    # As smallBatchSplitStatsKernel: each of 512 lanes folds its columns, four per load, in order.
     lanes = tl.arange(0, THREADS)
     col0 = rank * NCOL
     SPLIT: tl.constexpr = NCOL // SPR
@@ -560,8 +551,7 @@ def _exchanged_ratios(rx, base, epoch, request, timeout):
     return p, q
 
 
-# A program waits on its request's first tiles on every rank: TP8 plans check at init that the whole grid fits
-# on a GPU at once; a larger grid claims its items in order (``CLAIM``).
+# Programs wait on their request's first tiles on every rank: the grid fits at once or uses CLAIM.
 @triton.jit(do_not_specialize=["capacity", "region", "rank", "timeout"])
 def _shard_masses(
     probs,
@@ -584,10 +574,8 @@ def _shard_masses(
     LOCAL_PROPOSALS: tl.constexpr = False,
     CLAIM: tl.constexpr = False,
 ):
-    """_slot_masses on this rank's tiles once the owners share the drafted tokens' p and q.
-
-    ``CLAIM``: programs take (request, tile) items in order from ``ctl`` words 6-7, so a grid larger
-    than the GPU holds still makes progress; each item's work is unchanged."""
+    """_slot_masses on this rank's tiles once the owners share the drafted tokens' p and q; with
+    ``CLAIM`` programs take items in order from ``ctl`` words 6-7, so oversized grids progress."""
     start_program(PDL)
     if CLAIM:
         # The tile varies fastest, so each request's first tile is taken before its others.

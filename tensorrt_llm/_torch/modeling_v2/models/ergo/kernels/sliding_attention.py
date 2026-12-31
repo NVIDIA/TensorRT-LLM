@@ -39,8 +39,7 @@ PWB = 4 * (D + 4)  # FP32 output, maximum, sum and padding to a 16-byte bulk cop
 REC = 4 * (D + 2)
 NEG_INF = float("-inf")
 FUSED_WARPS = 8
-# Bytes per token of the fused RoPE table: 64 (cos, sin) pairs, padded so that consecutive tokens
-# start in opposite halves of the banks.
+# Bytes per token of the fused RoPE table: 64 (cos, sin) pairs, padded so consecutive tokens use opposite bank halves.
 ROPE_TOKEN = 4 * D + 64
 
 
@@ -309,9 +308,8 @@ class ErgoSlidingAttentionKernel:
                         rv,
                         bar,
                     )
-        # This CTA's new keys [newlo, length) are 16 staging elements each, at most QUERY_ROWS of
-        # them. Thread t owns the ones congruent to t modulo THREADS, NEW_SLOTS at most, from the
-        # smallest one >= lo. Their pages do not depend on the preceding kernel either.
+        # This CTA's new keys [newlo, length), at most QUERY_ROWS of 16 staging elements each; thread t owns those
+        # congruent to t mod THREADS from the first >= lo. Their pages do not depend on the preceding kernel either.
         NEW_SLOTS = -(-(16 * QUERY_ROWS) // THREADS)
         lo = cutlass.max(Int32(0), (newlo - a) * 16)
         hi = cutlass.min(Int32(CHUNK * 16), (length - a) * 16)
@@ -529,8 +527,7 @@ class ErgoSlidingAttentionKernel:
             accum = [
                 [Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)] for _ in range(D // 8)
             ]
-            # A two-CTA split spans 272 keys per CTA. Stream it in MMA-sized blocks
-            # to bound the number of live scores. Shorter splits use one softmax pass.
+            # A 272-key two-CTA split streams MMA-sized blocks to bound live scores; shorter splits use one pass.
             block_keys = self.block_keys
             score_tiles = block_keys // 8
             max_lo, max_hi = ninf, ninf
@@ -688,8 +685,7 @@ class ErgoSlidingAttentionKernel:
                         )
                         if Int32(jj) != s:
                             if rows_j > 0:
-                                # rows [jj MERGE_ROWS, jj MERGE_ROWS + rows_j) of the staging
-                                # (own block skipped below them)
+                                # Staging rows [jj MERGE_ROWS, jj MERGE_ROWS + rows_j), own block skipped below.
                                 first = P.sel_i32(
                                     P.lt_i32(Int32(jj), s),
                                     Int32(jj * MERGE_ROWS),
@@ -732,8 +728,7 @@ class ErgoSlidingAttentionKernel:
                     den = Float32(0.0)
                     for ss in cutlass.range_constexpr(SPLITS):
                         wgt = A.ex2_approx(ms[ss] - Mb)
-                        # A thread reads dims 4 q8..4 q8 + 3 of each half row, so the lanes of a
-                        # row read consecutive 16-byte chunks.
+                        # A thread reads dims 4 q8..4 q8 + 3 of each half row: a row's lanes read consecutive 16 B.
                         rowb = inbox + (ss * MERGE_ROWS + i) * PWB + 16 * q8
                         o0, o1, o2, o3 = P.ld_s_v4f32(rowb)
                         o4, o5, o6, o7 = P.ld_s_v4f32(rowb + 2 * D)

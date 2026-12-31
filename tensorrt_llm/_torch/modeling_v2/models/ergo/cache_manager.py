@@ -287,8 +287,7 @@ class ErgoKVCacheManager(KVCacheManagerV2):
         planes = first + 2 * (tables * dst_tensor.shape[1] + np.arange(num_seqs)[None, :])
         planes = np.stack((planes, planes + 1), axis=-1)
         live = np.asarray(allocated, dtype=np.int64)
-        # Rewrite every column an earlier row may have left a page index in, plus the attention
-        # kernels' prefetch margin beyond the live range.
+        # Rewrite every column an earlier row may have filled, plus the kernels' prefetch margin.
         reach = max(int(state.columns[planes].max()), int(live.max()))
         self._copy_per_layer_block_offsets(
             dst_tensor, copy_idx, num_seqs, min(width, reach + 64), self._stream

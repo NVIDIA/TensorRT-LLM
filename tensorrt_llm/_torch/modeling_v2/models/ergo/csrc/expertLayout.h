@@ -27,11 +27,8 @@ struct ExpertLayout
     int64_t weights;    //!< Routing weight offset.
 };
 
-//! BF16 shared expert operands, (out, in) row-major projections. A context launch takes `x` and `out` as [rows,
-//! kHidden] and [kHidden, kHidden] `up` and `down`; a decode launch takes both ranks' rows of a pair, [2 x rows,
-//! kHidden], and this rank's halves, [kIntermediate, kHidden] up and [kHidden, kIntermediate] down. `inter` holds
-//! relu(x)^2 rows. A decode launch with the pair return takes `out` in this rank's symmetric workspace; the partner's
-//! rows of this rank's half go to the same offset of the partner's.
+//! BF16 shared expert operands, (out, in) row-major; a decode launch takes a pair's [2 x rows] and this rank's halves.
+//! With the pair return, `out` is in this rank's symmetric workspace and the partner's rows go to its same offset.
 struct SharedOperands
 {
     void const* x;
@@ -41,9 +38,8 @@ struct SharedOperands
     void* out;
 };
 
-//! The CUDA translation unit instantiates this interface for its own expert group and kernel variant. With
-//! `Replicas` every rank holds that many more expert slots: copies of experts that other ranks own. Routes name
-//! slots, `kRanks * kExpertsPerRank` of them.
+//! Each CUDA translation unit instantiates this for its expert group and variant. `Replicas` adds that many slots
+//! per rank for copies of other ranks' experts; routes name slots, `kRanks * kExpertsPerRank` of them.
 template <int Ranks, int MaxRows, int Variant = 0, int Replicas = 0>
 struct ExpertGroup
 {

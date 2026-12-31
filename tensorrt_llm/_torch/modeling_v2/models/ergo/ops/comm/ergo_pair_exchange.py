@@ -44,8 +44,7 @@ def _pair_exchange_kernel(
     call and of the partner's matching call has landed, so the next kernel reads complete rows."""
     row = tl.program_id(0)
     remote = tl.program_id(1)
-    # A partner one call ahead counts into the other parity. Program (0, 0) bumps the call
-    # count only after every program of this call has counted itself, so all read one parity.
+    # Parity separates consecutive calls; (0, 0) bumps the call count after every program counted.
     parity = tl.load(counters + 1, volatile=True) % 2
     offs = tl.arange(0, HIDDEN)
     base = row.to(tl.int64) * HIDDEN

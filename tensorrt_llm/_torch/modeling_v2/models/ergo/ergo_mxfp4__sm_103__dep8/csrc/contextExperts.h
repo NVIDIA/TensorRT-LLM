@@ -33,8 +33,7 @@ struct PackedNormContextExperts : ExpertGroup<8, 8192, 1>
     }
 };
 
-//! The packed-norm kernel that also runs the BF16 shared expert as tasks of the same launch. Its workspace layout
-//! and routed rows equal PackedNormContextExperts'.
+//! PackedNormContextExperts plus the BF16 shared expert as tasks of the same launch.
 struct SharedContextExperts : ExpertGroup<8, 8192, 2>
 {
     static constexpr int kAlignment = ContextExperts::kAlignment;

@@ -26,8 +26,7 @@ class ErgoSharedContextExperts(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
 
-    # Rank r of eight sends `exchange_rows[r]` rows. Skewed routes give every route to the experts
-    # of ranks 2 and 3, so the other ranks run only the shared expert's tiles.
+    # Rank r sends `exchange_rows[r]` rows; skewed routes leave all but ranks 2, 3 shared-only.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="every DEP8 context rank sends a full step, all of it to two ranks' experts",

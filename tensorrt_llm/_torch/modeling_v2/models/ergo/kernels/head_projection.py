@@ -1,12 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """BF16 LM-head projections to FP32 logits on SM103: `out[rows, n] = x[rows, k] @ weight[n, k]^T`, rows <= 512.
-
-Persistent CTA pairs (one CTA per SM) take units of 256 vocabulary rows. In a unit each CTA holds 128 of them as
-one half of a 2-CTA MMA's M. The unit's tokens are the MMA's N: one or two instructions of at most 256, each CTA
-loading half of each. The MMAs accumulate over the whole K in ascending order, so every value equals cuBLAS's FP32
-product bit for bit. Units left over after the last full round are split into token halves.
-"""
+Persistent CTA pairs take 256-row vocabulary units and sum the whole K in order, matching cuBLAS bit for bit."""
 
 from __future__ import annotations
 
@@ -96,9 +91,8 @@ def _arrive_leader(bar: Int32, *, loc=None, ip=None) -> None:
 
 
 class ErgoPairHeadKernel:
-    """Clusters of two CTAs, one per SM: per CTA a TMA warp, an MMA warp (issuing in the even CTA) and four
-    epilogue warps storing FP32 straight from TMEM. Both CTAs' loads of a stage complete on the even CTA's
-    barrier; its commits arrive on both; both CTAs' epilogues release the accumulator on the even CTA."""
+    """2-CTA clusters: per CTA a TMA warp, an MMA warp (issuing in the even CTA) and four FP32 epilogue warps.
+    Stage loads and accumulator releases complete on the even CTA's barriers; its commits arrive on both."""
 
     def __init__(
         self,

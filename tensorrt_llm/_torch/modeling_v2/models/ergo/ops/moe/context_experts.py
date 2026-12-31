@@ -67,8 +67,7 @@ class ContextExperts(nn.Module):
     _alignment = 128
     _timeout_name = "ErgoContextExperts"
     _mapping_floor = 0
-    # Slots per rank after its own experts: copies of experts that other ranks own. Routes name
-    # slots, and the launch reads every slot's weights.
+    # Replica slots per rank, after its own experts; routes name slots, not experts.
     replicas = 0
 
     @classmethod

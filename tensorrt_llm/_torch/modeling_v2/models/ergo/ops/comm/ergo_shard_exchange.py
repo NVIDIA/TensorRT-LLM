@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Move DEP16 or DEP32 rows and vocabulary shards between the ranks of a group through peer memory.
-
-Each member writes its blocks straight into their place in every member's buffer, then waits for
-one flag per writing program of every member. The flags carry a call epoch per channel, so no
-buffer is cleared between calls.
-"""
+"""Move DEP16 or DEP32 rows and vocabulary shards between the ranks of a group through peer memory;
+per-program flags carry a call epoch per channel, so no buffer is cleared between calls."""
 
 from __future__ import annotations
 
@@ -39,12 +35,8 @@ _TIMEOUT = CommTimeout("ErgoShardExchange", 20)
 
 @dataclass(frozen=True)
 class _Channel:
-    """A region of every rank's buffer and how one call fills it.
-
-    ``gather``: every member's rows in member order. ``columns``: this rank's rows of every
-    member's FP32 vocabulary shard, at the member's column block. ``blocks``: every member's
-    block of rows for this rank, in member order.
-    """
+    """A region of every rank's buffer and its fill: all members' rows (``gather``), this rank's
+    rows of each FP32 vocabulary shard (``columns``) or each member's block for it (``blocks``)."""
 
     nbytes: int
     dtype: torch.dtype
@@ -143,11 +135,8 @@ def _push_kernel(
     MAXP: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    """Program (k, d) copies member d's block of ``src`` into member d's buffer, then flags it.
-
-    The block is ``rows`` rows of ``cols`` int64 words at ``src + d * src_block``. Row r lands at
-    word ``dst_offset + member * dst_block + r * dst_row`` of the destination buffer.
-    """
+    """Program (k, d) copies member d's block of ``src`` into member d's buffer, then flags it;
+    row r lands at word ``dst_offset + member * dst_block + r * dst_row``."""
     k = tl.program_id(0)
     d = tl.program_id(1)
     epoch = _next_call(tl.load(ctl))
@@ -199,11 +188,8 @@ def _wait_kernel(
 
 
 class ShardExchange:
-    """One rank's peer buffer, call epochs and views of the channels ``names`` for
-    :data:`ergo_shard_exchange`.
-
-    ``peers`` holds every rank's zero-filled buffer address (``buffer_bytes(len(peers), names)`` each).
-    """
+    """One rank's peer buffer, call epochs and channel views for :data:`ergo_shard_exchange`;
+    ``peers`` holds every rank's zero-filled buffer address (``buffer_bytes`` bytes each)."""
 
     def __init__(
         self,

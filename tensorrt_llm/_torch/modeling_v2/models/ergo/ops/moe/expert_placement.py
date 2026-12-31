@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Load-following placement of routed experts over the eight ranks of the DEP8 native exchange.
-
-Each layer swaps experts off its busiest rank every `_INTERVAL` steps; routed sums stay bit-exact.
-"""
+Each layer swaps experts off its busiest rank every `_INTERVAL` steps, bit-exactly."""
 
 from __future__ import annotations
 
@@ -81,8 +79,7 @@ class ExpertPlacement:
         self._history = np.zeros((n, _EXPERTS))
         self._steps = 0
         self.moved = 0
-        # Stage in the first half of the space after the inputs: the routed-token rings, which
-        # only this rank's kernel writes. Peers write their combine rows at the end.
+        # Stage after the inputs in the routed-token rings, which only this rank writes.
         local = plan.peer_buffers[self._rank]
         inputs_end = plan.weights.data_ptr() + plan.weights.nbytes - local.data_ptr()
         self._stage = (inputs_end + 4095) // 4096 * 4096

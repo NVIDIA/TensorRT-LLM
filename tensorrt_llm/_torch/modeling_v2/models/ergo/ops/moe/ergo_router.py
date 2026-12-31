@@ -57,9 +57,8 @@ def _top_k_routes(
     EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
 ):
-    """Top-k of `sigmoid(logits) + bias` for this program's row, weighted by the unbiased scores
-    renormalized to sum to `scale`: `(lane, ids, weights)`, valid where `lane < TOP_K`. Picks come
-    out in descending order; an exact tie goes to the lowest id."""
+    """Top-k of `sigmoid(logits) + bias` per row, weighted by unbiased scores that sum to `scale`.
+    Returns `(lane, ids, weights)`, valid where `lane < TOP_K`; descending, ties to lowest id."""
     tl.static_assert(EXPERTS <= 256)
     row = tl.program_id(0)
     expert = tl.arange(0, EXPERTS)
@@ -228,17 +227,8 @@ def _router_logits_kernel(
 
 
 class ErgoRouter(OpWrapper):
-    """`logits` `[T, E]` fp32, `router_bias` `[E]` fp32 ->
-    `(ids [T, top_k], weights [T, top_k] fp32)`.
-
-    The default ID type is int32. A native exchange provides disjoint int64 and FP32 destinations.
-    `padding` `(slots, dummy)` gives each of the `T / len(slots)` rows of a request whose slot is
-    `dummy` the ids -1 and weights 0, which every expert exchange sends nowhere.
-    `placement` `(slot_of, counts)` writes the slot `slot_of[id]` of a route in place of its expert
-    id. Unless `counts` is None, it also adds each route of a real row to `counts[id]`. Both
-    tables are int32 `[E]`. A copy table `slot_of` (int32 `[E, 1 + copies]`, rows
-    `[n, slot 0, ..., slot n - 1]`) sends row `t` to slot `(t + holder) % n` of its expert's
-    copies."""
+    """`(ids, weights)` `[T, top_k]` of `logits` `[T, E]`; `padding` rows get id -1 and weight 0.
+    `placement` writes slot ids (copies round-robin by row) and adds real routes to `counts`."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -403,9 +393,8 @@ class ErgoRouter(OpWrapper):
         placement: tuple[torch.Tensor, torch.Tensor | None] | None = None,
         holder: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The same arithmetic in fp64, plain torch. A stable sort keeps exactly equal scores
-        in id order, so a tie goes to the lower id as in the kernel. The placement's `counts`
-        stay unchanged: the test checks them against the routes that the kernel wrote."""
+        """fp64 torch reference; a stable sort breaks ties toward the lower id like the kernel.
+        `counts` stay unchanged: the test checks them against the kernel's routes."""
         scores = torch.sigmoid(logits.double())
         ranked = torch.argsort(scores + router_bias.double(), dim=-1, descending=True, stable=True)
         ids = ranked[:, :top_k]

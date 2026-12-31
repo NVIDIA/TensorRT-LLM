@@ -20,8 +20,7 @@ struct DecodeExperts : ExpertGroup<16, 256>
     }
 };
 
-//! The decode kernel that also runs this rank's half of the paired BF16 shared expert over both ranks' rows as tasks
-//! of the same launch (decodeMegaMoe.cuh). Its workspace layout and routed rows equal DecodeExperts'.
+//! DecodeExperts plus this rank's half of the paired BF16 shared expert over both ranks' rows, in the same launch.
 struct SharedDecodeExperts : ExpertGroup<16, 256, 3>
 {
     static constexpr int kAlignment = DecodeExperts::kAlignment;
@@ -41,8 +40,7 @@ struct SharedDecodeExperts : ExpertGroup<16, 256, 3>
         void* output, SharedOperands const& shared, cudaStream_t stream);
 };
 
-//! SharedDecodeExperts that also returns the partner's partial: the launch stores both ranks' rows of this rank's half
-//! into the pair partials of both ranks, so the feed-forward join reads them without an exchange.
+//! SharedDecodeExperts that stores its half into both ranks' pair partials, so the feed-forward join needs no exchange.
 struct PairedDecodeExperts : ExpertGroup<16, 256, 4>
 {
     static constexpr int kAlignment = DecodeExperts::kAlignment;

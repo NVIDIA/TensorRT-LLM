@@ -59,8 +59,7 @@ struct Launch
     static constexpr int kCluster = 2;
     static constexpr int kThreads = 512;
     static_assert(Config::kCooperative == (kRanks >= 16));
-    // Variants 2 (context), 3 and 4 (decode) also run a BF16 shared expert; 3 and 4 cover both ranks of a pair, and 4
-    // also stores the partner's rows of its half into the partner's partials.
+    // Variants >= 2 add a BF16 shared expert (3 and 4 decode a pair's rows; 4 also writes the partner's partials).
     static constexpr bool kShared = Variant >= 2;
     static constexpr bool kPairReturn = Variant == 4;
     static_assert(Variant < 3 || Config::kCooperative);
@@ -301,9 +300,8 @@ struct Launch
             }
             if constexpr (Variant >= 3)
             {
-                // The paired shared expert covers both ranks' rows: [2 x rows, hidden] in and out, the
-                // [inter, hidden] up and [hidden, inter] down halves, and the [2 x rows, inter] intermediate.
-                // Variant 4 writes the output with plain stores into this rank's and the partner's pair partials.
+                // Pair rows: [2 x rows, hidden] in and out, [2 x rows, inter] intermediate, this rank's halves;
+                // variant 4 stores the output into this rank's and the partner's pair partials.
                 U64 const pairRows = 2 * static_cast<U64>(rows);
                 CUtensorMap sx, sup, sstore, sload, sout, sdown;
                 if (!bf16Rows(sx, shared->x, pairRows, kHidden, kBlockM / 2)
@@ -330,8 +328,7 @@ struct Launch
         }
         else
         {
-            // Shared slots: input, -, up, -, intermediate store, intermediate load, output store, down, -. Without
-            // a shared expert they hold valid maps that the kernel never reads.
+            // Shared slots: x, -, up, -, inter store, inter load, out store, down, -; unused ones hold valid maps.
             CUtensorMap sx = a1, sup = w1, sstore = inter, sload = a2, sout = sf2, sdown = w2;
             if (shared != nullptr
                 && (!bf16Rows(sx, shared->x, rows, kHidden, kBlockM / 2)

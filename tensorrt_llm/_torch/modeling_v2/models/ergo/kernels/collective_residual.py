@@ -288,8 +288,7 @@ class ErgoCollectiveResidualKernel:
         assert not owner_reduce or whole_rows
         # Owner CTAs reduce their own tokens' rows when the grid has no room for reducing CTAs.
         self.owner_reduce = owner_reduce
-        # Whole-row joins: the CTAs with neither a token nor a message row hint the next grids'
-        # weights into L2 once the previous grid has completed.
+        # Whole-row joins: idle CTAs prefetch the next grids' weights into L2 once the previous grid completed.
         self.prefetch = prefetch and whole_rows
         # TP8 MoE joins can send the shared partial before the routed rows; whole-row joins always do.
         self.early = (
@@ -476,8 +475,7 @@ class ErgoCollectiveResidualKernel:
             _st_shared_f32(red_addr + Int32(4) * warp, v)
         cute.arch.sync_threads()
         if const_expr(self.whole_rows):
-            # Each group of four warps has the same tree as one CTA of the cluster join. Lane p
-            # of warp 0 builds group p's tree and lane 0 adds the trees in group order.
+            # Same summation tree as a cluster-join CTA per 4-warp group; lane 0 of warp 0 adds the groups in order.
             if warp == Int32(0):
                 tree = Float32(0.0)
                 if lane < Int32(CTAS):
@@ -665,11 +663,8 @@ class ErgoCollectiveResidualKernel:
                 byte_alignment=16,
             )
             fold_s = _smem_addr(fs.iterator)
-        # Every CTA toggles, even when its row is empty. Calls of either type use the same
-        # two regions. Reaching call n+2 requires every peer to have pushed in n+1, after
-        # draining and clearing all its slots in n. The kernel before each call releases it only
-        # after its own wait, and every kernel waits before it ends, so the previous call has
-        # completed when this grid launches: its phase word and the peer table load before the wait.
+        # Every CTA toggles, even with an empty row; both call types share two regions, reused once all peers drained.
+        # The previous call completed before this launch, so its phase word and the peer table load before the wait.
         word = ctl + Int64(bid) * Int64(STATE_STRIDE)
         if tid == Int32(0):
             flags[0] = _ld_cg_s32(word)
@@ -680,8 +675,7 @@ class ErgoCollectiveResidualKernel:
             # Each thread reads the phase itself, so the early push needs no barrier.
             early_offset = Int64(_ld_cg_s32(word)) * Int64(self.region_bytes) + vec
         if const_expr(self.early or self.preload):
-            # The router, the shared projection and the previous join completed before this launch.
-            # Every load is issued before the first use of any of them.
+            # The router, the shared projection and the previous join completed; all loads issue before any use.
             if bid < tokens:
                 first = Int64(bid) * Int64(HIDDEN) + col
                 if const_expr(self.early):
@@ -1095,9 +1089,8 @@ class ErgoCollectiveResidualKernel:
             swv = ld8f(sharedw + col * Int64(4))
         vb = Int64(THREADS * 16)  # bytes per (rank, row) slot row of vectors
 
-        # Before the PDL wait, only outputs of grids that completed before this launch are read:
-        # the router's ids and weights, the shared projection and the previous join's phase word.
-        # Every load is issued before the first use of any of them.
+        # Before the PDL wait, read only outputs of grids that completed before this launch: the router's ids and
+        # weights, the shared projection and the previous join's phase word; all loads issue before any use.
         if const_expr(self.early):
             if tidx == Int32(0):
                 fl[0] = _ld_cg_s32(ctl + Int64(bid) * Int64(STATE_STRIDE))
@@ -1118,8 +1111,7 @@ class ErgoCollectiveResidualKernel:
         shared_done = cute.make_rmem_tensor((1,), Int32)
         got_s = cute.make_rmem_tensor((W * 4,), Int32)
         if const_expr(self.early):
-            # The shared partial goes to its column owner now; the owner sums and multicasts it
-            # once every rank has pushed (here if they already have, else after its routed push).
+            # The shared partial goes to its column owner now; the owner sums and multicasts it once all ranks pushed.
             shared_done[0] = Int32(0)
             sc0 = (
                 Int64(n0) * Int64(REGION)
@@ -1146,8 +1138,7 @@ class ErgoCollectiveResidualKernel:
                         en[VEC * k + e] = ev[e]
         if const_expr(self.early):
             if part == rank:
-                # The owner's own slice is in registers. On the last rank to arrive, the others
-                # are already here; elsewhere waiting would hold the cluster's fold.
+                # Only the last rank to arrive finds the others here; waiting elsewhere would hold the cluster's fold.
                 if self.peek_others(own + sc0 + vb, Int64(NR) * vb, W, rank, got_s) != Int32(0):
                     self.sum_ranks(got_s, mine_s, rank, shsum)
                     _st_v4(mcast + bc0 + vb, shsum[0], shsum[1], shsum[2], shsum[3])
@@ -1211,8 +1202,7 @@ class ErgoCollectiveResidualKernel:
                                 rv[4 * k + 1] = q1
                                 rv[4 * k + 2] = q2
                                 rv[4 * k + 3] = q3
-                                # The experts place exactly the routes whose ids are local, so
-                                # this reload of the clamped expert's norm never runs in practice.
+                                # Experts place exactly the local routes, so this clamped reload never runs.
                                 if (pid[k] < Int32(0)) | (pid[k] >= Int32(self.local_experts)):
                                     ex = _m._max0(
                                         _m._min_s32(pid[k], Int32(self.local_experts - 1))

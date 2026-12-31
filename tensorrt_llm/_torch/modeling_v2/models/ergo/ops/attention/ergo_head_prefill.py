@@ -26,9 +26,7 @@ SPLIT_ROWS = 32768
 
 def rectangle_splits(rows: int, heads: int, keys: int, clusters: int, capacity: int) -> int:
     """KV splits of the non-causal rectangle that fill whole waves of 2-CTA clusters.
-
-    `capacity` bounds the FP32 partial rows: (splits + 1) x rows, the causal diagonal included.
-    """
+    `capacity` bounds the FP32 partial rows: (splits + 1) x rows, the causal diagonal included."""
     blocks = -(-rows * heads // CLUSTER_ROWS)
     best, best_fill = 1, 0.0
     for s in range(1, MAX_SPLITS + 1):
@@ -153,10 +151,7 @@ def _fa4_splits(cu_q: torch.Tensor, split: SplitWorkspace, max_q: int, max_kv: i
 
 class ErgoHeadPrefill(OpWrapper):
     """Shared KV heads, each with eight query heads that are the last rows of its history.
-
-    One short head (`_fa4_splits`) runs on FA4: its earlier keys as a 2-CTA non-causal rectangle in
-    KV splits, its own keys as one causal split, merged in FP32. Otherwise one cuDNN call.
-    """
+    One short head runs on FA4 split-KV with an FP32 merge (`_fa4_splits`); else one cuDNN call."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (

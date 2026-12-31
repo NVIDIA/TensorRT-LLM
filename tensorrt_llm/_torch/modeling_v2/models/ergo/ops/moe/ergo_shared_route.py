@@ -18,16 +18,8 @@ if TYPE_CHECKING:
 
 
 class ErgoSharedRoute(OpWrapper):
-    """Compute a TEP8 rank's shared expert rows and route the step's experts.
-
-    `x` is [T, 8192] BF16. `shared_up` [8192, 1024] and `shared_down` [1024, 8192] are
-    column-major BF16 views, `router` holds the [256, 8192] BF16 rows and `bias` is FP32 [256].
-    Return the [T, 8192] BF16 shared rows, [T, 8] int32 global expert IDs and [T, 8] FP32
-    weights. The joint projection squares the shared units after their BF16 rounding. One
-    launch then projects them down and routes the FP32 logits with `ergo_router`'s arithmetic.
-    With `ready`, its routing CTAs also count themselves on `plan.route_ready(T)` for the
-    balanced slot assignment that must follow.
-    """
+    """A TEP8 rank's BF16 shared expert rows and routes ([T, 8] int32 ids and FP32 weights).
+    `shared_up`/`shared_down` are column-major; with `ready`, routing CTAs bump `route_ready`."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (

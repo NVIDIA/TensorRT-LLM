@@ -116,9 +116,8 @@ def _qk_norm_kernel(
     PAGE: tl.constexpr = 32,
     HKV: tl.constexpr = 1,
 ):
-    """Normalize the same head across a row tile. The reduction order can differ by tile size.
-    APPEND: each K head's program and one more program per V head also store the verify append's
-    E4M3 bytes."""
+    """Normalize the same head across a row tile; the reduction order can differ by tile size.
+    APPEND: K-head programs and one extra program per V head also store the append's E4M3 bytes."""
     _start_row(USE_PDL)
     pid = tl.program_id(0)
     # 64-bit after the 32-bit division: `row * row_stride` passes 2**31 elements on a long
@@ -600,9 +599,8 @@ class ErgoQkNorm(OpWrapper):
 
 
 class ErgoQkNormAppend(OpWrapper):
-    """`ergo_qk_norm` of a global layer's verify rows (no positions) that also appends their K and
-    V heads, as unit-scale E4M3, to the pages in the same launch: the values of the norm, then
-    `ergo_append_kv`. One KV head normalizes one row per program, eight KV heads four rows."""
+    """`ergo_qk_norm` of a global layer's verify rows (no positions), appending K/V as unit-scale
+    E4M3 to the pages in the same launch: the norm's values, then `ergo_append_kv`."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (

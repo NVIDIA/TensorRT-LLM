@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Verification-step projections with one band of output channels per SM (`kernels/band_projection.py`).
-
-Each output is one FP32 sum over the whole K, rounded once to BF16.
-"""
+Each output is one FP32 sum over the whole K, rounded once to BF16."""
 
 from __future__ import annotations
 

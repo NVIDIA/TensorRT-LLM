@@ -130,13 +130,8 @@ class SharedProjectionPlan:
         fit_rows: range = range(0),
         loose_rows: range = range(0),
     ) -> "SharedProjectionPlan | None":
-        """Prepare the local workspace only for supported devices and matrix layouts.
-
-        Steps of `route_rows` rows route from the joint projection, and one launch projects
-        their shared rows down. Steps of `qkv_rows` rows also project QKV, and steps of
-        `output_rows` rows the attention output. The joint and QKV grids of `fit_rows` stage a
-        ring of `FIT_RING_BYTES`. The joint grids of `loose_rows` launch without gang scheduling.
-        """
+        """Prepare the local workspace only for supported devices and matrix layouts; each `*_rows` range
+        selects the steps that get that grid (`fit_rows` stage a ring, `loose_rows` skip gang scheduling)."""
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
             torch.cuda.current_device(),
@@ -185,8 +180,7 @@ class SharedProjectionPlan:
         }
         self._down = {n: _compile(n, SHARED, True) for n in output_rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
-        # Routing CTAs that stored their routes; the balanced slot assignment that waits for them
-        # resets it.
+        # Routing CTAs that stored their routes; the balanced slot assignment that waits for them resets it.
         self.ready = torch.zeros(1, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
             (JOINT_TILES * SPLITS, rows[-1], TILE_M), device=device, dtype=torch.float32
@@ -311,8 +305,7 @@ class SharedProjectionPlan:
         ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return the shared-down rows, global top-8 expert IDs and route weights of a step.
-        With `ready`, the routing CTAs count themselves on `route_ready(rows)`: a balanced slot
-        assignment that waits for that count must follow."""
+        With `ready`, a balanced slot assignment waiting on `route_ready(rows)` must follow."""
         rows = up.shape[0]
         shared = up.new_empty((rows, OUTPUT_WIDTH))
         ids = torch.empty((rows, 8), device=up.device, dtype=torch.int32)

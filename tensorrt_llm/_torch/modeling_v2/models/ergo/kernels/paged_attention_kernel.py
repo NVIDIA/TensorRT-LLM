@@ -66,8 +66,7 @@ TMEM_Q = 0
 TMEM_S = HEAD_DIM // 2
 TMEM_O = TMEM_S + 2 * TILE
 META_N = 8
-# Merge helper plan words: the grants of the CTA's first and last units. Then the helped unit or
-# -1, the helper's merger slot and the helped unit's grant.
+# Merge helper plan words: grants of the CTA's first and last units, then helped unit or -1, merger slot, its grant.
 PLAN_N = 8
 
 
@@ -77,8 +76,7 @@ class PagedGlobalAttentionKernel:
     warps = WARPS
     fp8_stages = 2
     supported_kv_heads = (1, 2)
-    # Units whose merges would take several rounds borrow mergers. Only the transposed verify
-    # kernel has a schedule warp that posts `_helper_plan`.
+    # Units needing several merge rounds borrow mergers; only the transposed verify kernel posts `_helper_plan`.
     merge_helpers = False
 
     def __init__(
@@ -108,8 +106,7 @@ class PagedGlobalAttentionKernel:
         # A second grid merges the partials without inter-CTA polling or persistent counters.
         self.four_heads = heads_per_kv == 4
         self.decode_merge = kv_heads == 1 and not self.four_heads
-        # A unit's last contributor merges none of its rows when its range continues into the
-        # next unit, whose tiles delay its merge phase.
+        # The last contributor skips merging when its range runs into the next unit, whose tiles would delay it.
         self.boundary_merge = boundary_merge and not self.four_heads
         # A unit with a merger for every half row merges half rows (one-request steps).
         self.half_merge = half_merge and self.decode_merge
@@ -1075,8 +1072,7 @@ class PagedGlobalAttentionKernel:
                 g0 = plan[0]
                 g1 = plan[1]
                 hv = plan[2]
-                # The helped unit has fewer contributors than the helper's own: it is usually
-                # ready first.
+                # The helped unit has fewer contributors than the helper's own, so it is usually ready first.
                 if hv >= Int32(0):
                     self._merge_unit(
                         table,
@@ -1216,8 +1212,7 @@ class PagedGlobalAttentionKernel:
             R = self.q_rows
             mergers = nc
             if const_expr(self.boundary_merge):
-                # The last contributor continues if its range reaches the next nonempty unit. It is
-                # left out only while the others still merge the unit's rows in one round each.
+                # The last contributor skips merging if it reaches the next nonempty unit and others need one round.
                 late = (c0 + nc) * pt // na > first + n + Int32(UNIT_OVERHEAD)
                 late = late & ((nc - 1) * Int32(MERGE_WARPS) >= Int32(R))
                 mergers = nc - cutlass.select_(late, Int32(1), Int32(0))
@@ -1231,8 +1226,7 @@ class PagedGlobalAttentionKernel:
                 r1 = R * (j + 1) // nc
             halves = Int32(0)
             if const_expr(self.half_merge):
-                # With a merger for every half row, each merges at most one half: half the partial
-                # loads per merging CTA, the same per-element arithmetic and partial grouping.
+                # With a merger per half row, each merges one half: half the loads, same arithmetic and grouping.
                 halves = cutlass.select_(Int32(2 * R) <= mergers, Int32(1), Int32(0))
                 v0 = 2 * R * j // mergers
                 v1 = cutlass.select_(j < mergers, 2 * R * (j + 1) // mergers, v0)

@@ -200,8 +200,7 @@ class CollectiveResidualPlan:
     storage: tuple
     device: torch.device
     addresses: ReadOnlyMapping[tuple[int, bool], _Addresses]
-    # Keyed by kind, two-shot, fold, quantized output, early shared read and one-shot routed
-    # partial.
+    # Keyed by kind, two-shot, fold, quantized output, early shared read and one-shot routed partial.
     launchers: ReadOnlyMapping[tuple[int, bool, bool, bool, bool, bool], Callable]
     whole_rows: _WholeRows | None = None
     max_tokens: int = MAX_JOIN_TOKENS
@@ -340,8 +339,7 @@ class CollectiveResidualPlan:
                         modes = ((False, False), (False, True))
                     else:
                         modes = ((True, False), (False, False)) if a.two_shot else ((True, False),)
-                    # (early shared read, one-shot routed partial); only TP8 two-shot MoE joins can
-                    # send the shared partial first. With one-shot slots, every early join uses them.
+                    # (early shared, one-shot partial): only TP8 two-shot MoE joins go early, one-shot if slots exist.
                     variants = ((False, False),)
                     if early_shared and a.kind == KIND_MOE and a.two_shot and ranks == CTAS:
                         variants += ((True, True),) if a.oneshot else ((True, False),)

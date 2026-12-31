@@ -10,7 +10,6 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 class ErgoCudnnPrefill(OpWrapper):
     """cuDNN SDPA over token offsets, so graphs are shared across power-of-two shape classes.
-
     Queries are the last rows of each history; Q may be a row-strided view of packed QKV."""
 
     ARCHS = frozenset({Arch.SM_103})

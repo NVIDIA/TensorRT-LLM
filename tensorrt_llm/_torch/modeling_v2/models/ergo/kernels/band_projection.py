@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""BF16 projections of up to 128 rows on SM103, with one band of output channels per SM.
-
-One CTA sums the whole K of its band in FP32 and rounds once, so no CTA needs the partial sums of another.
-CTAs run in pairs: the band of each CTA is one 128-row half of a 2-CTA MMA, and each CTA loads half the rows.
-"""
+"""BF16 projections of up to 128 rows on SM103, one output band per SM in CTA pairs of a 2-CTA MMA.
+Each CTA sums its band's whole K in FP32 and rounds once, so no CTA needs another's partial sums."""
 
 from __future__ import annotations
 

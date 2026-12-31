@@ -43,8 +43,7 @@ class ErgoPairedDecodeExperts(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
 
-    # The shared expert's M blocks set which tiles store the rows of each rank. Without a route to
-    # the partner's experts, the combine never acquires the partner's readiness signal.
+    # Shared M blocks set each rank's tiles; with no partner route the combine skips its signal.
     CELLS: tuple[Cell, ...] = (
         *ergo_shared_decode_experts.CELLS,
         Cell(
@@ -76,8 +75,7 @@ class ErgoPairedDecodeExperts(OpWrapper):
             for name, routes in _DEP32_ROUTES.items()
             for requests, pair_rows in _DEP32_PAIR_ROWS.items()
         ),
-        # Its launch with one replica slot per rank: routes name slots, and a copy takes part of
-        # its expert's routes.
+        # One replica slot per rank: routes name slots; a copy takes part of its expert's routes.
         *(
             Cell(
                 why=f"32 ranks and a replica slot per rank, {requests} requests per rank, "

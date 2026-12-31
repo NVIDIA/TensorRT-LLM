@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """LM-head projections to FP32 logits on persistent CTA pairs (`kernels/head_projection.py`).
-
-Each logit is one FP32 sum over the whole K in ascending order: cuBLAS's bits on the DEP16 head shapes.
-"""
+Each logit is one ascending FP32 sum over K, matching cuBLAS bits on the DEP16 head shapes."""
 
 from __future__ import annotations
 

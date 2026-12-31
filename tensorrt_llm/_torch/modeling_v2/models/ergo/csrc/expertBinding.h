@@ -49,8 +49,7 @@ struct ExpertBinding
         return out;
     }
 
-    //! Return this rank's weighted BF16 sums and the BF16 shared expert's rows for `x` through the [out, in] `up` and
-    //! `down` projections, from one launch. The group sets the shared rows per routed row and the shared width.
+    //! One launch: this rank's weighted BF16 sums and the shared expert's rows for `x` ([out, in] `up` and `down`).
     static std::tuple<at::Tensor, at::Tensor> runShared(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
         at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
         int64_t rows, double eps, int64_t timeoutSeconds, at::Tensor const& x, at::Tensor const& up,
@@ -78,9 +77,8 @@ struct ExpertBinding
         return {out, shared};
     }
 
-    //! `runShared` for a pair: write this rank's half for both ranks' rows `x` into `partials` [2 x rows, kHidden] of
-    //! this rank's workspace (its own rows) and of the partner's (the partner's rows, as the block of this rank), then
-    //! return this rank's weighted BF16 sums.
+    //! `runShared` for a pair: of this rank's half over both ranks' rows `x`, its own rows go to this rank's `partials`
+    //! and the partner's rows to this rank's block of the partner's; returns this rank's weighted BF16 sums.
     static at::Tensor runPaired(at::TensorList buffers, int64_t rank, at::Tensor const& fc1,
         at::Tensor const& fc1Scales, at::Tensor const& fc2, at::Tensor const& fc2Scales, at::Tensor const& gamma,
         int64_t rows, double eps, int64_t timeoutSeconds, at::Tensor const& x, at::Tensor const& up,

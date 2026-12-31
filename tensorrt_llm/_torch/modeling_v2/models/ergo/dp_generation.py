@@ -301,8 +301,7 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         plan = self.core._decode_experts
         if plan is None or rows not in plan.verify_rows or spec_metadata is None:
             return None
-        # Compare the counts every rank received, including generation padding.
-        # Equal token counts alone could also describe a mixed batch on another rank.
+        # Compare per-rank counts with padding; equal token counts alone can hide a mixed batch.
         batch = [rows // QUERY_ROWS] * plan.ep_size
         if (
             spec_metadata.all_rank_num_seqs != batch
@@ -731,8 +730,7 @@ class GenerationWorker(PagedModel):
         )
         if processor is not None:
             config = self.model.model_config
-            # Every rank has the same kind of processor, so every rank takes part in the vote.
-            # Routing records whether the deployment lets temperature-only steps run on shards.
+            # All ranks vote (same processor kind); routing allows temperature-only shard steps.
             self.spec_worker.enable_tray_sampling(
                 self.draft_model,
                 processor,
@@ -758,8 +756,7 @@ class GenerationWorker(PagedModel):
         decode = cls.step_targets[1]
         assert issubclass(decode, GenerationDecodeTarget)
         group = _shared_expert_group(model_config, decode.ranks)
-        # Replica slots run in the paired launch of captured batches, and the placement of the
-        # overlap loop fills them. Every rank decides alike; the ranks vote on the launch later.
+        # Replica slots need the captured paired launch; every rank decides alike and votes later.
         replica = decode.replica_plan
         if replica is not None and group is None:
             raise RuntimeError(
