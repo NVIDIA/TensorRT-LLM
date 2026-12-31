@@ -33,6 +33,39 @@ def test_decode_copy_plan_bounds_sampler_uploads():
         assert plan.final_flush is DECODE_COPIES.final_flush
 
 
+@pytest.mark.cpu_only
+def test_helix_decode_copy_plan_covers_the_helix_metadata_sites():
+    """The Helix plan merges every site the Helix metadata stages, and stages changed spans of every site the
+    metadata clamps and records, so no record is kept for a site that the plan copies whole."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.decode_page_copies import (
+        HELIX_DECODE_COPIES,
+        HelixRowCopy,
+        helix_decode_copy_plan,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix import (
+        K31HelixDSAMetadata,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.unified_draft_cache_worker import (
+        DraftCacheCopy,
+    )
+
+    plan = HELIX_DECODE_COPIES
+    assert set(HelixRowCopy) <= plan.merge
+    assert set(DraftCacheCopy) <= plan.merge
+    assert device_copy.CopySite.SPEC_BATCH_SLOT_IDS in plan.merge
+    assert K31HelixDSAMetadata._changed_span_clamped_sites <= plan.changed_span
+    assert plan.changed_span <= plan.merge
+    assert helix_decode_copy_plan(4, 5) is HELIX_DECODE_COPIES
+    bounded = helix_decode_copy_plan(129, 7)
+    assert HELIX_DECODE_COPIES.merge - bounded.merge == {
+        device_copy.CopySite.SPEC_RNG_REQUEST_SEEDS,
+        device_copy.CopySite.SPEC_RNG_REQUEST_OFFSETS,
+        device_copy.CopySite.SPEC_RNG_SEEDS,
+        device_copy.CopySite.SPEC_RNG_OFFSETS,
+    }
+    assert bounded.changed_span == plan.changed_span
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("remaining", [0, 48])
 def test_long_page_prefix_graph_replay(remaining):

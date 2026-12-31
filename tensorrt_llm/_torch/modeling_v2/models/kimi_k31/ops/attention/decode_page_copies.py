@@ -79,12 +79,12 @@ def decode_copy_plan(max_batch_size: int | None, max_draft_len: int | None) -> C
     return DECODE_COPIES
 
 
-# Helix CP decode (helix8): every per-step upload of the step's preparation that the shared runtime and the family
-# route through a copy site, so a steady decode step issues them as the pack's segments instead of one copy each.
+# Helix CP decode (helix8): the per-step uploads below go through copy sites that this plan merges. A steady decode
+# step issues them as segments of one pack instead of one copy each. Uploads at other sites stay plain copies.
 # * The shared runtime's inputs: the graph's and the step's ids, draft tokens and positions, the attention lengths and
 #   Helix parameters, the sampler's Philox seeds and offsets, the batch slots and the rows that verify real drafts
 #   (read inside the replayed graph or by the sampling after it).
-# * The engine's DSA metadata (#23881): the shared preparation lands staged copies before each eager reader
+# * The engine's DSA metadata: the shared preparation lands staged copies before each eager reader
 #   (``barrier`` where ``merges_now``), clamps staged page rows on the host and defers the indexer schedule of a
 #   decode graph to the KV-length refresh inside the graph.
 # * The family's Helix rows (``HelixRowCopy``) and the unified draft cache (``DraftCacheCopy``).

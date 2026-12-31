@@ -18,7 +18,7 @@ from __future__ import annotations
 import copy
 import functools
 import math
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
 
 import torch
 
@@ -587,7 +587,7 @@ class K31HelixDSAMetadata(HelixDSAMetadataMixin, DSAtrtllmAttentionMetadata):
 
     # The expanded page table of the verify rows changes only when a request gains a page. While it merges into the
     # copy plan's pack, stage only its changed spans (HELIX_DECODE_COPIES lists the site in ``changed_span``).
-    _changed_span_clamped_sites = frozenset(
+    _changed_span_clamped_sites: ClassVar[frozenset] = frozenset(
         {CopySite.DSA_INDEXER_BLOCK_OFFSETS, CopySite.DSA_BLOCK_TABLE_EXPANDED}
     )
 

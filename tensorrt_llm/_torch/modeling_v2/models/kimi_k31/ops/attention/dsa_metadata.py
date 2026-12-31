@@ -1188,7 +1188,6 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         )
         if not (self.block_table_expanded.is_cuda and torch.cuda.is_current_stream_capturing()):
             self.block_table_expanded.zero_()
-            self._forget_expanded_block_table_record()
         self._expanded_block_table_host_clamped = True
         self.host_block_table_expanded = torch.zeros_like(
             self.block_table_expanded,
@@ -1450,7 +1449,6 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             and getattr(self, "_indexer_block_offsets_host_clamped", False)
         ):
             self.block_table_expanded.clamp_(min=0)
-        self._forget_expanded_block_table_record()
 
     def prepare_for_indexer_k_cache(self, kv_lens: Optional[torch.Tensor] = None):
         if self.kv_cache_manager is None:
@@ -1676,6 +1674,7 @@ class HelixDSAMetadataMixin:
             "helix_row_request_types_host",
             "helix_row_block_offsets",
         )
+        self._forget_helix_row_records()
         for name in names:
             setattr(self, name, None)
         self._helix_num_rows = 0
@@ -1841,13 +1840,48 @@ class HelixDSAMetadataMixin:
             return
         self._helix_skip_indexer(kv_lens)
 
+    def _forget_helix_row_records(self) -> None:
+        """Drop the upload records of the device row buffers before they are replaced or retired."""
+        views = [
+            buf
+            for buf in (
+                getattr(self, "helix_row_kv_lens_cuda", None),
+                getattr(self, "helix_row_req_idx_cuda", None),
+                getattr(self, "helix_row_prompt_lens_cuda", None),
+            )
+            if buf is not None
+        ]
+        if not views:
+            return
+        seen: set[int] = set()
+        for owner in (getattr(self, "cuda_graph_buffers", None), self):
+            if owner is None or id(owner) in seen:
+                continue
+            seen.add(id(owner))
+            state = getattr(owner, "_dsa_copy_state", None)
+            if state is not None:
+                state.copies.forget_tensors(views)
+
+    def forget_copy_records(self) -> None:
+        self._forget_helix_row_records()
+        super().forget_copy_records()
+
     def _helix_row_upload(
         self, site: HelixRowCopy, dst: torch.Tensor, host: torch.Tensor, num_rows: int
     ) -> bool:
-        """Upload ``host[:num_rows]`` into ``dst[:num_rows]`` through ``site`` unless the buffer's record says it holds
-        them; True if a copy was issued. The record lives in the DSA copy state of the buffers (``cuda_graph_buffers``,
-        which the decode graphs' metadata share), so a step of another graph's metadata sees what this one wrote, and
-        the pool's release hook drops it."""
+        """Upload ``host[:num_rows]`` into ``dst[:num_rows]`` through ``site``; True if a copy was issued.
+
+        When the active copy plan merges ``site``, a record skips the copy if the buffer already holds the values. The
+        record lives in the DSA copy state of the buffers (``cuda_graph_buffers``, which the decode graphs' metadata
+        share), so a step of another graph's metadata sees what this one wrote, and the pool's release hook drops it.
+        When the plan does not merge ``site``, the copy is always issued and no record is kept, because the record
+        cannot see writes that skip it.
+        """
+        if not device_copy.merges_now(site):
+            state = self._get_copy_state(create=False)
+            if state is not None:
+                state.copies.invalidate(dst)
+            return device_copy.copy(site, dst[:num_rows], host[:num_rows])
         state = self._get_copy_state(create=True)
         assert state is not None
         return state.copies.update(

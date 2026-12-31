@@ -1205,7 +1205,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     # Clamped uploads that keep a record and stage only the changed spans of their rows while they merge.
     # A subclass adds a site here only when its copy plan lists the site in ``changed_span``.
-    _changed_span_clamped_sites: frozenset = frozenset({CopySite.DSA_INDEXER_BLOCK_OFFSETS})
+    _changed_span_clamped_sites: ClassVar[frozenset] = frozenset(
+        {CopySite.DSA_INDEXER_BLOCK_OFFSETS}
+    )
 
     def _forget_expanded_block_table_record(self) -> None:
         """Invalidate the upload record of ``block_table_expanded`` after a write that bypasses it."""

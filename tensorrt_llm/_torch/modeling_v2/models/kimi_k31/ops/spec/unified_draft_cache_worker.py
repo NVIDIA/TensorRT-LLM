@@ -85,14 +85,9 @@ class DraftCacheCopy(CopySiteEnum):
     BLOCK_COUNTS = ("kimi_k31.draft_block_counts", Direction.H2D)
 
 
-def _merges(site: DraftCacheCopy) -> bool:
-    copier = device_copy.current()
-    return copier is not None and copier.merges_now(site)
-
-
 def _upload(site: DraftCacheCopy, dst: torch.Tensor, src: torch.Tensor) -> None:
     """``dst.copy_(src, non_blocking=True)``, staged into the open copy plan pack when the plan merges ``site``."""
-    if _merges(site):
+    if device_copy.merges_now(site):
         device_copy.copy(site, dst, src)
     else:
         dst.copy_(src, non_blocking=True)
@@ -101,7 +96,7 @@ def _upload(site: DraftCacheCopy, dst: torch.Tensor, src: torch.Tensor) -> None:
 def _stage_slot_values(site: DraftCacheCopy, target: torch.Tensor, values: dict[int, int]) -> bool:
     """Stage ``target[slot] = value`` for each item into the open copy plan pack; False, with nothing done, when the
     plan does not merge ``site`` now."""
-    if not _merges(site):
+    if not device_copy.merges_now(site):
         return False
     for slot, value in values.items():
         device_copy.copy(site, target[slot : slot + 1], torch.tensor([value], dtype=target.dtype))
@@ -115,8 +110,8 @@ class UnifiedDraftCacheWorkerMixin:
     # the unified draft cache built them there (_refresh_ctx_block_tables), else None.
     _ctx_kv_manager = None
     _ctx_block_counts_host: Optional[list[int]] = None
-    # The upload record of ``_ctx_block_tables`` on steps that merge its upload into the copy plan's pack; None
-    # after any other write to the table.
+    # The upload record of ``_ctx_block_tables``. Only steps that merge the upload into the copy plan's pack use it. A
+    # write that bypasses the record invalidates it; a new allocation of the table sets it to None.
     _ctx_block_tables_record: Optional[device_copy.DeviceCopyBuffer] = None
     _ctx_block_extents: Optional[torch.Tensor] = None
 
@@ -186,7 +181,10 @@ class UnifiedDraftCacheWorkerMixin:
         """``_write_ctx_len`` of a unified draft cache, staged into the open copy plan pack; False, with nothing done,
         when the plan does not merge both sites now. The same host mirrors and the same reset rule (a slot reset to
         length 0 also drops its base pages)."""
-        if not (_merges(DraftCacheCopy.CTX_LEN) and _merges(DraftCacheCopy.CTX_BASE_PAGES)):
+        if not (
+            device_copy.merges_now(DraftCacheCopy.CTX_LEN)
+            and device_copy.merges_now(DraftCacheCopy.CTX_BASE_PAGES)
+        ):
             return False
         bases = dict(base_updates or {})
         bases.update({slot: 0 for slot, value in updates.items() if value == 0})
@@ -223,7 +221,7 @@ class UnifiedDraftCacheWorkerMixin:
         the changed spans of a changed table. Other steps copy the whole table and forget the record.
         """
         dst = self._ctx_block_tables[:num_seqs]
-        if not _merges(DraftCacheCopy.BLOCK_TABLES):
+        if not device_copy.merges_now(DraftCacheCopy.BLOCK_TABLES):
             self._forget_ctx_block_tables_record()
             _upload(DraftCacheCopy.BLOCK_TABLES, dst, table)
             return
