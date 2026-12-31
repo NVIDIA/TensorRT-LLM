@@ -55,9 +55,22 @@ class ScaffoldingResult:
             self.outputs[0] = obj
 
     def result(self, timeout: Optional[float] = None) -> "ScaffoldingResult":
+        """Block until the request ends.
+
+        Args:
+            timeout: Maximum time to wait in seconds. None waits without a limit.
+
+        Raises:
+            TimeoutError: The request did not end before the timeout.
+        """
         if not self._done:
             loop = asyncio.get_event_loop()
-            asyncio.run_coroutine_threadsafe(self.aresult(), loop).result()
+            future = asyncio.run_coroutine_threadsafe(self.aresult(), loop)
+            try:
+                future.result(timeout)
+            finally:
+                # A waiter left on the loop would take the outputs of a later call.
+                future.cancel()
         return self
 
     async def aresult(self) -> "ScaffoldingResult":
