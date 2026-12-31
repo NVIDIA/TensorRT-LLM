@@ -146,6 +146,10 @@ COPIED_UNITS = ".trtllm_kernel_cache_copied.json"
 #: Variables that NVCC reads besides its command line: options before and after it, and the host
 #: compiler. ``"nvcc"`` in :attr:`Cache.pool_key` names them (:func:`nvcc_digest`).
 NVCC_ENV = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN")
+#: The CUDA toolkit whose version the ``"cuda"`` entry of a type key gives when ``CUDA_VERSION`` is
+#: not set (:func:`_cuda_version`). :func:`nvcc_digest` names the toolkit of an NVCC that is not
+#: in this one.
+CUDA_TOOLKIT = "/usr/local/cuda"
 #: Macro that :func:`mark_flashinfer_inputs` defines in the compile commands of FlashInfer.
 FLASHINFER_INPUTS_MACRO = "TRTLLM_FLASHINFER_INPUTS"
 #: Variables whose flags FlashInfer adds to its C++ and CUDA compile commands.
@@ -181,7 +185,7 @@ class Cache:
             directory named after a digest of those files (:func:`source_digests`), and the store
             keeps only that directory. With ``"nvcc"`` in ``pool_key``, the name also gives the
             :func:`nvcc_digest` of the process when it is not ``"none"``, so processes with other
-            NVCC variables use other directories.
+            NVCC variables, or with an NVCC of another toolkit, use other directories.
         unkeyed_env: Variables that change what the cache's builds make, but that no key names.
             :func:`configure` does not set the cache when one of them is set.
         create: The library does not use the directory unless it exists, so :func:`configure`
@@ -197,7 +201,8 @@ class Cache:
         pool_key: What the type key of the cache's units names besides the GPU architecture, the
             Python ABI, the digest of ``sources`` and the files of ``ninja_sources``:
             ``"cuda"`` (the CUDA version), ``"driver"`` (the GPU driver version), ``"nvcc"`` (the
-            NVCC variables of the process, :func:`nvcc_digest`, for a cache that NVCC compiles),
+            NVCC variables and the toolkit of NVCC of the process, :func:`nvcc_digest`, for a cache
+            that NVCC compiles),
             distributions of :data:`VERSIONED_DISTRIBUTIONS`, or ``"<distribution>-files"``, the
             digest of the files that the RECORD of one of them lists.
         node_files: Names of files, at any depth, that describe the cache of one node rather than
@@ -267,8 +272,9 @@ CACHES = (
     ),
     # The DeepGEMM of the TensorRT-LLM library for SM90 keys a kernel by its GEMM shape only. Its
     # kernels compile the deep_gemm and CUDA headers in the include directory of the wheel, and
-    # compiler.cuh there holds the compile flags of the library. tmp/ holds the files of compiles
-    # that did not end.
+    # compiler.cuh there holds the compile flags of the library. With TRTLLM_DG_JIT_USE_NVCC, the
+    # NVCC of CUDA_HOME or PATH compiles them (nvcc_digest). tmp/ holds the files of compiles that
+    # did not end.
     Cache(
         "TRTLLM_DG_CACHE_DIR",
         "trtllm_deep_gemm",
@@ -343,9 +349,35 @@ def flashinfer_workspace_root(environ: Mapping[str, str]) -> str | None:
     return str(Path(os.path.expanduser(root)) / _CACHE_BY_ENV["FLASHINFER_WORKSPACE_BASE"].subdir)
 
 
+def _nvcc_toolkit(environ: Mapping[str, str]) -> str | None:
+    """Real path of the CUDA toolkit whose NVCC the builds run, or None when no NVCC is found.
+
+    fmha_sm100 and the DeepGEMM of the TensorRT-LLM library run ``$CUDA_HOME/bin/nvcc``, and
+    without ``CUDA_HOME`` the ``nvcc`` on ``PATH``.
+    """
+    home = environ.get("CUDA_HOME")
+    if home:
+        return os.path.realpath(home)
+    nvcc = shutil.which("nvcc", path=environ.get("PATH", os.defpath))
+    return os.path.dirname(os.path.dirname(os.path.realpath(nvcc))) if nvcc else None
+
+
 def nvcc_digest(environ: Mapping[str, str]) -> str:
-    """A digest of the :data:`NVCC_ENV` variables that ``environ`` sets, or ``"none"``."""
+    """A digest of what NVCC reads besides its command line, or ``"none"`` for the defaults.
+
+    The digest names the :data:`NVCC_ENV` variables that ``environ`` sets. It also names the
+    toolkit of NVCC (:func:`_nvcc_toolkit`) when that is not :data:`CUDA_TOOLKIT`, with the
+    contents of its ``version.json``, as the ``"cuda"`` entry of a type key does not give the
+    version of such a toolkit.
+    """
     values = {name: environ[name] for name in NVCC_ENV if environ.get(name)}
+    toolkit = _nvcc_toolkit(environ)
+    if toolkit is not None and toolkit != os.path.realpath(CUDA_TOOLKIT):
+        try:
+            version = hashlib.sha256(Path(toolkit, "version.json").read_bytes()).hexdigest()
+        except OSError:
+            version = "none"
+        values["toolkit"] = f"{toolkit} {version}"
     if not values:
         return "none"
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:16]
@@ -372,8 +404,9 @@ def mark_flashinfer_inputs(environ: MutableMapping[str, str] | None = None) -> s
     another install of the same version can change without a newer file, or the :data:`NVCC_ENV`
     variables. With ``$TRTLLM_KERNEL_CACHE_DIR``, or with a definition from a parent process, this
     function defines :data:`FLASHINFER_INPUTS_MACRO` in :data:`FLASHINFER_FLAGS_ENV` as a digest of
-    both. It replaces an earlier definition. A process then keeps a build of a workspace, loaded or
-    not, only when the same installed files and NVCC variables made it.
+    these files and of the :func:`nvcc_digest`. It replaces an earlier definition. A process then
+    keeps a build of a workspace, loaded or not, only when the same installed files and NVCC
+    variables made it.
 
     Returns:
         The digest, or None when the function defines nothing.
@@ -633,7 +666,7 @@ def _cuda_version() -> str | None:
     version = os.environ.get("CUDA_VERSION", "").strip()
     if not version:
         try:
-            with open("/usr/local/cuda/version.json", encoding="utf-8") as f:
+            with open(Path(CUDA_TOOLKIT, "version.json"), encoding="utf-8") as f:
                 version = str(json.load(f)["cuda"]["version"])
         except (OSError, ValueError, KeyError, TypeError) as error:
             log(f"cannot read the CUDA version: {error}")
@@ -1136,18 +1169,57 @@ def _cache_units(path: Path, cache: Cache) -> dict[str, dict[str, Path]]:
             units.setdefault(unit_key(cache, relative), {})[relative.as_posix()] = file
     if cache.build_dirs:
         for unit in [unit for unit, files in units.items() if not _ninja_finished(files)]:
-            log(f"{cache.subdir}: leaving out {unit}: ninja did not finish an output of it")
+            log(f"{cache.subdir}: leaving out {unit}: cannot tell that ninja finished it")
             del units[unit]
     return units
+
+
+#: The longest time from the end of a command that the ``.ninja_log`` of Ninja 1.12 or later gives
+#: to the mtime of its output. It covers a tick of the clock of the file system and the rounding of
+#: the log.
+_NINJA_SLACK_NS = 20_000_000
+
+
+def _build_outputs(line: str) -> list[str] | None:
+    """The outputs of a ``build`` line of ``build.ninja``, or None when the check cannot read them.
+
+    The outputs come before the first ``:`` that ``$`` does not escape. A ``$`` before a character
+    other than a space, ``:`` or ``$`` starts a variable, or continues the statement on the next
+    line.
+    """
+    outputs, output = [], ""
+    characters = iter(line[len("build ") :])
+    for character in characters:
+        if character == "$":
+            character = next(characters, "")
+            if character not in (" ", ":", "$"):
+                return None
+            output += character
+        elif character in (" ", "|", ":"):
+            if output:
+                outputs.append(output)
+            output = ""
+            if character == ":":
+                return outputs
+        else:
+            output += character
+    return None
 
 
 def _ninja_finished(files: Mapping[str, Path]) -> bool:
     """Whether ninja finished each output of a unit's ``build.ninja`` that exists.
 
-    Ninja adds an output to the ``.ninja_log`` beside ``build.ninja`` when the command that makes
-    the output ends well, so the log does not list an output of a build that was stopped. A unit
-    without a ``build.ninja`` passes. A unit with an output outside its directory fails, as the
-    check does not cover such an output.
+    When a command ends well, ninja adds a record of each of its outputs to the ``.ninja_log``
+    beside ``build.ninja``. The latest record of an output can be of an earlier build of it, so
+    each output must agree with its record. Ninja 1.11 (log version 5) records the mtime of the
+    output, which must not change. Ninja 1.12 and later (versions 6 and 7) record the start of the
+    command, and the output must have an mtime from that start to the end of the command
+    (:data:`_NINJA_SLACK_NS`). No
+    output can be newer than the log. Ninja 1.12 and later write ``.ninja_lock`` when a command
+    starts, and remove it when they stop, also on an interrupt. A lock thus shows a ninja that was
+    killed, and the unit fails. A unit without a ``build.ninja`` passes. A unit also fails when the
+    check cannot read all of its outputs: an output outside its directory or with a variable, or a
+    ``builddir``, ``include`` or ``subninja`` statement.
 
     Args:
         files: The files of a unit of a cache with :attr:`Cache.build_dirs`, by path in the
@@ -1156,28 +1228,59 @@ def _ninja_finished(files: Mapping[str, Path]) -> bool:
     manifest = next((file for name, file in files.items() if name.endswith("/build.ninja")), None)
     if manifest is None:
         return True
+    if os.path.lexists(manifest.parent / ".ninja_lock"):
+        return False
     directory = os.path.realpath(manifest.parent)
+    log_path = manifest.parent / ".ninja_log"
     try:
         text = manifest.read_text(encoding="utf-8", errors="replace")
-        logged = (manifest.parent / ".ninja_log").read_text(encoding="utf-8", errors="replace")
+        logged = log_path.read_text(encoding="utf-8", errors="replace")
+        logged_ns = os.stat(log_path).st_mtime_ns
     except OSError:
         return False
-    built = set()
-    for line in logged.splitlines():
+    if re.search(r"^(builddir *=|include |subninja )", text, flags=re.MULTILINE):
+        return False
+    lines = logged.splitlines()
+    header = re.fullmatch(r"# ninja log v([0-9]+)", lines[0]) if lines else None
+    if header is None or int(header[1]) < 5:
+        return False
+    version = int(header[1])
+    records = {}
+    for line in lines[1:]:
         fields = line.split("\t")
-        if not line.startswith("#") and len(fields) >= 5:
-            built.add(os.path.realpath(os.path.join(directory, fields[3])))
+        if len(fields) < 5:
+            continue
+        try:
+            record = tuple(int(field) for field in fields[:3])
+        except ValueError:
+            return False
+        # A later record of an output replaces an earlier one, as in ninja.
+        records[os.path.realpath(os.path.join(directory, fields[3]))] = record
     for line in text.splitlines():
         if not line.startswith("build "):
             continue
-        # The outputs come before the first ":" that "$" does not escape.
-        head = re.split(r"(?<!\$):", line[len("build ") :], maxsplit=1)[0]
-        for output in head.split():
+        outputs = _build_outputs(line)
+        if outputs is None:
+            return False
+        for output in outputs:
             path = os.path.realpath(os.path.join(directory, output))
-            if output == "|" or path in built:
+            if os.path.commonpath([path, directory]) != directory:
+                return False
+            try:
+                mtime_ns = os.stat(path).st_mtime_ns
+            except FileNotFoundError:
                 continue
-            # An output outside the unit cannot be checked.
-            if os.path.commonpath([path, directory]) != directory or os.path.lexists(path):
+            except OSError:
+                return False
+            if path not in records or mtime_ns > logged_ns:
+                return False
+            start_ms, end_ms, recorded_ns = records[path]
+            if version == 5:
+                finished = mtime_ns == recorded_ns
+            else:
+                duration_ns = (end_ms - start_ms + 1) * 1_000_000 + _NINJA_SLACK_NS
+                finished = recorded_ns <= mtime_ns <= recorded_ns + duration_ns
+            if not finished:
                 return False
     return True
 
@@ -1188,7 +1291,7 @@ def node_versions() -> dict[str, str] | None:
     The GPU architecture and driver, the CUDA version, the Python ABI, the versions of
     :data:`VERSIONED_DISTRIBUTIONS`, the files of each distribution that a type key names by its
     files as ``<distribution>-files`` (:attr:`Cache.ninja_sources`, :attr:`Cache.pool_key`), and
-    the NVCC variables of this process (:func:`nvcc_digest`) as ``nvcc``.
+    the NVCC variables and the toolkit of NVCC of this process (:func:`nvcc_digest`) as ``nvcc``.
     """
     gpu = _query_gpu("compute_cap", "driver_version")
     architecture = _gpu_architecture(gpu[0]) if gpu else None

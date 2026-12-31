@@ -441,9 +441,9 @@ the caches whose keys cover what a kernel was built from:
 | `FLASHINFER_WORKSPACE_BASE` | `flashinfer`, and `flashinfer/rank-N` in `trtllm-llmapi-launch` ranks and MPI workers |
 | `CUDA_CACHE_PATH` | `cuda` |
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `trtllm_gen/<digest>` |
-| `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>`, and `deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables |
-| `TRTLLM_DG_CACHE_DIR` | `trtllm_deep_gemm/<digest>`, and `trtllm_deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables |
-| `MINFER_FMHA_CACHE_DIR` | `minfer_fmha/<digest>`, and `minfer_fmha/<digest>-nvcc-<NVCC digest>` with NVCC variables |
+| `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>`, and `deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables or another toolkit |
+| `TRTLLM_DG_CACHE_DIR` | `trtllm_deep_gemm/<digest>`, and `trtllm_deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables or another toolkit |
+| `MINFER_FMHA_CACHE_DIR` | `minfer_fmha/<digest>`, and `minfer_fmha/<digest>-nvcc-<NVCC digest>` with NVCC variables or another toolkit |
 | `PYTORCH_KERNEL_CACHE_PATH` | `torch_kernels` |
 
 `TRTLLM_DG_CACHE_DIR` holds the DeepGEMM kernels of the TensorRT-LLM library
@@ -460,7 +460,11 @@ out when a variable is set that changes their builds, but that no key names:
 MiniMax-M3 builds compile with NVCC, which also reads `NVCC_PREPEND_FLAGS`,
 `NVCC_APPEND_FLAGS` and `NVCC_CCBIN`. With one of these NVCC variables set, the
 DeepGEMM and MiniMax-M3 directories also name a digest of them
-(`<NVCC digest>`). TensorRT-LLM also defines
+(`<NVCC digest>`). The `fmha_sm100` builds of MiniMax-M3, and the DeepGEMM of
+the TensorRT-LLM library with `TRTLLM_DG_JIT_USE_NVCC=1`, run the NVCC of
+`CUDA_HOME`, or else the one on `PATH`. An NVCC that is not in `/usr/local/cuda`
+also gives such a digest, of its toolkit. The `prefill_bf16x` builds of
+MiniMax-M3 key their toolchain themselves. TensorRT-LLM also defines
 `TRTLLM_FLASHINFER_INPUTS` in `FLASHINFER_EXTRA_CFLAGS` and
 `FLASHINFER_EXTRA_CUDAFLAGS`, as a digest of the NVCC variables and of the
 installed FlashInfer and TVM FFI files. Ninja then rebuilds a FlashInfer build
@@ -507,8 +511,8 @@ quarantine removed since, and it does not add a unit when it cannot tell whether
 reads, as DeepGEMM does; `store` then compares the unit's contents with those
 that `load` copied. It stores no units of a cache when it cannot list a
 directory of that cache. It adds a build of `MINFER_FMHA_CACHE_DIR` only when
-Ninja finished each output of the build, as processes use such a build without
-Ninja. Of the files that `load` found missing or damaged,
+the `.ninja_log` of the build shows that Ninja finished each output that exists.
+Processes use such a build without Ninja. Of the files that `load` found missing or damaged,
 `store` writes again those that the job built with the same contents, and
 removes the other damaged ones; it removes nothing else. Run `store` once every
 process that uses the directory has exited, since a process that still runs can
