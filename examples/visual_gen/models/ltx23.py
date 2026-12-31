@@ -20,6 +20,8 @@ Usage:
     python ltx23.py --visual_gen_args ../configs/ltx23-t2v-bf16-1gpu.yaml
     # Optional: override the default HuggingFace model with a local checkpoint.
     python ltx23.py --model /path/to/ltx-2.3-22b-dev.safetensors
+    # For two-stage generation, set both auxiliary paths in the YAML pipeline_config.
+    python ltx23.py --visual_gen_args ../configs/ltx23-t2v-two-stage-bf16-1gpu.yaml
 """
 
 import argparse
@@ -64,12 +66,8 @@ def main() -> None:
     args = parser.parse_args()
 
     extra_args = VisualGenArgs.from_yaml(args.visual_gen_args)
-    text_encoder_path = args.text_encoder_path
-    if text_encoder_path is not None:
-        extra_args.pipeline_config = {
-            **extra_args.pipeline_config,
-            "text_encoder_path": text_encoder_path,
-        }
+    if args.text_encoder_path is not None:
+        extra_args.pipeline_config["text_encoder_path"] = args.text_encoder_path
     extra_args.compilation_config.resolutions = [(512, 768)]
     extra_args.compilation_config.num_frames = [49]
     visual_gen = VisualGen(model=args.model, args=extra_args)

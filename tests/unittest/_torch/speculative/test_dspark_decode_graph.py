@@ -450,7 +450,9 @@ def test_multistep_pending_request_stays_active_on_kv_pressure():
         _failed_gen_was_active=True,
         _try_allocate_generation=Mock(return_value=False),
         _suspend_request=Mock(),
-        kv_cache_manager=SimpleNamespace(flush_deferred_closes=lambda: False),
+        kv_cache_manager=SimpleNamespace(
+            defers_generation_resume=lambda req: False, flush_deferred_closes=lambda: False
+        ),
     )
     budget = Mock()
     assert KVCacheV2Scheduler._try_schedule_generation(

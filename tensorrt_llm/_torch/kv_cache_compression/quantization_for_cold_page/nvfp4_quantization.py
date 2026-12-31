@@ -8,23 +8,25 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Sequence, cast
 
 import torch
 
+from tensorrt_llm.math_utils import pad_up
 from tensorrt_llm.quantization.modelopt_config import (
     is_modelopt_quant_config,
     read_modelopt_quant_config,
 )
 
 from ...pyexecutor.resource_manager import DataType
+from ..buffers import KVCCBuffers
 from .quantization_for_cold_page import (
     _DEEPSEEK_V4_COMPRESS,
     _DEEPSEEK_V4_CSA_ROLES,
     _DEEPSEEK_V4_HCA_ROLES,
     _DEEPSEEK_V4_NOPE_DIM,
     _DEEPSEEK_V4_ROW_STRIDE,
-    _RUNTIME_TYPES,
+    _ELEMENT_BYTES,
     ColdPageQuantizationCompression,
     _ColdPageBufferLayout,
     _ColdPageCodecState,
@@ -34,8 +36,9 @@ from .quantization_for_cold_page import (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tensorrt_llm.bindings.internal.kv_cache_compression import ResolvedHotLifecycle
     from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, KVCacheManagerConfig
 
 _ScalePair = tuple[float, float]
 _LayerScales = dict[str, _ScalePair]
@@ -285,7 +288,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
 
     def build_codec_state(
         self,
-        cache_config: object,
+        cache_config: "KVCacheManagerConfig",
         *,
         runtime_dtype: DataType,
         pp_layers: Sequence[int],
@@ -293,18 +296,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         head_dim_per_layer: Sequence[int],
         is_draft: bool = False,
     ) -> _ColdPageCodecState:
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
-
-        runtime_type = _RUNTIME_TYPES.get(runtime_dtype)
-        attention_layers = [
-            layer for layer in cache_config.layers if isinstance(layer, AttentionLayerConfig)
-        ]
-        if attention_layers and runtime_type is None:
-            raise RuntimeError(
-                "NVFP4 cold-page compression supports FP16, BF16, or FP8 "
-                f"Attention KV, not {runtime_dtype}"
-            )
-
+        attention_layers, runtime_type = self._attention_layers(cache_config, runtime_dtype)
         skip_rope = self._skip_rope(is_draft)
 
         deepseek_v4_layouts = {}
@@ -313,7 +305,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 cache_config,
                 attention_layers=attention_layers,
                 pp_layers=pp_layers,
-                runtime_type=runtime_type if runtime_type is not None else 0,
+                runtime_type=runtime_type,
                 is_draft=is_draft,
                 skip_rope=skip_rope,
             )
@@ -385,149 +377,126 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         return _ColdPageCodecState(
             layer_layouts=layouts_by_layer,
             layer_ids=tuple(sorted(layouts_by_layer)),
-            runtime_type=runtime_type if runtime_type is not None else 0,
+            runtime_type=runtime_type,
         )
 
     def build_lifecycle_metadata(
-        self, codec_state: _ColdPageCodecState, lifecycle: object
-    ) -> _Nvfp4ColdPageMetadata:
-        wide_rows: list[list[int]] = []
-        integer_rows: list[list[int]] = []
-        scale_rows: list[list[float]] = []
-        cold_page_bytes = 0
-        max_half_groups_per_tile = 0
+        self,
+        buffers: KVCCBuffers,
+        codec_state: _ColdPageCodecState,
+        lifecycles: Sequence["ResolvedHotLifecycle"],
+    ) -> tuple[_Nvfp4ColdPageMetadata, ...]:
+        # Each native launch takes three fixed-size tables with zero padding.
+        shape = (len(lifecycles), _MAX_BUFFERS_PER_LAUNCH)
+        buffers.reserve("wide", (*shape, _WIDE_FIELDS), torch.int64, host=True)
+        buffers.reserve("integers", (*shape, _INTEGER_FIELDS), host=True)
+        buffers.reserve("scales", (*shape, _SCALE_FIELDS), torch.float32, host=True)
+        buffers.allocate()
+        element_bytes = _ELEMENT_BYTES[codec_state.runtime_type]
+        metadata = []
+        for lifecycle, wide, integers, scales in zip(
+            lifecycles, buffers["wide"], buffers["integers"], buffers["scales"], strict=True
+        ):
+            layers = lifecycle.layers
+            num_buffers = sum(map(len, layers.values()))
+            if not 0 < num_buffers <= _MAX_BUFFERS_PER_LAUNCH:
+                raise ValueError(
+                    f"NVFP4 cold-page lifecycle has {num_buffers} buffers; "
+                    f"the maximum is {_MAX_BUFFERS_PER_LAUNCH}"
+                )
+            wide_rows, integer_rows, scale_rows = wide.numpy(), integers.numpy(), scales.numpy()
+            row = 0
+            cold_page_bytes = 0
+            max_half_groups_per_tile = 0
 
-        for layer_id, hot_buffers in lifecycle.layers.items():
-            layout = codec_state.layer_layouts[int(layer_id)]
-            buffers: tuple[_Nvfp4BufferLayout, ...] = layout.buffers
-            expected_roles = {buffer.role for buffer in buffers}
-            if set(hot_buffers) != expected_roles:
-                raise ValueError(f"Cold-page layer {layer_id} roles do not match its KVCM layout")
-            element_bytes = 1 if codec_state.runtime_type == 2 else 2
-            rows = layout.num_kv_heads * layout.tokens_per_page
-            stride = layout.raw_row_stride_elements
-            expected_raw_bytes = rows * stride * element_bytes
+            for layer_id, hot_buffers in layers.items():
+                layout = codec_state.layer_layouts[int(layer_id)]
+                layer_buffers: tuple[_Nvfp4BufferLayout, ...] = layout.buffers
+                rows = layout.num_kv_heads * layout.tokens_per_page
+                row_stride_elements = layout.raw_row_stride_elements
 
-            # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
-            # per compressed buffer][buffers copied whole][16-byte padding].
-            compressed = [buffer for buffer in buffers if buffer.scales is not None]
-            packed_bytes = {
-                buffer.role: rows
-                * (buffer.quantized_range_elements + buffer.rope_residual_elements)
-                // _ELEMENTS_PER_BYTE
-                for buffer in compressed
-            }
-            scale_and_lossless_bytes = {
-                buffer.role: rows
-                * (buffer.quantized_range_elements + buffer.rope_residual_elements)
-                // _ELEMENTS_PER_SCALE
-                + rows * (stride - buffer.quantized_range_elements) * element_bytes
-                for buffer in compressed
-            }
-            layer_start = cold_page_bytes
-            data_cursor = layer_start
-            scale_cursor = layer_start + sum(packed_bytes.values())
-            cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
+                # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
+                # per compressed buffer][buffers copied whole][16-byte padding].
+                compressed = [buffer for buffer in layer_buffers if buffer.scales is not None]
+                packed_bytes = {
+                    buffer.role: rows
+                    * (buffer.quantized_range_elements + buffer.rope_residual_elements)
+                    // _ELEMENTS_PER_BYTE
+                    for buffer in compressed
+                }
+                scale_and_lossless_bytes = {
+                    buffer.role: rows
+                    * (buffer.quantized_range_elements + buffer.rope_residual_elements)
+                    // _ELEMENTS_PER_SCALE
+                    + rows * (row_stride_elements - buffer.quantized_range_elements) * element_bytes
+                    for buffer in compressed
+                }
+                data_cursor = cold_page_bytes
+                scale_cursor = data_cursor + sum(packed_bytes.values())
+                cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
 
-            for buffer in buffers:
-                is_compressed = buffer.scales is not None
-                hot = hot_buffers[buffer.role]
-                raw_base = int(hot.raw_base)
-                raw_slot_bytes = int(hot.raw_slot_bytes)
-                raw_bytes = int(hot.raw_bytes)
-                if raw_base <= 0 or raw_bytes <= 0 or raw_bytes > raw_slot_bytes:
-                    raise ValueError("Cold-page hot buffer has invalid address or size")
-
-                if is_compressed:
-                    data_offset, scale_offset = data_cursor, scale_cursor
-                    data_cursor += packed_bytes[buffer.role]
-                    scale_cursor += scale_and_lossless_bytes[buffer.role]
-                    if raw_bytes != expected_raw_bytes:
-                        raise ValueError("Hot buffer size does not match NVFP4 geometry")
-                    if raw_base % 16 or raw_slot_bytes % 16:
-                        raise ValueError(
-                            "NVFP4 hot address and Slot stride must be 16-byte aligned"
+                for raw_buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
+                    layout, hot_buffers, element_bytes
+                ):
+                    buffer = cast(_Nvfp4BufferLayout, raw_buffer)
+                    is_compressed = buffer.scales is not None
+                    if is_compressed:
+                        data_offset, scale_offset = data_cursor, scale_cursor
+                        data_cursor += packed_bytes[buffer.role]
+                        scale_cursor += scale_and_lossless_bytes[buffer.role]
+                        half_groups = (
+                            rows * buffer.quantized_range_elements // _ELEMENTS_PER_HALF_GROUP
                         )
-                    half_groups = rows * buffer.quantized_range_elements // _ELEMENTS_PER_HALF_GROUP
-                    max_half_groups_per_tile = max(
-                        max_half_groups_per_tile,
-                        min(half_groups, _MAX_HALF_GROUPS_PER_TILE),
-                    )
-                else:
-                    data_offset = cursor
-                    scale_offset = 0
-                    cursor += raw_bytes
+                        max_half_groups_per_tile = max(
+                            max_half_groups_per_tile,
+                            min(half_groups, _MAX_HALF_GROUPS_PER_TILE),
+                        )
+                    else:
+                        data_offset = cursor
+                        scale_offset = 0
+                        cursor += raw_bytes
 
-                transform = _NVFP4_TRANSFORM if is_compressed else _LOSSLESS_TRANSFORM
-                if buffer.rope_residual_elements:
-                    transform = _NVFP4_RESIDUAL_TRANSFORM
+                    transform = _NVFP4_TRANSFORM if is_compressed else _LOSSLESS_TRANSFORM
+                    if buffer.rope_residual_elements:
+                        transform = _NVFP4_RESIDUAL_TRANSFORM
 
-                wide_rows.append(
-                    [
+                    wide_rows[row] = (
                         raw_base,
                         raw_slot_bytes,
                         raw_bytes,
                         data_offset,
                         scale_offset,
                         0,
-                    ]
-                )
-                integer_rows.append(
-                    [
+                    )
+                    integer_rows[row] = (
                         0,
                         transform,
                         layout.num_kv_heads if is_compressed else 0,
                         layout.tokens_per_page if is_compressed else 0,
                         buffer.quantized_range_elements if is_compressed else 0,
-                        stride if is_compressed else 0,
+                        row_stride_elements if is_compressed else 0,
                         buffer.quantized_range_start if is_compressed else 0,
-                    ]
-                )
-                buffer_scales = (
-                    buffer.scales if buffer.scales is not None else _Nvfp4Scales(1.0, 1.0)
-                )
-                scale_rows.append(
-                    [
-                        buffer_scales.nvfp4_orig_quant,
-                        buffer_scales.nvfp4_quant_orig,
-                        buffer_scales.fp8_orig_quant,
-                        buffer_scales.fp8_quant_orig,
-                    ]
-                )
-            layer_end = (
-                (cursor + _COLD_PAGE_ALIGNMENT - 1) // _COLD_PAGE_ALIGNMENT * _COLD_PAGE_ALIGNMENT
-            )
-            wide_rows[-1][5] = cursor
-            integer_rows[-1][0] = layer_end - cursor
-            cold_page_bytes = layer_end
+                    )
+                    scale = buffer.scales or _Nvfp4Scales(1.0, 1.0)
+                    scale_rows[row] = (
+                        scale.nvfp4_orig_quant,
+                        scale.nvfp4_quant_orig,
+                        scale.fp8_orig_quant,
+                        scale.fp8_quant_orig,
+                    )
+                    row += 1
+                cold_page_bytes = pad_up(cursor, _COLD_PAGE_ALIGNMENT)
+                wide_rows[row - 1, 5] = cursor
+                integer_rows[row - 1, 0] = cold_page_bytes - cursor
 
-        num_buffers = len(wide_rows)
-        if not 0 < num_buffers <= _MAX_BUFFERS_PER_LAUNCH:
-            raise ValueError(
-                f"NVFP4 cold-page lifecycle has {num_buffers} buffers; "
-                f"the maximum is {_MAX_BUFFERS_PER_LAUNCH}"
+            for table in (wide_rows, integer_rows, scale_rows):
+                table[num_buffers:] = 0
+            metadata.append(
+                _Nvfp4ColdPageMetadata(
+                    wide, integers, scales, num_buffers, max_half_groups_per_tile, cold_page_bytes
+                )
             )
-        padding = _MAX_BUFFERS_PER_LAUNCH - num_buffers
-        return _Nvfp4ColdPageMetadata(
-            wide=torch.tensor(
-                wide_rows + [[0] * _WIDE_FIELDS for _ in range(padding)],
-                dtype=torch.int64,
-                device="cpu",
-            ),
-            integers=torch.tensor(
-                integer_rows + [[0] * _INTEGER_FIELDS for _ in range(padding)],
-                dtype=torch.int32,
-                device="cpu",
-            ),
-            scales=torch.tensor(
-                scale_rows + [[0.0] * _SCALE_FIELDS for _ in range(padding)],
-                dtype=torch.float32,
-                device="cpu",
-            ),
-            num_buffers=num_buffers,
-            max_half_groups_per_tile=max_half_groups_per_tile,
-            cold_page_bytes=cold_page_bytes,
-        )
+        return tuple(metadata)
 
     def encode_cold_pages(
         self,
