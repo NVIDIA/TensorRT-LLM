@@ -3546,23 +3546,6 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
         module.tmp_cutlass_w3_w1_weights = {}
         module.tmp_cutlass_w3_w1_weight_scales = {}
 
-    @staticmethod
-    def _mark_layout_pending(module: torch.nn.Module, attr: str,
-                             dst: torch.Tensor) -> None:
-        """Record that ``dst`` holds raw checkpoint data.
-
-        Finalize converts only the recorded tensors to the kernel layout. The
-        conversion is not idempotent, and a partial refit leaves the other
-        experts in the kernel layout. Threaded streaming loads call this method
-        concurrently, so it uses the atomic ``dict.setdefault``.
-
-        Args:
-            module: The MoE module that owns ``dst``.
-            attr: The module attribute that holds the records.
-            dst: The destination tensor of one expert.
-        """
-        module.__dict__.setdefault(attr, {})[dst.data_ptr()] = dst
-
     def get_weights_shapes(self, module: torch.nn.Module, weight_vec_size: int,
                            block_scales_vec_size: int):
         """Override the base method to get aligned weights shapes for Cutlass nvfp4 alignment."""
@@ -3698,11 +3681,10 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
         cast_w2_weight_scale = w2_weight_scale.view(dst_w2_weight_scale.dtype)
         cast_w2_weight_scale = self._maybe_padding_shape(
             cast_w2_weight_scale, dst_w2_weight_scale)
-        # Keep weights in device buffer. process_weights_after_loading()
-        # interleaves only the tensors recorded here.
         dst_w2_weight_scale.copy_(cast_w2_weight_scale)
-        self._mark_layout_pending(module, '_nvfp4_w2_scale_pending',
-                                  dst_w2_weight_scale)
+        # Each call writes one complete raw scale, so convert it here. Finalize
+        # then does not touch the experts that a partial refit does not send.
+        self._interleave_w2_weight_scale(dst_w2_weight_scale)
 
     def _interleave_w2_weight_scale(self, dst_w2_weight_scale: torch.Tensor):
         """Apply block_scale_interleave to w2 weight scale buffer."""
@@ -3859,12 +3841,6 @@ class NVFP4CutlassFusedMoEMethod(NVFP4FusedMoEMethod):
             for entry in module.tmp_cutlass_w3_w1_weight_scales.values():
                 self._resolve_staged_w3_w1_weight_scale(entry)
             delattr(module, 'tmp_cutlass_w3_w1_weight_scales')
-
-        # Finalize w2 weight scales: interleave the recorded tensors. They can
-        # belong to resident experts or shared experts (online EPLB).
-        for scale in module.__dict__.pop('_nvfp4_w2_scale_pending',
-                                         {}).values():
-            self._interleave_w2_weight_scale(scale)
 
         super().process_weights_after_loading(module)
 
@@ -4082,9 +4058,32 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                                          expert_idx=expert_idx)
         # CuteDsl interleave deferred to process_weights_after_loading().
         # The _prepare_shared_* hooks interleave the shared (EPLB) experts.
-        if self._is_slot_of(dst_w3_w1_weight, module.w3_w1_weight):
+        # The parent writes the slot only if w1 is staged.
+        if (w1_weight is not None
+                and self._is_slot_of(dst_w3_w1_weight, module.w3_w1_weight)):
             self._mark_layout_pending(module, '_cutedsl_w3_w1_pending',
                                       dst_w3_w1_weight)
+
+    def prepare_streaming_expert_load(self, module: torch.nn.Module) -> None:
+        super().prepare_streaming_expert_load(module)
+        module._cutedsl_w3_w1_pending = {}
+        module._cutedsl_w3_w1_scale_pending = {}
+
+    @staticmethod
+    def _mark_layout_pending(module: torch.nn.Module, attr: str,
+                             dst: torch.Tensor) -> None:
+        """Record that ``dst`` gets raw checkpoint data before the next finalize.
+
+        Finalize converts only the recorded tensors to the kernel layout. The
+        conversion is not idempotent, and a partial refit leaves the other
+        experts in the kernel layout.
+
+        Args:
+            module: The MoE module that owns ``dst``.
+            attr: The module attribute that holds the records.
+            dst: The destination tensor of one expert.
+        """
+        module.__dict__.setdefault(attr, {})[dst.data_ptr()] = dst
 
     @staticmethod
     def _is_slot_of(dst: torch.Tensor, param: torch.Tensor) -> bool:
@@ -4131,9 +4130,9 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         module.intermediate_size_per_partition * 2 // locality_domain_factor
 
         # CuteDsl interleave deferred to process_weights_after_loading().
-        if ((w1_weight_scale is not None or w3_weight_scale is not None)
-                and self._is_slot_of(dst_w3_w1_weight_scale,
-                                     module.w3_w1_weight_scale)):
+        # The parent writes the slot only if w1 is staged.
+        if (w1_weight_scale is not None and self._is_slot_of(
+                dst_w3_w1_weight_scale, module.w3_w1_weight_scale)):
             self._mark_layout_pending(module, '_cutedsl_w3_w1_scale_pending',
                                       dst_w3_w1_weight_scale)
 
