@@ -4096,6 +4096,7 @@ class TestConversationAwareHybridPrefixRouting:
         has_cp_helix=False,
         enable_block_reuse=True,
         cached_token_weight=0.0,
+        fair_share_multiplier=2.0,
     ):
         dist = _mock_dist(tp_rank=0, tp_size=tp_size, has_cp_helix=has_cp_helix)
         matches_by_rank = matches_by_rank or {}
@@ -4118,6 +4119,7 @@ class TestConversationAwareHybridPrefixRouting:
         router = ConversationAwareADPRouter(
             dist=dist,
             has_seq_slot_headroom=True,
+            fair_share_multiplier=fair_share_multiplier,
             new_conv_placement=new_conv_placement,
             cached_token_weight=cached_token_weight,
             kv_cache_manager=kv_mgr,
@@ -4154,6 +4156,7 @@ class TestConversationAwareHybridPrefixRouting:
                 self.cache_salt = cache_salt
                 self.py_orig_prompt_len = len(tok_list)
                 self.py_uncached_prefill_tokens = None
+                self.py_prompt_trimmed_prefix = 0
 
             @property
             def num_input_tokens(self):
@@ -4161,9 +4164,9 @@ class TestConversationAwareHybridPrefixRouting:
 
         req = _Req()
         if with_list:
-            req.input_token_ids = tok_list
+            setattr(req, "input_token_ids", tok_list)
         if with_array:
-            req.get_input_token_ids_array = Mock(return_value=arr)
+            setattr(req, "get_input_token_ids_array", Mock(return_value=arr))
         return RequestQueueItem(id=req_id, request=req)
 
     def test_unbound_request_hits_prefix_match_and_subtracts_token_load(self):
@@ -4426,8 +4429,9 @@ class TestConversationAwareHybridPrefixRouting:
         assert match_len == 192
         req_both.request.get_input_token_ids_array.assert_not_called()
         passed_tokens = v1_mgr.impl.analyze_prefix_reuse.call_args.args[0]
-        assert passed_tokens == [10, 20, 30]
+        assert [t.token_id for t in passed_tokens] == [10, 20, 30]
         dummy_req = v1_mgr.impl.analyze_prefix_reuse.call_args.args[1]
+        assert dummy_req.get_tokens(0) == [10, 20, 30]
         assert dummy_req.cache_salt == "salt-v1"
 
         # Case 2: Request with ONLY get_input_token_ids_array() returning np.ndarray.
@@ -4437,7 +4441,8 @@ class TestConversationAwareHybridPrefixRouting:
         # but converting to list[int] makes bool([0]) True so v1 probes it properly.
         match_len = KVCacheAwareADPRouter._probe_request_prefix_match(v1_mgr, req_arr_only.request)
         assert match_len == 192
-        assert v1_mgr.impl.analyze_prefix_reuse.call_args.args[0] == [0]
+        passed_arr_tokens = v1_mgr.impl.analyze_prefix_reuse.call_args.args[0]
+        assert [t.token_id for t in passed_arr_tokens] == [0]
 
     def test_v2_kv_cache_manager_uses_zero_copy_ndarray_fast_path(self):
         """v2 KVCacheManagerV2.probe_prefix_match_length receives a zero-copy np.ndarray slice
@@ -4446,7 +4451,7 @@ class TestConversationAwareHybridPrefixRouting:
 
         v2_mgr = KVCacheManagerV2.__new__(KVCacheManagerV2)
         v2_mgr.enable_block_reuse = True
-        v2_mgr._derive_reuse_salt = Mock(return_value=77)
+        v2_mgr._derive_reuse_salt = Mock(return_value="tenant-salt")
         captured = {}
 
         def fake_probe_reuse(scope, tokens):
@@ -4477,7 +4482,7 @@ class TestConversationAwareHybridPrefixRouting:
         assert len(captured["tokens"]) == 199
         assert np.shares_memory(captured["tokens"], backing)
         assert captured["scope"].lora_id == 5
-        assert captured["scope"].salt == 77
+        assert captured["scope"].salt == "tenant-salt"
 
         # Fallback when request has no get_input_token_ids_array (or mock returns non-ndarray).
         captured.clear()
@@ -4623,3 +4628,95 @@ class TestConversationAwareHybridPrefixRouting:
             attention_dp_config=cfg_kv_only,
         )
         assert type(router_kv_only) is KVCacheAwareADPRouter
+
+    def test_prefix_match_respects_fair_share_target(self):
+        """Unbound prefix-matched placement stops at expected_num_active_requests, while
+        sticky returns of bound conversations still use max_num_active_requests."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={
+                0: {rid: 900 for rid in range(1, 9)},
+                1: {rid: 0 for rid in range(1, 9)},
+            },
+            new_conv_placement="round_robin",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+            fair_share_multiplier=1.0,
+        )
+        batch = [
+            self._make_prompt_item(rid, f"conv-{rid}", list(range(1000))) for rid in range(1, 9)
+        ]
+        states = [
+            RankState(rank=0, num_active_requests=0, num_active_tokens=0),
+            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+        ]
+        router.gather_prefix_matches(batch)
+        routed, expected = router.route_requests(states, batch, max_num_active_requests=8)
+        assert expected == 4
+        assert len(routed[0]) == 4
+        assert len(routed[1]) == 4
+
+        # Bound conversations on rank 0 still return stickily up to max_num_active_requests=8,
+        # even when rank 0 already meets/exceeds the soft fair-share target.
+        sticky_batch = [
+            self._make_prompt_item(
+                100 + idx, item.request.py_conversation_params.conversation_id, list(range(1000))
+            )
+            for idx, item in enumerate(routed[0])
+        ]
+        sticky_states = [
+            RankState(rank=0, num_active_requests=4, num_active_tokens=4000),
+            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+        ]
+        router.gather_prefix_matches(sticky_batch)
+        sticky_routed, _ = router.route_requests(
+            sticky_states, sticky_batch, max_num_active_requests=8
+        )
+        assert len(sticky_routed[0]) == 4
+        assert len(sticky_routed[1]) == 0
+
+    def test_prefix_match_skips_full_and_avoided_ranks_and_falls_back(self):
+        """Prefix matching filters out ranks at capacity and ranks in _route_avoid,
+        falling back to new_conv_placement when no eligible rank meets the threshold."""
+        # Case 1: rank 0 full (longest match), rank 1 avoided (next match), rank 2 eligible.
+        router, _, _ = self._make_hybrid_router(
+            tp_size=3,
+            matches_by_rank={0: {1: 950}, 1: {1: 800}, 2: {1: 400}},
+            new_conv_placement="round_robin",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+            fair_share_multiplier=2.0,
+        )
+        req1 = self._make_prompt_item(1, "elig-conv", list(range(1000)))
+        states = [
+            RankState(rank=0, num_active_requests=4, num_active_tokens=4000),
+            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+            RankState(rank=2, num_active_requests=0, num_active_tokens=0),
+        ]
+        router._route_avoid = {1: frozenset({1})}
+        router.gather_prefix_matches([req1])
+        routed, _ = router.route_requests(states, [req1], max_num_active_requests=4)
+        assert [r.id for r in routed[2]] == [1]
+        assert routed[0] == [] and routed[1] == []
+
+        # Case 2: no eligible rank has a qualifying match -> falls back to least_tokens.
+        router_fb, _, _ = self._make_hybrid_router(
+            tp_size=4,
+            matches_by_rank={0: {2: 950}, 1: {2: 800}, 2: {2: 50}, 3: {2: 0}},
+            new_conv_placement="least_tokens",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+            fair_share_multiplier=2.0,
+        )
+        req2 = self._make_prompt_item(2, "fallback-conv", list(range(1000)))
+        states_fb = [
+            RankState(rank=0, num_active_requests=4, num_active_tokens=0),
+            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+            RankState(rank=2, num_active_requests=0, num_active_tokens=500),
+            RankState(rank=3, num_active_requests=0, num_active_tokens=100),
+        ]
+        router_fb._route_avoid = {2: frozenset({1})}
+        router_fb.gather_prefix_matches([req2])
+        routed_fb, _ = router_fb.route_requests(states_fb, [req2], max_num_active_requests=4)
+        assert [r.id for r in routed_fb[3]] == [2]
+        assert routed_fb[0] == [] and routed_fb[1] == [] and routed_fb[2] == []

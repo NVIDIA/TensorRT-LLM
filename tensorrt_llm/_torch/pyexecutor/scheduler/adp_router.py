@@ -1750,7 +1750,7 @@ class ConversationAwareADPRouter(ADPRouter):
         req_item: RequestQueueItem,
         num_active: List[int],
         token_load: List[int],
-        max_num_active_requests: int,
+        expected_num_active_requests: int,
         avoid: frozenset | tuple,
     ) -> Optional[Tuple[int, int]]:
         if not self._all_ranks_prefix_matches or not token_load:
@@ -1760,7 +1760,9 @@ class ConversationAwareADPRouter(ADPRouter):
             return None
         tp_size = len(num_active)
         cands = [
-            r for r in range(tp_size) if num_active[r] < max_num_active_requests and r not in avoid
+            r
+            for r in range(tp_size)
+            if num_active[r] < expected_num_active_requests and r not in avoid
         ]
         if not cands:
             return None
@@ -2191,7 +2193,7 @@ class ConversationAwareADPRouter(ADPRouter):
                     req_item,
                     all_ranks_num_active_requests,
                     token_load,
-                    max_num_active_requests,
+                    expected_num_active_requests,
                     avoid,
                 )
                 if matched is not None:
