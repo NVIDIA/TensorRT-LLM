@@ -3849,8 +3849,20 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                            disk_host_reserve_fraction=0.1)
     assert config.disk_direct_io is True
     assert config.disk_host_reserve_fraction == 0.1
-    # Direct I/O with disk_io_threads=0 only warns.
-    KvCacheConfig(**disk, disk_direct_io=True)
+    # Host reserve applies independently of write-through when explicitly configured.
+    config = KvCacheConfig(**disk,
+                           disk_io_threads=4,
+                           disk_write_through=True,
+                           disk_host_reserve_fraction=0.1)
+    assert config.disk_write_through is True
+    assert config.disk_host_reserve_fraction == 0.1
+    # Direct I/O with disk_io_threads=0 warns and still constructs cleanly.
+    with patch.object(llm_args_mod.logger, "warning") as mock_warning:
+        config = KvCacheConfig(**disk, disk_direct_io=True)
+    assert config.disk_direct_io is True
+    assert any("disk_direct_io" in str(call.args[0])
+               and "no process-wide I/O pool" in str(call.args[0])
+               for call in mock_warning.call_args_list)
     with pytest.raises(ValidationError,
                        match="disk_direct_io requires disk_cache_size"):
         KvCacheConfig(disk_direct_io=True)

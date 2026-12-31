@@ -6766,7 +6766,7 @@
         },
         "disk_host_reserve_fraction": {
           "default": 0.0,
-          "description": "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages to disk in the background. Requires `disk_io_threads` > 0. Lock-step ranks (TP without attention DP, PP, or CP) disable this option automatically. Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache.",
+          "description": "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages to disk in the background. Requires `disk_io_threads` > 0 and a host tier. Applies independently of `disk_write_through`. Lock-step ranks (TP without attention DP, PP, or CP) or configs without a host tier disable this option with a warning. Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache.",
           "exclusiveMaximum": 1.0,
           "minimum": 0.0,
           "status": "prototype",

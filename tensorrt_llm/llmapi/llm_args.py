@@ -7766,8 +7766,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         status="prototype",
         description=
         "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages "
-        "to disk in the background. Requires `disk_io_threads` > 0. "
-        "Lock-step ranks (TP without attention DP, PP, or CP) disable this option automatically. "
+        "to disk in the background. Requires `disk_io_threads` > 0 and a host tier. "
+        "Applies independently of `disk_write_through`. "
+        "Lock-step ranks (TP without attention DP, PP, or CP) or configs without a host tier disable this option with a warning. "
         "Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
@@ -8324,8 +8325,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             if self.disk_direct_io and self.disk_io_threads == 0:
                 logger.warning(
                     "kv_cache_config.disk_direct_io is enabled with disk_io_threads=0: "
-                    "every disk transfer will run synchronously inside a CUDA host callback."
-                )
+                    "when no process-wide I/O pool is active, each disk transfer runs "
+                    "synchronously inside a CUDA host callback.")
             if not self.enable_block_reuse and (
                     self.disk_keep_copy_after_restore
                     or self.disk_write_through):

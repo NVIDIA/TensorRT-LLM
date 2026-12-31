@@ -2201,6 +2201,120 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
     ]
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mapping,expected_lock_step",
+    [
+        pytest.param(
+            Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+            False,
+            id="single-rank",
+        ),
+        pytest.param(
+            Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=False),
+            True,
+            id="tp-shared",
+        ),
+        pytest.param(
+            Mapping(world_size=2, rank=0, tp_size=2, enable_attention_dp=True),
+            False,
+            id="tp-adp",
+        ),
+        pytest.param(
+            Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+            True,
+            id="pp",
+        ),
+        pytest.param(
+            Mapping(world_size=2, rank=0, cp_size=2),
+            True,
+            id="cp-ulysses",
+        ),
+        pytest.param(
+            Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
+            True,
+            id="cp-helix",
+        ),
+    ],
+)
+def test_disk_tier_config_arguments_and_lockstep_overrides(
+    tmp_path, mapping: Mapping, expected_lock_step: bool
+) -> None:
+    distributed = Mock()
+    distributed.local_world_size = 1
+    distributed.allreduce.side_effect = lambda value, op: value
+    kv_cache_config = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=16 << 20,
+        disk_cache_size=16 << 20,
+        disk_cache_path=str(tmp_path),
+        disk_io_threads=4,
+        disk_write_through=True,
+        disk_direct_io=True,
+        disk_host_reserve_fraction=0.25,
+    )
+    with (
+        patch.object(kv_cache_v2_module, "mpi_rank", return_value=mapping.rank),
+        patch.object(
+            Distributed,
+            "get",
+            mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+                staticmethod(lambda mapping: distributed)
+            ),
+        ),
+        patch.object(kv_cache_v2_module.logger, "warning") as warning,
+    ):
+        _, impl_constructor = _make_manager_for_cache_tier_test(
+            kv_cache_config,
+            [Mock()],
+            mapping=mapping,
+        )
+
+    cache_tiers = impl_constructor.call_args.args[0].cache_tiers
+    assert [type(tier) for tier in cache_tiers] == [
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+        DiskCacheTierConfig,
+    ]
+    disk_tier = cache_tiers[2]
+    assert disk_tier.direct_io is True
+    assert disk_tier.lock_step_disk_io is expected_lock_step
+    assert disk_tier.write_through is (not expected_lock_step)
+    assert disk_tier.host_reserve_fraction == (0.0 if expected_lock_step else 0.25)
+    assert any("lock-step ranks" in str(call.args[0]) for call in warning.call_args_list) is (
+        expected_lock_step
+    )
+
+
+@pytest.mark.cpu_only
+def test_disk_host_reserve_without_host_tier_warns_and_disables(tmp_path) -> None:
+    kv_cache_config = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=0,
+        disk_cache_size=16 << 20,
+        disk_cache_path=str(tmp_path),
+        disk_io_threads=4,
+        disk_direct_io=True,
+        disk_host_reserve_fraction=0.25,
+    )
+    with patch.object(kv_cache_v2_module.logger, "warning") as warning:
+        _, impl_constructor = _make_manager_for_cache_tier_test(
+            kv_cache_config,
+            [Mock()],
+        )
+
+    cache_tiers = impl_constructor.call_args.args[0].cache_tiers
+    assert [type(tier) for tier in cache_tiers] == [
+        GpuCacheTierConfig,
+        DiskCacheTierConfig,
+    ]
+    disk_tier = cache_tiers[1]
+    assert disk_tier.direct_io is True
+    assert disk_tier.host_reserve_fraction == 0.0
+    assert disk_tier.lock_step_disk_io is False
+    assert any("no host tier" in str(call.args[0]) for call in warning.call_args_list)
+
+
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:
     with pytest.raises(_CacheTierInitError, match="disk tier init failed"):
         _make_manager_for_cache_tier_test(

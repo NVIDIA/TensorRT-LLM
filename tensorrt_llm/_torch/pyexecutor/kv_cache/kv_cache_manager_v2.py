@@ -1385,7 +1385,6 @@ def _disk_host_reserve_fraction(
         and not lock_step_disk_io
         and host_quota > 0
         and kv_cache_config.disk_io_threads > 0
-        and not kv_cache_config.disk_write_through
     ):
         return configured
     return 0.0
@@ -4305,13 +4304,13 @@ class KVCacheManagerV2(BaseResourceManager):
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
             write_through = bool(kv_cache_config.disk_write_through)
             direct_io = bool(getattr(kv_cache_config, "disk_direct_io", False))
+            configured_host_reserve = float(
+                getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0)
+            )
             host_reserve_fraction = _disk_host_reserve_fraction(
                 kv_cache_config, int(host_quota), lock_step_disk_io=self._lock_step_disk_io
             )
-            if self._lock_step_disk_io and (
-                write_through
-                or float(getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0)) > 0.0
-            ):
+            if self._lock_step_disk_io and (write_through or configured_host_reserve > 0.0):
                 logger.warning(
                     "KV cache manager v2 disk tier: disabling write_through and host_reserve_fraction "
                     "on lock-step ranks (TP without attention DP, PP, or CP) so eviction timing stays "
@@ -4319,6 +4318,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
                 write_through = False
                 host_reserve_fraction = 0.0
+            elif configured_host_reserve > 0.0 and int(host_quota) <= 0:
+                logger.warning(
+                    "KV cache manager v2 disk tier: disabling host_reserve_fraction because no "
+                    "host tier is configured."
+                )
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),
