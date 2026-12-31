@@ -334,7 +334,7 @@ __device__ __forceinline__ void barWait(uint32_t bar, uint32_t parity)
         "{\n"
         ".reg .pred done;\n"
         "BAR_WAIT:\n"
-        "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+        "mbarrier.test_wait.parity.acquire.cluster.shared::cta.b64 done, [%0], %1;\n"
         "@!done bra BAR_WAIT;\n"
         "}\n" ::"r"(bar),
         "r"(parity)
