@@ -142,16 +142,20 @@ in MTP-Eagle. Dynamic-tree drafting (`use_dynamic_tree=True`) requires an explic
 `max_draft_len` and a positive `dynamic_tree_max_topK`; it has no omitted-length
 default.
 
-Qwen3Next-based MTP-Eagle can skip unused MLP rows on the first linear draft step for batches with context requests.
-This optimization requires one MTP layer, eager execution, BF16 hidden states and TP, CP and PP sizes of one.
-For example, `max_draft_len=3` can use the same layer for three draft steps.
+By default, MTP-Eagle skips unused MLP rows on the first linear draft step for eligible batches with context requests.
+This applies to Qwen3-Next and the dense and MoE variants of Qwen3.5, including their multimodal models.
+For example, `max_draft_len=3` lets MTP-Eagle reuse one layer for three draft steps.
 Attention still writes the KV cache for every input row.
 The MLP processes the last prompt row of each context request and the last accepted row of each generation request.
 The layer returns one row per request to the LM head and the next draft step.
 
-Guided decoding, multiple MTP layers, attention data parallelism and external shared target KV disable this optimization.
-CUDA Graph capture, hidden-state capture and the suffix automaton also disable it.
-Set `TLLM_LOG_LEVEL=INFO` and look for `MTP context pass 0 keeps` to verify the selected path.
+Use BF16 hidden states and set context and pipeline parallelism to one.
+With tensor parallelism, all ranks select the same rows.
+Leave attention data parallelism, guided decoding and the suffix automaton off.
+You can leave decode CUDA graphs enabled. They do not capture the context draft step.
+
+Set `TLLM_LOG_LEVEL=INFO` before startup.
+Look for `Draft step 0 picks` to check the row count and whether the epilogue ran.
 See [Draft layer row picking](#draft-layer-row-picking) for the opt-out switch.
 
 MTP can be combined with the [Suffix Automaton enhancement](#suffix-automaton-sa-enhancement) for improved acceptance rates on repetitive content. See the SA section below for details.
@@ -734,15 +738,18 @@ row. After attention, they process the last prompt row of each context request
 and the last accepted row of each generation request. This applies to the first draft step of
 MTP-Eagle and single-layer EAGLE 3 one-model drafting, and to each layer of
 vanilla MTP. Vanilla MTP skips `pick_rows` under attention data parallelism.
-MTP-Eagle skips `pick_rows` when it uses the step-0 fast-path epilogue.
+MTP-Eagle skips `pick_rows` with the step-0 epilogue unless the layer supports compact output in that path.
 
 For batches with context requests, [Qwen3Next-based MTP-Eagle](#mtp) can use
-`kept_rows` to return one row per request in gather order.
+`pick_rows` with or without the step-0 epilogue.
 The draft loop uses the original row indices for position IDs, including in the step-0 epilogue.
 
 Set `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` before model creation to disable
-`pick_rows` and Qwen3Next context row selection. The separate generation-only
-`kept_rows` optimization is unaffected. Dense MLP and MoE kernels can round
+`pick_rows`, including Qwen context row selection.
+The switch also accepts `true`, `yes` and `on`.
+An unset or empty value, `0`, `false`, `no` or `off` permits row selection.
+The parser ignores case and surrounding whitespace. Other values raise `ValueError`.
+The switch leaves generation-only `kept_rows` unchanged. Dense MLP and MoE kernels can round
 differently when the row count changes. This can change draft tokens.
 
 ### Native host loop acceleration (opt-in)

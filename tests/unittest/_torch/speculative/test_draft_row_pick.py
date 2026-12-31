@@ -22,12 +22,16 @@ layer without ``pick_rows`` support must run exactly as before.
 
 import contextlib
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.speculative import eagle3
 from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+from tensorrt_llm._torch.speculative.fused_accept import Step0Epilogue, step0_epilogue
 from tensorrt_llm._torch.speculative.interface import DraftRowPick, draft_layer_picks_rows
 from tensorrt_llm._torch.speculative.kept_rows import DraftKeptRows
 from tensorrt_llm._torch.speculative.mtp import MTPWorker
@@ -86,10 +90,12 @@ class _DraftAttnLayer(nn.Module):
         self.post_rows = []  # rows the post-attention part ran on, per call
         self.inputs = []  # hidden input rows, per call
         self.input_ids = []  # input token ids, per call
+        self.positions = []
         self.all_rank_num_tokens = []  # the all_rank_num_tokens argument, per call
 
     def _attention(self, input_ids, position_ids, hidden_states):
         self.input_ids.append(input_ids.clone())
+        self.positions.append(position_ids)
         x = (
             hidden_states
             + self.embed[input_ids.long()]
@@ -167,8 +173,14 @@ class _OverridingMtpLayer(_PickingMtpLayer):
         return super().forward(input_ids, position_ids, hidden_states, embed_tokens, attn_metadata)
 
 
+class _ContextMtpLayer(_PickingMtpLayer):
+    """MTP-Eagle supports compact context outputs with the step-0 epilogue."""
+
+    pick_rows_context_only = True
+
+
 class _KeptRowsMtpLayer(_PlainMtpLayer):
-    """Compact output contract of the Qwen3Next context path."""
+    """Compact output contract of the Qwen3Next MTP layer."""
 
     def forward(
         self,
@@ -292,7 +304,8 @@ def _run_loop(
     subseq=None,
     fused_head=None,
     draft_head=None,
-    context_kept: bool = False,
+    generation_kept: bool = False,
+    reverse_slots: bool = False,
     hidden_dtype: torch.dtype = torch.float32,
 ):
     g = torch.Generator().manual_seed(seed)
@@ -321,10 +334,13 @@ def _run_loop(
         wants_advanced_draft_sampling=False,
         all_rank_num_tokens=all_rank,
         all_rank_num_seqs=None,
+        all_rank_num_gens=None,
         is_layer_capture=lambda _: False,
         subseq_all_rank_num_tokens=subseq,
         max_num_requests=b,
     )
+    if reverse_slots:
+        spec_metadata.batch_indices_cuda = spec_metadata.batch_indices_cuda[:num_gens].flip(0)
     inputs["spec_metadata"] = spec_metadata
     if is_mtp_eagle:
         draft_model = SimpleNamespace(mtp_layers=[layer], embed_tokens=None, lm_head=None)
@@ -335,9 +351,7 @@ def _run_loop(
             logits_processor=lambda h, lm_head, md, ctx: layer.shared_head(h, lm_head, md, ctx),
         )
     worker = _worker(is_mtp_eagle, fast_paths)
-    worker._draft_takes_context_kept_rows = context_kept
-    worker._uses_external_shared_target_kv = False
-    worker.spec_config = SimpleNamespace(num_capture_layers=0)
+    worker._draft_takes_kept_rows = generation_kept
     worker.fused_draft_head = fused_head
     worker.draft_head = draft_head
     tokens, _ = worker._forward_linear_draft_loop(
@@ -386,53 +400,147 @@ def _check_mtp_eagle_fused(fused_head, mxfp8_head, layer, b, k, with_out):
         assert torch.equal(got, carried)
 
 
-@pytest.mark.parametrize("nctx,ngen,fast_paths", [(2, 3, False), (2, 3, True), (3, 0, False)])
-def test_mtp_context_kept_rows_preserve_loop(
+@pytest.mark.parametrize(
+    "nctx,ngen,fast_paths,reverse_slots",
+    [
+        (2, 3, False, False),
+        (2, 3, True, False),
+        (3, 0, False, False),
+        (0, 3, True, False),
+        (0, 3, True, True),
+    ],
+)
+def test_mtp_compact_rows_preserve_loop(
     nctx: int,
     ngen: int,
     fast_paths: bool,
+    reverse_slots: bool,
 ) -> None:
     reference = _PlainMtpLayer(seed=7)
-    layer = _KeptRowsMtpLayer(seed=7)
-    kwargs = dict(hidden_dtype=torch.bfloat16)
-    expected = _run_loop(reference, True, fast_paths, nctx, ngen, 3, 3, **kwargs)
-    actual = _run_loop(layer, True, fast_paths, nctx, ngen, 3, 3, context_kept=True, **kwargs)
+    layer = _ContextMtpLayer(seed=7) if nctx else _KeptRowsMtpLayer(seed=7)
+    kwargs = dict(hidden_dtype=torch.bfloat16, reverse_slots=reverse_slots)
+    # The eager reference uses the actual generation slot order.
+    expected = _run_loop(reference, True, False, nctx, ngen, 3, 3, **kwargs)
+
+    def observed(*args: Any, **kwargs: Any) -> Step0Epilogue:
+        result = step0_epilogue(*args, **kwargs)
+        assert result is not None
+        assert result.gather_ids is kwargs["kept_ids"]
+        return result
+
+    with (
+        patch.object(eagle3, "step0_epilogue", side_effect=observed) as epilogue,
+        patch.object(eagle3.logger, "_appeared_keys", set()),
+        patch.object(eagle3.logger, "log") as log,
+    ):
+        actual = _run_loop(
+            layer,
+            True,
+            fast_paths,
+            nctx,
+            ngen,
+            3,
+            3,
+            generation_kept=nctx == 0,
+            **kwargs,
+        )
+    if fast_paths:
+        epilogue.assert_called_once()
+        assert epilogue.call_args.kwargs["hidden_compact"] is True
+        ids = epilogue.call_args.kwargs["kept_ids"]
+        assert ids is not None and ids.numel() == nctx + ngen
+    else:
+        epilogue.assert_not_called()
     full_rows = reference.kv_writes[0].shape[0]
-    assert not _compare(reference, expected, layer, actual, nctx + ngen, full_rows)
+    if nctx:
+        messages = [call.args[1] for call in log.call_args_list]
+        assert any("pick_rows: enabled" in msg for msg in messages)
+        assert not any("every row" in msg for msg in messages)
+        assert (
+            f"Draft step 0 picks {nctx + ngen} of {full_rows} rows after attention "
+            f"(use_epilogue={fast_paths})"
+        ) in messages
+    assert _compare(reference, expected, layer, actual, nctx + ngen, full_rows) == (nctx > 0)
+    for got, want in zip(layer.positions, reference.positions, strict=True):
+        assert torch.equal(got, want)
     assert layer.post_rows[0] == nctx + ngen
     assert layer.post_rows[0] < full_rows
     assert layer.post_rows[1:] == [nctx + ngen] * 2
 
 
 @pytest.mark.parametrize(
-    "decline", ["capture", "hidden_capture", "rank_counts", "external_kv", "guided", "sa"]
+    "case,reason",
+    [
+        ("attribute", None),
+        ("method", None),
+        ("guided", "guided decoding"),
+        ("sa", "suffix automaton"),
+        ("hidden_capture", "hidden-state capture"),
+        ("rank_tokens", "cross-rank counts"),
+        ("rank_seqs", "cross-rank counts"),
+        ("attention_tokens", "cross-rank counts"),
+        ("compile", "draft loop compilation"),
+        ("capture", "draft loop CUDA graph capture"),
+        ("compiled_module", "compiled draft layer"),
+        ("compiled_forward", "compiled draft layer"),
+        ("fp32", "expected a 2D BF16 CUDA tensor"),
+        ("single_token", "no extra prompt rows or inconsistent token count"),
+    ],
 )
-def test_mtp_context_kept_rows_declines_external_consumers(
+def test_mtp_context_kept_rows_guards(
     monkeypatch: pytest.MonkeyPatch,
-    decline: str,
+    case: str,
+    reason: str | None,
 ) -> None:
     worker = _worker(True, False)
-    worker.spec_config = SimpleNamespace(num_capture_layers=0)
-    worker._uses_external_shared_target_kv = decline == "external_kv"
-    if decline == "guided":
+    worker.spec_config = SimpleNamespace(num_capture_layers=(lambda: 0) if case == "method" else 0)
+    layer = _ContextMtpLayer(seed=7)
+    draft = SimpleNamespace(mtp_layers=[layer])
+    if case == "guided":
         worker.guided_decoder = object()
-    if decline == "sa":
+    elif case == "sa":
         worker.sa_enhancer = object()
-    if decline == "capture":
+    elif case == "compile":
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    elif case == "capture":
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    elif case == "compiled_module":
+        layer.compile(backend="eager")
+    elif case == "compiled_forward":
+        layer.forward = torch.compile(layer.forward, backend="eager")
+    prompt = 1 if case == "single_token" else 5
+    metadata = _Meta([prompt, 3], 1, [20, 30])
+    if case == "attention_tokens":
+        metadata.all_rank_num_tokens = [8]
     spec = SimpleNamespace(
-        is_layer_capture=lambda _: decline == "hidden_capture",
-        all_rank_num_tokens=[8] if decline == "rank_counts" else None,
-        all_rank_num_seqs=None,
+        runtime_draft_len=2,
+        batch_indices_cuda=torch.arange(2, dtype=torch.int32, device="cuda"),
+        is_layer_capture=lambda index: case == "hidden_capture" and index == 0,
+        all_rank_num_tokens=[8] if case == "rank_tokens" else None,
+        all_rank_num_seqs=[2] if case == "rank_seqs" else None,
     )
-    metadata = _Meta([5, 3], 1, [20, 30])
-    inputs = {"hidden_states": torch.randn(8, H, device="cuda", dtype=torch.bfloat16)}
-    assert (
-        worker._context_draft_kept_rows(
-            inputs, spec, metadata, None, metadata.seq_lens_cuda, torch.ones(2), 1
+    dtype = torch.float32 if case == "fp32" else torch.bfloat16
+    inputs = {"hidden_states": torch.empty(prompt + 3, H, device="cuda", dtype=dtype)}
+    accepted = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+
+    def select() -> torch.Tensor | None:
+        return worker._step0_pick_rows(
+            draft, inputs, spec, metadata, metadata.seq_lens_cuda, accepted, 1, 1, False
         )
-        is None
-    )
+
+    if reason is None:
+        picked = select()
+        assert picked is not None and picked.tolist() == [4, 6]
+    else:
+        with (
+            patch.object(eagle3.logger, "_appeared_keys", set()),
+            patch.object(eagle3.logger, "log") as log,
+        ):
+            assert select() is None
+            assert select() is None
+        log.assert_called_once_with(
+            eagle3.logger.VERBOSE, f"MTP context pass 0 skips row selection: {reason}"
+        )
 
 
 # Mixed contexts and generations; contexts only with a single draft step. ``fused``: the picked
