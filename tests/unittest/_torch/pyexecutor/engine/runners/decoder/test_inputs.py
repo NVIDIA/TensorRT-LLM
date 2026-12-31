@@ -35,12 +35,7 @@ from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import (
-    device_copy,
-    numa_pinned,
-    steady_spec_prepare,
-    step_inputs,
-)
+from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned, steady_spec_prepare
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
@@ -628,7 +623,7 @@ def test_pinned_context_waits_for_async_upload_before_reuse() -> None:
     assert torch.equal(output.cpu(), torch.stack((expected + 10, expected), dim=1))
 
 
-@pytest.mark.parametrize("mode", ["replay", "positions_only", "both"])
+@pytest.mark.parametrize("mode", ["positions_only", "both"])
 def test_pinned_context_deferred_copies_snapshot_slots(mode: str) -> None:
     """Exercise the snapshot contract even if the runner only opens packs for decode.
 
@@ -641,34 +636,26 @@ def test_pinned_context_deferred_copies_snapshot_slots(mode: str) -> None:
     expected = torch.stack((positions + 10, positions), dim=1)
     actual = torch.full_like(expected, -1)
 
-    pack = copier = None
-    if mode == "replay":
-        pack = step_inputs.StepInputPack(device)
-    else:
-        sites = {inputs_module.CopySite.INPUT_POSITION_IDS}
-        if mode == "both":
-            sites.add(inputs_module.CopySite.INPUT_IDS)
-        copier = device_copy.DeviceCopier(device_copy.CopyPlan(merge=frozenset(sites)), device)
+    sites = {inputs_module.CopySite.INPUT_POSITION_IDS}
+    if mode == "both":
+        sites.add(inputs_module.CopySite.INPUT_IDS)
+    copier = device_copy.DeviceCopier(device_copy.CopyPlan(merge=frozenset(sites)), device)
 
-    with step_inputs.active(pack), device_copy.active(copier):
-        step_inputs.begin()
+    with device_copy.active(copier):
         device_copy.begin()
         for i in range(3):
             assert _upload_context_chunk(preparer, actual[i], i) is not None
-        # Replay defers positions only. CopyPlan can also defer token IDs.
-        if mode != "both":
-            assert torch.equal(actual[:, 0], expected[:, 0])
-        pending = actual if mode == "both" else actual[:, 1:]
+        pending = actual
         if mode == "positions_only":
             # Each eager ID copy flushes positions from the preceding batch.
+            assert torch.equal(actual[:, 0], expected[:, 0])
             assert torch.equal(actual[:-1, 1], expected[:-1, 1])
-            pending = pending[-1:]
-        if copier is not None and copier.check:
+            pending = actual[-1:, 1:]
+        if copier.check:
             # Check mode poisons pending destinations until the copy lands.
             assert all(copier.writes_pending(row) for batch in pending for row in batch)
         else:
             assert (pending == -1).all().item()
-        step_inputs.flush()
         device_copy.flush()
     assert torch.equal(actual, expected)
 
