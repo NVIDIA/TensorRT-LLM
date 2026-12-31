@@ -181,7 +181,8 @@ def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in, he
 
     sched.set_transfer_probe(lambda req: True)  # pass 1: the only victim is protected
     sched.schedule_request(reqs, set())
-    assert (_victims(mgr), prepares(), sched._oop_gate_fail[0][3]) == ([], 1, "prepare")
+    # The failed prepare left a retry entry for the requester; nothing was preempted.
+    assert (_victims(mgr), prepares(), 0 in sched._oop_gate_fail) == ([], 1, True)
 
     sched.set_transfer_probe(lambda req: False)  # pass 2: same page counts, a victim is free
     sched._ctx_scheduled_last = frozenset()

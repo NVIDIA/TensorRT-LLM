@@ -21,10 +21,10 @@ index 4311dcca..f95598ac 100644
      // two files may end in a partial 4 KiB block (O_DIRECT pads the data).
      static int64_t WriteFootprint(int64_t bytes) {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 01f08a05..0ae18c70 100644
+index 01f08a05..030a49f1 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
-@@ -2446,8 +2446,110 @@ tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
+@@ -2446,8 +2446,127 @@ tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
      const std::unordered_map<std::string, int64_t>& offloading_objects,
      std::vector<std::vector<std::string>>& buckets_keys,
      std::vector<std::string>* deferred_keys) {
@@ -47,8 +47,10 @@ index 01f08a05..0ae18c70 100644
 +    // Without eviction, each bucket keeps the keys that fit the space left on
 +    // disk. Cut keys wait: fresh ones are released (unbucketed), carried ones
 +    // go back to the pool their tasks expect. When nothing fits, the usage is
-+    // rescanned once and a fitting key of the deferred tail is tried; only
-+    // then do the buckets stay as grouped (KEYS_ULTRA_LIMIT: a full disk).
++    // rescanned once and a fitting key of the deferred tail is tried. If that
++    // fails too, no bucket is offered while a smaller write could still fit;
++    // only a disk without room for any bucket keeps them as grouped
++    // (KEYS_ULTRA_LIMIT: a full disk).
 +    std::vector<std::vector<std::string>> fitted;
 +    std::vector<std::string> cut;
 +    int64_t room = 0;
@@ -92,16 +94,31 @@ index 01f08a05..0ae18c70 100644
 +            kept.push_back(it->first);
 +            it = pool.erase(it);
 +        }
-+        if (kept.empty()) return res;
-+        if (deferred_keys != nullptr) {
-+            const std::unordered_set<std::string> taken(kept.begin(),
-+                                                        kept.end());
-+            std::erase_if(*deferred_keys,
-+                          [&](const auto& k) { return taken.count(k) > 0; });
++        if (kept.empty() && room < WriteFootprint(1)) return res;
++        if (!kept.empty()) {
++            if (deferred_keys != nullptr) {
++                const std::unordered_set<std::string> taken(kept.begin(),
++                                                            kept.end());
++                std::erase_if(*deferred_keys, [&](const auto& k) {
++                    return taken.count(k) > 0;
++                });
++            }
++            fitted.push_back(std::move(kept));
 +        }
-+        fitted.push_back(std::move(kept));
 +    }
 +    buckets_keys = std::move(fitted);
++    if (!cut.empty() || buckets_keys.empty()) {
++        // The disk is tight: this call's fresh tail is released too rather
++        // than pooled, so repeated calls cannot grow the pool.
++        auto& pool = ungrouped_offloading_objects_;
++        for (auto it = pool.begin(); it != pool.end();) {
++            it = carried.count(it->first) ? std::next(it) : pool.erase(it);
++        }
++        if (deferred_keys != nullptr) {
++            std::erase_if(*deferred_keys,
++                          [&](const auto& k) { return carried.count(k) == 0; });
++        }
++    }
 +    for (const auto& key : cut) {
 +        if (carried.count(key) == 0) continue;
 +        ungrouped_offloading_objects_.emplace(key, sizes[key]);
@@ -137,7 +154,7 @@ index 01f08a05..0ae18c70 100644
  }
  
  void BucketStorageBackend::ClearUngroupedOffloadingObjects() {
-@@ -2538,7 +2640,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+@@ -2538,7 +2657,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                  continue;
              }
  
@@ -148,7 +165,7 @@ index 01f08a05..0ae18c70 100644
                  VLOG(1) << "Object size exceeds bucket size limit: "
                          << "key=" << it->first << ", object_size=" << it->second
                          << ", limit="
-@@ -2560,8 +2664,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+@@ -2560,8 +2681,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                  continue;
              }
  
@@ -160,7 +177,7 @@ index 01f08a05..0ae18c70 100644
                  break;
              }
  
-@@ -2570,7 +2675,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+@@ -2570,7 +2692,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
              bucket_objects.emplace(it->first, it->second);
              ++it;
  
@@ -169,14 +186,43 @@ index 01f08a05..0ae18c70 100644
                  break;
              }
          }
+@@ -3022,12 +3144,13 @@ BucketStorageBackend::PrepareEviction(
+             cached_disk_bytes_ = -1;  // confirm with a fresh scan
+             if (over_cap()) {
+                 ReleasePreparedWriteLocked(result);
+-                // Full (no offload writing, the disk leaves no room for a
+-                // write that fits the cap) stops offload; else retry.
++                // Full (no offload writing, the disk leaves no room for even
++                // the smallest bucket) stops offload; else retry, since a
++                // smaller write may still fit.
+                 const int64_t w = result.write_physical;
+                 const bool full = cached_disk_bytes_ >= 0 && w <= cap &&
+                                   active_offloads_.load() == 0 &&
+-                                  cached_disk_bytes_ > cap - w;
++                                  cached_disk_bytes_ > cap - WriteFootprint(1);
+                 return tl::make_unexpected(full ? ErrorCode::KEYS_ULTRA_LIMIT
+                                                 : ErrorCode::FILE_WRITE_FAIL);
+             }
 diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
-index 74a37c7f..554faadf 100644
+index 74a37c7f..2b3efc3e 100644
 --- a/mooncake-store/tests/storage_backend_test.cpp
 +++ b/mooncake-store/tests/storage_backend_test.cpp
-@@ -1394,6 +1394,89 @@ TEST_F(StorageBackendTest, BucketCapsCountEveryWrite) {
-     }
- }
- 
+@@ -1390,7 +1390,157 @@ TEST_F(StorageBackendTest, BucketCapsCountEveryWrite) {
+             EXPECT_LE(used, 256 << 10) << static_cast<int>(policy) << " " << i;
+         }
+         EXPECT_EQ(stored, policy == BucketEvictionPolicy::NONE ? 3 : 8);
+-        if (policy == BucketEvictionPolicy::NONE) EXPECT_EQ(offload("k8").error(), ErrorCode::KEYS_ULTRA_LIMIT);
++        if (policy == BucketEvictionPolicy::NONE) {
++            // Writes that fit the room left still land; only a disk with no
++            // room for any write stops offload.
++            auto res = offload("t0", 1);
++            for (int i = 1; res && i < 64; ++i) res = offload("t" + std::to_string(i), 1);
++            ASSERT_FALSE(res);
++            EXPECT_EQ(res.error(), ErrorCode::KEYS_ULTRA_LIMIT);
++        }
++    }
++}
++
 +TEST_F(StorageBackendTest, NoEvictionBucketsFitTheSpaceLeft) {
 +    // NONE, 128 MiB cap, 48 MiB stored, partial flush: twelve 8 MiB pages are
 +    // cut to the nine that fit the space left; the others wait.
@@ -206,15 +252,62 @@ index 74a37c7f..554faadf 100644
 +    ASSERT_EQ(buckets.size(), 1U);
 +    EXPECT_EQ(buckets[0].size(), 9U);
 +    EXPECT_TRUE(offload(buckets[0], 8 << 20));
-+    // Full now: no page fits, the bucket stays as grouped and is refused.
++    // No 8 MiB page fits the room left, so none is offered; offload stays on
++    // and a later, smaller page still uses that room.
 +    buckets.clear();
 +    ASSERT_TRUE(backend.AllocateOffloadingBuckets(
 +        {{"k12", 8 << 20}, {"k13", 8 << 20}}, buckets, nullptr));
++    EXPECT_TRUE(buckets.empty());
++    ASSERT_TRUE(backend.AllocateOffloadingBuckets({{"k14", 4 << 20}}, buckets,
++                                                  nullptr));
 +    ASSERT_EQ(buckets.size(), 1U);
-+    ASSERT_EQ(buckets[0].size(), 2U);
++    EXPECT_TRUE(offload(buckets[0], 4 << 20));
++    // An 8 MiB write with about 4 MiB left is refused but retryable.
++    auto retry = offload({"k12"}, 8 << 20);
++    ASSERT_FALSE(retry);
++    EXPECT_EQ(retry.error(), ErrorCode::FILE_WRITE_FAIL);
++    // Only a disk without room for any bucket keeps the page grouped, and its
++    // write stops offload.
++    auto res = offload({"t0"}, 1);
++    for (int i = 1; res && i < 1024; ++i) {
++        res = offload({"t" + std::to_string(i)}, 1);
++    }
++    ASSERT_FALSE(res);
++    EXPECT_EQ(res.error(), ErrorCode::KEYS_ULTRA_LIMIT);
++    buckets.clear();
++    ASSERT_TRUE(backend.AllocateOffloadingBuckets({{"k15", 8 << 20}}, buckets,
++                                                  nullptr));
++    ASSERT_EQ(buckets.size(), 1U);
 +    auto refused = offload(buckets[0], 8 << 20);
 +    ASSERT_FALSE(refused);
 +    EXPECT_EQ(refused.error(), ErrorCode::KEYS_ULTRA_LIMIT);
++}
++
++TEST_F(StorageBackendTest, TightDiskDoesNotGrowThePool) {
++    // NONE, 16 MiB cap (target 15 MiB), no partial flush, 8 MiB stored: one
++    // fresh 8 MiB page per call. The carried page waits, each fresh page is
++    // released, so the pool holds one page however many calls run.
++    FileStorageConfig config;
++    config.storage_filepath = data_path;
++    BucketBackendConfig bucket_config;
++    bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
++    bucket_config.max_physical_bytes = 16 << 20;
++    bucket_config.bucket_size_limit = 15 << 20;
++    bucket_config.flush_partial_buckets = false;
++    BucketStorageBackend backend(config, bucket_config);
++    ASSERT_TRUE(backend.Init());
++    std::string page(8 << 20, 'p');
++    std::unordered_map<std::string, std::vector<Slice>> stored;
++    stored.emplace("stored", std::vector<Slice>{{page.data(), page.size()}});
++    ASSERT_TRUE(backend.BatchOffload(stored, nullptr));
++    for (int i = 1; i <= 4; ++i) {
++        std::vector<std::vector<std::string>> buckets;
++        std::vector<std::string> deferred;
++        ASSERT_TRUE(backend.AllocateOffloadingBuckets(
++            {{"p" + std::to_string(i), 8 << 20}}, buckets, &deferred));
++        EXPECT_TRUE(buckets.empty()) << i;
++        EXPECT_EQ(deferred, std::vector<std::string>{"p1"}) << i;
++    }
 +}
 +
 +TEST_F(StorageBackendTest, PageAboveTheTargetFitsAlone) {
@@ -244,6 +337,19 @@ index 74a37c7f..554faadf 100644
 +        std::unordered_map<std::string, std::vector<Slice>> batch;
 +        batch.emplace("page", std::vector<Slice>{{page.data(), page.size()}});
 +        EXPECT_TRUE(backend.BatchOffload(batch, nullptr)) << none;
++        if (!none) {
++            // The logical cap counts on its own: 7 MiB keeps the page out.
++            fs::remove_all(data_path);
++            BucketBackendConfig small_logical = bucket_config;
++            small_logical.max_physical_bytes = 16 << 20;
++            small_logical.max_total_size = 7 << 20;
++            BucketStorageBackend logical(config, small_logical);
++            ASSERT_TRUE(logical.Init());
++            buckets.clear();
++            ASSERT_TRUE(logical.AllocateOffloadingBuckets({{"page3", 8 << 20}},
++                                                          buckets, nullptr));
++            EXPECT_TRUE(buckets.empty());
++        }
 +        // An io_uring restore pads the page for direct I/O: 8 MiB of staging
 +        // fits a buffered restore only.
 +        config.local_buffer_size = 8 << 20;
@@ -257,9 +363,6 @@ index 74a37c7f..554faadf 100644
 +                                                        buckets, nullptr));
 +            EXPECT_EQ(buckets.size(), uring ? 0U : 1U) << none << uring;
 +        }
-+    }
-+}
-+
- TEST_F(StorageBackendTest, AdaptorKeepsTheOwnerReservation) {
-     for (bool evict : {true, false}) {
-         FileStorageConfig config;
+     }
+ }
+ 
