@@ -4306,13 +4306,6 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 "(B12xMoEWrapper, cute_dsl.utils.convert_sf_to_mma_layout). "
                 f"Original import error: {e}") from e
 
-        # Shared cross-layer pools live next to the backend so all matching MoE
-        # layers reuse one static workspace, one dynamic workspace, and one
-        # output buffer.
-        from .fused_moe_cute_dsl_b12x import (_SHARED_B12X_DYNAMIC_WORKSPACE,
-                                              _SHARED_B12X_STATIC_WORKSPACE,
-                                              _SHARED_MOE_OUTPUT_BUF)
-
         quant_config = getattr(module, "quant_config", None)
         is_w4a16_nvfp4 = (quant_config is not None
                           and quant_config.quant_algo == QuantAlgo.W4A16_NVFP4)
@@ -4447,12 +4440,13 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
 
         # Pass existing shared CUDA-graph resources before wrapper construction
         # so later layers and same-layer replacements allocate no duplicate buffers.
+        pools = module._b12x_shared_buffers
         shared_kwargs: dict[str, object] = {}
         if use_cuda_graph:
             init_params = inspect.signature(B12xMoEWrapper).parameters
-            shared_static = _SHARED_B12X_STATIC_WORKSPACE.get(ws_key)
-            shared_dynamic = _SHARED_B12X_DYNAMIC_WORKSPACE.get(ws_key)
-            shared_output = _SHARED_MOE_OUTPUT_BUF.get(output_key)
+            shared_static = pools.static_workspaces.get(ws_key)
+            shared_dynamic = pools.dynamic_workspaces.get(ws_key)
+            shared_output = pools.outputs.get(output_key)
             if (shared_static is not None
                     and "shared_static_workspace" in init_params):
                 shared_kwargs["shared_static_workspace"] = shared_static
@@ -4481,14 +4475,14 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # matching layers avoids duplicate per-layer GPU allocations.
         static_ws = getattr(wrapper, "_static_workspace", None)
         if static_ws is not None:
-            shared_static = _SHARED_B12X_STATIC_WORKSPACE.setdefault(
+            shared_static = pools.static_workspaces.setdefault(
                 ws_key, static_ws)
             if shared_static is not static_ws:
                 wrapper._static_workspace = shared_static
 
         dynamic_ws = getattr(wrapper, "_dynamic_workspace", None)
         if dynamic_ws is not None:
-            shared_dynamic = _SHARED_B12X_DYNAMIC_WORKSPACE.setdefault(
+            shared_dynamic = pools.dynamic_workspaces.setdefault(
                 ws_key, dynamic_ws)
             if shared_dynamic is not dynamic_ws:
                 wrapper._dynamic_workspace = shared_dynamic
@@ -4496,7 +4490,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         if wrapper._moe_output is not None:
             buf = wrapper._moe_output
             key = (buf.shape[0], buf.shape[1], buf.dtype, str(buf.device))
-            shared = _SHARED_MOE_OUTPUT_BUF.setdefault(key, buf)
+            shared = pools.outputs.setdefault(key, buf)
             if shared is not buf:
                 wrapper._moe_output = shared
 

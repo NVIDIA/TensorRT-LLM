@@ -21,8 +21,8 @@ This feature is a prototype: its settings may change.
 
 ## Support
 
-- Validated on H100 (SM90) and GB200 (SM100) with the default `fa2` prefix kernel. Other GPUs are
-  untested; the FA4 backend (below) is SM90 only and declines on other architectures.
+- Validation covers the default `fa2` prefix kernel on H100 (SM90) and GB200 (SM100).
+  The optional `fa4` prefix kernel supports SM90, SM100 and SM103.
 - PyTorch backend, KV cache manager V2 (`use_kv_cache_manager_v2: true`). With the legacy
   manager, planning raises an error instead of falling back.
 - bf16 or fp16 KV cache, head size 64, 128 or 256, no sliding window, attention sinks or custom
@@ -59,7 +59,7 @@ workload.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TLLM_BEAM_SHARED_PREFIX_BACKEND` | `fa2` | Prefix kernel: FlashInfer `fa2`, `fa3` or `auto`, or `fa4` for the FlashAttention-4 kernels shared with the n-sample shared-prefix library (SM90, bf16, head size 64 or 128; otherwise the library declines with a warning). |
+| `TLLM_BEAM_SHARED_PREFIX_BACKEND` | `fa2` | Select FlashInfer `fa2`, `fa3` or `auto`, or choose `fa4` to share the FlashAttention-4 prefix kernel with the n-sample library. FA4 requires bf16 and head size 64 or 128 on a supported GPU. Otherwise the library declines with a warning. |
 | `TLLM_BEAM_SHARED_PREFIX_MAX_TAIL` | `8` | Most generated tokens per beam under CUDA graphs, where the length of each beam's own part must be fixed when the graph is captured. A step in which a beam has generated more tokens runs without CUDA graphs. Raise it for longer outputs to keep graphs for them; the per-step cost grows with it, so keep it close to the real output length. |
 | `TLLM_BEAM_SHARED_PREFIX_FUSED_TAIL` | `1` | Set to `0` to run the tail attention and merge as separate PyTorch ops (the numerical reference). |
 | `TLLM_BEAM_SHARED_PREFIX_CHECK` | `0` | Set to `1` to synchronize after every stage and compare the page table and prefix attention with dense references. Debugging aid; do not use for measurements. |

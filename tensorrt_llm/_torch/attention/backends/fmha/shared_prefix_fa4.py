@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FlashAttention-4 shared-prefix attention for generation (SM90, SM100).
+"""FlashAttention-4 shared-prefix attention for generation.
 
 Rows of a generation step that attend the same leading KV pages form a group. One layer of a step
 runs four launches:
@@ -488,7 +488,7 @@ def fa4_prefix_splits(
 
 
 def fa4_supported(head_dim: int, dtype: torch.dtype, device=None) -> bool:
-    """Whether FlashAttention-4 can serve shared-prefix attention (SM90 or SM100, bf16, d64/d128)."""
+    """Whether FlashAttention-4 can serve shared-prefix attention (bf16, d64/d128) on this GPU."""
     if dtype != torch.bfloat16 or head_dim not in (64, 128):
         return False
     if not fa4_arch_supported(device):
