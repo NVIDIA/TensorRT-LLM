@@ -192,6 +192,7 @@ from ..m31_engine_features import (
     arm_at_load,
 )
 from ..msa import engine as _msa_engine
+from ..msa.msa_backend import MiniMaxM31MsaSparseAttention
 from ..msa.msa_indexer import PrefillProxyRule
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import gumbel_draft as _gumbel
@@ -465,9 +466,10 @@ TP2WIDE_COMBINE_MXFP8 = not m31_disabled("TP2WIDE_COMBINE_MXFP8")
 
 
 def _prefill_attention_opt_ins(backends) -> None:
-    """Set the MSA prefill opt-ins (TP2WIDE_SPARSE_OUT, TP2WIDE_SCHED_LPT, TP2WIDE_COMBINE_MXFP8) on every layer's
-    attention backend."""
+    """Set prefill output and scheduling options only for the M3.1 family MSA backend."""
     for backend in backends:
+        if not isinstance(backend, MiniMaxM31MsaSparseAttention):
+            continue
         if TP2WIDE_SPARSE_OUT:
             backend.attn_layer_config.msa_sparse_out_in_place = True
             if TP2WIDE_COMBINE_MXFP8 and CTXNORMQ:

@@ -138,6 +138,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from .. import cute_aot
 from ..m31_engine_features import M31_CTX_WORKER, M31_ENGINE_FEATURES, arm_at_load
 from ..msa import engine as _msa_engine
+from ..msa.msa_backend import MiniMaxM31MsaSparseAttention
 from ..msa.msa_indexer import PrefillProxyRule
 from ..ops import swiglu_rows_plan
 from ..ops.moe.megamoe_local.local_impl import MegaMoEDeferredTopkReduce, _route_quant_key
@@ -5315,18 +5316,23 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
                     == (1.702, 1.0, 7.0)
                 ):
                     module.__class__ = _SwigluMxfp8GatedMLP
+        m31_family_msa_layers = [
+            layer
+            for layer in layers
+            if isinstance(layer.self_attn.attn, MiniMaxM31MsaSparseAttention)
+        ]
         # DEP2CTX_SPARSE_OUT (#20629 NVFP4_OUT_IN_PLACE): the NVFP4 sparse prefill's MSA combine writes the
         # attention output in place (msa_prefill: msa_sparse_out_in_place, bitwise the copied result) when the loaded
         # MSA build accepts a caller-owned output. Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_SPARSE_OUT=1.
         if not m31_disabled("DEP2CTX_SPARSE_OUT"):
-            for layer in layers:
+            for layer in m31_family_msa_layers:
                 layer.self_attn.attn.attn_layer_config.msa_sparse_out_in_place = True
             # DEP2CTX_COMBINE_MXFP8 (#7): the in-place combine also writes o_proj's MXFP8 input (msa_prefill:
             # msa_sparse_out_mxfp8_sink, bitwise mxfp8_quantize(out, True)) when the loaded MSA build takes o_fp8 /
             # sf_out (the old NVFP4 sparse func, or the E4M3X / BF16X fork's combine); o_proj then skips its quantize.
             # Default ON (exact: bitwise the stock quantize). Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_COMBINE_MXFP8=1.
             if not m31_disabled("DEP2CTX_COMBINE_MXFP8"):
-                for layer in layers:
+                for layer in m31_family_msa_layers:
                     if (
                         type(getattr(layer.self_attn.o_proj, "quant_method", None))
                         is _NormqMXFP8LinearMethod
@@ -5338,7 +5344,7 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
         # reduction; every partial lands at its CSR position); re-prove if the forward gains cross-CTA atomics.
         # Kill switch: TRTLLM_M31_DISABLE_DEP2CTX_SCHED_LPT=1.
         if not m31_disabled("DEP2CTX_SCHED_LPT"):
-            for layer in layers:
+            for layer in m31_family_msa_layers:
                 layer.self_attn.attn.attn_layer_config.msa_k2q_schedule_order = "lpt"
                 # DEP2CTX_K2Q_LPT_REUSE: the LPT build on msa_prefill's reused per-step CSR workspace.
                 layer.self_attn.attn.attn_layer_config.msa_k2q_lpt_reuse = _K2Q_LPT_REUSE
