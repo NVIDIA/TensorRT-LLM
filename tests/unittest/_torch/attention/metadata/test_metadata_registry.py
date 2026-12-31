@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import weakref
+from copy import copy
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -683,3 +685,336 @@ def test_eagle3_mla_drafter_attaches_mla_context_metadata(
     assert (
         draft.draft_metadata.get_metadata(ChunkedPrefillMetadata) is not None
     ) is chunked_prefill
+
+
+def _build_sparse_core(
+    backend: type,
+    manager: object,
+    params: object,
+    *,
+    mla: bool,
+    draft_manager: object | None = None,
+) -> TrtllmCoreMetadata:
+    from tensorrt_llm._torch.pyexecutor.engine.metadata import build_attention_metadata_v2
+    from tensorrt_llm.mapping import Mapping
+
+    spec_config = None
+    if draft_manager is not None:
+        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+        spec_config = SimpleNamespace(
+            spec_dec_mode=SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            is_linear_tree=True,
+            max_draft_len=3,
+        )
+    return build_attention_metadata_v2(
+        SimpleNamespace(
+            pretrained_config=SimpleNamespace(
+                kv_lora_rank=512 if mla else None, qk_rope_head_dim=64
+            ),
+            sparse_attention_config=SimpleNamespace(to_sparse_metadata_params=lambda **kw: params),
+            is_generation=True,
+            enable_flash_mla=False,
+        ),
+        max_batch_size=2,
+        max_num_tokens=8,
+        max_beam_width=1,
+        attention_backend=backend,
+        attention_runtime_features=AttentionRuntimeFeatures(cache_reuse=True),
+        mapping=Mapping(world_size=1),
+        kv_cache_manager=manager,
+        draft_kv_cache_manager=draft_manager,
+        spec_config=spec_config,
+    )
+
+
+def _dsa_setup(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import (
+        DSAMetadataParams,
+        DSATrtllmAttention,
+    )
+    from tensorrt_llm._torch.attention.metadata import dsa
+
+    _patch_cpu_core_allocations(monkeypatch)
+    monkeypatch.setattr(dsa, "get_num_sms", lambda: 1)
+    monkeypatch.setattr(dsa, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(dsa, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(
+        dsa, "get_paged_mqa_logits_metadata", lambda *args: torch.zeros((2, 2), dtype=torch.int32)
+    )
+    manager = _fake_kv_manager()
+    manager.index_head_dim = 128
+    manager.indexer_k_cache_page_scale = 2
+    manager.copy_batch_block_offsets = lambda *args, **kw: None
+    manager.get_pool_block_indices = lambda *args, **kw: torch.tensor(
+        [[3, 7, -1, -1], [5, 9, -1, -1]], dtype=torch.int32
+    )
+    manager.dtype = torch.bfloat16
+    manager.head_dim = 4
+    manager.get_unique_primary_pool = lambda: torch.zeros((10, 1, 1, 16, 4))
+    params = DSAMetadataParams(
+        indexer_max_chunk_size=32,
+        max_sparse_topk=4,
+        index_head_dim=128,
+        enable_indexer_skip=False,
+        enable_heuristic_topk=False,
+        use_cute_dsl_topk=False,
+        use_cute_dsl_paged_mqa_logits=False,
+        q_split_threshold=32,
+    )
+    return DSATrtllmAttention, manager, params
+
+
+def test_dsa_v2_physical_pages_and_corrected_slot_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.metadata import dsa
+
+    backend, manager, params = _dsa_setup(monkeypatch)
+    core = _build_sparse_core(backend, manager, params, mla=True)
+    step = _dummy_inputs(
+        seq_lens=torch.tensor([2, 1], dtype=torch.int32),
+        num_contexts=1,
+        request_ids=[8, 3],
+        prompt_lens=[17, 8],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[15, 9]),
+    )
+    core.prepare_all(step)
+    assert core.get_metadata(dsa.DSAMetadata) is not None
+    assert core.block_table[:, :2].tolist() == [[3, 7], [5, -1]]
+    assert core.indexer_k_cache_block_offsets.tolist() == [[6, 14, 0, 0], [10, 18, 0, 0]]
+    assert core.num_ctx_mla_kv_tokens == 17
+    assert core.cu_seqlen_ke[:2].tolist() == [16, 17]
+    stride = 16 * (128 + 4)
+    assert core.slot_mapping_fp8_fullkv.shape == (17,)
+    assert core.slot_mapping_fp8_fullkv[16].item() == 14 * stride
+    core.prepare_all(replace(step, stage_host=False, kv_lens_offsets=torch.tensor([-1])))
+    assert core.req_idx_per_token[:3].tolist() == [0, 0, 1]
+    assert core.slot_mapping_fp8[:3].tolist() == [
+        6 * stride + 15 * 128,
+        14 * stride,
+        10 * stride + 8 * 128,
+    ]
+    assert core.gen_kv_indptr[:2].tolist() == [0, 9]
+    core._ensure_pool_view_cached(local_layer_idx=0)
+    assert core._cached_req_idx_gen.tolist() == [0]
+
+    monkeypatch.setattr(dsa, "_fused_dsa_metadata_enabled", lambda: False)
+    decode = replace(step, num_contexts=0, seq_lens=torch.ones(2, dtype=torch.int32))
+    core.prepare_all(decode)
+    core.prepare_all(replace(decode, stage_host=False))
+    assert core.num_ctx_mla_kv_tokens == core.num_ctx_kv_tokens == 0
+    assert core.gen_cached_token_indptr.tolist() == [0, 15, 24]
+    assert core.gen_kv_indptr.tolist() == [0, 16, 26]
+    assert core.req_idx_per_token[:2].tolist() == [0, 1]
+
+
+def test_dsa_mtp_reuses_prefill_topk_for_short_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch import utils
+    from tensorrt_llm._torch.attention.metadata import dsa
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import SpecStepInputs
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    backend, manager, params = _dsa_setup(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    monkeypatch.setattr(dsa, "_fused_dsa_metadata_enabled", lambda: False)
+    monkeypatch.setattr(utils, "is_piecewise_running", lambda: True)
+    target = _build_sparse_core(
+        backend,
+        manager,
+        replace(params, enable_indexer_skip=True, mtp_index_share=True),
+        mla=True,
+        draft_manager=manager,
+    )
+    hooks = target.get_metadata(DraftMetadata)
+    draft = hooks.draft_metadata
+    step = _dummy_inputs(
+        seq_lens=torch.tensor([2, 2], dtype=torch.int),
+        num_contexts=2,
+        request_ids=[1, 2],
+        prompt_lens=[2, 2],
+        kv_cache_params=KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[0, 0], num_extra_kv_tokens=2
+        ),
+        spec=SpecStepInputs(
+            SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, 3, 3, tokens_per_gen_step=4
+        ),
+    )
+    target.prepare_all(step)
+    draft.prepare_all(step)
+    target.prepare_all(replace(step, stage_host=False))
+    hooks.begin_draft_loop_all(torch.ones(2, dtype=torch.int))
+    hooks.begin_draft_step_all(0)
+    assert draft.skip_indexer_for_ctx_reqs
+    hooks.end_draft_step_all(0)
+    hooks.begin_draft_step_all(1)
+    assert draft.indexer_skip_topk
+    assert not draft.skip_indexer_for_gen_reqs
+    hooks.end_draft_step_all(1)
+    hooks.end_draft_loop_all()
+
+
+def _qsa_setup(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import (
+        QSASparseMetadataParams,
+        QSATrtllmAttention,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import metadata as qsa
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+
+    _patch_cpu_core_allocations(monkeypatch)
+    manager = Mock(spec=Qwen4ExpHybridCacheManager, **vars(_fake_kv_manager()))
+    manager.num_attention_op_pools = 2
+    manager.fp4_mla_layout = None
+    manager.mixed_precision_high_layers = None
+    manager.keeps_recurrent_state = False
+    manager.num_locality_domains = 1
+    manager.enable_swa_scratch_reuse = False
+    manager.qsa_position_layer_id = 3
+    manager.get_qsa_attention_pool_layout.return_value = (1, 6)
+
+    def unscale(
+        *, scaled_block_table: torch.Tensor, block_table: torch.Tensor, page_index_scale: int
+    ) -> None:
+        block_table.copy_(scaled_block_table // page_index_scale)
+
+    monkeypatch.setattr(qsa, "triton_qsa_unscale_block_table", unscale)
+    return QSATrtllmAttention, manager, QSASparseMetadataParams(token_topk=8, compress_ratio=4)
+
+
+def test_qsa_v2_refreshes_packed_rows_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.metadata.qsa import QSAMetadata
+
+    backend, manager, params = _qsa_setup(monkeypatch)
+    core = _build_sparse_core(backend, manager, params, mla=False)
+    graph = core.create_cuda_graph_metadata(2)
+    assert graph.get_metadata(QSAMetadata) is not None
+    assert graph.qsa_block_table.data_ptr() != core.qsa_block_table.data_ptr()
+    step = _dummy_inputs(
+        seq_lens=torch.tensor([2, 1], dtype=torch.int32),
+        num_contexts=1,
+        request_ids=[1, 2],
+        prompt_lens=[5, 4],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[3, 7]),
+    )
+    core.kv_cache_block_offsets[1, :, 0, 0] = torch.tensor([12, 18])
+    core.prepare_all(step)
+    positions = core.qsa_logical_positions
+    core.prepare_all(replace(step, stage_host=False))
+    assert core.qsa_block_table[:, 0].tolist() == [2, 3]
+    assert core.qsa_req_idx_per_token[:3].tolist() == [0, 0, 1]
+    assert positions[:3].tolist() == [3, 4, 7]
+    assert core.qsa_visible_blocks[:3].tolist() == [1, 1, 2]
+    core.prepare_all(replace(step, stage_host=False, kv_lens_offsets=torch.tensor([-1])))
+    assert core.qsa_logical_positions is positions
+    assert positions[:3].tolist() == [3, 4, 6]
+    assert core.qsa_sequence_lengths[:3].tolist() == [5, 5, 7]
+    assert core.qsa_visible_blocks[:3].tolist() == [1, 1, 1]
+
+    # A pipeline rank with only recurrent layers has no QSA pages.
+    manager.qsa_position_layer_id = None
+    local = core.create_cuda_graph_metadata(2)
+    local.prepare_all(step)
+    local.prepare_all(replace(step, stage_host=False))
+    assert not local.qsa_has_local_layers
+    assert not hasattr(local, "qsa_block_table")
+
+
+@pytest.mark.parametrize("algorithm", ["dsa", "qsa"])
+def test_sparse_mtp_eagle_draft_steps(monkeypatch: pytest.MonkeyPatch, algorithm: str) -> None:
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import SpecStepInputs
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    if algorithm == "dsa":
+        from tensorrt_llm._torch.attention.metadata import dsa
+
+        backend, manager, params = _dsa_setup(monkeypatch)
+        monkeypatch.setattr(dsa, "_fused_dsa_metadata_enabled", lambda: False)
+        draft_manager = copy(manager)
+        draft_manager.indexer_k_cache_page_scale = 3
+    else:
+        from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels
+
+        backend, manager, params = _qsa_setup(monkeypatch)
+        manager.qsa_shared_topk_slots = {3: 0}
+        _, draft_manager, _ = _qsa_setup(monkeypatch)
+        draft_manager.qsa_shared_topk_slots = {4: 0, 5: 1}
+        draft_manager.get_qsa_attention_pool_layout.return_value = (0, 2)
+
+        def decode_mapping(*, kv_lens, logical_positions, **kwargs):
+            logical_positions.copy_(kv_lens - 1)
+
+        monkeypatch.setattr(kernels, "triton_qsa_decode_token_mapping", decode_mapping)
+
+    target = _build_sparse_core(
+        backend,
+        manager,
+        replace(params, mtp_index_share=True),
+        mla=algorithm == "dsa",
+        draft_manager=draft_manager,
+    )
+    hooks = target.get_metadata(DraftMetadata)
+    draft = hooks.draft_metadata
+    assert draft.kv_cache_manager is draft_manager
+    step = _dummy_inputs(
+        seq_lens=torch.tensor([2, 4], dtype=torch.int),
+        num_contexts=1,
+        request_ids=[1, 2],
+        prompt_lens=[16, 6],
+        kv_cache_params=KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[14, 6], num_extra_kv_tokens=2
+        ),
+        spec=SpecStepInputs(
+            SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, 3, 3, tokens_per_gen_step=4
+        ),
+    )
+    target.prepare_all(step)
+    draft.prepare_all(step)
+    target.prepare_all(replace(step, stage_host=False, kv_lens_offsets=torch.tensor([-1])))
+    if algorithm == "qsa":
+        draft.kv_cache_block_offsets[0, :, 0, 0] = torch.tensor([8, 12])
+    accepted = torch.tensor([1, 2], dtype=torch.int)
+    hooks.begin_draft_loop_all(accepted)
+    hooks.begin_draft_step_all(0)
+    assert draft.kv_lens_cuda_runtime.tolist() == [16, 9]
+    if algorithm == "dsa":
+        assert draft.in_mtp_draft_loop and not draft.indexer_skip_topk
+        assert draft.mtp_num_accepted is accepted
+        assert draft.shared_topk_indices is not target.shared_topk_indices
+        assert draft.block_table[0, 1] == 7
+        assert draft.gen_kv_indptr[1] == 9
+        assert not draft.indexer_schedule_stale
+    else:
+        assert draft.qsa_in_mtp_draft_loop and not draft.qsa_indexer_skip_topk
+        assert draft.qsa_mtp_num_accepted is accepted
+        assert draft.qsa_block_table[:, 0].tolist() == [4, 6]
+        assert draft.qsa_logical_positions[:6].tolist() == [14, 15, 5, 6, 7, 8]
+        assert draft.qsa_shared_topk_indices.shape[0] == 2
+        draft.qsa_shared_topk_captured_slots.add(1)
+    hooks.end_draft_step_all(0)
+
+    for i in (1, 2):
+        hooks.begin_draft_step_all(i)
+        assert draft.kv_lens_cuda_runtime.tolist() == [16 + i, 7 + i]
+        assert draft.kv_lens_runtime.tolist() == [16 + i, 10 + i]
+        assert target.kv_lens_runtime.tolist() == [16, 10]
+        if algorithm == "dsa":
+            assert draft.indexer_skip_topk and not target.in_mtp_draft_loop
+            assert draft.indexer_schedule_stale
+            assert draft.max_gen_seq_len == 1
+            assert draft.slot_mapping_fp8[0] == 7 * 3 * 16 * 132 + (i - 1) * 128
+            assert draft.gen_kv_indptr.tolist() == [0, 16 + i, 23 + 2 * i]
+        else:
+            assert draft.qsa_indexer_skip_topk and not target.qsa_in_mtp_draft_loop
+            assert draft.qsa_logical_positions[:2].tolist() == [15 + i, 6 + i]
+            assert draft.qsa_shared_topk_captured_slots == {1}
+        hooks.end_draft_step_all(i)
+    hooks.end_draft_loop_all()
+    assert target.seq_lens_cuda.tolist() == [2, 4]
+    assert target.kv_lens_cuda_runtime.tolist() == [16, 9]
+    if algorithm == "dsa":
+        assert not draft.indexer_skip_topk and not draft.in_mtp_draft_loop
+        assert draft.mtp_num_accepted is None
+    else:
+        assert not draft.qsa_indexer_skip_topk and not draft.qsa_in_mtp_draft_loop
+        assert draft.qsa_mtp_num_accepted is None
+        assert not draft.qsa_shared_topk_captured_slots

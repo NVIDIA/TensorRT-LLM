@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.qsa import QSAMetadata
 from tensorrt_llm._torch.modules.top_k import TopK
 from tensorrt_llm.logger import logger
 
@@ -160,7 +162,7 @@ def qsa_sparse_gqa(
     selected_tokens: torch.Tensor,
     request_idx: int | None = None,
     request_indices: torch.Tensor | None = None,
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | TrtllmCoreMetadata,
     softmax_scale: float,
     query_positions: torch.Tensor | None = None,
     compress_ratio: int | None = None,
@@ -223,7 +225,7 @@ def qsa_sparse_gqa_reference(
     v_cache: torch.Tensor,
     selected_tokens: torch.Tensor,
     request_indices: torch.Tensor,
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | TrtllmCoreMetadata,
     softmax_scale: float,
 ) -> torch.Tensor:
     """Torch reference sparse GQA over V2 paged K/V."""
@@ -261,7 +263,7 @@ def qsa_sparse_gqa_reference(
 
 
 def _capture_mtp_shared_topk(
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | TrtllmCoreMetadata,
     slot: int,
     indices: torch.Tensor,
     visible_blocks: torch.Tensor,
@@ -367,7 +369,7 @@ def select_qsa_paged_tokens(
     query_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
     request_indices: torch.Tensor,
-    metadata: "QSAAttentionMetadata",
+    metadata: QSAAttentionMetadata | TrtllmCoreMetadata,
     params: QSASparseParams,
     *,
     top_k: TopK | None = None,
@@ -518,7 +520,7 @@ class QSASparseHooks(AttentionSparseHooks):
         q: torch.Tensor,
         k: Optional[torch.Tensor],
         v: Optional[torch.Tensor],
-        attn_metadata: QSAAttentionMetadata,
+        attn_metadata: QSAAttentionMetadata | TrtllmCoreMetadata,
         attention_mask: AttentionMask,
         attention_window_size: Optional[int],
         attention_mask_data: Optional[torch.Tensor],
@@ -550,7 +552,13 @@ class QSASparseHooks(AttentionSparseHooks):
         # The model's QKNormRoPEAttention preprocesses q/k before this hook;
         # mrope_config is therefore backend state, not work for the QSA kernel.
         del mrope_config
-        if not isinstance(attn_metadata, QSAAttentionMetadata):
+        if not (
+            isinstance(attn_metadata, QSAAttentionMetadata)
+            or (
+                isinstance(attn_metadata, TrtllmCoreMetadata)
+                and attn_metadata.get_metadata(QSAMetadata) is not None
+            )
+        ):
             raise TypeError("QSA sparse attention received incompatible metadata")
         num_tokens = attn_metadata.num_tokens
         if num_tokens == 0:

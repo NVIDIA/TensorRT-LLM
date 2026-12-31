@@ -14,6 +14,8 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     AttentionMetadata,
 )
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.dsa import DSAMlaMetadata
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, nvtx_range, nvtx_range_debug
@@ -460,7 +462,7 @@ def forward_sparse_mla_kvcache_bf16(
     self,
     q: torch.Tensor,
     latent_cache: torch.Tensor,
-    attn_metadata: DSAtrtllmAttentionMetadata,
+    attn_metadata: DSAtrtllmAttentionMetadata | TrtllmCoreMetadata,
     output: torch.Tensor,
     indexer_intermediates: Optional[List[torch.Tensor]],
     is_generation: bool = False,
@@ -473,9 +475,10 @@ def forward_sparse_mla_kvcache_bf16(
     2. Load full kv cache from paged memory (with k rope applied)
     3. Call FlashMLA sparse attention kernel for sparse prefill/decode
     """
-    assert isinstance(attn_metadata, DSAtrtllmAttentionMetadata), (
-        "DSA requires DSAtrtllmAttentionMetadata"
-    )
+    assert isinstance(attn_metadata, DSAtrtllmAttentionMetadata) or (
+        isinstance(attn_metadata, TrtllmCoreMetadata)
+        and attn_metadata.get_metadata(DSAMlaMetadata) is not None
+    ), "DSA requires sparse MLA metadata"
     attention_input_type = (
         AttentionInputType.generation_only if is_generation else AttentionInputType.context_only
     )

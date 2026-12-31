@@ -990,11 +990,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         step0_seq_lens = attn_metadata.seq_lens_cuda
         position_ids = inputs["position_ids"]
 
-        # Sparse backends that can reuse one indexer selection across the draft
-        # loop expose this setter; each indexer still decides whether its own
-        # config turns the reuse on.
-        uses_mtp_index_share = self.is_mtp_eagle and isinstance(
-            attn_metadata, MTPIndexShareMetadata)
+        # V2 hooks keep index sharing on the draft metadata. V1 updates the
+        # target metadata in place.
+        uses_mtp_index_share = (draft_hooks is None
+                                and self.is_mtp_eagle and isinstance(
+                                    attn_metadata, MTPIndexShareMetadata))
         with contextlib.ExitStack() as draft_scope:
             if uses_mtp_index_share:
                 attn_metadata.set_in_mtp_draft_loop(True)
