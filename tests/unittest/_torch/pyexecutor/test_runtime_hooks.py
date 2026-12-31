@@ -820,6 +820,7 @@ def _overlap_executor(monkeypatch, log, declared, policy):
     )
     executor._overlap_loop_stream_scope.return_value = contextlib.nullcontext()
     executor._postlaunch_admission_scope.return_value = contextlib.nullcontext()
+    executor._gpu_wait_intake_window.return_value = contextlib.nullcontext()
     executor._profiler.return_value = contextlib.nullcontext(lambda: log.append("profile step"))
     executor.hang_detector = MagicMock()
     executor.hang_detector.checkpoint.side_effect = [None, None, StopIteration]
