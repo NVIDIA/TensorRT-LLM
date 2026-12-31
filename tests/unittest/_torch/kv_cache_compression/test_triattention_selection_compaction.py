@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -48,7 +49,6 @@ def _make_selection_buffers(
     """Allocate the production selection buffers without score or compaction."""
     tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     tri.eviction_mode = eviction_mode
-    tri._request_capacity = max_requests
     tri._selection_width_capacity = width
     tri.budget = keep_count
     tri._num_layers = num_layers
@@ -57,7 +57,10 @@ def _make_selection_buffers(
     tri.compaction = SimpleNamespace(
         prefix_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
     )
-    tri._allocate_selection_buffers(device, tp_size=1)
+    buffers = KVCCBuffers()
+    tri._reserve_selection(buffers, tp_size=1, request_capacity=max_requests)
+    buffers.allocate(device)
+    tri._bind_selection(buffers)
     return tri
 
 
@@ -344,7 +347,6 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         mlr_coef=mlr_coef,
         freq_scale_sq=freq_scale_sq,
         omega=torch.zeros(num_freqs, dtype=torch.float32, device=device),
-        offsets=torch.zeros(1, dtype=torch.float32, device=device),
         decode_width=bucket_capacity,
         keep_count=keep_count,
         layer_pool_ids=[0, 1, 0],
@@ -527,7 +529,6 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse(monkeypatch, pag
             mlr_coef=mlr_coef,
             freq_scale_sq=freq_scale_sq,
             omega=torch.zeros(num_freqs, dtype=torch.float32, device=device),
-            offsets=torch.zeros(1, dtype=torch.float32, device=device),
             decode_width=seq_len - prompt_len,
             keep_count=keep_count,
             target=manager,
