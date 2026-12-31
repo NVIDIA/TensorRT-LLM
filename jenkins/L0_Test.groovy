@@ -2079,6 +2079,10 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
 {
     def mounts = []
 
+    if (!useSbatch && cluster.containerRuntime.toString() == "ENROOT") {
+        return ciSharedCache.agentMounts(cluster.scratchPath.toString())
+    }
+
     // mounts for SLURM job submission and logs
     if (useSbatch) {
         mounts += [
