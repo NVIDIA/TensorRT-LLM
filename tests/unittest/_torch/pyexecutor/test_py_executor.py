@@ -17,10 +17,11 @@ import math
 import threading
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pkgutil import resolve_name
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -97,6 +98,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
@@ -168,6 +170,7 @@ def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
 
     operations = []
     event = Mock()
+    event.query.return_value = False
     event.record.side_effect = lambda: operations.append("record")
     event.synchronize.side_effect = lambda: operations.append("host-wait")
     factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
@@ -1163,6 +1166,7 @@ def _make_admission_executor(model, requests):
         active_requests=[],
         _mm_encoder_item_scheduling_enabled=False,
         _fetch_new_requests=Mock(return_value=requests),
+        _benchmark_stage_error=None,
         _configure_csa2_remote_tail=Mock(),
         _validate_token_id_range=Mock(),
         _validate_request_budget=Mock(),
@@ -1308,6 +1312,142 @@ def test_embedding_bias_values_are_checked_without_a_vocabulary_size(bad_value: 
         requests=[requests[1]],
         charge_budget=False,
     )
+
+
+def test_admission_checks_media_identity_of_each_request() -> None:
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+
+    def request(request_id, **options):
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[5, 7, 5, 7, 5],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            **options,
+        )
+
+    record = dict(
+        multimodal_hashes=[[1] * 8],
+        multimodal_positions=[1],
+        multimodal_lengths=[2],
+        multimodal_item_run_cu_offsets=[0, 2],
+        multimodal_run_positions=[1, 3],
+        multimodal_run_lengths=[1, 1],
+    )
+    mask = torch.tensor([0, 1, 1, 2, 2])
+    sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
+    missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
+    wrong_runs = request(
+        4,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+        **{**record, "multimodal_run_positions": [1, 2]},
+    )
+    prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
+    keyed_conflict = request(13, **record)
+    keyed_conflict.py_disaggregated_params = DisaggregatedParams(
+        request_type="context_only", multimodal_hashes=[[2] * 8]
+    )
+    # Generation uses only the identity on the request.
+    generation = request(
+        14, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, **record
+    )
+    generation.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only", multimodal_hashes=[[2] * 8]
+    )
+    framing = {
+        "special_token_offsets": [0],
+        "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
+    }
+    framed = request(8, py_multimodal_data=framing, **record)
+    missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
+    # One item that ends past the 5-token prompt, with and without runs.
+    one_run = {"multimodal_item_run_cu_offsets": [0, 1], "multimodal_run_lengths": [2]}
+    past_prompt = request(
+        20, **{**record, **one_run, "multimodal_positions": [4], "multimodal_run_positions": [4]}
+    )
+    in_prompt = request(
+        21, **{**record, **one_run, "multimodal_positions": [3], "multimodal_run_positions": [3]}
+    )
+    legacy = request(
+        22, multimodal_hashes=[[1] * 8], multimodal_positions=[4], multimodal_lengths=[2]
+    )
+    # An item without runs must match the embedding mask as one span.
+    span = {"multimodal_hashes": [[1] * 8], "multimodal_positions": [1], "multimodal_lengths": [2]}
+    span_gap = request(23, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **span)
+    span_mask = {"multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 2, 2])}
+    span_ok = request(24, py_multimodal_data=span_mask, **span)
+
+    # The KV key reads such an item as one span, so a handoff layout must agree with it.
+    def with_layout(request_id, data, offsets, starts, sizes, bound=span):
+        bound = request(request_id, py_multimodal_data=data, **bound)
+        bound.py_disaggregated_params = DisaggregatedParams(
+            request_type="context_only",
+            multimodal_input_layout=MultimodalInputLayout(
+                prompt_token_ids=[5, 7, 5, 7, 5],
+                multimodal_lengths=[2],
+                multimodal_positions=[1],
+                multimodal_embedding_lengths=[2],
+                multimodal_item_run_cu_offsets=offsets,
+                multimodal_run_positions=starts,
+                multimodal_run_lengths=sizes,
+            ),
+        )
+        return bound
+
+    span_sparse_layout = with_layout(
+        25, {"multimodal_embed_mask_cumsum": mask}, [0, 2], [1, 3], [1, 1]
+    )
+    span_same_layout = with_layout(26, span_mask, [0, 1], [1], [2])
+    # A layout without runs is one span too, so it differs from a split item.
+    sparse_span_layout = with_layout(
+        27, {"multimodal_embed_mask_cumsum": mask}, None, None, None, bound=record
+    )
+    requests = [
+        sparse,
+        missing,
+        wrong_runs,
+        prepared,
+        keyed_conflict,
+        generation,
+        framed,
+        missing_runs,
+        past_prompt,
+        in_prompt,
+        legacy,
+        span_gap,
+        span_ok,
+        span_sparse_layout,
+        span_same_layout,
+        sparse_span_layout,
+    ]
+    executor = _make_admission_executor(None, requests)
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+    calls = executor._handle_errors.call_args_list
+    errors = {call.kwargs["requests"][0].request_id: call.args[0] for call in calls}
+    rejected = [
+        wrong_runs,
+        keyed_conflict,
+        missing_runs,
+        past_prompt,
+        legacy,
+        span_gap,
+        span_sparse_layout,
+        sparse_span_layout,
+    ]
+    assert admitted == [req for req in requests if req not in rejected], errors
+    assert [call.kwargs for call in calls] == [
+        {"requests": [req], "charge_budget": False} for req in rejected
+    ]
+    assert all("embedding slots" in errors[req.request_id] for req in (wrong_runs, span_gap))
+    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    assert all(
+        "multimodal_item_run_cu_offsets" in errors[req.request_id]
+        for req in (span_sparse_layout, sparse_span_layout)
+    )
+    assert "provided together" in errors[missing_runs.request_id]
+    assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
@@ -2337,7 +2477,12 @@ def test_remote_tail_source_with_empty_prefix_remains_schedulable(
 
 @pytest.mark.parametrize(
     ("manager_cls", "enable_spec_decode"),
-    [(None, False), (None, True), (KVCacheManager, True), (KVCacheManagerV2, True)],
+    [
+        (None, False),
+        (None, True),
+        pytest.param(KVCacheManager, True, marks=pytest.mark.post_merge),
+        (KVCacheManagerV2, True),
+    ],
 )
 @pytest.mark.parametrize("accepted", [False, True])
 def test_disagg_generation_model_state_is_prepared_after_first_token(
@@ -2486,12 +2631,17 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     assert not executor._prefetched_request_ids
 
 
-@pytest.mark.parametrize("is_v2", [False, True])
+@pytest.mark.parametrize("is_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 @pytest.mark.parametrize("forward_fails", [False, True])
-def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fails: bool) -> None:
+@pytest.mark.parametrize("returns_dict", [False, True])
+def test_forward_step_updates_kv_after_model_stream_join(
+    is_v2: bool, forward_fails: bool, returns_dict: bool
+) -> None:
     batch = ScheduledRequests()
     events = []
-    logits = object()
+    # A dict of device tensors is handed on to the KV cache manager, which may take the
+    # step's result from it; any other output is not.
+    logits = {"new_tokens_lens": object()} if returns_dict else object()
 
     def forward(*args: object, **kwargs: object) -> object:
         events.append("forward")
@@ -2504,7 +2654,10 @@ def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fa
     kv_cache_manager = Mock()
 
     def update_forward_resources(
-        scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]
+        scheduled_batch: ScheduledRequests,
+        *,
+        wait_for_input_copy: Callable[[], None],
+        forward_outputs: object | None,
     ) -> None:
         wait_for_input_copy()
         events.append("history")
@@ -2516,6 +2669,114 @@ def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fa
     executor._wait_for_model_engine_input_copy = Mock(
         side_effect=lambda: events.append("input_copy")
     )
+    result = _run_forward_step_on(executor, batch, caller_stream)
+    if forward_fails:
+        assert result is None
+        assert events == ["forward"]
+        executor._handle_errors.assert_called_once_with("forward failed")
+    else:
+        assert result is logits
+        assert events == ["forward", "join"] + (["input_copy", "history"] if is_v2 else [])
+        executor._handle_errors.assert_not_called()
+        # The join is on the event recorded after the forward, not the one before it: only
+        # that one covers the device tensors handed to the KV cache manager.
+        completed = executor._stream_ordering_events[1]
+        completed.record.assert_called_once_with(executor.execution_stream)
+        caller_stream.wait_event.assert_called_once_with(completed)
+    if is_v2 and not forward_fails:
+        kv_cache_manager.update_forward_resources.assert_called_once_with(
+            batch,
+            wait_for_input_copy=executor._wait_for_model_engine_input_copy,
+            forward_outputs=logits if returns_dict else None,
+        )
+    else:
+        kv_cache_manager.update_forward_resources.assert_not_called()
+        executor._wait_for_model_engine_input_copy.assert_not_called()
+
+
+def test_forward_step_reports_outputs_the_kv_cache_manager_rejects() -> None:
+    """A forward the KV cache manager cannot take its outputs from fails the step.
+
+    The model has run, so its work is on the device, but the manager refuses the outputs,
+    as sparse offload does when they lack the Batch row map it advances history by. The
+    step reports the error and returns nothing, so the caller samples nothing from it.
+    """
+    batch = ScheduledRequests()
+    events = []
+    outputs = {"new_tokens_lens": object()}
+
+    def forward(*args: object, **kwargs: object) -> object:
+        events.append("forward")
+        return outputs
+
+    caller_stream = Mock()
+    caller_stream.wait_event.side_effect = lambda event: events.append("join")
+    kv_cache_manager = Mock()
+    kv_cache_manager.update_forward_resources.side_effect = RuntimeError("no Batch row map")
+    executor = _forward_step_executor(types.SimpleNamespace(route_capture=None, forward=forward))
+    executor.kv_cache_manager = kv_cache_manager
+    executor._is_kv_manager_v2 = True
+    executor._wait_for_model_engine_input_copy = Mock()
+
+    result = _run_forward_step_on(executor, batch, caller_stream)
+
+    assert result is None
+    assert events == ["forward", "join"]
+    kv_cache_manager.update_forward_resources.assert_called_once_with(
+        batch,
+        wait_for_input_copy=executor._wait_for_model_engine_input_copy,
+        forward_outputs=outputs,
+    )
+    executor._handle_errors.assert_called_once_with("no Batch row map")
+    executor._kv_connector_wait_for_save.assert_not_called()
+
+
+def _run_forward_step_on(
+    executor: types.SimpleNamespace, batch: ScheduledRequests, caller_stream: Mock
+) -> object:
+    """Run ``PyExecutor._forward_step`` with ``caller_stream`` as the current stream."""
+    with (
+        patch("torch.cuda.current_stream", return_value=caller_stream),
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream",
+            return_value=caller_stream,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.CudaStreamScope",
+            return_value=nullcontext(),
+        ),
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
+    ):
+        return PyExecutor._forward_step(executor, batch)
+
+
+@pytest.mark.parametrize("forward_fails", [False, True])
+@pytest.mark.parametrize("pool_resized", [True, False])
+def test_forward_step_refreshes_kv_capacity_only_when_borrower_bumps_pool_generation(
+    forward_fails: bool, pool_resized: bool
+) -> None:
+    batch = ScheduledRequests()
+    logits = object()
+    kv_cache_manager = Mock()
+    kv_cache_manager.pool_generation = 0
+
+    def forward(*args: object, **kwargs: object) -> object:
+        if pool_resized:
+            kv_cache_manager.pool_generation = 1
+        if forward_fails:
+            raise RuntimeError("forward failed")
+        return logits
+
+    caller_stream = Mock()
+    executor = _forward_step_executor(types.SimpleNamespace(route_capture=None, forward=forward))
+    executor.kv_cache_manager = kv_cache_manager
+    executor._is_kv_manager_v2 = True
+    executor._oom_kv_borrower = object()
+    executor._last_kv_pool_generation = 0
+    executor._kv_cache_capacity = 100
+    executor._read_kv_cache_capacity = Mock(return_value=64)
+    executor._wait_for_model_engine_input_copy = Mock()
     with (
         patch("torch.cuda.current_stream", return_value=caller_stream),
         patch("torch.cuda.stream", return_value=nullcontext()),
@@ -2530,21 +2791,22 @@ def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fa
         patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
     ):
         result = PyExecutor._forward_step(executor, batch)
+
     if forward_fails:
         assert result is None
-        assert events == ["forward"]
         executor._handle_errors.assert_called_once_with("forward failed")
     else:
         assert result is logits
-        assert events == ["forward", "join"] + (["input_copy", "history"] if is_v2 else [])
         executor._handle_errors.assert_not_called()
-    if is_v2 and not forward_fails:
-        kv_cache_manager.update_forward_resources.assert_called_once_with(
-            batch, wait_for_input_copy=executor._wait_for_model_engine_input_copy
-        )
+
+    if pool_resized:
+        executor._read_kv_cache_capacity.assert_called_once_with()
+        assert executor._last_kv_pool_generation == 1
+        assert executor._kv_cache_capacity == 64
     else:
-        kv_cache_manager.update_forward_resources.assert_not_called()
-        executor._wait_for_model_engine_input_copy.assert_not_called()
+        executor._read_kv_cache_capacity.assert_not_called()
+        assert executor._last_kv_pool_generation == 0
+        assert executor._kv_cache_capacity == 100
 
 
 class MockPyExecutor:
@@ -3102,15 +3364,20 @@ def _cancel_requests(executor, requests):
     executor._handle_canceled_requests()
 
 
-def _cross_kv_reservation(request):
-    """Return what V2 admission and the V1 cross manager reserve for a context step."""
-    v1_manager = object.__new__(KVCacheManager)
-    v1_manager._preprepared_dummy_request_ids = set()
-    v1_manager.kv_connector_manager = None
-    return (
-        KVCacheV2Scheduler._needs_cross_context_allocation(request),
-        v1_manager._context_seq_len(request, is_cross=True),
-    )
+def _assert_cross_kv_reservation(
+    request: LlmRequest, use_v2: bool, *, expected_length: int | None
+) -> None:
+    if use_v2:
+        assert KVCacheV2Scheduler._needs_cross_context_allocation(request) is (
+            expected_length is not None
+        )
+        if expected_length is not None:
+            assert KVCacheV2Scheduler._get_optional_encoder_output_len(request) == expected_length
+    else:
+        manager = object.__new__(KVCacheManager)
+        manager._preprepared_dummy_request_ids = set()
+        manager.kv_connector_manager = None
+        assert manager._context_seq_len(request, is_cross=True) == expected_length
 
 
 def _forward_context_step(executor, requests):
@@ -3120,11 +3387,11 @@ def _forward_context_step(executor, requests):
 
 
 @pytest.fixture
-def recorded_streams():
+def recorded_streams() -> Iterator[list[tuple[int, Mock]]]:
     """Record ``Tensor.record_stream`` calls, which CPU tensors do not support."""
     calls = []
 
-    def record_stream(tensor, stream):
+    def record_stream(tensor: torch.Tensor, stream: Mock) -> None:
         calls.append((tensor.data_ptr(), stream))
 
     with patch.object(torch.Tensor, "record_stream", record_stream):
@@ -3135,7 +3402,12 @@ def recorded_streams():
 @pytest.mark.parametrize(
     "tp_size, sync", [(1, False), (2, False), (1, True)], ids=["tp1_async", "tp2_inline", "sync"]
 )
-def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorded_streams):
+def test_published_output_is_consumed_once(
+    encoder_input: Literal["token", "feature"],
+    tp_size: int,
+    sync: bool,
+    recorded_streams: list[tuple[int, Mock]],
+) -> None:
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor(tp_size)
 
@@ -3145,7 +3417,7 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert torch.equal(request.py_encoder_output, result.hidden_states)
     assert set(executor.inflight_req_ids) == set()
     assert executor.pending_encoder_steps == []
-    assert _cross_kv_reservation(request) == (True, 5)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=5)
 
     output_ptr = request.py_encoder_output.data_ptr()
     _forward_context_step(executor, [request])
@@ -3153,12 +3425,12 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert recorded_streams == [(output_ptr, executor.execution_stream)]
     assert request.py_encoder_output is None
     assert request.py_encoder_output_ready_event is None
-    assert _cross_kv_reservation(request) == (False, None)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=None)
 
     # Later chunks and decode steps neither project nor reserve cross-KV again.
     _forward_context_step(executor, [request])
     assert len(recorded_streams) == 1
-    assert _cross_kv_reservation(request) == (False, None)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=None)
 
 
 def test_cancel_before_submission_leaves_the_encoder_window():
@@ -3239,19 +3511,26 @@ def test_encoder_failure_fails_only_unfinished_requests(tp_size, sync, failure):
 
 
 @pytest.mark.parametrize("encoder_input", ["token", "feature"])
-@pytest.mark.parametrize("pause", ["v1_pause", "v2_recompute"])
-def test_recompute_projects_cross_kv_once_per_cycle(encoder_input, pause, recorded_streams):
+@pytest.mark.parametrize(
+    "pause", [pytest.param("v1_pause", marks=pytest.mark.post_merge), "v2_recompute"]
+)
+def test_recompute_projects_cross_kv_once_per_cycle(
+    encoder_input: Literal["token", "feature"],
+    pause: Literal["v1_pause", "v2_recompute"],
+    recorded_streams: list[tuple[int, Mock]],
+) -> None:
+    use_v2 = pause == "v2_recompute"
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor()
 
     for cycle in range(2):
         _run_encoder_step_and_poll(executor, [request])
         assert request.state == LlmRequestState.CONTEXT_INIT
-        assert _cross_kv_reservation(request) == (True, 5)
+        _assert_cross_kv_reservation(request, use_v2, expected_length=5)
 
         _forward_context_step(executor, [request])
         assert len(recorded_streams) == cycle + 1
-        assert _cross_kv_reservation(request) == (False, None)
+        _assert_cross_kv_reservation(request, use_v2, expected_length=None)
 
         request.context_chunk_size = request.context_remaining_length
         request.move_to_next_context_chunk()
@@ -3685,12 +3964,14 @@ class TestDisaggTerminationGuard:
         req = _make_request(complete_state=False, transmission_state=False)
         assert _classify_termination(req, False, False, False) == "terminate"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_terminates_non_complete(self):
         """With partial reuse, non-CONTEXT_COMPLETE requests are terminated."""
         for complete, transmission in [(False, True), (False, False)]:
             req = _make_request(complete, transmission)
             assert _classify_termination(req, True, False, False) == "terminate"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_early_terminate_is_pp1_only(self):
         """Early termination of an in-transmission ctx request is a PP=1-only
         optimization. Under PP>1 it is skipped here and terminated later via
@@ -3700,11 +3981,13 @@ class TestDisaggTerminationGuard:
         req = _make_request(complete_state=False, transmission_state=True)
         assert _classify_termination(req, True, False, False, pp_size=4) == "skip"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_skips_context_complete(self):
         """With partial reuse, CONTEXT_COMPLETE still goes to stats only."""
         req = _make_request(complete_state=True, transmission_state=False)
         assert _classify_termination(req, True, False, False) == "stats_only"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_disabled_by_vswa(self):
         """VSWA disables partial reuse path, falling back to normal logic."""
         req = _make_request(complete_state=False, transmission_state=True)
@@ -4107,7 +4390,9 @@ def _expected_schedule_calls(executor: PyExecutor, manager_kind: str) -> list[tu
     return prepare + [("schedule", executor.active_requests, executor.inflight_req_ids)]
 
 
-@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+@pytest.mark.parametrize(
+    "manager_kind", ["hook", "none", pytest.param("v1", marks=pytest.mark.post_merge), "v2"]
+)
 def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     monkeypatch: pytest.MonkeyPatch,
     manager_kind: str,
@@ -4303,7 +4588,9 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor._revert_ctx_alloc.assert_called_once_with([local_only])
 
 
-@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+@pytest.mark.parametrize(
+    "manager_kind", ["hook", "none", pytest.param("v1", marks=pytest.mark.post_merge), "v2"]
+)
 def test_schedule_prepares_snapshot_points_before_scheduling(manager_kind: str) -> None:
     class StopSchedule(RuntimeError):
         pass
@@ -7857,7 +8144,7 @@ def test_pp_relay_outcome_agrees_before_the_next_shared_schedule(
                 ] == expected_ids
 
 
-@pytest.mark.parametrize("kv_manager_v2", [False, True])
+@pytest.mark.parametrize("kv_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 def test_pp_relay_error_preserves_nonfinal_prefill_progress(kv_manager_v2: bool) -> None:
     executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
     executor._is_kv_manager_v2 = kv_manager_v2
@@ -8447,9 +8734,9 @@ def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: 
     [
         (True, None, None, None, False),
         (True, "v2", "v2", False, False),
-        (False, None, None, None, True),
-        (True, "v1", None, False, True),
-        (True, None, "v1", False, True),
+        pytest.param(False, None, None, None, True, marks=pytest.mark.post_merge),
+        pytest.param(True, "v1", None, False, True, marks=pytest.mark.post_merge),
+        pytest.param(True, None, "v1", False, True, marks=pytest.mark.post_merge),
         (True, None, None, True, True),
     ],
 )

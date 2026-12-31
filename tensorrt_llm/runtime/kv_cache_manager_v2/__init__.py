@@ -93,6 +93,10 @@ HalfOpenRange = _cpp.HalfOpenRange
 HostCacheTierConfig = _cpp.HostCacheTierConfig
 HostMemBackingConfig = _cpp.HostMemBackingConfig
 live_slab_bytes = _cpp.live_slab_bytes
+SPARSE_MAX_CACHE_ENTRIES = _cpp.SPARSE_MAX_CACHE_ENTRIES
+SPARSE_FLUSH_RANGE_FIELDS = _cpp.SPARSE_FLUSH_RANGE_FIELDS
+sparse_max_in_flight_units = _cpp.sparse_max_in_flight_units
+sparse_resolve_max_cache_entries = _cpp.sparse_resolve_max_cache_entries
 HostOOMError = _cpp.HostOOMError
 KVCacheDesc = _cpp.KVCacheDesc
 KVCacheCreatedData = _cpp.KVCacheCreatedData
@@ -146,6 +150,8 @@ class _KVCacheManagerConfigFieldSpec:
     cold_typical_step: object = None
     reuse_match_alignment: int = 1
     _batch_host_restores: bool = False
+    sparse_max_in_flight_tokens: int = 1
+    sparse_queries_per_request: int = 1
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -262,6 +268,10 @@ __all__ = [
     "HostCacheTierConfig",
     "HostMemBackingConfig",
     "live_slab_bytes",
+    "SPARSE_MAX_CACHE_ENTRIES",
+    "SPARSE_FLUSH_RANGE_FIELDS",
+    "sparse_max_in_flight_units",
+    "sparse_resolve_max_cache_entries",
     "IKvCacheColdPageCodec",
     "KVCacheDesc",
     "KVCacheCreatedData",

@@ -1745,6 +1745,94 @@ def test_prims_ts_packed_context_and_output(
     assert bool((main_storage[:, 288:] == 73).all())
 
 
+@skip_prims_ts_unsupported
+@torch.inference_mode()
+def test_prims_ts_warmup_precompiles_marked_bank_siblings() -> None:
+    """Unmarked MAIN-bank warmup calls precompile marked siblings so serving hits the cache."""
+    from tensorrt_llm._torch.attention.backends.fmha import prims_ts_precompile
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
+        _prims_ts_bank,
+        _prims_ts_metadata,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2PrimsTSMainBank
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2BackendForwardArgs
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.prims_ts import _allocate_metadata
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows
+
+    device = torch.device("cuda")
+    count, bank_rows = 4, 256
+    swa = pack_rows(torch.randn(128, 512, device=device, dtype=torch.bfloat16), "swa_fp8")
+    main = pack_rows(torch.randn(bank_rows, 512, device=device, dtype=torch.bfloat16), "main")
+    main_pages = torch.tensor([[1, 0]], device=device, dtype=torch.int32)
+    swa_indices = torch.arange(128, device=device, dtype=torch.int64).expand(count, -1).contiguous()
+    main_logical = torch.full((count, 512), -1, device=device, dtype=torch.int32)
+    main_logical[:, :64] = torch.arange(64, device=device, dtype=torch.int32)
+    inputs = CSA2BackendForwardArgs(
+        swa_pool=swa,
+        swa_indices=swa_indices,
+        main_pool=main,
+        topk_indices=main_logical,
+        main_logical_indices=main_logical,
+        main_mapping=(
+            main_pages,
+            128,
+            bank_rows,
+            torch.zeros(count, device=device, dtype=torch.int64),
+            torch.full((count,), bank_rows, device=device, dtype=torch.int64),
+        ),
+    )
+    prepared = _allocate_metadata(device, count, 640)
+    bank_plan = CSA2PrimsTSMainBank(
+        offsets=torch.tensor([5, 5 + bank_rows], device=device, dtype=torch.int64),
+        base=5,
+        rows=bank_rows,
+        pages=main_pages,
+        page_size=128,
+        num_requests=1,
+        selected_only=False,
+    )
+    bank_buf = torch.empty((bank_rows, 512), device=device, dtype=torch.uint8)
+    marks = torch.zeros(bank_rows, device=device, dtype=torch.uint8)
+
+    # Reset the autouse warmup fixture so the control and serving checks run outside warmup.
+    outside_warmup = prims_ts_precompile._WARMUP_WORKERS.set(False)
+    try:
+        assert not prims_ts_precompile.in_warmup()
+        # Control: outside warmup, unmarked calls compile only the unmarked variant.
+        _prims_ts_metadata._compiled.cache_clear()
+        _prims_ts_bank._compiled.cache_clear()
+        _prims_ts_metadata.prepare_prims_ts_metadata(inputs, prepared, bank_plan)
+        _prims_ts_bank.decode_main_bank(main, bank_plan, bank_buf)
+        assert _prims_ts_metadata._compiled.cache_info().currsize == 1
+        assert _prims_ts_bank._compiled.cache_info().currsize == 1
+
+        # Inside warmup, unmarked calls also precompile their marked siblings.
+        _prims_ts_metadata._compiled.cache_clear()
+        _prims_ts_bank._compiled.cache_clear()
+        with prims_ts_precompile.warmup_workers():
+            assert prims_ts_precompile.in_warmup()
+            _prims_ts_metadata.prepare_prims_ts_metadata(inputs, prepared, bank_plan)
+            _prims_ts_bank.decode_main_bank(main, bank_plan, bank_buf)
+        assert _prims_ts_metadata._compiled.cache_info().currsize == 2
+        assert _prims_ts_bank._compiled.cache_info().currsize == 2
+
+        meta_misses = _prims_ts_metadata._compiled.cache_info().misses
+        bank_misses = _prims_ts_bank._compiled.cache_info().misses
+
+        # Subsequent marked serving calls outside warmup hit the cache with zero misses.
+        assert not prims_ts_precompile.in_warmup()
+        marked_buf = torch.full_like(bank_buf, 0x5A)
+        _prims_ts_metadata.prepare_prims_ts_metadata(inputs, prepared, bank_plan, marks)
+        _prims_ts_bank.decode_main_bank(main, bank_plan, marked_buf, marks)
+        assert _prims_ts_metadata._compiled.cache_info().misses == meta_misses
+        assert _prims_ts_bank._compiled.cache_info().misses == bank_misses
+        torch.testing.assert_close(marked_buf[:64], bank_buf[:64], atol=0, rtol=0)
+        assert bool((marked_buf[64:] == 0x5A).all())
+        assert torch.count_nonzero(marks) == 0
+    finally:
+        prims_ts_precompile._WARMUP_WORKERS.reset(outside_warmup)
+
+
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("heads", [8, 64])

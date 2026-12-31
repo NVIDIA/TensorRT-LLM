@@ -452,6 +452,7 @@ class TestSADisaggGenInit:
             manager.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 class TestKdaReplaySeedOnDisaggTransfer(unittest.TestCase):
     """seed_kda_replay_caches_for_disagg_gen must mirror

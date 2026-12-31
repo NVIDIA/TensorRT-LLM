@@ -991,7 +991,7 @@ def _logic_attn2d_deco_1x2(rank: int, world_size: int) -> None:
     device = torch.device(f"cuda:{rank}")
     row_pg, col_pg = _make_process_groups(rank, world_size, 1, 2)
     assert deco._deco_import_error is None, deco._deco_import_error
-    recipe = DeCoQuantAttentionConfig(v_dtype="fp8", qk_smoothing=True)
+    recipe = DeCoQuantAttentionConfig(v_dtype="fp8")
     inner = create_attention(
         backend="CUTEDSL",
         layer_idx=0,

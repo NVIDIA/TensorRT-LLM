@@ -405,6 +405,7 @@ class GlmImageAttention(Attention):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Only VANILLA honors key_padding_mask; TRTLLM and CUTEDSL drop it, and FA4
         # reads it as a valid prefix while the pipeline left-pads.
@@ -460,11 +461,12 @@ class GlmImageAttention(Attention):
             mix_attn_mask[:, :text_seq_length] = text_attn_mask.bool().to(query.device)
             attention_mask = mix_attn_mask
 
-        token_tags = modality_tags(
-            (Modality.TEXT, text_seq_length),
-            (Modality.VISUAL, image_seq_length),
-            device=query.device,
-        )
+        if token_tags is None:
+            token_tags = modality_tags(
+                (Modality.TEXT, text_seq_length),
+                (Modality.VISUAL, image_seq_length),
+                device=query.device,
+            )
         hidden_states = self._attn_impl(
             query, key, value, key_padding_mask=attention_mask, token_tags=token_tags
         )
@@ -777,6 +779,14 @@ class GlmImageTransformer2DModel(BaseDiffusionModel):
         timestep = timestep * self.config.num_train_timesteps
         temb = self.time_condition_embed(timestep, target_size, crop_coords, hidden_states.dtype)
 
+        # Build shared modality tags once outside compiled blocks so attention caches reuse them.
+        token_tags = modality_tags(
+            (Modality.TEXT, encoder_hidden_states.shape[1]),
+            (Modality.VISUAL, hidden_states.shape[1]),
+            device=hidden_states.device,
+        )
+        block_attention_kwargs = {"token_tags": token_tags, **(attention_kwargs or {})}
+
         # 3. Transformer blocks
         for block in self.transformer_blocks:
             if torch.is_grad_enabled() and self.gradient_checkpointing:
@@ -787,7 +797,7 @@ class GlmImageTransformer2DModel(BaseDiffusionModel):
                     temb,
                     image_rotary_emb,
                     attention_mask,
-                    attention_kwargs,
+                    block_attention_kwargs,
                 )
             else:
                 hidden_states, encoder_hidden_states = block(
@@ -796,7 +806,7 @@ class GlmImageTransformer2DModel(BaseDiffusionModel):
                     temb,
                     image_rotary_emb,
                     attention_mask,
-                    attention_kwargs,
+                    block_attention_kwargs,
                 )
 
         # 4. Output norm & projection
