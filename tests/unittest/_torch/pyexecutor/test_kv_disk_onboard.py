@@ -550,7 +550,7 @@ def test_executor_gates_disk_hits_when_budget_full_and_releases_non_disk():
     assert [r.py_kv_onboard_pending for r in requests] == [False, False, False]
 
 
-def test_executor_releases_held_request_when_shared_prefix_already_onboarded():
+def test_executor_releases_held_request_when_shared_prefix_already_onboarded(monkeypatch):
     kv_manager = _OnboardingKvManager(on_disk={1, 2}, limit=1)
     requests = [_context_request(1), _context_request(2)]
     executor = _executor(kv_manager, requests)
@@ -564,6 +564,66 @@ def test_executor_releases_held_request_when_shared_prefix_already_onboarded():
     PyExecutor._prefetch_for_context_requests(executor)
     assert kv_manager.probed == [1, 2]
     assert [r.py_kv_onboard_pending for r in requests] == [False, False]
+
+    # Under byte pressure with a parked ready hold and another running request,
+    # a pending request whose shared prefix is now host-resident still unblocks.
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_RESERVE_SHARE", raising=False)
+    parked_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.OK])
+    manager = _manager(parked_cache, prefetch_limit=2)
+    manager._context_onboard_byte_budget = 25 * gib
+    manager.get_cache_bytes_per_token = lambda: 20 * gib // 1024
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    parked_req = _context_request(
+        10,
+        lora_task_id=None,
+        cache_salt=None,
+        prompt_len=1024,
+        state=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER,
+        state_value=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER.value,
+        is_context_init_state=False,
+    )
+    shared_req = _context_request(
+        11,
+        lora_task_id=None,
+        cache_salt=None,
+        prompt_len=512,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_context_init_state=True,
+    )
+    running_req = _context_request(12, lora_task_id=None, cache_salt=None)
+    manager.kv_cache_map[12] = object()
+    scheduler = SimpleNamespace(
+        scheduling_state_range=(
+            LlmRequestState.CONTEXT_INIT,
+            LlmRequestState.GENERATION_TO_COMPLETE,
+        )
+    )
+    scheduler.is_request_in_schedulable_state = (
+        lambda r: RequestScheduler.is_request_in_schedulable_state(scheduler, r)
+    )
+    byte_executor = _executor(manager, [parked_req, shared_req, running_req])
+    byte_executor.scheduler = scheduler
+
+    # Pass 1: parked_req (20 GiB) starts onboarding; byte budget defers shared_req (10 GiB).
+    PyExecutor._prefetch_for_context_requests(byte_executor)
+    assert parked_req.py_kv_onboard_pending is True
+    assert shared_req.py_kv_onboard_pending is True
+    assert manager.num_context_onboards == 1
+
+    # Pass 2: parked_req finishes into a ready hold and brings the shared prefix to host memory.
+    manager.impl.has_disk_resident_prefix.return_value = False
+    PyExecutor._prefetch_for_context_requests(byte_executor)
+    assert shared_req.py_kv_onboard_pending is False
+    assert 11 in byte_executor._kv_onboard_host_verified_at
+    assert not parked_cache.closed
+    assert manager.num_ready_context_onboards == 1
+    assert manager.num_context_onboards == 0
+    assert manager.impl.start_prefetch_reuse.call_count == 1
 
 
 def test_executor_uses_deterministic_prefetch_on_lockstep_ranks():

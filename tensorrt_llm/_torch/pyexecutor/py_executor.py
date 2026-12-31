@@ -8156,7 +8156,11 @@ class PyExecutor:
                 if budget <= 0 or not fits_bytes:
                     if byte_budget > 0 and (not fits_bytes
                                             or _over_onboard_byte_budget()):
-                        deferred_oom_reqs.append(req)
+                        if not kv_cache_manager.has_disk_resident_prefix(req):
+                            req.py_kv_onboard_pending = False
+                            host_verified_at[req_id] = now
+                        else:
+                            deferred_oom_reqs.append(req)
                     continue
                 status = PyExecutor._try_start_context_onboard(
                     kv_cache_manager, req)
