@@ -699,8 +699,11 @@ def test_l0_fetch_repeats_only_a_failed_transfer(tmp_path: Path, status: int) ->
 def test_l0_packaged_build_reader_downloads_through_fetch_helper(reader: str) -> None:
     body = _groovy_function_body(_l0_test_code_lines(), reader)
 
-    # A download whose destination names the packaged build; an --exists probe has none.
-    assert re.search(r"\bfetchBuildArtifact\(pipeline, [^,]+, [^,)]*tarName[^,)]*\)", body)
+    if reader in ("runLLMTestlistWithAgent", "runLLMTestlistWithSbatch"):
+        assert 'fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher")' in body
+        assert "tar -zxf '${archive}'" in body
+    else:
+        assert re.search(r"\bfetchBuildArtifact\(pipeline, [^,]+, [^,)]*tarName[^,)]*\)", body)
 
 
 def test_l0_has_no_direct_download_of_packaged_builds() -> None:
@@ -821,7 +824,7 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     assert 'id: "${stageName}/slurm/${fields.jobUID ?: fields.nodeName}"' in register
 
     # The job script exports what the helper and slurm_install.sh read, with no condition.
-    # llmTarfile is the URL that --exists resolved on the agent, for the older slurm_install.sh
+    # llmTarfile is the worker URL that --dispatcher resolved, for the older slurm_install.sh
     # inside a package built before the helper existed.
     exports = [line.strip() for line in body_lines if re.search(r"\bexport \w+=", line)]
     for name, value in (
@@ -923,7 +926,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
 
     # A failover must not change the local inputs to the launch script or the TOT waive check.
     for operation in (
-        'fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")',
+        'fetchBuildArtifact(pipeline, llmTarArtifactPath, archive, "dispatcher")',
         "tar -zxf",
         "renderTestDB(",
         'fileExists("${testListPathLocal}.cbts")',

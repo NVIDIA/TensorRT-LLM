@@ -29,6 +29,7 @@ from _torch.moe.moe_test_utils import (
 from tensorrt_llm._torch.moe.fused_moe import quantization
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    NVFP4CuteDslFusedMoEMethod,
     NVFP4CutlassFusedMoEMethod,
     NVFP4FusedMoEMethod,
     NVFP4PlusCuteDslFusedMoEMethod,
@@ -543,3 +544,175 @@ def test_resolve_gate_up_weight_scale_2():
         resolved = cls()._resolve_gate_up_weight_scale_2(gate, gate)
         torch.testing.assert_close(resolved[0], gate)
         torch.testing.assert_close(resolved[1], gate)
+
+
+class _LayoutModule(torch.nn.Module):
+    """Provide the attributes that the NVFP4 CUTLASS and CuteDSL loaders read."""
+
+    NUM_EXPERTS = 3
+    HIDDEN = 32
+    INTERMEDIATE = 64
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tp_size, self.tp_rank = 1, 0
+        self.hidden_size = self.HIDDEN
+        self.intermediate_size_per_partition = self.INTERMEDIATE
+        self.scaling_vector_size = 16
+        self.is_gated_activation = True
+
+        def param(*shape: int) -> torch.nn.Parameter:
+            return torch.nn.Parameter(
+                torch.zeros(self.NUM_EXPERTS, *shape, dtype=torch.int64), requires_grad=False
+            )
+
+        self.w3_w1_weight = param(2 * self.INTERMEDIATE, 4)
+        self.w3_w1_weight_scale = param(2 * self.INTERMEDIATE, 1)
+        self.w2_weight_scale = param(self.HIDDEN, 1)
+
+
+_LAYOUT_PARTS = {
+    "fc1_weight": "w3_w1_weight",
+    "fc1_scale": "w3_w1_weight_scale",
+    "fc2_scale": "w2_weight_scale",
+}
+
+
+def _roll_rows(*args: torch.Tensor) -> None:
+    dst = args[-1]
+    dst.copy_(dst.roll(1, dims=0))
+
+
+@pytest.fixture
+def roll_as_layout_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the layout ops, which need a GPU, with a row roll.
+
+    A second roll changes the result, as a second layout conversion does.
+    """
+    for name in ("_interleave_w2_weight_scale", "_interleave_w3_w1_weight_scale"):
+        monkeypatch.setattr(NVFP4CutlassFusedMoEMethod, name, _roll_rows)
+    for name in ("_interleave_w3_w1_weight", "_interleave_w3_w1_weight_scale_cute_dsl"):
+        monkeypatch.setattr(NVFP4CuteDslFusedMoEMethod, name, staticmethod(_roll_rows))
+    monkeypatch.setattr(
+        NVFP4FusedMoEMethod, "process_weights_after_loading", lambda self, module: None
+    )
+
+
+def _load_raw_layout_part(
+    method: NVFP4CutlassFusedMoEMethod,
+    module: _LayoutModule,
+    part: str,
+    dst: torch.Tensor,
+    expert: int,
+    seed: int,
+) -> torch.Tensor | None:
+    """Load random checkpoint data for one tensor of one expert into ``dst``.
+
+    Returns:
+        The raw data of an FC2 scale in the dtype of ``dst``. ``None`` for FC1.
+    """
+    gen = torch.Generator().manual_seed(seed)
+
+    def raw(rows: int, cols: int) -> torch.Tensor:
+        return torch.randint(0, 100, (rows, cols), dtype=torch.uint8, generator=gen)
+
+    inter, hidden = module.INTERMEDIATE, module.HIDDEN
+    if part == "fc1_weight":
+        method.load_expert_w3_w1_weight(
+            module, raw(inter, 32), raw(inter, 32), dst, expert_idx=expert
+        )
+    elif part == "fc1_scale":
+        method.load_expert_w3_w1_weight_scale_nvfp4(
+            module, raw(inter, 8), raw(inter, 8), dst, expert_idx=expert
+        )
+    else:
+        scale = raw(hidden, 8)
+        method.load_expert_w2_weight_scale_nvfp4(module, scale, dst)
+        return scale.view(dst.dtype)
+    return None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("roll_as_layout_ops")
+@pytest.mark.parametrize(
+    "method_cls,target",
+    [
+        (NVFP4CutlassFusedMoEMethod, "fc2_scale"),
+        (NVFP4CuteDslFusedMoEMethod, "fc1_weight"),
+        (NVFP4CuteDslFusedMoEMethod, "fc1_scale"),
+        (NVFP4CuteDslFusedMoEMethod, "fc2_scale"),
+    ],
+)
+def test_nvfp4_partial_refit_leaves_other_tensors_unchanged(
+    method_cls: type[NVFP4CutlassFusedMoEMethod], target: str
+) -> None:
+    """Finalize converts only the tensors that a refit sends."""
+    method = method_cls()
+    method.block_scales_vec_size = 8
+    names = tuple(_LAYOUT_PARTS.values())
+
+    def load(module: _LayoutModule, expert: int, part: str, seed: int) -> torch.Tensor | None:
+        dst = getattr(module, _LAYOUT_PARTS[part]).data[expert]
+        return _load_raw_layout_part(method, module, part, dst, expert, seed)
+
+    def full_load(changed_seed: int) -> _LayoutModule:
+        module = _LayoutModule()
+        raw_fc2_scales = []
+        for expert in range(module.NUM_EXPERTS):
+            for i, part in enumerate(_LAYOUT_PARTS):
+                changed = expert == 1 and part == target
+                raw = load(module, expert, part, changed_seed if changed else 10 * expert + i)
+                if raw is not None:
+                    raw_fc2_scales.append(raw)
+        method.process_weights_after_loading(module)
+        # The load and the finalize convert the FC2 scale of each expert once.
+        expected = torch.stack(raw_fc2_scales).roll(1, dims=1)
+        assert torch.equal(module.w2_weight_scale, expected)
+        return module
+
+    refitted, fresh = full_load(changed_seed=100), full_load(changed_seed=200)
+    before = {name: getattr(refitted, name).clone() for name in names}
+    load(refitted, 1, target, 200)
+    method.process_weights_after_loading(refitted)
+    assert any(not torch.equal(before[name], getattr(refitted, name)) for name in names)
+    for name in names:
+        assert torch.equal(getattr(refitted, name), getattr(fresh, name)), name
+    # A second finalize without new tensors must not change the result.
+    method.process_weights_after_loading(refitted)
+    for name in names:
+        assert torch.equal(getattr(refitted, name), getattr(fresh, name)), name
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("roll_as_layout_ops")
+def test_nvfp4_cutedsl_finalize_of_shared_experts() -> None:
+    """A shared (EPLB) FC2 scale is converted once, and FC1 is left to the hooks.
+
+    The resident slot gets the same raw data and is the reference. The
+    ``_prepare_shared_*`` hooks do the last FC1 conversion of a shared expert.
+    """
+    method = NVFP4CuteDslFusedMoEMethod()
+    method.block_scales_vec_size = 8
+    module = _LayoutModule()
+    shared_names = {
+        "fc1_weight": "local_shared_w3_w1_tensors",
+        "fc1_scale": "local_shared_w3_w1_scale_tensors",
+        "fc2_scale": "local_shared_w2_scale_tensors",
+    }
+    shared = {}
+    for seed, (part, name) in enumerate(_LAYOUT_PARTS.items()):
+        resident = getattr(module, name).data[0]
+        host = torch.zeros_like(resident).unsqueeze(0)
+        setattr(module, shared_names[part], host)
+        shared[part] = host[0]
+        for dst in (resident, shared[part]):
+            _load_raw_layout_part(method, module, part, dst, expert=0, seed=seed)
+
+    # The second finalize has no new tensors and must not change the result.
+    for _ in range(2):
+        method.process_weights_after_loading(module)
+        assert torch.equal(shared["fc2_scale"], module.w2_weight_scale[0])
+        for part in ("fc1_weight", "fc1_scale"):
+            resident = getattr(module, _LAYOUT_PARTS[part])[0]
+            assert not torch.equal(shared[part], resident), part
+            assert torch.equal(shared[part].roll(1, dims=0), resident), part

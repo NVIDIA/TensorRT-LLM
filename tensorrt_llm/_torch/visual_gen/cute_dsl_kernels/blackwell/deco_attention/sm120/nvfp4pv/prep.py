@@ -60,6 +60,7 @@ def run(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
 ) -> None:
     """Fill the operands of the attention kernel from raw BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128], in the
     buffers of the call.
@@ -67,4 +68,4 @@ def run(
     * Q' (q4, q_sf), score_scale (floored at 2^MIN_SCORE_LOG2), K', V' and the means (img, v4_scale).
     * lens: None, or the valid lengths (constants.Lens). comp: the compensation of the call (inputs.Compensation).
     """
-    chain.run(_host, _compiled, _HOST_BUFFERS, MIN_SCORE_LOG2, q, k, v, buffers, lens, comp)
+    chain.run(_host, _compiled, _HOST_BUFFERS, MIN_SCORE_LOG2, q, k, v, buffers, lens, comp, perm)

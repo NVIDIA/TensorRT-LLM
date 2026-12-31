@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from torch import nn
@@ -18,6 +18,14 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
     _qwen3vl_build_batched_input,
 )
+from tensorrt_llm._torch.models.multimodal_encoder_graph import (
+    PADDING_TOKEN_RESERVE,
+    EncoderGraphKey,
+    EncoderGraphTensorSpec,
+    MultimodalEncoderGraphRunner,
+)
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.utils import torch_compiling
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
@@ -25,6 +33,7 @@ from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
     from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2VLInputProcessorBase
+    from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 
 MEDIA_KEYS = {
     "image": ("pixel_values", "image_grid_thw"),
@@ -87,17 +96,30 @@ class QwenMultimodalModel(MultimodalModelForCausalLM):
         return {"raw_input_ids": raw_input_ids} if mm_inputs.inputs_embeds is not None else {}
 
 
+def frame_lengths(grid: list[tuple[int, int, int]]) -> list[int]:
+    """Return one patch count per frame in packed input order."""
+    return [height * width for frames, height, width in grid for _ in range(frames)]
+
+
 def frame_attention_args(
     grid: list[tuple[int, int, int]], device: torch.device
 ) -> dict[str, torch.Tensor | int]:
     """Each frame is one bidirectional context sequence in the packed attention call."""
-    frame_lengths = [h * w for t, h, w in grid for _ in range(t)]
+    return frame_args(frame_lengths(grid), device)
+
+
+def frame_args(lengths: list[int], device: torch.device) -> dict[str, torch.Tensor | int]:
+    """Build eager attention arguments for the patch count of each frame on the given device."""
     host_lengths = torch.tensor(
-        frame_lengths, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
+        lengths, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
     )
     device_lengths = host_lengths.to(device, non_blocking=True)
-    max_length = max(frame_lengths)
-    num_patches = sum(frame_lengths)
+    return _attention_args(host_lengths, device_lengths, max(lengths), sum(lengths))
+
+
+def _attention_args(
+    host_lengths: torch.Tensor, device_lengths: torch.Tensor, max_length: int, num_patches: int
+) -> dict[str, torch.Tensor | int]:
     return dict(
         sequence_length=device_lengths,
         context_lengths=device_lengths,
@@ -105,16 +127,65 @@ def frame_attention_args(
         host_context_lengths=host_lengths,
         host_request_types=torch.zeros_like(host_lengths),
         host_total_kv_lens=torch.tensor([num_patches, 0], dtype=torch.int32, device="cpu"),
-        max_num_requests=len(frame_lengths),
+        max_num_requests=len(host_lengths),
         max_context_length=max_length,
         max_seq_len=max_length,
         attention_window_size=max_length,
-        num_contexts=len(frame_lengths),
+        num_contexts=len(host_lengths),
         num_ctx_tokens=num_patches,
     )
 
 
+class _CopySite(device_copy.CopySiteEnum):
+    FRAME_LENGTHS = ("qwen4_exp.vision.frame_lengths", device_copy.Direction.H2D)
+
+
+class FrameMetadata(NamedTuple):
+    """Keep attention arguments, frame lengths and scratch space alive for one graph."""
+
+    args: dict[str, torch.Tensor | int]
+    host_lengths: torch.Tensor
+    lengths: torch.Tensor
+    workspace: torch.Tensor
+
+
+class FrameMetadataProvider:
+    """Prepare packed frame attention on the tower device for capture and replay."""
+
+    graph_critical_attrs = ("lengths", "workspace")
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+
+    def build(self, key: EncoderGraphKey) -> FrameMetadata:
+        """Allocate stable buffers for the contexts and patches in the capture key."""
+        host = torch.empty(key.num_contexts, dtype=torch.int32, device="cpu")
+        lengths = torch.empty_like(host, device=self.device)
+        # Every other context needs at least one patch.
+        args = _attention_args(
+            host, lengths, key.total_tokens - key.num_contexts + 1, key.total_tokens
+        )
+        workspace = torch.empty(0, dtype=torch.int8, device=self.device)
+        return FrameMetadata(args, host, lengths, workspace)
+
+    def refresh_in_place(self, metadata: FrameMetadata, padded_seq_lengths: Sequence[int]) -> None:
+        """Update both length buffers before replay, including the padding context."""
+        metadata.host_lengths.copy_(
+            torch.tensor(padded_seq_lengths, dtype=torch.int32, device="cpu")
+        )
+        device_copy.copy(
+            _CopySite.FRAME_LENGTHS,
+            metadata.lengths,
+            metadata.host_lengths,
+            snapshot=device_copy.snapshot_host,
+        )
+
+
 class VisionInputs(MultimodalEncoderMixin):
+    head_dim: int
+    hidden: int
+    w: nn.ParameterDict
+    _workspaces: dict[torch.cuda.Stream, torch.Tensor]
     merge: int
     patch: int
     pixel_width: int
@@ -135,6 +206,74 @@ class VisionInputs(MultimodalEncoderMixin):
     )
 
     build_batched_input = staticmethod(_qwen3vl_build_batched_input)
+
+    if TYPE_CHECKING:
+
+        def _run_blocks_eager(
+            self,
+            h: torch.Tensor,
+            attention_args: dict[str, torch.Tensor | int],
+            workspace: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+        ) -> torch.Tensor: ...
+
+    @staticmethod
+    def graph_patch_limit(config: MultimodalEncoderCudaGraphConfig) -> int:
+        """Return the real patch budget after the graph runner reserves space for padding."""
+        return VISION_CALL_MAX_PATCHES - (PADDING_TOKEN_RESERVE if config.enable_padding else 0)
+
+    def _build_blocks_graph_runner(
+        self, config: MultimodalEncoderCudaGraphConfig
+    ) -> MultimodalEncoderGraphRunner:
+        if self.encoder_cuda_graph_modality is None:
+            return super()._build_blocks_graph_runner(config)
+        limit = self.graph_patch_limit(config)
+        if config.buckets is not None:
+            if any(tokens > limit for tokens, _ in config.buckets):
+                raise ValueError(f"Vision graph buckets support at most {limit} real patches")
+        elif config.max_num_tokens is not None and config.max_num_tokens > limit:
+            config = config.model_copy(update={"max_num_tokens": limit})
+
+        def run(
+            inputs: Mapping[str, torch.Tensor], metadata: FrameMetadata
+        ) -> dict[str, torch.Tensor]:
+            return {
+                "x": self._run_blocks_eager(
+                    inputs["x"], metadata.args, metadata.workspace, inputs["cos"], inputs["sin"]
+                )
+            }
+
+        rope = EncoderGraphTensorSpec((self.head_dim // 2,), torch.float32)
+        return MultimodalEncoderGraphRunner(
+            config=config,
+            encoder_fn=run,
+            metadata_provider=FrameMetadataProvider(self.w["vis_pos"].device),
+            input_specs={
+                "x": EncoderGraphTensorSpec((self.hidden,), self.dtype),
+                "cos": rope,
+                "sin": rope,
+            },
+            output_specs={"x": 0},
+        )
+
+    def _run_blocks(
+        self, x: torch.Tensor, lengths: list[int], cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        """Replay the blocks on a hit. Otherwise, run them with the current stream's workspace."""
+        with torch_compiling(False):
+            if self._blocks_graph_runner is not None:
+                output = self._blocks_graph_runner.maybe_run(
+                    seq_lengths=lengths, inputs={"x": x, "cos": cos, "sin": sin}
+                )
+                if output is not None:
+                    return output["x"]
+            stream = torch.cuda.current_stream(x.device)
+            if stream not in self._workspaces:
+                self._workspaces[stream] = torch.empty(0, dtype=torch.int8, device=x.device)
+            return self._run_blocks_eager(
+                x, frame_args(lengths, x.device), self._workspaces[stream], cos, sin
+            )
 
     def _dummy_grid(
         self,
