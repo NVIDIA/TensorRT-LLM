@@ -652,10 +652,24 @@ void KvCache::activate()
             auto& storageMgr = mManager->storage();
             if (storageMgr.hasDiskReusePromotion())
             {
+                auto releaseOnFailure = FuncGuard(
+                    [&]()
+                    {
+                        if (locks.empty())
+                            return;
+                        if (mFinishEvent.has_value())
+                            locks.clear();
+                        else
+                        {
+                            auto scope = recordEventScope();
+                            locks.clear();
+                        }
+                    });
                 for (auto const& t : targets)
                 {
                     storageMgr.promoteOnReuseLock(*t.page);
                 }
+                releaseOnFailure.cancel();
             }
         }
         size_t idx = 0;
