@@ -1447,7 +1447,7 @@ class Gemma4TextModel(DecoderModel):
         for prev_layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
             object.__setattr__(prev_layer, "_next_input_layernorm", next_layer.input_layernorm)
             object.__setattr__(prev_layer, "_next_qkv_proj", next_layer.self_attn.qkv_proj)
-        # The KV-shared layers trail the stack; without any, this is the layer count.
+        # The first layer that shares K/V starts the read-only part of the stack.
         self.num_kv_writing_layers = next(
             (idx for idx, layer in enumerate(self.layers) if layer.is_kv_shared_layer),
             len(self.layers),
@@ -1569,14 +1569,13 @@ class Gemma4TextModel(DecoderModel):
         """Run the decoder layers and the final norm.
 
         Args:
-            last_rows_only: Return the last row of every sequence only. The KV-shared layers,
-                which write no K/V, then run on those rows alone. It needs causal attention, a
-                step that ``attn_metadata.can_present_last_rows()`` holds for, and a model
-                whose trailing layers, but not all layers, are KV-shared.
+            last_rows_only: Run the trailing KV-shared layers on one row per sequence.
+                This requires causal attention and a backend that supports
+                ``attn_metadata.can_present_last_rows()``.
 
         Returns:
-            Normalized hidden states [num_tokens, hidden_size]; [num_seqs, hidden_size] with
-            ``last_rows_only``.
+            Normalized hidden states of shape [num_tokens, hidden_size].
+            With ``last_rows_only``, the first dimension is num_seqs.
         """
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -1621,12 +1620,12 @@ class Gemma4TextModel(DecoderModel):
             **kwargs,
         )
         if last_rows_only:
-            # The K/V that the KV-shared layers read is written: they compute the last row of
-            # every sequence from the same rows of their inputs.
+            # Earlier layers have written all K/V. The remaining layers need only
+            # the query for the last token of each sequence.
             last_rows = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
             hidden_states = hidden_states.index_select(0, last_rows)
             if pre_normed is not None:
-                # An FP8 input norm does not follow the rows: the layer computes its own.
+                # The next layer recomputes its input norm for FP8.
                 pre_normed = (
                     pre_normed.index_select(0, last_rows)
                     if pre_normed.dtype == hidden_states.dtype
@@ -1752,8 +1751,6 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         )
         super().__init__(Gemma4TextModel(model_config), model_config)
         self.logits_processor.allow_context_logits_plan = False
-        # Opt-in: prefill runs the KV-shared layers on the last row of every sequence only
-        # (see _reads_last_rows_only).
         self.kv_shared_last_rows_enabled = (
             os.environ.get("TRTLLM_GEMMA4_KV_SHARED_LAST_ROWS_ENABLED", "0") == "1"
         )
@@ -1966,17 +1963,15 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         has_local_mask: bool,
         has_lora: bool,
     ) -> bool:
-        """Whether a step reads only the last row of every sequence from the KV-shared layers.
+        """Check whether the KV-shared layers can process one row per sequence.
 
-        Such a step runs them on those rows alone (``Gemma4TextModel.forward`` with
-        ``last_rows_only``), where ``TRTLLM_GEMMA4_KV_SHARED_LAST_ROWS_ENABLED=1`` enabled it.
-        Every row is needed for context logits, by a speculative decoding worker and for its
-        captured hidden states. A step with LoRA adapters, with attention DP, with a
-        bidirectional mask or under a compiled or captured forward keeps every row as well:
-        their inputs are laid out for the full rows.
+        Context logits and speculative decoding can consume intermediate rows.
+        Keep the full layout for masks, adapters, attention DP and graph execution.
+        Only backends with the AttentionMetadata interface can present last rows.
         """
         return (
             self.kv_shared_last_rows_enabled
+            and isinstance(attn_metadata, AttentionMetadata)
             and 0 < self.model.num_kv_writing_layers < len(self.model.layers)
             and attn_metadata.num_contexts > 0
             and attn_metadata.num_tokens > attn_metadata.num_seqs

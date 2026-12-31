@@ -786,12 +786,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         return self._positions[:self.num_tokens]
 
     def can_present_last_rows(self) -> bool:
-        """Whether ``presented_last_rows`` can present this prepared step.
-
-        It needs a paged KV cache whose page table holds the logical KV
-        lengths and one query token per generation request, and leaves out
-        CUDA graph metadata, draft views and mixed-precision staging copies.
-        """
+        """Check that each generation request has one query and a supported cache layout."""
         return (self.kv_cache_manager is not None and not self.is_cross
                 and not self.is_cuda_graph and not self._is_shared_kv_draft_view
                 and not self._is_separate_kv_draft_view
@@ -801,13 +796,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
     @contextlib.contextmanager
     def presented_last_rows(self) -> Iterator["FlashInferAttentionMetadata"]:
-        """Prepare and yield a generation-only metadata of one query token per sequence, its last.
+        """Plan decode on a separate view of the same KV cache.
 
-        A decode call is planned from the page table of the generation
-        requests, so the presentation is a second metadata object over the
-        same KV cache manager, prepared like a generation step in which every
-        sequence already holds all its tokens of this step but the last. It is
-        created on first use and prepared again on every call.
+        Each sequence has one query. Count every earlier token as cached.
+        Reuse the metadata object and refresh its page tables for each step.
         """
         view = self._last_rows_metadata
         if view is None or view.kv_cache_manager is not self.kv_cache_manager:

@@ -301,6 +301,13 @@ class TestGemma4HFComparison(unittest.TestCase):
                 attn_metadata=attn_metadata,
                 return_context_logits=return_context_logits,
             )
+        # A later consumer of the same metadata must see the original packed step.
+        self.assertEqual(attn_metadata.num_contexts, num_contexts)
+        self.assertEqual(attn_metadata.num_generations, len(request_ids) - num_contexts)
+        self.assertEqual(attn_metadata.num_tokens, input_ids.numel())
+        self.assertEqual(
+            attn_metadata.num_ctx_tokens, sum(ids.numel() for ids in token_ids[:num_contexts])
+        )
         return logits, layer_rows
 
     def _assert_layer_rows(

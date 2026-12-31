@@ -2052,13 +2052,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
              self.max_num_sequences) = saved
 
     def can_present_last_rows(self) -> bool:
-        """Whether ``presented_last_rows`` can present this prepared step.
-
-        It needs a paged KV cache and one query token per generation request,
-        and leaves out the layouts whose generation calls read more than the KV
-        lengths and block tables: CUDA graphs, beam search, speculative
-        decoding, Helix and locality domains.
-        """
+        """Check that each generation request has one query and a supported cache layout."""
         return (self.kv_cache_manager is not None and not self.is_cross
                 and not self.is_cuda_graph and self.beam_width == 1
                 and not self.use_spec_decoding and not self.enable_helix
@@ -2067,13 +2061,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
 
     @contextlib.contextmanager
     def presented_last_rows(self) -> Iterator["TrtllmAttentionMetadata"]:
-        """Temporarily present every sequence as a generation request of one query token, its last.
+        """Treat each sequence as a single-query generation request inside this block.
 
-        prepare() left the KV length and the block table of every sequence as
-        this step leaves them, and a generation call reads exactly those, so
-        only the phase split changes: no context request and ``num_seqs``
-        generation requests. This metadata itself is yielded and restored on
-        exit.
+        ``prepare()`` already includes the current step in the KV lengths and block tables.
+        Only the counts and host metadata that distinguish context from generation change.
         """
         num_seqs = self.num_seqs
         saved = (self._num_contexts, self._num_generations,

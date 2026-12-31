@@ -522,29 +522,29 @@ DFlash, DSpark and suffix automata. The builder raises
 CSA2 with MTP-Eagle, tree drafting, ragged verification, beam search and Helix.
 Multi-query speculative attention requires an SM100-family GPU.
 
-#### 3.1.3 Last-row presentation
+#### 3.1.3 Last-row queries in KV-shared layers
 
-A layer that writes no K/V (a Q-only layer over the K/V of another layer, such
-as a Gemma4 KV-shared layer) can compute only the last output row of every
-sequence of a prepared step. `AttentionMetadata.presented_last_rows()` yields
-the metadata for that call: a generation-only step in which every sequence,
-context or generation, is one request with one query token and the KV length
-the step leaves it with. The caller passes the last row of every sequence as
-the query, after the layers that write the K/V have run on the step's own
-metadata, and only where `can_present_last_rows()` holds. Gemma4 does so for
-the prefill of its KV-shared layers when
-`TRTLLM_GEMMA4_KV_SHARED_LAST_ROWS_ENABLED=1` is set.
+The final KV-shared layers in Gemma 4 E2B and E4B read K/V from earlier layers.
+They never write K/V. When prefill only needs last-token logits, these layers
+can process one query per sequence. Set
+`TRTLLM_GEMMA4_KV_SHARED_LAST_ROWS_ENABLED=1` before model construction to
+enable this path. It is off by default.
 
-`TrtllmAttentionMetadata` presents itself in place: `prepare()` already holds
-the KV lengths and block tables a generation call reads, so only the phase
-split (`num_contexts`, `num_generations`, the token counts and the host request
-types) changes inside the `with` block. `FlashInferAttentionMetadata` plans
-decode calls from the page table of its generation requests, so it prepares a
-second metadata object over the same KV cache manager, created on first use.
-Neither presents CUDA graph metadata, cross attention, or a step whose
-generation requests carry more than one query token; TRTLLM also leaves out
-beam search, speculative decoding, Helix and locality domains, and FlashInfer
-draft views, reservation-width page tables and mixed-precision staging.
+1. Run the layers that write K/V with all input rows and the original metadata.
+2. Check `attn_metadata.can_present_last_rows()` before using the context manager.
+3. Gather the last row of each sequence in batch order.
+4. Run the KV-shared layers inside `with attn_metadata.presented_last_rows() as view:`.
+
+The view describes a generation step with one query per sequence.
+Each query attends to the same cached tokens as the last query of the full step.
+`TrtllmAttentionMetadata` reuses the block tables and KV lengths.
+It restores the original metadata when the context manager exits.
+`FlashInferAttentionMetadata` prepares a separate decode plan over the same KV cache.
+
+Gemma 4 keeps all rows for context logits, speculative decoding, bidirectional masks,
+LoRA, attention DP, padded inputs, compiled forwards and CUDA graphs.
+Backends without this interface, including `TrtllmCoreMetadata`, keep all rows.
+Decode kernels can round differently from prefill kernels.
 
 ### 3.2 KV-cache and decode-time semantics
 

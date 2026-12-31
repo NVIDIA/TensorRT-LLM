@@ -416,20 +416,14 @@ class AttentionMetadata:
 
     def presented_last_rows(
             self) -> contextlib.AbstractContextManager["AttentionMetadata"]:
-        """Present this prepared step with the last query row of every sequence only.
+        """Yield metadata for one query per sequence over the full KV cache.
 
-        The context manager yields the metadata of a generation-only step over
-        the same KV cache: every sequence, context or generation, is one
-        request with one query token, its last, and the KV length this step
-        leaves it with. A layer that writes no K/V of its own (a Q-only layer
-        over the K/V of another layer) computes the last output row of every
-        sequence on it, once the layers that write the K/V it reads have run
-        on this metadata. The yielded metadata is valid inside the ``with``
-        block only.
+        Check ``can_present_last_rows()`` before entering the context manager.
+        Use this view only inside the block, after all layers that write K/V have run.
+        Pass the last row of each sequence in batch order to layers that only read K/V.
 
         Raises:
-            NotImplementedError: The backend has no such presentation; check
-                ``can_present_last_rows`` first.
+            NotImplementedError: The backend does not support last-row queries.
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot present the last rows of a step.")
