@@ -212,8 +212,9 @@ _MAX_REDIRECTS = 5
 # Compressed formats such as FLAC can expand a few hundred kilobytes into
 # gigabytes of samples, so decoded audio needs its own limit. The value is the
 # sample count of _MAX_RESPONSE_BYTES of 16-bit PCM, about 100 Mi samples, or
-# 800 MiB as float64.
+# 400 MiB as float32.
 _MAX_AUDIO_SAMPLES = _MAX_RESPONSE_BYTES // 2
+_AUDIO_DTYPE = np.dtype(np.float32)
 
 # Frame count that libsndfile reports when a file does not state its length,
 # such as a FLAC stream whose STREAMINFO total is 0.
@@ -1955,7 +1956,7 @@ class _BoundedAudioSoundFile(soundfile.SoundFile):
 
 
 def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
-    """Decode audio like ``soundfile.read`` with a cap on decoded samples.
+    """Decode audio to float32 with a cap on the number of samples.
 
     A file whose header reports more than ``_MAX_AUDIO_SAMPLES`` samples is
     rejected before any samples are read. For a file of unknown length, the
@@ -1971,7 +1972,7 @@ def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
         max_frames = _MAX_AUDIO_SAMPLES // audio_file.channels
         if audio_file.frames != _SF_UNKNOWN_FRAMES and audio_file.frames > max_frames:
             raise ValueError(too_many_samples)
-        data = audio_file.read(frames=max_frames + 1)
+        data = audio_file.read(frames=max_frames + 1, dtype=_AUDIO_DTYPE.name)
         samplerate = audio_file.samplerate
     if len(data) > max_frames:
         raise ValueError(too_many_samples)
@@ -2200,6 +2201,19 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
             merged.update(runtime_kwargs)
         return merged
 
+    _sourced = False
+
+    def sourced(self) -> Self:
+        """Return a copy for the hashing wrapper.
+
+        Its `load_bytes` returns an internal `ImageData` or `AudioData` with the digest
+        of the encoded bytes. A loader that hands media to a caller stays plain.
+        `VideoMediaIO` always records the digest and ignores this setting.
+        """
+        loader = copy.copy(self)
+        loader._sourced = True
+        return loader
+
     @abstractmethod
     def load_bytes(self, data: bytes) -> _MediaT:
         """Decode media from raw bytes."""
@@ -2333,20 +2347,8 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
             .to(device=self._device)
         )
 
-    # Whether a loaded image carries the digest of its encoded bytes.
-    _sourced = False
     # Whether `load_base64` enforces `_MAX_RESPONSE_BYTES`.
     _limit_base64 = False
-
-    def sourced(self) -> Self:
-        """Return a copy whose images carry the digest of their encoded bytes.
-
-        The copy returns an internal `ImageData` for the hashing wrapper. A
-        loader that hands images to a caller stays plain.
-        """
-        loader = copy.copy(self)
-        loader._sourced = True
-        return loader
 
     def with_base64_limit(self) -> Self:
         """Return a copy whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
@@ -2378,7 +2380,7 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         return self.load_bytes(base64.b64decode(data))
 
 
-class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
+class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
     """I/O for the audio modality."""
 
     _data_uri_mime_prefix: ClassVar[Optional[str]] = "audio/"
@@ -2394,11 +2396,14 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                 sorted(kwargs),
             )
 
-    def load_bytes(self, data: bytes) -> Tuple[np.ndarray, int]:
+    def load_bytes(self, data: bytes) -> tuple[np.ndarray, int] | AudioData:
         try:
-            return self._read(BytesIO(data))
+            audio = self._read(BytesIO(data))
         except soundfile.LibsndfileError:
             raise ValueError("Invalid audio data") from None
+        if self._sourced:
+            return AudioData(*audio, raw_bytes_hash=MultimodalHasher.source_digest(data).hex())
+        return audio
 
     def _read(self, source: Union[BytesIO, str]) -> Tuple[np.ndarray, int]:
         if self._decoded_memory_reserver is None:
@@ -2406,7 +2411,7 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
 
         reservation = None
         try:
-            # Read metadata and samples from the same handle. Reserve the float64
+            # Read metadata and samples from the same handle. Reserve the decoded
             # output before allocation; libsndfile's internal buffers are excluded.
             with _BoundedAudioSoundFile(source) as audio:
                 frames, channels = audio.frames, audio.channels
@@ -2419,10 +2424,10 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                         f"Audio input decodes to more than {_MAX_AUDIO_SAMPLES} samples "
                         f"(frames x channels), the maximum allowed."
                     )
-                decoded_bytes = frames * channels * np.dtype(np.float64).itemsize
+                decoded_bytes = frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = self._decoded_memory_reserver(decoded_bytes, decoded_bytes)
                 shape = (frames,) if channels == 1 else (frames, channels)
-                samples = np.empty(shape, dtype=np.float64)
+                samples = np.empty(shape, dtype=_AUDIO_DTYPE)
                 decoded = audio.read(frames=frames, out=samples)
                 if decoded.shape != samples.shape:
                     # Compressed headers may overestimate frames. Drop the decoder's
@@ -2456,11 +2461,11 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
         try:
             while True:
                 chunk_frames = min(16384, max_frames + 1 - total_frames)
-                chunk_bytes = chunk_frames * channels * np.dtype(np.float64).itemsize
+                chunk_bytes = chunk_frames * channels * _AUDIO_DTYPE.itemsize
                 reservation = reserver(chunk_bytes, chunk_bytes)
                 reservations.append((reservation, 0))
                 shape = (chunk_frames,) if channels == 1 else (chunk_frames, channels)
-                samples = np.empty(shape, dtype=np.float64)
+                samples = np.empty(shape, dtype=_AUDIO_DTYPE)
                 decoded = audio.read(frames=chunk_frames, out=samples)
                 read_frames = len(decoded)
                 if total_frames + read_frames > max_frames:
@@ -2485,7 +2490,7 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                 concatenation_reservation = None
             else:
                 shape = (0,) if channels == 1 else (0, channels)
-                result = np.empty(shape, dtype=np.float64)
+                result = np.empty(shape, dtype=_AUDIO_DTYPE)
             for reservation, size in reservations:
                 reservation.commit(size)
             return result, audio.samplerate

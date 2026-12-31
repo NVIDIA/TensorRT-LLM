@@ -188,7 +188,7 @@ class TestLoadImageLocalFile:
 
 def test_offline_image_audio_fetches_audio_once(monkeypatch):
     source = BytesIO()
-    samples = np.zeros(16)
+    samples = np.zeros(16, dtype=np.float32)
     soundfile.write(source, samples, 16000, format="WAV")
     fetch = Mock(return_value=Mock(content=source.getvalue()))
     monkeypatch.setattr(media_io_module, "_safe_request_get", fetch)
@@ -209,17 +209,47 @@ def test_offline_image_audio_fetches_audio_once(monkeypatch):
     fetch.assert_called_once_with(url)
     (audio,) = request["multi_modal_data"]["audio"]
     assert audio[1] == 16000
-    np.testing.assert_array_equal(audio[0], samples)
+    np.testing.assert_array_equal(audio[0], samples, strict=True)
 
 
 class TestAsyncLoadAudio:
     @pytest.mark.asyncio
-    async def test_load_audio_from_file(self):
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            wav_path = _make_audio_file(f.name)
-        audio_array, sample_rate = await async_load_audio(wav_path)
-        assert isinstance(audio_array, np.ndarray)
-        assert sample_rate == 16000  # matches the sr=16000 used in _make_audio_file
+    async def test_load_audio_from_file(self, tmp_path):
+        from tensorrt_llm.evaluate.audio_asr import _get_audio_data
+
+        path = tmp_path / "input.wav"
+        _make_audio_file(str(path))
+        data = path.read_bytes()
+        expected, rate = soundfile.read(str(path))
+        for samples, sample_rate in (
+            utils_module.load_audio(str(path)),
+            await async_load_audio(str(path)),
+            await async_load_audio(base64.b64encode(data).decode(), is_base64=True),
+            _get_audio_data({"bytes": data}, str(tmp_path)),
+        ):
+            assert sample_rate == rate == 16000
+            np.testing.assert_array_equal(samples, expected.astype(np.float32), strict=True)
+
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_load_audio_from_http(self, tmp_path, use_async):
+        path = tmp_path / "input.wav"
+        _make_audio_file(str(path))
+        expected, rate = utils_module.load_audio(str(path))
+        data = path.read_bytes()
+        url = "https://example.test/input.wav"
+
+        if use_async:
+            with patch.object(utils_module, "_safe_aiohttp_get", return_value=data):
+                samples, sample_rate = await async_load_audio(url)
+        else:
+            response = Mock(content=data)
+            with patch.object(media_io_module, "_safe_request_get", return_value=response):
+                samples, sample_rate = utils_module.load_audio(url)
+
+        assert sample_rate == rate == 16000
+        assert samples.dtype == np.float32
+        np.testing.assert_array_equal(samples, expected, strict=True)
 
     @pytest.mark.asyncio
     async def test_cpu_work_runs_in_executor(self):
