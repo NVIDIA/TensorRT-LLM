@@ -81,6 +81,30 @@ cache_publish() {
     for entry in "${cacheWriters[@]}"; do
         IFS=: read -r name handoff root policy <<< "$entry"
         [[ "$name" == "$2" ]] || continue
+        # Infra provisions this directory outside the checkout. Never execute the
+        # workspace adapter or load test-container dependencies on the host.
+        local writers=/opt/trtllm-ci/cache-writers image=${enrootImagePath##*/}
+        if [[ $name == kernel_cache && -d $writers ]]; then
+            if [[ ! $image =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*[.]sqsh$ || ! -f $writers/$image.pyz ]]; then
+                echo "[shared_cache] No approved host writer for this image. Skipping publication."
+                continue
+            fi
+            cache_one_per_node --time=00:05:00 --export=NONE --chdir=/ \
+                /usr/bin/python3 -IS -c '
+import pathlib, runpy, stat, sys
+bundle = pathlib.Path(sys.argv.pop(1))
+# Verify the local installation on every node before importing any writer code.
+for path in (*reversed(bundle.parents), bundle):
+    info = path.lstat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+        raise PermissionError(path)
+if not stat.S_ISREG(info.st_mode):
+    raise PermissionError(bundle)
+runpy.run_path(str(bundle), run_name="__main__")
+' "$writers/$image.pyz" "$root" "$policy" ||
+                echo "[shared_cache] Host writer failed. Keeping the test result."
+            continue
+        fi
         # Each fresh container sees only its own input, policy and writable destination.
         TRTLLM_CACHE_POLICY="$policy" cache_one_per_node --time=00:25:00 --export=TRTLLM_CACHE_POLICY \
             --container-image="$enrootImagePath" --no-container-mount-home --container-workdir=/tmp \

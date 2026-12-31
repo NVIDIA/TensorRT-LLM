@@ -17,6 +17,7 @@
 
 import argparse
 import base64
+import contextlib
 import fcntl
 import hashlib
 import importlib.metadata
@@ -39,7 +40,12 @@ from pathlib import Path
 if sys.version_info >= (3, 14):
     from compression import zstd
 else:
-    from backports import zstd
+    try:
+        from backports import zstd
+    except ModuleNotFoundError:
+        if not sys.flags.no_site:
+            raise
+        zstd = None
 
 ROOT = Path("/ci-cache/kernel_cache")
 LOCAL = Path("/tmp/trtllm_shared/kernel_cache/data")
@@ -68,7 +74,7 @@ def runtime():
     return None
 
 
-def pools(module, root: Path, local: Path) -> dict:
+def pools(module, root: Path, local: Path, profile=None) -> dict:
     """Return compatibility and local directories keyed by sub-cache name."""
 
     def available(env, directory):
@@ -79,13 +85,13 @@ def pools(module, root: Path, local: Path) -> dict:
         return os.getenv(env) in (None, "", str(directory))
 
     if module:
-        versions = module.node_versions()
+        versions = profile["versions"] if profile else module.node_versions()
         if not versions:
             return {}
         # Use the runtime's compatibility key, but keep CI archives outside its CAS layout.
         # Triton keys individual kernels by source, compiler options and target.
-        sources = module.source_digests()
-        dirs = module.cache_dirs(local, sources, module.nvcc_digest(os.environ))
+        sources = profile["sources"] if profile else module.source_digests()
+        dirs = module.cache_dirs(local, sources, versions["nvcc"])
         result = {}
         for env, kind in module.unit_types(root, versions, sources).items():
             if env not in dirs or not available(env, dirs[env]):
@@ -296,6 +302,24 @@ def capacity(root: Path, name: str, app: dict, size: int) -> bool:
     )
 
 
+@contextlib.contextmanager
+def compressed_archive(path):
+    if zstd is not None:
+        with zstd.open(path, "wb", level=1) as stream:
+            yield stream
+        return
+    with (
+        path.open("xb") as output,
+        subprocess.Popen(
+            ["/usr/bin/zstd", "-q", "-1", "-c"], stdin=subprocess.PIPE, stdout=output
+        ) as process,
+    ):
+        with process.stdin as stream:
+            yield stream
+        if process.wait():
+            raise OSError("Host compression failed")
+
+
 def publish(root, rel, app, name, files, identity, *, keys=None, retired=None, created_at=None):
     """Link the completed archive first, then publish its small visibility record."""
     pool = root / rel
@@ -315,7 +339,7 @@ def publish(root, rel, app, name, files, identity, *, keys=None, retired=None, c
         raise OSError("Insufficient cache capacity")
     with tempfile.TemporaryDirectory(dir=pool) as tmp:
         archive = Path(tmp) / target.name
-        with zstd.open(archive, "wb", level=1) as out, tarfile.open(fileobj=out, mode="w|") as tar:
+        with compressed_archive(archive) as out, tarfile.open(fileobj=out, mode="w|") as tar:
             for item, path in files.items():
                 info = tarfile.TarInfo(item)
                 info.size = path.stat().st_size
@@ -347,7 +371,7 @@ def publish(root, rel, app, name, files, identity, *, keys=None, retired=None, c
     return True
 
 
-def triton_units(directory: Path) -> dict:
+def triton_units(directory: Path, original=None) -> dict:
     """Accept only finalized Triton groups with all their child files present."""
     units = {}
     for group in directory.glob("*/__grp__*.json"):
@@ -372,7 +396,8 @@ def triton_units(directory: Path) -> dict:
             continue
         # Older Triton versions persist absolute paths. Newer versions store just names.
         if isinstance(children, dict) and any(
-            path != str(group.parent / filename) for filename, path in children.items()
+            path != str((original or directory) / group.parent.name / filename)
+            for filename, path in children.items()
         ):
             continue
         files = {str(Path(group.parent.name) / n): group.parent / n for n in names}
@@ -381,10 +406,10 @@ def triton_units(directory: Path) -> dict:
     return units
 
 
-def local_units(directory, module, cache, name):
+def local_units(directory, module, cache, name, original=None):
     """Use the runtime's unit boundaries, then retain portable, finalized outputs."""
     if name == "triton":
-        return triton_units(directory)
+        return triton_units(directory, original)
     if not directory.is_dir():
         return {}
     allowed = {
@@ -402,7 +427,9 @@ def local_units(directory, module, cache, name):
             if len(Path(key).parts) == 3:
                 parent = (directory / key).parent
                 if parent not in nested:
-                    nested[parent] = triton_units(parent)
+                    nested[parent] = triton_units(
+                        parent, original / parent.relative_to(directory) if original else None
+                    )
                 files = nested[parent].get(Path(key).name, {})
                 if files:
                     units[key] = {str(p.relative_to(directory)): p for p in files.values()}
@@ -446,13 +473,13 @@ def local_units(directory, module, cache, name):
     return units
 
 
-def inspect_local(root, local, app, module, identity=None):
+def inspect_local(root, local, app, module, identity=None, *, profile=None):
     """Count observed reads separately from loaded files. Publish only new complete units."""
     marker = local / READY
     check_path(marker, local)
     loaded = json.loads(marker.read_text())
     result = {}
-    for name, (rel, directory, cache) in pools(module, root, local).items():
+    for name, (rel, directory, cache) in pools(module, root, local, profile).items():
         if (
             name not in loaded
             or loaded[name]["pool"] != str(rel)
@@ -476,7 +503,13 @@ def inspect_local(root, local, app, module, identity=None):
             "observed_reads": len(used),
             "observed_units": len({unit(module, cache, f) for f in used}),
         }
-        units = local_units(directory, module, cache, name)
+        units = local_units(
+            directory,
+            module,
+            cache,
+            name,
+            LOCAL / directory.relative_to(local) if profile else None,
+        )
         new = {k: g for k, g in units.items() if g.keys().isdisjoint(old)}
         result[name].update(
             new_units=len(new),
@@ -641,6 +674,22 @@ def rebuild(root, rel, operation, request, policy, dry, work):
     }
 
 
+def writer_identity(request):
+    if not re.fullmatch("[1-9][0-9]*", request["build"]):
+        raise ValueError("Invalid build")
+    identity = "_".join(
+        [
+            request["build"],
+            hashlib.sha256((request["job"] + "/" + request["stage"]).encode()).hexdigest()[:16],
+            os.environ["SLURM_JOB_ID"],
+            os.environ["SLURM_NODEID"],
+        ]
+    )
+    if not re.fullmatch("[0-9a-f_]+", identity):
+        raise ValueError("Invalid writer identity")
+    return identity
+
+
 def execute(operation, request):
     if request["api_version"] != 1 or request["app"]["name"] != "kernel_cache":
         raise ValueError("Unsupported adapter")
@@ -676,16 +725,7 @@ def execute(operation, request):
         result = inspect_local(ROOT, LOCAL, app, module)
     elif operation == "store" and re.fullmatch(r"[0-9]+", request["build"]):
         check_path(ROOT, ROOT)
-        identity = "_".join(
-            [
-                request["build"],
-                hashlib.sha256((request["job"] + "/" + request["stage"]).encode()).hexdigest()[:16],
-                os.environ["SLURM_JOB_ID"],
-                os.environ["SLURM_NODEID"],
-            ]
-        )
-        if not re.fullmatch("[0-9a-f_]+", identity):
-            raise ValueError("Invalid writer identity")
+        identity = writer_identity(request)
         result = inspect_local(ROOT, LOCAL, app, module, identity)
     else:
         raise ValueError("Invalid cache operation")

@@ -110,13 +110,17 @@ def test_stage_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_rank_gate_and_writer_mounts(tmp_path: Path) -> None:
+    helper = (SCRIPTS / "slurm_cache_sbatch.sh").read_text()
+    (tmp_path / "helper.sh").write_text(
+        helper.replace("/opt/trtllm-ci/cache-writers", "$jobWorkspace/writers")
+    )
     subprocess.run(
         [
             "bash",
             "-c",
             r"""
 set -euo pipefail
-source "$1/slurm_cache_sbatch.sh"
+source "$2/helper.sh"
 source "$1/slurm_shared_cache.sh"
 jobWorkspace=$2
 SLURM_JOB_ID=123
@@ -163,6 +167,17 @@ grep -q -- '--ntasks-per-node=1' "$jobWorkspace/calls"
 grep -q -- '--export=TRTLLM_CACHE_POLICY ' "$jobWorkspace/calls"
 if grep -q -- '--container-name' "$jobWorkspace/calls"; then exit 1; fi
 grep -Fq -- "--container-mounts=$localMount:ro,$kernelMount:rw " "$jobWorkspace/calls"
+TRTLLM_CACHE_WRITEBACK=123_0
+mkdir "$jobWorkspace/writers"
+enrootImagePath=/images/pilot.sqsh
+: > "$jobWorkspace/calls"
+cache_publish 2 kernel_cache workspace-code
+test ! -s "$jobWorkspace/calls"
+touch "$jobWorkspace/writers/pilot.sqsh.pyz"
+cache_publish 2 kernel_cache workspace-code
+grep -Fq -- '--export=NONE --chdir=/ /usr/bin/python3 -IS' "$jobWorkspace/calls"
+grep -Fq -- 'pilot.sqsh.pyz' "$jobWorkspace/calls"
+if grep -Eq 'workspace-code|--container-' "$jobWorkspace/calls"; then exit 1; fi
 """,
             "bash",
             str(SCRIPTS),
