@@ -4081,3 +4081,545 @@ def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
     for rank in range(3):
         assert rows[rank]["moeLoadBalancerStats"] == counters[rank]
     assert "moeLoadBalancerStats" not in rows[3]
+
+
+class TestConversationAwareHybridPrefixRouting:
+    """Tests for ConversationAwareADPRouter hybrid KV-prefix probing and routing."""
+
+    @staticmethod
+    def _make_hybrid_router(
+        tp_size=2,
+        matches_by_rank=None,
+        new_conv_placement="round_robin",
+        load_balance_weight=0.0,
+        match_rate_threshold=0.1,
+        has_cp_helix=False,
+        enable_block_reuse=True,
+        cached_token_weight=0.0,
+    ):
+        dist = _mock_dist(tp_rank=0, tp_size=tp_size, has_cp_helix=has_cp_helix)
+        matches_by_rank = matches_by_rank or {}
+
+        def fake_allgather(local):
+            req_ids = [local[i] for i in range(0, len(local), 2)]
+            gathered = []
+            for rank in range(tp_size):
+                rank_map = matches_by_rank.get(rank, {})
+                row = []
+                for rid in req_ids:
+                    row.extend([rid, rank_map.get(rid, 0)])
+                gathered.append(row)
+            return gathered
+
+        dist.tp_allgather = Mock(side_effect=fake_allgather)
+        kv_mgr = Mock()
+        kv_mgr.enable_block_reuse = enable_block_reuse
+        kv_mgr.probe_prefix_match_length = Mock(return_value=0)
+        router = ConversationAwareADPRouter(
+            dist=dist,
+            has_seq_slot_headroom=True,
+            new_conv_placement=new_conv_placement,
+            cached_token_weight=cached_token_weight,
+            kv_cache_manager=kv_mgr,
+            load_balance_weight=load_balance_weight,
+            match_rate_threshold=match_rate_threshold,
+        )
+        return router, dist, kv_mgr
+
+    @staticmethod
+    def _make_prompt_item(
+        req_id,
+        conversation_id,
+        tokens,
+        *,
+        with_array=True,
+        with_list=True,
+        lora_task_id=None,
+        cache_salt=None,
+    ):
+        arr = np.asarray(tokens, dtype=np.int32)
+        tok_list = list(tokens)
+
+        class _Req:
+            def __init__(self):
+                self.py_scheduling_params = None
+                self.py_conversation_params = (
+                    ConversationParams(conversation_id=conversation_id)
+                    if conversation_id is not None
+                    else None
+                )
+                self.lora_config = (
+                    SimpleNamespace(task_id=lora_task_id) if lora_task_id is not None else None
+                )
+                self.cache_salt = cache_salt
+                self.py_orig_prompt_len = len(tok_list)
+                self.py_uncached_prefill_tokens = None
+
+            @property
+            def num_input_tokens(self):
+                return len(tok_list)
+
+        req = _Req()
+        if with_list:
+            req.input_token_ids = tok_list
+        if with_array:
+            req.get_input_token_ids_array = Mock(return_value=arr)
+        return RequestQueueItem(id=req_id, request=req)
+
+    def test_unbound_request_hits_prefix_match_and_subtracts_token_load(self):
+        """Unbound request above match_rate_threshold routes to matched rank, binds it,
+        and only adds uncached tokens (prompt_len - matched_len) to token_load."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 0, 2: 0}, 1: {1: 900, 2: 0}},
+            new_conv_placement="least_tokens",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+        )
+        assert router.needs_prefix_matches is True
+        assert router.reads_prompt_tokens is True
+
+        # Req 1 (1000 tokens, 900 cached on rank 1) -> net load added on rank 1 is 100.
+        # Rank 0 already has 500 active tokens; rank 1 has 0.
+        # Req 2 (1000 tokens, no cache hits) falls back to least_tokens:
+        #   with subtraction: rank 1 has 100 < rank 0's 500 -> req 2 lands on rank 1.
+        #   without subtraction: rank 1 would have 1000 > rank 0's 500 -> req 2 would go to rank 0.
+        req1 = self._make_prompt_item(1, "subagent-1", range(1000))
+        req2 = self._make_prompt_item(2, "fresh-conv", range(1000))
+        router.gather_prefix_matches([req1, req2])
+        all_new, _ = router.route_requests(
+            all_rank_states=[
+                RankState(rank=0, num_active_requests=1, num_active_tokens=500),
+                RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+            ],
+            new_requests=[req1, req2],
+            max_num_active_requests=8,
+        )
+        assert req1 in all_new[1]
+        assert req2 in all_new[1]
+        assert router._conv_to_rank["subagent-1"] == 1
+        assert router._conv_to_rank["fresh-conv"] == 1
+        # Prefix matches are cleared after route_requests to prevent stale reuse.
+        assert router._all_ranks_prefix_matches == []
+
+    def test_least_prefill_publishes_uncached_estimate_without_double_subtraction(self):
+        """Under least_prefill, matched_len reduces py_uncached_prefill_tokens once
+        and does not double-subtract from token_load."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 0, 2: 0}, 1: {1: 600, 2: 0}},
+            new_conv_placement="least_prefill",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+        )
+        # Req 1 has 1000 tokens, 600 matched on rank 1 -> uncached = 400.
+        # Rank 0 starts with 200 active tokens, rank 1 with 0.
+        # With single subtraction: rank 1 has 400 > rank 0's 200 -> req 2 goes to rank 0.
+        # With double subtraction: rank 1 would clamp to 0 < 200 -> req 2 would go to rank 1.
+        req1 = self._make_prompt_item(1, "sub-lp", range(1000))
+        req2 = self._make_prompt_item(2, "other-lp", range(1000))
+        router.gather_prefix_matches([req1, req2])
+        all_new, _ = router.route_requests(
+            all_rank_states=[
+                RankState(rank=0, num_active_requests=1, num_active_tokens=200),
+                RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+            ],
+            new_requests=[req1, req2],
+            max_num_active_requests=8,
+        )
+        assert req1 in all_new[1]
+        assert req1.request.py_uncached_prefill_tokens == 400
+        assert req2 in all_new[0]
+
+    def test_keyless_request_routes_by_prefix_without_recording_conversation(self):
+        """Requests with conversation_id=None still use prefix matching without polluting LRU."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 0}, 1: {1: 800}},
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+        )
+        req = self._make_prompt_item(1, None, range(1000))
+        router.gather_prefix_matches([req])
+        all_new, _ = router.route_requests(
+            all_rank_states=[RankState(rank=0), RankState(rank=1)],
+            new_requests=[req],
+            max_num_active_requests=8,
+        )
+        assert req in all_new[1]
+        assert len(router._conv_to_rank) == 0
+
+    def test_clamped_matched_len_never_makes_token_load_negative_and_breaks_ties(self):
+        """Even if a backend reports matched_len >= req_tokens, token_load stays >= 0
+        and equal-score ties rotate cleanly across ranks."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 1500, 2: 1500}, 1: {1: 1500, 2: 1500}},
+            new_conv_placement="least_tokens",
+            load_balance_weight=0.5,
+            match_rate_threshold=0.1,
+        )
+        req1 = self._make_prompt_item(1, "tie-1", range(1000))
+        req2 = self._make_prompt_item(2, "tie-2", range(1000))
+        router.gather_prefix_matches([req1, req2])
+        all_new, _ = router.route_requests(
+            all_rank_states=[RankState(rank=0), RankState(rank=1)],
+            new_requests=[req1, req2],
+            max_num_active_requests=8,
+        )
+        assert len(all_new[0]) == 1
+        assert len(all_new[1]) == 1
+
+    def test_load_balance_weight_can_override_small_prefix_advantage(self):
+        """When the matched rank is heavily loaded and load_balance_weight > 0,
+        idle rank wins."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 200}, 1: {1: 0}},
+            load_balance_weight=1.0,
+            match_rate_threshold=0.1,
+        )
+        req = self._make_prompt_item(1, "weighted", range(1000))
+        router.gather_prefix_matches([req])
+        all_new, _ = router.route_requests(
+            all_rank_states=[
+                RankState(rank=0, num_active_requests=2, num_active_tokens=10_000),
+                RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+            ],
+            new_requests=[req],
+            max_num_active_requests=8,
+        )
+        # Rank 0 score: (1000 - 200) + 1.0 * (10000/10000 * 1000) = 1800
+        # Rank 1 score: (1000 - 0) + 0 = 1000 -> idle rank 1 wins
+        assert req in all_new[1]
+
+    @pytest.mark.parametrize(
+        "match_len,threshold,expected_rank",
+        [
+            # Strictly above threshold (0.101 > 0.1) -> routes to matched rank 1.
+            (101, 0.1, 1),
+            # Exactly at threshold (0.1 == 0.1) -> suppressed, falls back to round_robin rank 0.
+            (100, 0.1, 0),
+            # Below threshold (0.05 < 0.1) -> suppressed, falls back to round_robin rank 0.
+            (50, 0.1, 0),
+            # threshold=0.0 honours any nonzero match (1/1000 > 0.0 -> rank 1).
+            (1, 0.0, 1),
+            # threshold=0.0 still suppresses zero match -> falls back to round_robin rank 0.
+            (0, 0.0, 0),
+        ],
+    )
+    def test_match_rate_threshold_gating(self, match_len, threshold, expected_rank):
+        """Prefix routing activates only when max_match / req_tokens is strictly above threshold."""
+        router, _, _ = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 0}, 1: {1: match_len}},
+            new_conv_placement="round_robin",
+            load_balance_weight=0.0,
+            match_rate_threshold=threshold,
+        )
+        req = self._make_prompt_item(1, "gate-conv", range(1000))
+        router.gather_prefix_matches([req])
+        all_new, _ = router.route_requests(
+            all_rank_states=[RankState(rank=0), RankState(rank=1)],
+            new_requests=[req],
+            max_num_active_requests=8,
+        )
+        assert req in all_new[expected_rank]
+
+    def test_bound_conversation_skips_prefix_probe_and_sticks_to_home_rank(self):
+        """Already-bound conversations skip probing and allgather, sticking to their home rank."""
+        router, dist, kv_mgr = self._make_hybrid_router(
+            tp_size=2,
+            matches_by_rank={0: {1: 0, 2: 0, 3: 0}, 1: {1: 0, 2: 950, 3: 900}},
+            new_conv_placement="round_robin",
+            load_balance_weight=0.0,
+            match_rate_threshold=0.1,
+        )
+        # Turn 1 binds "conv-a" to rank 0 via round_robin (no matches).
+        turn1 = self._make_prompt_item(1, "conv-a", range(1000))
+        router.gather_prefix_matches([turn1])
+        all_new, _ = router.route_requests(
+            all_rank_states=[RankState(rank=0), RankState(rank=1)],
+            new_requests=[turn1],
+            max_num_active_requests=8,
+        )
+        assert turn1 in all_new[0]
+        assert router._conv_to_rank["conv-a"] == 0
+
+        # Turn 2 of already-bound "conv-a": skips both probe_prefix_match_length and tp_allgather,
+        # and stays on rank 0 even though matches_by_rank would give rank 1 a 950-token hit.
+        kv_mgr.probe_prefix_match_length.reset_mock()
+        dist.tp_allgather.reset_mock()
+        turn2 = self._make_prompt_item(2, "conv-a", range(1000))
+        router.gather_prefix_matches([turn2])
+        kv_mgr.probe_prefix_match_length.assert_not_called()
+        dist.tp_allgather.assert_not_called()
+        all_new, _ = router.route_requests(
+            all_rank_states=[RankState(rank=0), RankState(rank=1)],
+            new_requests=[turn2],
+            max_num_active_requests=8,
+        )
+        assert turn2 in all_new[0]
+
+        # Mixed batch (bound "conv-a" + unbound "conv-b"): only unbound "conv-b" is probed.
+        kv_mgr.probe_prefix_match_length.reset_mock()
+        dist.tp_allgather.reset_mock()
+        turn3_bound = self._make_prompt_item(2, "conv-a", range(1000))
+        unbound = self._make_prompt_item(3, "conv-b", range(1000))
+        router.gather_prefix_matches([turn3_bound, unbound])
+        assert kv_mgr.probe_prefix_match_length.call_count == 1
+        assert dist.tp_allgather.call_args.args[0] == [3, 0]
+        all_new, _ = router.route_requests(
+            all_rank_states=[RankState(rank=0), RankState(rank=1)],
+            new_requests=[turn3_bound, unbound],
+            max_num_active_requests=8,
+        )
+        assert turn3_bound in all_new[0]
+        assert unbound in all_new[1]
+
+    @pytest.mark.parametrize(
+        "has_cp_helix,enable_block_reuse",
+        [
+            (True, True),
+            (False, False),
+            (True, False),
+        ],
+    )
+    def test_helix_or_disabled_reuse_skips_prefix_probe_direct(
+        self, has_cp_helix, enable_block_reuse
+    ):
+        """Direct ConversationAwareADPRouter disables prefix probing under helix CP or reuse off."""
+        router, dist, kv_mgr = self._make_hybrid_router(
+            tp_size=2,
+            has_cp_helix=has_cp_helix,
+            enable_block_reuse=enable_block_reuse,
+        )
+        assert router.needs_prefix_matches is False
+        assert router.reads_prompt_tokens is False
+        assert router._kv_cache_manager is None
+
+        req = self._make_prompt_item(1, "new-conv", range(1000))
+        router.gather_prefix_matches([req])
+        kv_mgr.probe_prefix_match_length.assert_not_called()
+        dist.tp_allgather.assert_not_called()
+
+    def test_v1_kv_cache_manager_receives_list_and_avoids_numpy_crash(self):
+        """v1 KVCacheManager.probe_prefix_match_length receives list[int], not np.ndarray,
+        including for 2-token prompts starting with token 0 and array-only requests."""
+        from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+
+        v1_mgr = KVCacheManager.__new__(KVCacheManager)
+        v1_mgr.enable_block_reuse = True
+        v1_mgr.tokens_per_block = 64
+        v1_mgr.impl = Mock()
+        v1_mgr.impl.is_variable_window = False
+        mock_summary = Mock()
+        mock_summary.reusable_blocks_all = 3
+        v1_mgr.impl.analyze_prefix_reuse = Mock(return_value=mock_summary)
+
+        # Case 1: Request with both get_input_token_ids_array() (ndarray) and input_token_ids (list).
+        # Runs the real KVCacheManager.probe_prefix_match_length (`if not input_tokens:` + BlockKey).
+        req_both = self._make_prompt_item(
+            1, "v1-conv", [10, 20, 30, 40], with_array=True, with_list=True, cache_salt="salt-v1"
+        )
+        match_len = KVCacheAwareADPRouter._probe_request_prefix_match(v1_mgr, req_both.request)
+        assert match_len == 192
+        req_both.request.get_input_token_ids_array.assert_not_called()
+        passed_tokens = v1_mgr.impl.analyze_prefix_reuse.call_args.args[0]
+        assert passed_tokens == [10, 20, 30]
+        dummy_req = v1_mgr.impl.analyze_prefix_reuse.call_args.args[1]
+        assert dummy_req.cache_salt == "salt-v1"
+
+        # Case 2: Request with ONLY get_input_token_ids_array() returning np.ndarray.
+        v1_mgr.impl.analyze_prefix_reuse.reset_mock()
+        req_arr_only = self._make_prompt_item(2, "v1-arr", [0, 1], with_array=True, with_list=False)
+        # 2-token prompt [0, 1] -> probe_tokens = [0]; bool(np.array([0])) would be False,
+        # but converting to list[int] makes bool([0]) True so v1 probes it properly.
+        match_len = KVCacheAwareADPRouter._probe_request_prefix_match(v1_mgr, req_arr_only.request)
+        assert match_len == 192
+        assert v1_mgr.impl.analyze_prefix_reuse.call_args.args[0] == [0]
+
+    def test_v2_kv_cache_manager_uses_zero_copy_ndarray_fast_path(self):
+        """v2 KVCacheManagerV2.probe_prefix_match_length receives a zero-copy np.ndarray slice
+        from get_input_token_ids_array() without materializing input_token_ids."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        v2_mgr = KVCacheManagerV2.__new__(KVCacheManagerV2)
+        v2_mgr.enable_block_reuse = True
+        v2_mgr._derive_reuse_salt = Mock(return_value=77)
+        captured = {}
+
+        def fake_probe_reuse(scope, tokens):
+            captured["scope"] = scope
+            captured["tokens"] = tokens
+            return 128
+
+        v2_mgr.impl = Mock()
+        v2_mgr.impl.probe_reuse = Mock(side_effect=fake_probe_reuse)
+
+        backing = np.arange(200, dtype=np.int32)
+
+        class _V2Req:
+            lora_config = SimpleNamespace(task_id=5)
+            cache_salt = "tenant-v2"
+
+            def get_input_token_ids_array(self):
+                return backing
+
+            @property
+            def input_token_ids(self):
+                raise AssertionError("V2 fast path must not materialize input_token_ids")
+
+        match_len = KVCacheAwareADPRouter._probe_request_prefix_match(v2_mgr, _V2Req())
+        assert match_len == 128
+        assert isinstance(captured["tokens"], np.ndarray)
+        assert captured["tokens"].dtype == np.int32
+        assert len(captured["tokens"]) == 199
+        assert np.shares_memory(captured["tokens"], backing)
+        assert captured["scope"].lora_id == 5
+        assert captured["scope"].salt == 77
+
+        # Fallback when request has no get_input_token_ids_array (or mock returns non-ndarray).
+        captured.clear()
+        mock_req = MagicMock()
+        mock_req.input_token_ids = [1, 2, 3, 4]
+        mock_req.lora_config = None
+        mock_req.cache_salt = None
+        mock_req.py_prompt_trimmed_prefix = 0
+        match_len = KVCacheAwareADPRouter._probe_request_prefix_match(v2_mgr, mock_req)
+        assert match_len == 128
+        assert captured["tokens"] == [1, 2, 3]
+
+        # Non-int32 ndarray falls back to list[int] instead of passing an incompatible dtype.
+        captured.clear()
+        int64_req = SimpleNamespace(
+            get_input_token_ids_array=lambda: np.array([7, 8, 9, 10], dtype=np.int64),
+            lora_config=None,
+            cache_salt=None,
+        )
+        match_len = KVCacheAwareADPRouter._probe_request_prefix_match(v2_mgr, int64_req)
+        assert match_len == 128
+        assert captured["tokens"] == [7, 8, 9]
+        assert isinstance(captured["tokens"], list)
+
+    @pytest.mark.parametrize("backend", ["v1", "v2"])
+    @pytest.mark.parametrize("tokens", [[], [0], [42]])
+    def test_zero_and_one_token_edge_cases_return_zero_safely(self, backend, tokens):
+        """0-token and 1-token prompts (plus None / trimmed requests) return 0 cleanly
+        on both v1 and v2 backends without calling probe_prefix_match_length."""
+        if backend == "v1":
+            from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+
+            mgr = Mock(spec=KVCacheManager)
+        else:
+            from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+            mgr = Mock(spec=KVCacheManagerV2)
+        mgr.enable_block_reuse = True
+        mgr.probe_prefix_match_length = Mock(side_effect=AssertionError("must not be called"))
+
+        item_both = self._make_prompt_item(1, "edge", tokens, with_array=True, with_list=True)
+        item_arr = self._make_prompt_item(2, "edge", tokens, with_array=True, with_list=False)
+        item_list = self._make_prompt_item(3, "edge", tokens, with_array=False, with_list=True)
+
+        assert KVCacheAwareADPRouter._probe_request_prefix_match(mgr, item_both.request) == 0
+        assert KVCacheAwareADPRouter._probe_request_prefix_match(mgr, item_arr.request) == 0
+        assert KVCacheAwareADPRouter._probe_request_prefix_match(mgr, item_list.request) == 0
+        assert KVCacheAwareADPRouter._probe_request_prefix_match(mgr, None) == 0
+
+        trimmed = self._make_prompt_item(4, "edge", [1, 2, 3, 4])
+        trimmed.request.py_prompt_trimmed_prefix = 128
+        assert KVCacheAwareADPRouter._probe_request_prefix_match(mgr, trimmed.request) == 0
+
+    def test_factory_creates_hybrid_conversation_router_and_respects_gates(self):
+        """ADPRouter.create enables hybrid prefix probing on ConversationAwareADPRouter only
+        when conversation affinity, kv-cache-aware routing, block reuse are all on and helix is off."""
+        cfg_hybrid = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            enable_kv_cache_aware_routing=True,
+            kv_cache_routing_load_balance_weight=0.25,
+            kv_cache_routing_match_rate_threshold=0.35,
+            kv_cache_routing_max_sessions=32,
+        )
+        kv_reuse_on = Mock(enable_block_reuse=True)
+        kv_reuse_off = Mock(enable_block_reuse=False)
+
+        # 1) All prerequisites satisfied -> hybrid ConversationAwareADPRouter with config forwarded.
+        router = ADPRouter.create(
+            dist=_mock_dist(tp_size=2, has_cp_helix=False),
+            has_seq_slot_headroom=True,
+            kv_cache_manager=kv_reuse_on,
+            attention_dp_config=cfg_hybrid,
+        )
+        assert type(router) is ConversationAwareADPRouter
+        assert router.needs_prefix_matches is True
+        assert router.reads_prompt_tokens is True
+        assert router._kv_cache_manager is kv_reuse_on
+        assert router._load_balance_weight == pytest.approx(0.25)
+        assert router._match_rate_threshold == pytest.approx(0.35)
+        assert router._max_sessions == 32
+
+        # 2) Helix CP enabled -> ConversationAwareADPRouter without prefix probing (logs warning).
+        with patch.object(adp_router_module.logger, "warning") as mock_warn:
+            router_helix = ADPRouter.create(
+                dist=_mock_dist(tp_size=2, has_cp_helix=True),
+                has_seq_slot_headroom=True,
+                kv_cache_manager=kv_reuse_on,
+                attention_dp_config=cfg_hybrid,
+            )
+        assert type(router_helix) is ConversationAwareADPRouter
+        assert router_helix.needs_prefix_matches is False
+        assert router_helix.reads_prompt_tokens is False
+        assert router_helix._kv_cache_manager is None
+        mock_warn.assert_called_once()
+
+        # 3) Block reuse disabled -> ConversationAwareADPRouter without prefix probing.
+        router_no_reuse = ADPRouter.create(
+            dist=_mock_dist(tp_size=2, has_cp_helix=False),
+            has_seq_slot_headroom=True,
+            kv_cache_manager=kv_reuse_off,
+            attention_dp_config=cfg_hybrid,
+        )
+        assert type(router_no_reuse) is ConversationAwareADPRouter
+        assert router_no_reuse.needs_prefix_matches is False
+        assert router_no_reuse.reads_prompt_tokens is False
+        assert router_no_reuse._kv_cache_manager is None
+
+        # 4) kv_cache_manager is None -> ConversationAwareADPRouter without prefix probing.
+        router_no_mgr = ADPRouter.create(
+            dist=_mock_dist(tp_size=2, has_cp_helix=False),
+            has_seq_slot_headroom=True,
+            kv_cache_manager=None,
+            attention_dp_config=cfg_hybrid,
+        )
+        assert type(router_no_mgr) is ConversationAwareADPRouter
+        assert router_no_mgr.needs_prefix_matches is False
+        assert router_no_mgr._kv_cache_manager is None
+
+        # 5) Conversation affinity only (enable_kv_cache_aware_routing=False) -> no prefix probing.
+        cfg_conv_only = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            enable_kv_cache_aware_routing=False,
+        )
+        router_conv_only = ADPRouter.create(
+            dist=_mock_dist(tp_size=2, has_cp_helix=False),
+            has_seq_slot_headroom=True,
+            kv_cache_manager=kv_reuse_on,
+            attention_dp_config=cfg_conv_only,
+        )
+        assert type(router_conv_only) is ConversationAwareADPRouter
+        assert router_conv_only.needs_prefix_matches is False
+        assert router_conv_only.reads_prompt_tokens is False
+
+        # 6) KV-cache-aware only (conversation affinity False) -> KVCacheAwareADPRouter.
+        cfg_kv_only = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=False,
+            enable_kv_cache_aware_routing=True,
+        )
+        router_kv_only = ADPRouter.create(
+            dist=_mock_dist(tp_size=2, has_cp_helix=False),
+            has_seq_slot_headroom=True,
+            kv_cache_manager=kv_reuse_on,
+            attention_dp_config=cfg_kv_only,
+        )
+        assert type(router_kv_only) is KVCacheAwareADPRouter
