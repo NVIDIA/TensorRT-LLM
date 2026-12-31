@@ -288,11 +288,11 @@ Two rules decide whether these numbers mean anything.
 **Steady state only.** A run ramps up to saturation, holds, then drains.
 `total_sessions / wall_clock_s` is not a throughput: it averages in the ramp
 and the drain. Metrics are measured only inside the saturated window, defined
-in `metrics.py` (`compute_steady_state_window`) in admission order:
+in `metrics.py` (`compute_steady_state_window`):
 
 ```
 window start = start of the excl-th admitted session   (concurrency reaches its cap)
-window end   = end of the (N-excl+1)-th admitted one    (the drain begins)
+window end   = end of the (N-excl+1)-th completed one   (the drain begins)
 excl         = max(1, min(concurrency, max_batch_size * attention_dp_size))
 ```
 
