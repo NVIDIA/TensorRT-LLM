@@ -102,20 +102,15 @@ def _setup_kernel_cache() -> None:
     """Point the JIT kernel caches into ``TRTLLM_KERNEL_CACHE_DIR`` when it is set.
 
     See :mod:`tensorrt_llm.kernel_cache`. Runs before :func:`_setup_jit_share` and
-    :func:`_setup_unified_cache`, so that its directories take precedence over theirs.
-    With ``TRTLLM_LOCAL_CACHE_DIR`` set, the Triton and Inductor caches stay in the per-worker
-    directories of :mod:`tensorrt_llm._local_cache`. A cache variable that the kernel cache of a
-    parent process set follows the directory of this process.
+    :func:`_setup_unified_cache`, so that its directories take precedence over theirs. This
+    includes the per-worker Triton and Inductor directories of ``TRTLLM_LOCAL_CACHE_DIR``
+    (:mod:`tensorrt_llm._local_cache`), which then keeps no directory. A cache variable that the
+    kernel cache of a parent process set follows the directory of this process.
     """
     if os.environ.get("TRTLLM_KERNEL_CACHE_DIR"):
         from . import kernel_cache
 
-        exclude: tuple[str, ...] = ()
-        if os.environ.get(_LOCAL_CACHE_ROOT_ENV):
-            from ._local_cache import _MANAGED_VARS
-
-            exclude = tuple(name for name, _ in _MANAGED_VARS)
-        kernel_cache.configure(os.environ, Path(__file__).resolve().parent, exclude)
+        kernel_cache.configure(os.environ, Path(__file__).resolve().parent)
 
 
 def _expire_old_flashinfer_builds() -> None:

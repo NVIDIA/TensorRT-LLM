@@ -330,7 +330,9 @@ sticky directory such as `/tmp`). Slots are reused across launches once earlier
 workers exit, and compiler subprocesses inherit the resolved paths. Explicit
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` settings take precedence; when
 `TRTLLM_CACHE_DIR` is also set, the other unified caches continue to resolve
-under `TRTLLM_CACHE_DIR`. The local root must be owned by the user, not group-
+under `TRTLLM_CACHE_DIR`. When you set `TRTLLM_KERNEL_CACHE_DIR`, these two
+caches use its directories, and TensorRT-LLM claims no slot for them.
+The local root must be owned by the user, not group-
 or world-writable (`0700`, created automatically when absent or under a sticky
 directory), on an executable mount, and under trusted ancestors; otherwise
 TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
@@ -455,8 +457,8 @@ inherits with the value that TensorRT-LLM set, as `TRTLLM_KERNEL_CACHE_MANAGED`
 lists, follows the `TRTLLM_KERNEL_CACHE_DIR` of the process. An individually configured
 variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
 caches, such as the AutoTuner's, whose results apply only to the setup that
-tuned them. When `TRTLLM_LOCAL_CACHE_DIR` is set, the Triton and Inductor
-caches stay in its per-worker slots.
+tuned them. The Triton and Inductor caches use `TRTLLM_KERNEL_CACHE_DIR` also
+when you set `TRTLLM_LOCAL_CACHE_DIR`, which then gives them no per-worker slots.
 
 The `tensorrt_llm.kernel_cache` commands share the directory between jobs
 through a store directory:
