@@ -27,6 +27,7 @@ from click.testing import CliRunner
 from ._dataclass_helpers import ADDED_DATACLASS, added_dataclass_change
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
+import cbts.coverage.selection.selector as coverage_selector
 from cbts.blocks import Block, Stage, YAMLIndex, normalize_test_id
 from cbts.command.main import (
     COVERAGE_NEEDS_DIFF_FOR,
@@ -335,9 +336,7 @@ def test_selector_does_not_borrow_core_coverage_for_nested_package_path(tmp_path
 def test_zero_touch_outside_collection_declines_even_with_sanity_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        "cbts.coverage.selection.selector._collection_patterns", lambda: ("tensorrt_llm/*.py",)
-    )
+    monkeypatch.setattr(coverage_selector, "_collection_patterns", lambda: ("tensorrt_llm/*.py",))
     path = "tests/test_common/common.py"
     source = "def similarity_score(a, b):\n    return 0\n"
     diff = "@@ -1,2 +1,2 @@\n def similarity_score(a, b):\n-    return 1\n+    return 0\n"
