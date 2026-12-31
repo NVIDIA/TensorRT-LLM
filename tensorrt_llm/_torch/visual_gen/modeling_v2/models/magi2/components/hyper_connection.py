@@ -23,12 +23,12 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.residual.hyper_connection import (
+    NUM_COEFFICIENTS,
+    NUM_STREAMS,
     hyper_connection_post,
     hyper_connection_pre,
 )
 
-NUM_STREAMS = 4
-_COEFFICIENTS = 24
 # The official code adds 1e-12 to the Sinkhorn sums only. The kernel also adds it to every entry, and
 # in some layers the entries that decide the result start below 1e-20.
 _SINKHORN_EPS = 1e-30
@@ -43,9 +43,9 @@ class HyperConnection(nn.Module):
     def __init__(self, hidden_size: int, groups: int):
         super().__init__()
         width = NUM_STREAMS * hidden_size
-        self.projection = nn.Parameter(torch.empty(groups, _COEFFICIENTS, width))
+        self.projection = nn.Parameter(torch.empty(groups, NUM_COEFFICIENTS, width))
         self.scale = nn.Parameter(torch.empty(3))
-        self.base = nn.Parameter(torch.empty(_COEFFICIENTS))
+        self.base = nn.Parameter(torch.empty(NUM_COEFFICIENTS))
 
     def load(self, gain: torch.Tensor, phi: torch.Tensor, alphas: list, biases: list) -> None:
         """Fold the RMSNorm gains into the projection and convert to the kernel's convention.
@@ -54,8 +54,9 @@ class HyperConnection(nn.Module):
         checkpoint indexes the 4 x 4 residual block [target, source], the kernel [source, target].
         """
         groups, _, width = self.projection.shape
-        residual = torch.arange(16).view(NUM_STREAMS, NUM_STREAMS).T.reshape(-1)
-        order = torch.cat([torch.arange(8), 8 + residual])
+        order = torch.arange(NUM_COEFFICIENTS)
+        residual = order[2 * NUM_STREAMS :].view(NUM_STREAMS, NUM_STREAMS)
+        order = torch.cat([order[: 2 * NUM_STREAMS], residual.T.flatten()])
         gain = gain.view(groups, 1, width) + 1
         self.projection.data.copy_(phi.T[order] * gain)
         self.scale.data.copy_(torch.cat(alphas) / math.sqrt(width))

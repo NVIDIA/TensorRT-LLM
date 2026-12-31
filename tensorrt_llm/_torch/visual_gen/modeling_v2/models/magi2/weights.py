@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from .components.feed_forward import Experts
+from .components.functional import SWIGLU_ALPHA, SWIGLU_BETA, SWIGLU_LIMIT
 from .components.transformer import Magi2Transformer, TransformerBlock
 
 # The official config routes with the averaged bias, not with the last training value. The rotary
@@ -66,9 +67,9 @@ def _load_experts(source: _Checkpoint, experts: Experts, ulysses_rank: int) -> N
     gate.copy_(local("W_gate").mT)
     experts.down.data.copy_(local("W_down").mT)
     alpha, beta, limit = experts.activation.data
-    alpha.fill_(1.702)
-    beta.fill_(1.0)
-    limit.fill_(7.0)
+    alpha.fill_(SWIGLU_ALPHA)
+    beta.fill_(SWIGLU_BETA)
+    limit.fill_(SWIGLU_LIMIT)
 
 
 def _load_feed_forward(source: _Checkpoint, block: TransformerBlock, ulysses_rank: int) -> None:

@@ -31,7 +31,7 @@ python models/ltx2.py --visual_gen_args configs/ltx2-1gpu.yaml
 python models/minimax_h3.py --model <approved-checkpoint> --visual_gen_args configs/minimax-h3-bf16-1gpu.yaml
 # FastH3 8-Step V2 VSA on Blackwell:
 python models/fasth3.py --visual_gen_args configs/fasth3-bf16-trtllm-vsa-1gpu.yaml
-# MAGI-2-preview runs on two or more GPUs; add --image /path/to/image.png for image-to-video:
+# MAGI-2-preview on four GPUs; add --image /path/to/image.png for image-to-video:
 python models/magi2_preview.py --visual_gen_args configs/magi2-preview-bf16-4gpu.yaml
 python models/flux1.py --visual_gen_args configs/flux1-dev-fp4-1gpu.yaml
 python models/flux2.py --visual_gen_args configs/flux2-dev-fp4-1gpu.yaml

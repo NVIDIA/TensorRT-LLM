@@ -19,6 +19,9 @@
 
 import torch
 
+# Every SwiGLU of the model uses these activation constants.
+SWIGLU_ALPHA, SWIGLU_BETA, SWIGLU_LIMIT = 1.702, 1.0, 7.0
+
 
 def rms_norm(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """RMSNorm over the last dimension, returned in FP32."""
@@ -27,7 +30,8 @@ def rms_norm(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 def biased_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
-    """Clamped SwiGLU with a bias of one on the linear half, over packed [gate | up] rows."""
+    """Clamped SwiGLU with a bias on the linear half, over packed [gate | up] rows."""
     gate, up = gate_up.float().chunk(2, dim=-1)
-    gate = gate.clamp(max=7.0)
-    return (gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7.0, 7.0) + 1)).to(gate_up.dtype)
+    gate = gate.clamp(max=SWIGLU_LIMIT)
+    up = up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT) + SWIGLU_BETA
+    return (gate * torch.sigmoid(SWIGLU_ALPHA * gate) * up).to(gate_up.dtype)

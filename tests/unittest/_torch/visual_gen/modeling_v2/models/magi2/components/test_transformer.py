@@ -235,6 +235,25 @@ def test_loader_rejects_missing_and_unknown_tensors() -> None:
         load_transformer_weights(model, tensors)
 
 
+@pytest.mark.cpu_only
+def test_each_ulysses_rank_loads_its_own_heads() -> None:
+    def mapping(rank: int) -> SimpleNamespace:
+        shared = dict(ulysses_size=2, ulysses_group="ulysses", seq_size=2, cp_size=1)
+        return SimpleNamespace(
+            **shared, ulysses_rank=rank, seq_rank=rank, seq_group=lambda: "ulysses"
+        )
+
+    whole = _build("VANILLA", "cpu")
+    ranks = [_build("VANILLA", "cpu", mapping(rank)) for rank in (0, 1)]
+    for name, expected in whole.named_parameters():
+        parts = [model.get_parameter(name) for model in ranks]
+        split = "sinks" in name or ("experts" in name and "activation" not in name)
+        # The shared projections around the experts are "to_experts" and "from_experts".
+        split = split and "_experts" not in name
+        for part in [torch.cat(parts)] if split else parts:
+            torch.testing.assert_close(part, expected, rtol=0, atol=0, msg=name)
+
+
 def _logic_ulysses(rank: int, world_size: int) -> None:
     vgm = VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
     vgm.build_mesh()

@@ -14,14 +14,14 @@ class CutlassBf16MoE(OpWrapper):
     Expert ``e`` computes ``down[e] @ (gate * sigmoid(alpha[e] * gate) * (up + beta[e]))`` with
     ``gate`` clamped above at ``limit[e]`` and ``up`` clamped to ``[-limit[e], limit[e]]``.
     ``up_gate`` is [E, 2 * inter, hidden] with the up rows first and ``down`` is [E, hidden, inter].
-    Each launch keeps a workspace proportional to ``rows * top_k * inter`` until
-    ``MoERunner.clear_all_workspaces()``.
+    The runner, which all calls share, keeps one workspace per device and stream until
+    ``MoERunner.clear_all_workspaces()``. It grows with ``rows * top_k * inter``.
     """
 
     ARCHS = frozenset({Arch.SM_100})
     CELLS = (
         Cell(
-            "Many small experts with an expanding FFN and gpt-oss activation constants",
+            "Many small experts with an expanding FFN and their own activation constants",
             dict(rows=1024, experts=256, hidden=256, inter=1280, top_k=6),
         ),
     )

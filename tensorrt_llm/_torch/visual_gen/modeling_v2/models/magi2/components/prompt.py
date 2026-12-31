@@ -17,6 +17,7 @@
 """Prompt text of MAGI-2: structured prompts, the image reference and the default negative prompt."""
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 # Names the conditioning image in the prompt. The transformer marks the image with its embedding.
@@ -79,6 +80,11 @@ def _dicts(value: Any) -> list[dict]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
+def _section(heading: str, items: Any, row: Callable[[dict], str]) -> list[str]:
+    """One row per dict in ``items``. The official code prints the heading of any list with items."""
+    return [heading, *map(row, _dicts(items))] if isinstance(items, list) and items else []
+
+
 def _join(separator: str, *parts: str) -> str:
     return separator.join(part for part in parts if part)
 
@@ -105,7 +111,7 @@ def _object_row(item: dict) -> str:
     return row
 
 
-def _segment_rows(segment: dict) -> list[str]:
+def _segment_rows(segment: dict) -> str:
     basic = _dict(segment.get("segment_basic_info"))
     times = _line(basic.get("timestamp_range"))
     rows = [_join(" ", " -", times, _line(basic.get("segment_description")))]
@@ -128,7 +134,7 @@ def _segment_rows(segment: dict) -> list[str]:
             state = _dict(item.get(state_name))
             if text := _join("; ", *(_line(state.get(field)) for field in fields)):
                 rows.append(f"   - {label} {_line(item.get(id_name))}: {text}")
-    return rows
+    return "\n".join(rows)
 
 
 def prompt_to_text(prompt: str) -> str:
@@ -167,14 +173,10 @@ def prompt_to_text(prompt: str) -> str:
     if parts:
         lines.append("audio: " + "; ".join(parts))
 
-    if subjects := _dicts(scene.get("alive_subjects_static")):
-        lines += ["subjects:", *map(_subject_row, subjects)]
-    if objects := _dicts(scene.get("objects_static")):
-        lines += ["objects:", *map(_object_row, objects)]
-    if segments := _dicts(_dict(parsed.get("dynamic_layer")).get("timeline_segments")):
-        lines.append("timeline:")
-        for segment in segments:
-            lines += _segment_rows(segment)
+    lines += _section("subjects:", scene.get("alive_subjects_static"), _subject_row)
+    lines += _section("objects:", scene.get("objects_static"), _object_row)
+    segments = _dict(parsed.get("dynamic_layer")).get("timeline_segments")
+    lines += _section("timeline:", segments, _segment_rows)
 
     references = parsed.get("reference_layer")
     if isinstance(references, list):

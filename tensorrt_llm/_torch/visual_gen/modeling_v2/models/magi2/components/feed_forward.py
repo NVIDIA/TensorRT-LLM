@@ -43,7 +43,7 @@ class Experts(nn.Module):
         num_experts: int,
         num_experts_per_token: int,
         intermediate_size: int,
-        output_scale: float,
+        expert_scale: float,
         ulysses_size: int,
         ulysses_group: torch.distributed.ProcessGroup | None,
     ):
@@ -51,7 +51,7 @@ class Experts(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.num_experts_per_token = num_experts_per_token
-        self.output_scale = output_scale
+        self.expert_scale = expert_scale
         self.ulysses_group = ulysses_group
         heads = num_heads // ulysses_size
         self.router = nn.Parameter(torch.empty(heads, num_experts, head_dim))
@@ -81,7 +81,7 @@ class Experts(nn.Module):
                 n_group=1,
                 topk_group=1,
                 topk=self.num_experts_per_token,
-                routed_scaling_factor=self.output_scale,
+                routed_scaling_factor=self.expert_scale,
             )
             out[0, :, head] = cutlass_bf16_moe(
                 rows,

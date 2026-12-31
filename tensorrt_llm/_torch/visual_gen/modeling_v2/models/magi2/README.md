@@ -3,7 +3,7 @@
 
 # Developing MAGI-2 with Modeling V2
 
-This family follows the [VisualGen Modeling V2 developer guide](../../README.md). It has one target, [preview/](preview/), for the BF16 checkpoint [`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview). Run it from the repository root:
+This family follows the [VisualGen Modeling V2 developer guide](../../README.md). It has one target, [preview/](preview/), for the BF16 checkpoint [`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview). Run it from the repository root, with a local copy of the checkpoint or its Hugging Face ID in `$MAGI2_CHECKPOINT`:
 
 ```bash
 python examples/visual_gen/models/magi2_preview.py \
@@ -34,13 +34,13 @@ Ulysses splits the tokens and the attention heads, and also the 12 expert heads.
 
 ## Numerics to keep
 
-- The Sinkhorn epsilon stays at 1e-30. In some layers the entries that decide the result are near 1e-22, and the kernel adds the epsilon to every entry. With 1e-12 the output is wrong.
-- The VAE encoder stays in FP32, as in the official code.
+- The Sinkhorn epsilon stays at 1e-30. In some layers the entries that decide the result are near 1e-22, and the kernel adds the epsilon to every entry. With 1e-12 the output is wrong. The kernel also starts from a softmax, and the official code from a division by the largest entry. On real activations, this changes the mixed streams of a layer by at most 1.2e-4, which is less than the official BF16 rounding of the coefficients.
+- The first frame is rounded to BF16 and then encoded in FP32, as in the official code.
 - Rounding changes which experts a token uses, and the differences grow over the denoising steps. For parity, compare single transformer calls or one-step videos. A video at the default 100 steps only shows whether the output is clearly broken.
 
 ## Not supported
 
-Audio decoding (the audio latents are denoised with the video and dropped), the 1080p refiner, clips other than 10 seconds, quantization, CUDA graphs, caching and offloading. Unsupported engine options fail at load, and another clip length fails the request.
+Audio decoding (the audio latents are denoised with the video and dropped), the 1080p refiner, clips other than 10 seconds, quantization, CUDA graphs, `torch.compile` with `enable_fullgraph`, caching, offloading and runtime LoRA. Unsupported engine options fail at load, and another clip length fails the request.
 
 The distilled `turbo_vae` decoder, which the official code uses, is not supported either. Videos are decoded with the Wan 2.2 VAE in `vae/`, so compare latents with the official code, or decode the official latents with that VAE.
 

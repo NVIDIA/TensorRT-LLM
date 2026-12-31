@@ -69,13 +69,16 @@ _SUPPORTED_PARALLELISM = {
 
 
 def _check_config(config: DiffusionPipelineConfig) -> None:
-    if config.quant_config.quant_algo is not None:
-        raise NotImplementedError("MAGI-2 supports the BF16 checkpoint only.")
     for name, enabled in (
+        ("quantization", config.quant_config.quant_algo is not None),
         ("CUDA graphs", config.cuda_graph.enable),
         ("CPU offloading", config.cpu_offload_config.enable),
         ("cache acceleration", config.cache is not None),
         ("runtime LoRA", config.runtime_lora is not None),
+        (
+            "torch.compile fullgraph",
+            config.torch_compile.enable and config.torch_compile.enable_fullgraph,
+        ),
     ):
         if enabled:
             raise NotImplementedError(f"MAGI-2 does not support {name}.")
@@ -253,9 +256,11 @@ class Magi2PreviewPipeline(BasePipeline):
             raise ValueError(f"The first frame could not be decoded: {exc}") from exc
         image = _fit_image(image, long_side)
         pixels = VideoProcessor(vae_scale_factor=_IMAGE_STRIDE).preprocess(image)
-        return encode_image(self.image_vae, pixels.unsqueeze(2).to(self.device))[0]
+        # The official code rounds the pixels to BF16 and then encodes them in FP32.
+        pixels = pixels.unsqueeze(2).to(self.device, torch.bfloat16)
+        return encode_image(self.image_vae, pixels)[0]
 
-    def _predict_flow(
+    def _denoise_step(
         self,
         video: torch.Tensor,
         audio: torch.Tensor,
@@ -265,11 +270,11 @@ class Magi2PreviewPipeline(BasePipeline):
         image: torch.Tensor | None,
         image_mark: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        flows = []
-        for branch in self.branches:
-            flow = self.transformer(video, audio, texts[branch], timestep, image, image_mark)
-            flows.append(torch.cat([part.flatten() for part in flow]))
-        flows = torch.stack(flows)
+        outputs = [
+            self.transformer(video, audio, texts[branch], timestep, image, image_mark)
+            for branch in self.branches
+        ]
+        flows = torch.stack([torch.cat([part.flatten() for part in flow]) for flow in outputs])
         if self.cfg_group is not None:
             local, flows = flows, flows.new_empty(2, flows.shape[1])
             dist.all_gather_into_tensor(flows, local, group=self.cfg_group)
@@ -335,7 +340,7 @@ class Magi2PreviewPipeline(BasePipeline):
         timer.mark_denoise_start()
         try:
             for _, timestep in self._profile_denoise_steps(self.scheduler.timesteps):
-                video_flow, audio_flow = self._predict_flow(
+                video_flow, audio_flow = self._denoise_step(
                     video,
                     audio,
                     texts,
@@ -355,7 +360,10 @@ class Magi2PreviewPipeline(BasePipeline):
         return timer.fill(PipelineOutput(video=frames, frame_rate=VIDEO_FPS))
 
     def _release_workspaces(self) -> None:
-        """Free the kernel workspaces, whose size depends on the number of tokens of a request."""
+        """Free the kernel workspaces, whose size depends on the number of tokens of a request.
+
+        This also drops the cuDNN graphs and the FlashInfer plans, which the next request rebuilds.
+        """
         self.attention_resources.clear()
         MoERunner.clear_all_workspaces()
 

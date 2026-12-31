@@ -12,6 +12,7 @@ import math
 from abc import ABC, abstractmethod
 
 import torch
+from torch import Tensor
 
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
@@ -41,7 +42,10 @@ class AttentionResources:
 
 
 class SinkAttention(ABC):
-    """Maps BF16 [1,S,H,D] Q, K, V and FP32 [H] sinks to BF16 [1,S,H,D]."""
+    """Maps BF16 [1,S,H,D] Q, K, V and FP32 [H] sinks to BF16 [1,S,H,D].
+
+    ``num_heads`` is H, the attention heads that this rank computes.
+    """
 
     def __init__(self, num_heads: int, head_dim: int, resources: AttentionResources):
         self.num_heads = num_heads
@@ -50,48 +54,46 @@ class SinkAttention(ABC):
         self.resources = resources
 
     @abstractmethod
-    def __call__(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor
-    ) -> torch.Tensor: ...
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor: ...
 
 
-def _apply_sinks(out: torch.Tensor, logsumexp: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+def _apply_sinks(out: Tensor, logsumexp: Tensor, sinks: Tensor) -> Tensor:
     """Rescale [1,S,H,D] outputs, given their natural-log [1,H,S] ``logsumexp``."""
     share = torch.sigmoid(logsumexp - sinks.view(1, -1, 1)).transpose(1, 2).unsqueeze(-1)
     return (out.float() * share).to(out.dtype)
 
 
 class VanillaSinkAttention(SinkAttention):
-    def __call__(self, q, k, v, sinks):
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor:
         return sdpa_with_sinks(q, k, v, sinks, scale=self.scale)
 
 
 class FA4SinkAttention(SinkAttention):
-    def __call__(self, q, k, v, sinks):
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor:
         out, logsumexp = flash_attention_4(q, k, v, softmax_scale=self.scale)
         return _apply_sinks(out, logsumexp, sinks)
 
 
 class CuteSinkAttention(SinkAttention):
-    def __call__(self, q, k, v, sinks):
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor:
         out, log2sumexp = cute_fmha(q, k, v, sm_scale=self.scale)
         return _apply_sinks(out, log2sumexp * math.log(2), sinks)
 
 
 class FlashInferSinkAttention(SinkAttention):
-    def __init__(self, num_heads, head_dim, resources):
+    def __init__(self, num_heads: int, head_dim: int, resources: AttentionResources):
         super().__init__(num_heads, head_dim, resources)
         self.runner = FlashInferPrefillRunner(
             num_heads=num_heads, head_dim=head_dim, plan_cache=resources.flashinfer
         )
 
-    def __call__(self, q, k, v, sinks):
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor:
         out, logsumexp = flashinfer_prefill(q, k, v, runner=self.runner)
         return _apply_sinks(out, logsumexp, sinks)
 
 
 class CudnnSinkAttention(SinkAttention):
-    def __init__(self, num_heads, head_dim, resources):
+    def __init__(self, num_heads: int, head_dim: int, resources: AttentionResources):
         super().__init__(num_heads, head_dim, resources)
         self.runner = CudnnSdpaRunner(
             num_heads=num_heads,
@@ -103,12 +105,12 @@ class CudnnSinkAttention(SinkAttention):
             scales=resources.cudnn_scales,
         )
 
-    def __call__(self, q, k, v, sinks):
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor:
         return cudnn_sdpa(q, k, v, runner=self.runner, attention_sinks=sinks)
 
 
 class TrtllmSinkAttention(SinkAttention):
-    def __call__(self, q, k, v, sinks):
+    def __call__(self, q: Tensor, k: Tensor, v: Tensor, sinks: Tensor) -> Tensor:
         length = q.shape[1]
         if length not in self.resources.trtllm:
             self.resources.trtllm[length] = (

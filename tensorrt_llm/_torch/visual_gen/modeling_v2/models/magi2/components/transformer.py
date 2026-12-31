@@ -196,6 +196,7 @@ class Magi2Transformer(BaseDiffusionModel):
         rope = rope_tables(positions, self.head_dim)
 
         streams = hidden.to(torch.bfloat16).unflatten(1, (NUM_STREAMS, -1))
+        del hidden  # The FP32 copy would otherwise stay allocated through all blocks.
         for block in self.blocks:
             streams = block(streams, rope, group_rows, layout.num_tokens)
         hidden = streams.flatten(1)

@@ -65,7 +65,8 @@ class TokenLayout:
         video, image, audio, text, mark = self.segments
         flags = torch.tensor([True, False, True, False], device=device)
         counts = torch.tensor([video, image, audio, text + mark], device=device)
-        return flags.repeat_interleave(counts)
+        # Without output_size, the host waits for the GPU to sum the counts.
+        return flags.repeat_interleave(counts, output_size=self.num_tokens)
 
     def positions(self, device: torch.device) -> torch.Tensor:
         """FP32 (time, row, column) of every token, with rows and columns centered."""

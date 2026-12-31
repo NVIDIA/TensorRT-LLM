@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
 
 from .config import native_transformer_config
 from .preview.pipeline import Magi2PreviewPipeline
 
 
-def route(config, checkpoint_dir):
+def route(config: DiffusionPipelineConfig, checkpoint_dir: str) -> type[Magi2PreviewPipeline]:
     return Magi2PreviewPipeline
 
 

@@ -61,7 +61,7 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 \* The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory. Obtain legal approval before downloading or running the weights.
 
 
-Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata; MAGI-2-preview is detected via its directory layout. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
+Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The loader recognizes MAGI-2-preview by its directory layout. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
 
 ### Feature Matrix
 
@@ -99,7 +99,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 ‡ FastH3 runs text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
 
-§ `ulysses_size` 2, 3, 4, 6 or 12 also splits the experts of MAGI-2-preview; its BF16 weights need at least two B200 GPUs. Accuracy was validated on B200 only. It generates 10-second clips without sound: the audio latents are denoised but not decoded. Dense attention runs on `VANILLA`, `TRTLLM`, `CUTEDSL`, `FA4`, `FLASHINFER` and `CUDNN`. The checkpoint has no `model_index.json`, so pass `--visual_gen_args` to `trtllm-serve`.
+§ `ulysses_size` 2, 3, 4, 6 or 12 also splits the experts of MAGI-2-preview; its BF16 weights need at least two B200 GPUs. We validated accuracy on B200 only. The model generates 10-second clips without sound, because the pipeline does not decode the audio latents. It decodes the video with the Wan 2.2 VAE, not with the distilled decoder of the official code. Dense attention runs on `VANILLA`, `TRTLLM`, `CUTEDSL`, `FA4`, `FLASHINFER` and `CUDNN`. The checkpoint has no `model_index.json`, so pass `--visual_gen_args` to `trtllm-serve`.
 
 SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` backend (SM100/SM103) and the `CUTEDSL` backend (SM100/SM103/SM120), for bfloat16 self-attention with `head_dim=128`; it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 

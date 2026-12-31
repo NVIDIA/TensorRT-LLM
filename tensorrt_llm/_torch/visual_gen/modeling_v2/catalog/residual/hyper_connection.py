@@ -11,8 +11,8 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from tensorrt_llm.deep_gemm import tf32_hc_prenorm_gemm
 
 # Both kernels are compiled for four streams: 4 pre, 4 post and 4 x 4 mixing coefficients.
-_STREAMS = 4
-_COEFFICIENTS = 24
+NUM_STREAMS = 4
+NUM_COEFFICIENTS = 24
 
 
 @torch.library.custom_op(
@@ -30,8 +30,8 @@ def _hyper_connection_pre(
     post_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows, _, hidden = streams.shape
-    flat = streams.view(rows, _STREAMS * hidden)
-    logits = scale.new_empty((rows, _COEFFICIENTS))
+    flat = streams.view(rows, NUM_STREAMS * hidden)
+    logits = scale.new_empty((rows, NUM_COEFFICIENTS))
     square_sum = scale.new_empty(rows)
     begin = 0
     for projection, count in zip(projections, group_rows):
@@ -41,8 +41,8 @@ def _hyper_connection_pre(
                 flat[begin:end], projection, logits[begin:end], square_sum[begin:end]
             )
         begin = end
-    post = scale.new_empty((rows, _STREAMS))
-    mix = scale.new_empty((rows, _STREAMS, _STREAMS))
+    post = scale.new_empty((rows, NUM_STREAMS))
+    mix = scale.new_empty((rows, NUM_STREAMS, NUM_STREAMS))
     layer_input = streams.new_empty((rows, hidden))
     torch.ops.trtllm.mhc_big_fuse(
         logits,
@@ -54,7 +54,7 @@ def _hyper_connection_pre(
         mix,
         layer_input,
         rows,
-        _STREAMS * hidden,
+        NUM_STREAMS * hidden,
         hidden,
         norm_eps,
         0.0,  # added to the pre coefficients
@@ -71,8 +71,8 @@ def _hyper_connection_pre(
 def _(streams, projections, scale, base, group_rows, *_):
     rows, _, hidden = streams.shape
     return (
-        scale.new_empty((rows, _STREAMS)),
-        scale.new_empty((rows, _STREAMS, _STREAMS)),
+        scale.new_empty((rows, NUM_STREAMS)),
+        scale.new_empty((rows, NUM_STREAMS, NUM_STREAMS)),
         streams.new_empty((rows, hidden)),
     )
 
@@ -192,12 +192,12 @@ class HyperConnectionPre(OpWrapper):
     ):
         rows, count, hidden = streams.shape
         # DeepGEMM's kernel moves 64 columns at a time and the collapse 8. Neither has a tail.
-        assert count == _STREAMS and hidden % 16 == 0 and streams.is_contiguous()
+        assert count == NUM_STREAMS and hidden % 16 == 0 and streams.is_contiguous()
         assert streams.dtype == torch.bfloat16
-        assert projections.shape == (len(group_rows), _COEFFICIENTS, _STREAMS * hidden)
+        assert projections.shape == (len(group_rows), NUM_COEFFICIENTS, NUM_STREAMS * hidden)
         assert projections.dtype == scale.dtype == base.dtype == torch.float32
         assert sum(group_rows) == rows and math.prod(scale.shape) == 3
-        assert base.shape == (_COEFFICIENTS,)
+        assert base.shape == (NUM_COEFFICIENTS,)
 
 
 class HyperConnectionPost(OpWrapper):
@@ -221,10 +221,10 @@ class HyperConnectionPost(OpWrapper):
 
     def is_valid(self, streams, layer_output, post, mix):
         rows, count, hidden = streams.shape
-        assert count == _STREAMS and hidden % 8 == 0 and rows > 0
+        assert count == NUM_STREAMS and hidden % 8 == 0 and rows > 0
         assert streams.dtype == layer_output.dtype == torch.bfloat16
         assert layer_output.shape == (rows, hidden)
-        assert post.shape == (rows, _STREAMS) and mix.shape == (rows, _STREAMS, _STREAMS)
+        assert post.shape == (rows, NUM_STREAMS) and mix.shape == (rows, NUM_STREAMS, NUM_STREAMS)
         assert all(x.is_contiguous() for x in (streams, layer_output, post, mix))
 
 

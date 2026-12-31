@@ -55,9 +55,10 @@ def test_other_checkpoints_in_the_same_layout_are_not_claimed(tmp_path) -> None:
 @pytest.mark.parametrize(
     "option, name",
     [
-        (dict(quant_config={"quant_algo": "FP8", "dynamic": True}), "BF16"),
+        (dict(quant_config={"quant_algo": "FP8", "dynamic": True}), "quantization"),
         (dict(cuda_graph_config={"enable": True}), "CUDA graphs"),
         (dict(cache_config={"cache_backend": "teacache"}), "cache acceleration"),
+        (dict(torch_compile_config={"enable_fullgraph": True}), "fullgraph"),
         (dict(parallel_config={"tp_size": 2}), "tp_size"),
     ],
     ids=lambda value: value if isinstance(value, str) else "",
@@ -85,13 +86,13 @@ def test_cfg_parallel_ranks_match_one_rank(checkpoint, monkeypatch) -> None:
     monkeypatch.setattr(BasePipeline, "__init__", lambda self, _: torch.nn.Module.__init__(self))
     config = DiffusionPipelineConfig.from_pretrained(checkpoint)
 
-    def predict_flow(**mapping) -> tuple[torch.Tensor, torch.Tensor]:
+    def guided_flow(**mapping) -> tuple[torch.Tensor, torch.Tensor]:
         monkeypatch.setattr(config, "visual_gen_mapping", SimpleNamespace(**mapping))
         pipeline = Magi2PreviewPipeline(config)
         pipeline.transformer = _toy_transformer
         texts = [torch.tensor(0.5), torch.tensor(0.2)]
         video, audio = torch.arange(8.0).view(4, 1, 1, 2), torch.arange(6.0).view(3, 2)
-        return pipeline._predict_flow(video, audio, texts, torch.tensor(0.7), 5.0, None, None)
+        return pipeline._denoise_step(video, audio, texts, torch.tensor(0.7), 5.0, None, None)
 
     sent = []
     for gather in (
@@ -99,8 +100,8 @@ def test_cfg_parallel_ranks_match_one_rank(checkpoint, monkeypatch) -> None:
         lambda out, local, group: out.copy_(torch.cat(sent)),
     ):
         monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
-        flows = [predict_flow(cfg_size=2, cfg_group="cfg", cfg_rank=rank) for rank in (0, 1)]
-    expected = predict_flow(cfg_size=1)
+        flows = [guided_flow(cfg_size=2, cfg_group="cfg", cfg_rank=rank) for rank in (0, 1)]
+    expected = guided_flow(cfg_size=1)
     for flow in flows:
         torch.testing.assert_close(flow, expected, rtol=0, atol=0)
 
@@ -123,7 +124,7 @@ def test_denoising_matches_the_official_sampler() -> None:
         decode_latents=lambda latents, _: latents,
         _decode=None,
     )
-    pipeline._predict_flow = partial(Magi2PreviewPipeline._predict_flow, pipeline)
+    pipeline._denoise_step = partial(Magi2PreviewPipeline._denoise_step, pipeline)
     output = Magi2PreviewPipeline.forward(
         pipeline,
         "0.5",

@@ -173,6 +173,10 @@ class TrtllmContextAttention(AttentionOpWrapper):
             dict(batch=1, length=257, heads=6, kv_heads=6, sinks=True),
         ),
         Cell(
+            "Packed grouped-query heads with per-head sinks",
+            dict(batch=1, length=257, heads=8, kv_heads=2, sinks=True),
+        ),
+        Cell(
             "Low-score tiles skipped",
             dict(batch=1, length=512, heads=4, kv_heads=4, skip_threshold=8.0),
         ),

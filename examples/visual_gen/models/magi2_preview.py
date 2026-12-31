@@ -16,7 +16,7 @@
 
 """MAGI-2-preview text-to-video and first-frame image-to-video generation.
 
-The model needs at least two GPUs. The output has no sound track: the generated
+The shipped YAML uses four GPUs. The output has no sound track: the generated
 audio latents are not decoded.
 """
 
