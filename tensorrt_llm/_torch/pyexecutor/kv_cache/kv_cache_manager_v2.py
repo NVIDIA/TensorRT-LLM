@@ -9951,6 +9951,89 @@ class KVCacheManagerV2(BaseResourceManager):
             directory=config.directory,
         )
 
+    # Optional (budget_cap, chunk_unit_size, draft_len) hint set by the V2 scheduler
+    # around first-chunk preparation so resume can reject doomed H2D migrations early.
+    _context_preflight_spec: tuple[int | None, int, int] | None = None
+
+    @cached_property
+    def _supports_exact_resume_preflight(self) -> bool:
+        """Whether a single GPU pool group governs resume/resize slots for this manager."""
+        impl = getattr(self, "impl", None)
+        init_config = getattr(impl, "init_config", None)
+        if (
+            init_config is None
+            or self.num_locality_domains > 1
+            or self.max_beam_width != 1
+            or self._has_cp_helix
+            or self.mixed_precision_high_layers
+            or getattr(init_config, "regions", None)
+        ):
+            return False
+        layers = getattr(init_config, "layers", None)
+        if not layers:
+            return False
+        for layer in layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                return False
+            if getattr(layer, "sliding_window_size", None):
+                return False
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        return len(stats) == 1 and isinstance(stats[0].total, int) and stats[0].total > 0
+
+    def _exceeds_max_util_for_resume(self, req: LlmRequest) -> bool:
+        """Whether GPU utilization already exceeds ``max_util_for_resume`` for *req*."""
+        if (
+            req.is_disagg_generation_init_state
+            or self._connector_may_serve(req)
+            or self.is_estimating_kv_cache
+            or not self._supports_exact_resume_preflight
+        ):
+            return False
+        st = self._get_storage_statistics(GPU_LEVEL)[0]
+        if st.total <= 0:
+            return False
+        max_util = self.impl.init_config.max_util_for_resume
+        return bool(np.float32((st.total - st.available) / st.total) > np.float32(max_util))
+
+    def _can_fit_context_resume(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        """Return False before migrating cold pages if GPU slots cannot hold prefix + chunk."""
+        if (
+            kv_cache.is_active
+            or req.is_disagg_generation_init_state
+            or self._connector_may_serve(req)
+            or self.is_estimating_kv_cache
+            or not self._supports_exact_resume_preflight
+        ):
+            return True
+        st = self._get_storage_statistics(GPU_LEVEL)[0]
+        if st.total <= 0:
+            return True
+        max_util = self.impl.init_config.max_util_for_resume
+        if np.float32((st.total - st.available) / st.total) > np.float32(max_util):
+            return False
+        if not req.is_first_context_chunk:
+            return True
+        by_level = kv_cache.cached_tokens_by_level
+        cold_blocks = sum(by_level[1:]) // self.tokens_per_block if len(by_level) > 1 else 0
+        new_blocks = 0
+        spec = self._context_preflight_spec
+        if spec is not None:
+            budget_cap, chunk_unit_size, draft_len = spec
+            reused = kv_cache.num_committed_tokens
+            eff_pos = min(max(reused, req.py_served_prefix_end), max(req.prompt_len - 1, 0))
+            eff_pos = (eff_pos // self.tokens_per_block) * self.tokens_per_block
+            remaining = req.prompt_len - eff_pos
+            if remaining > 0:
+                chunk = min(budget_cap, remaining) if budget_cap is not None else remaining
+                if chunk_unit_size > 0 and chunk < remaining:
+                    chunk = (chunk // chunk_unit_size) * chunk_unit_size
+                if chunk > 0:
+                    resize_tokens = chunk + (draft_len if chunk == remaining else 0)
+                    target_cap = eff_pos + resize_tokens + self._kv_alloc_extra_tokens
+                    cur_blocks = ceil_div(max(kv_cache.capacity, reused), self.tokens_per_block)
+                    new_blocks = max(0, ceil_div(target_cap, self.tokens_per_block) - cur_blocks)
+        return cold_blocks + new_blocks <= st.available
+
     def prepare_context_cache(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         """Create/resume a context cache without touching request cursors. ``reuse_limit``
         caps the claimed depth while retaining its lookahead evidence; the returned
@@ -9965,6 +10048,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
             if kv_cache is None:
+                if self._exceeds_max_util_for_resume(req):
+                    return None
                 if self.enable_block_reuse:
                     # Empty (not None) for a zero limit: lookup is off, but
                     # newly computed blocks may still be committed.
@@ -10046,6 +10131,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Connector loads need persistent destination pages; scratch
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
+            if not self._can_fit_context_resume(req, kv_cache):
+                return None
             if not self._resume_context_cache(req, kv_cache):
                 return None
             return kv_cache.num_committed_tokens
@@ -10056,6 +10143,8 @@ class KVCacheManagerV2(BaseResourceManager):
         assert kv_cache is not None, (
             f"KV cache missing for non-first context chunk, request {req.py_request_id}"
         )
+        if not self._can_fit_context_resume(req, kv_cache):
+            return None
         if not self._resume_context_cache(req, kv_cache):
             return None
         return kv_cache.num_committed_tokens

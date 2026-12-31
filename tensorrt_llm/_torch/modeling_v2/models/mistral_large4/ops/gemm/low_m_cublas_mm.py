@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 narrow BF16 projections: fixed direct-kernel tactics, the cublas_mm entry otherwise."""
+"""SM103/SM107 narrow BF16 projections: fixed direct-kernel tactics, cublas_mm otherwise."""
 
 from __future__ import annotations
 
@@ -55,13 +55,13 @@ def _low_m_direct_tactic(
     ):
         return None
     tactic = _LOW_M_DIRECT_TACTICS.get((mat_a.shape[0], mat_b.shape[1], mat_a.shape[1]))
-    if tactic is None or torch.cuda.get_device_capability(mat_a.device) != (10, 7):
+    if tactic is None or torch.cuda.get_device_capability(mat_a.device) not in ((10, 3), (10, 7)):
         return None
     return tactic
 
 
 class LowMCublasMm(CublasMm):
-    """SM107 narrow BF16 projections, with the cuBLAS contract for other calls.
+    """SM103/SM107 narrow BF16 projections, with the cuBLAS contract for other calls.
 
     Fixed direct-kernel tactics accumulate in FP32 and round once to BF16.
     FP32 outputs, fused bias, collective buffers, operands below 32-byte alignment, other layouts/shapes, and other
@@ -69,7 +69,7 @@ class LowMCublasMm(CublasMm):
     stream ordering, like the cuBLAS path it replaces.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     note = """
     Exact finite BF16 direct tactics at the cells below. Other calls use
     CublasMm, including FP32 router logits and collective output buffers.

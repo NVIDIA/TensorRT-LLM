@@ -122,7 +122,7 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
         global_direct_fns: dict[int, tuple[Callable, Callable]] | None = None
         combine_vup_fns: dict[int, Callable] | None = None
         workspaces: _WorkspacePool | None = None
-        if torch.cuda.get_device_capability(device_id) == (10, 7):
+        if torch.cuda.get_device_capability(device_id) in ((10, 3), (10, 7)):
             global_fns = _kernel._compile_global_variant(num_heads, GLOBAL_SPLITS[0], device_id)
             global_direct_fns = {
                 ns: _kernel.compile_global_direct_variant(num_heads, ns, device_id)

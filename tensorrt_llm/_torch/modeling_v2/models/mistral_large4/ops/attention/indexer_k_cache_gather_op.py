@@ -4,10 +4,68 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
+import triton
+import triton.language as tl
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+_FAST_IX_GATHER_BLOCK_T = 64
+
+# Load-time toggle for 64-token vectorized Triton indexer K-cache gather.
+# Why it exists: gathers 64 x (128B FP8 + 4B FP32 scale) per CTA instead of 1 token/CTA.
+# Default on ("1"): used on CUDA head_dim==128 uint8 contiguous or 4D strided K-pools.
+# When to change: set TRTLLM_ML4_FAST_IX_GATHER=0 to revert to torch.ops.trtllm.indexer_k_cache_gather_op.
+_FAST_IX_GATHER = os.environ.get("TRTLLM_ML4_FAST_IX_GATHER", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+    "",
+)
+
+
+@triton.jit
+def _ix_k_gather_vec_kernel(
+    k_pool_ptr,  # uint8 base pointer
+    slot_fp8_ptr,  # int64 [total]
+    slot_scale_ptr,  # int64 [total]
+    k_start,
+    N,
+    page_bytes,
+    stride0,
+    out_k_ptr,  # uint8 [N, 128]
+    out_s_ptr,  # float32 [N]
+    IS_STRIDED: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """2D vectorized FP8 K-cache gather (128B codes + 4B scale per token, 64 tokens/CTA)."""
+    pid = tl.program_id(0)
+    w = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+    mask = w < N
+    s_fp8 = tl.load(slot_fp8_ptr + k_start + w, mask=mask, other=-1).to(tl.int64)
+    s_sc = tl.load(slot_scale_ptr + k_start + w, mask=mask, other=-1).to(tl.int64)
+    m_fp8 = mask & (s_fp8 >= 0)
+    m_sc = mask & (s_sc >= 0)
+    if IS_STRIDED:
+        p_fp8 = (s_fp8 // page_bytes) * stride0 + (s_fp8 % page_bytes)
+        p_sc = (s_sc // page_bytes) * stride0 + (s_sc % page_bytes)
+    else:
+        p_fp8 = s_fp8
+        p_sc = s_sc
+    c32 = tl.arange(0, 32)
+    src_i32 = (k_pool_ptr + p_fp8[:, None]).to(tl.pointer_type(tl.int32)) + c32[None, :]
+    dst_i32 = (out_k_ptr + w[:, None].to(tl.int64) * 128).to(tl.pointer_type(tl.int32)) + c32[
+        None, :
+    ]
+    vals = tl.load(src_i32, mask=m_fp8[:, None], other=0)
+    tl.store(dst_i32, vals, mask=m_fp8[:, None])
+    sc = tl.load((k_pool_ptr + p_sc).to(tl.pointer_type(tl.float32)), mask=m_sc, other=0.0)
+    tl.store(out_s_ptr + w, sc, mask=m_sc)
+
 
 #: Mistral Large 4's indexer cache: 128 fp8 bytes plus one fp32 scale per token, 32
 #: tokens per page. A page stores all 32 tokens' data first, then their scales. In its cells
@@ -271,6 +329,52 @@ class IndexerKCacheGatherOp(OpWrapper):
         num_tokens: int,
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            _FAST_IX_GATHER
+            and num_tokens > 0
+            and head_dim == 128
+            and k_cache.is_cuda
+            and k_cache.dim() == 4
+            and k_cache.dtype == torch.uint8
+            and slot_mapping_fp8.dtype == torch.int64
+            and slot_mapping_scale.dtype == torch.int64
+            and slot_mapping_fp8.is_contiguous()
+            and slot_mapping_scale.is_contiguous()
+            and k_token_start >= 0
+            and k_token_start + num_tokens <= slot_mapping_fp8.numel()
+            and k_token_start + num_tokens <= slot_mapping_scale.numel()
+        ):
+            is_contig = k_cache.is_contiguous()
+            is_4d_strided = (
+                not is_contig
+                and k_cache.dim() == 4
+                and k_cache.stride(3) == 1
+                and k_cache.stride(2) == k_cache.shape[3]
+                and k_cache.stride(1) == k_cache.shape[2] * k_cache.shape[3]
+            )
+            if (is_contig or is_4d_strided) and k_cache.data_ptr() % 4 == 0:
+                dev = k_cache.device
+                out_k = torch.empty((num_tokens, 128), dtype=torch.float8_e4m3fn, device=dev)
+                out_s = torch.empty((num_tokens, 1), dtype=torch.float32, device=dev)
+                page_bytes = (
+                    k_cache.shape[1] * k_cache.shape[2] * k_cache.shape[3] if is_4d_strided else 1
+                )
+                stride0 = k_cache.stride(0) if is_4d_strided else 1
+                _ix_k_gather_vec_kernel[(triton.cdiv(num_tokens, _FAST_IX_GATHER_BLOCK_T),)](
+                    k_cache,
+                    slot_mapping_fp8,
+                    slot_mapping_scale,
+                    k_token_start,
+                    num_tokens,
+                    page_bytes,
+                    stride0,
+                    out_k.view(torch.uint8),
+                    out_s.view(-1),
+                    IS_STRIDED=is_4d_strided,
+                    BLOCK_T=_FAST_IX_GATHER_BLOCK_T,
+                    num_warps=8,
+                )
+                return out_k, out_s
         return torch.ops.trtllm.indexer_k_cache_gather_op(
             k_cache,
             slot_mapping_fp8,

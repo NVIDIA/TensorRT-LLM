@@ -36,7 +36,7 @@ _ATTN_64_HEADS = (
     (2, (16, 128, 16, 4, 2)),
     (4, (32, 64, 8, 8, 3)),
     (8, (32, 32, 8, 4, 3)),
-    (None, (32, 128, 2, 8, 3)),
+    (None, (32, 64, 2, 8, 3)),
 )
 #: The Markov logit add and argmax read the vocabulary in chunks of this many columns.
 _ARGMAX_BLOCK = 4096
@@ -77,7 +77,7 @@ class TritonDraftAttention(OpWrapper):
     bf16 probabilities by bf16 rounding.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     note = """
     The window is a multiple of 16 * 64 keys (of 16 * 128 at 64 heads); heads 16 (tp4), 8 (tp8),
     4 (tp16) or 64 (dep); the pool's last dim contiguous. A masked key loads as zero, so pool
@@ -229,7 +229,7 @@ class TritonLatentTail(OpWrapper):
     The rope is bit-identical to the torch chain; the RMSNorm reduces in fp32 in its own order,
     so it can differ from flashinfer's by one bf16 ulp."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="tp4 draft layer with fused Q rope (16 heads, 1 sequence)",
@@ -341,7 +341,7 @@ class TritonQueryRopeTail(OpWrapper):
     auxiliary stream without any write hazard. Bit-identical to the torch chain.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="tp4 draft layer, 1 sequence (3 rows, 16 heads)", spec=dict(rows=3, heads=16)),
         Cell(why="tp16 draft layer, 16 sequences (48 rows, 4 heads)", spec=dict(rows=48, heads=4)),
@@ -403,7 +403,7 @@ class TritonEmbedDraftBlock(OpWrapper):
     ``masks[0..block-2]``. Copies only, so bit-identical to the torch chain.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="single sequence draft block", spec=dict(batch=1, block=3)),
         Cell(why="mid-size tp draft block", spec=dict(batch=4, block=3)),
@@ -465,7 +465,7 @@ class TritonMarkovInput(OpWrapper):
     the embedding zero for a token id off the vocabulary and the state zero when `state` is
     None (the chain's first step). Copies only, so bit-identical to the torch chain."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 sequence, first step (zero initial state)", spec=dict(batch=1, first=True)),
         Cell(why="1 sequence, later step (live recurrent state)", spec=dict(batch=1, first=False)),
@@ -530,7 +530,7 @@ class TritonMarkovGate(OpWrapper):
     `state = sigmoid(gate) * state + (1 - sigmoid(gate)) * tanh(cand)` and `tanh(emit)`,
     every op rounded to bf16 as the torch chain rounds it. Returns `(state, tanh(emit))`."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 sequence, first step (zero initial state)", spec=dict(batch=1, first=True)),
         Cell(why="1 sequence, later step (live recurrent state)", spec=dict(batch=1, first=False)),
@@ -576,7 +576,7 @@ class TritonMarkovLogits(OpWrapper):
     None), and the row's argmax as int64 with torch.argmax's first-index tie-break. Bit-identical
     sums; the argmax matches torch.argmax, including NaN rows."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 sequence over the 204800 vocabulary", spec=dict(batch=1)),
         Cell(why="16 sequences (tp max batch) over the 204800 vocabulary", spec=dict(batch=16)),

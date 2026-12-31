@@ -410,6 +410,21 @@ class ADPRouter(ABC):
             # cache manager (works with or without block reuse, though it is
             # most beneficial with reuse on), so it is checked before the
             # KV-cache-aware path and takes precedence when both are enabled.
+            probe_kv_cache_manager = None
+            probe_kwargs = {}
+            if (
+                getattr(attention_dp_config, "enable_kv_cache_aware_routing", False) is True
+                and kv_cache_manager is not None
+                and kv_cache_manager.enable_block_reuse
+                and not dist.has_cp_helix
+            ):
+                probe_kv_cache_manager = kv_cache_manager
+                probe_kwargs["load_balance_weight"] = (
+                    attention_dp_config.kv_cache_routing_load_balance_weight
+                )
+                probe_kwargs["match_rate_threshold"] = (
+                    attention_dp_config.kv_cache_routing_match_rate_threshold
+                )
             return ConversationAwareADPRouter(
                 dist=dist,
                 has_seq_slot_headroom=has_seq_slot_headroom,
@@ -423,6 +438,8 @@ class ADPRouter(ABC):
                 strict_affinity_max_wait_iters=(
                     attention_dp_config.kv_cache_routing_strict_affinity_max_wait_iters
                 ),
+                kv_cache_manager=probe_kv_cache_manager,
+                **probe_kwargs,
             )
 
         if (
@@ -1256,6 +1273,28 @@ class KVCacheAwareADPRouter(ADPRouter):
             num_active_tokens=num_active_tokens,
         )
 
+    @staticmethod
+    def _probe_request_prefix_match(kv_cache_manager, req) -> int:
+        if req is None:
+            return 0
+        get_array = getattr(req, "get_input_token_ids_array", None)
+        if get_array is not None:
+            input_tokens = get_array()
+            probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else ()
+        else:
+            input_tokens = getattr(req, "input_token_ids", None) or []
+            probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
+        lora_config = getattr(req, "lora_config", None)
+        lora_task_id = lora_config.task_id if lora_config is not None else None
+        # cache_salt scopes block reuse on the backend; passing None for
+        # non-salted requests is a no-op.
+        cache_salt = getattr(req, "cache_salt", None)
+        return kv_cache_manager.probe_prefix_match_length(
+            probe_tokens,
+            lora_task_id,
+            cache_salt=cache_salt,
+        )
+
     def gather_prefix_matches(
         self,
         new_requests: list[RequestQueueItem],
@@ -1267,22 +1306,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         """
         local_matches: list[int] = []
         for req_item in new_requests:
-            req = req_item.request
-            if req is None:
-                local_matches.extend([req_item.id, 0])
-                continue
-            input_tokens = getattr(req, "input_token_ids", None) or []
-            probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
-            lora_config = getattr(req, "lora_config", None)
-            lora_task_id = lora_config.task_id if lora_config is not None else None
-            # cache_salt scopes block reuse on the backend; passing None for
-            # non-salted requests is a no-op.
-            cache_salt = getattr(req, "cache_salt", None)
-            match_len = self.kv_cache_manager.probe_prefix_match_length(
-                probe_tokens,
-                lora_task_id,
-                cache_salt=cache_salt,
-            )
+            match_len = self._probe_request_prefix_match(self.kv_cache_manager, req_item.request)
             local_matches.extend([req_item.id, match_len])
 
         all_data = self.dist.tp_allgather(local_matches)
@@ -1588,6 +1612,9 @@ class ConversationAwareADPRouter(ADPRouter):
         strict_affinity_max_wait_iters: int = 0,
         cached_token_weight: float = 0.0,
         cached_token_threshold: int = 0,
+        kv_cache_manager=None,
+        load_balance_weight: float = 1.0,
+        match_rate_threshold: float = 0.1,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
@@ -1613,6 +1640,82 @@ class ConversationAwareADPRouter(ADPRouter):
             cached_token_weight if self._new_conv_placement == "least_prefill" else 0.0
         )
         self._cached_token_threshold = cached_token_threshold
+        self._kv_cache_manager = kv_cache_manager
+        self.needs_prefix_matches = kv_cache_manager is not None
+        self.reads_prompt_tokens = kv_cache_manager is not None
+        self._load_balance_weight = float(load_balance_weight)
+        self._match_rate_threshold = float(match_rate_threshold)
+        self._all_ranks_prefix_matches: list[Dict[int, int]] = []
+
+    def gather_prefix_matches(
+        self,
+        new_requests: list[RequestQueueItem],
+    ) -> None:
+        """Probe KV prefixes for unbound requests across ranks."""
+        if self._kv_cache_manager is None:
+            self._all_ranks_prefix_matches = []
+            return
+        unbound = [
+            req_item
+            for req_item in new_requests
+            if (cid := self._conversation_id(req_item)) is None or cid not in self._conv_to_rank
+        ]
+        if not unbound:
+            self._all_ranks_prefix_matches = []
+            return
+        local_matches: list[int] = []
+        for req_item in unbound:
+            match_len = KVCacheAwareADPRouter._probe_request_prefix_match(
+                self._kv_cache_manager, req_item.request
+            )
+            local_matches.extend([req_item.id, match_len])
+        all_data = self.dist.tp_allgather(local_matches)
+        self._all_ranks_prefix_matches = [
+            {rank_data[i]: rank_data[i + 1] for i in range(0, len(rank_data), 2)}
+            for rank_data in all_data
+        ]
+
+    def _match_len(self, rank: int, req_id: int) -> int:
+        matches = self._all_ranks_prefix_matches
+        return matches[rank].get(req_id, 0) if rank < len(matches) else 0
+
+    def _pick_prefix_matched_rank(
+        self,
+        req_item: RequestQueueItem,
+        num_active: List[int],
+        token_load: List[int],
+        max_num_active_requests: int,
+        avoid: frozenset | tuple,
+    ) -> Optional[Tuple[int, int]]:
+        if not self._all_ranks_prefix_matches:
+            return None
+        req_tokens = _item_num_input_tokens(req_item)
+        if req_tokens <= 0:
+            return None
+        tp_size = len(num_active)
+        cands = [
+            r for r in range(tp_size) if num_active[r] < max_num_active_requests and r not in avoid
+        ]
+        if not cands:
+            return None
+        match_lens = {r: self._match_len(r, req_item.id) for r in cands}
+        max_match = max(match_lens.values(), default=0)
+        if (max_match / req_tokens) <= self._match_rate_threshold:
+            return None
+        total_load = sum(token_load[r] for r in cands)
+        load_denom = max(float(total_load), float(req_tokens))
+        best_rank = min(
+            cands,
+            key=lambda r: (
+                (req_tokens - match_lens[r])
+                + self._load_balance_weight * (token_load[r] / load_denom * req_tokens),
+                token_load[r],
+                num_active[r],
+                (r - self._round_robin_cursor) % tp_size,
+            ),
+        )
+        self._round_robin_cursor = (best_rank + 1) % tp_size
+        return best_rank, match_lens[best_rank]
 
     def _prefill_load(self, pending: int, prompt_len: int) -> int:
         """Weight prompt tokens already cached or processed, including during decode."""
@@ -1955,7 +2058,10 @@ class ConversationAwareADPRouter(ADPRouter):
 
         # Only allgathered state and broadcast requests enter the estimate;
         # local KV statistics would make ranks disagree on placement.
-        by_tokens = self._new_conv_placement in ("least_tokens", "least_prefill")
+        by_tokens = (
+            self._new_conv_placement in ("least_tokens", "least_prefill")
+            or self._kv_cache_manager is not None
+        )
 
         def placement_tokens(req_item: RequestQueueItem) -> int:
             if self._new_conv_placement == "least_prefill" and req_item.request is not None:
@@ -2009,6 +2115,18 @@ class ConversationAwareADPRouter(ADPRouter):
                 # else: target saturated this batch -> fall through to overflow
                 # WITHOUT rebinding, so the conversation returns next batch.
 
+            matched_len = 0
+            if rank is None and home_rank is None:
+                matched = self._pick_prefix_matched_rank(
+                    req_item,
+                    all_ranks_num_active_requests,
+                    token_load,
+                    max_num_active_requests,
+                    avoid,
+                )
+                if matched is not None:
+                    rank, matched_len = matched
+
             if rank is None:
                 # First turn of a new conversation, sticky-overflow, or no
                 # conversation_id -> spread under the soft cap using the
@@ -2020,15 +2138,20 @@ class ConversationAwareADPRouter(ADPRouter):
                         for r, n in enumerate(counts)
                     ]
                 rank = self._pick_rank(counts, token_load, expected_num_active_requests)
-                if conv_id is not None and conv_id not in self._conv_to_rank:
-                    # Bind this new conversation to its first-turn rank.
-                    self._record_target_rank(conv_id, rank)
+            if conv_id is not None and conv_id not in self._conv_to_rank:
+                # Bind this new conversation to its first-turn rank.
+                self._record_target_rank(conv_id, rank)
 
             self._publish_uncached_prefill_estimate(req_item, rank, home_rank)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
             if by_tokens:
-                token_load[rank] += placement_tokens(req_item)
+                added_tokens = placement_tokens(req_item)
+                if matched_len > 0:
+                    added_tokens = max(added_tokens - matched_len, 0)
+                token_load[rank] += added_tokens
+
+        self._all_ranks_prefix_matches = []
 
         # Sticky returns use the hard cap, so a rank may now exceed the pre-loop
         # soft `expected`. Re-bump so the returned value covers the actual

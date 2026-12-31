@@ -125,6 +125,8 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         indexer_prefill_q_split=None,
     )
     monkeypatch.setattr(modeling, "cublas_mm", lambda *a: torch.zeros(rows, dim + heads))
+    if hasattr(modeling, "low_m_cublas_mm"):
+        monkeypatch.setattr(modeling, "low_m_cublas_mm", lambda *a: torch.zeros(rows, dim + heads))
     monkeypatch.setattr(modeling, "cute_dsl_indexer_k_cache_update", lambda *a, **kw: a[5])
     if hasattr(modeling, "layer_norm"):
         monkeypatch.setattr(modeling, "layer_norm", lambda x, *a: x)

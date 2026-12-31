@@ -412,7 +412,7 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
     `cute_dsl_allreduce_add_rmsnorm` through `workspace.fused_quant`.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -519,7 +519,7 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     for `rows <= ONE_SHOT_ROWS` and `torch.add` + two-shot `cute_dsl_allreduce_add_rmsnorm` above.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

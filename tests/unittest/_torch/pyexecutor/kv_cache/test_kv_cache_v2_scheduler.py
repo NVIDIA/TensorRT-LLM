@@ -9063,3 +9063,166 @@ class TestGenerationAdmissionResumeRollback:
         assert requests[1].py_batch_idx is None
         if native_prefix:
             assert results == [(0, 0, 1)]
+
+
+class TestContextAdmissionOomGate:
+    """OOM admission watermark, max_util_for_resume gate, and reuse-probe deduplication."""
+
+    @staticmethod
+    def _attach_storage_stats(mgr, total: int, available_box: list[int], max_util: float = 0.95):
+        mgr.impl = SimpleNamespace(init_config=SimpleNamespace(max_util_for_resume=max_util))
+        mgr.get_storage_statistics.side_effect = lambda _level: [
+            SimpleNamespace(total=total, available=available_box[0])
+        ]
+
+    def test_oom_watermark_skips_reprobing_until_pages_free(self):
+        avail = [100]
+        mgr = make_kv_cache_manager(
+            tokens_per_block=32,
+            prepare_context_fn=lambda req: avail[0] >= 200,
+        )
+        self._attach_storage_stats(mgr, total=1000, available_box=avail)
+        mgr.probe_context_reuse.side_effect = lambda req: 0
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=4096,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        )
+        gen = make_gen_request(1)
+        w1, w2 = make_ctx_request(2, 5000), make_ctx_request(3, 6000)
+
+        out = sched.schedule_request([gen, w1, w2], set())
+        assert ids(out.generation_requests) == [1] and out.context_requests == []
+        first_prepare_calls = mgr.prepare_context.call_count
+        first_probe_calls = mgr.probe_context_reuse.call_count
+        assert first_prepare_calls == 2
+
+        avail[0] = 98
+        for _ in range(3):
+            out = sched.schedule_request([gen, w1, w2], set())
+            assert ids(out.generation_requests) == [1] and out.context_requests == []
+        assert mgr.prepare_context.call_count == first_prepare_calls
+        assert mgr.probe_context_reuse.call_count == first_probe_calls
+
+        avail[0] = 250
+        out = sched.schedule_request([gen, w1, w2], set())
+        assert ids(out.context_requests) == [2]
+
+    def test_resume_util_gate_skips_inactive_but_allows_active_continuations(self):
+        avail = [30]
+        mgr = make_kv_cache_manager(tokens_per_block=32, prepare_context_fn=lambda req: True)
+        self._attach_storage_stats(mgr, total=1000, available_box=avail, max_util=0.95)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=4096,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        gen = make_gen_request(1)
+        waiter = make_ctx_request(2, 1024)
+        cont = make_ctx_request(3, 1024, prompt_len=2048, is_first_context_chunk=False)
+        cont.context_current_position = 1024
+        mgr.kv_cache_map[3] = SimpleNamespace(is_active=True, capacity=1024)
+
+        out = sched.schedule_request([gen, waiter, cont], set())
+        assert ids(out.generation_requests) == [1]
+        assert ids(out.context_requests) == [3]
+        assert [c.args[0].py_request_id for c in mgr.prepare_context.call_args_list] == [3]
+
+    def test_preflight_rejects_cold_resume_exceeding_available_slots(self):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        dummy_mgr = object.__new__(KVCacheManagerV2)
+        dummy_mgr.tokens_per_block = 32
+        dummy_mgr.num_extra_kv_tokens = 0
+        dummy_mgr._shared_draft_block_width = 0
+        dummy_mgr._context_preflight_spec = (8192, 32, 0)
+        dummy_mgr.impl = SimpleNamespace(init_config=SimpleNamespace(max_util_for_resume=0.95))
+        dummy_mgr._supports_exact_resume_preflight = True
+        dummy_mgr._connector_may_serve = lambda _req: False
+        dummy_mgr.is_estimating_kv_cache = False
+        avail = [7937]
+        dummy_mgr._get_storage_statistics = lambda _lvl: [
+            SimpleNamespace(total=34125, available=avail[0])
+        ]
+
+        req = make_ctx_request(10, 262_000)
+        req.is_disagg_generation_init_state = False
+        req.py_served_prefix_end = 0
+        kv_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=[0, 250_000],
+            num_committed_tokens=250_000,
+            capacity=250_016,
+        )
+        assert dummy_mgr._can_fit_context_resume(req, kv_cache) is False
+        avail[0] = 8100
+        assert dummy_mgr._can_fit_context_resume(req, kv_cache) is True
+
+    def test_oom_watermark_persists_across_chunk_steps_and_covers_suspended_continuation(self):
+        avail = [100]
+
+        def prepare_fn(req):
+            if req.py_request_id == 4:
+                return True
+            return avail[0] >= 200
+
+        mgr = make_kv_cache_manager(tokens_per_block=32, prepare_context_fn=prepare_fn)
+        self._attach_storage_stats(mgr, total=1000, available_box=avail, max_util=0.95)
+        mgr.probe_context_reuse.side_effect = lambda req: 0
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=4096,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        )
+        gen = make_gen_request(1)
+        waiter = make_ctx_request(2, 6000)
+        susp_cont = make_ctx_request(3, 5000, prompt_len=10000, is_first_context_chunk=False)
+        susp_cont.context_current_position = 5000
+        mgr.kv_cache_map[3] = SimpleNamespace(is_active=False, capacity=5000)
+        active_cont = make_ctx_request(4, 1024, prompt_len=8192, is_first_context_chunk=False)
+        active_cont.context_current_position = 1024
+        mgr.kv_cache_map[4] = SimpleNamespace(is_active=True, capacity=2048)
+
+        out = sched.schedule_request([gen, active_cont, waiter, susp_cont], set())
+        assert ids(out.generation_requests) == [1]
+        assert ids(out.context_requests) == [4]
+        assert (
+            sum(1 for c in mgr.prepare_context.call_args_list if c.args[0].py_request_id == 2) == 1
+        )
+        assert (
+            sum(1 for c in mgr.prepare_context.call_args_list if c.args[0].py_request_id == 3) == 1
+        )
+
+        avail[0] = 90
+        for _ in range(3):
+            out = sched.schedule_request([gen, active_cont, waiter, susp_cont], set())
+            assert ids(out.context_requests) == [4]
+        assert (
+            sum(1 for c in mgr.prepare_context.call_args_list if c.args[0].py_request_id == 2) == 1
+        )
+        assert (
+            sum(1 for c in mgr.prepare_context.call_args_list if c.args[0].py_request_id == 3) == 1
+        )
+
+        avail[0] = 250
+        out = sched.schedule_request([gen, active_cont, waiter, susp_cont], set())
+        assert 3 in ids(out.context_requests)
+
+    def test_prepare_context_pair_skips_draft_when_target_exceeds_max_util(self):
+        mgr = make_kv_cache_manager(tokens_per_block=32, enable_joint_kv_cache_reuse=True)
+        draft = make_kv_cache_manager(tokens_per_block=32)
+        mgr._exceeds_max_util_for_resume = lambda _req: True
+        draft._exceeds_max_util_for_resume = lambda _req: False
+        sched = make_scheduler(
+            mgr,
+            draft_kv_cache_manager=draft,
+            max_num_tokens=4096,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        req = make_ctx_request(9, 1024)
+        req.is_disagg_generation_init_state = False
+        assert sched._prepare_context_pair(req) is False
+        assert draft.prepare_context_cache.call_count == 0
+        assert mgr.prepare_context_cache.call_count == 0

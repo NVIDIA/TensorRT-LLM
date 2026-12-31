@@ -160,6 +160,18 @@ class TanhSoftcap(OpWrapper):
     """
 
     def __call__(self, x: torch.Tensor, cap: float) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.dtype == torch.float32
+            and x.is_contiguous()
+            and math.isfinite(cap)
+            and cap != 0.0
+        ):
+            from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._tanh_softcap_kernel import (  # noqa: E501
+                tanh_softcap_fp32_triton,
+            )
+
+            return tanh_softcap_fp32_triton(x, cap)
         return torch.tanh(x / cap) * cap
 
     def reference(self, x: torch.Tensor, cap: float) -> torch.Tensor:

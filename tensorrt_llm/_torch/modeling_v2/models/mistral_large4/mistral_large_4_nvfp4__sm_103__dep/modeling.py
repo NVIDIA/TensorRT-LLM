@@ -84,8 +84,17 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     fp4_block_scale_moe_runner,
 )
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
+    flashinfer_fused_add_rmsnorm,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.sm103_draft import (
+    Sm103DepDraftModel as DraftModel,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.sm103_draft import (
+    _sm103_dspark_block,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import (
     MistralLarge4DSparkWorker,
 )
@@ -121,6 +130,16 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
     ds_mla_rope_append,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fast_attention_helpers import (  # noqa: E501
+    TWO_STREAM_OVERLAP,
+    ctx_idx_offset,
+    effective_gen_col_width,
+    optimal_gvr_prefill_tile,
+    run_decode_topk_varlen,
+    should_bypass_ctx_workspace,
+    try_strided_indexer_k_cache_update,
+    warmup_decode_topk_varlen,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (
     flash_mla_sparse_decode,
 )
@@ -130,6 +149,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_m
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fp8_mqa_logits import (
     fp8_mqa_logits,
     mqa_logits_schedule,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fused_kv_norm_rope_append import (  # noqa: E501
+    fused_kv_norm_rope_append,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_k_cache_gather_op import (  # noqa: E501
     indexer_k_cache_gather_op,
@@ -143,11 +165,21 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_i
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling_fused_q import (
     ssmax_scaling_fused_q,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
-    MistralLarge4CacheManager,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (
     fp8_prequantized_swap_ab_gemm,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fused_fp8_quant_gemv import (
+    fused_fp8_quant_gemv,
+    precompile_winning_fp8_gemv_sm103,
+    should_use_fused_fp8_gemv,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.low_m_cublas_mm import (
+    low_m_cublas_mm,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.ml4_persistent_moe import (
+    Dep4MoeDispatcher,
+    build_dep4_moe_dispatcher,
+    fused_fp8_shared_expert_low_m_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.renorm_moe_routing_op import (
     renorm_moe_routing_op,
@@ -156,9 +188,16 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm i
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     fp8_quantize_1x128_packed_ue8m0,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fused_epilogue_fp8_quant import (  # noqa: E501
+    layer_norm_fp8_quant,
+    silu_and_mul_fp8_quant,
+    warm_fused_epilogue_fp8,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import (
+    build_dep_runtime_hooks,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
@@ -188,7 +227,6 @@ from ..common import (
 from ..common import _prefill_logits_budget as _shared_prefill_logits_budget
 from ..common import _step_common as _shared_step_common
 from ..deployment import check_deployment as _check_deployment
-from ..draft import DraftModel
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 
@@ -262,6 +300,7 @@ def _layer_views(core: "MistralLarge4DepModelingV2") -> list[SimpleNamespace]:
         if i >= core.dense_layers:
             moe = SimpleNamespace(
                 router=w[p + "router"].t(),
+                router_rm=w[p + "router"],
                 fc1_w=w[p + "fc1_w"],
                 fc1_s=w[p + "fc1_s"],
                 fc2_w=w[p + "fc2_w"],
@@ -379,6 +418,8 @@ class MistralLarge4DepModelingV2(DecoderModel):
         # The decode top-k's handle, built on the first step at a scorer width it serves.
         self._ix_topk = None
         self._side_stream: torch.cuda.Stream | None = None
+        self._attn_side_stream: torch.cuda.Stream | None = None
+        self._moe_dispatcher: Optional[Dep4MoeDispatcher] = None
         self.dp_pg = None
         self._prefill = self._decode = None
 
@@ -399,10 +440,34 @@ class MistralLarge4DepModelingV2(DecoderModel):
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         self._side_stream = torch.cuda.Stream(device=dev)
+        self._attn_side_stream = torch.cuda.Stream(device=dev)
         # The collectives' communicator flavor, as the engine's own collectives pick it: the
         # MPI session's, or the tensor-parallel process group's when MPI is disabled.
         mapping = self.model_config.mapping
         self.dp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
+        self._moe_dispatcher = build_dep4_moe_dispatcher(self)
+        if self.w["final_norm"].is_cuda:
+            warm_fused_epilogue_fp8(dev)
+            w0_wq = self.w["l0_wq"]
+            w0_wo = self.w["l0_wo"]
+            w0_gu = self.w["l0_mlp_gu"]
+            w0_dn = self.w["l0_mlp_dn"]
+            gemv_shapes = frozenset(
+                {
+                    (w0_wq.shape[0], w0_wq.shape[1]),
+                    (w0_wo.shape[0], w0_wo.shape[1]),
+                    (w0_gu.shape[0], w0_gu.shape[1]),
+                }
+            )
+            swiglu_shapes = frozenset({(w0_dn.shape[0], w0_dn.shape[1])})
+            max_toks = int(getattr(self.model_config, "max_num_tokens", 16384) or 16384)
+            precompile_winning_fp8_gemv_sm103(
+                dev,
+                gemv_shapes,
+                swiglu_shapes=swiglu_shapes,
+                max_num_tokens=max_toks,
+                streams=(self._side_stream,),
+            )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
 
@@ -487,6 +552,14 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
                 for contiguous in (False, True)
             }
+        if self.w["final_norm"].is_cuda:
+            warmup_decode_topk_varlen(
+                self.idx_topk,
+                self._max_ctx_len,
+                max_batch_size=min(int(getattr(md, "max_num_requests", 32) or 32), 64),
+                max_num_tokens=int(md.max_num_tokens or 16384),
+                tp_size=1,
+            )
         self._derived_for = md.kv_cache_manager
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
@@ -541,6 +614,7 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
+        self._moe_dispatcher = core._moe_dispatcher
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -586,8 +660,13 @@ class PrefillTarget:
     # ---- one layer's pieces, context and generation rows ----
 
     def _linear_fp8(self, x, w, w_s):
-        """`x @ w.T`: the bf16 activation quantized 1x128 with power-of-two scales, then the
-        DeepGEMM block-scale GEMM against the load-time UE8M0 weight scales."""
+        """`x @ w.T`: fused tcgen05 GEMV on verified SM103 winning shapes, else DeepGEMM."""
+        if (
+            x.is_cuda
+            and x.is_contiguous()
+            and should_use_fused_fp8_gemv(x.shape[0], w.shape[0], w.shape[1])
+        ):
+            return fused_fp8_quant_gemv(x, w, w_s)
         codes, scale = fp8_quantize_1x128_packed_ue8m0(x)
         return fp8_prequantized_swap_ab_gemm(codes, scale, w, w_s, torch.bfloat16, True)
 
@@ -595,7 +674,7 @@ class PrefillTarget:
         """`[RMSNorm(c_kv) | k_pe]`, 576 wide: a RoPE owner's kv_a row, normalized in place; a
         NoPE owner's 512-wide latent normalized into `nope_lat`, whose rope key stays zero."""
         core = self.core
-        kv = cublas_mm(x, L.wkv_a)
+        kv = low_m_cublas_mm(x, L.wkv_a)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
             flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
@@ -610,21 +689,42 @@ class PrefillTarget:
         ix = L.indexer
         rows = x.shape[0]
         table = core._rope.indexer if ix.rope else core._rope.identity
-        kw = cublas_mm(x, ix.wk_wp)
-        k = kw[:, : core.idx_dim].contiguous()
+        kw = low_m_cublas_mm(x, ix.wk_wp)
         k_pool = step["ix_pools"][L.index]
-        k_pool = cute_dsl_indexer_k_cache_update(
-            k, ix.k_norm_w, ix.k_norm_b, pos, table.view(-1, 2, core.rope_dim // 2), k_pool,
-            step["slot_mapping_fp8"], step["slot_mapping_scale"], rows,
-            is_neox=False, compiled=core._ix_k[k_pool.is_contiguous()],
-            # Its range check is a host sync: once, on the first (eager) call.
-            validate=not core._ix_k_checked,
-        )  # fmt: skip
-        core._ix_k_checked = True
+        if not try_strided_indexer_k_cache_update(
+            kw,
+            ix.k_norm_w,
+            ix.k_norm_b,
+            pos,
+            table,
+            k_pool,
+            step["slot_mapping_fp8"],
+            step["slot_mapping_scale"],
+            rows,
+            is_neox=False,
+        ):
+            k = kw[:, : core.idx_dim].contiguous()
+            k_pool = cute_dsl_indexer_k_cache_update(
+                k, ix.k_norm_w, ix.k_norm_b, pos, table.view(-1, 2, core.rope_dim // 2), k_pool,
+                step["slot_mapping_fp8"], step["slot_mapping_scale"], rows,
+                is_neox=False, compiled=core._ix_k[k_pool.is_contiguous()],
+                # Its range check is a host sync: once, on the first (eager) call.
+                validate=not core._ix_k_checked,
+            )  # fmt: skip
+            core._ix_k_checked = True
         if skip_ctx and skip_gen:
             return
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
+        if x.is_cuda and rows > 64 and x.is_contiguous() and x.shape[1] == 6144:
+            q_codes, q_sc = layer_norm_fp8_quant(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
+            q = torch.reshape(
+                fp8_prequantized_swap_ab_gemm(
+                    q_codes, q_sc, ix.wq_b, ix.wq_b_s, torch.bfloat16, True
+                ),
+                [rows, core.idx_heads, -1],
+            )
+        else:
+            qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
+            q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
         # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
@@ -641,6 +741,7 @@ class PrefillTarget:
             assert gen % num_gens == 0, (gen, num_gens)
             next_n = gen // num_gens
             kv_lens = step["kv_lens_cuda"][ctx : ctx + num_gens]
+            col_width = effective_gen_col_width(step, ctx, num_gens, core._max_ctx_len)
             logits = cute_dsl_fp8_paged_mqa_logits(
                 torch.reshape(q_fp8[tc:], [num_gens, next_n, core.idx_heads, core.idx_dim]),
                 k_pool,
@@ -648,35 +749,24 @@ class PrefillTarget:
                 kv_lens,
                 step["indexer_k_cache_block_offsets"][ctx : ctx + num_gens],
                 step["scheduler_metadata_buffer"],
-                core._max_ctx_len,
+                col_width,
             )
-            if next_n != 1 or core._ix_topk is None:
-                indexer_topk_decode(
-                    logits, kv_lens, topk_buf[tc:], next_n, core.idx_topk, 1,
-                    step["radix_aux_indices"], step["radix_aux_logits"],
-                )  # fmt: skip
-            else:
-                cute_dsl_radix_topk_decode(
-                    logits, kv_lens, topk_buf[tc:], next_n=1, compiled=core._ix_topk
-                )
+            if not run_decode_topk_varlen(logits, kv_lens, topk_buf[tc:], next_n, col_width):
+                if next_n != 1 or core._ix_topk is None:
+                    indexer_topk_decode(
+                        logits, kv_lens, topk_buf[tc:], next_n, core.idx_topk, 1,
+                        step["radix_aux_indices"], step["radix_aux_logits"],
+                    )  # fmt: skip
+                else:
+                    cute_dsl_radix_topk_decode(
+                        logits, kv_lens, topk_buf[tc:], next_n=1, compiled=core._ix_topk
+                    )
 
     def _ix_plan(self, step, tc: int, heads: int) -> list[SimpleNamespace]:
-        """The step's indexer scoring plan, the same for each of its indexer layers: per
-        scoring block of each engine prefill chunk, its rows, its keys in the step's full-KV
-        mappings and its query tiles of at most the engine's `prefill_logits_budget` logits,
-        each tile with its rows' windows and the split-KV schedule of its logits call
-        (`mqa_logits_schedule`). A chunk past max_seq_len keys is cut at its requests
-        (`_prefill_blocks`): a block that starts past its chunk's first key takes its rows'
-        windows rebased to its own first key. A block with no key has no tile.
-
-        Built on the step's first indexer layer and kept in `step`: the windows, the key
-        counts and so the schedules depend on the step alone, and the layers differ only in
-        the keys and queries they score."""
+        """The step's indexer scoring plan with SM-wave-aligned prefill tiles."""
         core = self.core
         chunks = step["indexer_prefill_chunks"]
         if chunks is None:
-            # One chunk over every context row: the engine plans chunks only past its chunk
-            # size, or under KV reuse or chunked prefill.
             chunks = [
                 SimpleNamespace(
                     token_start=0,
@@ -698,10 +788,11 @@ class PrefillTarget:
                 tiles = []
                 if n_k > 0:
                     shift = k_token_start - chunk.k_token_start
-                    tile = max(1, core.prefill_logits_budget // n_k)
+                    tile = optimal_gvr_prefill_tile(
+                        token_end - token_start, n_k, core.prefill_logits_budget
+                    )
                     for lo in range(token_start, token_end, tile):
                         hi = min(lo + tile, token_end)
-                        # The windows are the chunk's own, indexed from its first row and key.
                         ks = chunk.cu_seqlen_ks[lo - chunk.token_start : hi - chunk.token_start]
                         ke = chunk.cu_seqlen_ke[lo - chunk.token_start : hi - chunk.token_start]
                         if shift:
@@ -768,51 +859,57 @@ class PrefillTarget:
                 # Freed before the next tile's is allocated: one tile is live at a time.
                 del logits
 
-    def _attn_ctx(self, step, L, fused_q, lat_out, req_idx, topk_buf, ctx):
-        """Sparse MLA over the context rows into `lat_out`, on the step's path (`ctx`).
-
-        Workspace path: FlashMLA's bf16 sparse prefill over the context requests' latent rows
-        of the source layer, dequantized out of the pool (this step's rows included, so every
-        row is read FP8-rounded) into the held workspace's first rows. A shared source (layer
-        35) is gathered once into the rows the step keeps beside them, when it has them, and
-        read there by every layer that shares it; otherwise each of those layers gathers it
-        again into the first rows. Decode path, a step past the held workspace: the selections
-        as pool slots, then FlashMLA's sparse fp8 decode over the pool with every context row a
-        one-row sequence, in the step's sub-batches."""
+    def _attn_ctx(
+        self, step, L, fused_q, lat_out, req_idx, topk_buf, ctx, *, allow_view: bool = False
+    ):
+        """Sparse MLA over the context rows into `lat_out`, selecting paged-direct or BF16 workspace."""
         core = self.core
         tc = fused_q.shape[0]
         src = L.kv_source
-        if ctx.ws_buf is None:
+        has_kept = src in ctx.ws
+        is_shared_src = core.shared_source[src] and ctx.kept is not None
+        use_paged_direct = (ctx.ws_buf is None) or should_bypass_ctx_workspace(
+            tc,
+            ctx.n_kv,
+            is_tp4=False,
+            is_shared_source=is_shared_src,
+            has_kept_ws=has_kept,
+            ws_max_rows=ctx.held,
+        )
+        if use_paged_direct:
             slots = convert_req_index_to_global(
                 req_idx[:tc], step["block_table"], topk_buf[:tc], step["tokens_per_block"],
                 core.idx_topk, core._stride_factor, core._pool_row[src],
             )  # fmt: skip
             for lo, hi in ctx.sub_batches:
-                # Past 11622 rows FlashMLA's scheduler exits the process instead of raising.
                 assert hi - lo <= _CTX_DECODE_ROWS, (lo, hi)
+                sz = hi - lo
+                sched = ctx.sched.get(sz)
+                if sched is None:
+                    sched = ctx.sched[sz] = get_mla_metadata()[0]
                 flash_mla_sparse_decode(
-                    fused_q[lo:hi], step["latent_kv"], slots[lo:hi], ctx.sched[hi - lo],
+                    fused_q[lo:hi], step["latent_kv"], slots[lo:hi], sched,
                     core.softmax_scale, lat_out[lo:hi],
                 )  # fmt: skip
-            return
+            return lat_out
         ws = ctx.ws.get(src)
         if ws is None:
-            keep = core.shared_source[src] and ctx.kept is not None
+            keep = is_shared_src
             ws = ds_mla_dequant_gather(
                 step["latent_pool"], core._pool_row[src], ctx.kv_req, ctx.kv_pos,
                 step["block_table"], ctx.kept if keep else ctx.ws_buf,
             )  # fmt: skip
             if keep:
                 ctx.ws[src] = ws
-        # Request-local selections to workspace rows: each request's run starts at its
-        # cumulative KV offset.
-        sel = topk_buf[:tc]
-        idx = torch.where(sel >= 0, sel + ctx.ws_off[req_idx[:tc]][:, None], sel)
-        flash_mla_sparse_prefill(fused_q, ws, idx.to(torch.int32), core.softmax_scale, lat_out)
+        idx = ctx_idx_offset(topk_buf[:tc], req_idx[:tc], ctx.ws_off, ctx.n_ctx)
+        if allow_view:
+            return flash_mla_sparse_prefill(fused_q, ws, idx, core.softmax_scale, None)[
+                :, : core.heads
+            ]
+        return flash_mla_sparse_prefill(fused_q, ws, idx, core.softmax_scale, lat_out)
 
     def _attn_gen(self, step, L, fused_q, lat_out, slots, sched):
-        """Sparse MLA over the generation rows behind the context rows into `lat_out`: FlashMLA's
-        sparse fp8 decode over the pool, one scheduler shared by the step's layers."""
+        """Sparse MLA over the generation rows behind the context rows into `lat_out`."""
         flash_mla_sparse_decode(
             fused_q, step["latent_kv"], slots, sched, self.core.softmax_scale, lat_out
         )
@@ -820,7 +917,16 @@ class PrefillTarget:
     def _dense(self, o, L):
         """The SwiGLU MLP on this rank's own rows, whole: layer 0's, or a MoE layer's shared
         expert."""
-        act = flashinfer_silu_and_mul(self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s))
+        low_m_max = 128 if L.mlp_dn.shape[1] >= 4096 else 64
+        if o.is_cuda and o.shape[0] <= low_m_max and o.is_contiguous():
+            return fused_fp8_shared_expert_low_m_op(o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s)
+        gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
+        if o.is_cuda and L.mlp_dn.shape[1] % 512 == 0 and gu.is_contiguous():
+            aq, as_ = silu_and_mul_fp8_quant(gu)
+            return fp8_prequantized_swap_ab_gemm(
+                aq, as_, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
+            )
+        act = flashinfer_silu_and_mul(gu)
         return self._linear_fp8(act, L.mlp_dn, L.mlp_dn_s)
 
     def _moe(self, o, L, padded: int, pad_rows: torch.Tensor | None = None):
@@ -938,9 +1044,22 @@ class PrefillTarget:
             )
             residual = torch.add(residual, self._linear_fp8(attn_out, L.wo, L.wo_s))
             o = flashinfer_rmsnorm(residual, L.ffn_norm, core.eps)
-            mlp = self._dense(o, L) if L.moe is None else self._moe(o, L, padded, pad_rows)
-            residual = torch.add(residual, mlp)
-            x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
+            if (
+                L.moe is not None
+                and self._moe_dispatcher is not None
+                and sum(step["all_rank_num_tokens"]) <= self._moe_dispatcher.max_total_rows
+            ):
+                x = self._moe_dispatcher.run_moe_res_norm(
+                    o,
+                    residual,
+                    L,
+                    counts=step["all_rank_num_tokens"],
+                    layer_idx=layer_idx,
+                )
+            else:
+                mlp = self._dense(o, L) if L.moe is None else self._moe(o, L, padded, pad_rows)
+                residual = torch.add(residual, mlp)
+                x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
@@ -997,14 +1116,19 @@ class PrefillTarget:
                 f"rows x {self.core.lat_dim} bf16 ({self._ws_buf.nbytes / 2**20:.0f} MiB)"
             )
         held = self._ws_buf.shape[0]
+        bounds = [(lo, min(lo + _CTX_DECODE_ROWS, tc)) for lo in range(0, tc, _CTX_DECODE_ROWS)]
         if n_kv > held:
-            bounds = [(lo, min(lo + _CTX_DECODE_ROWS, tc)) for lo in range(0, tc, _CTX_DECODE_ROWS)]
             logger.debug(
                 f"modeling_v2 Mistral Large 4 NVFP4: context KV {n_kv} past the held {held} rows: "
                 f"decode path, {len(bounds)} sub-batches"
             )
             return SimpleNamespace(
                 ws_buf=None,
+                kept=None,
+                ws={},
+                n_kv=n_kv,
+                held=held,
+                n_ctx=step["num_contexts"],
                 sub_batches=bounds,
                 sched={rows: get_mla_metadata()[0] for rows in {hi - lo for lo, hi in bounds}},
             )
@@ -1027,6 +1151,11 @@ class PrefillTarget:
             ws_buf=self._ws_buf[:n_kv],
             kept=self._ws_buf[n_kv : 2 * n_kv] if keep else None,
             ws={},
+            n_kv=n_kv,
+            held=held,
+            n_ctx=ctx,
+            sub_batches=bounds,
+            sched={},
         )
 
     def _attention(self, step, L, x, pos, req_idx, topk_buf, s, ctx, tc, skip_ctx, skip_gen):
@@ -1054,6 +1183,16 @@ class PrefillTarget:
                 self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
                 step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
             )  # fmt: skip
+        if tc == rows:
+            lat = self._attn_ctx(
+                step, L, s.fused_q[:tc], s.lat_out[:tc], req_idx, topk_buf, ctx, allow_view=True
+            )
+            bmm_out(
+                torch.transpose(lat, 0, 1),
+                L.v_b_t,
+                torch.transpose(torch.reshape(s.attn_out, [rows, core.heads, core.v_dim]), 0, 1),
+            )
+            return s.attn_out
         if tc:
             self._attn_ctx(step, L, s.fused_q[:tc], s.lat_out[:tc], req_idx, topk_buf, ctx)
         if rows > tc:
@@ -1082,6 +1221,18 @@ class PrefillTarget:
         ctx_page_table=None,
         block_placement=None,
     ):
+        if noise_embedding.is_cuda and ctx_page_table is not None:
+            return _sm103_dspark_block(
+                self.core,
+                draft,
+                noise_embedding,
+                query_positions,
+                num_ctx_per_req,
+                ctx_cache_batch_idx,
+                ctx_kv_cache,
+                ctx_page_table,
+                is_tp=False,
+            )
         # Only the worker's fused paged-latent preparation places the block
         # (block_placement), and a drafter with embed_draft_block does not take
         # it; this decode reads its context window through ctx_page_table.
@@ -1185,6 +1336,8 @@ class DecodeTarget:
         self._layers = _layer_views(core)
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
+        self._moe_dispatcher = core._moe_dispatcher
+        self._attn_side_stream = core._attn_side_stream
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -1206,8 +1359,13 @@ class DecodeTarget:
         return step
 
     def _linear_fp8(self, x, w, w_s):
-        """`x @ w.T`: the bf16 activation quantized 1x128 with power-of-two scales, then the
-        DeepGEMM block-scale GEMM against the load-time UE8M0 weight scales."""
+        """`x @ w.T`: fused tcgen05 GEMV on verified SM103 winning shapes, else DeepGEMM."""
+        if (
+            x.is_cuda
+            and x.is_contiguous()
+            and should_use_fused_fp8_gemv(x.shape[0], w.shape[0], w.shape[1])
+        ):
+            return fused_fp8_quant_gemv(x, w, w_s)
         codes, scale = fp8_quantize_1x128_packed_ue8m0(x)
         return fp8_prequantized_swap_ab_gemm(codes, scale, w, w_s, torch.bfloat16, True)
 
@@ -1215,7 +1373,7 @@ class DecodeTarget:
         """`[RMSNorm(c_kv) | k_pe]`, 576 wide: a RoPE owner's kv_a row, normalized in place; a
         NoPE owner's 512-wide latent normalized into `nope_lat`, whose rope key stays zero."""
         core = self.core
-        kv = cublas_mm(x, L.wkv_a)
+        kv = low_m_cublas_mm(x, L.wkv_a)
         if L.rope:
             c_kv = kv[:, : core.kv_lora]
             flashinfer_rmsnorm(c_kv, L.kv_norm, core.eps, out=c_kv)
@@ -1223,7 +1381,7 @@ class DecodeTarget:
         flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
         return nope_lat
 
-    def _indexer(self, step, x, pos, L, topk_buf, skip_gen: bool):
+    def _indexer(self, step, x, pos, L, topk_buf, skip_gen: bool, s=None):
         """Append this step's keys to the layer's key pool; unless the engine skipped the
         indexer (every sequence within index_topk), score every sequence's paged keys and
         select `index_topk` positions per row into `topk_buf`."""
@@ -1231,18 +1389,39 @@ class DecodeTarget:
         ix = L.indexer
         rows = x.shape[0]
         table = core._rope.indexer if ix.rope else core._rope.identity
-        kw = cublas_mm(x, ix.wk_wp)
-        k = kw[:, : core.idx_dim].contiguous()
+        kw = low_m_cublas_mm(x, ix.wk_wp)
         k_pool = step["ix_pools"][L.index]
-        k_pool = cute_dsl_indexer_k_cache_update(
-            k, ix.k_norm_w, ix.k_norm_b, pos, table.view(-1, 2, core.rope_dim // 2), k_pool,
-            step["slot_mapping_fp8"], step["slot_mapping_scale"], rows,
-            is_neox=False, compiled=core._ix_k[k_pool.is_contiguous()], validate=False,
-        )  # fmt: skip
+        if not try_strided_indexer_k_cache_update(
+            kw,
+            ix.k_norm_w,
+            ix.k_norm_b,
+            pos,
+            table,
+            k_pool,
+            step["slot_mapping_fp8"],
+            step["slot_mapping_scale"],
+            rows,
+            is_neox=False,
+        ):
+            k = kw[:, : core.idx_dim].contiguous()
+            k_pool = cute_dsl_indexer_k_cache_update(
+                k, ix.k_norm_w, ix.k_norm_b, pos, table.view(-1, 2, core.rope_dim // 2), k_pool,
+                step["slot_mapping_fp8"], step["slot_mapping_scale"], rows,
+                is_neox=False, compiled=core._ix_k[k_pool.is_contiguous()], validate=False,
+            )  # fmt: skip
         if skip_gen:
             return
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
+        if x.is_cuda and rows > 64 and x.is_contiguous() and x.shape[1] == 6144:
+            q_codes, q_sc = layer_norm_fp8_quant(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
+            q = torch.reshape(
+                fp8_prequantized_swap_ab_gemm(
+                    q_codes, q_sc, ix.wq_b, ix.wq_b_s, torch.bfloat16, True
+                ),
+                [rows, core.idx_heads, -1],
+            )
+        else:
+            qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
+            q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
         # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
@@ -1253,6 +1432,7 @@ class DecodeTarget:
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
+        col_width = s.col_width if s is not None else core._max_ctx_len
         logits = cute_dsl_fp8_paged_mqa_logits(
             torch.reshape(q_fp8, [num_gens, next_n, core.idx_heads, core.idx_dim]),
             k_pool,
@@ -1260,20 +1440,32 @@ class DecodeTarget:
             kv_lens,
             step["indexer_k_cache_block_offsets"][:num_gens],
             step["scheduler_metadata_buffer"],
-            core._max_ctx_len,
+            col_width,
         )
-        if next_n != 1 or core._ix_topk is None:
-            indexer_topk_decode(
-                logits, kv_lens, topk_buf, next_n, core.idx_topk, 1, step["radix_aux_indices"],
-                step["radix_aux_logits"],
-            )  # fmt: skip
-        else:
-            cute_dsl_radix_topk_decode(logits, kv_lens, topk_buf, next_n=1, compiled=core._ix_topk)
+        if not run_decode_topk_varlen(logits, kv_lens, topk_buf, next_n, col_width):
+            if next_n != 1 or core._ix_topk is None:
+                indexer_topk_decode(
+                    logits, kv_lens, topk_buf, next_n, core.idx_topk, 1, step["radix_aux_indices"],
+                    step["radix_aux_logits"],
+                )  # fmt: skip
+            else:
+                cute_dsl_radix_topk_decode(
+                    logits, kv_lens, topk_buf, next_n=1, compiled=core._ix_topk
+                )
 
     def _dense(self, o, L):
         """The SwiGLU MLP on this rank's own rows, whole: layer 0's, or a MoE layer's shared
         expert."""
-        act = flashinfer_silu_and_mul(self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s))
+        low_m_max = 128 if L.mlp_dn.shape[1] >= 4096 else 64
+        if o.is_cuda and o.shape[0] <= low_m_max and o.is_contiguous():
+            return fused_fp8_shared_expert_low_m_op(o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s)
+        gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
+        if o.is_cuda and L.mlp_dn.shape[1] % 512 == 0 and gu.is_contiguous():
+            aq, as_ = silu_and_mul_fp8_quant(gu)
+            return fp8_prequantized_swap_ab_gemm(
+                aq, as_, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
+            )
+        act = flashinfer_silu_and_mul(gu)
         return self._linear_fp8(act, L.mlp_dn, L.mlp_dn_s)
 
     def _moe(self, o, L, padded: int, pad_rows: torch.Tensor | None = None):
@@ -1379,28 +1571,41 @@ class DecodeTarget:
             topk_buf = step["topk_indices_buffer"][:rows]
         else:
             topk_buf = torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
-        scratch = self._scratch(rows, h.dtype, dev)
+        col_width = effective_gen_col_width(step, 0, step["num_seqs"], core._max_ctx_len)
+        scratch = self._scratch(rows, h.dtype, dev, col_width=col_width)
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
-        residual = h
+        residual = h.clone() if inputs_embeds is not None else h
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
-            residual = torch.add(residual, self._linear_fp8(attn_out, L.wo, L.wo_s))
-            o = flashinfer_rmsnorm(residual, L.ffn_norm, core.eps)
-            mlp = self._dense(o, L) if L.moe is None else self._moe(o, L, padded, pad_rows)
-            residual = torch.add(residual, mlp)
-            x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
+            wo_out = self._linear_fp8(attn_out, L.wo, L.wo_s)
+            if residual.is_cuda and wo_out.is_contiguous() and residual.is_contiguous():
+                o, residual = flashinfer_fused_add_rmsnorm(wo_out, residual, L.ffn_norm, core.eps)
+            else:
+                residual = torch.add(residual, wo_out)
+                o = flashinfer_rmsnorm(residual, L.ffn_norm, core.eps)
+            if (
+                L.moe is not None
+                and self._moe_dispatcher is not None
+                and sum(step["all_rank_num_tokens"]) <= self._moe_dispatcher.max_total_rows
+            ):
+                x = self._moe_dispatcher.run_moe_res_norm(
+                    o,
+                    residual,
+                    L,
+                    counts=step["all_rank_num_tokens"],
+                    layer_idx=layer_idx,
+                )
+            else:
+                mlp = self._dense(o, L) if L.moe is None else self._moe(o, L, padded, pad_rows)
+                residual = torch.add(residual, mlp)
+                x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def _scratch(self, rows: int, dtype, dev) -> SimpleNamespace:
-        """Per-step scratch every layer rewrites in turn: the attention output, the absorbed
-        query at the kernel's 64 heads (this rank's first, the rest zero for the step), a NoPE
-        owner's 576-wide latent rows (the rope key zero for the step), the latent attention
-        output the unfused glue copies FlashMLA's live heads into, and the FlashMLA scheduler
-        the step's first layer fills and the rest share (captured with the step)."""
+    def _scratch(self, rows: int, dtype, dev, *, col_width: int = 0) -> SimpleNamespace:
         core = self.core
         bf16 = dict(dtype=dtype, device=dev)
         return SimpleNamespace(
@@ -1408,35 +1613,58 @@ class DecodeTarget:
             fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
             nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
             sched=get_mla_metadata()[0],
+            col_width=col_width or core._max_ctx_len,
         )
 
     def _attention(self, step, L, x, pos, req_idx, topk_buf, s, skip_gen: bool):
-        """One layer's attention block into `s.attn_out` (returned): the query with SSMax, the
-        indexer's selection, the absorbed query, the owner's rope and fp8_ds_mla append,
-        FlashMLA sparse decode over the pool, and the V up-projection of the kernel's live
-        heads, read in place."""
         core = self.core
         rows = x.shape[0]
+        side = self._attn_side_stream
+        use_overlap = TWO_STREAM_OVERLAP and L.indexer is not None and side is not None
+        main = torch.cuda.current_stream() if use_overlap else None
+        if use_overlap:
+            assert main is not None and side is not None
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                self._indexer(step, x, pos, L, topk_buf, skip_gen, s)
         q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         fq = s.fused_q[:, : core.heads]
-        # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
         ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
-        if L.indexer is not None:
-            self._indexer(step, x, pos, L, topk_buf, skip_gen)
-        slots = convert_req_index_to_global(
-            req_idx, step["block_table"], topk_buf, step["tokens_per_block"], core.idx_topk,
-            core._stride_factor, core._pool_row[L.kv_source],
-        )  # fmt: skip
+        if L.indexer is not None and not use_overlap:
+            self._indexer(step, x, pos, L, topk_buf, skip_gen, s)
         bmm_out(
             torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
             torch.transpose(fq[..., : core.kv_lora], 0, 1),
         )  # fmt: skip
         if L.owner:
-            ds_mla_rope_append(
-                self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
-                step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
-            )  # fmt: skip
+            if x.is_cuda:
+                kv = cublas_mm(x, L.wkv_a)
+                fused_kv_norm_rope_append(
+                    kv,
+                    L.kv_norm,
+                    core.eps,
+                    fq,
+                    pos,
+                    core._rope.indexer,
+                    req_idx,
+                    step["block_table"],
+                    step["latent_pool"],
+                    core._pool_row[L.index],
+                    L.rope,
+                )
+            else:
+                ds_mla_rope_append(
+                    self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
+                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                )  # fmt: skip
+        if use_overlap:
+            assert main is not None and side is not None
+            main.wait_stream(side)
+        slots = convert_req_index_to_global(
+            req_idx, step["block_table"], topk_buf, step["tokens_per_block"], core.idx_topk,
+            core._stride_factor, core._pool_row[L.kv_source],
+        )  # fmt: skip
         lat = flash_mla_sparse_decode(
             s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None
         )[:, : core.heads]
@@ -1460,6 +1688,18 @@ class DecodeTarget:
         ctx_page_table=None,
         block_placement=None,
     ):
+        if noise_embedding.is_cuda and ctx_page_table is not None:
+            return _sm103_dspark_block(
+                self.core,
+                draft,
+                noise_embedding,
+                query_positions,
+                num_ctx_per_req,
+                ctx_cache_batch_idx,
+                ctx_kv_cache,
+                ctx_page_table,
+                is_tp=False,
+            )
         # Only the worker's fused paged-latent preparation places the block
         # (block_placement), and a drafter with embed_draft_block does not take
         # it; this decode reads its context window through ctx_page_table.
@@ -1555,7 +1795,7 @@ class ModelingV2MistralLarge4Nvfp4Sm103Dep(
 ):
     # The engine builds this owner-only fp8_ds_mla latent pool in place of the DSA V2 manager
     # it resolves for the checkpoint's sparse attention config.
-    runtime_hooks = RuntimeHooks(kv_cache_manager_cls=MistralLarge4CacheManager)
+    runtime_hooks = build_dep_runtime_hooks(sm103_opts=True)
 
     @classmethod
     def check_deployment(
@@ -1576,6 +1816,7 @@ class ModelingV2MistralLarge4Nvfp4Sm103Dep(
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        self.runtime_hooks = build_dep_runtime_hooks(model_config.mapping, sm103_opts=True)
         self.softcap = float(cfg.softmax_tanh_gating)
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)
@@ -1712,3 +1953,7 @@ class ModelingV2MistralLarge4Nvfp4Sm103Dep(
             self._vision = VisionTower(self.model)
         if self.draft_model is not None:
             self.draft_model._build_fused_kv_buffers()
+        if self.spec_worker is not None and callable(
+            getattr(self.spec_worker, "post_load_weights", None)
+        ):
+            self.spec_worker.post_load_weights()

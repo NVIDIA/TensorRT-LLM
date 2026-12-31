@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -14,6 +16,21 @@ DIM_NOPE = 512
 DIM_ROPE = 64
 TILE = 128
 ROW_BYTES = 656
+
+# Load-time toggle for 4-row vectorized FP8->BF16 context workspace gather.
+# Why it exists: processes 4 complete 656-byte latent rows per CTA with coalesced loads,
+# hitting ~89% HBM bandwidth instead of launching 5 tiny CTAs per token.
+# Default on ("1"): enabled on contiguous uint8 pools aligned to 4 bytes.
+# When to change: set TRTLLM_ML4_FAST_DEQUANT_GATHER=0 to revert to the 1-token (N, 5) kernel.
+_FAST_DEQUANT_GATHER = os.environ.get(
+    "TRTLLM_ML4_FAST_DEQUANT_GATHER", "1"
+).strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+    "",
+)
 
 
 @triton.jit
@@ -45,6 +62,67 @@ def _gather_kernel(
         r = tl.arange(0, 64)
         rope = tl.load((src + 528).to(tl.pointer_type(tl.bfloat16)) + r)
         tl.store(dst + 512 + r, rope)
+
+
+@triton.jit
+def _fast_gather_kernel(
+    pool_u8_ptr,  # uint8 [blocks, owners, tpb, 656]
+    pool_f32_ptr,  # float32 view of pool (164 f32 per row)
+    pool_bf16_ptr,  # bfloat16 view of pool (328 bf16 per row)
+    owners,
+    row,
+    kv_req_ptr,  # int32 [N]
+    kv_pos_ptr,  # int32 [N]
+    block_table_ptr,
+    bt_stride,
+    out_ptr,  # bf16 [N, 576] (row stride out_stride)
+    out_stride,
+    n_rows,
+    TPB: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+):
+    """Gather and dequantize ``ROWS_PER_CTA`` latent rows per CTA with coalesced loads."""
+    w = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    mask_w = w < n_rows
+
+    req = tl.load(kv_req_ptr + w, mask=mask_w, other=0).to(tl.int64)
+    pos = tl.load(kv_pos_ptr + w, mask=mask_w, other=0).to(tl.int64)
+    block = tl.load(block_table_ptr + req * bt_stride + pos // TPB, mask=mask_w, other=0).to(
+        tl.int64
+    )
+    src_row = (block * owners + row) * TPB + pos % TPB
+
+    cols512 = tl.arange(0, 512)
+    codes_u8 = tl.load(
+        pool_u8_ptr + (src_row * 656)[:, None] + cols512[None, :],
+        mask=mask_w[:, None],
+        other=0,
+        eviction_policy="evict_first",
+    )
+    scales = tl.load(
+        pool_f32_ptr + (src_row * 164 + 128)[:, None] + tl.arange(0, 4)[None, :],
+        mask=mask_w[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
+    rope = tl.load(
+        pool_bf16_ptr + (src_row * 328 + 264)[:, None] + tl.arange(0, 64)[None, :],
+        mask=mask_w[:, None],
+        other=0,
+        eviction_policy="evict_first",
+    )
+
+    codes_f32 = codes_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    nope_bf16 = (tl.reshape(codes_f32, (ROWS_PER_CTA, 4, 128)) * scales[:, :, None]).to(tl.bfloat16)
+    nope_bf16 = tl.reshape(nope_bf16, (ROWS_PER_CTA, 512))
+
+    dst_row = (w * out_stride)[:, None]
+    tl.store(out_ptr + dst_row + cols512[None, :], nope_bf16, mask=mask_w[:, None])
+    tl.store(
+        out_ptr + dst_row + 512 + tl.arange(0, 64)[None, :],
+        rope,
+        mask=mask_w[:, None],
+    )
 
 
 class DsMlaDequantGather(OpWrapper):
@@ -148,10 +226,24 @@ class DsMlaDequantGather(OpWrapper):
     ) -> torch.Tensor:
         n = kv_req.shape[0]
         if n:
-            _gather_kernel[(n, 5)](
-                pool, pool.shape[1], row, kv_req, kv_pos, block_table, block_table.stride(0),
-                out, out.stride(0), TPB=pool.shape[2],
-            )  # fmt: skip
+            if (
+                _FAST_DEQUANT_GATHER
+                and pool.is_cuda
+                and pool.is_contiguous()
+                and (pool.data_ptr() % 4 == 0)
+            ):
+                rows_per_cta = 4
+                _fast_gather_kernel[(triton.cdiv(n, rows_per_cta),)](
+                    pool, pool.view(torch.float32), pool.view(torch.bfloat16),
+                    pool.shape[1], row, kv_req, kv_pos, block_table, block_table.stride(0),
+                    out, out.stride(0), n, TPB=pool.shape[2], ROWS_PER_CTA=rows_per_cta,
+                    num_warps=4,
+                )  # fmt: skip
+            else:
+                _gather_kernel[(n, 5)](
+                    pool, pool.shape[1], row, kv_req, kv_pos, block_table, block_table.stride(0),
+                    out, out.stride(0), TPB=pool.shape[2],
+                )  # fmt: skip
         return out
 
     def reference(

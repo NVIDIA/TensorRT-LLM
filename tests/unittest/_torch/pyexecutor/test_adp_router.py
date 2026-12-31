@@ -4081,3 +4081,41 @@ def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
     for rank in range(3):
         assert rows[rank]["moeLoadBalancerStats"] == counters[rank]
     assert "moeLoadBalancerStats" not in rows[3]
+
+
+def test_conversation_aware_hybrid_prefix_routing_routes_unbound_subagents():
+    """Unbound requests probe KV prefixes and fall back cleanly when below match threshold."""
+    dist = Mock()
+    dist.tp_size = 2
+    dist.has_cp_helix = False
+    dist.tp_allgather = lambda local: [
+        local if r == 0 else [local[0], 900] if r == 1 else [] for r in range(2)
+    ]
+    kv_mgr = Mock()
+    kv_mgr.enable_block_reuse = True
+    kv_mgr.probe_prefix_match_length = Mock(return_value=100)
+    router = ConversationAwareADPRouter(
+        dist=dist,
+        has_seq_slot_headroom=True,
+        kv_cache_manager=kv_mgr,
+        load_balance_weight=0.0,
+        match_rate_threshold=0.1,
+    )
+    assert router.needs_prefix_matches is True
+    assert router.reads_prompt_tokens is True
+    req = Mock()
+    req.input_token_ids = list(range(1000))
+    req.get_input_token_ids_array = Mock(return_value=list(range(1000)))
+    req.lora_config = None
+    req.cache_salt = None
+    req.py_scheduling_params = None
+    req.py_conversation_params = SimpleNamespace(conversation_id="subagent-1")
+    item = RequestQueueItem(id=7, request=req)
+    router.gather_prefix_matches([item])
+    all_new, _ = router.route_requests(
+        all_rank_states=[RankState(rank=0), RankState(rank=1)],
+        new_requests=[item],
+        max_num_active_requests=8,
+    )
+    assert item in all_new[1]
+    assert item not in all_new[0]

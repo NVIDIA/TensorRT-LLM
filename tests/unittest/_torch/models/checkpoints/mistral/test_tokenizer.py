@@ -98,3 +98,39 @@ def test_the_grammar_vocabulary_it_describes(tokenizer):
     assert b"".join(vocab[i] for i in _text(tokenizer, text)) == text.encode()
     n_vocab = tekken.n_words + 96
     assert tokenizer.llguidance_tokenizer(n_vocab).vocab_size == n_vocab
+
+
+def test_fast_encode_chat_v15_matches_mistral_common(tokenizer, monkeypatch):
+    """Per-message v15 cache + Tekken offset rendering matches mistral-common bit for bit."""
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Lookup key",
+                "parameters": {"type": "object", "properties": {"k": {"type": "string"}}},
+            },
+        }
+    ]
+    messages = [
+        {"role": "user", "content": "First user prompt with shared context " * 12},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call12345",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"k":"a"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call12345", "name": "lookup", "content": '{"val": 123}'},
+        {"role": "assistant", "content": "The value is 123."},
+        {"role": "user", "content": "Follow-up prompt reusing prefix messages " * 8},
+    ]
+    monkeypatch.setenv("TRTLLM_ML4_FAST_RENDER_CHAT", "0")
+    ref = tokenizer.apply_chat_template(messages, tools=tools, tokenize=True)
+    monkeypatch.setenv("TRTLLM_ML4_FAST_RENDER_CHAT", "1")
+    # Call twice so both cold fill and warm LRU hit paths match bit-for-bit.
+    assert tokenizer.apply_chat_template(messages, tools=tools, tokenize=True) == ref
+    assert tokenizer.apply_chat_template(messages, tools=tools, tokenize=True) == ref
