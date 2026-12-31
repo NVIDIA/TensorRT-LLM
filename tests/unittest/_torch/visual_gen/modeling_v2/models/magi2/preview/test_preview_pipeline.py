@@ -3,6 +3,7 @@
 
 import json
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.magi2.preview.pipeline im
 )
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline
+from tensorrt_llm._torch.visual_gen.utils import classify_worker_error
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 pytestmark = pytest.mark.cpu_only
@@ -76,6 +78,17 @@ def test_first_frame_keeps_its_aspect_ratio_or_is_rejected() -> None:
     assert _fit_image(Image.new("RGB", (1920, 1080)), 896).size == (896, 504)
     with pytest.raises(ValueError, match="too narrow"):
         _fit_image(Image.new("RGB", (4000, 100)), 896)
+
+
+def test_damaged_first_frame_is_a_client_error() -> None:
+    png = BytesIO()
+    Image.effect_noise((512, 512), 100).save(png, "PNG")
+    # Damage the last data chunk: the file opens, and Pillow raises SyntaxError at the pixels.
+    start, _, end = png.getvalue().rpartition(b"IDAT")
+    damaged = start + b"\0\0\0\0" + end
+    with pytest.raises(ValueError, match="could not be decoded") as error:
+        Magi2PreviewPipeline._encode_image(None, damaged, 896)
+    assert classify_worker_error(error.value) == "client"
 
 
 def _toy_transformer(video, audio, text, timestep, *_):
