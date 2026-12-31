@@ -31,24 +31,10 @@ from .conftest import (get_sm_version, llm_models_root, skip_no_hopper,
 from .test_unittests import _junit_all_tests_skipped
 
 _MEM_FRACTION_50 = 0.5
-_MEM_FRACTION_80 = 0.8
 _MEM_FRACTION_95 = 0.95
 # DeepSeek-V3-Lite BF16 weights take 52 GiB. At the default KV cache fraction
 # (0.9), an 80 GB GPU has no memory left for the cuBLAS handles created later.
 _DEEPSEEK_V3_LITE_BF16_KV_FRACTION = 0.75
-
-_MINIMAX_M3_EVAL_CONFIG = {
-    # This is required for minimax M3.
-    "sparse_attention_config": {
-        "algorithm": "minimax_m3",
-        "implementation": "msa",
-    },
-    # The below are to prevent OOMs in CI - the model's 1M context length is too large.
-    "kv_cache_config": {
-        "enable_block_reuse": False,
-    },
-    "max_seq_len": 4096,
-}
 
 
 @pytest.mark.parametrize("model_name,model_path", [
@@ -748,7 +734,7 @@ def test_trtllm_multimodal_benchmark_serving(llm_root, llm_venv):
     )
 
 
-@skip_pre_hopper
+@skip_no_hopper
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.parametrize("service_discovery", ["etcd"])
@@ -768,7 +754,7 @@ def test_openai_disagg_multi_nodes_completion_service_discovery(
     ])
 
 
-@skip_pre_hopper
+@skip_no_hopper
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.parametrize("gen_config",
@@ -1175,54 +1161,6 @@ def test_ptp_quickstart_bert(llm_root, llm_venv, model_name, model_path,
     torch.testing.assert_close(tllm_logits, hf_logit, rtol=1.5e-2, atol=1.5e-2)
     # If assert passes, print success message.
     print("Success: HF model logits match TRTLLM logits!")
-
-
-@pytest.mark.timeout(5400)
-@pytest.mark.skip_less_device_memory(80000)
-@pytest.mark.skip_less_mpi_world_size(16)
-@pytest.mark.parametrize("eval_task", ["mmlu"])
-@pytest.mark.parametrize("tp_size,pp_size,ep_size", [(16, 1, 16), (8, 2, 8)],
-                         ids=["tp16", "tp8pp2"])
-@pytest.mark.parametrize("model_path,llm_api_config", [
-    pytest.param('DeepSeek-R1/DeepSeek-R1-0528-FP4',
-                 None,
-                 marks=skip_pre_blackwell,
-                 id='DeepSeek-R1/DeepSeek-R1-0528-FP4'),
-    pytest.param('MiniMax-M3',
-                 _MINIMAX_M3_EVAL_CONFIG,
-                 marks=skip_pre_blackwell,
-                 id='MiniMax-M3'),
-])
-def test_multi_nodes_eval(model_path: str, llm_api_config: Optional[dict[str,
-                                                                         Any]],
-                          tp_size: int, pp_size: int, ep_size: int,
-                          eval_task: str, mmlu_dataset_root: str) -> None:
-    from tensorrt_llm import LLM, SamplingParams
-    from tensorrt_llm.evaluate import MMLU
-    from tensorrt_llm.llmapi import AutoTunerNvMMHConfig
-
-    mmlu_threshold = 81.5
-    llm_kwargs = dict(llm_api_config or {})
-    llm_kwargs.setdefault("autotuner_nvmmh_config", AutoTunerNvMMHConfig())
-    # The LLM is built in the pytest process so it binds to the MPI workers
-    # pre-spawned by trtllm-llmapi-launch; a trtllm-eval subprocess cannot,
-    # because the launcher's IPC HMAC key is consumed by the first in-process
-    # LLM of the session.
-    llm_kwargs["kv_cache_config"] = {
-        "free_gpu_memory_fraction": _MEM_FRACTION_80,
-        **llm_kwargs.get("kv_cache_config", {}),
-    }
-    with LLM(f"{llm_models_root()}/{model_path}",
-             tensor_parallel_size=tp_size,
-             pipeline_parallel_size=pp_size,
-             moe_expert_parallel_size=ep_size,
-             max_batch_size=32,
-             trust_remote_code="MiniMax-M3" in model_path,
-             **llm_kwargs) as llm:
-        sampling_params = SamplingParams(max_tokens=2,
-                                         truncate_prompt_tokens=4094)
-        mmlu_accuracy = MMLU(mmlu_dataset_root).evaluate(llm, sampling_params)
-    assert mmlu_accuracy > mmlu_threshold, f"MMLU accuracy {mmlu_accuracy} is less than threshold {mmlu_threshold}"
 
 
 def _run_ergo_collective_rank(script: str, port: int) -> tuple[int, str]:

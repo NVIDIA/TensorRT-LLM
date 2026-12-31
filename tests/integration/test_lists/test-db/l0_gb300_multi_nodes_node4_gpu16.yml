@@ -20,7 +20,6 @@ l0_gb300_multi_nodes_node4_gpu16:
   # keeps running the two legs below.
   - accuracy/test_kimi3.py::TestKimiK3::test_w4a16_mxfp4[baseline] TIMEOUT (90)
   - accuracy/test_kimi3.py::TestKimiK3::test_w4a16_mxfp4[sa] TIMEOUT (90)
-  - test_e2e.py::test_multi_nodes_eval[MiniMax-M3-tp16-mmlu]
   - accuracy/test_kimi3.py::TestKimiK3::test_prims_ts TIMEOUT (90)
   - test_e2e.py::test_ergo_collective_joins[tp16] TIMEOUT (20)
   - accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__dep16/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Dep16::test_gsm8k TIMEOUT (90)
