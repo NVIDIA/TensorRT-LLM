@@ -189,11 +189,6 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
 
     handle = Handle()
     llm.generate_async = lambda **kwargs: handle
-    monkeypatch.setattr(
-        servicer,
-        "_prepare_input_from_request",
-        lambda *args: SimpleNamespace(media=(), inputs="prompt"),
-    )
 
     def format_result(*args):
         if ending == "format_error":
@@ -206,6 +201,7 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
     context.is_cancelled = ending == "cancelled"
     req = request()
     req.ClearField("media")
+    req.prompt = "prompt"
     if ending == "decode":
         req.kv.session.session_id = "123"
         req.kv.session.attributes_struct.update({"opaque_state": "a3Y="})

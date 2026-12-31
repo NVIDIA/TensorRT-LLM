@@ -24,12 +24,43 @@ _TEST_GROUP_DIRS = {
 }
 
 
-@pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
-                         indirect=True)
-@pytest.mark.parametrize("test_group", [
-    "batch_manager", "common", "executor", "executor_bounce", "kernels",
-    "runtime", "thop"
-])
+# The test-list validator reads literal pairs to check pytest IDs.
+@pytest.mark.parametrize(
+    "test_group,build_google_tests",
+    [
+        ("batch_manager", "80"),
+        ("batch_manager", "86"),
+        ("batch_manager", "89"),
+        ("batch_manager", "90"),
+        ("common", "80"),
+        ("common", "86"),
+        ("common", "89"),
+        ("common", "90"),
+        ("executor", "80"),
+        ("executor", "86"),
+        ("executor", "89"),
+        ("executor", "90"),
+        ("executor_bounce", "80"),
+        ("executor_bounce", "86"),
+        ("executor_bounce", "89"),
+        ("executor_bounce", "90"),
+        ("kernels", "80"),
+        ("kernels", "86"),
+        ("kernels", "89"),
+        ("kernels", "90"),
+        ("runtime", "80"),
+        ("runtime", "86"),
+        ("runtime", "89"),
+        ("runtime", "90"),
+        ("thop", "80"),
+        ("thop", "86"),
+        ("thop", "89"),
+        ("thop", "90"),
+        ("kvcm_v1", "80"),
+        ("kvcm_v1_fabric", "103"),
+    ],
+    indirect=["build_google_tests"],
+)
 def test_unit_tests(build_google_tests, test_group, build_dir, request):
 
     if test_group in ("batch_manager", "runtime"):
@@ -52,6 +83,7 @@ def test_unit_tests(build_google_tests, test_group, build_dir, request):
     ctest_command = [
         "ctest",
         "--output-on-failure",
+        "--no-tests=error",
         "--test-dir",
         f"{build_dir}/tests/unit_tests/{test_group_dir}",
         "--output-junit",

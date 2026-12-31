@@ -176,7 +176,12 @@ Key files:
 - **Copyright notices** — preserve applicable source notices and license headers when moving, copying, or extracting code. Follow the [NVIDIA copyright guidelines](CODING_GUIDELINES.md#nvidia-copyright) when updating the ending year.
 - **Avoid broad exception handling** — catch specific exceptions, not bare `except:` (see `CODING_GUIDELINES.md`).
 - **One concern per PR** — avoid scope creep. If a PR touches unrelated areas, split it.
-- **Replacing a shared runtime mechanism** — add the new one beside the old, opt-in and off by default, so code on the old one keeps its behavior and performance; move models in follow-up PRs and delete the old mechanism last. Do not delete or change the old API in the PR that introduces the new one.
+- **Replacing a shared runtime mechanism** — Add the new mechanism alongside the old one.
+  Keep the new mechanism opt-in and disabled by default.
+  Preserve the behavior and performance of the old mechanism.
+  Migrate models in follow-up PRs. Remove the old mechanism last.
+  Keep the old API unchanged in the PR that introduces its replacement, with one exception.
+  That PR may remove an internal API if it migrates all in-tree users and preserves public API compatibility.
 - **User-facing configuration classes** - when editing or defining any user-facing configuration classes (particularly `BaseLlmArgs` or any class used in its fields), you **MUST** follow the Pydantic guidelines in `CODING_GUIDELINES.md`.
 
 ## Development Workflow
