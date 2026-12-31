@@ -367,3 +367,15 @@ def test_ssmax_fused_q_with_rope_table_exact_parity(heads: int, tokens: int, rop
     rest = fq.view(torch.int16).clone()
     rest[:, :heads, LATENT:] = POISON
     assert bool((rest == POISON).all())
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_use_pdl_forwarded_to_is_valid_and_call(use_pdl: bool) -> None:
+    spec, q, positions, s, b, fq = _guard_inputs()
+    heads = spec["heads"]
+    out, tail = q.clone(), fq[:, :heads, LATENT:]
+    with validating(op):
+        op(q, positions, s, b, out, tail, True, use_pdl=use_pdl)
+    ref_out, ref_tail = op.reference(q, positions, s, b, out, tail, True, use_pdl=use_pdl)
+    _bits_equal(out, ref_out, f"out use_pdl={use_pdl}")
+    _bits_equal(tail, ref_tail, f"tail use_pdl={use_pdl}")

@@ -248,3 +248,12 @@ def test_single_row_identity_table_broadcasts_across_positions() -> None:
     with validating(op):
         out = op(*broadcast_args)
     _compare(out, full_ref, "1-row broadcast identity table")
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_use_pdl_forwarded_to_is_valid_and_call(use_pdl: bool) -> None:
+    spec = dict(op.CELLS[0].spec, tokens=8, graph=False)
+    args = _build(spec, 107 + int(use_pdl))
+    with validating(op):
+        out = op(*args, use_pdl=use_pdl)
+    _compare(out, op.reference(*args, use_pdl=use_pdl), f"use_pdl={use_pdl}")

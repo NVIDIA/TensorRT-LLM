@@ -91,7 +91,8 @@ def test_ml4_wkv_a_rmsnorm_rope_append_parity_and_graph(cell) -> None:
     g = torch.Generator(device="cuda").manual_seed(2026 + m * 17 + int(is_rope))
     k = 6144
     n = 576 if is_rope else 512
-    tpb, owners, blocks, pool_row = 32, 4, 16, 2
+    tpb, owners, pool_row = 32, 4, 2
+    blocks = max(16, (int((m - 1) * 37 + 5) // tpb) + 1)
     x = (torch.randn((m, k), generator=g, device="cuda") * 0.1).to(torch.bfloat16)
     w_row = (torch.randn((n, k), generator=g, device="cuda") * 0.05).to(torch.bfloat16)
     wkv_a_t = w_row.t()

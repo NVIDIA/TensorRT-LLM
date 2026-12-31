@@ -346,19 +346,24 @@ def v_up_fp8_quantize_kernel(
         tl.store(scale_u8_ptr + scale_off, tl.zeros([BLOCK_M], tl.uint8), mask=in_scale)
 
 
-def _v_up_launch_config(rows: int) -> tuple[int, int, int, int]:
+def _v_up_launch_config(rows: int, kv: int = 512) -> tuple[int, int, int, int]:
     """``(BLOCK_M, BLOCK_K, num_warps, num_stages)`` tuned for GB300 (152 SMs).
 
-    ``rows <= 128`` uses ``BLOCK_K=128`` (4 K-steps instead of 8), and ``rows > 128`` uses
+    ``rows <= 128`` uses ``BLOCK_K=128`` when ``kv % 128 == 0`` (4 K-steps instead of 8), and
+    falls back to ``BLOCK_K=64`` when ``kv`` is only 64-aligned; ``rows > 128`` uses
     ``(128, 64, 8, 3)`` (96 KB SMEM, 2 CTAs/SM occupancy, 2x ``v_b_t`` reuse).
     """
     if rows <= 16:
-        return 16, 128, 4, 4
-    if rows <= 64:
-        return 32, 128, 4, 3
-    if rows <= 128:
-        return 64, 128, 8, 3
-    return 128, 64, 8, 3
+        block_m, block_k, warps, stages = 16, 128, 4, 4
+    elif rows <= 64:
+        block_m, block_k, warps, stages = 32, 128, 4, 3
+    elif rows <= 128:
+        block_m, block_k, warps, stages = 64, 128, 8, 3
+    else:
+        block_m, block_k, warps, stages = 128, 64, 8, 3
+    if kv % block_k != 0:
+        block_k = 64
+    return block_m, block_k, warps, stages
 
 
 def v_up_fp8_quantize_into(
@@ -380,11 +385,15 @@ def v_up_fp8_quantize_into(
     """
     slice_rows, heads, kv = lat.shape
     v = v_b_t.shape[2]
+    if v != 128 or kv <= 0 or kv % 64 != 0:
+        raise ValueError(
+            f"v_up_fp8_quantize_into requires V=128, KV>0, KV%64==0; got {lat.shape}, {v_b_t.shape}"
+        )
     if slice_rows == 0 and scale_end <= row_offset:
         return
     scale_ld = scale_buf.shape[1]
     span = max(slice_rows, scale_end - row_offset)
-    block_m, block_k, warps, stages = _v_up_launch_config(max(slice_rows, 1))
+    block_m, block_k, warps, stages = _v_up_launch_config(max(slice_rows, 1), kv)
     pdl = True if use_pdl is None else bool(use_pdl)
     v_st_h, v_st_k, v_st_n = v_b_t.stride(0), v_b_t.stride(1), v_b_t.stride(2)
     v_k_contig = v_st_k == 1
@@ -437,9 +446,9 @@ def v_up_fp8_quantize_dg(
         )
     rows, heads, kv = lat.shape
     v = v_b_t.shape[2]
-    if v != 128 or kv % 64 != 0:
+    if v != 128 or kv <= 0 or kv % 64 != 0:
         raise ValueError(
-            f"v_up_fp8_quantize_dg requires V=128, KV%64==0; got {lat.shape}, {v_b_t.shape}"
+            f"v_up_fp8_quantize_dg requires V=128, KV>0, KV%64==0; got {lat.shape}, {v_b_t.shape}"
         )
     scale_ld = (rows + SCALE_LD_ALIGN - 1) // SCALE_LD_ALIGN * SCALE_LD_ALIGN
     n_words = (heads + 3) // 4

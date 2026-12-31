@@ -411,6 +411,7 @@ class SymmPairExchangeKernel:
                     + cutlass.Int64(self.tp_rank)
                 ) * cutlass.Int64(16)
                 w0 = _f32_to_u32(best_v)
+                w0 = cutlass.select_(w0 == sentinel, cutlass.Uint32(0x7FC00000), w0)
                 w1 = cutlass.Uint32(best_i)
                 w2 = cutlass.Uint32(cur_slot)
                 w3 = cutlass.Uint32(0)
@@ -451,7 +452,7 @@ class SymmPairExchangeKernel:
                     + cutlass.Int64(peer)
                 ) * cutlass.Int64(16)
                 w0, w1, w2, w3 = _ld_relaxed_sys_v4_u32(addr)
-                while (w1 == sentinel) | (w2 == sentinel) | (w3 == sentinel):
+                while (w0 == sentinel) | (w1 == sentinel) | (w2 == sentinel) | (w3 == sentinel):
                     w0, w1, w2, w3 = _ld_relaxed_sys_v4_u32(addr)
                 pv = _u32_to_f32(w0)
                 pi = cutlass.Int32(w1)
@@ -636,6 +637,7 @@ class FusedSymmExchangeMarkovGateKernel:
                             + cutlass.Int64(self.tp_rank)
                         ) * cutlass.Int64(16)
                         w0 = _f32_to_u32(best_v)
+                        w0 = cutlass.select_(w0 == sentinel, cutlass.Uint32(0x7FC00000), w0)
                         w1 = cutlass.Uint32(best_i)
                         w2 = cutlass.Uint32(cur_slot)
                         w3 = cutlass.Uint32(0)
@@ -679,7 +681,12 @@ class FusedSymmExchangeMarkovGateKernel:
                             + cutlass.Int64(peer)
                         ) * cutlass.Int64(16)
                         w0, w1, w2, w3 = _ld_relaxed_sys_v4_u32(addr)
-                        while (w1 == sentinel) | (w2 == sentinel) | (w3 == sentinel):
+                        while (
+                            (w0 == sentinel)
+                            | (w1 == sentinel)
+                            | (w2 == sentinel)
+                            | (w3 == sentinel)
+                        ):
                             w0, w1, w2, w3 = _ld_relaxed_sys_v4_u32(addr)
                         pv = _u32_to_f32(w0)
                         pi = cutlass.Int32(w1)

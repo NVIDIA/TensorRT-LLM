@@ -672,7 +672,9 @@ class SSMaxScalingFusedQ(OpWrapper):
         rope: bool,
         *,
         rope_table: Optional[torch.Tensor] = None,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         # Each is addressed through strides the kernel assumes, and answers wrongly otherwise.
         if q.dim() != 3 or q.shape[2] != HEAD_DIM or q.dtype != torch.bfloat16:
             raise ValueError(f"ssmax_scaling_fused_q: q must be bf16 [T, H, 128], got {q.shape}")

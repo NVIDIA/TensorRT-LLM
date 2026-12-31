@@ -172,10 +172,11 @@ class VUpFp8QuantizeDg(OpWrapper):
             or v_b_t.shape[:2] != lat.shape[1:]
             or v_b_t.shape[2] != 128
             or lat.shape[1] % 4 != 0
+            or lat.shape[2] <= 0
             or lat.shape[2] % 64 != 0
         ):
             raise ValueError(
-                f"v_up_fp8_quantize_dg requires heads%4==0, KV%64==0, V==128; "
+                f"v_up_fp8_quantize_dg requires heads%4==0, KV>0, KV%64==0, V==128; "
                 f"got lat {tuple(lat.shape)}, v_b_t {tuple(v_b_t.shape)}"
             )
 

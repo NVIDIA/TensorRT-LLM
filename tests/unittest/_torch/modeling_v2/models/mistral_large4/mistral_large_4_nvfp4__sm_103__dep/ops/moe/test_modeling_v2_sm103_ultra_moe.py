@@ -138,6 +138,33 @@ def test_use_sm103_ultra_ctx_moe_gating(
     assert M._use_sm103_ultra_ctx_moe(mc) is expected
 
 
+@pytest.mark.cpu_only
+def test_sm103_dep_decode_ultra_binding_and_capped_logits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DecodeTarget matches Ultra MoE layout; _capped_logits reads shell.model._use_pdl."""
+    core = SimpleNamespace(
+        _sm103_moe=object(), w={"embed": None, "l0_attn_norm": None}, _side_stream=None
+    )
+    monkeypatch.setattr(M, "_layer_views", lambda _c: ())
+    monkeypatch.setattr(M, "step_contract_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
+    dec_u = M.DecodeTarget(core)
+    assert dec_u._routed_experts_fn is M._routed_experts_ultra and not dec_u._allow_sparse_moe
+    core._sm103_moe = None
+    dec_f = M.DecodeTarget(core)
+    assert dec_f._routed_experts_fn is M._routed_experts_fp4 and dec_f._allow_sparse_moe
+
+    seen = {}
+    monkeypatch.setattr(
+        M, "triton_widen_softcap", lambda x, c, *, use_pdl=True: (seen.update(pdl=use_pdl) or x)
+    )
+    shell = SimpleNamespace(
+        lm_head=lambda h: h, softcap=30.0, model=SimpleNamespace(_use_pdl=False)
+    )
+    assert not hasattr(shell, "_use_pdl")
+    M._capped_logits(shell, torch.zeros((2, 4)))
+    assert seen["pdl"] is False
+
+
 @_REQUIRES_SM103
 def test_sm103_ultra_moe_executor_parity_and_chunking() -> None:
     """Verify SM103a 2-CTA Ultra MoE parity vs trtllmGen reference, chunking, and empty-local rows."""
@@ -347,6 +374,16 @@ def test_sm103_ultra_moe_executor_parity_and_chunking() -> None:
         call_tokens=256,
     )
     assert not bool(out_empty.view(torch.int16).any())
+
+    # Prefill-to-decode step reusing the same CuTe-packed weights matches decode reference.
+    d_n, sf_k = 4, hidden // _NVFP4_SF_VEC
+    out_d = torch.full((d_n, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    w_args = (cute_fc1_w, cute_fc1_s, cute_fc2_w, cute_fc2_s, out1_gate, gscale2, out2)
+    x_args = (codes[64 : 64 + d_n], scales[64 * sf_k : (64 + d_n) * sf_k], ids[64 : 64 + d_n])
+    sm103_ultra_moe(executor, *x_args, weights[64 : 64 + d_n], *w_args, out=out_d, call_tokens=d_n)
+    ref_d = ref_out[64 : 64 + d_n].float().reshape(1, -1)
+    d_cos = torch.nn.functional.cosine_similarity(out_d.float().reshape(1, -1), ref_d).item()
+    assert torch.isfinite(out_d).all() and d_cos >= 0.9999, f"decode cos={d_cos}"
 
 
 @_REQUIRES_SM103

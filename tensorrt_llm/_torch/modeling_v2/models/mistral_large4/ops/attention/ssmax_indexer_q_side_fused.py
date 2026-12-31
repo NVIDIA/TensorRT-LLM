@@ -435,7 +435,10 @@ class SSMaxIndexerQSideFused(OpWrapper):
         weight_scale: float,
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         # Each is addressed through a layout the kernel assumes and answers wrongly otherwise.
         name = "ssmax_indexer_q_side_fused"
         if q.dtype != torch.bfloat16 or q.dim() != 3 or tuple(q.shape[1:]) != (HEADS, HEAD_DIM):
@@ -448,8 +451,13 @@ class SSMaxIndexerQSideFused(OpWrapper):
         for pname, t in (("s", s), ("b", b)):
             if tuple(t.shape) != (HEADS,):
                 raise ValueError(f"{name}: {pname} must be [32]")
-        if cos_sin.dtype != torch.float32 or cos_sin.dim() != 2 or cos_sin.shape[1] != 64:
-            raise ValueError(f"{name}: cos_sin must be fp32 [positions, 64]")
+        if (
+            cos_sin.dtype != torch.float32
+            or cos_sin.dim() != 2
+            or cos_sin.shape[0] < 1
+            or cos_sin.shape[1] != 64
+        ):
+            raise ValueError(f"{name}: cos_sin must be fp32 [positions, 64] with positions >= 1")
         if not cos_sin.is_contiguous():
             raise ValueError(f"{name}: cos_sin must be contiguous")
         if (
@@ -473,7 +481,7 @@ class SSMaxIndexerQSideFused(OpWrapper):
         # Positions are read on the device with no bound.
         if positions.numel():
             lo, hi = int(positions.min()), int(positions.max())
-            if lo < 0 or (cos_sin.shape[0] > 1 and hi >= cos_sin.shape[0]):
+            if lo < 0 or (cos_sin.shape[0] != 1 and hi >= cos_sin.shape[0]):
                 raise ValueError(
                     f"{name}: position_ids span [{lo}, {hi}] but the rope table has "
                     f"{cos_sin.shape[0]} rows; the kernel reads past it"

@@ -855,6 +855,31 @@ def test_guard_refuses_a_position_past_the_rope_table() -> None:
             op(*args, is_neox=False, compiled=_compiled(False, False))
 
 
+def test_empty_rotary_table_rejected_and_one_row_broadcast_accepted() -> None:
+    """Empty rotary table is rejected before launch leaving cache unchanged; 1-row broadcasts."""
+    args, pool, _ = _small()
+    before = pool.clone()
+    args[3] = torch.zeros_like(args[3])
+    args[4] = torch.empty((0, 2, 32), dtype=torch.float32, device="cuda")
+    args[8] = 1
+    compiled = _compiled(False, False)
+    with pytest.raises(ValueError, match="rotary_cos_sin"):
+        op(*args, is_neox=False, compiled=compiled, validate=True)
+    with pytest.raises(AssertionError, match="rope table"):
+        with validating(op):
+            op(*args, is_neox=False, compiled=compiled, validate=False)
+    torch.cuda.synchronize()
+    assert torch.equal(pool, before), "rejected empty-table call mutated the cache"
+
+    b_args, _, _ = _small()
+    b_args[4] = b_args[4][:1].contiguous()
+    b_args[3] = torch.arange(b_args[8], dtype=torch.int32, device="cuda") + 17
+    expected = op.reference(*b_args, is_neox=False, compiled=compiled)
+    with validating(op):
+        op(*b_args, is_neox=False, compiled=compiled, validate=True)
+    _compare(b_args, expected, False)
+
+
 @pytest.mark.parametrize("is_neox", [False, True], ids=["interleaved", "neox"])
 def test_out_of_range_positions_clamp_in_device_kernel(is_neox: bool) -> None:
     """With validate=False, negative and past-end positions clamp to [0, max_pos] without OOB."""

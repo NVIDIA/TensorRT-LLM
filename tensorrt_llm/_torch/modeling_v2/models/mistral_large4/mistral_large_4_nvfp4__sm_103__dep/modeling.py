@@ -884,7 +884,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
 
 def _capped_logits(shell, hidden: torch.Tensor) -> torch.Tensor:
     """Soft-capped fp32 full-vocabulary logits in one pass."""
-    return triton_widen_softcap(shell.lm_head(hidden), shell.softcap, use_pdl=shell._use_pdl)
+    return triton_widen_softcap(shell.lm_head(hidden), shell.softcap, use_pdl=shell.model._use_pdl)
 
 
 def _dspark_block(
@@ -1842,10 +1842,14 @@ class DecodeTarget:
     """Generation-only steps (including DSpark verification); CUDA-graph captured."""
 
     _routed_experts_fn = staticmethod(_routed_experts_fp4)
+    _allow_sparse_moe: bool = True
 
     def __init__(self, core: MistralLarge4DepModelingV2) -> None:
         self.core = core
-        self._routed_experts_fn = _routed_experts_fp4
+        self._routed_experts_fn = (
+            _routed_experts_ultra if core._sm103_moe is not None else _routed_experts_fp4
+        )
+        self._allow_sparse_moe = core._sm103_moe is None
         self._contract_pending = step_contract_enabled()
         self._layers = _layer_views(core)
         self._embed = core.w["embed"]
@@ -2082,7 +2086,12 @@ class DecodeTarget:
             o = o_or_pack
             o_fp8 = o_fp8_s = codes = scales = None
         one_shot = use_one_shot(counts, core.moe_comm)
-        use_sparse = one_shot and sum(counts) <= core.expert_call_tokens and core.topk <= 4
+        use_sparse = (
+            self._allow_sparse_moe
+            and one_shot
+            and sum(counts) <= core.expert_call_tokens
+            and core.topk <= 4
+        )
         emit = bool(emit_fp8) and residual.shape[0] >= _DECODE_FUSED_QUANT_MIN_ROWS
         if not use_sparse:
             ids, weights = _own_routing(core, m, o)

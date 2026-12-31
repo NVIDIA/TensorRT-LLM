@@ -11,6 +11,7 @@ import torch
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_decode_kernel import (
+    BASE_MAX_SHARD,
     MAX_ROWS,
     MAX_SHARD,
     MAX_SHARD_W4,
@@ -193,15 +194,16 @@ def test_cute_hist_shard_meta_bypass_and_sharded(
 def test_cute_hist_topk_cells_local_bypass_and_reference(cell) -> None:
     """Exercise every ``CuteHistTopk.CELLS`` entry's batch/next_n/length shape on a single GPU.
 
-    Multi-rank ISS cells (``kv_len > MAX_SHARD``) scale their per-rank shard width to ``MAX_SHARD``
-    so each rank's local-bypass kernel path and reference remain verified on single-GPU CI.
+    Multi-rank ISS cells (``kv_len > BASE_MAX_SHARD``) scale their per-rank shard width to
+    ``BASE_MAX_SHARD`` so each rank's local-bypass kernel path and reference remain verified on
+    single-GPU CI.
     """
     spec = cell.spec
     dev = torch.device("cuda")
     next_n = spec["next_n"]
     ws = build_local_hist_topk_workspace(torch.cuda.current_device(), next_n_variants=(next_n,))
-    # Clamp each sequence length to the single-rank local shard capacity so world=1 runs locally.
-    local_kv_lens = [min(int(v), MAX_SHARD) for v in spec["kv_lens"]]
+    # Clamp each sequence length to the single-rank local-bypass limit so world=1 runs locally.
+    local_kv_lens = [min(int(v), BASE_MAX_SHARD) for v in spec["kv_lens"]]
     rows = len(local_kv_lens) * next_n
     kv_lens = torch.tensor(local_kv_lens, dtype=torch.int32, device=dev)
     g = torch.Generator(device=dev).manual_seed(42 + sum(local_kv_lens))
