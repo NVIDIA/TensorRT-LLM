@@ -21,7 +21,7 @@ requests retain the normal FMHA fallback. This library adds no quantization.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -36,8 +36,32 @@ if TYPE_CHECKING:
     from ..trtllm import TrtllmAttention, TrtllmAttentionMetadata
 
 
-def extra_operands(args: AttentionForwardArgs) -> tuple[bool, ...]:
-    """Keep distinct optional inputs and outputs separate for fallback selection."""
+class _Fa4ContextInputs(NamedTuple):
+    """Request properties that separate FA4 and its fallback selections."""
+
+    attention_input_type: AttentionInputType
+    query_dtype: torch.dtype
+    key_dtype: torch.dtype | None
+    value_dtype: torch.dtype | None
+    full_window: bool
+    has_window_ends: bool
+    optional_operand_flags: tuple[bool, ...]
+    is_cuda_graph: bool
+    layout_supported: bool
+    uses_kv_cache: bool
+    enable_helix: bool
+    qk_fp8_per_tensor: bool
+    v_fp8_per_tensor: bool
+    vc_attention: bool
+    sage_qk_dtype: torch.dtype | None
+
+
+def _optional_operand_flags(args: AttentionForwardArgs) -> tuple[bool, ...]:
+    """Keep distinct optional inputs and outputs separate for fallback selection.
+
+    Args:
+        args: Forward arguments whose optional tensors affect backend selection.
+    """
     return (
         args.softmax_stats_tensor is not None,
         args.output_gate is not None,
@@ -55,6 +79,18 @@ def extra_operands(args: AttentionForwardArgs) -> tuple[bool, ...]:
     )
 
 
+def _uses_kv_cache(metadata: TrtllmAttentionMetadata) -> bool:
+    return metadata.kv_cache_manager is not None or (
+        metadata.kv_cache_params is not None and metadata.kv_cache_params.use_cache
+    )
+
+
+def _full_window(metadata: TrtllmAttentionMetadata, args: AttentionForwardArgs) -> bool:
+    # TrtllmAttention resolves an unspecified window to max_seq_len before dispatch.
+    window = args.attention_window_size
+    return window is None or window >= metadata.max_seq_len
+
+
 def _aligned_rows(x: torch.Tensor, device: torch.device, tokens: int, width: int) -> bool:
     """Check the 16-byte start address and stride of each BF16 row."""
     return (
@@ -69,7 +105,7 @@ def _aligned_rows(x: torch.Tensor, device: torch.device, tokens: int, width: int
     )
 
 
-def has_vision_layout(
+def _layout_supported(
     q: torch.Tensor,
     k: torch.Tensor | None,
     v: torch.Tensor | None,
@@ -77,7 +113,16 @@ def has_vision_layout(
     metadata: TrtllmAttentionMetadata,
     width: int,
 ) -> bool:
-    """Check host lengths, aligned BF16 input rows and contiguous BF16 output."""
+    """Check host lengths, aligned BF16 input rows and contiguous BF16 output.
+
+    Args:
+        q: Query rows or packed QKV rows.
+        k: Separate key rows, if present.
+        v: Separate value rows, if present.
+        output: Destination rows for the attention result.
+        metadata: Token count and host segment lengths.
+        width: Number of features per projection on this rank.
+    """
     lengths = metadata.seq_lens
     if lengths is None or lengths.device.type != "cpu" or not q.is_cuda:
         return False
@@ -107,7 +152,7 @@ def has_vision_layout(
 
 @fmha_lib("flash_attn4_context")
 class FlashAttn4ContextFmha(Fmha):
-    """Eager no-KV BF16 vision attention for the B300 head-dimension-72 path."""
+    """Eager BF16 vision attention without a KV cache on SM103 (B300/GB300), head dimension 72."""
 
     @classmethod
     def _is_available(cls, attn: TrtllmAttention) -> bool:
@@ -121,6 +166,45 @@ class FlashAttn4ContextFmha(Fmha):
             and PositionEmbeddingType(attn.position_embedding_type)
             == PositionEmbeddingType.learned_absolute
             and fa4_forward() is not None
+        )
+
+    def request_selection_key(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        metadata: TrtllmAttentionMetadata,
+        forward_args: AttentionForwardArgs,
+    ) -> _Fa4ContextInputs | None:
+        """Key context-only calls on layout and optional operands, including distinct fallbacks."""
+        if metadata.num_contexts == 0 or metadata.num_generations != 0:
+            return None
+        full_window = _full_window(metadata, forward_args)
+        extras = _optional_operand_flags(forward_args)
+        attn = self.attn
+        return _Fa4ContextInputs(
+            attention_input_type=forward_args.attention_input_type,
+            query_dtype=q.dtype,
+            key_dtype=k.dtype if k is not None else None,
+            value_dtype=v.dtype if v is not None else None,
+            full_window=full_window,
+            has_window_ends=forward_args.variable_window_token_ends is not None,
+            optional_operand_flags=extras,
+            is_cuda_graph=metadata.is_cuda_graph,
+            layout_supported=(
+                not metadata.is_cuda_graph
+                and full_window
+                and not any(extras)
+                and _layout_supported(
+                    q, k, v, forward_args.output, metadata, attn.num_heads * attn.head_dim
+                )
+            ),
+            uses_kv_cache=_uses_kv_cache(metadata),
+            enable_helix=getattr(metadata, "enable_helix", False),
+            qk_fp8_per_tensor=forward_args.qk_fp8_per_tensor,
+            v_fp8_per_tensor=forward_args.v_fp8_per_tensor,
+            vc_attention=forward_args.vc_attention,
+            sage_qk_dtype=forward_args.sage_attn_qk_dtype,
         )
 
     def _is_supported(
@@ -138,22 +222,19 @@ class FlashAttn4ContextFmha(Fmha):
             or metadata.is_cuda_graph
             or metadata.num_contexts == 0
             or metadata.num_generations != 0
-            or metadata.kv_cache_manager is not None
+            or _uses_kv_cache(metadata)
             or metadata.use_spec_decoding
             or getattr(metadata, "enable_helix", False)
-            or (metadata.kv_cache_params is not None and metadata.kv_cache_params.use_cache)
             or forward_args.attention_input_type == AttentionInputType.generation_only
             or forward_args.attention_mask != PredefinedAttentionMask.FULL
         ):
             return False
-        # TrtllmAttention resolves an unspecified window to max_seq_len before dispatch.
-        window = forward_args.attention_window_size
-        if window is not None and window < metadata.max_seq_len:
+        if not _full_window(metadata, forward_args):
             return False
         if (
             forward_args.output_sf is not None
             or forward_args.attention_mask_data is not None
-            or any(extra_operands(forward_args))
+            or any(_optional_operand_flags(forward_args))
         ):
             return False
         sparse = forward_args.sparse_runtime_params
@@ -164,7 +245,7 @@ class FlashAttn4ContextFmha(Fmha):
         ):
             return False
         width = self.attn.num_heads * self.attn.head_dim
-        return has_vision_layout(q, k, v, forward_args.output, metadata, width)
+        return _layout_supported(q, k, v, forward_args.output, metadata, width)
 
     def forward(
         self,
