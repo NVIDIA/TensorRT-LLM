@@ -1269,6 +1269,8 @@ class PyExecutor:
     # Rank-uniform, from the last attention-DP vote on the late context schedule:
     # every rank's scheduled batch holds only context-only and dummy requests.
     _scheduled_context_only = False
+    # Rank-uniform, from the same vote: a rank's scheduled batch holds a canceled request.
+    _scheduled_cancel_pending = False
     # The layer marks of the forward in flight on the late context schedule.
     _inflight_marks: Optional[ForwardMarks] = None
     # Whether the model forward runs under torch.compile; read once at construction.
@@ -7961,14 +7963,21 @@ class PyExecutor:
                 self._packed_can_queue = None
                 return packed
             # On the late context schedule, the vote also carries whether this
-            # rank's batch holds a request that is neither context-only nor a dummy.
+            # rank's batch holds a request that is neither context-only nor a dummy,
+            # and whether it holds a canceled request.
             late_column = []
             if self._late_context_schedule is not None:
-                late_column.append(
+                scheduled = scheduled_batch.all_requests()
+                canceled = set(self.canceled_req_ids)
+                late_column = [
                     int(
                         any(not request.is_context_only_request
-                            and not request.is_dummy
-                            for request in scheduled_batch.all_requests())))
+                            and not request.is_dummy for request in scheduled)),
+                    int(
+                        any(
+                            logical_request_id(request) in canceled
+                            for request in scheduled)),
+                ]
             # Vote over TP x CP. The helix CP ranks of one DP rank run each
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
@@ -7978,7 +7987,8 @@ class PyExecutor:
             if mm_column:
                 self._mm_encoder_work_possible = bool(rows[:, 1].any())
             if late_column:
-                self._scheduled_context_only = not bool(rows[:, -1].any())
+                self._scheduled_context_only = not bool(rows[:, -2].any())
+                self._scheduled_cancel_pending = bool(rows[:, -1].any())
             batch_sizes = rows[:, 0]
             can_queue = bool(batch_sizes.all())
             # Rows are TP-major, CP-minor. The CP peers of this DP rank decide
@@ -11371,6 +11381,7 @@ class PyExecutor:
 
                 if late is not None:
                     self._scheduled_context_only = False
+                    self._scheduled_cancel_pending = False
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
                 if multistep is not None:
@@ -11433,18 +11444,19 @@ class PyExecutor:
                     self._run_encoder_step(scheduled_batch.encoder_requests)
 
                 # A batch with other requests than context-only ones on any rank
-                # leaves the in-flight batch to the processing below.
+                # leaves the in-flight batch to the processing below; so does a
+                # canceled scheduled request, which that processing answers at once.
                 finish_in_forward = None
                 if late_pass and self._scheduled_context_only:
-                    if can_queue:
+                    if not can_queue:
+                        self._finish_inflight_batch_late(scheduled_batch, None)
+                    elif not self._scheduled_cancel_pending:
                         # Every rank finishes the in-flight batch after the same
                         # layer of the next forward. A forward that does not
                         # reach it leaves the batch to the processing below.
                         finish_in_forward = functools.partial(
                             self._finish_inflight_batch_in_forward,
                             torch.cuda.current_stream(), scheduled_batch)
-                    else:
-                        self._finish_inflight_batch_late(scheduled_batch, None)
 
                 # If the batch is not empty on this rank, but empty on other ranks,
                 # we need to delay the update of the previous batch's sample state,
@@ -11697,10 +11709,6 @@ class PyExecutor:
                     self.perf_manager.compute_batch_gpu_times(
                         self.previous_batch.scheduled_requests.all_requests())
                 else:
-                    if finish_in_forward is not None:
-                        # The finish in the forward left the cancellations of
-                        # the scheduled requests until their state update.
-                        self._handle_canceled_requests()
                     self._enqueue_responses([])
 
                 if defer_kv_close and not self.active_requests:
