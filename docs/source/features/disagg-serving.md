@@ -176,8 +176,9 @@ cache_transceiver_config:
 The Python transceiver applies these rules even with KV sleep off.
 
 - Context workers retain unclaimed publications for at least 120 seconds or their local transfer timeout, whichever is longer.
-- They retain cancellation and replay records for at least 600 seconds or twice the local timeout, whichever is longer.
-- A longer generation timeout extends each publication from that worker. Context workers protect replay for twice that timeout from publication.
+- The original context worker retains time-based cancellation and replay records for at least 600 seconds or twice its local timeout, whichever is longer.
+- If a generation worker advertises a longer timeout, the original context worker extends that worker’s publications and protects replay for twice the advertised timeout from publication.
+- A replacement context worker has no deadline for the old request. Its separate cache holds up to 4,096 refusal replies keyed by the exact KV result token. It can evict the oldest reply before 600 seconds.
 - With generation-first scheduling and attention DP, even context ranks that do not serve the request retain its block IDs. Longer timeouts increase host memory use on those ranks.
 
 Above 120,000 ms, generation workers advertise their timeout in a field that older context workers reject. Older generation workers send a cancellation only once. If the retry queue fills or delivery times out, a lost reply can pin KV pages until restart.

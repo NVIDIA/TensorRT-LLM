@@ -15,7 +15,7 @@
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Tuple, Union, overload
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, Union, overload
 
 import numpy as np
 
@@ -40,6 +40,10 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_pool_view_global_layer_ids,
     is_standalone_draft_group,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 # Type alias for (lg_idx, pool_idx) pair
 LGPoolKey = Tuple[int, int]
@@ -100,8 +104,8 @@ class PeerRegistrar:
             tuple, RegionMapperBase
         ] = {}  # key: (peer_key, self_lg_pool_key, peer_lg_pool_key)
         self._self_ext_cache = self_extractor
-        # Listener threads can outlive a refused shutdown and still serve registered memory.
-        self.registration_owners: tuple[object, object | None] | None = None
+        # After a refused drain, live endpoints keep these local pools alive for remote writes.
+        self.retained_pool_owners: tuple[KVCacheManagerV2, AuxBuffer | None] | None = None
         self._peer_ext_cache: Dict[str, KVRegionExtractorV1] = {}
         self._overlap_cache: dict[tuple[str, int, int], PeerOverlap] = {}
         self._aux_transfer_layout_cache: Dict[str, AuxTransferLayout] = {}

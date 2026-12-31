@@ -216,7 +216,8 @@ class SleepWriterTracker:
             if self._overflowed:
                 raise RuntimeError(
                     f"KV writer tracking exceeded {self._MAX_WRITERS} unresolved writers. "
-                    "Stop outstanding writers and restart decode before releasing KV memory."
+                    "Stop outstanding writers. Restart the generation workers "
+                    "before releasing KV memory."
                 )
 
     def track(
@@ -226,7 +227,14 @@ class SleepWriterTracker:
         endpoints: set[str],
         sender: tuple[str, tuple[str, ...]] | None = None,
     ) -> None:
-        """Keep each request and rank pending until all published KV and AUX tokens retire."""
+        """Track published KV and AUX tokens until all writers retire.
+
+        Args:
+            writers: Outstanding tokens by request ID and context rank.
+            identity: Generation instance and rank for cancellation.
+            endpoints: Fallback routes used only when sender is absent.
+            sender: Context instance and endpoints indexed by writer rank.
+        """
         with self._changed:
             for key, tokens in writers.items():
                 if key not in self.pending and len(self.pending) >= self._MAX_WRITERS:
@@ -252,7 +260,10 @@ class SleepWriterTracker:
                 self._changed.notify_all()
 
     def acknowledge(self, rid: int, rank: int, token: bytes | None) -> None:
-        """Accept a session ACK only if its token matches the tracked sender when tagged."""
+        """Accept the session ACK for request ``rid`` from context ``rank``.
+
+        For a tagged sender, ``token`` must match an outstanding publication.
+        """
         with self._changed:
             record = self.pending.get((rid, rank))
             if record is None:
@@ -262,7 +273,10 @@ class SleepWriterTracker:
             self.quiesced(rid, rank)
 
     def rejected_writer(self, rid: int, rank: int, token: bytes, endpoint: str) -> str | None:
-        """Return the sender name for a stale route matching this endpoint and KV token."""
+        """Return the stale sender for request ``rid`` and context ``rank``.
+
+        Both the writer ``endpoint`` and KV ``token`` must match the publication.
+        """
         from .transfer import WriteMetaType
 
         with self._changed:
@@ -285,7 +299,11 @@ class SleepWriterTracker:
         *,
         unsubmitted: bool = False,
     ) -> bool:
-        """Consume a matching result. Non-submission also rules out the paired AUX write."""
+        """Consume a matching result for request ``unique_rid`` and writer ``peer_rank``.
+
+        Match both the write ``kind`` and publication ``token``. If ``unsubmitted``
+        is true, also retire the paired AUX write.
+        """
         from .transfer import WriteMetaType
 
         key = (unique_rid, peer_rank)
@@ -301,7 +319,7 @@ class SleepWriterTracker:
             return True
 
     def defer_unsent(self, keys: tuple[tuple[int, int], ...], endpoints: set[str]) -> None:
-        """Retain only backpressured endpoints still owned by the closed writer keys."""
+        """Keep backpressured ``endpoints`` for the closed session's request and rank ``keys``."""
         if not endpoints:
             return
         with self._changed:
@@ -319,7 +337,10 @@ class SleepWriterTracker:
                 unused.difference_update(record.endpoints)
 
     def retry(self, receiver: Receiver, *, force: bool = False) -> bool:
-        """Retry pending cancels when due or forced. Return whether a round ran."""
+        """Send pending cancels through ``receiver``. Return whether a round ran.
+
+        Set ``force`` to bypass the retry interval.
+        """
         targets: dict[tuple[int, tuple[str, int], tuple[str, bytes] | None], set[str]] = {}
         with self._changed:
             now = time.monotonic()
@@ -420,7 +441,7 @@ class SleepWriterTracker:
                 dealer.stop()
 
     def wait_for_retirement(self, receiver: Receiver, deadline: float) -> None:
-        """Progress all writers until drained or raise at the monotonic deadline."""
+        """Use ``receiver`` to drain all writers or raise at the monotonic ``deadline``."""
         while True:
             if self.pending:
                 receiver._drain_writer_rejections(drain_all=True)

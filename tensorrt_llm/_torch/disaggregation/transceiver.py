@@ -655,7 +655,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else None
         )
         if self._pending_rank_info_admissions is not None and self.sleep_participant is not None:
-            self._transfer_worker.require_admitted_route()
+            self._transfer_worker.use_admitted_routes_only()
 
     @staticmethod
     def _gen_idle_poll_skip_applies(mapping: Mapping, gen_need_sync: bool) -> bool:

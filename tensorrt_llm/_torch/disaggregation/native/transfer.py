@@ -224,7 +224,7 @@ class _RequestNotSent(RuntimeError):
 
 
 class ReceiveAdmissionFenced(RuntimeError):
-    """The agent closed receive admission before this destination was published."""
+    """Receive admission failed before the receiver published its destination."""
 
 
 def _ucx_peer_refresh_supported() -> bool:
@@ -2881,7 +2881,13 @@ class Sender(SenderBase):
             self._get_result_dealer(write_meta.peer_endpoint).send(result_msg)
         except Exception:
             if tracked:
-                session._finish_kv_write(write_meta.peer_rank, final=drained, bounce=drained)
+                # close() can skip this peer while its result send is blocked.
+                self._send_peer_no_submission(
+                    write_meta,
+                    session._finish_kv_write(
+                        write_meta.peer_rank, final=drained, bounce=requires_drain
+                    ),
+                )
             raise
         # A bounce SUCCESS resolves only after the receiver's scatter ACK, so this
         # destination holds no access from this peer once the result is out.
@@ -4996,12 +5002,10 @@ class TxSession(TxSessionBase):
             return self._settle_unsubmitted_peer_locked(peer_rank)
 
     def _finish_kv_write(self, peer_rank: int, *, final: bool, bounce: bool) -> Optional[bool]:
-        """Retire a peer's admitted KV write after its result was sent.
+        """Retire an admitted KV write after attempting to send its result.
 
-        Returns None unless the worker must report that no further KV write
-        reaches a bounce peer: the write was not the peer's last and this
-        session will not send more. Otherwise whether an auxiliary failure must
-        be reported too.
+        Return None if no further report is needed. Otherwise the worker must
+        report NOT_SUBMITTED and, if the return value is true, AUX failure.
         """
         with self.lock:
             self._kv_writing_peer_ranks.discard(peer_rank)
@@ -5010,7 +5014,7 @@ class TxSession(TxSessionBase):
             if final:
                 self._kv_settled_peer_ranks.add(peer_rank)
                 return None
-            if not (self._routed_cancelled or self.has_failed()):
+            if not (self._closed or self._routed_cancelled or self.has_failed()):
                 return None
             return self._settle_unsubmitted_peer_locked(peer_rank)
 
@@ -5464,7 +5468,7 @@ class Receiver(ReceiverBase):
     _kv_binding_version = 0
     _rank_info_timeout_s = _FALLBACK_TX_OVERALL_TIMEOUT_S
     _sleep_tracker: SleepWriterTracker | None = None
-    require_admitted_route: bool = False
+    _admitted_routes_only: bool = False
     _reap_at: float | None = None
     _sleep_fenced = False
 
@@ -5486,13 +5490,13 @@ class Receiver(ReceiverBase):
         self._rank_info_auth_key = _validate_rank_info_auth_key(rank_info_auth_key)
         self._rank_info_timeout_s = rank_info_timeout_s
         self._dealers = {}
+        # Writer probes and agent recovery can invalidate routes under _sessions_lock.
         self._sender_ep_instance_map = {}
         self._refresh_registrations: set[str] = set()
         self._registrations: dict[str, RankInfoRegistration] = {}
         # info_endpoint -> diagnostic message for peers that failed the
         # compatibility check. Requests targeting such a peer fail fast
-        # without re-validating. Executor-thread-only access, no lock (same
-        # discipline as _sender_ep_instance_map).
+        # without re-validating. Only the executor thread accesses this cache.
         self._incompatible_peers: dict[str, tuple[float, str]] = {}
         # Context-first protection has a narrower profile than legacy transfers;
         # its failures must not poison unrelated requests to the same endpoint.
@@ -5708,12 +5712,15 @@ class Receiver(ReceiverBase):
                 cached_error = self._context_first_incompatible_peers.get(info_endpoint)
                 if cached_error is not None:
                     raise PeerIncompatibleError(cached_error)
-            if self.require_admitted_route:
+            if self._admitted_routes_only:
                 # A probe can invalidate the route during the vote. Fail the start vote
                 # instead of waiting for a fresh handshake while other ranks are blocked.
-                peer_infos = self._cached_sender_info(self._extract_info_endpoint(params))
+                endpoint = self._extract_info_endpoint(params)
+                peer_infos = self._cached_sender_info(endpoint)
                 if peer_infos is None:
-                    raise ReceiveAdmissionFenced("Context route changed during RankInfo admission")
+                    raise ReceiveAdmissionFenced(
+                        f"Context route for {endpoint} changed during RankInfo admission"
+                    )
             else:
                 peer_infos = self._get_sender_info(params)
             if info_endpoint is not None:
@@ -5947,8 +5954,8 @@ class Receiver(ReceiverBase):
                 "KV sleep requires the C++ NIXL agent over UCX with handle retirement, "
                 "PACT off and TRTLLM_NIXL_NUM_THREADS=0 on every context peer. "
                 f"Peers {incompatible[:8]} did not confirm shared UCX progress. "
-                "Register each upgraded peer before retrying release. Restart decode "
-                "if both bootstrap and writer endpoints changed."
+                "Register each upgraded peer before retrying release. "
+                "Restart the generation workers if both bootstrap and writer endpoints changed."
             )
 
     def invalidate_sender_locked(self, instance: str, endpoint: str) -> None:
@@ -7648,7 +7655,9 @@ class RxSession(RxSessionBase):
             self._next_unsent_retry = (now_ms + delay_ms) / 1000
 
     def _retry_unsettled_writers_locked(self) -> set[str]:
-        """Return the published routes still missing KV or AUX retirement evidence."""
+        """Return pending routes for a queued cancel, or an empty set if no replay is due.
+
+        Each due call schedules the next replay. Untagged retries back off to four seconds."""
         now = time.monotonic()
         if now < self._next_cancel_retry:
             return set()
@@ -7664,9 +7673,7 @@ class RxSession(RxSessionBase):
             pending = self._legacy_outstanding_writers(task)
             if task.slice_id == 0 and self._terminal_aux_awaits_writers():
                 pending.update(self._outstanding_aux_writers(task))
-            # A rank can have a different route in each published slice.
-            routes = self._sleep_sender_info[1] if self._sleep_sender_info else task._writer_routes
-            replay.update(routes[rank] for rank in pending)
+            replay.update(task._writer_routes[rank] for rank in pending)
         return replay
 
     def notify_cancel(
@@ -8527,9 +8534,9 @@ class TransferWorker:
             request_id, "receive", self._config.rx_timeout_s
         )
 
-    def require_admitted_route(self) -> None:
+    def use_admitted_routes_only(self) -> None:
         """Keep dispatch nonblocking after the generation ranks vote on admission."""
-        self._receiver.require_admitted_route = True
+        self._receiver._admitted_routes_only = True
 
     def prepare_rank_info(self, request: LlmRequest) -> None:
         """Authenticate and cache the context peer without publishing receive buffers."""
@@ -8652,6 +8659,11 @@ class TransferWorker:
         self._registered_mem: list = []
         self._kv_registrations: list[RegMemoryDescs] = []
         try:
+            if self.kv_sleep_enabled:
+                self._peer_registrar.retained_pool_owners = (
+                    self._config.kv_cache_manager,
+                    self._aux_buffer,
+                )
             self._register_kv_cache()
             if self._aux_buffer is not None:
                 self._register_aux_buffer()
@@ -8675,10 +8687,6 @@ class TransferWorker:
                 rank_info_timeout_s=self._config.rx_timeout_s or _FALLBACK_TX_OVERALL_TIMEOUT_S,
             )
             if self.kv_sleep_enabled:
-                self._peer_registrar.registration_owners = (
-                    self._config.kv_cache_manager,
-                    self._aux_buffer,
-                )
                 self._receiver._sleep_tracker = SleepWriterTracker()
             self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
             self._rank_info.self_endpoint = self._receiver.endpoint
@@ -9085,9 +9093,13 @@ class TransferWorker:
         try:
             self.shutdown()
         except Exception as e:
-            logger.error(
-                f"TransferWorker cleanup failed. Live endpoints retain registered memory: {e}"
-            )
+            registrar = getattr(self, "_peer_registrar", None)
+            if getattr(registrar, "retained_pool_owners", None) is not None:
+                logger.error(
+                    f"TransferWorker cleanup failed. Live endpoints retain registered memory: {e}"
+                )
+            else:
+                logger.warning(f"TransferWorker.__del__: exception during shutdown: {e}")
 
     def __enter__(self):
         return self

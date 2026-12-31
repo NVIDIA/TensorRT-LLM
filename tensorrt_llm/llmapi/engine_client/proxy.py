@@ -5743,8 +5743,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 if self._serve_engine_wire_mode != "auto":
                     return None
-            except (DecodeError, ValueError, FrameFormatError,
-                    RequestError) as exc:
+            except (DecodeError, ValueError, FrameFormatError, RequestError,
+                    EngineDeadError) as exc:
                 logger.debug(
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 return None
@@ -5765,7 +5765,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if isinstance(row, str):
                 row = json.loads(row)
             return row if isinstance(row, dict) else None
-        except (RPCError, ValueError) as exc:
+        except (RPCError, ValueError, EngineDeadError) as exc:
             logger.debug(f"Error fetching {legacy_method} via RPC: {exc}")
             return None
 
@@ -5935,7 +5935,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             try:
                 return self._poll_control_stats(timeout, kv_events=True)
-            except (ZmqControlError, TimeoutError, zmq.ZMQError) as exc:
+            except (ZmqControlError, TimeoutError, zmq.ZMQError,
+                    EngineDeadError) as exc:
                 logger.error(f"Error fetching KV events via control RPC: {exc}")
                 return []
 

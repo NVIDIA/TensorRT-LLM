@@ -155,7 +155,8 @@ class ZMQMessenger(MessengerInterface):
             wait_for_lock: Serialize with another local send without waiting for peer capacity.
 
         Returns:
-            False on backpressure; the caller retains responsibility for retry.
+            False if the socket is closed, the lock is unavailable or the queue is full.
+            The caller remains responsible for retrying.
 
         Raises:
             ValueError: The messenger is not a DEALER socket.

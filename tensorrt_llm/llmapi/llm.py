@@ -2592,8 +2592,10 @@ class BaseLLM:
     def _finalize(self) -> None:
         # A refused drain leaves the executor attached for an explicit retry.
         executor = getattr(self, "_executor", None)
-        if not getattr(executor, "_retry_engine_shutdown", False):
-            self.shutdown()
+        if getattr(executor, "_retry_engine_shutdown", False):
+            self._record_usage_shutdown()
+            return
+        self.shutdown()
 
     def __enter__(self):
         return self

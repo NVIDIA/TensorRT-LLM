@@ -188,6 +188,7 @@ def test_worker_orders_session_ack_after_piece_reports(
     acknowledgement = [transfer_mod.MessageType.SESSION_QUIESCED, b"7", b"401"]
     sent, errors = [], queue.Queue()
     ack_attempts = 0
+    pending_at_failure = set()
     acknowledged = threading.Event()
 
     def send(message: list[bytes]) -> bool:
@@ -195,9 +196,7 @@ def test_worker_orders_session_ack_after_piece_reports(
         if message == acknowledgement:
             ack_attempts += 1
             if ack_fails_once and ack_attempts == 1:
-                assert sender._pending_session_quiescence == {
-                    transfer_mod._SessionQuiescence(401, 0, "tcp://gen:1234")
-                }
+                pending_at_failure.update(sender._pending_session_quiescence)
                 return False
         sent.append(message)
         if message == acknowledgement:
@@ -274,6 +273,8 @@ def test_worker_orders_session_ack_after_piece_reports(
         raise errors.get_nowait()
     assert sent == expected
     assert ack_attempts == (2 if ack_fails_once else 1)
+    if ack_fails_once:
+        assert pending_at_failure == {transfer_mod._SessionQuiescence(401, 0, "tcp://gen:1234")}
     assert not sender._pending_session_quiescence
     assert not sender._pending_settlements[0]
     if session is not None:

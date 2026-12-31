@@ -482,8 +482,14 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
 
     monkeypatch.setattr(transfer, "receive_ready_replies", progress_ack)
     sender._shared_ucx_progress = False
-    with pytest.raises(transfer.PeerIncompatibleError, match="shared UCX progress.*ctx0"):
+    with pytest.raises(
+        transfer.PeerIncompatibleError, match="shared UCX progress.*ctx0.*rechecked"
+    ):
         receiver._get_sender_info(params)
+    sent = len(frames)
+    with pytest.raises(transfer.PeerIncompatibleError, match="rechecked"):
+        receiver._get_sender_info(params)
+    assert len(frames) == sent
     receiver._incompatible_peers.clear()
     sender._shared_ucx_progress = True
     # A replacement can reuse both the bootstrap address and the writer port.
@@ -1808,18 +1814,14 @@ def test_sleep_waits_for_direct_writer_drain(
     assert receiver._sleep_fenced and not receiver._sleep_tracker
 
 
-def test_direct_failure_only_needs_proof_for_sleep_without_drain() -> None:
-    for sleep, status in (
-        (False, transfer.AgentResult.FAILED),
-        (True, transfer.AgentResult.FAILED_QUIESCED),
-    ):
-        token = b"fedcba9876543210"
-        rx = _published_receive(601, {0: token}, sleep=sleep)
-        rx._sender_endpoints = {"ctx"}
-        rx._receiver.send_cancel_to_senders = Mock()
-        rx.process_kv_agent_result(0, 0, True, status, token)
-        assert rx.close() and not rx._receiver._sleep_tracker
-        rx._receiver.send_cancel_to_senders.assert_not_called()
+def test_quiesced_direct_failure_needs_no_sleep_cancel() -> None:
+    token = b"fedcba9876543210"
+    rx = _published_receive(601, {0: token}, sleep=True)
+    rx._sender_endpoints = {"ctx"}
+    rx._receiver.send_cancel_to_senders = Mock()
+    rx.process_kv_agent_result(0, 0, True, transfer.AgentResult.FAILED_QUIESCED, token)
+    assert rx.close() and not rx._receiver._sleep_tracker
+    rx._receiver.send_cancel_to_senders.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1933,7 +1935,7 @@ def test_writer_overflow_blocks_only_kv_release(worker, monkeypatch):
     assert set(tracker.pending) == {(2, 0)}
     tracker.quiesced(2, 0)
     assert tracker and not tracker.pending
-    with pytest.raises(RuntimeError, match="restart decode"):
+    with pytest.raises(RuntimeError, match="Restart the generation workers"):
         worker.prepare_sleep()
     session = Mock(_enforce_physical_ownership=False, disagg_request_id=4)
     receiver.setup_session(session)

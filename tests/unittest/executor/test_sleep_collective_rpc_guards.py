@@ -640,6 +640,8 @@ class TestMultiRankAckErrorPropagation:
 
     @pytest.mark.parametrize("failure", ["register", "publish", None])
     def test_kv_wake_requires_all_ranks_before_publication(self, failure):
+        import time
+
         from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import MemoryRegionLifecycle
         from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
@@ -668,6 +670,7 @@ class TestMultiRankAckErrorPropagation:
         transport.wake_endpoints.return_value = local
         engine.kv_region.register("transfer", transport)
         worker._fail_stop_divergent_sleep_wakeup = Mock()
+        before = time.monotonic()
         with (
             patch("torch.cuda.synchronize"),
             patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag"),
@@ -680,7 +683,8 @@ class TestMultiRankAckErrorPropagation:
                 worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
                 worker._fail_stop_divergent_sleep_wakeup.assert_not_called()
         transport.rebuild_after_kv_map.assert_called_once()
-        assert transport.rebuild_after_kv_map.call_args.kwargs["deadline"] is not None
+        deadline = transport.rebuild_after_kv_map.call_args.kwargs["deadline"]
+        assert before + 60 <= deadline <= time.monotonic() + 60
         if failure == "register":
             transport.publish_wake_endpoints.assert_not_called()
         else:

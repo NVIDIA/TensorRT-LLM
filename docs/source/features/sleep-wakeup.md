@@ -216,12 +216,21 @@ and registered with a requested tag, plus native KV-cache manager V2 pools under
 the `KV_CACHE` tag.
 
 The C++ NIXL and Mooncake transceivers keep KV transfer buffers on the GPU
-during `release()` because peers retain their registrations. Budget for
-`max_tokens_in_buffer` per buffer and `TRTLLM_KVCACHE_SEND_MAX_CONCURRENCY_NUM`
-send buffers. With `TRTLLM_REQUEST_KV_CACHE_CONCURRENT=1`,
-`TRTLLM_KVCACHE_RECV_BUFFER_COUNT` sets the receive buffer count.
-Otherwise, the transceiver uses one receive buffer. Python NIXL also keeps
-its bounce buffer (`kv_cache_bounce_size_mb`) resident.
+during `release()` because peers retain their registrations. For each buffer
+manager, multiply the allocated bytes per buffer by the sum of its send and
+receive buffer counts. Add the totals across managers. MLA with an indexer
+K cache uses a second manager for the indexer.
+
+For full attention without window clipping, sizing adds one block per layer.
+With `max_tokens_in_buffer=64` and `tokens_per_block=64`, each buffer holds
+128 tokens’ worth of KV before allocation alignment.
+
+`TRTLLM_KVCACHE_SEND_MAX_CONCURRENCY_NUM` sets the send buffer count per manager.
+With `TRTLLM_REQUEST_KV_CACHE_CONCURRENT=1`, `TRTLLM_KVCACHE_RECV_BUFFER_COUNT`
+sets the receive buffer count per manager. Otherwise, each manager uses one
+receive buffer.
+
+Python NIXL also keeps its bounce buffer (`kv_cache_bounce_size_mb`) resident.
 With `TLLM_MEM_MONITOR=1`, check “KV cache transfer buffers” under “CUDA and library overhead”.
 
 In Modeling V1, multi-GPU MegaMoE (CuTe DSL and DeepGEMM) allocates symmetric
@@ -328,7 +337,7 @@ this check, restart it with shared UCX progress. Route a request through
 its bootstrap address before retrying release. A new bootstrap can replace
 a cached route if the writer endpoints still match. An unrelated registration
 cannot clear a failed check. If both bootstrap and writer addresses change,
-restart the generation workers after upgrading all context workers.
+upgrade all context workers first. Then restart the generation workers.
 
 Weights-only sleep does not require this opt-in or a change to the default
 eight UCX threads.
@@ -352,41 +361,48 @@ The worker cannot safely cancel native registration. If registration
 exceeds its deadline, Open MPI terminates the entire job, including
 other executors in a split world.
 
-After a remap, decode
-rediscovers the context endpoints and verifies each writer's instance and rank
-in its versioned refresh acknowledgement. Each destination carries the binding
-version and intended writer identity. Context checks both before submitting a
-write.
+After a remap, each generation worker rediscovers the context endpoints.
+It verifies each writer's instance and rank in the refresh acknowledgement.
+Each destination carries the binding version and intended writer identity.
+The context worker checks both before submitting a write.
+
+For asynchronous receives, generation ranks vote on route admission only
+when `internal_request_auth_key` is set and the ranks synchronize.
+Without attention DP, synchronization requires `world_size > 1`.
+With attention DP, it requires `pp_size * cp_size > 1`.
+The ranks recheck cached routes before voting. A route lost during the
+vote fails admission. Without a vote, a missing route can block the
+executor loop for up to `kv_transfer_timeout_ms` during registration.
+Synchronous receives can also wait for registration before the vote.
 
 KV sleep excludes PACT physical ownership, the FP4 MLA ownership bridge
-and exported KV fabric mappings. Decode retries cancellations on the same
-queue as transfer requests. If the queue fills, decode fails the affected
-request with a transfer error. PREPARE retries unresolved cancellations
-for up to five seconds and limits probes to available file descriptors.
-Decode keeps the pools mapped until the original writer confirms retirement.
-A replacement at the same endpoint can handle future requests.
+and exported KV fabric mappings. Generation workers retry cancellations
+on the transfer request queue. A full queue fails the affected request
+with a transfer error. PREPARE retries unresolved cancellations for up to
+five seconds and limits probes to available file descriptors.
+Generation workers keep pools mapped until the original writer confirms
+retirement. A replacement at the same endpoint can handle future requests.
 
-Decode tracks up to 4,096 unresolved request/rank pairs. A missing reply
-or tracking overflow blocks KV release, graceful shutdown, forward hot
-reload and agent recovery. This also prevents retries that require a
-quiescent agent after a peer descriptor fails to load. A send recovery
-timeout can terminate the MPI job. After overflow, receives can continue,
-but the restrictions persist even if all tracked writers reply.
+Each generation worker tracks up to 4,096 unresolved request/rank pairs.
+A missing reply or tracking overflow blocks KV release, graceful shutdown,
+forward hot reload and agent recovery. This also prevents retries that
+require a quiescent agent after a peer descriptor fails to load.
+A send recovery timeout can terminate the MPI job. After overflow, receives
+can continue, but the restrictions persist even if all tracked writers reply.
 
-If an in-process worker raises `KvTransferShutdownRefused` during rank-local
-shutdown, keep the LLM alive and call `shutdown()` again after the writers
-retire. Finalizers skip this retry. Dropping the LLM can leave the registered
-pools allocated until process exit.
+`LLM` and `trtllm-serve` use an MPI proxy by default. With the MPI proxy
+or RPC executor, `llm.shutdown()` cannot retry a refused remote drain.
+Rank-local RPC shutdown can return before the worker reports a refusal.
 
-With the MPI proxy or RPC executor, retrying `llm.shutdown()` cannot restart
-a refused drain in a remote worker. Rank-local RPC shutdown can return before
-the worker reports a refusal. After a remote refusal, overflow or permanent
-writer loss, stop the old writers and restart the generation process.
+TP1 can run in process with `return_logits` or `TLLM_WORKER_USE_SINGLE_PROCESS=1`
+when the launcher allows it. If that worker raises `KvTransferShutdownRefused`
+during rank-local shutdown, keep the LLM alive. Call `shutdown()` again after
+the writers retire. Finalizers skip this retry. Dropping the LLM can leave
+registered pools allocated until process exit.
 
-With authenticated multi-rank admission, generation ranks recheck cached
-routes before voting. If a route disappears during the vote, the request
-fails admission. Without a vote, dispatch can wait for registration up to
-the transfer timeout.
+For any executor, stop the old writers after tracking overflow or permanent
+writer loss. Then restart the generation workers. Use the same recovery
+steps after a remote drain refusal.
 
 Shared progress can reduce split-transfer throughput. On a worker with
 `enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect
@@ -394,13 +410,13 @@ to worker 0 and outgoing writes use worker 1, even when more workers are
 configured. This keeps reverse writes off connections a peer closed when it
 refreshed the remapped pools' access keys.
 With UCX over TCP, connections can stay open until the agent exits. Monitor
-open file descriptors on both context and decode workers. Before releasing
+open file descriptors on both context and generation workers. Before releasing
 KV memory, each rank checks `/proc/self/fd` against its soft `RLIMIT_NOFILE`.
 It requires 64 free descriptors for control and cleanup plus 16 per rank
 in the largest known context group for registration. A failed check stops
-sleep before unmapping. Decode checks again before opening registration
-connections, and a resident context worker can reject a refresh with a
-retryable error before replacing the peer's keys.
+sleep before unmapping. Generation workers check again before opening
+registration connections. A resident context worker can reject a refresh
+with a retryable error before replacing the peer's keys.
 
 This check does not reserve descriptors or bound socket growth. If a worker
 runs low, drain and restart it to reclaim the sockets. Raising the soft
@@ -648,7 +664,8 @@ Stable virtual addresses do not preserve external memory registrations. Unmappin
 GPU or HOST backing can invalidate registrations and exported placement metadata.
 Attached lenders and unsupported transfer consumers remain rejected: this path
 does not revoke their leases, wait for remote access, or register replacement
-backing. A later consumer lifecycle must complete those steps before reuse.
+backing. Other consumers must complete those steps before reuse.
+For supported Python NIXL workers, see [Disaggregated KV sleep](#disaggregated-kv-sleep).
 
 The native preservation planner can use a healthy REMOTE tier, but never counts
 capacity on a failed remote level. The serving CPU/PINNED configuration still
