@@ -669,7 +669,7 @@ class RuntimeHooks:
     lend_prefix_wait_budget: bool = field(default=False, kw_only=True)
     # Keep the last two committed sliding windows on each continuing prefix.
     retain_prefix_windows: bool = field(default=False, kw_only=True)
-    # With retain_prefix_windows, also pin the sliding windows at the depths where context requests fork.
+    # With retain_prefix_windows, also pin the windows where context requests fork; see enable_prefix_window_retention.
     pin_fork_windows: bool = field(default=False, kw_only=True)
     # The prefill kernels accept KV-block boundaries within a scheduler chunk unit.
     # MV2-EXCEPTION(modelcore): the V2 scheduler assigns the chunk before the model sees its rows.

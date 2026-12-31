@@ -967,9 +967,9 @@ class _PrefixWindowRetention:
 
 # Each pin holds about one window of every windowed layer group.
 _MAX_FORK_PINS = 16
-# Pins take at most 1/8 of the slots of each life cycle over all live cache levels; requests keep the rest.
+# Pins take at most 1/8 of each life cycle's slots below the GPU, so a pinned page can always move down.
 _FORK_PIN_SHARE = 8
-# A pin stays a minute after its last use, so siblings that arrive soon after still find it.
+# A prefix wait pass releases a pin unused for a minute, so siblings that arrive soon after still find it.
 _FORK_PIN_GRACE_S = 60.0
 
 
@@ -1014,7 +1014,7 @@ class _ForkWindows:
         self._live: list[_ForkPin] = []
         # Prefix key at the depth of each live pin -> that pin.
         self._keys: dict[bytes, _ForkPin] = {}
-        # Owner request id -> depths that no pin can hold.
+        # Owner request id -> depths whose windows are already gone.
         self._gone: dict[int, set[int]] = {}
 
     def _depth(self, fork: int) -> int:
@@ -1073,10 +1073,6 @@ class _ForkWindows:
         if pin is not None:
             pin.last_use = time.monotonic()
             return True
-        max_pins, max_tokens = self._bounds()
-        if point > max_tokens or max_pins == 0:
-            self._gone.setdefault(rid, set()).add(point)
-            return False
         if not self._ready(point, owner.context_current_position):
             if claim:
                 # The request claims the live window of the owner in this pass.
@@ -1144,6 +1140,15 @@ class _ForkWindows:
         self._limits = None
         deadline = time.monotonic() - _FORK_PIN_GRACE_S
         for pin in [pin for pin in self._live if pin.last_use < deadline]:
+            self._release(pin)
+
+    @property
+    def has_pins(self) -> bool:
+        return bool(self._live)
+
+    def release_pins(self) -> None:
+        """Release every pin, for an allocation that failed without their pages."""
+        for pin in list(self._live):
             self._release(pin)
 
     def forget(self, request_id: int) -> None:
@@ -3613,21 +3618,31 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
 
     def _fork_pin_limits(self) -> tuple[int, int]:
-        """The most fork pins and pinned prefix tokens that keep each life cycle within its share."""
+        """The most fork pins and pinned prefix tokens that the levels below the GPU hold in each
+        life cycle's share, so a pinned page can always move down."""
         slots: dict[int, int] = defaultdict(int)
         remote_failed = self.impl.any_remote_level_failed
+        members = self._cold_pool_group_membership()
         for level, tier in enumerate(self.impl.cache_tier_list):
             # A failed remote level keeps its slot count but takes no more pages.
-            if remote_failed and tier == CacheTier.REMOTE:
+            if level == 0 or (remote_failed and tier == CacheTier.REMOTE):
                 continue
             stats = self.impl.get_storage_statistics(level)
-            for life_cycle, group in enumerate(self.impl.get_life_cycle_pool_group_indices(level)):
-                slots[life_cycle] += int(stats[group].total)
+            for group, sharing in members:
+                # Life cycles that share a pool group split its slots.
+                share = int(stats[group].total) // len(sharing)
+                for life_cycle in sharing:
+                    slots[life_cycle] += share
         windows = self._get_windowed_layer_group_sizes()
+        life_cycles = self._life_cycle_by_layer_group()
         pins = _MAX_FORK_PINS
         for life_cycle, window in windows.items():
-            # A pin holds the window and the block that it ends in.
-            blocks = ceil_div(window, self.tokens_per_block) + 1
+            # A pin holds the sink blocks, the window and the block that it ends in.
+            blocks = (
+                ceil_div(window, self.tokens_per_block)
+                + 1
+                + life_cycles[life_cycle].num_sink_blocks
+            )
             pins = min(pins, slots[life_cycle] // _FORK_PIN_SHARE // blocks)
         full = [count for life_cycle, count in slots.items() if life_cycle not in windows]
         tokens = min(full, default=0) * self.tokens_per_block // _FORK_PIN_SHARE
@@ -9520,9 +9535,11 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
     def _can_retry_failed_allocation(self) -> bool:
-        """Whether deferred closes or optional disagg prealloc blocks can make room for a failed
-        allocation."""
-        if self._deferred_closes:
+        """Whether deferred closes, fork-window pins or optional disagg prealloc blocks can make
+        room for a failed allocation."""
+        if self._deferred_closes or (
+            self._fork_windows is not None and self._fork_windows.has_pins
+        ):
             return True
         return KVCacheManagerV2._has_reclaimable_disagg_prealloc(self)
 
@@ -9533,10 +9550,15 @@ class KVCacheManagerV2(BaseResourceManager):
         exclude_request_id: Optional[int] = None,
         locality_domain_id: Optional[int] = None,
     ) -> bool:
-        """Retry ``op`` after flushing deferred closes and releasing optional prealloc blocks."""
+        """Retry ``op`` after flushing deferred closes, releasing fork-window pins and releasing
+        optional prealloc blocks."""
         deferred_closes = getattr(self, "_deferred_closes", None)
         if isinstance(deferred_closes, deque) and deferred_closes:
             self.flush_deferred_closes()
+            if op():
+                return True
+        if self._fork_windows is not None and self._fork_windows.has_pins:
+            self._fork_windows.release_pins()
             if op():
                 return True
         if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
@@ -16775,7 +16797,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         self.validate_sleep_config(mode)
         if self._fork_windows is not None:
-            # Pins are open caches whose pages a release would have to keep.
+            # Pins hold committed pages, which the preflight cannot retire; dropping them only costs reuse.
             self._fork_windows.clear()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
