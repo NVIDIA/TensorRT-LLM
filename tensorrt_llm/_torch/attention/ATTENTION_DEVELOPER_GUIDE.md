@@ -394,6 +394,10 @@ the fixed graph arena. The attention-DP minimum-KV-split workspace in
 `fmha/gqa_decode.py` needs no declaration. Graph warmup sizes it for the
 largest generation CUDA graph batch before KV cache sizing.
 For larger eager batches, the selected kernel determines the KV split.
+The KV splits by length in `fmha/kv_splits.py` declare a fixed reserve
+(`split_scratch_reserve`). An eager step can be the first one that needs the
+scratch of the added splits. `_MAX_CTAS_PER_SM` limits this scratch (140 MB for
+head size 128 on 148 SMs). The largest head size of the model sets the reserve.
 Projection and native kernel workspaces still need representative peak-memory profiling.
 
 ### 2.4 Capability reference
@@ -417,9 +421,11 @@ A backend may declare graph variants (`GraphVariant`), further dimensions its
 decode CUDA graphs are keyed by, by overriding
 `AttentionBackend.decode_graph_variants`; the graph runner hands the value a
 graph serves to the graph's metadata through `set_decode_graph_variant`, which
-raises for a variant the metadata does not serve. Only the FP4 MLA decode
-declares any (the KV regime its 2x | 4x | two-stream dispatcher decides on,
-and the packed split decision), through `TrtllmAttention`.
+raises for a variant the metadata does not serve. `TrtllmAttention` declares
+the variants of two decodes. The FP4 MLA decode has the KV regime its
+2x | 4x | two-stream dispatcher decides on, and the packed split decision. The
+GQA decode that splits KV by length has its number of KV splits
+(`fmha/kv_splits.py`).
 Sparse metadata subtypes consume only `SparseMetadataParams`, not
 backend-owned `SparseParams`.
 
@@ -839,9 +845,10 @@ class hooks of `Fmha` instead of adding calls to the backend or the executor:
   ahead of every forward of the step, so under CUDA graphs it precedes both
   capture and replay. Device tables it refreshes keep fixed addresses. Plan state
   that lives across steps belongs in `metadata.fmha_plan_caches`; per-step device
-  tensors that several layers of one forward share (page tables) belong in
-  `metadata.fmha_step_caches`, which `prepare()` empties. An enabled planning
-  library disables `prepare_steady_decode_step` and `prepare_steady_gen_step`.
+  tensors and choices that several layers of one forward share (page tables, KV
+  splits) belong in `metadata.fmha_step_caches`, which `prepare()` empties. An
+  enabled planning library disables `prepare_steady_decode_step` and
+  `prepare_steady_gen_step`.
 - `selection_cache_key(metadata)` returns the plan state `is_supported` reads;
   the manager adds it to the selection cache key of the layers that have the
   library.
@@ -960,6 +967,23 @@ The FMHA package is split by role:
   `_is_supported` declares with dedicated kernels (`fmha/gqa_*.py`). Their
   size conditions are evaluated at the upper bound of the selection-cache
   cell (`generation_selection_cell`).
+- `fmha/kv_splits.py` chooses the KV splits of native trtllm-gen GQA generation
+  from the KV lengths of the step, when `TRTLLM_GQA_KV_SPLITS_BY_LENGTH=1`. It
+  supports SM100 and SM103 only, because its constants fit these GPUs. The
+  kernel selection alone divides the SMs evenly among the (request, KV head)
+  pairs. Thus, the longest request of a batch with mixed lengths finishes last
+  and alone. `KvSplitRule` compares the KV that this request reads alone with
+  the cost of the added CTAs. An eager call applies the rule to its own lengths,
+  and the layers of a step share the choice. A CUDA graph keeps the split of its
+  capture, so the `gqa_kv_splits` graph variant selects the graph from the
+  lengths of the step. A graph shape has a second graph only when requests of up
+  to `max_seq_len` tokens can be uneven enough for more splits. The graph runner
+  does not read the lengths for all other shapes. The rule that most target
+  layers have makes this choice, and each layer uses the split budget of its own
+  rule. Drafter layers and layers with a sliding window do not count. The split
+  goes to the kernel selection as `FmhaParams.min_kv_splits`. Each split is valid
+  for each batch: it changes the speed and the rounding of the output, but not
+  the KV that is read.
 - `fmha/trtllm_gen_prepared_decode.py` exposes GQA and MLA generation for
   queries with RoPE applied and K/V already cached. Set `is_prepared_query`
   and pass `query_input` as `[tokens, heads, head_dim]`. Native trtllm-gen

@@ -26,7 +26,8 @@ from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
 import numpy as np
 import torch
 
-from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+from tensorrt_llm._torch.attention.metadata.core import (GQA_KV_SPLITS_VARIANT,
+                                                         TrtllmCoreMetadata)
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
@@ -459,6 +460,13 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                                  default=None,
                                                  repr=False,
                                                  compare=False)
+
+    # KV splits of the GQA generation in the CUDA graph this metadata serves
+    # (set_decode_graph_variant); None on eager metadata.
+    gqa_kv_splits: Optional[int] = field(init=False,
+                                         default=None,
+                                         repr=False,
+                                         compare=False)
 
     # Pre-computed FlashMLA tile-scheduler metadata and num_splits.
     # Computed once per forward pass in TrtllmAttention.forward() and reused across layers.
@@ -1124,13 +1132,18 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             state.update_for_spec_dec(self)
 
     def set_decode_graph_variant(self, name: str, value: Optional[int]) -> None:
-        # Only the FP4 MLA decode serves graph variants.
+        if name == GQA_KV_SPLITS_VARIANT:
+            self.gqa_kv_splits = value
+            return
+        # All other variants belong to the FP4 MLA decode.
         state = self.fp4_mla_state
         if state is None:
             return super().set_decode_graph_variant(name, value)
         state.set_decode_graph_variant(name, value)
 
     def decode_graph_variant(self, name: str) -> Optional[int]:
+        if name == GQA_KV_SPLITS_VARIANT:
+            return self.gqa_kv_splits
         state = self.fp4_mla_state
         return None if state is None else state.decode_graph_variant(name)
 
@@ -4460,6 +4473,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                       max_batch_size: int, max_num_tokens: int,
                                       max_seq_len: int,
                                       enable_cuda_graph: bool) -> int:
+        if model_config.sparse_attention_config is None:
+            from .fmha.kv_splits import split_scratch_reserve
+            return split_scratch_reserve(model_config)
         if getattr(model_config.sparse_attention_config, "algorithm",
                    None) != "csa2":
             return 0
@@ -5439,15 +5455,18 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             cls, *, kv_cache_manager: Any, model: torch.nn.Module,
             mapping: "Mapping",
             sm_count_fn: Callable[[], int]) -> List[GraphVariant]:
-        # Only the FP4 MLA decode declares graph variants. Any other KV cache
-        # gets none, before a switch is read or the device probed.
+        # The FP4 MLA decode and the GQA decode that splits KV by length
+        # declare graph variants. Any other decode gets none, before the
+        # device is probed.
+        from .fmha.kv_splits import resolve_kv_splits_variants
         from .fp4_mla import graph_resolvers
 
         return graph_resolvers.resolve_fp4_mla_graph_variants(
             kv_cache_manager=kv_cache_manager,
             model=model,
             mapping=mapping,
-            sm_count_fn=sm_count_fn)
+            sm_count_fn=sm_count_fn) + resolve_kv_splits_variants(
+                kv_cache_manager=kv_cache_manager, model=model, mapping=mapping)
 
     def has_cached_kv_for_mla_context(
         self,

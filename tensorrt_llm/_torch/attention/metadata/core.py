@@ -34,6 +34,11 @@ if TYPE_CHECKING:
     from .batch_inputs import BatchInputs, MetadataConfig
 
 
+# Name of the graph variant that keys the decode graphs by the KV splits of the GQA generation
+# (attention/backends/fmha/kv_splits.py).
+GQA_KV_SPLITS_VARIANT = "gqa_kv_splits"
+
+
 class TrtllmCoreMetadata(Metadata):
     """Lengths, counts, KV-cache layout, kernel views and the attention workspace.
 
@@ -75,6 +80,9 @@ class TrtllmCoreMetadata(Metadata):
     locality_domain_gen_token_splits = None
     locality_domain_spec_decoding_bl_tree_masks = None
     locality_domain_cute_dsl_mla_split_plans = None
+    # KV splits of the GQA generation in the CUDA graph this metadata serves
+    # (set_decode_graph_variant); None on eager metadata.
+    gqa_kv_splits: Optional[int] = None
 
     def __init__(self, registry: _Registry, config: "MetadataConfig") -> None:
         super().__init__(registry, config)
@@ -498,14 +506,15 @@ class TrtllmCoreMetadata(Metadata):
         """Fix a decode graph variant for the CUDA graph this metadata serves.
 
         Raises:
-            ValueError: Always; the attention backends this metadata covers
-                declare no decode graph variant.
+            ValueError: This metadata serves no variant of that name.
         """
-        raise ValueError(f"{type(self).__name__} serves no decode graph variant {name!r}.")
+        if name != GQA_KV_SPLITS_VARIANT:
+            raise ValueError(f"{type(self).__name__} serves no decode graph variant {name!r}.")
+        self.gqa_kv_splits = value
 
     def decode_graph_variant(self, name: str) -> Optional[int]:
-        """The value set by set_decode_graph_variant; None, as none is served."""
-        return None
+        """The value set by set_decode_graph_variant; None when unset or not served."""
+        return self.gqa_kv_splits if name == GQA_KV_SPLITS_VARIANT else None
 
     def init_cuda_graph_metadata(self, graph_metadata: "TrtllmCoreMetadata") -> None:
         graph_metadata.workspace = None
