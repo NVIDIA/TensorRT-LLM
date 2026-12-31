@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Experimental fixed synthetic large-batch (b=128) 8k/1k config for Qwen4-35B-A3B NVFP4 on one 4-GPU GB300 node.
+# This config extends gb300_qwen4-35b-a3b-nvfp4_8k1k_con16_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL.yaml for throughput coverage.
+# Changed parameters: concurrency_list 128, gen max_batch_size 128, gen max_num_tokens 8192, and CUDA graph batch sizes up to 128.
+# GPU validation is pending.
+metadata:
+  model_name: qwen4_35b_a3b_nvfp4
+  precision: fp4
+  model_dir_name: nvidia-Qwen4-35B-A3B-NVFP4
+  supported_gpus:
+  - GB300
+  benchmark_type: 8k1k
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  multi_round: 5
+  benchmark_ratio: 0.0
+  streaming: true
+  concurrency_list: '128'
+  input_length: 8192
+  output_length: 1024
+  dataset_file: <dataset_file>
+hardware:
+  gpus_per_node: 4
+  single_node: true
+  num_ctx_servers: 1
+  num_gen_servers: 1
+environment:
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_DISAGG_SERVER_DISABLE_GC=1
+worker_config:
+  ctx:
+    modeling_v2: require
+    disable_mm_encoder: true
+    trust_remote_code: true
+    tensor_parallel_size: 1
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    enable_attention_dp: false
+    enable_chunked_prefill: true
+    disable_overlap_scheduler: true
+    max_batch_size: 16
+    max_num_tokens: 16384
+    max_seq_len: 16384
+    cuda_graph_config: null
+    prefill_cuda_graph_backend: breakable
+    prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    moe_config:
+      backend: TRTLLM
+    sparse_attention_config:
+      algorithm: qsa
+      index_share_for_mtp_iteration: true
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: false
+      dtype: nvfp4
+      mamba_ssm_cache_dtype: bfloat16
+      free_gpu_memory_fraction: 0.85
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+      kv_transfer_timeout_ms: 600000
+    speculative_config:
+      decoding_type: MTP
+      max_draft_len: 3
+      use_rejection_sampling: false
+  gen:
+    modeling_v2: require
+    disable_mm_encoder: true
+    trust_remote_code: true
+    tensor_parallel_size: 1
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    enable_attention_dp: false
+    enable_chunked_prefill: true
+    disable_overlap_scheduler: false
+    max_batch_size: 128
+    max_num_tokens: 8192
+    max_seq_len: 16384
+    print_iter_log: true
+    stream_interval: 1
+    cuda_graph_config:
+      enable_padding: true
+      batch_sizes: [1, 2, 4, 8, 16, 32, 64, 96, 128]
+    moe_config:
+      backend: TRTLLM
+    sparse_attention_config:
+      algorithm: qsa
+      index_share_for_mtp_iteration: true
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: false
+      dtype: nvfp4
+      mamba_ssm_cache_dtype: bfloat16
+      free_gpu_memory_fraction: 0.85
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+      kv_transfer_timeout_ms: 600000
+    speculative_config:
+      decoding_type: MTP
+      max_draft_len: 3
+      use_rejection_sampling: false
+      draft_moe_dtype: nvfp4
+      draft_lm_head_dtype: mxfp8
