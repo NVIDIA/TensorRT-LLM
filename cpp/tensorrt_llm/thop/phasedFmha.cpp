@@ -707,11 +707,49 @@ std::size_t TrtllmGenFmha<AttentionVariant>::getMultiCtasKvScratchSize(
     return partialStatsSize + partialOSize;
 }
 
+// The caller has already applied RoPE and populated the paged cache. Use its packed
+// sequence boundaries directly and share the regular context kernel selection.
+template <typename AttentionVariant>
+TllmGenFmhaRunnerParams TrtllmGenFmha<AttentionVariant>::preparedContextParams(
+    FmhaParams const& p, cudaStream_t stream) const requires std::is_same_v<AttentionVariant, MHA>
+{
+    MHARunnerParams params{};
+    dispatchOnDtype(p.getActivationType(),
+        [&]<typename T>(std::type_identity<T>)
+        { params.pagedKvCache = this->mAttention.template getKvCacheBuffers<T>(p, /*isGen=*/false).kvCacheBuffer; });
+    params.b = p.batch_size;
+    params.qSeqLen = p.input_seq_length;
+    params.kvSeqLen = p.max_past_kv_length;
+    params.slidingWindowSize = p.cyclic_attention_window_size;
+    params.totalQSeqLen = p.num_tokens;
+    params.totalKvSeqLen = p.total_kv_len;
+    params.qPtr = p.getQueryInput().data_ptr();
+    params.outputPtr = p.getOutput();
+    params.cuQSeqLenPtr = p.getCuQSeqlens();
+    params.kvSeqLenPtr = p.getSequenceLengths();
+    params.cuKvSeqLenPtr = p.getCuKvSeqlens();
+    params.scaleBmm1Ptr = p.getBmm1Scale();
+    params.scaleBmm2Ptr = p.getBmm2Scale();
+    params.stream = stream;
+    auto result = makeContextParams(params);
+    result.mHeadDimPerStageKv = p.attn.context_fmha_head_dim_per_stage_kv;
+    result.mNumPagesInMemPool = static_cast<int>(p.total_num_blocks);
+    return result;
+}
+
 template <typename AttentionVariant>
 bool TrtllmGenFmha<AttentionVariant>::isSupported(FmhaParams const& p, bool isGen) const
 {
     if (!isGen)
     {
+        if constexpr (std::is_same_v<AttentionVariant, MHA>)
+        {
+            // A fixed-stage prepared call can probe for a cubin before it commits to launching.
+            if (p.is_prepared_query && p.attn.context_fmha_head_dim_per_stage_kv > 0)
+            {
+                return mContextRunner && !mContextRunner->usesNvrtc(preparedContextParams(p, nullptr));
+            }
+        }
         return mContextRunner != nullptr;
     }
     if (mGenerationRunner == nullptr)
@@ -870,7 +908,7 @@ std::size_t TrtllmGenFmha<AttentionVariant>::getWorkspaceSize(
 {
     if (!isGen)
     {
-        return mContextRunner == nullptr ? 0 : op.getWorkspaceSizeForContext(p);
+        return mContextRunner == nullptr || p.is_prepared_query ? 0 : op.getWorkspaceSizeForContext(p);
     }
     if (mGenerationRunner == nullptr || p.num_gen_tokens == 0)
     {
@@ -898,6 +936,11 @@ void TrtllmGenFmha<AttentionVariant>::runContext(AttentionVariant const& op, Fmh
     int headDimPerStageKv = 0;
     if constexpr (std::is_same_v<AttentionVariant, MHA>)
     {
+        if (p.is_prepared_query)
+        {
+            mContextRunner->run(preparedContextParams(p, stream));
+            return;
+        }
         // Staged kernels support FP8 paged causal context attention with BF16 output.
         if (p.attn.context_fmha_head_dim_per_stage_kv > 0 && op.mFP8ContextFMHA && op.mPagedKVCache
             && op.paged_context_fmha && op.quant_mode.hasFp8KvCache() && !op.cross_attention
@@ -913,12 +956,24 @@ void TrtllmGenFmha<AttentionVariant>::runContext(AttentionVariant const& op, Fmh
         {
             op.template enqueueFusedContext<T>(p, stream,
                 [this, headDimPerStageKv](MHARunnerParams const& runnerParams)
-                { launchContext(runnerParams, headDimPerStageKv); });
+                {
+                    auto params = makeContextParams(runnerParams);
+                    if (headDimPerStageKv > 0)
+                    {
+                        // Regular context falls back to automatic staging if no cubin matches.
+                        params.mHeadDimPerStageKv = headDimPerStageKv;
+                        if (mContextRunner->usesNvrtc(params))
+                        {
+                            params.mHeadDimPerStageKv = 0;
+                        }
+                    }
+                    mContextRunner->run(params);
+                });
         });
 }
 
 template <typename AttentionVariant>
-void TrtllmGenFmha<AttentionVariant>::launchContext(MHARunnerParams const& runnerParams, int headDimPerStageKv)
+TllmGenFmhaRunnerParams TrtllmGenFmha<AttentionVariant>::makeContextParams(MHARunnerParams const& runnerParams) const
 {
     TLLM_LOG_DEBUG("Running TRTLLM-GEN context FMHA kernel.");
     // Convert from MHAFixedParams + MHARunnerParams to TllmGenFmhaRunnerParams
@@ -1057,17 +1112,7 @@ void TrtllmGenFmha<AttentionVariant>::launchContext(MHARunnerParams const& runne
         tllmRunnerParams.multiCtasKvCounterPtr = runnerParams.multiCtasKvCounterPtr;
     }
     tllmRunnerParams.mUsesSpcompress = mContextParams.useSpcompress;
-    if (headDimPerStageKv > 0)
-    {
-        // Only a precompiled staged kernel: compiling one would stall this step.
-        tllmRunnerParams.mHeadDimPerStageKv = headDimPerStageKv;
-        if (mContextRunner->usesNvrtc(tllmRunnerParams))
-        {
-            tllmRunnerParams.mHeadDimPerStageKv = 0;
-        }
-    }
-
-    mContextRunner->run(tllmRunnerParams);
+    return tllmRunnerParams;
 }
 
 template <typename AttentionVariant>

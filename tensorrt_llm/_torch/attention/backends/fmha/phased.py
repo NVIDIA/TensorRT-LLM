@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 class FmhaParams:
     """Phase inputs with exactly one of packed QKV or a separate query tensor.
 
-    MLA and prepared decode use ``query_input`` with ``is_fused_qkv=False``.
+    MLA and prepared queries use ``query_input`` with ``is_fused_qkv=False``.
 
     This class also defines the native schema. Device token/sequence tensors are
     phase-local views; host tensors, block offsets and FP4 scaling factors remain

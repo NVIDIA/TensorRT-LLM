@@ -519,11 +519,6 @@ class Gemma4Attention(QKNormRoPEAttention):
             # the rotate split, matching HF's rotate_half(head_dim//2) pairing.
             self.rotary_emb.head_dim = layer_head_dim
 
-        # Shared-KV MTP needs FlashInfer metadata. Its trtllm-gen plans launch
-        # native paged attention on SM10x. Other devices use FlashInfer FA2.
-        if hasattr(self.attn, "flashinfer_backend"):
-            setattr(self.attn, "flashinfer_backend", "trtllm-gen" if is_sm_100f() else "fa2")
-
         # KV shared layers: use target layer's index for KV cache access
         # so the attention backend reads from the target layer's cache slot.
         if cache_layer_idx is not None and cache_layer_idx != layer_idx:
@@ -568,7 +563,6 @@ class Gemma4Attention(QKNormRoPEAttention):
         # backend's quantization state is finalized after __init__. The
         # unfused path below stays as the reference / fallback.
         self._fused_qkv_prep: Optional[bool] = None
-        self._fused_qkv_prep_out_fp8 = False
         self._fused_qkv_prep_kv_fp8 = False
         self._fused_prep_blocked = False
 
@@ -576,16 +570,11 @@ class Gemma4Attention(QKNormRoPEAttention):
         if self._fused_qkv_prep is None:
             rot = self.rotary_emb
             has_fp8_kv = getattr(self.attn, "has_fp8_kv_cache", False)
-            use_flashinfer_fp8 = (
-                getattr(self.attn, "flashinfer_backend", None) == "trtllm-gen" and has_fp8_kv
-            )
             self._fused_qkv_prep = (
                 not self.fuse_qk_norm_rope
                 and not self.skip_rope
-                # KV-shared layers rope only Q, which every backend takes as
-                # BF16. Otherwise: FlashInfer consumes separate Q/K/V (FP8 on
-                # trtllm-gen with an FP8 cache, BF16 elsewhere), and native
-                # TRTLLM consumes the kernel's packed BF16 output.
+                # Shared layers use BF16 Q. FlashInfer takes separate Q/K/V.
+                # TRTLLM takes packed BF16 QKV.
                 and (
                     self.is_kv_shared
                     or self.attn_backend == "FLASHINFER"
@@ -608,8 +597,7 @@ class Gemma4Attention(QKNormRoPEAttention):
                 and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
                 and self.q_norm.variance_epsilon == self.v_norm.variance_epsilon
             )
-            self._fused_qkv_prep_out_fp8 = use_flashinfer_fp8 and not self.is_kv_shared
-            # Other FlashInfer kernels (FA2, XQA) take BF16 Q over an FP8 cache: emit FP8 K/V only.
+            # FA2 and XQA take BF16 Q with FP8 K/V for an FP8 cache.
             self._fused_qkv_prep_kv_fp8 = (
                 has_fp8_kv and self.attn_backend == "FLASHINFER" and not self.is_kv_shared
             )
@@ -648,7 +636,6 @@ class Gemma4Attention(QKNormRoPEAttention):
                         self.num_heads,
                         0,
                         self.head_dim,
-                        out_fp8=False,
                     )
                     return q, None, None
                 q_raw = self.q_norm(q.reshape(-1, self.head_dim)).reshape(-1, self.q_size)
@@ -659,15 +646,13 @@ class Gemma4Attention(QKNormRoPEAttention):
                     # falls through to the reference rotate_half
                     # implementation — correct regardless of head_dim.
                     [q_raw] = self.rotary_emb(position_ids, [q_raw])
-                # Return None for k/v so FlashInfer skips cache append.
+                # Shared layers read the cache of the source layer.
                 return q_raw, None, None
 
             # Fused path: one Triton kernel reads the packed QKV GEMM output
             # (strided per-head views), applies q/k/v RMSNorm + RoPE, and
             # emits Q/K/V directly — replacing the reshape copies, three
-            # norms, and the rope launch. With an FP8 cache on FlashInfer it
-            # also emits FP8 K/V (and FP8 Q on trtllm-gen) instead of
-            # launching backend casts.
+            # norms, and the rope launch. With an FP8 cache, FlashInfer takes FP8 K/V.
             if k is None and v is None and self._fused_qkv_prep_applicable(q, position_ids):
                 return gemma4_fused_qkv_norm_rope_quant(
                     q,
@@ -679,7 +664,6 @@ class Gemma4Attention(QKNormRoPEAttention):
                     self.num_heads,
                     self.num_key_value_heads,
                     self.head_dim,
-                    out_fp8=self._fused_qkv_prep_out_fp8,
                     packed_output=self._use_trtllm_fused_qkv_prep,
                     kv_out_fp8=self._fused_qkv_prep_kv_fp8,
                 )
@@ -1668,15 +1652,14 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         FA2 because the TRTLLM backend's non-trtllm-gen fallback (MMHA) supports
         head sizes only up to 256, while Gemma4 full-attention layers use 512;
         their bidirectional multimodal masks use the existing Triton custom-mask
-        context path. External shared-KV MTP also requires FlashInfer attention
-        metadata.
+        context path.
         """
         speculative_config = getattr(llm_args, "speculative_config", None)
         spec_dec_mode = getattr(speculative_config, "spec_dec_mode", None)
         uses_external_shared_kv = (
             spec_dec_mode is not None and spec_dec_mode.is_mtp_eagle_one_model()
         )
-        default_backend = "FLASHINFER" if uses_external_shared_kv or not is_sm_100f() else "TRTLLM"
+        default_backend = "TRTLLM" if is_sm_100f() else "FLASHINFER"
         effective_backend = default_backend
         if "attn_backend" in getattr(llm_args, "model_fields_set", set()):
             effective_backend = llm_args.attn_backend

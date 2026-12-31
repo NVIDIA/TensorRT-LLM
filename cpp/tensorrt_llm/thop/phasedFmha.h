@@ -29,6 +29,7 @@
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -155,7 +156,10 @@ public:
 private:
     template <typename T>
     void runGenerationImpl(AttentionVariant const& op, FmhaParams const& p, cudaStream_t stream);
-    void launchContext(kernels::MHARunnerParams const& runnerParams, int headDimPerStageKv);
+    [[nodiscard]] kernels::TllmGenFmhaRunnerParams makeContextParams(
+        kernels::MHARunnerParams const& runnerParams) const;
+    [[nodiscard]] kernels::TllmGenFmhaRunnerParams preparedContextParams(
+        FmhaParams const& p, cudaStream_t stream) const requires std::is_same_v<AttentionVariant, MHA>;
     void launchGeneration(
         FmhaParams const& p, kernels::TllmGenFmhaRunnerParams& runnerParams, kernels::TllmGenFmhaRunner& runner);
 

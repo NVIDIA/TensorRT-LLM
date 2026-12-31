@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import contextlib
+import copy
 import functools
 import math
 import os
@@ -1436,6 +1437,33 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                         non_blocking=True)
             packed_block_offsets.append(block_offsets)
         return packed_block_offsets
+
+    def shared_kv_draft_view(self) -> "TrtllmAttentionMetadata":
+        """Give a read-only assistant one generation row per target request."""
+        draft = copy.copy(self)
+        draft._seq_lens = torch.ones_like(self.seq_lens)
+        draft._seq_lens_cuda = torch.ones_like(
+            self.seq_lens_cuda[:self.num_seqs])
+        draft._seq_lens_kv = draft._seq_lens_kv_cuda = None
+        draft.num_contexts = 0
+        draft.ragged_verify_lens = None
+        draft.is_spec_decoding_enabled = False
+        draft.locality_domain_enabled = False
+        draft.fmha_step_caches = {}
+        # Share the page tables. Only the assistant's device lengths change
+        # after verification. The target's host lengths remain upper bounds.
+        draft.kv_lens_cuda = torch.empty_like(self.kv_lens_cuda_runtime)
+        draft.host_request_types = torch.ones_like(
+            self.host_request_types_runtime)
+        draft.host_total_kv_lens = torch.empty_like(self.host_total_kv_lens)
+        draft._bind_runtime_views(
+            kv_lens_cuda=draft.kv_lens_cuda,
+            kv_lens=self.kv_lens_runtime,
+            prompt_lens_cuda=self.prompt_lens_cuda_runtime,
+            prompt_lens_cpu=self.prompt_lens_cpu_runtime,
+            host_request_types=draft.host_request_types,
+        )
+        return draft
 
     def _bind_runtime_views(
         self,

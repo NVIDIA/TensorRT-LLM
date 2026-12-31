@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Direct prepared-query GQA and MLA decode entry points backed by native TrtllmGenFmha."""
+"""Native TRTLLM-Gen context and decode for queries with K/V already in the cache."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
     MLAParams,
+    PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -72,7 +73,7 @@ def _sync_resized_workspace(workspace_buffer: torch.Tensor, workspace: torch.Ten
 
 def _device_index(device: torch.device) -> int:
     if device.type != "cuda":
-        raise ValueError("Prepared decode requires a CUDA query.")
+        raise ValueError("Prepared attention requires a CUDA query.")
     return torch.cuda.current_device() if device.index is None else int(device.index)
 
 
@@ -117,7 +118,7 @@ def _fp8_bmm2_scale_tensor(scale: Union[float, torch.Tensor], device_index: int)
 
 @dataclass
 class _PreparedMeta:
-    """Minimal AttentionMetadata stand-in consumed by native prepared-query generation."""
+    """Metadata for native attention with prepared queries."""
 
     max_num_requests: int
     max_seq_len: int
@@ -159,6 +160,7 @@ def _gqa_attention(
     head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
+    head_dim_per_stage_kv: int = 0,
 ) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
@@ -172,6 +174,7 @@ def _gqa_attention(
         quant_config=quant_config,
         q_scaling=q_scaling,
         predicted_tokens_per_seq=1,
+        context_fmha_head_dim_per_stage_kv=head_dim_per_stage_kv,
     )
     return attn, TrtllmGenFmha(attn)
 
@@ -272,7 +275,7 @@ def _gqa_pool_layout(
         or not v_pool[0].is_contiguous()
     ):
         raise ValueError(
-            "trtllm_gen_gqa_decode needs K and V page views of one pool with whole-page strides."
+            "Prepared GQA needs K and V page views of one pool with whole-page strides."
         )
     return (
         k_pool.data_ptr(),
@@ -320,47 +323,116 @@ def trtllm_gen_paged_context(
     out: torch.Tensor,
     *,
     causal: bool,
-    window_left: int = -1,
-    q_scaling: float = 1.0,
-    lse: torch.Tensor | None = None,
     shared_page_ids: bool = False,
-) -> None:
-    """Run native context FMHA over existing HND pages, without RoPE or cache writes.
+    head_dim_per_stage_kv: int | None = None,
+    allow_nvrtc: bool = True,
+    bmm1_scale: torch.Tensor | None = None,
+    bmm2_scale: torch.Tensor | None = None,
+) -> bool:
+    """Run native paged context on prepared queries, without RoPE or cache writes.
 
-    The page table holds separate K/V plane IDs [B, 2, P], or shared page IDs [B, P].
-    Query and output are packed [T, H, D]. Optional FP32 LSE [T, H] is in base two.
+    Shared IDs address K/V pairs in a 5-D HND cache. Separate plane IDs can
+    also address a flat 4-D pool. A fixed FP8 stage can require a precompiled
+    kernel. Return False without writing output when that probe fails.
     """
-    _, _, _, dtype, page_mult, v_offset = _gqa_pool_layout(query, kv_cache)
-    if shared_page_ids:
-        block_tables = _expand_shared_gqa_block_table(block_tables, page_mult, v_offset)
-    bmm1_scale = bmm2_scale = None
-    if dtype == torch.float8_e4m3fn:
-        device_index = _device_index(query.device)
-        scale = 1.0 / (q_scaling * math.sqrt(query.shape[-1]))
-        bmm1_scale = _fp8_bmm1_scale_tensor(scale, device_index)
-        bmm2_scale = _fp8_bmm2_scale_tensor(1.0, device_index)
-    # A layer can occupy just two planes in each multi-layer page. Include the gaps
-    # between pages in the TMA extent without copying the cache or its last trailing gap.
-    k = kv_cache[:, 0]
-    planes = (k.size(0) - 1) * page_mult + v_offset + 1
-    pool = k.as_strided((planes, *k.shape[1:]), (k[0].numel(), *k.stride()[1:]))
-    torch.ops.trtllm.fmha_paged_context(
-        query.contiguous(),
-        pool,
-        block_tables.contiguous(),
-        seq_lens,
-        cu_q,
-        cu_kv,
-        out,
-        max_q_len,
-        max_kv_len,
-        causal,
-        window_left,
-        q_scaling,
-        bmm1_scale,
-        bmm2_scale,
-        lse,
+    if head_dim_per_stage_kv is not None and head_dim_per_stage_kv <= 0:
+        raise ValueError("head_dim_per_stage_kv must be > 0")
+    if not allow_nvrtc:
+        if head_dim_per_stage_kv is None:
+            raise ValueError("A precompiled-only query needs a fixed K/V stage.")
+        if torch._subclasses.fake_tensor.is_fake(query):
+            return False
+    if query.ndim != 3 or query.numel() == 0 or not 0 < max_q_len <= max_kv_len <= 2**31 - 1:
+        raise ValueError("Expected nonempty packed queries and valid maximum lengths.")
+    tokens, heads, dim = query.shape
+    if kv_cache.ndim == 4:
+        if shared_page_ids or not kv_cache.is_contiguous():
+            raise ValueError("A flat HND pool needs contiguous pages and separate K/V indices.")
+        _validate_kv_cache(query, kv_cache)
+        planes, kv_heads, page_size, _ = kv_cache.shape
+        pool_ptr = kv_cache.data_ptr()
+    else:
+        pool_ptr, kv_heads, page_size, _, stride, v_offset = _gqa_pool_layout(query, kv_cache)
+        planes = (kv_cache.size(0) - 1) * stride + v_offset + 1
+        if shared_page_ids:
+            block_tables = _expand_shared_gqa_block_table(block_tables, stride, v_offset)
+    if kv_heads == 0 or heads % kv_heads or not page_size or not planes:
+        raise ValueError(
+            "Expected nonempty KV pages and a positive KV head count dividing the query heads."
+        )
+    batch = seq_lens.numel()
+    if (
+        not batch
+        or seq_lens.ndim != 1
+        or block_tables.ndim != 3
+        or block_tables.shape[:2] != (batch, 2)
+    ):
+        raise ValueError("Expected one K/V table and one length per request.")
+    fp8 = query.dtype == torch.float8_e4m3fn
+    if fp8:
+        for scale, count in ((bmm1_scale, 2), (bmm2_scale, 1)):
+            if (
+                scale is None
+                or scale.device != query.device
+                or scale.dtype != torch.float32
+                or not scale.is_contiguous()
+                or scale.numel() < count
+            ):
+                raise ValueError("FP8 context requires device FP32 BMM1 and BMM2 scales.")
+    elif head_dim_per_stage_kv is not None or bmm1_scale is not None or bmm2_scale is not None:
+        raise ValueError("Explicit K/V stages and BMM scales require FP8 context.")
+    if out.dtype != (torch.bfloat16 if fp8 else query.dtype):
+        raise ValueError("Expected BF16 output for FP8 context or the query dtype otherwise.")
+    attn, fmha = _gqa_attention(
+        _device_index(query.device), heads, kv_heads, dim, fp8, 1.0, head_dim_per_stage_kv or 0
     )
+    meta = _PreparedMeta(
+        max_num_requests=batch,
+        max_seq_len=max_kv_len,
+        max_context_length=max_q_len,
+        kv_cache_block_offsets=block_tables.contiguous(),
+        host_kv_cache_pool_pointers=torch.tensor([[pool_ptr, 0]], dtype=torch.int64, device="cpu"),
+        use_paged_context_fmha=True,
+    )
+    params = FmhaParams(
+        attn=attn,
+        meta=meta,
+        fwd=AttentionForwardArgs(
+            output=out,
+            attention_input_type=AttentionInputType.context_only,
+            attention_mask=PredefinedAttentionMask.CAUSAL
+            if causal
+            else PredefinedAttentionMask.FULL,
+            is_fused_qkv=False,
+            update_kv_cache=False,
+            cu_q_seqlens=cu_q,
+            cu_kv_seqlens=cu_kv,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
+        ),
+        workspace=query.new_empty((0,), dtype=torch.uint8),
+        query_input=query.contiguous(),
+        is_prepared_query=True,
+        output=out,
+        sequence_lengths=seq_lens,
+        context_lengths=seq_lens,
+        input_seq_length=max_q_len,
+        max_past_kv_length=max_kv_len,
+        max_attention_window_size=max_kv_len,
+        cyclic_attention_window_size=max_kv_len,
+        num_tokens=tokens,
+        tokens_per_block=page_size,
+        total_num_blocks=planes,
+        kv_factor=2,
+        batch_size=batch,
+        num_requests=batch,
+    )
+    if not allow_nvrtc and not fmha.is_phase_supported(params, is_gen=False):
+        return False
+    if shared_page_ids or not block_tables.is_contiguous():
+        pdl_wait_barrier(meta.kv_cache_block_offsets)
+    fmha.run_context(params)
+    return True
 
 
 def trtllm_gen_gqa_decode(

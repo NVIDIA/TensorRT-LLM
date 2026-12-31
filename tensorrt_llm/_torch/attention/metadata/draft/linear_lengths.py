@@ -56,6 +56,15 @@ class LinearDraftLengthsMetadata(DraftMetadata):
         # The target's latest layout, also after a device-only prepare.
         self._target_inputs = inputs
 
+    def shared_kv_draft_view(self) -> TrtllmCoreMetadata:
+        """Give a read-only assistant one generation row per target request."""
+        draft = self.draft_metadata
+        draft._set_rows(self._one_token_per_seq[: draft.num_seqs], num_contexts=0)
+        draft.seq_lens_cuda.fill_(1)
+        draft.host_request_types_runtime.fill_(1)
+        draft.invalidate_step_caches()
+        return draft
+
     def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:
         target = self._target_inputs
         if target.spec.num_extend_ctx_requests > 0:

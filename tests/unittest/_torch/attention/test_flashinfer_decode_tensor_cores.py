@@ -57,13 +57,10 @@ def plan(
 def use_tensor_cores(
     plan_params: PlanParams,
     *,
-    flashinfer_backend: str = "fa2",
     use_graph_tensor_cores: bool = False,
 ) -> bool:
     """``_use_tensor_cores`` reads only its arguments, never ``self``."""
-    return FlashInferAttentionMetadata._use_tensor_cores(
-        None, plan_params, flashinfer_backend, use_graph_tensor_cores
-    )
+    return FlashInferAttentionMetadata._use_tensor_cores(None, plan_params, use_graph_tensor_cores)
 
 
 @pytest.fixture(autouse=True)
@@ -160,7 +157,7 @@ def test_decision_is_read_per_call_not_cached_at_import():
     assert use_tensor_cores(plan(128, 16)) is True
 
 
-def _decision_warnings(plan_params, *, use_graph_tensor_cores, backend) -> list:
+def _decision_warnings(plan_params, *, use_graph_tensor_cores) -> list:
     """Run the tensor-core decision and return any forced-on warnings.
 
     The warning is now emitted inside ``_use_tensor_cores`` next to the choice
@@ -170,9 +167,7 @@ def _decision_warnings(plan_params, *, use_graph_tensor_cores, backend) -> list:
     with mock.patch(
         "tensorrt_llm._torch.attention.backends.flashinfer.logger.warning_once"
     ) as warn:
-        use_tensor_cores(
-            plan_params, flashinfer_backend=backend, use_graph_tensor_cores=use_graph_tensor_cores
-        )
+        use_tensor_cores(plan_params, use_graph_tensor_cores=use_graph_tensor_cores)
     return warn.call_args_list
 
 
@@ -182,14 +177,7 @@ def _decision_warnings(plan_params, *, use_graph_tensor_cores, backend) -> list:
 _OVERRIDE_HONOURED = (24, 8)
 
 
-@pytest.mark.parametrize(
-    "use_graph_tensor_cores,backend,reason",
-    [
-        (True, "fa2", "CUDA graph with head_dim > 128"),
-        (False, "trtllm-gen", "the trtllm-gen backend"),
-    ],
-)
-def test_a_forced_override_warns_with_the_forcing_reason(use_graph_tensor_cores, backend, reason):
+def test_a_forced_override_warns_with_the_forcing_reason():
     """An off override that a requirement outranks must say so, and say why.
 
     The override names an A/B leg; a leg that silently runs as the other leg
@@ -197,33 +185,29 @@ def test_a_forced_override_warns_with_the_forcing_reason(use_graph_tensor_cores,
     voided measurement into a finding.
     """
     os.environ[FI_DECODE_TENSOR_CORES_ENV] = "0"
-    calls = _decision_warnings(
-        plan(*_OVERRIDE_HONOURED), use_graph_tensor_cores=use_graph_tensor_cores, backend=backend
-    )
+    calls = _decision_warnings(plan(*_OVERRIDE_HONOURED), use_graph_tensor_cores=True)
     assert len(calls) == 1, f"expected exactly one warning; got {calls}"
     message = calls[0].args[0]
     assert f"{FI_DECODE_TENSOR_CORES_ENV}=0 ignored" in message
-    assert reason in message
+    assert "CUDA graph with head_dim > 128" in message
 
 
 @pytest.mark.parametrize(
-    "env,plan_params,use_graph_tensor_cores,backend",
+    "env,plan_params,use_graph_tensor_cores",
     [
         # No off override -> nothing was outranked, whatever the wrapper does.
-        (None, plan(*_OVERRIDE_HONOURED), True, "fa2"),
-        ("auto", plan(*_OVERRIDE_HONOURED), False, "trtllm-gen"),
+        (None, plan(*_OVERRIDE_HONOURED), True),
+        ("auto", plan(*_OVERRIDE_HONOURED), False),
         # The heuristic already forces tensor cores on (fp8 KV has no split-K
         # decode kernel), so the off override changed nothing for this plan.
-        ("0", plan(128, 16, kv_dtype=torch.float8_e4m3fn), True, "fa2"),
+        ("0", plan(128, 16, kv_dtype=torch.float8_e4m3fn), True),
         # Nothing forces tensor cores -> the off override is honoured silently.
-        ("0", plan(*_OVERRIDE_HONOURED), False, "fa2"),
+        ("0", plan(*_OVERRIDE_HONOURED), False),
     ],
 )
-def test_no_warning_when_nothing_is_forced(env, plan_params, use_graph_tensor_cores, backend):
+def test_no_warning_when_nothing_is_forced(env, plan_params, use_graph_tensor_cores):
     """The warning is for one case only: an off override a requirement beat."""
     if env is not None:
         os.environ[FI_DECODE_TENSOR_CORES_ENV] = env
-    calls = _decision_warnings(
-        plan_params, use_graph_tensor_cores=use_graph_tensor_cores, backend=backend
-    )
+    calls = _decision_warnings(plan_params, use_graph_tensor_cores=use_graph_tensor_cores)
     assert calls == [], f"expected no warning; got {calls}"

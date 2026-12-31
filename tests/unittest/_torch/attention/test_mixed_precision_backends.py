@@ -29,7 +29,7 @@ from tensorrt_llm.runtime import kv_cache_manager_v2 as kv
 
 
 @pytest.mark.parametrize(
-    "backend,high_dtype,compute_dtype,width,query_heads,heads,kv_layout,fp8_input,block",
+    "backend,high_dtype,compute_dtype,width,query_heads,heads,kv_layout,fp8_kv_input,block",
     [
         (TrtllmAttention, DataType.BF16, torch.bfloat16, 128, 4, 2, "NHD", False, 128),
         (TrtllmAttention, DataType.BF16, torch.bfloat16, 128, 4, 2, "HND", False, 32),
@@ -45,7 +45,7 @@ def test_optimized_two_pool_prefill_and_decode(
     query_heads,
     heads,
     kv_layout,
-    fp8_input,
+    fp8_kv_input,
     block,
 ):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (10, 12):
@@ -92,7 +92,7 @@ def test_optimized_two_pool_prefill_and_decode(
     ]
     if high_dtype == DataType.FP8:
         query = query.to(torch.float8_e4m3fn).to(compute_dtype)
-    if fp8_input:
+    if fp8_kv_input:
         key, value = [tensor.to(torch.float8_e4m3fn).to(compute_dtype) for tensor in (key, value)]
     quant_config = QuantConfig(kv_cache_quant_algo="FP8" if high_dtype == DataType.FP8 else None)
     original_config = quant_config.model_dump()
@@ -103,7 +103,6 @@ def test_optimized_two_pool_prefill_and_decode(
             head_dim=width,
             num_kv_heads=heads,
             quant_config=quant_config,
-            **({"flashinfer_backend": "trtllm-gen"} if fp8_input else {}),
         )
         for layer_idx in ((0, 2, 1) if native_interleave else (0, 1))
     ]
@@ -146,16 +145,16 @@ def test_optimized_two_pool_prefill_and_decode(
         q, k, v = [
             tensor[:, begin:end].reshape(-1, tensor.shape[-1]) for tensor in (query, key, value)
         ]
-        input_dtype = torch.float8_e4m3fn if fp8_input else compute_dtype
+        input_dtype = torch.float8_e4m3fn if fp8_kv_input else compute_dtype
         inputs = (
             (torch.cat((q, k, v), dim=-1), None, None)
             if backend is TrtllmAttention
-            else tuple(tensor.to(input_dtype, copy=True) for tensor in (q, k, v))
+            else (q.clone(), k.to(input_dtype, copy=True), v.to(input_dtype, copy=True))
         )
         other_inputs = (
             (torch.cat((q, k, -v), dim=-1), None, None)
             if backend is TrtllmAttention
-            else tuple(tensor.to(input_dtype, copy=True) for tensor in (q, k, -v))
+            else (q.clone(), k.to(input_dtype, copy=True), (-v).to(input_dtype, copy=True))
         )
         layer_outputs = None
 

@@ -10,6 +10,9 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+    trtllm_gen_paged_context,
+)
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.bindings import DataType
@@ -113,22 +116,17 @@ def test_trtllm_gen_reads_final_slot_from_per_layer_extent() -> None:
     output = torch.empty_like(query)
     view = pool[: _extent(manager, 2)]
     cu = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
-    torch.ops.trtllm.fmha_paged_context(
+    trtllm_gen_paged_context(
         query,
         view,
         torch.tensor([[[10], [11]]], device="cuda", dtype=torch.int32),
         cu[1:],
         cu,
         cu,
-        output,
         max_q_len=32,
         max_kv_len=32,
+        out=output,
         causal=True,
-        window_left=-1,
-        q_scaling=1.0,
-        bmm1_scale=None,
-        bmm2_scale=None,
-        lse=None,
     )
     torch.testing.assert_close(output, torch.ones_like(output), atol=0, rtol=0)
 

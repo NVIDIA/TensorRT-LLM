@@ -16,11 +16,12 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from ..attention.backends import AttentionMetadata
+from ..attention.backends import AttentionMetadata, TrtllmAttentionMetadata
 from ..attention.backends.flashinfer import FlashInferAttentionMetadata
 from ..attention.backends.sparse.params import MTPIndexShareMetadata
 from ..attention.metadata.core import TrtllmCoreMetadata
 from ..attention.metadata.draft.base import DraftMetadata
+from ..attention.metadata.draft.linear_lengths import LinearDraftLengthsMetadata
 from ..model_config import ModelConfig
 from ..modules.bf16_draft_head import is_plain_mtp_shared_head
 from ..modules.logits_processor import LogitsProcessor
@@ -455,6 +456,55 @@ class Eagle3OneModelSpecMetadata(SpecMetadata):
                 break
 
 
+@contextlib.contextmanager
+def _draft_attention_metadata(draft):
+    """Make the draft metadata visible to the attention custom ops."""
+    extra_attrs = get_model_extra_attrs()
+    if extra_attrs is None:
+        yield
+        return
+    target = extra_attrs.get("attention_metadata")
+    extra_attrs["attention_metadata"] = weakref.ref(draft)
+    try:
+        yield
+    finally:
+        extra_attrs["attention_metadata"] = target
+
+
+def _shared_kv_draft_metadata(target, num_accepted_tokens: torch.Tensor):
+    """Freeze the accepted target prefix for every Q-only assistant step."""
+    num_contexts = target.num_contexts
+    if isinstance(target, FlashInferAttentionMetadata):
+        draft = target.get_draft_metadata()
+        draft.update_shared_kv_draft_lengths(target, num_accepted_tokens,
+                                             num_contexts)
+        return draft
+
+    if isinstance(target, TrtllmCoreMetadata):
+        lengths = target.get_metadata(LinearDraftLengthsMetadata)
+        assert lengths is not None
+        draft = lengths.shared_kv_draft_view()
+    elif isinstance(target, TrtllmAttentionMetadata):
+        draft = target.shared_kv_draft_view()
+    else:
+        raise TypeError(
+            "Shared-KV MTP requires TRTLLM or FlashInfer attention metadata.")
+
+    draft.num_chunked_ctx_requests = 0
+    draft.host_total_kv_lens[0] = 0
+    draft.host_total_kv_lens[1] = target.kv_lens_runtime.sum()
+    # The target lengths already include the overlap scheduler's correction.
+    # Keep every context token and remove only rejected generation tokens.
+    gen = slice(num_contexts, target.num_seqs)
+    lengths_cuda = draft.kv_lens_cuda_runtime
+    lengths_cuda[:num_contexts].zero_()
+    torch.sub(num_accepted_tokens[gen],
+              target.seq_lens_cuda[gen],
+              out=lengths_cuda[gen])
+    lengths_cuda.add_(target.kv_lens_cuda_runtime)
+    return draft
+
+
 class Eagle3OneModelWorker(SpecWorkerBase):
     """Unified one-model worker for Eagle3 and MTP Eagle speculative decoding.
 
@@ -824,11 +874,6 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         batch_size,
     ):
         """Draft with an external Q-only assistant over accepted target KV."""
-        if not isinstance(attn_metadata, FlashInferAttentionMetadata):
-            raise TypeError(
-                "External shared-target-KV MTP requires FlashInfer attention "
-                "metadata.")
-
         (
             draft_input_ids,
             recurrent_hidden_states,
@@ -845,44 +890,43 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 spec_metadata.context_prompt_lookahead_tokens),
         )
 
-        draft_metadata = attn_metadata.get_draft_metadata()
-        draft_metadata.update_shared_kv_draft_lengths(attn_metadata,
-                                                      num_accepted_tokens,
-                                                      num_contexts)
+        draft_metadata = _shared_kv_draft_metadata(attn_metadata,
+                                                   num_accepted_tokens)
         draft_metadata.use_spec_decoding = False
         draft_metadata.padded_num_tokens = None
         draft_metadata.all_rank_num_tokens = (
             spec_metadata.subseq_all_rank_num_tokens)
 
         next_draft_tokens = []
-        for draft_step in range(spec_metadata.runtime_draft_len):
-            if self.guided_decoder is not None:
-                self.guided_decoder.add_draft_batch(
-                    draft_input_ids,
-                    num_accepted_tokens,
-                    draft_step=draft_step,
-                )
+        with _draft_attention_metadata(draft_metadata):
+            for draft_step in range(spec_metadata.runtime_draft_len):
+                if self.guided_decoder is not None:
+                    self.guided_decoder.add_draft_batch(
+                        draft_input_ids,
+                        num_accepted_tokens,
+                        draft_step=draft_step,
+                    )
 
-            draft_logits, recurrent_hidden_states = (
-                draft_model.forward_draft_step(
-                    input_ids=draft_input_ids,
-                    position_ids=draft_position_ids,
-                    recurrent_hidden_states=recurrent_hidden_states,
-                    attn_metadata=draft_metadata,
-                    spec_metadata=spec_metadata,
-                ))
-            if self.guided_decoder is not None:
-                self.guided_decoder.execute_draft_batch(
+                draft_logits, recurrent_hidden_states = (
+                    draft_model.forward_draft_step(
+                        input_ids=draft_input_ids,
+                        position_ids=draft_position_ids,
+                        recurrent_hidden_states=recurrent_hidden_states,
+                        attn_metadata=draft_metadata,
+                        spec_metadata=spec_metadata,
+                    ))
+                if self.guided_decoder is not None:
+                    self.guided_decoder.execute_draft_batch(
+                        draft_logits,
+                        draft_step=draft_step,
+                    )
+                draft_input_ids = self.sample_draft_tokens(
                     draft_logits,
+                    spec_metadata,
+                    batch_size,
                     draft_step=draft_step,
                 )
-            draft_input_ids = self.sample_draft_tokens(
-                draft_logits,
-                spec_metadata,
-                batch_size,
-                draft_step=draft_step,
-            )
-            next_draft_tokens.append(draft_input_ids)
+                next_draft_tokens.append(draft_input_ids)
 
         next_draft_tokens = torch.stack(next_draft_tokens, dim=1)
         if self.sa_enhancer is not None:
@@ -1002,16 +1046,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 draft_scope.callback(draft_hooks.end_draft_loop_all)
                 draft_hooks.begin_draft_step_all(0)
                 draft_attn_metadata = draft_hooks.draft_metadata
-                # The attention custom ops resolve the metadata from the
-                # model's extra attributes, not from their arguments.
-                extra_attrs = get_model_extra_attrs()
-                if extra_attrs is not None:
-                    target_metadata_ref = extra_attrs.get("attention_metadata")
-                    extra_attrs["attention_metadata"] = weakref.ref(
-                        draft_attn_metadata)
-                    draft_scope.callback(extra_attrs.__setitem__,
-                                         "attention_metadata",
-                                         target_metadata_ref)
+                draft_scope.enter_context(
+                    _draft_attention_metadata(draft_attn_metadata))
             else:
                 draft_attn_metadata = draft_scope.enter_context(
                     self.draft_kv_cache_context(

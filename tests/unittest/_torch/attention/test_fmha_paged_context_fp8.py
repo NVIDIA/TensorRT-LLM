@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""trtllm::fmha_paged_context_fp8: causal FP8 paged-KV context attention through the trtllm-gen runner."""
+"""Causal FP8 attention through native TRTLLM-Gen prepared context."""
 
 import math
 import os
@@ -24,7 +24,9 @@ import pytest
 import torch
 from utils.util import skip_pre_blackwell, stage_headerless_trtllm_package
 
-import tensorrt_llm  # noqa: F401  (loads the trtllm ops)
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+    trtllm_gen_paged_context,
+)
 
 pytestmark = skip_pre_blackwell
 
@@ -34,6 +36,39 @@ _HEAD_DIM = 256
 _SCALE_OUT = 0.75
 # The FP8 kernel's error against the FP32 reference relative to the output norm (P is rounded to E4M3 for P @ V).
 _MAX_REL_ERR = 6e-2
+
+
+def _run_staged(
+    q,
+    pool,
+    table,
+    lengths,
+    cu_q,
+    cu_kv,
+    out,
+    scale_bmm1,
+    scale_out,
+    max_q,
+    max_kv,
+    stage,
+    allow_nvrtc=False,
+):
+    return trtllm_gen_paged_context(
+        q,
+        pool,
+        table,
+        lengths,
+        cu_q,
+        cu_kv,
+        max_q,
+        max_kv,
+        out,
+        causal=True,
+        bmm1_scale=scale_bmm1,
+        bmm2_scale=scale_out,
+        head_dim_per_stage_kv=stage,
+        allow_nvrtc=allow_nvrtc,
+    )
 
 
 def _make_case(q_lens, kv_lens, num_heads_q, num_heads_kv, seed=0):
@@ -97,7 +132,7 @@ def test_fmha_paged_context_fp8(head_dim_per_stage_kv, q_lens, kv_lens):
         q_lens, kv_lens, num_heads_q, num_heads_kv
     )
     out = torch.empty(q.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    assert torch.ops.trtllm.fmha_paged_context_fp8(
+    assert _run_staged(
         q,
         pool,
         block_tables,
@@ -141,7 +176,7 @@ def test_fmha_paged_context_fp8_matches_flashinfer(q_lens, kv_lens):
 
     def run_op(head_dim_per_stage_kv):
         out = torch.empty(q.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-        assert torch.ops.trtllm.fmha_paged_context_fp8(
+        assert _run_staged(
             q,
             pool,
             block_tables,
@@ -201,7 +236,7 @@ def test_fmha_paged_context_fp8_last_rows_match_full_call(head_dim_per_stage_kv)
         out = torch.empty(
             query.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device="cuda"
         )
-        assert torch.ops.trtllm.fmha_paged_context_fp8(
+        assert _run_staged(
             query,
             pool,
             block_tables,
@@ -342,7 +377,7 @@ def test_fmha_paged_context_fp8_stage256_runs_precompiled_kernel():
     )
     out = torch.empty(q.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-        assert torch.ops.trtllm.fmha_paged_context_fp8(
+        assert _run_staged(
             q,
             pool,
             block_tables,
@@ -376,7 +411,7 @@ def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
         "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
         "expected_missing = sys.argv[2]\n"
         "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
-        "from _torch.attention.test_fmha_paged_context_fp8 import _HEAD_DIM, _make_case\n"
+        "from _torch.attention.test_fmha_paged_context_fp8 import _HEAD_DIM, _make_case, _run_staged\n"
         "q_lens, kv_lens = [300, 77], [428, 77]\n"
         "num_heads_q, num_heads_kv = 16, 1\n"
         "q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, _ = _make_case(\n"
@@ -386,14 +421,14 @@ def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
         "out = torch.full(\n"
         "    (q.shape[0], num_heads_q * _HEAD_DIM), 7.0, dtype=torch.bfloat16, device='cuda'\n"
         ")\n"
-        "assert torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "assert _run_staged(\n"
         "    q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1, scale_out,\n"
         "    max(q_lens), max(kv_lens), _HEAD_DIM,\n"
         ")\n"
         "torch.cuda.synchronize()\n"
         "assert torch.isfinite(out).all() and not (out == 7.0).all()\n"
         "try:\n"
-        "    torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "    _run_staged(\n"
         "        q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1, scale_out,\n"
         "        max(q_lens), max(kv_lens), 128, True,\n"
         "    )\n"
@@ -433,7 +468,7 @@ def test_fmha_paged_context_fp8_precompiled_suppresses_autotuner_stdout(tmp_path
     check_code = (
         "import torch, tensorrt_llm\n"
         "from _torch.attention.test_fmha_paged_context_fp8 import (\n"
-        "    _HEAD_DIM, _MAX_REL_ERR, _SCALE_OUT, _make_case, _reference,\n"
+        "    _HEAD_DIM, _MAX_REL_ERR, _SCALE_OUT, _make_case, _reference, _run_staged,\n"
         ")\n"
         "q_lens, kv_lens = [300, 77], [428, 77]\n"
         "num_heads_q, num_heads_kv = 16, 1\n"
@@ -443,7 +478,7 @@ def test_fmha_paged_context_fp8_precompiled_suppresses_autotuner_stdout(tmp_path
         "out = torch.empty(\n"
         "    q.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device='cuda'\n"
         ")\n"
-        "assert torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "assert _run_staged(\n"
         "    q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1,\n"
         "    torch.full((1,), _SCALE_OUT, dtype=torch.float32, device='cuda'),\n"
         "    max(q_lens), max(kv_lens), _HEAD_DIM,\n"
@@ -505,7 +540,7 @@ def test_fmha_paged_context_fp8_declines_without_a_precompiled_kernel(
         (q.shape[0], num_heads_q * _HEAD_DIM), 7.0, dtype=torch.bfloat16, device="cuda"
     )
     assert (
-        torch.ops.trtllm.fmha_paged_context_fp8(
+        _run_staged(
             q,
             pool.contiguous(),
             block_tables.contiguous(),
@@ -528,8 +563,8 @@ def test_fmha_paged_context_fp8_declines_without_a_precompiled_kernel(
 def test_fmha_paged_context_fp8_needs_a_fixed_stage():
     q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, _ = _make_case([1], [130], 16, 1)
     out = torch.empty(1, 16 * _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="head_dim_per_stage_kv must be > 0"):
-        torch.ops.trtllm.fmha_paged_context_fp8(
+    with pytest.raises(ValueError, match="head_dim_per_stage_kv must be > 0"):
+        _run_staged(
             q,
             pool,
             block_tables,
@@ -552,8 +587,8 @@ def test_fmha_paged_context_fp8_rejects_a_pool_without_kv_heads():
         (pool.shape[0], 0, pool.shape[2], pool.shape[3]), dtype=pool.dtype, device="cuda"
     )
     out = torch.empty(1, 16 * _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="kv_pool must have KV heads"):
-        torch.ops.trtllm.fmha_paged_context_fp8(
+    with pytest.raises(ValueError, match="positive KV head count"):
+        _run_staged(
             q,
             empty_pool,
             block_tables,
@@ -570,8 +605,7 @@ def test_fmha_paged_context_fp8_rejects_a_pool_without_kv_heads():
 
 
 def test_fmha_paged_context_fp8_fake_declines():
-    """Traced, the op answers False (whether a cubin exists is known only at run time): a trace keeps the FlashInfer
-    kernel the caller runs on False, which is always valid."""
+    """Only a real query can probe the native runner for a precompiled kernel."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode():
@@ -582,7 +616,5 @@ def test_fmha_paged_context_fp8_fake_declines():
         cu = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
         out = torch.empty((8, 4, 256), dtype=torch.bfloat16, device="cuda")
         scale = torch.ones(1, dtype=torch.float32, device="cuda")
-        took = torch.ops.trtllm.fmha_paged_context_fp8(
-            q, kv_pool, block_tables, seq_lens, cu, cu, out, scale, scale, 8, 8, 256
-        )
+        took = _run_staged(q, kv_pool, block_tables, seq_lens, cu, cu, out, scale, scale, 8, 8, 256)
     assert took is False

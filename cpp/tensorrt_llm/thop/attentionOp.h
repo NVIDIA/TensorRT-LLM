@@ -233,7 +233,7 @@ struct FmhaParams
         return tensorrt_llm::runtime::TorchUtils::dataType(getActivationType());
     }
 
-    /// The query-bearing input: packed QKV, or the separate query for MLA or prepared decode.
+    /// Use packed QKV or the separate query for MLA or prepared attention.
     [[nodiscard]] torch::Tensor const& getQueryInput() const
     {
         return qkv_input.has_value() ? qkv_input.value() : query_input.value();
@@ -516,6 +516,10 @@ struct FmhaParams
             return false;
         }
         auto const& q = getQueryInput();
+        if (is_prepared_query)
+        {
+            return q.dim() == 3 && q.size(1) == attn.num_heads && q.size(2) == attn.head_dim;
+        }
         return q.dim() == 2 && q.size(-1) == attn.num_heads * attn.head_dim;
     }
 

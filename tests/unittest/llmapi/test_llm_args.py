@@ -2099,7 +2099,7 @@ class TestModelDefaults:
             ("gemma4", 120, None, False, "FLASHINFER", False),
             ("gemma4", 120, "TRTLLM", False, "TRTLLM", False),
             ("gemma4", 100, "trtllm", False, "trtllm", True),
-            ("gemma4", 100, None, True, "FLASHINFER", False),
+            ("gemma4", 100, None, True, "TRTLLM", False),
             ("gemma4", 100, "TRTLLM", True, "TRTLLM", False),
             ("gemma3_vlm", 100, None, False, "FLASHINFER", False),
             ("gemma4_vlm", 100, None, False, "TRTLLM", False),

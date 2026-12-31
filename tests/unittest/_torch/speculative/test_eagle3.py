@@ -1785,6 +1785,19 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
     assert step_snapshots == expected_snapshots
     assert hook_events[-1] == ("end_draft_loop", )
 
+    if shared_kv_cache:
+        from tensorrt_llm._torch.speculative.eagle3 import \
+            _shared_kv_draft_metadata
+
+        # A Q-only assistant reads the accepted prefix without appending a draft token.
+        view = _shared_kv_draft_metadata(core, num_accepted)
+        assert view.num_contexts == 0
+        assert view.seq_lens_cuda.tolist() == [1] * batch_size
+        assert view.kv_lens_cuda_runtime.tolist() == ([128, 115] if disagg_gen
+                                                      else [5, 12, 23])
+        assert torch.equal(core.kv_lens_cuda, target_kv_lens_cuda_before)
+        assert torch.equal(core.seq_lens_cuda, target_seq_lens_cuda_before)
+
 
 if __name__ == "__main__":
     unittest.main()

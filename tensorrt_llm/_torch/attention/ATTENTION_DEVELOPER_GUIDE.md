@@ -769,8 +769,9 @@ a full BF16 `output`; callers that set them must read the result accordingly:
 for the layer's FP8 paged causal context attention with a BF16 output, and only
 when that kernel is precompiled: otherwise the native context runs the kernel it
 selects without the stage, so no step compiles with NVRTC.
-`trtllm::fmha_paged_context_fp8` runs the same staged kernels standalone and
-returns `False` without launching when the selected config has no cubin.
+`trtllm_gen_paged_context` calls `TrtllmGenFmha.run_context` with prepared queries
+and cached K/V. For a fixed FP8 stage, `allow_nvrtc=False` returns `False`
+without launching when the selected configuration has no cubin.
 
 `Fmha` owns both entry points. Libraries declare shared capabilities through
 class attributes, such as `supports_skip_correction`, `supports_block_sparse_inputs`,
