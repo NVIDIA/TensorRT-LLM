@@ -1125,24 +1125,22 @@ def test_a_failed_test_releases_the_copies_its_ranks_wait_on(host_cuda, monkeypa
     assert made and not any(runtime.worker.is_alive() for runtime in made)
 
 
-def _owned_descriptors() -> set:
-    """This process's descriptors of a decision process's statistics memory and of sockets."""
-    owned = set()
-    for fd in os.listdir("/proc/self/fd"):
-        with contextlib.suppress(OSError):
-            target = os.readlink(f"/proc/self/fd/{fd}")
-            if "adaptive-eplb-windows" in target or target.startswith("socket:"):
-                owned.add((fd, target))
-    return owned
-
-
 @pytest.mark.parametrize("fails", ["launch", "first_message"])
 def test_a_decision_process_that_fails_to_start_releases_what_it_took(monkeypatch, fails):
     """A construction that fails to launch the process, or to send it its first message, closes
     the statistics memory and the sockets, and reaps the process it started."""
     started, popen = [], subprocess.Popen
+    sockets, socketpair = [], rt.socket.socketpair
+    stats_files = []
+
+    def make_socketpair():
+        pair = socketpair()
+        sockets.extend(pair)
+        return pair
 
     def launch(argv, **kwargs):
+        stats_fd = kwargs["pass_fds"][1]
+        stats_files.append(os.fstat(stats_fd))
         if fails == "launch":
             raise OSError("injected launch failure")
         # A stand-in that holds the descriptors passed to it until it is ended.
@@ -1152,17 +1150,27 @@ def test_a_decision_process_that_fails_to_start_releases_what_it_took(monkeypatc
     def fail_send(*args):
         raise BrokenPipeError("injected send failure")
 
+    monkeypatch.setattr(
+        rt, "socket", SimpleNamespace(socketpair=make_socketpair, SHUT_RDWR=rt.socket.SHUT_RDWR)
+    )
     monkeypatch.setattr(rt.subprocess, "Popen", launch)
     monkeypatch.setattr(rt.DecisionProcess, "_send_frame", staticmethod(fail_send))
     config = rt.DecisionConfig(GEOMETRY, MODEL, np.tile(HOME, (L, 1)), 0, 1, ROWS)
-    before = _owned_descriptors()
     try:
         with pytest.raises(OSError, match="injected"):
             rt.DecisionProcess(config)
-        assert not _owned_descriptors() - before
-        assert all(process.poll() is not None for process in started), "not reaped"
+        assert len(sockets) == 2
+        assert all(sock.fileno() == -1 for sock in sockets)
+        (stats_file,) = stats_files
+        # The mapping owns a duplicate of the statistics fd. Check the file identity.
+        for fd in os.listdir("/proc/self/fd"):
+            with contextlib.suppress(OSError):
+                assert not os.path.samestat(os.fstat(int(fd)), stats_file)
+        assert all(process.returncode is not None for process in started), "not reaped"
         assert len(started) == (fails == "first_message")
     finally:
+        for sock in sockets:
+            sock.close()
         for process in started:
             if process.poll() is None:
                 process.kill()
