@@ -688,34 +688,43 @@ class FmhaManager:
         preferred_generation: _MixedCandidate | None = None
         candidates: list[_MixedCandidate] = []
 
-        def phase_preference(lib: PhasedFmha, phase: FmhaPhase) -> bool | None:
+        # Score each phase once per library. Check standalone support separately.
+        preferences: dict[FmhaPhase, bool] = {}
+
+        def preference(lib: PhasedFmha, phase: FmhaPhase) -> bool:
+            if phase not in preferences:
+                preferences[phase] = lib.is_perf_favorable(
+                    q, k, v, metadata, forward_args, phase=phase
+                )
+            return preferences[phase]
+
+        def standalone_preference(lib: PhasedFmha, phase: FmhaPhase) -> bool | None:
             if not lib.is_supported(q, k, v, metadata, forward_args, phase=phase):
                 return None
-            preferred = lib.is_perf_favorable(q, k, v, metadata, forward_args, phase=phase)
+            preferred = preference(lib, phase)
             if not preferred:
                 logger.debug(f"{type(lib).__name__} is a backup for mixed-batch {phase.value}.")
             return preferred
 
         for fmha in self.fmha_libs:
+            preferences.clear()
             # Try to pair with an earlier preferred provider before checking the whole batch.
             context = generation = None
             if isinstance(fmha, PhasedFmha):
                 if preferred_context is not None:
-                    generation = phase_preference(fmha, FmhaPhase.GENERATION)
+                    generation = standalone_preference(fmha, FmhaPhase.GENERATION)
                     if generation and preferred_context.library is not fmha:
                         return _combine(attn, preferred_context.library, fmha)
                 if preferred_generation is not None:
-                    context = phase_preference(fmha, FmhaPhase.CONTEXT)
+                    context = standalone_preference(fmha, FmhaPhase.CONTEXT)
                     if context and preferred_generation.library is not fmha:
                         return _combine(attn, fmha, preferred_generation.library)
 
             whole_score = None
             if fmha.is_supported(q, k, v, metadata, forward_args):
                 if isinstance(fmha, PhasedFmha):
-                    whole_score = fmha.is_perf_favorable(
-                        q, k, v, metadata, forward_args, phase=FmhaPhase.CONTEXT
-                    ) + fmha.is_perf_favorable(
-                        q, k, v, metadata, forward_args, phase=FmhaPhase.GENERATION
+                    whole_score = preference(fmha, FmhaPhase.CONTEXT) + preference(
+                        fmha, FmhaPhase.GENERATION
                     )
                 else:
                     whole_score = (
@@ -730,11 +739,11 @@ class FmhaManager:
                 if preferred_generation is None and (
                     preferred_context is None or preferred_context.generation is not None
                 ):
-                    context = phase_preference(fmha, FmhaPhase.CONTEXT)
+                    context = standalone_preference(fmha, FmhaPhase.CONTEXT)
                 if preferred_context is None and (
                     preferred_generation is None or preferred_generation.context is not None
                 ):
-                    generation = phase_preference(fmha, FmhaPhase.GENERATION)
+                    generation = standalone_preference(fmha, FmhaPhase.GENERATION)
 
             if context is None and generation is None and whole_score is None:
                 continue

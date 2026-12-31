@@ -246,8 +246,10 @@ class Fmha(ABC):
     ) -> bool:
         """Return whether to prefer this library for a supported request or phase.
 
-        A False result keeps this library as a backup. The manager checks both
-        phase preferences before it selects a phased library for a mixed batch.
+        A False result keeps this library as a backup. When a phased library
+        supports a whole mixed batch, the manager scores both phases of that
+        batch. The library need not support either phase alone. To pair two
+        libraries, the manager checks standalone support for each assigned phase.
         The selection cache key must cover all inputs that can change this decision.
         A size-based preference must stay constant within each cache grid cell.
         Add a grid boundary wherever the preference changes.

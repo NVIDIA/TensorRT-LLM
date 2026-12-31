@@ -339,16 +339,30 @@ def test_select_non_mla_fmha_uses_context_only_phased_implementation() -> None:
     ]
 
 
-def test_mixed_batch_keeps_first_whole_backup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Later backups for both phases cannot displace an earlier whole-batch backup."""
+@pytest.mark.parametrize("prefer_generation", [False, True])
+def test_mixed_batch_ranks_backups(
+    monkeypatch: pytest.MonkeyPatch, prefer_generation: bool
+) -> None:
+    """A preferred generation phase beats the whole backup and uses the earliest context partner."""
     attn, manager = _make_manager()
     whole = FakeFmha(attn, "whole", [])
-    context = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "context", [])
+    first = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "first", [])
+    second = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "second", [])
     generation = FakePhasedFmha(attn, {None, FmhaPhase.GENERATION}, "generation", [])
-    manager.fmha_libs = [whole, context, generation]
-    monkeypatch.setattr(fmha_manager.Fmha, "_is_perf_favorable", lambda *args, phase: False)
+    manager.fmha_libs = [whole, first, second, generation]
+    monkeypatch.setattr(
+        fmha_manager.Fmha,
+        "_is_perf_favorable",
+        lambda *args, phase: prefer_generation and phase == FmhaPhase.GENERATION,
+    )
 
-    assert _select_mixed(manager, attn) is whole
+    selected = _select_mixed(manager, attn)
+    if prefer_generation:
+        assert isinstance(selected, CombinedFmha)
+        assert selected._get_context_impl() is first
+        assert selected._get_generation_impl() is generation
+    else:
+        assert selected is whole
 
 
 def test_first_supported_library_wins_when_all_are_backups(monkeypatch: pytest.MonkeyPatch) -> None:

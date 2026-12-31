@@ -14,6 +14,7 @@
 # limitations under the License.
 """CuTe DSL MLA decode FMHA library."""
 
+import functools
 import math
 from typing import TYPE_CHECKING, Optional
 
@@ -324,6 +325,7 @@ class CuteDslMlaFmha(PhasedFmha):
         }.get(dtype)
 
     @staticmethod
+    @functools.lru_cache(maxsize=128)
     def _kernel_can_implement(
         in_dtype: torch.dtype,
         out_dtype: torch.dtype,
