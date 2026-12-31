@@ -376,13 +376,14 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
             checked += 1
             attention = transformer.blocks[0].attn1.attn
             assert type(attention) is UlyssesAttention
-            assert type(attention.inner_backend) is expected_type
+            inner = attention.inner_backend
+            assert type(inner) is expected_type
             assert (attention._ce_exchange is not None) == use_ce
-            recipe = attention.inner_backend.quant_attention_config
+            recipe = inner.quant_attention_config
             if kwargs["fp8_attention"]:
                 assert recipe is not None and recipe.qk_dtype == recipe.v_dtype == "fp8"
-                if expected_type is CuDNNAttention:
-                    assert attention.inner_backend.quant_dtype == "fp8"
+                if isinstance(inner, CuDNNAttention):
+                    assert inner.quant_dtype == "fp8"
             else:
                 assert recipe is None
         assert checked > 0
