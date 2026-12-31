@@ -490,7 +490,13 @@ def test_one_logical_completion_after_all_grouped_writes(enforce_ownership: bool
     sender._enforce_physical_ownership = enforce_ownership
     sender._sessions_lock = threading.Lock()
     session = SimpleNamespace(
-        kv_tasks=[task], lock=threading.Lock(), status=SessionStatus.READY, set_exception=Mock()
+        kv_tasks=[task],
+        lock=threading.Lock(),
+        status=SessionStatus.READY,
+        set_exception=Mock(),
+        _closed=False,
+        _routed_cancelled=False,
+        has_failed=lambda: False,
     )
     sender._sessions = {401: session}
     sender._device_id = 3

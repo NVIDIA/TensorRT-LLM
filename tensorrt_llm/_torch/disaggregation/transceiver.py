@@ -444,6 +444,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         dict[int, tuple[LlmRequest, RankInfoRegistration | str | None]] | None
     ) = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
+    _track_profile_writers: bool = False
     # Whether the context-side consensus spans TP x CP (Ulysses CP); set by _init_sync_policy.
     _ctx_sync_over_cp: bool = False
 
@@ -649,12 +650,19 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # per-iter tp_allgather when this transceiver never sends/receives.
         self._ever_had_send_session: bool = False
         self._ever_had_recv_session: bool = False
-        # Keyed multi-rank receives agree on admission before publication.
+        self._track_profile_writers = cache_transceiver_config._track_profile_writers
+        self._init_rank_info_admissions(cache_transceiver_config._rank_info_auth_key)
+
+    def _init_rank_info_admissions(self, auth_key: bytes | None) -> None:
+        # Keyed TP ranks must use the route they voted on. Independent DP ranks
+        # must be able to register a new route after a layout change.
         self._pending_rank_info_admissions = (
-            {}
-            if cache_transceiver_config._rank_info_auth_key is not None and self._gen_need_sync
-            else None
+            {} if auth_key is not None and self._gen_need_sync else None
         )
+        if self.sleep_participant is not None or self._track_profile_writers:
+            self._transfer_worker.set_require_admitted_route(
+                self._pending_rank_info_admissions is not None
+            )
 
     @staticmethod
     def _gen_idle_poll_skip_applies(mapping: Mapping, gen_need_sync: bool) -> bool:
@@ -786,11 +794,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             # The CP ranks of one DP group must therefore admit the same requests
             # in the same iteration. Equal KV capacity is not enough: a client
             # cancel or transfer timeout retires a request rank-locally, so one
-            # CP rank can have room before its peer. The pp=1 loops intersect
-            # the admitted ids over CP first
-            # (DisaggTransferCoordinator.align_gen_admission_across_cp).
-            # The PP loop does not, so _check_compatible rejects attention-DP
-            # with both helix CP and pp_size > 1.
+            # CP rank can have room before its peer. The pp=1 loops align
+            # admissions across CP. The PP loop aligns only synchronous receives
+            # on the first stage, so the general attention-DP restriction remains.
             #
             # Non-DP TP x CP gathers over the world. Its scheduling loop aligns
             # admission over both TP and CP before entering receive_gen_init.
@@ -869,9 +875,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._dp_rank = mapping.tp_rank if mapping.enable_attention_dp else 0
         self._kv_size_rank_factor = self._kv_size_rank_factor_for(mapping)
         self._init_sync_policy()
-        self._pending_rank_info_admissions = (
-            {} if worker._rank_info_auth_key is not None and self._gen_need_sync else None
-        )
+        self._init_rank_info_admissions(worker._rank_info_auth_key)
         self._ever_had_send_session = self._ever_had_recv_session = False
         return endpoint
 
@@ -1638,14 +1642,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return completed, failed
 
     @staticmethod
-    def _retry_receive_cancel(session: object) -> None:
+    def _retry_receive_cancel(session: object, *, force: bool = False) -> None:
         """Recover lost cancellation replies while the receive still owns its pages."""
         if (
             isinstance(session, RxSession)
             and not session._enforce_physical_ownership
-            and (session._cancel_notification_started or session._bounce_writers_pending())
+            and (
+                session._cancel_notification_started
+                or session.partial_publication
+                or session._bounce_writers_pending()
+            )
         ):
-            session.notify_cancel(nonblocking=True)
+            session.notify_cancel(nonblocking=True, force=force)
 
     def _build_to_process(
         self, sessions: dict, consensus: list, wait_num: int, block_all: bool
@@ -1820,7 +1828,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._drain_rank_info_replies()
                     if not self._retirement_blocked(session):
                         break
-                self._retry_receive_cancel(session)
+                self._retry_receive_cancel(session, force=True)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:
@@ -2322,6 +2330,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         retired = False
         for rid, session in list(self._recv_sessions.items()):
             if self._retirement_blocked(session):
+                # The batch has finished failure agreement. A partial fan-out can now
+                # fence its published writers without stranding another receive rank.
                 self._retry_receive_cancel(session)
                 continue
             if session.close() is False:
@@ -2435,10 +2445,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # Advance each CTX handshake once. A missing vote defers only its own requests.
         finished: dict[RankInfoRegistration, bool] = {}
         local_admissions: dict[int, str | None] = {}
-        recovery = getattr(self, "_agent_recovery", False)
+        recheck_cached = (
+            getattr(self, "_agent_recovery", False)
+            or self.sleep_participant is not None
+            or self._track_profile_writers
+        )
         for rid, (req, admission) in pending.items():
-            if recovery and admission is None:
-                # Recovery can invalidate a local success while a remote rank is still voting.
+            if recheck_cached and admission is None:
+                # Recovery and writer replacement can invalidate a route between votes.
                 admission = self._begin_rank_info_admission(req)
                 if admission is not None:
                     pending[rid] = (req, admission)
@@ -2674,6 +2688,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         failed.extend(owned_cancelled)
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
+    def gen_poll_idle(self) -> bool:
+        # Recovery-capable transports must drain rank-info replies even between sessions.
+        # Only group-wide idleness lets the other transports defer a local sweep.
+        return self._gen_idle_agreed and not self._agent_recovery
+
     @kv_hooks.generation_poll
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         self._drain_rank_info_replies()
@@ -2732,7 +2751,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if rid in start_failures:
                 session = self._recv_sessions.get(rid)
                 if session is not None and self._retirement_blocked(session):
-                    session.notify_cancel()
+                    session.notify_cancel(nonblocking=session._cancel_notification_started)
                     continue
                 failed.append(rid)
                 continue
@@ -3624,19 +3643,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}). "
                 "Python transfer supports only cp_size == 1, Helix or Ulysses CP."
             )
-        # Under attention-DP the gen-side completion consensus spans the helix CP
-        # ranks of a DP group, so they must admit the same gen-init requests in
-        # the same iteration. The pp=1 executor loops align that admission
-        # (DisaggTransferCoordinator.align_gen_admission_across_cp). The PP loop
-        # does not: under attention-DP with tp_size > 1, each rank of the first
-        # PP stage schedules and admits on its own
-        # (PyExecutor._pp_schedule_and_propagate), so a CP rank can admit a
-        # request its peers did not and hang alone in the gen transfer status
-        # collective. With tp_size == 1 only rank 0 schedules and the CP ranks
-        # follow it, but the check rejects that case too to keep one rule; it
-        # costs nothing, since attention-DP then has a single DP rank.
-        # KVCacheManagerV2 rejects the same combination at construction; lift
-        # both checks together.
+        # Helix CP ranks must enter the same generation status collectives.
+        # Synchronous first-stage admission alone does not cover asynchronous PP.
+        # Keep this guard in sync with KVCacheManagerV2.
         if m.enable_attention_dp and m.has_cp_helix() and m.pp_size > 1:
             raise ValueError(
                 "KvCacheTransceiverV2 does not support attention-DP with helix "

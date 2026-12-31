@@ -19,8 +19,8 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
-                    Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast, overload)
+                    Literal, NamedTuple, NoReturn, Optional, Sequence, Set,
+                    Tuple, Union, cast, overload)
 
 import numpy as np
 import torch
@@ -104,6 +104,7 @@ from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
 from ..memory.monitor.ranks import RankReporter
+from ..memory.oom_kv_borrow import OomKvCacheBorrower, use_kv_cache_borrower
 from ..models.modeling_multimodal_mixin import (
     MultimodalModelMixin, _active_encoder_layout, _require_encoder_dp_metadata,
     maybe_prefetch_mm_encoder_for_next_iter)
@@ -138,6 +139,7 @@ from .conversation_activity import ConversationActivityTracker
 from .cuda_graph_runner import (ADPShapeAgreement, CUDAGraphRunner,
                                 DSparkCUDAGraphRunner)
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
+from .disagg_gen_prefetch import overlap_prefetch_slots
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .engine.multimodal import (_validate_multimodal_input,
@@ -193,7 +195,8 @@ from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                ResourceManager, ResourceManagerType,
                                is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
-from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
+from .runtime_hooks import (ExecutorEvents, OverlapPrefetch, RuntimeHooks,
+                            runtime_hooks_of)
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
                       SamplerEvent, SampleState, SampleStateTensors)
 from .sampler.sampler_common import SampleType
@@ -205,7 +208,8 @@ from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
                                          install_adp_prefill_sync)
 from .scheduler.adp_router import (ADPRouter, KVCacheAwareADPRouter,
                                    RankIterStatsPayload, RankState,
-                                   count_retiring_requests, is_retiring_request)
+                                   count_retiring_requests, free_rank_slots,
+                                   is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
                                           install_ctx_decoder_batch)
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
@@ -527,6 +531,84 @@ _UNBOUNDED_PAUSE_MAX_INPUT_LEN = 0x7fffffff
 # there (2**128 - 2**103, exact in float64). The bound of an embedding bias value, which every
 # submission route narrows to float32 (read per bias entry).
 _FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
+
+
+class _AdpRouting(NamedTuple):
+    """What ``ADPRouter.route_requests`` takes for one admission pass."""
+    rank_states: List[RankState]
+    rank_cap: int
+    # Request id -> rank the router planned; empty when none are planned.
+    placement: Dict[int, int]
+
+
+def _is_lone_generation_only(item: RequestQueueItem) -> bool:
+    """Whether a queued request is generation-only and has no child requests."""
+    return (item.request is not None and not item.child_req_ids
+            and item.request.request_type
+            == RequestType.REQUEST_TYPE_GENERATION_ONLY)
+
+
+class _GenerationOnlyRun(WaitingQueue):
+    """The lone generation-only requests at the head of a waiting queue.
+
+    Offers the part of ``WaitingQueue`` that ``ADPRouter.pop_requests`` uses;
+    Bulk peeks stop at the first ineligible request.
+    """
+
+    def __init__(self, queue: WaitingQueue) -> None:
+        self._queue = queue
+        self.queued_load = queue.queued_load
+
+    def add_request(self, request: RequestQueueItem) -> None:
+        self._queue.add_request(request)
+
+    def add_requests(self, requests: Iterable[RequestQueueItem]) -> None:
+        self._queue.add_requests(requests)
+
+    def prepend_request(self, request: RequestQueueItem) -> None:
+        self._queue.prepend_request(request)
+
+    def _remove_queued(self, request_ids: set[int]) -> None:
+        # The inherited remove_by_ids updates our shared queued_load once.
+        self._queue._remove_queued(request_ids)
+
+    def __bool__(self) -> bool:
+        return bool(self._queue) and _is_lone_generation_only(
+            self._queue.peek_request())
+
+    def __len__(self) -> int:
+        return len(self.peek_requests(len(self._queue)))
+
+    def __iter__(self) -> Iterator[RequestQueueItem]:
+        return iter(self.peek_requests(len(self._queue)))
+
+    def peek_request(self) -> RequestQueueItem:
+        if not self:
+            raise IndexError("no generation-only request heads the queue")
+        return self._queue.peek_request()
+
+    def peek_requests(self, k: int) -> List[RequestQueueItem]:
+        run = []
+        for item in self._queue.peek_requests(k):
+            if not _is_lone_generation_only(item):
+                break
+            run.append(item)
+        return run
+
+    def pop_request(self) -> RequestQueueItem:
+        if not self:
+            raise IndexError("no generation-only request heads the queue")
+        return self._queue.pop_request()
+
+    def prepend_requests(self, requests: Iterable[RequestQueueItem]) -> None:
+        self._queue.prepend_requests(requests)
+
+    def admission_groups(self, requests: List[RequestQueueItem]) -> List[int]:
+        return self._queue.admission_groups(requests)
+
+    def mark_admitted(self, requests: Iterable[RequestQueueItem]) -> None:
+        self._queue.mark_admitted(requests)
+
 
 # Period of the native MPI progress thread that pipeline-parallel ranks run;
 # a value <= 0 disables the thread, and a value above the maximum is malformed.
@@ -1127,7 +1209,7 @@ def _resolve_adp_cuda_graph_batch_sizes(
     return tuple(model_engine.cuda_graph_batch_sizes) or None
 
 
-_TORCH_MEM_FRACTION_LOCK = threading.Lock()
+_TORCH_MEM_FRACTION_LOCK = threading.RLock()
 _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
                                                                  float]] = {}
 
@@ -1176,6 +1258,7 @@ class PyExecutor:
     # Generation-only requests admitted beyond max_num_active_requests; set at
     # construction.
     disagg_gen_prefetch_requests = 0
+    _prefetch_in_headroom = False
     # The executor-thread CPU pin's remask thread and its stop event; set by
     # host_stall.arm_executor_thread.
     _pin_remask_stop: Optional[threading.Event] = None
@@ -1192,6 +1275,7 @@ class PyExecutor:
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
     _benchmark_sweep = False
+    _benchmark_stage_error: Optional[str] = None
     _benchmark_stage_base_fetch = 0
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
@@ -1848,7 +1932,7 @@ class PyExecutor:
             self.max_num_active_requests = derived_cap
         # Generation-only requests admitted beyond max_num_active_requests so
         # their KV transfer overlaps the running decode (disagg_gen_prefetch).
-        # The engine widened its sequence-slot pool by the same amount.
+        # The engine counts only dedicated slots here. Overlap prefetch uses existing slots.
         self.disagg_gen_prefetch_requests = (getattr(
             model_engine, "disagg_gen_prefetch_requests",
             0) if kv_cache_transceiver is not None else 0)
@@ -2305,6 +2389,9 @@ class PyExecutor:
                 self._disagg_transfer_admission_controller)
         self.is_benchmark_disagg = (self.benchmark_req_queues_size > 0
                                     and self.kv_cache_transceiver is not None)
+        if model_hooks.disagg_gen_overlap_prefetch is not None:
+            self._configure_overlap_prefetch(
+                model_hooks.disagg_gen_overlap_prefetch)
         # True while the benchmark disagg fill phase is in progress (waiting
         # for all benchmark requests to complete KV transfer before the first
         # forward pass).  Cleared by _check_benchmark_disagg_gate when the
@@ -2381,6 +2468,11 @@ class PyExecutor:
         # the executor's creator.
         self._memory_monitor_token: Optional[
             monitor_providers.ExecutorToken] = None
+        # Runtime OOM KV-cache borrower, attached by the creator after
+        # startup/warmup when KVCacheManagerV2 is eligible for live borrowing.
+        self._oom_kv_borrower: Optional[OomKvCacheBorrower] = None
+        # Last KVCacheManagerV2.pool_generation reflected in _kv_cache_capacity.
+        self._last_kv_pool_generation: Optional[int] = None
         # Serialize the group protocol independently of the local scheduler
         # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
@@ -3657,6 +3749,7 @@ class PyExecutor:
             self._release_memory_monitor_locked()
 
     def _release_memory_monitor_locked(self) -> None:
+        self._oom_kv_borrower = None
         rank_reporter = getattr(self, "_rank_reporter", None)
         self._rank_reporter = None
         if rank_reporter is not None:
@@ -4047,8 +4140,8 @@ class PyExecutor:
 
     def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
         """Record this executor as an active memory-cap owner on its CUDA device."""
-        self._torch_mem_fraction = fraction
         with _TORCH_MEM_FRACTION_LOCK:
+            self._torch_mem_fraction = fraction
             owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
             if fraction is None:
                 if owners is not None:
@@ -4061,13 +4154,61 @@ class PyExecutor:
                 _ACTIVE_TORCH_MEM_FRACTIONS[self.device_id] = owners
             owners[self] = fraction
 
-    def _release_torch_mem_fraction(self) -> None:
-        """Release this executor's memory-cap ownership on its CUDA device."""
-        own_fraction = self._torch_mem_fraction
-        self._torch_mem_fraction = None
-        if own_fraction is None:
+    def raise_torch_mem_fraction_by_bytes(self, freed_bytes: int) -> None:
+        """Raise the PyTorch per-process CUDA memory cap by ``freed_bytes``.
+
+        Called right after KV-cache OOM borrowing unmaps non-PyTorch VMM chunks
+        so PyTorch's caching allocator can actually allocate the newly freed
+        device memory on the retry. Updates this executor's own cap entry and
+        any later-registered owner entries on the same device under
+        ``_TORCH_MEM_FRACTION_LOCK`` so shutdown cap hand-off stays consistent.
+        """
+        if freed_bytes <= 0:
             return
         with _TORCH_MEM_FRACTION_LOCK:
+            if self._torch_mem_fraction is None:
+                return
+            if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+                return
+            try:
+                _, mem_total = torch.cuda.mem_get_info(self.device_id)
+                if mem_total <= 0:
+                    return
+                delta = freed_bytes / mem_total
+                current = torch.cuda.get_per_process_memory_fraction(
+                    self.device_id)
+                new_cap = min(1.0, current + delta)
+                if not math.isclose(new_cap, current, rel_tol=0.0,
+                                    abs_tol=1e-9):
+                    torch.cuda.set_per_process_memory_fraction(
+                        new_cap, device=self.device_id)
+                owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+                if owners is not None:
+                    seen_self = False
+                    for owner in list(owners.keys()):
+                        if owner is self:
+                            seen_self = True
+                        if seen_self:
+                            updated = min(1.0, owners[owner] + delta)
+                            owners[owner] = updated
+                            owner._torch_mem_fraction = updated
+                else:
+                    self._torch_mem_fraction = min(
+                        1.0, self._torch_mem_fraction + delta)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to raise PyTorch CUDA memory fraction on device %s after KV borrow: %s",
+                    self.device_id,
+                    exc,
+                )
+
+    def _release_torch_mem_fraction(self) -> None:
+        """Release this executor's memory-cap ownership on its CUDA device."""
+        with _TORCH_MEM_FRACTION_LOCK:
+            own_fraction = self._torch_mem_fraction
+            self._torch_mem_fraction = None
+            if own_fraction is None:
+                return
             owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
             if owners is not None:
                 owners.pop(self, None)
@@ -4604,7 +4745,7 @@ class PyExecutor:
             raise NotImplementedError(
                 "Sleep of registered V2 KV cache requires remote "
                 "memory re-registration. For Python NIXL UCX, set "
-                "cache_transceiver_config.enable_kv_sleep=True and "
+                "cache_transceiver_config.enable_kv_sleep=True on the worker releasing KV and "
                 "TRTLLM_NIXL_NUM_THREADS=0 on all peers before startup. "
                 "Otherwise exclude KV_CACHE from release.")
         if region is not None:
@@ -8300,9 +8441,8 @@ class PyExecutor:
         local_no_fit = (local_has_stuck
                         and not scheduler_fitting_disagg_gen_init_requests
                         and not wait_for_disagg_gen_transfer_progress)
-        # A terminal vote exits every rank. Allow a rank's receive to settle
-        # first, even if only a peer is short of KV: error cleanup otherwise
-        # parks the request and the loop exits before its response or release.
+        # Allow every rank's receives to settle before failing the fill, so
+        # error cleanup can respond and release KV even on a fitting peer.
         # A live vote also owes a poll even if it never acquired local pages.
         transceiver = self.kv_cache_transceiver
         drain_pending = False
@@ -8349,7 +8489,8 @@ class PyExecutor:
         new_requests = self._progress_context_cancellations(new_requests)
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self.disagg.prepare_context_schedulable(new_requests)
-        self.disagg.poll_gen_transfers()
+        self.disagg.poll_gen_transfers(batch_full=self._gen_transfer_batch_full
+                                       if self._prefetch_in_headroom else None)
         if self.disagg.needs_post_poll_gen_cancellation:
             # Apply same-iteration decisions without a second empty TP vote.
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
@@ -8498,14 +8639,21 @@ class PyExecutor:
                 self._run_postlaunch_admission()
                 # Fail all active and waiting requests on every rank so every
                 # client receives an error instead of hanging.
-                self._handle_errors(error_msg, requests=self.active_requests)
+                self._handle_errors(error_msg,
+                                    requests=self.active_requests,
+                                    charge_budget=not self._benchmark_sweep)
                 if (self.is_shutdown
                         and self.disagg.supports_group_receive_cancellation
                         and self.disagg.has_retiring_gen_receives):
-                    # Return no model work while the usual receive poll drains
-                    # the failed destinations before the worker exits.
+                    # Poll retiring destinations before shutdown.
                     return ScheduledRequests(), iter_stats
-                return None, None
+                if self.is_shutdown or not self._benchmark_sweep:
+                    return None, None
+                # A stage can have more requests than its fill target. Fail
+                # later admissions up to its budget and keep polling until
+                # all ranks have drained it. None would stop the event loop.
+                self._benchmark_stage_error = error_msg
+                scheduled_batch = ScheduledRequests()
 
         if self._packed_sync_enabled:
             # Executed on every pass that reaches this point (also
@@ -9255,7 +9403,8 @@ class PyExecutor:
             keepalive = getattr(self, "_gpu_keepalive", None)
             if can_forward:
                 if self._benchmark_sweep:
-                    self._log_benchmark_stage("gate_open")
+                    event = "failed" if self._benchmark_stage_error else "gate_open"
+                    self._log_benchmark_stage(event)
                 self._benchmark_fill_phase_active = False
                 self._fill_admit_cap = 0
                 self._benchmark_fill_stall_since = None
@@ -13136,6 +13285,42 @@ class PyExecutor:
                         getattr(ifb, name)
                         for name in RankIterStatsPayload._QUEUED_FIELDS))
 
+    def _configure_overlap_prefetch(self, policy: OverlapPrefetch) -> None:
+        """Use existing overlap slots only when running decodes keep their seats."""
+        scheduler = self.scheduler
+        reason = None
+        if not isinstance(scheduler, KVCacheV2Scheduler):
+            reason = "requires KVCacheV2Scheduler"
+        elif self.max_beam_width != 1:
+            reason = "beam search"
+        elif scheduler.prioritizes_first_token_gen:
+            reason = "first-token priority"
+        elif self.is_benchmark_disagg:
+            reason = "benchmark fill"
+        elif self.dist.cp_size != 1:
+            reason = "context parallelism"
+        elif self._gen_preemption is not None:
+            reason = "GEN preemption"
+        elif not self.model_engine.enable_overlap_headroom:
+            reason = "no overlap headroom"
+        elif not transfer_window_bypass_eligible(
+                self.kv_cache_transceiver, self.dist, self._is_kv_manager_v2):
+            reason = "requires async Python KV transfers, PP1 and KV cache V2"
+
+        self.disagg_gen_prefetch_requests = overlap_prefetch_slots(
+            self.max_num_active_requests,
+            self.enable_attention_dp,
+            default_enabled=reason is None and policy.matches(
+                self.model_engine.mapping, self.max_num_active_requests,
+                self.kv_cache_manager.has_cache_tier_below_gpu),
+            disabled_reason=reason,
+            warn=self.dist.rank == 0
+            and configured_disagg_role(self.llm_args) != "context")
+        self._prefetch_in_headroom = self.disagg_gen_prefetch_requests > 0
+        if self._prefetch_in_headroom:
+            assert isinstance(scheduler, KVCacheV2Scheduler)
+            scheduler.set_prefetch_batch_size(self.max_num_active_requests)
+
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
         if self.enable_attention_dp:
@@ -13163,9 +13348,7 @@ class PyExecutor:
             used += 1 + len(item.child_req_ids or ())
             if used <= regular:
                 continue
-            request = item.request
-            if (item.child_req_ids or request is None or request.request_type
-                    != RequestType.REQUEST_TYPE_GENERATION_ONLY):
+            if not _is_lone_generation_only(item):
                 cut = idx
                 break
         if cut < len(new_requests):
@@ -13272,6 +13455,7 @@ class PyExecutor:
             return
         self._log_benchmark_stage("drained")
         self._benchmark_stage_index += 1
+        self._benchmark_stage_error = None
         self._benchmark_stage_draining = False
         self._benchmark_stage_base_fetch = self.num_fetch_requests
         if self._benchmark_stage_index == len(self._benchmark_stages):
@@ -13388,14 +13572,10 @@ class PyExecutor:
         waiting_queue: WaitingQueue,
         total_num_active_requests: int,
         all_rank_states: Optional[List[RankState]] = None
-    ) -> Tuple[List[RequestQueueItem], Dict[int, int]]:
-        """Pop requests from waiting_queue based on available capacity.
-
-        Returns the requests and, with attention DP, the ranks the router
-        planned for them (request id -> rank; empty when none are planned).
-        """
+    ) -> Tuple[List[RequestQueueItem], Optional[_AdpRouting]]:
+        """Pop requests and return the rank loads, cap and placement for ADP."""
         admission_capacity = self._get_request_admission_capacity()
-
+        prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
         max_new_requests = admission_capacity - total_num_active_requests
 
         # Benchmark disagg fill-phase admission throttle (slow-start ramp).
@@ -13422,14 +13602,38 @@ class PyExecutor:
             kv_balance = not (self.is_warmup or
                               (self.is_benchmark_disagg
                                and self._benchmark_fill_phase_active))
-            return self.adp_router.pop_requests(waiting_queue,
-                                                all_rank_states,
-                                                max_new_requests,
-                                                self.max_num_active_requests,
-                                                kv_balance=kv_balance)
+            assert all_rank_states is not None
+            queue = waiting_queue
+            rank_states = all_rank_states
+            rank_cap = self.max_num_active_requests
+            if prefetch:
+                # Fill regular seats before the router may place a prefetch on a full rank.
+                max_new_requests = free_rank_slots(rank_states, rank_cap)
+                if not max_new_requests and waiting_queue and _is_lone_generation_only(
+                        waiting_queue.peek_request()):
+                    queue = _GenerationOnlyRun(waiting_queue)
+                    rank_cap += prefetch
+                    # Retiring requests still own overlap slots on their ranks.
+                    rank_states = [
+                        dataclasses.replace(
+                            state,
+                            num_active_requests=state.num_active_requests +
+                            min(state.num_retiring_requests, prefetch))
+                        for state in all_rank_states
+                    ]
+                    max_new_requests = free_rank_slots(rank_states, rank_cap)
+            new_requests, placement = self.adp_router.pop_requests(
+                queue,
+                rank_states,
+                max_new_requests,
+                rank_cap,
+                kv_balance=kv_balance)
+            return new_requests, _AdpRouting(rank_states, rank_cap, placement)
         mm_admission = getattr(self, "_mm_encoder_item_scheduling_enabled",
                                False)
-        prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
+        if prefetch and self._prefetch_in_headroom:
+            retiring = len(self.active_requests) - total_num_active_requests
+            max_new_requests -= min(prefetch, max(0, retiring))
         # The KV prefetch limit and the multimodal encoder admission may put
         # popped requests back, so they report admissions themselves.
         new_requests = get_from_waiting_queue(
@@ -13444,12 +13648,12 @@ class PyExecutor:
         if not mm_admission:
             if prefetch > 0:
                 waiting_queue.mark_admitted(new_requests)
-            return new_requests, {}
+            return new_requests, None
         # Deferred requests go back with their arrival order, so only the rest are admitted.
         admitted = (self._apply_mm_encoder_admission(
             waiting_queue, new_requests) if new_requests else [])
         waiting_queue.mark_admitted(admitted)
-        return admitted, {}
+        return admitted, None
 
     def _publish_adp_iter_stats(self, all_rank_states: List[RankState],
                                 idle_wait_follows: bool) -> None:
@@ -13487,6 +13691,19 @@ class PyExecutor:
                 # from it (see _plan_idle_heartbeat_wait).
                 self._publish_rank_observations(all_rank_states)
                 return
+
+    def _gen_transfer_batch_full(self) -> bool:
+        """Only a full resident decode batch can defer an idle receive poll."""
+        generating = LlmRequestState.GENERATION_IN_PROGRESS.value
+        resident = self.kv_cache_manager.is_request_active
+        # Connector loads share the transfer state and may have no context parameters.
+        # A generation-first receive can finish on arrival even without a free seat.
+        if any(req.is_disagg_generation_transmission_in_progress
+               for req in self.active_requests):
+            return False
+        return sum(
+            1 for req in self.active_requests if req.state_value == generating
+            and resident(req.py_request_id)) >= self.max_num_active_requests
 
     @nvtx_range("_fetch_new_requests")
     def _fetch_new_requests(
@@ -13650,7 +13867,7 @@ class PyExecutor:
                 preemption.maybe_log()
 
         # 3. Pop requests from waiting queue
-        new_requests, placement = self._pop_from_waiting_queue(
+        new_requests, routing = self._pop_from_waiting_queue(
             waiting_queue, total_num_active_requests, all_rank_states)
 
         # 4. Update performance metrics (before DP scheduling to clear all start_times)
@@ -13668,10 +13885,11 @@ class PyExecutor:
             if new_requests:
                 self.adp_router.gather_prefix_matches(new_requests)
 
+            assert routing is not None
             all_ranks_new_requests, self.expected_num_active_requests = \
                 self.adp_router.route_requests(
-                    all_rank_states, new_requests,
-                    self.max_num_active_requests, placement=placement)
+                    routing.rank_states, new_requests,
+                    routing.rank_cap, placement=routing.placement)
             self.request_broadcaster.deliver_prompts(all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 
@@ -13959,6 +14177,11 @@ class PyExecutor:
         failed_children = set()
         new_requests_cur_rank = self._fetch_new_requests(
             self.waiting_queue, self.active_requests)
+        if self._benchmark_stage_error is not None and new_requests_cur_rank:
+            self._handle_errors(self._benchmark_stage_error,
+                                requests=new_requests_cur_rank,
+                                charge_budget=False)
+            return []
 
         validated_requests = [
             request for request in new_requests_cur_rank
@@ -15163,7 +15386,7 @@ class PyExecutor:
         the fill phase would never be cleaned up (termination only runs
         after a forward pass), permanently wasting KV cache slots.
 
-        Once the fill phase completes and the gate opens, the flag is
+        Once a fill succeeds and the gate opens, the flag is
         cleared and this method stops skipping — the normal dummy
         add-forward-terminate lifecycle handles taper-down correctly
         (e.g., when ranks empty out at different rates due to varied
@@ -15176,6 +15399,10 @@ class PyExecutor:
         Returns:
             True if dummy insertion should be skipped for this iteration.
         """
+        # Every rank rejects the rest of a failed stage. There is no peer
+        # forward to pad, even if the router just assigned it more requests.
+        if self._benchmark_stage_error is not None:
+            return True
         if not self._benchmark_fill_phase_active or self.is_warmup:
             return False
 
@@ -15238,13 +15465,17 @@ class PyExecutor:
             # test below, and a rank holding surplus requests needs no dummy,
             # so tolerate the surplus. Asserting here took down the executor
             # event loop on every affected rank at once, leaving the survivors
-            # to HangDetector-abort.
-            logger.warning(
-                f"routable active_requests "
-                f"({num_routable_active_requests}) exceeds "
-                f"expected_num_active_requests "
-                f"({expected_num_active_requests}); tolerating (a busy rank "
-                f"needs no attention-DP dummy).")
+            # to HangDetector-abort. Prefetched requests can remain on
+            # a rank after the router returns to the regular cap.
+            prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
+            if not (prefetch and num_routable_active_requests
+                    <= self.max_num_active_requests + prefetch):
+                logger.warning(
+                    f"routable active_requests "
+                    f"({num_routable_active_requests}) exceeds "
+                    f"expected_num_active_requests "
+                    f"({expected_num_active_requests}); tolerating (a busy "
+                    f"rank needs no attention-DP dummy).")
             expected_num_active_requests = num_routable_active_requests
 
         num_active_request = self._count_schedulable_active_requests()
@@ -15413,9 +15644,9 @@ class PyExecutor:
         # recovery while peers still need this owner to participate in forward.
         if self.expected_num_active_requests <= 0:
             return
-        # This path can still hold active requests, so respect the same cap
-        # that `_pad_attention_dp_dummy_request` asserts against.
-        if len(self.active_requests) >= self.max_num_active_requests:
+        # A rank can hold prefetched requests in addition to its regular batch.
+        if (len(self.active_requests) >= self.max_num_active_requests +
+                getattr(self, "disagg_gen_prefetch_requests", 0)):
             return
         # The fill gate suppresses forwards on purpose; dummies added then are
         # never terminated (termination follows a forward pass).
@@ -16203,6 +16434,8 @@ class PyExecutor:
                 enable_spec_decode=self.enable_spec_decode,
                 runtime_draft_len=self.runtime_draft_len)
 
+        oom_borrower = (getattr(self, "_oom_kv_borrower", None) if
+                        self._is_kv_manager_v2 and not self.is_warmup else None)
         try:
             # Test-only fault injection: fail the Nth non-warmup forward step
             # (1-based, comma-separated list) so the forward-error survival
@@ -16233,7 +16466,11 @@ class PyExecutor:
                 self.execution_stream.wait_event(
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
-            with CudaStreamScope(self.execution_stream):
+            if oom_borrower is not None:
+                borrow_scope = use_kv_cache_borrower(oom_borrower)
+            else:
+                borrow_scope = nullcontext()
+            with CudaStreamScope(self.execution_stream), borrow_scope:
                 if custom_region_enabled(
                         "workflow") and torch.autograd._profiler_enabled():
                     # The enclosing forward scope owns batch metadata; the
@@ -16277,9 +16514,13 @@ class PyExecutor:
                     self._stream_ordering_events[1])
 
             if self._is_kv_manager_v2:
+                # The outputs go along for a manager that advances history by
+                # what the forward itself kept, before the host has read it.
                 self.kv_cache_manager.update_forward_resources(
                     scheduled_requests,
-                    wait_for_input_copy=self._wait_for_model_engine_input_copy)
+                    wait_for_input_copy=self._wait_for_model_engine_input_copy,
+                    forward_outputs=outputs
+                    if isinstance(outputs, dict) else None)
 
             self._kv_connector_wait_for_save()
             if route_capture is not None:
@@ -16318,6 +16559,12 @@ class PyExecutor:
                 self._kv_connector_fail(error_msg)
             self._handle_errors(error_msg)
             return None
+        finally:
+            if oom_borrower is not None:
+                pool_gen = self.kv_cache_manager.pool_generation
+                if pool_gen != self._last_kv_pool_generation:
+                    self._last_kv_pool_generation = pool_gen
+                    self._kv_cache_capacity = self._read_kv_cache_capacity()
 
         # Observe completed chunks before overlap advances their positions.
         if (self._on_context_chunk_end is not None and num_ctx_tokens

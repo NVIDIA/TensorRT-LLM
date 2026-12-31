@@ -99,7 +99,7 @@ from ..moe.fused_moe import (
 from ..moe.fused_moe.mega_moe import MegaMoECuteDsl
 from ..moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
 from ..peft.lora.layer import LoraLayer
-from ..pyexecutor.runtime_hooks import RuntimeHooks
+from ..pyexecutor.runtime_hooks import OverlapPrefetch, RuntimeHooks
 from ..speculative import SpecMetadata, get_num_extra_kv_tokens
 from ..utils import (
     AuxStreamType,
@@ -1921,6 +1921,7 @@ class DeepseekV4Gate(nn.Module):
         moe_backend: str = "CUTLASS",
         has_vl_bias: bool = False,
         small_m_logit_partials: bool = False,
+        use_sm103_low_m: bool = False,
     ):
         super().__init__()
         self.weight = nn.Parameter(
@@ -1928,6 +1929,7 @@ class DeepseekV4Gate(nn.Module):
         )
         # The model opted into partials from ``router_logit_partials.SMALL_M_MIN_ROWS`` rows.
         self.small_m_logit_partials = small_m_logit_partials
+        self.use_sm103_low_m = use_sm103_low_m
         self.moe_backend = moe_backend
         bias_dtype = torch.float32
 
@@ -2024,7 +2026,9 @@ class DeepseekV4Gate(nn.Module):
 
                 if supports_fused_router_quant(hidden_states, self.weight):
                     return DeferredRouterGemm(hidden_states, self.weight)
-        return router_gemm_autotuned(hidden_states, self.weight)
+        return router_gemm_autotuned(
+            hidden_states, self.weight, use_sm103_low_m=self.use_sm103_low_m
+        )
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
         assert len(weights) == 1
@@ -2263,6 +2267,8 @@ class DeepseekV4MoE(nn.Module):
             apply_routing=False,
             moe_backend=model_config.moe_backend,
             has_vl_bias=bool(getattr(config, "use_vision_bias", False)),
+            use_sm103_low_m=getattr(config, "model_type", None)
+            in ("deepseek_v41", "deepseek_v41_text"),
             small_m_logit_partials=bool(
                 model_config.extra_attrs.get("moe_router_partials_small_m", False)
             ),
@@ -4202,11 +4208,17 @@ class DeepseekV4Model(DecoderModel):
 
 # The step-loop hooks validated on DeepSeek-V4 and V4.1.
 _DEEPSEEK_V4_RUNTIME_HOOKS = RuntimeHooks(
-    stage_decode_inputs=True, prioritize_decode_graphs=True, prompts_to_owners=True
+    stage_decode_inputs=True,
+    prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_overlap_prefetch=OverlapPrefetch(attention_tp=8, moe_ep=2, batch_size=4),
+    prompts_to_owners=True,
 )
 _DEEPSEEK_V4_SPEC_RUNTIME_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
     prioritize_decode_graphs=True,
+    disagg_gen_prefetch_requests=4,
+    disagg_gen_overlap_prefetch=OverlapPrefetch(attention_tp=8, moe_ep=2, batch_size=4),
     loop_on_execution_stream=True,
     prompts_to_owners=True,
     skip_adp_count_gather=True,

@@ -336,6 +336,10 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    @torch.library.register_fake("trtllm::low_m_router_sm103")
+    def _(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
     if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
 
         @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")

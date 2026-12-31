@@ -181,6 +181,7 @@ def test_worker_death_fails_pending_and_new_control_calls(
             rpc_addr="unused",
             worker_kwargs={},
             _uses_collective_shutdown=lambda: False,
+            _RANK_LOCAL_SHUTDOWN_TIMEOUT_S=GenerationExecutorRpcProxy._RANK_LOCAL_SHUTDOWN_TIMEOUT_S,
             mpi_session=Mock(
                 submit=Mock(return_value=futures), check_worker_error=Mock(return_value=None)
             ),

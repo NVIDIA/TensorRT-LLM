@@ -113,6 +113,16 @@ def _spec_samples_sharded_temperature(model: torch.nn.Module) -> bool:
     return _language_model_flag(model, "spec_samples_sharded_temperature")
 
 
+def _samples_greedy_from_vocab_shards(model: torch.nn.Module) -> bool:
+    """Whether the language model samples greedy target or draft tokens from vocab shards."""
+    return _language_model_flag(model, "samples_greedy_from_vocab_shards")
+
+
+def _requires_adp_capture_key_agreement(model: torch.nn.Module) -> bool:
+    """Whether the language model requires cross-DP-rank CUDA graph capture-key agreement."""
+    return _language_model_flag(model, "requires_adp_capture_key_agreement")
+
+
 # Refit only needs the compile wrapper removed before weights are loaded: the
 # wrapper inserts "_orig_mod" into every parameter path, and load_weights()
 # matches checkpoint tensors by dotted path (modeling_utils.py:1141-1160). With
@@ -355,12 +365,13 @@ class ModelEngine:
             gen_preemption_headroom=self.gen_preemption_headroom,
         )
         self.mrope_deltas = maybe_bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
-        # Seats for the generation-only requests a disaggregated worker admits
-        # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
-        # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
-        # Every pool sized later reads the same value. A model with M-RoPE
-        # deltas gets none, so the pool bound above still covers every seat.
-        set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
+        # Only dedicated prefetch slots widen the sequence and KV pools.
+        # Models with M-RoPE deltas or overlap prefetch keep the original pool size.
+        hooks = runtime_hooks_of(self.model)
+        set_model_default(
+            hooks.disagg_gen_prefetch_requests,
+            use_overlap_headroom=hooks.disagg_gen_overlap_prefetch is not None,
+        )
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
             enable_attention_dp=self.mapping.enable_attention_dp,
@@ -682,6 +693,11 @@ class ModelEngine:
             samples_from_vocab_shards=(
                 isinstance(self.model, (DecoderModelForCausalLM, MultimodalModelMixin))
                 and self.model.samples_from_vocab_shards
+            ),
+            samples_greedy_from_vocab_shards=_samples_greedy_from_vocab_shards(self.model),
+            agree_adp_capture_keys=(
+                _samples_greedy_from_vocab_shards(self.model)
+                or _requires_adp_capture_key_agreement(self.model)
             ),
             spec_decode_fast_paths=self.spec_decode_fast_paths,
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,

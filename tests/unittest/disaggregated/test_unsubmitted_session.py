@@ -52,6 +52,7 @@ def _params() -> DisaggregatedParams:
 def _sender(*, ownership: bool = True) -> transfer_mod.Sender:
     """Use real session/admission logic without network or backend endpoints."""
     sender = object.__new__(transfer_mod.Sender)
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._enforce_physical_ownership = ownership
     sender._sessions_lock, sender._sessions = threading.Lock(), {}
     sender._pre_cancelled_rids = {}
@@ -666,6 +667,7 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
     task = session._kv_tasks[0]
     # Without bounce, rank 1 stands for a silent writer of the selected group.
     task.expected_transfers = 1 if bounce else 2
+    task._writer_routes = list(endpoints.values())
     task._kv_result_report_tokens = dict.fromkeys(endpoints, _KV_RESULT_REPORT_TOKEN)
     assert session.mark_transferring(0)
     session._sender_endpoints.update(endpoints.values())
@@ -733,13 +735,13 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
             assert cancels == [{endpoints[0]}, set()]
             now = start + 0.001
             assert not poll() and len(cancels) == 2
-            # Poll late for request 401's 2 ms slot. The next one stays at 12 ms.
+            # Poll late for request 401's 2 ms slot. The doubled window puts the next one at 22 ms.
             now = start + 0.007
             assert not poll() and len(cancels) == 3
             full.clear()
-            now = start + 0.011
+            now = start + 0.021
             assert not poll() and len(cancels) == 3
-            now = start + 0.012
+            now = start + 0.022
             assert not poll() and cancels[-1] == {endpoints[1]}
         assert set().union(*cancels) == set(endpoints.values())
         assert poll()

@@ -2566,6 +2566,11 @@ def serve(
                 from tensorrt_llm.grpc.smg.server import launch_smg_server
 
                 _check_context_only_settings(llm_args, warn=True)
+                if media_options:
+                    logger.warning(
+                        "--media_io_kwargs has no effect with --grpc-protocol smg. "
+                        "This route does not load video or audio and decodes "
+                        "images without options.")
                 launch_smg_server(host=host,
                                   port=port,
                                   llm_args=llm_args,

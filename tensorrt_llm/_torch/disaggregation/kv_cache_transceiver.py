@@ -224,8 +224,8 @@ def create_kv_cache_transceiver(
     # transceiver_runtime == None or "CPP" -> use C++ transceiver.
     # transceiver_runtime == "PYTHON" -> use Python transceiver (default).
     #
-    # V2 managers use a Python core, not the C++ BaseKVCacheManager binding
-    # required by CacheTransceiverCpp.
+    # CacheTransceiverCpp requires the BaseKVCacheManager binding from V1.
+    # The native V2 manager uses the Python transceiver with NIXL.
     uses_v2_manager = (isinstance(kv_cache_manager, KVCacheManagerV2)
                        or isinstance(mamba_cache_manager,
                                      MambaHybridCacheManagerV2))
@@ -401,6 +401,10 @@ class KvCacheTransceiver(ABC):
     # timeout/cancellation sweeps. Implementations must set this attribute.
     kv_transfer_timeout_ms: Optional[int]
     sleep_participant: Optional["MemoryRegionParticipant"] = None
+
+    def gen_poll_idle(self) -> bool:
+        """Return true only when all receive ranks agreed that polling can wait."""
+        return False
 
     @property
     def pipeline_transfer_enabled(self) -> bool:

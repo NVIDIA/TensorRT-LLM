@@ -319,16 +319,16 @@ Process restore and transport re-registration are separate capabilities.
 KV sleep is off by default. For a worker that releases KV memory, configure
 `SleepConfig()`, KV cache manager V2 and the Python NIXL transceiver with
 `CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON", enable_kv_sleep=True)`.
-This requires the C++ NIXL agent with UCX. Follow the
+All peers need the C++ NIXL agent over UCX with handle retirement and PACT off. Follow the
 [upgrade order and timeout rules](disagg-serving.md#trtllm-serve).
 Set `TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
 including resident peers. The sleeping worker checks its own setting at startup
 and each known context rank's progress mode before release. If a peer fails
 this check, restart it with shared UCX progress. Route a request through
-its bootstrap address before retrying release. The request refreshes the
-peer's registration even if the address stayed the same. A successful new
-registration drops incompatible cached routes marked for refresh. Returning
-workers must register again before they can receive another request.
+its bootstrap address before retrying release. A new bootstrap can replace
+a cached route if the writer endpoints still match. An unrelated registration
+cannot clear a failed check. If both bootstrap and writer addresses change,
+restart the generation workers after upgrading all context workers.
 
 Weights-only sleep does not require this opt-in or a change to the default
 eight UCX threads.
@@ -369,10 +369,24 @@ A replacement at the same endpoint can handle future requests.
 Decode tracks up to 4,096 unresolved request/rank pairs. A missing reply
 or tracking overflow blocks KV release, graceful shutdown, forward hot
 reload and agent recovery. This also prevents retries that require a
-quiescent agent after a peer descriptor fails to load. A subsequent send
-recovery timeout can terminate the MPI job. After overflow, receives can continue, but the
-restrictions persist even if all tracked writers reply. After overflow or permanent writer loss, stop the
-old writers. Restart the decode process before attempting KV release.
+quiescent agent after a peer descriptor fails to load. A send recovery
+timeout can terminate the MPI job. After overflow, receives can continue,
+but the restrictions persist even if all tracked writers reply.
+
+If an in-process worker raises `KvTransferShutdownRefused` during rank-local
+shutdown, keep the LLM alive and call `shutdown()` again after the writers
+retire. Finalizers skip this retry. Dropping the LLM can leave the registered
+pools allocated until process exit.
+
+With the MPI proxy or RPC executor, retrying `llm.shutdown()` cannot restart
+a refused drain in a remote worker. Rank-local RPC shutdown can return before
+the worker reports a refusal. After a remote refusal, overflow or permanent
+writer loss, stop the old writers and restart the generation process.
+
+With authenticated multi-rank admission, generation ranks recheck cached
+routes before voting. If a route disappears during the vote, the request
+fails admission. Without a vote, dispatch can wait for registration up to
+the transfer timeout.
 
 Shared progress can reduce split-transfer throughput. On a worker with
 `enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect

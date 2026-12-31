@@ -135,6 +135,9 @@ class DisaggTransferCoordinator:
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
     _transfer_outcomes: Optional[list[int]] = None
+    # Run the local status sweep at least once per 128 idle steps.
+    _MAX_SKIPPED_GEN_POLLS = 127
+    _skipped_gen_polls = 0
 
     def __init__(
         self,
@@ -370,7 +373,7 @@ class DisaggTransferCoordinator:
         self._transceiver.prepare_context_requests(gen_first_ctx_requests)
 
     @nvtx_range("poll_gen_transfers")
-    def poll_gen_transfers(self) -> None:
+    def poll_gen_transfers(self, batch_full: Optional[Callable[[], bool]] = None) -> None:
         """Poll receive-side transfers and their timeouts; rank-synchronized."""
         if getattr(self._transceiver, "can_admit_ctx_requests", True) is False:
             # Continue the existing send outcome exchange after the last failed
@@ -386,6 +389,18 @@ class DisaggTransferCoordinator:
         self._progress_gen_cancellation_intents()
         if self._defer_unready_gen_receives:
             self._publish_ready_gen_receives()
+        # A full batch can still need admission, cancellation or recovery collectives.
+        # Only defer a poll after the transceiver has established group-wide idleness.
+        if (
+            batch_full is not None
+            and not self._enable_attention_dp
+            and self._skipped_gen_polls < self._MAX_SKIPPED_GEN_POLLS
+            and self._transceiver.gen_poll_idle() is True
+            and batch_full()
+        ):
+            self._skipped_gen_polls += 1
+            return
+        self._skipped_gen_polls = 0
         # Gen-transfer status performs cross-rank consensus internally. Enter
         # it symmetrically; ranks with no ready local future contribute an
         # empty ready set.
@@ -2187,7 +2202,7 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
     def prepare_context_schedulable(self, new_requests: List[LlmRequest]) -> None:
         return None
 
-    def poll_gen_transfers(self) -> None:
+    def poll_gen_transfers(self, batch_full: Optional[Callable[[], bool]] = None) -> None:
         return None
 
     def poll_progress_when_idle(self, batch_is_empty: bool = False) -> None:
