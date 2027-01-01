@@ -207,6 +207,25 @@ def test_srpt_max_wait_seconds_come_from_the_scheduler_config(configured, expect
     assert sched._ctx_srpt_max_wait_s == expected
 
 
+@pytest.mark.parametrize(
+    ("aging", "configured", "warns"),
+    [(False, 30.0, True), (True, 30.0, False), (False, None, False)],
+)
+def test_an_ignored_srpt_max_wait_is_reported(monkeypatch, aging, configured, warns):
+    warning = Mock()
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger.warning", warning
+    )
+    sched = make_scheduler(
+        make_kv_cache_manager(),
+        context_scheduling_policy=SRPT,
+        srpt_aging=aging,
+        srpt_max_wait_s=configured,
+    )
+    assert sched._ctx_srpt_max_wait_s == (30.0 if aging else 0.0)
+    assert any("context_srpt_max_wait_s" in c.args[0] for c in warning.call_args_list) is warns
+
+
 # ---- context fill and store-aware ranking ----
 
 

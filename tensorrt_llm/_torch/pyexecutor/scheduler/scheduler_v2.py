@@ -835,6 +835,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             if ctx_srpt_aging and self._ranks_schedule_independently(kv_cache_manager)
             else 0.0
         )
+        if srpt_max_wait_s is not None and self._ctx_srpt_max_wait_s <= 0:
+            logger.warning(
+                "scheduler_config.context_srpt_max_wait_s is ignored: it needs "
+                "shortest-uncached-first aging (a model opt-in or "
+                "TLLM_CTX_SRPT_MAX_WAIT_PASSES > 0) on ranks that schedule their own requests"
+            )
         self._ctx_srpt_arrival_s: dict[int, float] = {}
         self._ctx_srpt_now = 0.0
         self._ctx_srpt_hold_start_s: Optional[float] = None

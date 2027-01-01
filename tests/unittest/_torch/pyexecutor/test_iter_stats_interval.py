@@ -456,6 +456,21 @@ def test_gpu_mem_usage_refreshes_by_iteration_or_never():
         assert len(reads) == 3
 
 
+@pytest.mark.parametrize(
+    ("refresh_iters", "stats_interval", "warns"), [(6, 4, True), (8, 4, False), (0, 4, False)]
+)
+def test_gpu_mem_refresh_warns_when_not_a_multiple_of_the_stats_interval(
+    refresh_iters, stats_interval, warns
+):
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
+    with patch("tensorrt_llm._torch.pyexecutor.py_executor.logger.warning") as warning:
+        _GpuMemUsageSampler(refresh_iters=refresh_iters, stats_interval=stats_interval)
+    assert warning.called is warns
+    if warns:  # only sampled iterations read it
+        assert "every 12 iterations" in warning.call_args.args[0]
+
+
 def test_kv_iteration_stats_follow_construction_iter_not_live_counter():
     """Overlap consumes batch k in loop k+1; the KV interval must match k."""
     fake, kv_cache_manager = _kv_update_fake(kv_interval=4)

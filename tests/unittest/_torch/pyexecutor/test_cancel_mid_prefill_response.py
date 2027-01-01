@@ -163,12 +163,14 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
         assert "no result" in handle.call_args.args[0] and not executor._held_transfer_failures()
 
 
-@pytest.mark.parametrize("in_flight", [True, False])
-def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight):
+@pytest.mark.parametrize(("in_flight", "saves"), [(True, False), (False, False), (False, True)])
+def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight, saves):
     """With a send in flight, the send is cancelled and the failure parked with the state and
-    pages untouched; with none, the request completes with an error response and is retired."""
+    pages untouched; with none, the request completes with an error response and its pages go
+    to the connector first: a save it takes holds them until it ends, else the request retires."""
     executor, enqueued = _executor()
     executor.enable_attention_dp = True
+    executor.kv_connector_manager.request_finished.return_value = saves
     request = _ctx_only_request(streaming=True)
     tokens = dict(max_new_tokens=8, input_tokens=[1], sampling_config=SamplingConfig(1))
     other = LlmRequest(request_id=12, is_streaming=True, **tokens)
@@ -176,7 +178,8 @@ def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight):
     cancelled = []
     executor._disagg_coordinator.request_cancellation = cancelled.append
     monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: in_flight)
-    monkeypatch.setattr(executor, "_terminate_requests", terminate := Mock())
+    if not saves:
+        monkeypatch.setattr(executor, "_terminate_requests", terminate := Mock())
 
     def create(req, cache, **_):
         if req is request:
@@ -190,9 +193,20 @@ def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight):
 
     assert cancelled == ([request] if in_flight else [])
     assert [rid for rid, _ in enqueued] == ([] if in_flight else [11]) + [12]
-    terminate.assert_called_once_with([] if in_flight else [request])
     assert executor.active_requests == ([request, other] if in_flight else [other])
     executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    connector = executor.kv_connector_manager
+    assert connector.request_finished.called is not in_flight
+    if saves:
+        # Dropped from the active set without a free; the pages are released only when
+        # the save ends.
+        assert enqueued[0][1].has_error()
+        assert request.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+        executor._do_terminate_request.assert_not_called()
+        assert executor.async_transfer_manager.end_transfer(request) is True
+        executor.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(BLOCK_ID)
+        return
+    terminate.assert_called_once_with([] if in_flight else [request])
     if not in_flight:
         assert request.state == LlmRequestState.GENERATION_COMPLETE and enqueued[0][1].has_error()
         return
@@ -233,19 +247,21 @@ def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
 
 
 @pytest.mark.parametrize(
-    ("enabled", "attention_dp", "overlap", "fatal", "waits"),
+    ("enabled", "attention_dp", "overlap", "fatal", "pp_size", "waits"),
     [
-        (True, False, True, False, True),
-        (True, True, True, False, False),
-        (True, False, False, False, False),
-        (False, False, True, False, False),
-        (True, False, True, True, False),  # a wedged device must not block the teardown
+        (True, False, True, False, 1, True),
+        (True, True, True, False, 1, False),
+        (True, False, False, False, 1, False),
+        (False, False, True, False, 1, False),
+        (True, False, True, True, 1, False),  # a wedged device must not block the teardown
+        (True, False, True, False, 2, False),  # pipeline parallelism runs its own loop
     ],
 )
 def test_release_waits_for_the_device_only_when_enabled_under_overlap_without_attention_dp(
-    monkeypatch, enabled, attention_dp, overlap, fatal, waits
+    monkeypatch, enabled, attention_dp, overlap, fatal, pp_size, waits
 ):
     executor = object.__new__(PyExecutor)
+    executor.dist = SimpleNamespace(pp_size=pp_size)
     executor._fatal_error = RuntimeError("fatal") if fatal else None
     executor._wait_device_on_release = enabled
     executor.enable_attention_dp = attention_dp

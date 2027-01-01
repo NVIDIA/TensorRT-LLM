@@ -721,9 +721,19 @@ class _GpuMemUsageSampler:
         self,
         refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
         refresh_iters: int = 0,
+        stats_interval: int = 1,
     ) -> None:
         self._refresh_interval_s = refresh_interval_s
         self._refresh_iters = refresh_iters
+        if refresh_iters > 1 and stats_interval > 1 and (refresh_iters %
+                                                         stats_interval):
+            # Only sampled iterations read the usage, so the reads land on
+            # multiples of both intervals.
+            logger.warning(
+                f"iter_perf_stats_gpu_mem_refresh_iters ({refresh_iters}) is "
+                "not a multiple of iter_perf_stats_interval "
+                f"({stats_interval}); gpuMemUsage is read every "
+                f"{math.lcm(refresh_iters, stats_interval)} iterations.")
         self._used_bytes = 0
         self._next_refresh_time = -math.inf
 
@@ -2300,8 +2310,11 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
-        self._gpu_mem_usage_sampler = _GpuMemUsageSampler(refresh_iters=getattr(
-            self.llm_args, "iter_perf_stats_gpu_mem_refresh_iters", 0))
+        self._gpu_mem_usage_sampler = _GpuMemUsageSampler(
+            refresh_iters=getattr(self.llm_args,
+                                  "iter_perf_stats_gpu_mem_refresh_iters", 0),
+            stats_interval=(self.iter_perf_stats_interval
+                            if self.enable_iter_perf_stats else 1))
         self._wait_device_on_release = bool(
             getattr(self.llm_args, "wait_device_before_request_release", False))
         self._pending_rank_observations: Dict[int, dict] = {}
@@ -16902,8 +16915,9 @@ class PyExecutor:
     def _wait_device_before_release(self, request: LlmRequest) -> None:
         """Wait for the device before a finished request's resources are freed.
 
-        Under the overlap scheduler without attention DP, the step after the
-        request's last step is already on the GPU here. Freeing its KV, sampler
+        Under the overlap scheduler without attention DP or pipeline
+        parallelism, the step after the request's last step is already on the
+        GPU here. Freeing its KV, sampler
         and drafter state, and preparing the next request's inputs over the
         same per-slot buffers, must wait for that step. Otherwise one tensor
         parallel rank can stall while the others wait in an all-reduce. This
@@ -16914,6 +16928,7 @@ class PyExecutor:
                 or getattr(self, "_fatal_error", None) is not None
                 or getattr(self, "enable_attention_dp", False)
                 or getattr(self, "disable_overlap_scheduler", True)
+                or getattr(getattr(self, "dist", None), "pp_size", 1) > 1
                 or getattr(request, "is_dummy_request", False) is True
                 or not torch.cuda.is_available()
                 or torch.cuda.is_current_stream_capturing()):
@@ -17963,6 +17978,10 @@ class PyExecutor:
                 return None
         if not request.is_finished:
             request.state = LlmRequestState.GENERATION_COMPLETE
+            if self._kv_connector_moves_kv:
+                # As for a cancel: a connector save can still read the pages
+                # filled so far, and a save it takes pins them until it ends.
+                self._start_connector_async_save(request)
         return LlmResponse(request_id=request.py_request_id,
                            error_msg=error_msg,
                            client_id=request.py_client_id)

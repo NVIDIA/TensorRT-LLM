@@ -6557,6 +6557,12 @@ def create_py_executor_resources(
 
     if (not isinstance(kv_cache_manager, KVCacheManagerV2)
             and scheduler_config is not None
+            and scheduler_config.context_srpt_max_wait_s is not None):
+        logger.warning(
+            "scheduler_config.context_srpt_max_wait_s is ignored: it needs the "
+            "KV cache manager V2 scheduler")
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
             and scheduler_config.context_chunk_cap is not None):
         logger.warning(
             "scheduler_config.context_chunk_cap applies only to the KV cache "
