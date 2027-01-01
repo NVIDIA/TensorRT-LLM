@@ -13219,19 +13219,58 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                 commit_min_snapshot=True,
             )
         )
+        attn_lc = int(self.manager.get_layer_group_id(LayerId(0)))
+        ssm_lc = int(self.manager.get_layer_group_id(LayerId(1)))
+        num_lc = max(attn_lc, ssm_lc) + 1
         prompt = [self.next_token() for _ in range(16)]
-        with TemporaryCudaStream([]) as s:
-            stream = cast(CudaStream, s.handle)
-            self._push_prefix_to_disk(stream, prompt)
-            self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt))
-            reader = self.manager.create_kv_cache(input_tokens=prompt)
-            try:
-                self.assertTrue(reader.prefetch(self.HOST_LEVEL))
-                self.assertEqual(reader.poll_disk_reads(wait=True), DiskReadStatus.OK)
-                self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt))
-            finally:
-                reader.close()
-        s.take_finish_event().synchronize()
+        blocks = []
+        populated: list[tuple[Any, int]] = []
+        try:
+            parent = None
+            for ordinal in range(4):
+                coverage = [0] * num_lc
+                coverage[attn_lc] = self.TOKENS_PER_BLOCK
+                if ordinal in (1, 3):
+                    coverage[ssm_lc] = self.TOKENS_PER_BLOCK
+                block = _introspection.make_test_block(
+                    self.manager,
+                    prompt[ordinal * self.TOKENS_PER_BLOCK : (ordinal + 1) * self.TOKENS_PER_BLOCK],
+                    coverage,
+                    parent,
+                )
+                blocks.append(block)
+                populated.append((block, attn_lc))
+                if ordinal in (1, 3):
+                    populated.append((block, ssm_lc))
+                parent = block
+
+            self.assertEqual(self.manager.probe_reuse(ReuseScope(), prompt), 16)
+            self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+
+            cases = [
+                (0, attn_lc, True),
+                (1, attn_lc, False),
+                (2, attn_lc, False),
+                (3, attn_lc, True),
+                (1, ssm_lc, False),
+                (3, ssm_lc, True),
+            ]
+            for ordinal, lc, expected in cases:
+                _introspection.set_test_block_page_cache_level(blocks[ordinal], lc, self.DISK_LEVEL)
+                try:
+                    self.assertEqual(
+                        self.manager.has_disk_resident_prefix(input_tokens=prompt),
+                        expected,
+                    )
+                finally:
+                    _introspection.set_test_block_page_cache_level(blocks[ordinal], lc, GPU_LEVEL)
+
+            self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+        finally:
+            for block, lc in populated:
+                _introspection.set_test_block_page_cache_level(block, lc, GPU_LEVEL)
+            for block in reversed(blocks):
+                _introspection.close_test_block(block)
 
     def test_maintain_host_reserve_evicts_to_disk_and_keeps_reuse_intact(self) -> None:
         reserve_fraction = 0.25

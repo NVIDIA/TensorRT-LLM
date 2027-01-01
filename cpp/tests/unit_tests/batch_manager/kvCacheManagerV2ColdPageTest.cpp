@@ -3089,26 +3089,34 @@ TEST_F(KvCacheManagerV2DiskIoTest, HostDropSkipsInFlightUnfencedDiskRead)
 
     std::vector<TokenIdExt> tokens;
     auto const tokenSpan = makeTokenSpan(tokens, 8, /*firstToken=*/1500);
-    ASSERT_EQ(commitPrefix(tokenSpan, 8).size(), 2U);
+    auto const pages = commitPrefix(tokenSpan, 8);
+    ASSERT_EQ(pages.size(), 2U);
     pressure(kHotLevel);
     pressure(kHostLevel);
     storage().flushDiskIo();
 
-    auto const handedBefore = storage().hostDropStats().handed;
-    auto const ringFullBefore = storage().hostDropStats().ringFull;
+    int64_t const handedBefore = storage().hostDropStats().handed.load();
+    int64_t const ringFullBefore = storage().hostDropStats().ringFull.load();
     {
         PausedDiskIoWatchdog paused;
         auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
         ASSERT_TRUE(reader->prefetch(kHostLevel));
         reader->close();
-        // Destroying host pages with pending unfenced disk reads must skip host-drop handoff.
-        mManager->clearReusableBlocks();
+        // Hand off linked host pages while their unfenced disk reads are still pending.
+        for (auto* page : pages)
+        {
+            ASSERT_EQ(page->cacheLevel, kHostLevel);
+            ASSERT_NE(page->block, nullptr);
+            ASSERT_TRUE(page->diskIoTicket && page->diskIoTicket->query() == DiskIoStatus::kPending);
+            storage().handOffDestroyedPage(*page);
+        }
         EXPECT_TRUE(storage().drainHostDrops(16).empty());
-        EXPECT_EQ(storage().hostDropStats().handed, handedBefore);
-        EXPECT_EQ(storage().hostDropStats().ringFull, ringFullBefore + 2);
+        EXPECT_EQ(storage().hostDropStats().handed.load(), handedBefore);
+        EXPECT_EQ(storage().hostDropStats().ringFull.load(), ringFullBefore + 2);
         paused.release();
     }
     storage().flushDiskIo();
+    mManager->clearReusableBlocks();
 }
 
 TEST_F(KvCacheManagerV2DiskIoTest, ResizeRollbackFailureLatchesExceptionAndAllowsClose)
