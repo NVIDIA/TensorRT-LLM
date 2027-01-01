@@ -1262,7 +1262,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._store_probes:
             self._prune_store_probes(active_requests)
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
-        active_requests = drop_context_requests_waiting_for_kv_onboard(active_requests)
+        gating_onboards = (
+            getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
+        )
+        protected_req_id: int | None = None
+        if gating_onboards:
+            active_requests = drop_context_requests_waiting_for_kv_onboard(active_requests)
+            cand = getattr(self.kv_cache_manager, "_protected_ready_onboard_req_id", None)
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                protected_req_id = cand
+                active_requests = sorted(
+                    active_requests, key=lambda r: r.py_request_id != protected_req_id
+                )
         if self._ctx_srpt_max_wait_passes > 0:
             if self._adp_prefill_hold:
                 if (
@@ -1286,6 +1297,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._admission_pass_active:
             self.kv_cache_manager.begin_connector_admission_pass()
         # Main scheduling loop
+        try:
+            loop_out = self._schedule_loop(
+                active_requests,
+                inflight_request_ids,
+                transfer_held_requests=held_requests,
+                pending_multistep_request_id=pending_multistep_request_id,
+            )
+        finally:
+            if protected_req_id is not None and hasattr(
+                self.kv_cache_manager, "end_ready_onboard_admission_protection"
+            ):
+                self.kv_cache_manager.end_ready_onboard_admission_protection()
         (
             scheduled_encoder,
             scheduled_ctx,
@@ -1294,12 +1317,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             recompute_paused,
             disagg_candidates,
             has_chunking,
-        ) = self._schedule_loop(
-            active_requests,
-            inflight_request_ids,
-            transfer_held_requests=held_requests,
-            pending_multistep_request_id=pending_multistep_request_id,
-        )
+        ) = loop_out
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
         if self._ctx_only_preempt:
@@ -2877,8 +2895,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if (
             first_chunk
             and req.py_request_id not in self.kv_cache_manager.kv_cache_map
-            and getattr(self.kv_cache_manager, "_disk_tier_enabled", False) is True
-            and getattr(self.kv_cache_manager, "can_gate_context_onboards", False) is True
+            and getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
             and (
                 self._has_context_chunk_budget(budget)
                 if self.chunking_enabled

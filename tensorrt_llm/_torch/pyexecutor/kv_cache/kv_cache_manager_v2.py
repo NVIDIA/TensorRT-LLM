@@ -281,6 +281,9 @@ _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
 
 
+_READY_ONBOARD_EVICT_PROTECT_THRESHOLD = 2
+
+
 class ContextOnboardStatus(Enum):
     """Outcome of starting or refreshing async disk-to-host context onboarding."""
 
@@ -4584,6 +4587,9 @@ class KVCacheManagerV2(BaseResourceManager):
         # Requests allowed to bypass async disk onboarding when host memory cannot fit them and no
         # other work can make progress.
         self._onboard_bypass_request_ids: set[int] = set()
+        self._ready_onboard_evictions = 0
+        self._protected_ready_onboard_req_id: int | None = None
+        self._failed_protected_onboard_ids: set[int] = set()
         self._iter_onboarded_requests = 0
         self._iter_onboard_failures = 0
         self._iter_onboard_wait_s = 0.0
@@ -10046,14 +10052,16 @@ class KVCacheManagerV2(BaseResourceManager):
                             return None
                         back_off = 0
                 finally:
-                    self.release_ready_context_onboard(req.py_request_id)
+                    self.release_ready_context_onboard(
+                        req.py_request_id, admitted=kv_cache is not None
+                    )
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
             else:
-                self.release_ready_context_onboard(req.py_request_id)
+                self.release_ready_context_onboard(req.py_request_id, admitted=True)
 
             if not self.enable_block_reuse:
                 kv_cache.stop_committing()
@@ -16154,6 +16162,16 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
     @property
+    def context_onboard_gating_enabled(self) -> bool:
+        """Return whether async disk onboarding can gate context requests."""
+        return (
+            getattr(self, "_disk_tier_enabled", False) is True
+            and bool(self.enable_block_reuse)
+            and getattr(self, "disk_prefetch_num_reqs", 0) > 0
+            and self.can_gate_context_onboards
+        )
+
+    @property
     def num_context_onboards(self) -> int:
         """Number of context requests currently onboarding KV pages from disk."""
         return len(self._context_onboards)
@@ -16335,8 +16353,100 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return whether queued host-to-disk writes hold deferred host slots."""
         if not getattr(self, "_disk_tier_enabled", False):
             return False
-        io = self.impl.get_and_reset_disk_io_stats(include_pool_stats=True)
-        return int(io.pending_write_bytes) > 0
+        return int(self.impl.pending_disk_write_bytes) > 0
+
+    @property
+    def needs_ready_onboard_protection(self) -> bool:
+        """Return whether repeated ready evictions require admission protection."""
+        return (
+            int(getattr(self, "_ready_onboard_evictions", 0))
+            >= _READY_ONBOARD_EVICT_PROTECT_THRESHOLD
+        )
+
+    def _record_ready_onboard_eviction(self) -> None:
+        self._ready_onboard_evictions = int(getattr(self, "_ready_onboard_evictions", 0)) + 1
+
+    def _ready_onboard_concurrency_limit(self) -> int:
+        if getattr(self, "_protected_ready_onboard_req_id", None) is not None:
+            return 0
+        return (
+            1 if self.needs_ready_onboard_protection else getattr(self, "disk_prefetch_num_reqs", 0)
+        )
+
+    def end_ready_onboard_admission_protection(self) -> None:
+        """End single-pass admission protection after scheduling finishes."""
+        req_id = getattr(self, "_protected_ready_onboard_req_id", None)
+        if req_id is None:
+            return
+        self._protected_ready_onboard_req_id = None
+        self._ready_onboard_evictions = 0
+        failed = getattr(self, "_failed_protected_onboard_ids", None)
+        if isinstance(failed, set):
+            failed.clear() if req_id in getattr(self, "kv_cache_map", ()) else failed.add(req_id)
+
+    def _is_onboard_candidate_schedulable(
+        self, req: LlmRequest, scheduler=None, *, ignore_pending: bool = False
+    ) -> bool:
+        if (
+            not req.is_first_context_chunk
+            or req.is_dummy
+            or req.is_disagg_generation_init_state
+            or req.py_request_id in getattr(self, "kv_cache_map", ())
+            or (not ignore_pending and req.py_kv_onboard_pending)
+            or self.completion_admission_blocked(req) is True
+        ):
+            return False
+        if scheduler is None:
+            return True
+        if not (ignore_pending and req.py_kv_onboard_pending):
+            return bool(scheduler.is_request_in_schedulable_state(req))
+        req.py_kv_onboard_pending = False
+        try:
+            return bool(scheduler.is_request_in_schedulable_state(req))
+        finally:
+            req.py_kv_onboard_pending = True
+
+    def onboard_launch_priority(self, req: LlmRequest, scheduler=None) -> int:
+        """Order pending requests: unfailed schedulable first, failed second, blocked last."""
+        if not self._is_onboard_candidate_schedulable(req, scheduler, ignore_pending=True):
+            return 2
+        failed = getattr(self, "_failed_protected_onboard_ids", None)
+        return 1 if (isinstance(failed, set) and req.py_request_id in failed) else 0
+
+    def select_protected_ready_onboard(
+        self, active_requests: list[LlmRequest], scheduler=None
+    ) -> int | None:
+        """Select one eligible ready request in completion order after repeated evictions."""
+        ready = getattr(self, "_ready_context_onboards", None)
+        if not ready or not self.needs_ready_onboard_protection:
+            return None
+        active_by_id = {req.py_request_id: req for req in active_requests}
+        kv_cache_map = getattr(self, "kv_cache_map", ())
+        for rid in list(ready):
+            if rid not in active_by_id or rid in kv_cache_map:
+                self.release_ready_context_onboard(rid, admitted=rid in kv_cache_map)
+        if not ready or not self.needs_ready_onboard_protection:
+            return None
+        failed = getattr(self, "_failed_protected_onboard_ids", None)
+        if isinstance(failed, set):
+            failed.intersection_update(active_by_id)
+        eligible = [
+            rid
+            for rid in ready
+            if (req := active_by_id.get(rid)) is not None
+            and self._is_onboard_candidate_schedulable(req, scheduler)
+            and not self.has_disk_resident_prefix(req)
+        ]
+        if not eligible:
+            return None
+        chosen = next((rid for rid in eligible if not failed or rid not in failed), None)
+        if chosen is None and isinstance(failed, set):
+            if any(self.onboard_launch_priority(r, scheduler) == 0 for r in active_requests):
+                return None
+            failed.clear()
+            chosen = eligible[0]
+        self._protected_ready_onboard_req_id = chosen
+        return chosen
 
     def _ready_onboard_map(self) -> dict[int, _ContextOnboard]:
         ready = getattr(self, "_ready_context_onboards", None)
@@ -16548,18 +16658,21 @@ class KVCacheManagerV2(BaseResourceManager):
         re_onboarded: list[LlmRequest] = []
         oom_requests: list[LlmRequest] = []
         kv_cache_map = getattr(self, "kv_cache_map", None)
-        limit = getattr(self, "disk_prefetch_num_reqs", 0)
         byte_budget = self.context_onboard_byte_budget
         for request_id, onboard in list(ready.items()):
-            if request_id not in active_request_ids or (
-                kv_cache_map is not None and request_id in kv_cache_map
+            admitted = kv_cache_map is not None and request_id in kv_cache_map
+            if request_id not in active_request_ids or admitted:
+                self.release_ready_context_onboard(request_id, admitted=admitted)
+                continue
+            protected_id = getattr(self, "_protected_ready_onboard_req_id", None)
+            if request_id == protected_id or (
+                skip_request_ids is not None and request_id in skip_request_ids
             ):
-                ready.pop(request_id, None)
-                onboard.kv_cache.close()
                 continue
-            if skip_request_ids is not None and request_id in skip_request_ids:
-                continue
-            at_concurrency_cap = limit > 0 and len(self._context_onboards) >= limit
+            eff_limit = self._ready_onboard_concurrency_limit()
+            at_concurrency_cap = protected_id is not None or (
+                eff_limit > 0 and len(self._context_onboards) >= eff_limit
+            )
             est_bytes = onboard.estimated_bytes or self._estimate_onboard_bytes(
                 onboard.request, onboard.kv_cache
             )
@@ -16574,6 +16687,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     ready.pop(request_id, None)
                     onboard.kv_cache.close()
                     onboard.request.py_kv_onboard_pending = True
+                    self._record_ready_onboard_eviction()
                     if not at_concurrency_cap and over_byte_budget:
                         oom_requests.append(onboard.request)
                 continue
@@ -16592,6 +16706,7 @@ class KVCacheManagerV2(BaseResourceManager):
             status = onboard.kv_cache.poll_disk_reads()
             if status == DiskReadStatus.PENDING:
                 ready.pop(request_id, None)
+                self._record_ready_onboard_eviction()
                 self._context_onboards[request_id] = _ContextOnboard(
                     request=onboard.request,
                     kv_cache=onboard.kv_cache,
@@ -16610,7 +16725,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
         return re_onboarded, oom_requests
 
-    def release_ready_context_onboard(self, request_id: int) -> None:
+    def release_ready_context_onboard(self, request_id: int, *, admitted: bool = False) -> None:
         """Close and drop a held ready context onboard cache for ``request_id``."""
         ready = getattr(self, "_ready_context_onboards", None)
         if ready is None:
@@ -16618,6 +16733,11 @@ class KVCacheManagerV2(BaseResourceManager):
         onboard = ready.pop(request_id, None)
         if onboard is not None:
             onboard.kv_cache.close()
+            if admitted:
+                self._ready_onboard_evictions = 0
+                failed = getattr(self, "_failed_protected_onboard_ids", None)
+                if isinstance(failed, set):
+                    failed.clear()
 
     def release_all_ready_context_onboards(self) -> int:
         """Close all held ready context onboard caches and return the released count."""
@@ -16656,9 +16776,10 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         if self.is_context_onboard_ready(req_id):
             self.release_ready_context_onboard(req_id)
+            self._record_ready_onboard_eviction()
         if len(
             self._context_onboards
-        ) < self.disk_prefetch_num_reqs and self.can_fit_context_onboard_bytes(req):
+        ) < self._ready_onboard_concurrency_limit() and self.can_fit_context_onboard_bytes(req):
             status = self.try_start_context_onboard(req)
             if status == ContextOnboardStatus.NO_DISK_WORK:
                 return False
@@ -16672,6 +16793,11 @@ class KVCacheManagerV2(BaseResourceManager):
             onboard.kv_cache.close()
             onboard.request.py_kv_onboard_pending = False
         self.release_ready_context_onboard(request_id)
+        if getattr(self, "_protected_ready_onboard_req_id", None) == request_id:
+            self._protected_ready_onboard_req_id = None
+        failed = getattr(self, "_failed_protected_onboard_ids", None)
+        if failed is not None:
+            failed.discard(request_id)
         bypassed = getattr(self, "_onboard_bypass_request_ids", None)
         if bypassed is not None:
             bypassed.discard(request_id)
@@ -16697,6 +16823,11 @@ class KVCacheManagerV2(BaseResourceManager):
         bypassed = getattr(self, "_onboard_bypass_request_ids", None)
         if bypassed is not None:
             bypassed.clear()
+        self._protected_ready_onboard_req_id = None
+        self._ready_onboard_evictions = 0
+        failed = getattr(self, "_failed_protected_onboard_ids", None)
+        if isinstance(failed, set):
+            failed.clear()
         return cancelled
 
     def reset_reuse_state(

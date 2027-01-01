@@ -8048,11 +8048,22 @@ class PyExecutor:
         inflight_ids.intersection_update(active_req_ids)
 
         now = time.monotonic()
+        end_protection = getattr(kv_cache_manager,
+                                 "end_ready_onboard_admission_protection", None)
+        if callable(end_protection):
+            end_protection()
+
         just_finished_ids: set[int] = set()
         for request in kv_cache_manager.poll_context_onboards():
             request.py_kv_onboard_pending = False
             just_finished_ids.add(request.py_request_id)
             inflight_ids.discard(request.py_request_id)
+
+        scheduler = getattr(self, "scheduler", None)
+        select_protected = getattr(kv_cache_manager,
+                                   "select_protected_ready_onboard", None)
+        protected_req_id = (select_protected(self.active_requests, scheduler)
+                            if callable(select_protected) else None)
 
         deferred_oom_reqs: list[LlmRequest] = []
         refresh_ready = getattr(kv_cache_manager,
@@ -8067,13 +8078,18 @@ class PyExecutor:
                 req.py_kv_onboard_pending = True
                 deferred_oom_reqs.append(req)
 
+        if protected_req_id is None and callable(select_protected):
+            protected_req_id = select_protected(self.active_requests, scheduler)
+        needs_protection = getattr(kv_cache_manager,
+                                   "needs_ready_onboard_protection",
+                                   False) is True
+
         is_inflight_fn = getattr(kv_cache_manager,
                                  "is_context_onboard_inflight", None)
         is_ready_fn = getattr(kv_cache_manager, "is_context_onboard_ready",
                               None)
         is_bypassed_fn = getattr(kv_cache_manager,
                                  "is_context_onboard_bypassed", None)
-        scheduler = getattr(self, "scheduler", None)
         if is_ready_fn is None:
             for req_id in just_finished_ids:
                 host_verified_at[req_id] = now
@@ -8086,8 +8102,13 @@ class PyExecutor:
                     if (scheduler is None
                             or scheduler.is_request_in_schedulable_state(req)):
                         schedulable_ready += 1
-        budget = min(max(0, limit - num_inflight),
-                     max(0, 2 * limit - num_inflight - schedulable_ready))
+        if protected_req_id is not None:
+            budget = 0
+        elif needs_protection:
+            budget = max(0, 1 - num_inflight)
+        else:
+            budget = min(max(0, limit - num_inflight),
+                         max(0, 2 * limit - num_inflight - schedulable_ready))
         byte_budget = getattr(kv_cache_manager, "context_onboard_byte_budget",
                               0)
         if not isinstance(byte_budget, int) or byte_budget < 0:
@@ -8120,7 +8141,15 @@ class PyExecutor:
             budget = 0
 
         head_rechecks_left = limit
-        for req in self.active_requests:
+        launch_prio = getattr(kv_cache_manager, "onboard_launch_priority", None)
+        failed_protected = getattr(kv_cache_manager,
+                                   "_failed_protected_onboard_ids", None)
+        scan_requests = (sorted(self.active_requests,
+                                key=lambda r: launch_prio(r, scheduler))
+                         if callable(launch_prio) and
+                         (needs_protection or bool(failed_protected)) else
+                         self.active_requests)
+        for req in scan_requests:
             req_id = req.py_request_id
             if (not req.is_first_context_chunk or req.is_dummy
                     or req_id in kv_cache_manager.kv_cache_map):
@@ -8234,7 +8263,7 @@ class PyExecutor:
                                         or _over_onboard_byte_budget()):
                     deferred_oom_reqs.append(req)
 
-        if deferred_oom_reqs:
+        if deferred_oom_reqs and protected_req_id is None:
             PyExecutor._maybe_release_oom_context_onboard(
                 self, kv_cache_manager, deferred_oom_reqs, inflight_ids,
                 host_verified_at, now)
@@ -14719,9 +14748,14 @@ class PyExecutor:
         Returns:
             The number of active requests eligible for scheduling.
         """
+        can_gate_onboards = (self._is_kv_manager_v2 and getattr(
+            self.kv_cache_manager, "context_onboard_gating_enabled", False)
+                             is True)
         if (not self._enable_scheduler_aware_adp_dummy
                 or self.kv_cache_transceiver is None):
             if self.kv_cache_transceiver is None:
+                if not can_gate_onboards:
+                    return len(self.active_requests)
                 return sum(
                     1 for req in self.active_requests
                     if not is_context_request_waiting_for_kv_onboard(req))
@@ -14733,8 +14767,9 @@ class PyExecutor:
             return sum(
                 1 for req in self.active_requests
                 if not (req.is_disagg_generation_init_state
-                        or req.is_disagg_generation_transmission_in_progress
-                        or is_context_request_waiting_for_kv_onboard(req)))
+                        or req.is_disagg_generation_transmission_in_progress or
+                        (can_gate_onboards
+                         and is_context_request_waiting_for_kv_onboard(req))))
 
         return sum(1 for req in self.active_requests
                    if self.scheduler.is_request_in_schedulable_state(req))

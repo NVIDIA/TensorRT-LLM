@@ -5838,12 +5838,14 @@ def test_encoder_decoder_disagg_wait_and_transfer_states_are_not_schedulable(sta
 
 
 def test_context_request_onboarding_from_disk_is_not_schedulable():
-    """Verify that a request waiting for disk reads leaves the rank unschedulable."""
+    """Verify onboarding gates schedulability when enabled and uses len() when disabled."""
     for with_transceiver, scheduler_aware in ((True, True), (False, True), (True, False)):
         stub = _make_adp_executor(
             enable_scheduler_aware_adp_dummy=scheduler_aware,
             enable_non_overlap_adp_forward_intent=False,
         )
+        stub._is_kv_manager_v2 = True
+        stub.kv_cache_manager.context_onboard_gating_enabled = True
         if not with_transceiver:
             stub.kv_cache_transceiver = None
         request = _make_adp_request(LlmRequestState.CONTEXT_INIT)
@@ -5856,6 +5858,19 @@ def test_context_request_onboarding_from_disk_is_not_schedulable():
 
         assert len(_recorded_dummy_calls(stub)) == 1
         assert len(stub.active_requests) == 2
+
+    class _NoIterList(list):
+        def __iter__(self):
+            raise AssertionError("disabled path must use len() without scanning active_requests")
+
+    disabled = _make_adp_executor(enable_non_overlap_adp_forward_intent=False)
+    disabled._is_kv_manager_v2 = True
+    disabled.kv_cache_manager.context_onboard_gating_enabled = False
+    disabled.kv_cache_transceiver = None
+    disabled_req = _make_adp_request(LlmRequestState.CONTEXT_INIT)
+    disabled_req.py_kv_onboard_pending = True
+    disabled.active_requests = _NoIterList([disabled_req])
+    assert disabled._count_schedulable_active_requests() == 1
 
 
 def test_decoder_context_waiting_for_encoder_output_is_not_counted():

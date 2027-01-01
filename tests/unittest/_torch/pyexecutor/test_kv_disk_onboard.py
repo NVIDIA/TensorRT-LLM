@@ -176,6 +176,9 @@ def _manager(
     manager._context_onboards = {}
     manager._ready_context_onboards = {}
     manager._onboard_bypass_request_ids = set()
+    manager._ready_onboard_evictions = 0
+    manager._protected_ready_onboard_req_id = None
+    manager._failed_protected_onboard_ids = set()
     manager._iter_onboarded_requests = 0
     manager._iter_onboard_failures = 0
     manager._iter_onboard_wait_s = 0.0
@@ -205,6 +208,7 @@ def _manager(
         cache_tier_list=list(cache_tier_list),
         any_remote_level_failed=False,
         disk_failure_count=0,
+        pending_disk_write_bytes=0,
         create_kv_cache=Mock(side_effect=list(kv_caches)),
         start_prefetch_reuse=Mock(side_effect=_start_prefetch_reuse),
         prefetch_reuse=Mock(return_value=True),
@@ -763,9 +767,14 @@ def test_scheduler_base_leaves_onboarding_requests_out():
 
 
 def _make_v2_scheduler_and_mgr(
-    *, recover_lost_kv_per_rank: bool = True, disk_tier_enabled: bool = False
+    *,
+    recover_lost_kv_per_rank: bool = True,
+    disk_tier_enabled: bool = False,
+    disk_prefetch_num_reqs: int = 2,
+    can_gate_context_onboards: bool = True,
 ):
     mgr = Mock()
+    mgr.dkv = None
     mgr.kv_connector_manager = None
     mgr.tokens_per_block = 64
     mgr.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
@@ -791,7 +800,15 @@ def _make_v2_scheduler_and_mgr(
     mgr.flush_deferred_closes.return_value = False
     mgr.any_remote_level_failed = False
     mgr.has_remote_cache_level = False
+    mgr.completion_admission_blocked.return_value = False
+    mgr.should_defer_context_for_disk_onboard.return_value = False
+    mgr._protected_ready_onboard_req_id = None
     mgr._disk_tier_enabled = disk_tier_enabled
+    mgr.disk_prefetch_num_reqs = disk_prefetch_num_reqs
+    mgr.can_gate_context_onboards = can_gate_context_onboards
+    mgr.context_onboard_gating_enabled = (
+        disk_tier_enabled and disk_prefetch_num_reqs > 0 and can_gate_context_onboards
+    )
     mgr.impl = SimpleNamespace(disk_failure_count=0)
 
     with patch(
@@ -827,6 +844,10 @@ def _make_v2_ctx_request(request_id: int, *, onboard_pending: bool = False) -> M
     req.is_last_context_chunk = True
     req.context_chunk_size = 0
     req.lora_task_id = None
+    req.cache_salt = None
+    req.is_dummy = False
+    req.is_attention_dp_dummy = False
+    req.is_disagg_generation_init_state = False
     req.is_context_init_state = True
     req.is_generation_in_progress_state = False
     req.is_generation_to_complete_state = False
@@ -841,7 +862,7 @@ def _make_v2_ctx_request(request_id: int, *, onboard_pending: bool = False) -> M
 
 def test_v2_scheduler_skips_onboarding_context_and_admits_when_ready():
     """Verify that KVCacheV2Scheduler.schedule_request honors py_kv_onboard_pending."""
-    sched, mgr = _make_v2_scheduler_and_mgr()
+    sched, mgr = _make_v2_scheduler_and_mgr(disk_tier_enabled=True)
     onboarding_req = _make_v2_ctx_request(1, onboard_pending=True)
     ready_req = _make_v2_ctx_request(2, onboard_pending=False)
 
@@ -858,9 +879,35 @@ def test_v2_scheduler_skips_onboarding_context_and_admits_when_ready():
     mgr.prepare_context.assert_called_once_with(onboarding_req)
 
 
+def test_v2_scheduler_skips_onboard_filter_when_gating_disabled():
+    """Verify disabled onboarding skips copying active requests while enabled filters them."""
+    reqs = [_make_v2_ctx_request(1), _make_v2_ctx_request(2)]
+    target = (
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2."
+        "drop_context_requests_waiting_for_kv_onboard"
+    )
+    for kwargs in (
+        {"disk_tier_enabled": False},
+        {"disk_tier_enabled": True, "disk_prefetch_num_reqs": 0},
+        {"disk_tier_enabled": True, "can_gate_context_onboards": False},
+    ):
+        sched, _ = _make_v2_scheduler_and_mgr(**kwargs)
+        with patch(target, side_effect=AssertionError("disabled path must not copy")):
+            assert [
+                r.py_request_id for r in sched.schedule_request(reqs, set()).context_requests
+            ] == [1, 2]
+
+    sched_on, _ = _make_v2_scheduler_and_mgr(disk_tier_enabled=True)
+    with patch(target, wraps=lambda rs: rs) as drop_spy:
+        assert [
+            r.py_request_id for r in sched_on.schedule_request(reqs, set()).context_requests
+        ] == [1, 2]
+    drop_spy.assert_called_once()
+
+
 def test_v2_scheduler_all_onboarding_does_not_trip_deadlock_detector():
     """Verify that waiting solely on disk onboarding does not trigger deadlock failure."""
-    sched, mgr = _make_v2_scheduler_and_mgr()
+    sched, mgr = _make_v2_scheduler_and_mgr(disk_tier_enabled=True)
     onboarding_req = _make_v2_ctx_request(1, onboard_pending=True)
 
     for _ in range(sched._DEADLOCK_STALL_ITERS + 5):
@@ -1341,19 +1388,28 @@ def test_path2b_deadlock_escape_valve_waits_for_pending_writes_then_releases_sin
     req2 = _context_request(52, lora_task_id=None, cache_salt=None)
     executor = _executor(manager, [req1, req2])
 
-    # While pending disk writes drain deferred host slots, keep both requests gated.
-    manager.impl.get_and_reset_disk_io_stats = Mock(
-        return_value=_disk_io_sample(pending_write_bytes=1 << 20)
+    # Pending write checks read pending_disk_write_bytes without draining I/O counters.
+    sample = _disk_io_sample(
+        read_bytes=4096, write_bytes=8192, read_ops=2, write_ops=3, read_errors=1, write_errors=2
     )
+    manager.impl.get_and_reset_disk_io_stats = Mock(return_value=sample)
+    manager.impl.pending_disk_write_bytes = 1 << 20
+    assert manager.has_pending_disk_writes() is True
+    assert manager.has_pending_disk_writes() is True
+    manager.impl.get_and_reset_disk_io_stats.assert_not_called()
+    drained = manager.impl.get_and_reset_disk_io_stats(include_pool_stats=True)
+    assert (drained.read_bytes, drained.write_bytes) == (4096, 8192)
+    assert (drained.read_ops, drained.write_ops) == (2, 3)
+    assert (drained.read_errors, drained.write_errors) == (1, 2)
+
+    # While pending disk writes drain deferred host slots, keep both requests gated.
     PyExecutor._prefetch_for_context_requests(executor)
     assert req1.py_kv_onboard_pending is True
     assert req2.py_kv_onboard_pending is True
     assert not manager.is_context_onboard_bypassed(51)
 
     # After pending writes drain to 0 with no other progressing work, release only req1.
-    manager.impl.get_and_reset_disk_io_stats = Mock(
-        return_value=_disk_io_sample(pending_write_bytes=0)
-    )
+    manager.impl.pending_disk_write_bytes = 0
     PyExecutor._prefetch_for_context_requests(executor)
     assert req1.py_kv_onboard_pending is False
     assert req2.py_kv_onboard_pending is True
@@ -1662,3 +1718,150 @@ def test_jit_guard_respects_dynamic_onboard_byte_budget(monkeypatch):
     assert req2.py_kv_onboard_pending is True
     assert manager.num_context_onboards == 1
     assert not manager.is_context_onboard_inflight(402)
+
+
+def _make_evicting_onboard_harness(
+    *, host_capacity: int, prefetch_limit: int, max_batch_size: int = 8, delay_polls: int = 2
+):
+    host_lru: list[int] = []
+    fail_ids: set[int] = set()
+
+    class _TrackedCache(_FakeKvCache):
+        def __init__(self, key: int):
+            super().__init__([])
+            self._key = key
+
+        def prefetch(self, target):
+            self.prefetch_targets.append(target)
+            if self._key in host_lru:
+                host_lru.remove(self._key)
+                host_lru.append(self._key)
+                self.statuses = [DiskReadStatus.OK]
+            else:
+                if len(host_lru) >= host_capacity:
+                    host_lru.pop(0)
+                host_lru.append(self._key)
+                self.statuses = [DiskReadStatus.PENDING] * delay_polls + [DiskReadStatus.OK]
+            return True
+
+    manager = _manager(prefetch_limit=prefetch_limit)
+    manager.__dict__.update(
+        _host_reserve_fraction=0.0,
+        dkv=None,
+        tokens_per_block=64,
+        block_reuse_policy=BlockReusePolicy.ALL_REUSABLE,
+        enable_partial_reuse=True,
+        enable_joint_kv_cache_reuse=False,
+        num_extra_kv_tokens=0,
+        _spec_recompute_tail=0,
+        _has_cp_helix=False,
+        inforward_snapshot_rows=0,
+        is_vswa=False,
+        can_share_inflight_prefix=False,
+        _completion_waiter=None,
+        _completion_waiter_seq=None,
+        _context_reuse_tokens=lambda req, _lim=None: [req.py_request_id],
+        context_replay_tokens=lambda _r: None,
+        probe_first_new_block_key=lambda _r: None,
+        resize_context=lambda _r, _n: True,
+        try_allocate_generation=lambda _r: True,
+    )
+    manager.impl.has_disk_resident_prefix = Mock(
+        side_effect=lambda _s, toks: toks[0] not in host_lru
+    )
+
+    def _start(_scope, toks, target):
+        was_host = toks[0] in host_lru
+        cache = _TrackedCache(toks[0])
+        cache.prefetch(target)
+        return (cache, 0 if was_host else 1)
+
+    def _prepare(req):
+        if req.py_request_id in fail_ids:
+            return False
+        manager.kv_cache_map[req.py_request_id] = SimpleNamespace(is_active=True)
+        manager.release_ready_context_onboard(req.py_request_id, admitted=True)
+        return True
+
+    manager.impl.start_prefetch_reuse = Mock(side_effect=_start)
+    manager.prepare_context = Mock(side_effect=_prepare)
+    sched = KVCacheV2Scheduler(
+        max_batch_size=max_batch_size,
+        max_num_tokens=1024,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+    )
+    return manager, sched, fail_ids
+
+
+@pytest.mark.parametrize("prefetch_limit", [1, 2])
+def test_eviction_protection_admits_competing_prefixes_with_single_slot_host(prefetch_limit):
+    """Verify delayed competing reads with one-prefix host capacity admit both requests."""
+    manager, sched, _ = _make_evicting_onboard_harness(
+        host_capacity=1, prefetch_limit=prefetch_limit
+    )
+    executor = _executor(manager, [_make_v2_ctx_request(1), _make_v2_ctx_request(2)])
+    executor.scheduler = sched
+    admitted: list[int] = []
+    for _ in range(14):
+        PyExecutor._prefetch_for_context_requests(executor)
+        for req in sched.schedule_request(executor.active_requests, set()).context_requests:
+            admitted.append(req.py_request_id)
+            executor.active_requests.remove(req)
+        if len(admitted) == 2:
+            break
+    assert set(admitted) == {1, 2}
+
+
+def test_eviction_protection_overlap_blocked_failed_limits_and_order():
+    """Verify normal overlap when both fit, blocked/failed end-of-pass, limits, and order."""
+    # Normal overlap when both prefixes fit in host memory.
+    manager, sched, _ = _make_evicting_onboard_harness(host_capacity=2, prefetch_limit=1)
+    executor = _executor(manager, [_make_v2_ctx_request(1), _make_v2_ctx_request(2)])
+    executor.scheduler = sched
+    for _ in range(2):
+        PyExecutor._prefetch_for_context_requests(executor)
+        assert sched.schedule_request(executor.active_requests, set()).context_requests == []
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.is_context_onboard_inflight(2)
+    assert [
+        r.py_request_id
+        for r in sched.schedule_request(executor.active_requests, set()).context_requests
+    ] == [1]
+    assert manager._ready_onboard_evictions == 0
+
+    # Blocked and failing requests end protection after the pass and do not starve an eligible peer.
+    manager, sched, fail_ids = _make_evicting_onboard_harness(host_capacity=1, prefetch_limit=1)
+    fail_ids.add(10)
+    blocked = _make_v2_ctx_request(12)
+    blocked.state = LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+    blocked.state_value = blocked.state.value
+    executor = _executor(manager, [blocked, _make_v2_ctx_request(10), _make_v2_ctx_request(11)])
+    executor.scheduler = sched
+    admitted: list[int] = []
+    for _ in range(20):
+        PyExecutor._prefetch_for_context_requests(executor)
+        out = sched.schedule_request(executor.active_requests, set())
+        assert manager._protected_ready_onboard_req_id is None
+        admitted.extend(r.py_request_id for r in out.context_requests)
+        if 11 in admitted:
+            break
+    assert 11 in admitted
+
+    # Protection respects completion order and max_batch_size.
+    manager, sched, _ = _make_evicting_onboard_harness(
+        host_capacity=2, prefetch_limit=2, max_batch_size=1, delay_polls=1
+    )
+    req_a, req_b = _make_v2_ctx_request(20), _make_v2_ctx_request(21)
+    assert manager.start_context_onboard(req_b) and manager.poll_context_onboards() == [req_b]
+    assert manager.start_context_onboard(req_a) and manager.poll_context_onboards() == [req_a]
+    manager._ready_onboard_evictions = 2
+    executor = _executor(manager, [req_a, req_b])
+    executor.scheduler = sched
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager._protected_ready_onboard_req_id == 21
+    assert [
+        r.py_request_id
+        for r in sched.schedule_request(executor.active_requests, set()).context_requests
+    ] == [21]
+    assert manager._protected_ready_onboard_req_id is None
