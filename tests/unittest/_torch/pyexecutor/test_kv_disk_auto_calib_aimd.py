@@ -154,10 +154,22 @@ class TestSlowLoopCalibration:
             assert ctrl.shortfall_slow_windows == 0
             assert dec_sat.reason == "slow_write_saturated_hold"
 
-    def test_slow_reserve_growth_after_two_pure_shortfall_windows_capped_at_0_25(self):
+    @pytest.mark.parametrize(
+        ("initial_onboard_share", "expected_floor_0_24", "expected_floor_0_25"),
+        [
+            pytest.param(0.50, 0.12, 0.125, id="share-0.50"),
+            pytest.param(0.80, 0.048, 0.05, id="share-0.80"),
+        ],
+    )
+    def test_slow_reserve_growth_after_two_pure_shortfall_windows_capped_at_0_25(
+        self,
+        initial_onboard_share: float,
+        expected_floor_0_24: float,
+        expected_floor_0_25: float,
+    ):
         ctrl = _make_controller(
             initial_reserve_fraction=0.22,
-            initial_onboard_share=0.50,
+            initial_onboard_share=initial_onboard_share,
         )
 
         # Window 1 pure shortfall (deferred == 0, req_ratio >= 0.05): streak = 1, no change.
@@ -171,9 +183,13 @@ class TestSlowLoopCalibration:
         )
         assert dec1.reserve_changed is False
         assert dec1.reserve_fraction == pytest.approx(0.22)
+        assert dec1.onboard_share == pytest.approx(initial_onboard_share)
+        assert dec1.evict_floor_fraction == pytest.approx(
+            max(0.04, 0.22 * (1.0 - initial_onboard_share))
+        )
         assert ctrl.shortfall_slow_windows == 1
 
-        # Window 2 pure shortfall: grows +0.02 -> 0.24; evict_floor follows 0.24 * (1 - 0.50) = 0.12.
+        # Window 2 pure shortfall: grows +0.02 -> 0.24 while keeping onboard_share static.
         dec2 = ctrl.update(
             DiskCalibWindowStats(
                 elapsed_s=4.0,
@@ -184,8 +200,8 @@ class TestSlowLoopCalibration:
         )
         assert dec2.reserve_changed is True
         assert dec2.reserve_fraction == pytest.approx(0.24)
-        assert dec2.onboard_share == pytest.approx(0.50)
-        assert dec2.evict_floor_fraction == pytest.approx(0.12)
+        assert dec2.onboard_share == pytest.approx(initial_onboard_share)
+        assert dec2.evict_floor_fraction == pytest.approx(expected_floor_0_24)
         assert ctrl.shortfall_slow_windows == 0
 
         # Two more pure shortfall windows clamp at 0.25.
@@ -201,6 +217,8 @@ class TestSlowLoopCalibration:
         )
         assert dec4.reserve_changed is True
         assert dec4.reserve_fraction == pytest.approx(0.25)
+        assert dec4.onboard_share == pytest.approx(initial_onboard_share)
+        assert dec4.evict_floor_fraction == pytest.approx(expected_floor_0_25)
 
         # Already capped at 0.25: reserve_changed must be False.
         ctrl.update(
@@ -215,6 +233,8 @@ class TestSlowLoopCalibration:
         )
         assert dec6.reserve_changed is False
         assert dec6.reserve_fraction == pytest.approx(0.25)
+        assert dec6.onboard_share == pytest.approx(initial_onboard_share)
+        assert dec6.evict_floor_fraction == pytest.approx(expected_floor_0_25)
 
     def test_slow_reserve_decay_after_eight_abundant_windows_floored_at_0_05(self):
         ctrl = _make_controller(initial_reserve_fraction=0.06)

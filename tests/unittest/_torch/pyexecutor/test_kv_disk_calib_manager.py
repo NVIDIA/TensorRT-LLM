@@ -165,6 +165,10 @@ def test_poll_disk_calib_step_forwards_io_counters_and_invokes_native_setter(
     prior_samples: list[SimpleNamespace] = []
     if drain_before_poll:
         prior_samples = list(manager.impl.get_and_reset_disk_io_stats.side_effect)
+        if callable(getattr(manager, "_collect_disk_io_stats", None)):
+            assert callable(drain_prior), (
+                "_drain_disk_io_stats must exist when _collect_disk_io_stats is present"
+            )
         if callable(drain_prior):
             manager.impl.get_and_reset_disk_io_stats = Mock(
                 side_effect=[s for p in prior_samples for s in (p, _io_sample())]
