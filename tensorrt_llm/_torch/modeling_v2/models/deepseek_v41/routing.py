@@ -20,8 +20,9 @@ text class, which refuses a context request that carries image input
 
 SM103 and SM107 run the NVFP4 checkpoint. TP16 as two TP8 attention replicas over MoE TP4 x EP4
 (four GPUs a tray, text input, speculative decoding only with an embedded DSpark draft) routes to
-``tep8_moe_tp4_ep2`` on SM103 and to ``flash_nvfp4__sm_107__tep16_moe_tp4_ep4`` on SM107. RTX PRO 6000 (sm120) runs the
-native release, whose routed experts are MXFP4, on one target: four ranks of one node,
+``flash_nvfp4__sm_107__tep16_moe_tp4_ep4`` on SM107; on SM103 only the GB300 low-latency generation server
+(``limits.ll_tep16_unmet``: one request, embedded DSpark k5 with rejection sampling) routes, to ``tep8_moe_tp4_ep2``.
+RTX PRO 6000 (sm120) runs the native release, whose routed experts are MXFP4, on one target: four ranks of one node,
 tensor-parallel attention, the experts split moe_tp2 x moe_ep2.
 """
 
@@ -39,6 +40,7 @@ from .limits import (
     default_refused,
     dep2_refused,
     dep_refused,
+    ll_tep16_unmet,
     serves_images,
     sm120_tp4_refused,
     tep8_refused,
@@ -205,7 +207,8 @@ def route(
     )
     # Which target the layout names; then that target's refusal list (``limits.py``) decides whether it runs this
     # deployment: every engine setting it does not implement is a reason, and ``NoTarget`` names them all.
-    # TP16 as two TP8 attention replicas over MoE TP4 x EP4: the tep8 target on SM103, the tep16 target on SM107
+    # TP16 as two TP8 attention replicas over MoE TP4 x EP4: the tep16 target on SM107, and on SM103 the tep8 target
+    # for the low-latency generation server only
     attention_replicas = (
         not sm120
         and not mapping.enable_attention_dp
@@ -251,6 +254,8 @@ def route(
             if mpi_disabled():
                 raise NoTarget(f"{platform} attention replicas require MPI")
             name, refused = "sm107_tep16" if sm107 else "tep8", tep8_refused(model_config, llm_args)
+            if not sm107:
+                refused += ll_tep16_unmet(model_config, sm_version=103)
         else:
             raise NoTarget(f"Unsupported SM107 layout or MoE backend for {split}")
     elif sm120:

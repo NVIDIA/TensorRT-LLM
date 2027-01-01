@@ -853,6 +853,46 @@ def tep8_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     return refused
 
 
+def ll_tep16_unmet(model_config: ModelConfig, *, sm_version: int) -> List[str]:
+    """The facts of the GB300 low-latency generation server, the tep8 target's one SM103 TP16 deployment, that this
+    deployment does not meet; [] on other GPUs and layouts."""
+    from tensorrt_llm._utils import normalize_disagg_role
+
+    mapping = model_config.mapping
+    if sm_version != 103 or not (
+        mapping.tp_size == 16 and mapping.moe_tp_size == mapping.moe_ep_size == 4
+    ):
+        return []
+    unmet = []
+    role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    if normalize_disagg_role(role) != "generation":
+        unmet.append(
+            f"TRTLLM_DISAGG_ROLE={role!r} (SM103 TP16 serves only a disaggregated generation server)"
+        )
+    if model_config.max_batch_size != 1:
+        unmet.append(
+            f"max_batch_size {model_config.max_batch_size} (SM103 TP16 serves one request at a time)"
+        )
+    graphs = tuple(model_config.cuda_graph_batch_sizes)
+    if graphs != (1,):
+        unmet.append(
+            f"CUDA graph batch sizes {graphs} (SM103 TP16 captures only the decode graph of batch 1)"
+        )
+    spec = model_config.spec_config
+    if not (
+        spec is not None
+        and spec.spec_dec_mode.is_dspark()
+        and spec.draft_is_embedded_in_target
+        and spec.max_draft_len == spec.block_size == 5
+        and spec.use_rejection_sampling
+    ):
+        unmet.append(
+            "speculative decoding other than an embedded DSpark draft with max_draft_len 5 and "
+            "use_rejection_sampling (SM103 TP16 verifies six rows a step)"
+        )
+    return unmet
+
+
 def sm120_tp4_refused(
     model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None
 ) -> List[str]:

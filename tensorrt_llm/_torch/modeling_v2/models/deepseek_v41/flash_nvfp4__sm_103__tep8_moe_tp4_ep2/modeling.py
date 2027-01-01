@@ -22,9 +22,10 @@ checkpoint's bytes and 32x32 scales: a TP piece of its intermediate width, or a 
 it to its routed partial sum before the layer's one all-reduce, which sums both. Dense weights and the mHC mixer keep
 their stored values.
 
-The same ModelCore serves TP16 on SM103 (`tensor_parallel_size: 16`, `moe_expert_parallel_size: 4`): two
-identical TP8 attention replicas (`ModelingV2Core.attn_mapping`), each with its own attention, head and draft, over
-the experts split 4-way tensor x 4-way expert parallel, whose MoE-finalize boundary sums all 16 ranks.
+The same ModelCore serves one TP16 deployment on SM103 (`tensor_parallel_size: 16`, `moe_expert_parallel_size: 4`),
+the GB300 low-latency generation server (`limits.ll_tep16_unmet`: one request, embedded DSpark k5 with rejection
+sampling): two identical TP8 attention replicas (`ModelingV2Core.attn_mapping`), each with its own attention, head and
+draft, over the experts split 4-way tensor x 4-way expert parallel, whose MoE-finalize boundary sums all 16 ranks.
 
 Composition. Attention (`attention.py`), the routed experts, the shared expert, the Hyper-Connection mixes,
 the clamped SwiGLU and the engram gate are built from entries: the family's own (`models/deepseek_v41/ops/
@@ -103,7 +104,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_remote_tail import (
     SOURCE,
-    csa2_disagg_role,
     csa2_remote_tail_floors,
     csa2_remote_tail_mode,
     csa2_remote_tail_policy,
@@ -212,7 +212,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, require_peer_memory, tep8_refused
+from ..limits import checkpoint_dir, ll_tep16_unmet, require_peer_memory, tep8_refused
 from ..loaders import load_head
 from ..ops.engram.engram_ll_allgather import (
     engram_ll_allgather,
@@ -278,24 +278,13 @@ class LoadFacts:
     """The deployment facts the SM103 low-latency forms depend on, fixed by `ModelingV2Core.__init__`."""
 
     sm103: bool = False  # the GPU is SM103
-    generation_role: bool = False  # a disaggregated generation server
-    single_request: bool = False  # max batch size 1 and one decode CUDA graph, of batch 1
     tp16_replicas: bool = False  # TP16 as two TP8 attention replicas over MoE TP4 x EP4
-    six_rows: bool = False  # a decode CUDA graph of six rows
-    dspark_k5_rs: bool = False  # embedded DSpark: five drafts, rejection sampling
 
     @property
     def ll_tep16(self) -> bool:
-        """The SM103 low-latency TP16 generation server, one request of six verify rows per decode step: the one
-        deployment that takes the SM103 forms."""
-        return (
-            self.sm103
-            and self.generation_role
-            and self.single_request
-            and self.tp16_replicas
-            and self.six_rows
-            and self.dspark_k5_rs
-        )
+        """The SM103 low-latency TP16 generation server, one request of six verify rows per decode step: the one SM103
+        TP16 deployment the target is built for (`limits.ll_tep16_unmet`), which takes the SM103 forms."""
+        return self.sm103 and self.tp16_replicas
 
 
 def _engram_side_gather_takes(gather, n: int, looked) -> bool:
@@ -1339,23 +1328,11 @@ class ModelingV2Core(DecoderModel):
             if self.mapping.tp_size == 16
             else self.mapping
         )
-        spec = model_config.spec_config
         self.facts = LoadFacts(
             sm103=get_sm_version() == 103,
-            generation_role=csa2_disagg_role() == "generation",
-            single_request=model_config.max_batch_size == 1
-            and tuple(model_config.cuda_graph_batch_sizes) == (1,),
             tp16_replicas=self.attn_mapping is not self.mapping
             and self.mapping.tp_size == 16
             and self.mapping.moe_tp_size == self.mapping.moe_ep_size == 4,
-            six_rows=LL_ROWS in graph_rows,
-            dspark_k5_rs=bool(
-                spec is not None
-                and spec.spec_dec_mode.is_dspark()
-                and spec.draft_is_embedded_in_target
-                and spec.max_draft_len == spec.block_size == 5
-                and spec.use_rejection_sampling
-            ),
         )
         # the engine's CSA2 cache manager takes its one-request generation forms on this server only
         model_config.extra_attrs["csa2_single_request_generation"] = self.facts.ll_tep16
@@ -2520,8 +2497,11 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         return hooks
 
     def __init__(self, model_config: ModelConfig):
-        # what routing declines (`limits.tep8_refused`), for a construction routing did not see: `auto` then falls back
-        refused = tep8_refused(model_config)
+        # what routing declines (`limits.tep8_refused`, `limits.ll_tep16_unmet`), for a construction routing did not
+        # see: `auto` then falls back
+        refused = tep8_refused(model_config) + ll_tep16_unmet(
+            model_config, sm_version=get_sm_version()
+        )
         if refused:
             raise NoTarget(f"the deepseek_v41 tep8 target does not implement: {'; '.join(refused)}")
         require_peer_memory(model_config)

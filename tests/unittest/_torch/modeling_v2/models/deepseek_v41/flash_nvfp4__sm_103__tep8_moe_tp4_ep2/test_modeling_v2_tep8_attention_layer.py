@@ -25,15 +25,8 @@ SM103 = pytest.mark.skipif(
 )
 att = importlib.import_module(f"{TARGET}.attention")
 LoadFacts = importlib.import_module(f"{TARGET}.modeling").LoadFacts
-# The low-latency TEP16 generation server, the deployment that takes the six-row forms
-LL_FACTS = LoadFacts(
-    sm103=True,
-    generation_role=True,
-    single_request=True,
-    tp16_replicas=True,
-    six_rows=True,
-    dspark_k5_rs=True,
-)
+# The low-latency TEP16 generation server, the one SM103 TP16 deployment, which takes the six-row forms
+LL_FACTS = LoadFacts(sm103=True, tp16_replicas=True)
 rope_mod = importlib.import_module(
     "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope"
 )

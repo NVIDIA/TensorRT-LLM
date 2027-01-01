@@ -268,6 +268,11 @@ _SM107 = (10, 7)
 _DEP16 = dict(world_size=16, tp_size=16, moe_ep_size=16, gpus_per_node=4)
 _TEP16 = dict(world_size=16, tp_size=16, moe_ep_size=4, gpus_per_node=4)
 _EMBEDDED = object()
+# An embedded DSpark draft of five tokens with rejection sampling
+_EMBEDDED_K5_RS = object()
+# The GB300 low-latency generation server, the one SM103 TP16 deployment the tep8 target serves
+_LL_TEP16 = dict(mapping=_TEP16, spec=_EMBEDDED_K5_RS, env={"TRTLLM_DISAGG_ROLE": "generation"},
+                 model=dict(max_batch_size=1, cuda_graph_batch_sizes=(1,)))  # fmt: skip
 
 CASES = [
     _case("sm107-dep2", "dep2", target=_SM107_DEP2_TARGET, spec=_EMBEDDED, sm=_SM107,
@@ -300,12 +305,19 @@ CASES = [
           model=dict(moe_backend="MEGAMOE_CUTEDSL"), args=_megamoe()),
     _case("sm107-dep16-unresolved", "dep8", "resolved MEGAMOE_CUTEDSL", spec=None, mapping=_DEP16,
           sm=_SM107, model=dict(moe_backend="TRTLLM"), args=_megamoe()),
-    _case("sm103-tep16", "tep8", spec=_EMBEDDED, mapping=_TEP16),
+    _case("sm103-tep16", "tep8", **_LL_TEP16),
+    # each fact of the low-latency server unmet: SM103 TP16 keeps the built-in model
+    _case("sm103-tep16-aggregated", "tep8", "disaggregated generation server", **dict(_LL_TEP16, env={})),
+    _case("sm103-tep16-batch", "tep8", "max_batch_size 2",
+          **dict(_LL_TEP16, model=dict(max_batch_size=2, cuda_graph_batch_sizes=(1,)))),
+    _case("sm103-tep16-graphs", "tep8", "CUDA graph batch sizes",
+          **dict(_LL_TEP16, model=dict(max_batch_size=1, cuda_graph_batch_sizes=(1, 2)))),
+    _case("sm103-tep16-draft", "tep8", "max_draft_len 5 and use_rejection_sampling", **dict(_LL_TEP16, spec=_EMBEDDED)),
     _case("sm103-tep16-unbound-draft", "tep8", "embedded DSpark", mapping=_TEP16),
     _case("sm107-tep16", "tep8", target=_SM107_TEP16_TARGET, spec=_EMBEDDED, mapping=_TEP16, sm=_SM107),
     # an instance on MPI ranks 4-19 of a shared communicator: the replica communicators would collide
-    _case("sm103-tep16-mpi-offset", "tep8", "shared MPI communicator", spec=_EMBEDDED,
-          mapping=dict(_TEP16, rank=4, mpi_rank_offset=4)),
+    _case("sm103-tep16-mpi-offset", "tep8", "shared MPI communicator",
+          **dict(_LL_TEP16, mapping=dict(_TEP16, rank=4, mpi_rank_offset=4))),
     _case("sm107-tep16-mpi-offset", "tep8", "shared MPI communicator", spec=_EMBEDDED,
           mapping=dict(_TEP16, rank=4, mpi_rank_offset=4), sm=_SM107),
     _case("sm107-dep16-fused-shared", "dep8", "separate shared expert", spec=None,
@@ -595,6 +607,7 @@ def test_routing(case, monkeypatch, tmp_path):
 
     monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: case["mnnvl"]))
     monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
     if case["sm"] == _SM107 or _TEP16.items() <= case["mapping"].items():
@@ -604,11 +617,16 @@ def test_routing(case, monkeypatch, tmp_path):
         monkeypatch.setattr(
             "tensorrt_llm._torch.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE", True
         )
-    if case["spec"] is _EMBEDDED:
+    if case["spec"] is _EMBEDDED or case["spec"] is _EMBEDDED_K5_RS:
         (tmp_path / "model.safetensors.index.json").write_text(
             '{"weight_map": {"mtp.0.norm.weight": "model.safetensors"}}'
         )
-        spec = DSparkDecodingConfig(max_draft_len=4, speculative_model=str(tmp_path))
+        draft = (
+            dict(max_draft_len=5, block_size=5, use_rejection_sampling=True)
+            if case["spec"] is _EMBEDDED_K5_RS
+            else dict(max_draft_len=4)
+        )
+        spec = DSparkDecodingConfig(**draft, speculative_model=str(tmp_path))
         quant = QuantConfig(
             quant_algo=QuantAlgo.FP8_BLOCK_SCALES, kv_cache_quant_algo=QuantAlgo.FP8
         )
