@@ -358,9 +358,9 @@ class CeTransport:
         self._unfinished = False
         return True
 
-    def ready(self, *, control_group: dist.ProcessGroup | None = None) -> bool:
+    def ready(self) -> bool:
         """Compatibility alias for collective recover(). Every rank must participate."""
-        return self.recover(control_group=control_group)
+        return self.recover()
 
     def close(self) -> None:
         """Collectively release the pool after all captured graphs using it have been retired."""

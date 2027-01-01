@@ -719,7 +719,7 @@ def _state_logic(rank, world_size, device):
         state.note_row_consumer(100, 5120)
     with pytest.raises(ValueError, match="N must be >= 1"):
         state.note_row_consumer(128, 0)
-    assert state.consumer_ks == {640, 1280, 3456} and state.consumer_ns == {5120}
+    assert state.consumer_ns == {5120}
     plan = TokenShardPlan.build(1, 8, world_size, rank)
     state.prepare(plan)  # probes: a gloo group is not a CUDA NCCL group
     assert not state.effective and "transport unavailable" in state.reason
@@ -736,28 +736,6 @@ def _state_logic(rank, world_size, device):
     with pytest.raises(RuntimeError, match="not effective"):
         _OP(x, sf, w, ws, bias, name, rank, world_size, 1, 8, plan.padded_seq_len)
 
-    # Refused collective recovery disables CE and preserves the NCCL fallback.
-    # No boundary was opened, so reset must not run.
-    def _raise_resync(*args):
-        raise ce_workspace.CeUnavailableError("shared transport recovery failed")
-
-    def _no_reset():
-        raise AssertionError("reset() must not run for a recovery refusal")
-
-    state.effective = True
-    state.transport = SimpleNamespace(
-        boundary=lambda slot: ce_workspace.CeWorkspace.boundary(state.transport, slot),
-        tp_size=world_size,
-        rank=rank,
-        covers=lambda layout: True,
-        begin=_raise_resync,
-        reset=_no_reset,
-    )
-    with pytest.raises(ce_workspace.CeUnavailableError, match="recovery failed"):
-        _OP(x, sf, w, ws, bias, name, rank, world_size, 1, 8, plan.padded_seq_len)
-    assert not state.effective and "recovery failed" in state.reason
-    assert len(recorder.warnings) == 1  # one warning per state: the probe's
-    state.transport = None
     release_rs_state(name)
     with pytest.raises(KeyError):
         get_rs_state(name)

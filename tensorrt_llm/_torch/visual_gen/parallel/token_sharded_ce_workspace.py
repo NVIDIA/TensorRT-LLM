@@ -35,10 +35,6 @@ def _is_capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
-class CeUnavailableError(RuntimeError):
-    """CE is unavailable before a boundary opens; recovery failures require worker exit."""
-
-
 class CeRestartRequiredError(CeTransportUnrecoverableError):
     """Token-sharded CE failure that requires a process-group restart."""
 
@@ -187,14 +183,12 @@ class CeWorkspace:
     def boundary(self, slot: int) -> Iterator[None]:
         """Complete the slot on success; reset and propagate any interrupted execution.
 
-        The body must issue or begin the boundary so interruptions during setup also unwind
-        through this scope. A recovery refusal leaves the workspace idle and needs no reset.
+        The body must open the boundary so interrupted setup also unwinds through this scope.
+        Reuse requires an explicit collective drain after an eager interruption.
         """
         try:
             yield
             self.done(slot)
-        except CeUnavailableError:
-            raise
         except BaseException:
             try:
                 self.reset()
@@ -354,7 +348,7 @@ class CeWorkspace:
             ):
                 self._fail_group("CE workspace has inconsistent or captured interrupted boundaries")
             try:
-                recovered = self.ce.ready(control_group=self._control_group)
+                recovered = self.ce.recover(control_group=self._control_group)
             except Exception as exc:
                 self._fail_group(f"Shared CE transport recovery failed: {exc}")
             except BaseException:
@@ -455,8 +449,8 @@ class CeState(Generic[_Workspace]):
         self.rank: int = dist.get_rank(group)
         self.effective: bool = False
         """bool: Whether the protocol is selected for the current shape. False before a
-        successful probe, for shapes exceeding captured capacity, after :meth:`disable` and
-        after :meth:`close`; the caller keeps its NCCL path."""
+        successful probe, for shapes exceeding captured capacity, and after :meth:`close`.
+        The caller keeps its NCCL path."""
         self.reason: str = "not probed yet"
         """str: Why the protocol is not effective, or "" while it is."""
         self.pool: SymmMemPool | None = None
@@ -466,12 +460,26 @@ class CeState(Generic[_Workspace]):
         self._available = False
         self._closed = False
         self._warned = False  # the one fallback warning of this state
+        self._counter = 0
         self._what = type(self).__name__
         self._device = (
             torch.device("cuda", torch.cuda.current_device())
             if torch.cuda.is_available()
             else torch.device("cpu")
         )
+
+    def begin_forward(self) -> None:
+        """Check readiness and reset the completed-boundary slot sequence."""
+        if self.transport is not None:
+            self.transport.require_ready()
+        self._counter = 0
+
+    def next_slot(self) -> int:
+        """Select storage for the next boundary after the previous boundary completes."""
+        slots = self.transport.slots if self.transport is not None else 1
+        slot = self._counter % slots
+        self._counter += 1
+        return slot
 
     # --- registry -----------------------------------------------------------------------------
 
@@ -584,18 +592,6 @@ class CeState(Generic[_Workspace]):
                 f"{self._what}: the state of group {self.group_name!r} is closed; build a new one "
                 "for further calls."
             )
-
-    def disable(self, reason: str) -> None:
-        """Take the group off the protocol for the rest of the state's lifetime (``effective``
-        False, ``reason`` set, the one warning if none was given yet); the pools stay allocated
-        until :meth:`close`. Only safe before CE work is enqueued; failed recovery instead
-        requires worker exit and process-group restart."""
-        self._available = self.effective = False
-        self.reason = reason
-        self._warn(
-            f"{self._what} disabled for group {self.group_name!r} ({reason}); keeping the NCCL "
-            "path."
-        )
 
     def close(self) -> None:
         """Close the transport (releasing the pool; collective by symmetry when one exists),

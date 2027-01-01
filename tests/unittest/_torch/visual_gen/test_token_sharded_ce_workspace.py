@@ -89,7 +89,7 @@ class _Transport:
         else:
             self.events.append("completion fence")
 
-    def ready(self, *, control_group=None):
+    def recover(self, *, control_group=None):
         self.events.append("recover")
         return self.recoverable
 
@@ -474,14 +474,15 @@ def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch,
     assert isinstance(caught.value, ws.CeTransportUnrecoverableError)
     assert "recover" not in ce.events
 
-    def unexpected(*args: object, **kwargs: object) -> None:
-        pytest.fail("fatal workspaces must not enter another collective or release their pool")
-
-    monkeypatch.setattr(ws.dist, "all_gather_object", unexpected)
-    monkeypatch.setattr(ce, "close", unexpected)
+    forbidden = []
+    monkeypatch.setattr(
+        ws.dist, "all_gather_object", lambda *args, **kwargs: forbidden.append("agreement")
+    )
+    monkeypatch.setattr(ce, "close", lambda: forbidden.append("close"))
     for retry in (lambda: state.prepare(None), lambda: tp.before_forward(None, ()), tp.close):
         with pytest.raises(ws.CeRestartRequiredError, match="restart the process group"):
             retry()
+    assert forbidden == []
     assert not ce.pool.released and "recover" not in ce.events
 
 
@@ -504,7 +505,7 @@ def test_failed_recovery_cannot_be_retried(monkeypatch: pytest.MonkeyPatch, fail
     if failure_at.startswith("agreement"):
         monkeypatch.setattr(ws.dist, "all_gather_object", fail)
     else:
-        monkeypatch.setattr(ce, "ready", fail)
+        monkeypatch.setattr(ce, "recover", fail)
     if failure_at.endswith("interrupt"):
         with pytest.raises(KeyboardInterrupt) as caught:
             workspace.drain()
@@ -517,7 +518,7 @@ def test_failed_recovery_cannot_be_retried(monkeypatch: pytest.MonkeyPatch, fail
         pytest.fail("fatal recovery must never retry control or device collectives")
 
     monkeypatch.setattr(ws.dist, "all_gather_object", unexpected)
-    monkeypatch.setattr(ce, "ready", unexpected)
+    monkeypatch.setattr(ce, "recover", unexpected)
     with pytest.raises(ws.CeRestartRequiredError):
         workspace.drain()
 
@@ -1023,9 +1024,6 @@ def test_oversized_shape_keeps_captured_pool_and_uses_nccl(
     assert mode == "copy_engine" and state.reason == ""
     with tp.graph_replay():
         assert view.data_ptr() == workspace.view((0, "captured"), lambda: None).data_ptr()
-    state.disable("permanently disabled")
-    state.prepare(SimpleNamespace(local_rows=4))
-    assert not state.effective and not state._available
     tp.close()
 
 
@@ -1223,7 +1221,7 @@ def test_workspace_capture_has_no_host_collectives(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(ws, "_is_capturing", lambda: True)
     monkeypatch.setattr(ws.dist, "all_gather_object", unexpected)
-    monkeypatch.setattr(ce, "ready", unexpected)
+    monkeypatch.setattr(ce, "recover", unexpected)
     with workspace.boundary(0):
         workspace.open(0, [])
     assert workspace._captured
@@ -1403,7 +1401,7 @@ class _CollectivePool(_Pool):
 
 
 class _CollectiveTransport(_Transport):
-    def ready(self, *, control_group=None) -> bool:
+    def recover(self, *, control_group=None) -> bool:
         self.events.append("recover")
         verdicts = [False] * self.pool.world_size
         ws.dist.all_gather_object(verdicts, self.recoverable, group=control_group)
@@ -1453,11 +1451,8 @@ def _exercise_collective_drain(rank: int, control_group: ws.dist.ProcessGroup) -
                 with pytest.raises(ws.CeRestartRequiredError, match="replay submissions differ"):
                     workspace.drain()
             elif outcome in ("mixed", "capture"):
-                with pytest.raises(
-                    ws.CeRestartRequiredError, match="restart the process group"
-                ) as caught:
+                with pytest.raises(ws.CeRestartRequiredError, match="restart the process group"):
                     workspace.drain()
-                assert not isinstance(caught.value, ws.CeUnavailableError)
             elif outcome == "refuse":
                 with pytest.raises(ws.CeRestartRequiredError, match="could not recover"):
                     workspace.drain()
@@ -1472,33 +1467,9 @@ def _exercise_collective_drain(rank: int, control_group: ws.dist.ProcessGroup) -
             assert ce.pool.released
 
 
-def _exercise_transport_recovery(rank: int, control_group: ws.dist.ProcessGroup) -> None:
-    # Run the transport's host preflight with simulated GPU work and real Gloo agreement.
-    for outcome in ("recover", "disabled", "epoch", "launch", "unmatched"):
-        transport = ws.CeTransport.__new__(ws.CeTransport)
-        transport.pool = SimpleNamespace(world_size=2, rank=rank, group=object())
-        transport._expected = None
-        transport._enabled = outcome != "disabled" or rank == 0
-        transport._completed = int(outcome == "epoch" and rank == 1)
-        transport._unfinished = True
-        transport._can_drain = True
-        transport._launch_pending = outcome == "launch" and rank == 1
-        transport._sent = set()
-        transport._received = {(1, 0)} if outcome == "unmatched" and rank == 0 else set()
-        finished = []
-        with (
-            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
-            patch.object(transport, "_finish", lambda: finished.append(True)),
-        ):
-            if outcome == "unmatched":
-                with pytest.raises(RuntimeError, match="lacks a matching signal"):
-                    transport.ready(control_group=control_group)
-            else:
-                assert transport.ready(control_group=control_group) == (outcome == "recover")
-        assert bool(finished) == (outcome == "recover")
-
-
 def _collective_shutdown_worker(rank: int, rendezvous: str) -> None:
+    from ce_transport_test_utils import _exercise_transport_recovery
+
     ws.dist.init_process_group(
         "gloo",
         init_method=rendezvous,

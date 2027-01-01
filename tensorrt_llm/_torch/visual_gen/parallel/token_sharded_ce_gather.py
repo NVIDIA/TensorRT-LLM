@@ -22,8 +22,8 @@ select payload storage; one boundary is active at a time on an ordered compute s
 
 Reserve the largest workspace eagerly before CUDA graph capture. Captured allocations
 cannot grow until all graphs using them are retired. Interrupted eager boundaries use
-collective transport recovery on the next use; mixed completion or unmatched device
-waits require restarting the process group at its deadline.
+explicit collective drain before reuse. Mixed completion or unmatched device waits
+require restarting the process group at its deadline.
 """
 
 import math
@@ -40,7 +40,7 @@ from tensorrt_llm.math_utils import pad_up
 from ...modules.linear import FP8BlockScalesLinearMethod, Linear
 from .ce_transport import CeTransport
 from .symm_mem_pool import DEFAULT_ALIGN, DEFAULT_TIMEOUT_MS
-from .token_sharded_ce_workspace import CeState, CeUnavailableError, CeWorkspace, _is_capturing
+from .token_sharded_ce_workspace import CeState, CeWorkspace, _is_capturing
 from .token_sharded_tp import FP8_BLOCK_SIZE, drop_padding, fp8_ce_device_error, fp8_scale_cols
 
 if TYPE_CHECKING:
@@ -509,7 +509,6 @@ class CeGatherState(CeState[CeAllGather]):
     ) -> None:
         super().__init__(group, group_name, timeout_ms=timeout_ms, control_group=control_group)
         self.consumer_ks: set[int] = set()
-        self._counter = 0
 
     @property
     def tp_size(self) -> int:
@@ -585,18 +584,6 @@ class CeGatherState(CeState[CeAllGather]):
             and self.consumer_ks
             and not transport.covers(RegionLayout(plan.local_rows, max(self.consumer_ks)))
         )
-
-    def begin_forward(self) -> None:
-        """Start a forward: the previous boundary chain must be complete; slots restart at 0."""
-        if self.transport is not None:
-            self.transport.require_ready()
-        self._counter = 0
-
-    def next_slot(self) -> int:
-        """The slot of the next boundary, reused after completion."""
-        slot = self._counter % SLOTS
-        self._counter += 1
-        return slot
 
     # --- probe --------------------------------------------------------------------------------
 
@@ -754,16 +741,12 @@ def ce_gather_gemms_impl(
         for w in weights
     ]
     slot = state.next_slot()
-    try:
-        with transport.boundary(slot):
-            transport.issue(x_fp8, x_sf, slot)
-            for src in (tp_rank, *transport.consume_order):
-                a_fp8, a_sf = transport.chunk(src, slot)
-                for weight, scale, out in zip(weights, weight_scales, outputs):
-                    fp8_block_gemm_out(a_fp8, a_sf, weight, scale, out[src * m : (src + 1) * m])
-    except CeUnavailableError as exc:
-        state.disable(str(exc))
-        raise
+    with transport.boundary(slot):
+        transport.issue(x_fp8, x_sf, slot)
+        for src in (tp_rank, *transport.consume_order):
+            a_fp8, a_sf = transport.chunk(src, slot)
+            for weight, scale, out in zip(weights, weight_scales, outputs):
+                fp8_block_gemm_out(a_fp8, a_sf, weight, scale, out[src * m : (src + 1) * m])
     result = []
     for out, bias in zip(outputs, biases):
         if bias is None:

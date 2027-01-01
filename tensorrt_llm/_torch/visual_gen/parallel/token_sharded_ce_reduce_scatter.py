@@ -22,8 +22,8 @@ select payload storage; one boundary is active at a time on an ordered compute s
 
 Reserve the largest workspace eagerly before CUDA graph capture. Captured allocations
 cannot grow until all graphs using them are retired. Interrupted eager boundaries use
-collective transport recovery on the next use; mixed completion or unmatched device
-waits require restarting the process group at its deadline.
+explicit collective drain before reuse. Mixed completion or unmatched device waits
+require restarting the process group at its deadline.
 """
 
 import functools
@@ -44,7 +44,7 @@ from .token_sharded_ce_gather import (
     mn_major_scales,
     validate_fp8_block_consumer,
 )
-from .token_sharded_ce_workspace import CeState, CeUnavailableError, CeWorkspace, _is_capturing
+from .token_sharded_ce_workspace import CeState, CeWorkspace, _is_capturing
 from .token_sharded_tp import FP8_BLOCK_SIZE, fp8_ce_device_error, fp8_scale_cols
 
 if TYPE_CHECKING:
@@ -623,11 +623,8 @@ class CeReduceScatterState(CeState[CeReduceScatter]):
         control_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__(group, group_name, timeout_ms=timeout_ms, control_group=control_group)
-        self.consumer_ks: set[int] = set()
-        """set[int]: The noted row consumers' ``K_local`` (``in_features``)."""
         self.consumer_ns: set[int] = set()
         """set[int]: The noted row consumers' ``N`` (``out_features``), which size the pool."""
-        self._counter = 0
 
     @property
     def tp_size(self) -> int:
@@ -647,7 +644,6 @@ class CeReduceScatterState(CeState[CeReduceScatter]):
             )
         if out_features is not None and out_features < 1:
             raise ValueError(f"note_row_consumer: N must be >= 1; got {out_features}.")
-        self.consumer_ks.add(int(k_local))
         if out_features is not None:
             self.consumer_ns.add(int(out_features))
 
@@ -713,19 +709,6 @@ class CeReduceScatterState(CeState[CeReduceScatter]):
                 Bf16RowsRegionLayout(min(plan.local_rows, CHUNK_ROWS), max(self.consumer_ns))
             )
         )
-
-    def begin_forward(self) -> None:
-        """Start a forward: the previous boundary chain must be complete; slots restart at 0."""
-        if self.transport is not None:
-            self.transport.require_ready()
-        self._counter = 0
-
-    def next_slot(self) -> int:
-        """The slot of the next boundary (alternating over :data:`SLOTS`; reset by
-        :meth:`begin_forward`)."""
-        slot = self._counter % SLOTS
-        self._counter += 1
-        return slot
 
     # --- probe --------------------------------------------------------------------------------
 
@@ -875,24 +858,20 @@ def ce_gemm_reduce_scatter_impl(
     staging = torch.empty(
         ((tp_size - 1) * chunk_rows, n), dtype=torch.bfloat16, device=x_fp8.device
     )
-    try:
-        for start in range(0, m, chunk_rows):
-            count = min(chunk_rows, m - start)
-            slot = state.next_slot()
-            with transport.boundary(slot):
-                transport.begin(slot, Bf16RowsRegionLayout(count, n))
-                for i, dst in enumerate(transport.dest_order):
-                    rows = slice(dst * m + start, dst * m + start + count)
-                    block = staging[i * chunk_rows : i * chunk_rows + count]
-                    fp8_block_gemm_out(x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, block)
-                    transport.push(dst, slot, block)
-                rows = slice(tp_rank * m + start, tp_rank * m + start + count)
-                fp8_block_gemm_out(
-                    x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, transport.own_view(slot)
-                )
-                transport.wait_all(slot)
-                fixed_order_reduce_bf16(transport.partials(slot), bias, out[start : start + count])
-    except CeUnavailableError as exc:
-        state.disable(str(exc))
-        raise
+    for start in range(0, m, chunk_rows):
+        count = min(chunk_rows, m - start)
+        slot = state.next_slot()
+        with transport.boundary(slot):
+            transport.begin(slot, Bf16RowsRegionLayout(count, n))
+            for i, dst in enumerate(transport.dest_order):
+                rows = slice(dst * m + start, dst * m + start + count)
+                block = staging[i * chunk_rows : i * chunk_rows + count]
+                fp8_block_gemm_out(x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, block)
+                transport.push(dst, slot, block)
+            rows = slice(tp_rank * m + start, tp_rank * m + start + count)
+            fp8_block_gemm_out(
+                x_fp8[rows], mn_major_scales(x_sf[rows]), w_fp8, w_sf, transport.own_view(slot)
+            )
+            transport.wait_all(slot)
+            fixed_order_reduce_bf16(transport.partials(slot), bias, out[start : start + count])
     return out

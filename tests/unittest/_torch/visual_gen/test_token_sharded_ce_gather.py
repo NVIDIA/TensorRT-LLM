@@ -373,28 +373,6 @@ def _state_logic(rank, world_size, device):
     with pytest.raises(RuntimeError, match="not effective"):
         _OP(x, sf, w, ws, name, rank, world_size, 1, 8, plan.padded_seq_len)
 
-    # Refused collective recovery disables CE and preserves the NCCL fallback.
-    # No boundary was opened, so reset must not run.
-    def _raise_resync(*args):
-        raise ce_workspace.CeUnavailableError("shared transport recovery failed")
-
-    def _no_reset():
-        raise AssertionError("reset() must not run for a recovery refusal")
-
-    state.effective = True
-    state.transport = SimpleNamespace(
-        boundary=lambda slot: ce_workspace.CeWorkspace.boundary(state.transport, slot),
-        tp_size=world_size,
-        rank=rank,
-        consume_order=(),
-        issue=_raise_resync,
-        reset=_no_reset,
-    )
-    with pytest.raises(ce_workspace.CeUnavailableError, match="recovery failed"):
-        _OP(x, sf, w, ws, name, rank, world_size, 1, 8, plan.padded_seq_len)
-    assert not state.effective and "recovery failed" in state.reason
-    assert len(recorder.warnings) == 1  # one warning per state: the probe's
-    state.transport = None
     release_state(name)
     with pytest.raises(KeyError):
         get_state(name)
@@ -439,8 +417,6 @@ if __name__ == "__main__":
 
 @pytest.mark.parametrize("batch,seq,tp", [(1, 8, 2), (2, 5, 3), (1, 5, 4), (3, 7, 4)])
 def test_shared_op_one_exchange_all_readers_before_release(batch, seq, tp, monkeypatch):
-    from types import SimpleNamespace
-
     plan = TokenShardPlan.build(batch, seq, tp, 0)
     m, k = plan.local_rows, 128
     full = (

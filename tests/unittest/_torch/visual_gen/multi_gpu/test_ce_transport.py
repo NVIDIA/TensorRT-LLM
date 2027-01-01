@@ -11,6 +11,10 @@ import torch.distributed as dist
 
 from ._worker_pool import run_distributed
 
+__extra_import_path__ = [".."]
+
+from ce_transport_test_utils import _exercise_transport_recovery
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransport
 
@@ -19,6 +23,11 @@ def _exchange_and_recover(rank: int, world_size: int) -> None:
     from tensorrt_llm._torch.visual_gen.parallel import _wait_many, ce_transport
     from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransport
 
+    control_group = dist.new_group(backend="gloo")
+    try:
+        _exercise_transport_recovery(rank, control_group)
+    finally:
+        dist.destroy_process_group(control_group)
     device = torch.device("cuda", rank)
     with patch.object(
         ce_transport, "_peer_atomics_error", return_value="unavailable" if rank == 0 else ""
