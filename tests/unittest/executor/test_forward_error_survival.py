@@ -411,7 +411,7 @@ def test_overlap_retains_request_id_until_last_batch_is_processed(
     executor._sample_async = Mock(return_value=SimpleNamespace(sampler_event=Mock(), device=None))
     completed = False
 
-    def handle_responses(emit_first_iter: bool = True):
+    def handle_responses(emit_first_iter: bool = True, *, include_latest_logits: bool = False):
         nonlocal completed
         if completed:
             return []
