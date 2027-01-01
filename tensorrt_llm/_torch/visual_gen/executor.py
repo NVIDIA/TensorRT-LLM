@@ -1239,6 +1239,25 @@ def _exit_failed_worker(error: Exception) -> None:
     os._exit(1)
 
 
+def _set_worker_resource_tracker_cloexec() -> None:
+    """Keep the resource tracker pipe usable in the worker.
+
+    The spawned worker inherits the write end of the pipe that Python's
+    multiprocessing resource tracker reads. When PyTorch forks to launch
+    ``torch_shm_manager``, the child gets its own descriptor for that write
+    end. Close-on-exec closes the child's descriptor when it execs the
+    torch_shm_manager daemon. The worker can keep using its descriptor.
+
+    The tracker exits after all write descriptors for the pipe close.
+    If the daemon keeps its copy open, Python can hang waiting for the
+    tracker during shutdown. See https://github.com/python/cpython/issues/146313.
+    """
+    if os.name == "posix" and mp.parent_process() is not None and mp.get_start_method() == "spawn":
+        from multiprocessing import resource_tracker
+
+        os.set_inheritable(resource_tracker.getfd(), False)
+
+
 def run_diffusion_worker(
     rank: int,
     world_size: int,
@@ -1279,6 +1298,9 @@ def run_diffusion_worker(
     ``sender_failure_callback``: External rank zero can report a non-CE
     response-channel failure to its in-process coordinator.
     """
+    if not in_client_process:
+        _set_worker_resource_tracker_cloexec()
+
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
     # coordinator process with a pidfd where available and otherwise polls the

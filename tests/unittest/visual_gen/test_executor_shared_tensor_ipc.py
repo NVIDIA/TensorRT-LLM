@@ -20,6 +20,7 @@ from tensorrt_llm._torch.visual_gen.executor import (
     DiffusionExecutor,
     DiffusionRequest,
     DiffusionResponse,
+    _set_worker_resource_tracker_cloexec,
     find_free_port,
     run_diffusion_worker,
 )
@@ -31,6 +32,7 @@ from tensorrt_llm.visual_gen import VisualGenArgs, VisualGenParams
 def _producer(q, device):
     """Build a PipelineOutput, convert its media tensors to handle dicts, hand off."""
     try:
+        _set_worker_resource_tracker_cloexec()
         video = torch.arange(2 * 3 * 4 * 5 * 3, dtype=torch.uint8).reshape(2, 3, 4, 5, 3).to(device)
         audio = torch.randn(2, 2, 100).to(device)
         output = PipelineOutput(video=video, audio=audio, frame_rate=24.0)
