@@ -413,6 +413,10 @@ in `pre_reload_weights()`. Refresh the destination in place (`copy_`) so
 captured graphs still point at the updated tensors. Check both addresses and
 values: an unchanged `data_ptr()` cannot detect stale scales.
 
+Some kernels read packed copies that another library owns. A `copy_` into the
+source tensors does not change these copies. Write the new data into the copies
+too. For example, [b12x refit](b12x_refit.py) updates the copies of FlashInfer.
+
 For EPLB migration from host copies, register each migrating weight, block
 scale, scalar and bias via `register_all_parameter_slot_and_to_fix_weight_fns`.
 Size and index host staging by `get_load_expert_ids()`, not the rank's GPU
