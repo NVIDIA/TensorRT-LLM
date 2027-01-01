@@ -70,6 +70,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/dsa/test_modeling_v2_cute_hist_topk_op_matrix.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/dspark/test_modeling_v2_symm_vp_markov_ops.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/moe/test_modeling_v2_ml4_persistent_moe.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/ops/comm TIMEOUT (30)
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)

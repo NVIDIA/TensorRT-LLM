@@ -177,6 +177,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_all
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
     build_workspace as build_lamport_workspace,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.sharp_dual_allreduce_add_rmsnorm import (  # noqa: E501
+    SharpARWorkspace,
+    build_sharp_ar_workspace,
+    sharp_dual_allreduce_add_rmsnorm,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.symm_logits_gather import (
     build_workspace as build_logits_gather,
 )
@@ -210,6 +215,27 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequant
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.low_m_cublas_mm import (
     low_m_cublas_mm as cublas_mm,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.fused_fp8_shared_expert_low_m import (  # noqa: E501
+    MAX_ROWS as _FUSED_FP8_SHARED_MAX_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.fused_fp8_shared_expert_low_m import (  # noqa: E501
+    MIN_ROWS as _FUSED_FP8_SHARED_MIN_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.fused_fp8_shared_expert_low_m import (  # noqa: E501
+    fused_fp8_shared_expert_low_m,
+    precompile_fused_fp8_shared_expert_low_m,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.ml4_persistent_moe import (
+    MAX_ROWS as _PERSISTENT_TP4_MAX_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.ml4_persistent_moe import (
+    MIN_ROWS as _PERSISTENT_TP4_MIN_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.ml4_persistent_moe import (
+    ML4PersistentDecodeWorkspace,
+    build_persistent_tp4_workspace,
+    persistent_tp4_moe_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.renorm_moe_routing_op import (
     renorm_moe_routing_op,
@@ -328,6 +354,9 @@ _CTX_SMALL_DECODE_MAX_ROWS = 1024
 # Minimum context query rows and total indexer logit work (tc * n_k) for model-side TP query-split.
 _IX_QSPLIT_MIN_ROWS = 64
 _IX_QSPLIT_MIN_WORK = 60_000_000
+# Token-count envelope for TP4 fused dual-addend SHARP/Lamport all-reduce + residual + RMSNorm.
+_SHARP_AR_MIN_ROWS = 32
+_SHARP_AR_MAX_ROWS = 8192
 _UNSET = object()
 
 
@@ -493,6 +522,14 @@ def _precompile_target_gemv(
             precompile_ml4_gemv(
                 ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m, use_pdl=pdl
             )
+    if moe_layer is not None and core.max_num_tokens >= _FUSED_FP8_SHARED_MIN_ROWS:
+        shared_hi = min(_FUSED_FP8_SHARED_MAX_ROWS, core.max_num_tokens)
+        precompile_fused_fp8_shared_expert_low_m(
+            moe_layer.mlp_gu,
+            moe_layer.mlp_dn,
+            range(_FUSED_FP8_SHARED_MIN_ROWS, shared_hi + 1),
+            use_pdl=pdl,
+        )
     ssmax_buckets = [
         w for w in _ML4_GEMV_MMA_WIDTHS if w <= min(_ML4_WQ_SSMAX_MAX_TOKENS, core.max_num_tokens)
     ]
@@ -824,6 +861,8 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self._hist_workspace = None
         self._hist_buffers: dict[int, dict] = {}
         self._iss_logged_capture: set[int] = set()
+        self._persistent_tp4_ws: ML4PersistentDecodeWorkspace | None = None
+        self._sharp_ar_ws: SharpARWorkspace | None = None
         self._prefill = self._decode = self._decode_low_m = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
@@ -871,6 +910,40 @@ class MistralLarge4TpModelingV2(DecoderModel):
                     f"b3+={iss_l_thresh(self.tp_size, 3)})"
                 )
         self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
+        if (
+            resolved_disagg_role() != "context"
+            and self.tp_size == 4
+            and self.hidden == 6144
+            and self.num_experts == 128
+            and self.topk == 4
+            and self.local_experts == self.num_experts
+            and self.expert_offset == 0
+            and self.max_num_tokens >= _PERSISTENT_TP4_MIN_ROWS
+            and torch.cuda.get_device_capability(dev) == (10, 3)
+        ):
+            self._persistent_tp4_ws = build_persistent_tp4_workspace(
+                self.tp_rank,
+                self.tp_size,
+                self.local_experts,
+                self.moe_inter,
+                max_m=min(self.max_num_tokens, _PERSISTENT_TP4_MAX_ROWS),
+                eps=self.eps,
+                use_pdl=self._use_pdl,
+                device=torch.device("cuda", dev),
+            )
+        if (
+            self.tp_size == 4
+            and self.hidden == 6144
+            and self.max_num_tokens >= _SHARP_AR_MIN_ROWS
+            and torch.cuda.get_device_capability(dev) == (10, 3)
+        ):
+            self._sharp_ar_ws = build_sharp_ar_workspace(
+                self.tp_rank,
+                self.tp_size,
+                max_rows=min(self.max_num_tokens, _SHARP_AR_MAX_ROWS),
+                eps=self.eps,
+                use_pdl=self._use_pdl,
+            )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
         self._decode_low_m = LowMDecodeTarget(self, self._decode)
@@ -1648,10 +1721,8 @@ class PrefillTarget:
             mla_decode=core._mla_decode,
         )
 
-    def _mlp(self, o, L):
-        """This rank's share of the layer's MLP, a partial sum: the dense SwiGLU slice on the
-        dense layer; on a MoE layer every routed expert's width slice plus the shared expert's
-        slice."""
+    def _mlp_parts(self, o, L):
+        """Return ``(routed, shared)`` partials for a MoE layer, or ``(None, dense)`` for layer 0."""
         core = self.core
         gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
         codes, scale = silu_and_mul_fp8_quantize_1x128_packed_ue8m0(gu)
@@ -1660,7 +1731,7 @@ class PrefillTarget:
         )
         m = L.moe
         if m is None:
-            return shared
+            return None, shared
         logits = cublas_mm(o, m.router, None, torch.float32)
         ids, weights = renorm_moe_routing_op(logits, core.topk, torch.bfloat16)
         # One NVFP4 quantization under the layer's static scale serves every expert's slice on
@@ -1673,6 +1744,15 @@ class PrefillTarget:
             _MOE_ROUTING_METHOD, True, _MOE_ACT_SWIGLU, topk_weights=weights, topk_ids=ids,
             tune_max_num_tokens=core.max_num_tokens,
         )[0]  # fmt: skip
+        return routed, shared
+
+    def _mlp(self, o, L):
+        """This rank's share of the layer's MLP, a partial sum: the dense SwiGLU slice on the
+        dense layer; on a MoE layer every routed expert's width slice plus the shared expert's
+        slice."""
+        routed, shared = self._mlp_parts(o, L)
+        if routed is None:
+            return shared
         return torch.add(routed, shared)
 
     def _topk_buf(self, step, rows: int, tc: int, skip_ctx: bool, skip_gen: bool):
@@ -1758,10 +1838,25 @@ class PrefillTarget:
             o = cute_dsl_allreduce_add_rmsnorm(
                 partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
             )
-            mlp = self._mlp(o, L)
-            x = cute_dsl_allreduce_add_rmsnorm(
-                mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
-            )
+            if (
+                core._sharp_ar_ws is not None
+                and L.moe is not None
+                and _SHARP_AR_MIN_ROWS <= rows <= core._sharp_ar_ws.max_rows
+            ):
+                routed, shared = self._mlp_parts(o, L)
+                x = sharp_dual_allreduce_add_rmsnorm(
+                    routed,
+                    shared,
+                    residual,
+                    L.next_norm,
+                    torch.empty_like(shared),
+                    core._sharp_ar_ws,
+                )
+            else:
+                mlp = self._mlp(o, L)
+                x = cute_dsl_allreduce_add_rmsnorm(
+                    mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
+                )
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
@@ -2191,6 +2286,16 @@ class DecodeTarget:
     def _shared_mlp(self, o, L):
         """Dense layer-0 or shared-expert SwiGLU MLP using low-M tcgen05 GEMV with DeepGEMM fallback."""
         pdl = self.core._use_pdl
+        if (
+            L.moe is not None
+            and _FUSED_FP8_SHARED_MIN_ROWS <= o.shape[0] <= _FUSED_FP8_SHARED_MAX_ROWS
+            and fused_fp8_shared_expert_low_m.is_valid(
+                o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s
+            )
+        ):
+            return fused_fp8_shared_expert_low_m(
+                o, L.mlp_gu, L.mlp_gu_s, L.mlp_dn, L.mlp_dn_s, use_pdl=pdl
+            )
         gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s_r128c4, weight_scale_dg=L.mlp_gu_s, use_pdl=pdl)
         return ml4_mx_gemv_swiglu(
             gu, L.mlp_dn, L.mlp_dn_s_r128c4, weight_scale_dg=L.mlp_dn_s, use_pdl=pdl
@@ -2258,6 +2363,14 @@ class DecodeTarget:
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
         wo_ar = _wo_ar_for_rows(self._wo_ar_push, core.tp_size, rows)
+        use_persistent_tp4 = (
+            core._persistent_tp4_ws is not None
+            and _PERSISTENT_TP4_MIN_ROWS <= rows <= core._persistent_tp4_ws.max_m
+        )
+        use_sharp_ar = (
+            core._sharp_ar_ws is not None
+            and _SHARP_AR_MIN_ROWS <= rows <= core._sharp_ar_ws.max_rows
+        )
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss)
             partial = ml4_mx_gemv(
@@ -2281,6 +2394,40 @@ class DecodeTarget:
                 x = cute_dsl_allreduce_add_rmsnorm(
                     mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
                 )
+            elif use_persistent_tp4:
+                o = cute_dsl_allreduce_add_rmsnorm(
+                    partial,
+                    residual,
+                    L.ffn_norm,
+                    torch.empty_like(partial),
+                    core._lamport,
+                    skip_publish=(wo_ar is not None),
+                )
+                self._shared_fork.record()
+                with torch.cuda.stream(self._shared_stream):
+                    self._shared_fork.wait()
+                    o.record_stream(self._shared_stream)
+                    shared = self._shared_mlp(o, L)
+                    self._shared_join.record()
+                x = persistent_tp4_moe_op(
+                    o,
+                    L.moe.router_raw,
+                    L.moe.gscale,
+                    L.moe.fc1_w,
+                    L.moe.fc1_s,
+                    L.moe.fc2_w,
+                    L.moe.fc2_s,
+                    L.moe.out1,
+                    L.moe.out1_gate,
+                    L.moe.out2,
+                    shared,
+                    residual,
+                    L.next_norm,
+                    torch.empty_like(o),
+                    core._persistent_tp4_ws,
+                    spare_sms=8,
+                    shared_ready_event=self._shared_join,
+                )
             else:
                 o, xq, xs = allreduce_add_rmsnorm_nvfp4(
                     partial,
@@ -2291,9 +2438,24 @@ class DecodeTarget:
                     skip_publish=(wo_ar is not None),
                 )
                 routed, shared = self._routed_and_shared_mlp(o, L, xq, xs)
-                x = allreduce_add2_rmsnorm(
-                    routed, shared, residual, L.next_norm, torch.empty_like(shared), core._lamport
-                )
+                if use_sharp_ar:
+                    x = sharp_dual_allreduce_add_rmsnorm(
+                        routed,
+                        shared,
+                        residual,
+                        L.next_norm,
+                        torch.empty_like(shared),
+                        core._sharp_ar_ws,
+                    )
+                else:
+                    x = allreduce_add2_rmsnorm(
+                        routed,
+                        shared,
+                        residual,
+                        L.next_norm,
+                        torch.empty_like(shared),
+                        core._lamport,
+                    )
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x

@@ -160,6 +160,7 @@ _SM103_ORTHOGONAL_HOOK_FLAGS = (
     "context_onehot_index_fill",
     "sampler_d2h_side_stream",
     "spec_small_h2d",
+    "stage_decode_inputs",
 )
 
 
@@ -232,7 +233,7 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.h2d_changed_span is False
         assert hooks.steady_decode_prepare is False
         assert hooks.pack_spec_rng_uploads is False
-        assert hooks.stage_decode_inputs is False
+        assert hooks.stage_decode_inputs is True
         assert hooks.dspark_ancestral_override is False
         assert hooks.prompts_to_owners is expect_prompts_to_owners
         if expect_hbm_planner:

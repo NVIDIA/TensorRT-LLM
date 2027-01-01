@@ -628,20 +628,24 @@ _ONE_ROW_1M = dict(
 
 @pytest.mark.parametrize("layout", ["v2", "v1"])
 @pytest.mark.parametrize("head_dim", [128, 64])
-def test_triton_kcache_gather_parity_and_subwindow(layout: str, head_dim: int) -> None:
-    """Tiled Triton gather above TRITON_MIN_TOKENS matches reference bit-for-bit on V2 and V1."""
+@pytest.mark.parametrize("num_tokens", [4096, 60000])
+def test_triton_kcache_gather_parity_and_subwindow(
+    layout: str, head_dim: int, num_tokens: int
+) -> None:
+    """Tiled Triton gather at and above TRITON_MIN_TOKENS matches reference bit-for-bit."""
+    seq_len = max(num_tokens + 1024, 65536)
     spec = dict(
         head_dim=head_dim,
         tokens_per_block=32,
         layout=layout,
         pool_layers=8,
         pool_row=3,
-        num_blocks=2200,
-        seq_lens=[65536],
+        num_blocks=(seq_len // 32) + 128,
+        seq_lens=[seq_len],
         k_token_start=123,
-        num_tokens=60000,
+        num_tokens=num_tokens,
     )
-    built = _build_view(spec, seed=1030 + head_dim + int(layout == "v1"))
+    built = _build_view(spec, seed=1030 + head_dim + int(layout == "v1") + num_tokens)
     try:
         data, scale = op(*built.args)
         ref_data, ref_scale = op.reference(*built.args)

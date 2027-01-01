@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 #: Token-count crossover above which tiled Triton gather beats C++ indexerKCacheGatherUnifiedKernel.
-TRITON_MIN_TOKENS = 49152
+TRITON_MIN_TOKENS = 4096
 _LARGE_ROWS_THRESHOLD = 524288
 
 

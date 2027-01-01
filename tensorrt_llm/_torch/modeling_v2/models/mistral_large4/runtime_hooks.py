@@ -998,6 +998,7 @@ def _build_runtime_hooks(
         context_onehot_index_fill=True,
         sampler_d2h_side_stream=True,
         spec_small_h2d=True,
+        stage_decode_inputs=True,
     )
 
 
