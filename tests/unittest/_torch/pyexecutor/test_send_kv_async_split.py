@@ -229,7 +229,7 @@ def test_connector_release_without_transceiver_terminates_on_last_claim() -> Non
     executor.async_transfer_manager = Mock()
     executor.async_transfer_manager.end_transfer.return_value = True
     executor._terminate_request = Mock()
-    req = Mock()
+    req = Mock(py_request_terminated=False)
 
     PyExecutor._release_transfer(executor, req)
 
