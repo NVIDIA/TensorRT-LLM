@@ -351,7 +351,7 @@ def _named_bar(bar_id: int, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [],
-        f"bar.sync {bar_id}, {128};",
+        f"barrier.cta.sync {bar_id}, {128};",
         "",
         has_side_effects=True,
         is_align_stack=False,
@@ -874,7 +874,8 @@ def _commit_quantize(v, h, lane, warp, tidx, lane_addr, head_base, s_u15, s_k, s
     m = _warp_max_f32(_tree_max(bam))
     if lane == 0:
         s_cmax[warp] = m
-    cute.arch.barrier()
+    # Each warp group inlines this exchange at a different instruction.
+    prims.barrier_cta_sync(0, thread_count=THREADS)
     gmax = _tree_max([s_cmax[w] for w in range(8)])
     outer_new = _f_div(gmax, Float32(2688.0))
     t6 = _f_mul(Float32(6.0), _sel_eq0(outer_new, Float32(1.0), outer_new))
@@ -1248,6 +1249,7 @@ def _decode_kernel(
             prims.tcgen05_alloc(tmem_holding, cutlass.Int32(128 if tmem128 else 256), group="cta_1")
             prims.tcgen05_relinquish_alloc_permit(group="cta_1")
 
+        # The two warp groups reach each rendezvous at different instructions.
         if warp < 4:
             # ============================== Q group ==============================
             q_channel = head * K + tidx
@@ -1347,7 +1349,7 @@ def _decode_kernel(
             if lane == 0:
                 s_red[8 + warp] = q_partial
                 s_red[12 + warp] = k_partial
-            cute.arch.barrier()  # B1
+            prims.barrier_cta_sync(0, thread_count=THREADS)  # B1
 
             length = s_meta[0]
             state_outer = _s32_as_f32(s_meta[1])
@@ -1397,7 +1399,7 @@ def _decode_kernel(
             if lane == 0:
                 s_red[warp] = wmax
                 s_red[4 + warp] = wdot
-            cute.arch.barrier()  # B2
+            prims.barrier_cta_sync(0, thread_count=THREADS)  # B2
 
             mr = cute.arch.fmax(
                 cute.arch.fmax(s_red[0], s_red[1]), cute.arch.fmax(s_red[2], s_red[3])
@@ -1444,7 +1446,7 @@ def _decode_kernel(
                     cutlass.Vector.from_elements((state_scale_words[kblock],), dtype=cutlass.Int32)
                 )
             cute.arch.fence_view_async_shared()
-            cute.arch.barrier()  # B3
+            prims.barrier_cta_sync(0, thread_count=THREADS)  # B3
 
             mma_q = cutlass.Int32(1)
             if warp == 0:
@@ -1560,7 +1562,8 @@ def _decode_kernel(
                             next_length,
                         )
             if commits:
-                cute.arch.barrier()  # B4: decode done (u15 published), commit MMA issued
+                # B4: Decode published u15 and the commit warp issued its MMA.
+                prims.barrier_cta_sync(0, thread_count=THREADS)
                 lane_addr = Uint32(
                     (
                         ((tmem_raw >> cutlass.Int32(16)) + warp * cutlass.Int32(32))
@@ -1582,7 +1585,7 @@ def _decode_kernel(
                     commit_mbar,
                 )
                 prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-                cute.arch.barrier()  # all TMEM reads done
+                prims.barrier_cta_sync(0, thread_count=THREADS)  # all TMEM reads done
                 if warp == 0:
                     prims.tcgen05_dealloc(
                         cutlass.inttoptr(tmem_raw, 6, cutlass.Float32),
@@ -1671,7 +1674,7 @@ def _decode_kernel(
                         prims.griddepcontrol("wait")
                     is_wc = cutlass.Int32(1)
                     arr_c = _atom_add_if(is_wc, _addr(arrivals, batch), cutlass.Int32(1))
-            cute.arch.barrier()  # B1
+            prims.barrier_cta_sync(0, thread_count=THREADS)  # B1
             if cutlass.const_expr(htma):
                 while not prims.mbarrier_try_wait_parity(conv_mbar, cutlass.Int32(0)):
                     pass
@@ -1708,7 +1711,7 @@ def _decode_kernel(
                     ck = list(_bf16x2_lo_hi(k_rows[r][0])) + list(_bf16x2_lo_hi(k_rows[r][1]))
                     for j in cutlass.range_constexpr(4):
                         w.append(ck[j] * cute.exp(prev4[j] - g_rows[r][j], fastmath=True))
-            cute.arch.barrier()  # B2
+            prims.barrier_cta_sync(0, thread_count=THREADS)  # B2
             adjs = [[cutlass.Float32(0.0) for _ in range(4)] for _ in range(4)]
             if rows_live:
                 e4 = (s_estep.data_ptr() + key0).load(count=4, alignment=16)
@@ -1754,7 +1757,7 @@ def _decode_kernel(
                         _smem_u32(s_cpair.data_ptr()) + (cw * 4 + sel // 2) * 4 + (sel % 2) * 2,
                         _pack_bf16x2(total, total),
                     )
-            cute.arch.barrier()  # B3
+            prims.barrier_cta_sync(0, thread_count=THREADS)  # B3
             if cutlass.const_expr(fast_silu):
                 if tidx == 128:
                     if arr_c == cutlass.Int32(heads - 1):
@@ -1848,7 +1851,7 @@ def _decode_kernel(
                             True,
                         )
                         prims.tcgen05_commit(commit_mbar, group=prims.CTAGroup.CTA_1)
-                cute.arch.barrier()  # B4
+                prims.barrier_cta_sync(0, thread_count=THREADS)  # B4
                 # ---- commit, phase 2: both groups quantize; C group takes keys 64..127 ----
                 _commit_quantize(
                     v,
@@ -1864,7 +1867,7 @@ def _decode_kernel(
                     commit_mbar,
                 )
                 prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-                cute.arch.barrier()  # all TMEM reads done
+                prims.barrier_cta_sync(0, thread_count=THREADS)  # all TMEM reads done
 
 
 @cute.jit
