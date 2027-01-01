@@ -1854,3 +1854,30 @@ def test_model_config_defaults_keep_nccl_and_unaligned_rows(monkeypatch):
     tp = TokenShardedTP.from_model_config(cfg)
     assert tp.gather_mode == tp.reduce_scatter_mode == "nccl"
     assert tp.row_align == 1
+
+
+@pytest.mark.parametrize("eligible,supported", [(False, True), (True, False), (True, True)])
+def test_auto_startup_drops_alignment_without_ce(
+    monkeypatch: pytest.MonkeyPatch, eligible: bool, supported: bool
+) -> None:
+    monkeypatch.setattr(token_sharded_tp.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(token_sharded_tp.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: supported)
+    cfg = SimpleNamespace(
+        visual_gen_mapping=SimpleNamespace(
+            tp_group_pg=_FAKE_GROUP, tp_rank=0, tp_control_group=object()
+        ),
+        parallel=ParallelConfig(tp_size=4, tp_layout="token_sharded", tp_gather_mode="auto"),
+    )
+    tp = TokenShardedTP.from_model_config(cfg)
+    assert tp.row_align == 64
+    if eligible:
+        tp.note_consumer(_as_tp(_fp8_block_linear(), TensorParallelMode.COLUMN))
+    TokenShardedSequenceSharder.prepare_copy_engines([TokenShardedSequenceSharder(tp)])
+    active = eligible and supported
+    assert tp.gather_mode == ("auto" if active else "nccl")
+    assert tp.row_align == (64 if active else 1)
+    monkeypatch.setattr(tp, "_check_rank_agreement", lambda batch, seq: None)
+    plan = tp._plan_for_shape(2, 32760)
+    assert plan.padded_seq_len == (32768 if active else 32760)
+    assert tp._ce_state is None

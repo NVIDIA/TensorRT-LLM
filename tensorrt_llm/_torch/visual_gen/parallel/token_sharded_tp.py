@@ -1534,6 +1534,18 @@ class TokenShardedSequenceSharder(SequenceSharder):
                 tp.gather_mode = "nccl"
             if not any(_fp8_block_scale_row_projection_ok(c) for c in tp._rs_consumers):
                 tp.reduce_scatter_mode = "nccl"
+        if (
+            any(tp.gather_mode == "auto" or tp.reduce_scatter_mode == "auto" for tp in helpers)
+            and not is_sm_100f()
+        ):
+            for tp in helpers:
+                if tp.gather_mode == "auto":
+                    tp.gather_mode = "nccl"
+                if tp.reduce_scatter_mode == "auto":
+                    tp.reduce_scatter_mode = "nccl"
+        for tp in helpers:
+            if not tp.copy_engine_requested:
+                tp.row_align = 1
         for tp in helpers:
             if tp.gather_mode == "copy_engine":
                 tp._require_ce_backend(tp._ensure_ce_state())
