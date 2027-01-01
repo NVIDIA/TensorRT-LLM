@@ -2242,18 +2242,25 @@ def test_disk_tier_forwards_bypass_host_on_retained_copy(tmp_path) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("mapping", "expected_bypass"),
+    ("mapping", "is_disagg", "enable_block_reuse", "expected_bypass"),
     [
-        (Mapping(world_size=2, tp_size=2), False),
-        (Mapping(world_size=2, pp_size=2), False),
-        (Mapping(world_size=2, cp_size=2, tp_size=1, cp_config={"cp_type": "HELIX"}), False),
-        (Mapping(world_size=2, tp_size=2, enable_attention_dp=True), True),
+        (Mapping(world_size=2, tp_size=2), False, True, False),
+        (Mapping(world_size=2, pp_size=2), False, True, False),
+        (
+            Mapping(world_size=2, cp_size=2, tp_size=1, cp_config={"cp_type": "HELIX"}),
+            True,
+            False,
+            False,
+        ),
+        (Mapping(world_size=2, tp_size=2, enable_attention_dp=True), False, True, True),
     ],
 )
 def test_disk_tier_disables_bypass_on_lockstep_ranks(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     mapping: Mapping,
+    is_disagg: bool,
+    enable_block_reuse: bool,
     expected_bypass: bool,
 ) -> None:
     dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
@@ -2267,6 +2274,7 @@ def test_disk_tier_disables_bypass_on_lockstep_ranks(
     with patch.object(kv_cache_v2_module.logger, "warning_once") as warning_once:
         _, ctor = _make_manager_for_cache_tier_test(
             KvCacheConfig(
+                enable_block_reuse=enable_block_reuse,
                 max_gpu_total_bytes=16 << 20,
                 host_cache_size=16 << 20,
                 disk_cache_size=16 << 20,
@@ -2275,6 +2283,7 @@ def test_disk_tier_disables_bypass_on_lockstep_ranks(
                 disk_bypass_host_on_retained_copy=True,
             ),
             [Mock()],
+            is_disagg=is_disagg,
             mapping=mapping,
         )
     disk_tiers = [
