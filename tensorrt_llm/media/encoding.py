@@ -11,6 +11,7 @@ import shutil
 import stat
 import struct
 import subprocess  # nosec B404
+import sys
 import tempfile
 import threading
 import wave
@@ -141,6 +142,63 @@ def _pipe_mode() -> str:
             f"{_PIPE_MODE_ENV}={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
         )
     return mode
+
+
+_THP_ENV = "TRTLLM_VIDEO_ENCODING_THP"
+_THP_SETTINGS = ("on", "off")
+# prctl options of <linux/prctl.h> that set and read the "no transparent huge pages" flag of a
+# process. A child process gets the flag of its parent and keeps it through exec.
+_PR_SET_THP_DISABLE = 41
+_PR_GET_THP_DISABLE = 42
+# Lets one ffmpeg start at a time set the flag of this process and restore it.
+_THP_LOCK = threading.Lock()
+
+
+def _thp_setting() -> str:
+    """Huge pages for ffmpeg; ``TRTLLM_VIDEO_ENCODING_THP`` overrides the ``on`` default.
+
+    libx264 asks for transparent huge pages for its frame buffers (``MADV_HUGEPAGE``). When the
+    kernel's ``defrag`` setting is ``madvise``, a page fault in such a buffer compacts memory
+    first if the NUMA node has no free 2 MiB block. On a node where the page cache holds most of
+    the memory, a compaction can stop an encode for hundreds of milliseconds.
+
+    ``off`` starts each ffmpeg process with transparent huge pages off, so ffmpeg uses 4 KiB
+    pages and its page faults do not compact memory. The setting of this process does not
+    change. ``on`` keeps the kernel setting. ``off`` has an effect only on Linux.
+    """
+    setting = os.environ.get(_THP_ENV, "on").strip().lower()
+    if setting not in _THP_SETTINGS:
+        raise ValueError(
+            f"{_THP_ENV}={setting!r} is not a setting; expected one of {_THP_SETTINGS}"
+        )
+    return setting
+
+
+def _popen_ffmpeg(cmd: List[str]) -> "subprocess.Popen[bytes]":
+    """Start ``cmd`` with pipes on stdin, stdout and stderr, with the setting of ``_thp_setting``."""
+    if _thp_setting() == "on" or not sys.platform.startswith("linux"):
+        return subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    with _THP_LOCK:
+        # 1 when the flag is set already, for example by the launcher of this process.
+        earlier = libc.prctl(_PR_GET_THP_DISABLE, 0, 0, 0, 0)
+        changed = earlier == 0 and libc.prctl(_PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0
+        if earlier != 1 and not changed:
+            logger.warning_once(
+                f"{_THP_ENV}=off has no effect: {os.strerror(ctypes.get_errno())}",
+                key="video_encoding_thp_off",
+            )
+        try:
+            return subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        finally:
+            if changed:
+                libc.prctl(_PR_SET_THP_DISABLE, 0, 0, 0, 0)
 
 
 def _file_stamp(path: str) -> Optional[Tuple[int, int, int]]:
@@ -463,12 +521,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
             # wrote from a file that was at the output path before.
             earlier_output = _file_stamp(output_path) if feed_in_groups else None
             try:
-                process = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
+                process = _popen_ffmpeg(cmd)
                 if feed_in_groups:
                     pipe_returned = False
                     try:
