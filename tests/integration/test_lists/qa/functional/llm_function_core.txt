@@ -714,6 +714,9 @@ examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
 visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[False] TIMEOUT (30)
 visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py::test_minimax_h3_sleep_preserves_video_and_audio[True] TIMEOUT (30)
 
+# Tiny local Wan/FLUX checkpoints; one CUDA GPU, no pretrained model download.
+unittest/_torch/visual_gen/test_sleep_non_h3.py
+
 # Sustained stress and cancellation tests.
 disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-glm5_2_nvfp4_tp4_ep4_dp_mtp_stress]
 disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-deepseek_v41_flash_nvfp4_dp_dspark_stress]
