@@ -11,6 +11,7 @@ import shutil
 import stat
 import struct
 import subprocess  # nosec B404
+import sys
 import tempfile
 import threading
 import wave
@@ -119,6 +120,10 @@ def _pipe_mode() -> str:
     the CPU is laid out while ffmpeg starts. Both modes give ffmpeg the same command, the same
     bytes on stdin and the same audio file, so the encoded file is the same.
 
+    ``TRTLLM_VIDEO_ENCODING_GPU_YUV420P=1`` applies to both modes; see :func:`_gpu_yuv420p`. For
+    a clip that it applies to, the GPU makes yuv420p frames, and ffmpeg reads them instead of
+    rgb24 frames. Both modes then give ffmpeg the same yuv420p bytes.
+
     Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
     the serial path. The VisualGen client selects ``serial`` in a process that also hosts a
     rank's worker thread (a server under torchrun or srun) unless the variable is exported.
@@ -143,6 +148,63 @@ def _pipe_mode() -> str:
     return mode
 
 
+_THP_ENV = "TRTLLM_VIDEO_ENCODING_THP"
+_THP_SETTINGS = ("on", "off")
+# prctl options of <linux/prctl.h> that set and read the "no transparent huge pages" flag of a
+# process. A child process gets the flag of its parent and keeps it through exec.
+_PR_SET_THP_DISABLE = 41
+_PR_GET_THP_DISABLE = 42
+# Lets one ffmpeg start at a time set the flag of this process and restore it.
+_THP_LOCK = threading.Lock()
+
+
+def _thp_setting() -> str:
+    """Huge pages for ffmpeg; ``TRTLLM_VIDEO_ENCODING_THP`` overrides the ``on`` default.
+
+    libx264 asks for transparent huge pages for its frame buffers (``MADV_HUGEPAGE``). When the
+    kernel's ``defrag`` setting is ``madvise``, a page fault in such a buffer compacts memory
+    first if the NUMA node has no free 2 MiB block. On a node where the page cache holds most of
+    the memory, a compaction can stop an encode for hundreds of milliseconds.
+
+    ``off`` starts each ffmpeg process with transparent huge pages off, so ffmpeg uses 4 KiB
+    pages and its page faults do not compact memory. The setting of this process does not
+    change. ``on`` keeps the kernel setting. ``off`` has an effect only on Linux.
+    """
+    setting = os.environ.get(_THP_ENV, "on").strip().lower()
+    if setting not in _THP_SETTINGS:
+        raise ValueError(
+            f"{_THP_ENV}={setting!r} is not a setting; expected one of {_THP_SETTINGS}"
+        )
+    return setting
+
+
+def _popen_ffmpeg(cmd: List[str]) -> "subprocess.Popen[bytes]":
+    """Start ``cmd`` with pipes on stdin, stdout and stderr, with the setting of ``_thp_setting``."""
+    if _thp_setting() == "on" or not sys.platform.startswith("linux"):
+        return subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    with _THP_LOCK:
+        # 1 when the flag is set already, for example by the launcher of this process.
+        earlier = libc.prctl(_PR_GET_THP_DISABLE, 0, 0, 0, 0)
+        changed = earlier == 0 and libc.prctl(_PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0
+        if earlier != 1 and not changed:
+            logger.warning_once(
+                f"{_THP_ENV}=off has no effect: {os.strerror(ctypes.get_errno())}",
+                key="video_encoding_thp_off",
+            )
+        try:
+            return subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        finally:
+            if changed:
+                libc.prctl(_PR_SET_THP_DISABLE, 0, 0, 0, 0)
+
+
 def _file_stamp(path: str) -> Optional[Tuple[int, int, int]]:
     """Identify the regular file at ``path`` as it is now; ``None`` if there is none."""
     try:
@@ -160,7 +222,100 @@ def _drain_pipe(pipe: IO[bytes], data: List[bytes]) -> None:
         data.append(pipe.read())
 
 
-def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor) -> bytes:
+_GPU_YUV_ENV = "TRTLLM_VIDEO_ENCODING_GPU_YUV420P"
+
+# BT.601 limited range, the matrix that swscale applies to rgb24 input by default:
+# (offset, (R, G, B weights)) of Y, U and V.
+_BT601_LIMITED_YUV = (
+    (16.0, (0.256788, 0.504129, 0.097906)),
+    (128.0, (-0.148223, -0.290993, 0.439216)),
+    (128.0, (0.439216, -0.367788, -0.071427)),
+)
+
+
+def _gpu_yuv420p_setting() -> bool:
+    """Tell if ``TRTLLM_VIDEO_ENCODING_GPU_YUV420P`` turns on the GPU yuv420p conversion.
+
+    ``1`` turns it on. ``0`` or an empty value, the default, keeps it off: the encoder then
+    gives ffmpeg rgb24 frames, and ffmpeg converts them to yuv420p on the CPU.
+    """
+    value = os.environ.get(_GPU_YUV_ENV, "").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{_GPU_YUV_ENV}={value!r} is not a setting; expected 0 or 1")
+    return value == "1"
+
+
+def _gpu_yuv420p(video: torch.Tensor) -> bool:
+    """Tell if the GPU converts ``video`` to the yuv420p frames that ffmpeg reads.
+
+    The conversion applies when :func:`_gpu_yuv420p_setting` is on, to a dense, non-empty uint8
+    ``[T, H, W, 3]`` clip on a CUDA device with an even height and width. Any other clip keeps
+    the rgb24 feed.
+
+    Without the conversion, ffmpeg converts the rgb24 frames to yuv420p on the CPU before
+    libx264 reads them. With it, the pipe to ffmpeg carries half the bytes, and ffmpeg does not
+    convert the frames. :func:`_rgb24_to_yuv420p` can differ from the ffmpeg conversion by
+    rounding, so the encoded bytes change.
+    """
+    return (
+        _gpu_yuv420p_setting()
+        and video.device.type == "cuda"
+        and video.layout == torch.strided
+        and video.dim() == 4
+        and video.dtype == torch.uint8
+        and video.numel() > 0
+        and video.shape[3] == 3
+        and video.shape[1] % 2 == 0
+        and video.shape[2] % 2 == 0
+    )
+
+
+def _rgb24_to_yuv420p(frames: torch.Tensor) -> torch.Tensor:
+    """Convert ``[T, H, W, 3]`` uint8 RGB frames to ``[T, H * W * 3 // 2]`` uint8 yuv420p frames.
+
+    H and W must be even. The conversion uses BT.601 limited range, as swscale does for rgb24
+    input. Each chroma sample is the mean of its 2x2 block of pixels. A sample can differ from
+    the swscale result by rounding and by the chroma filter. The work runs on the device of
+    ``frames``, in its current stream. It keeps one float32 plane of the frames, and that plane
+    after subsampling, in memory at a time.
+    """
+    num_frames, height, width, _ = frames.shape
+    out = torch.empty(
+        (num_frames, height * width * 3 // 2), dtype=torch.uint8, device=frames.device
+    )
+    red, green, blue = frames.unbind(-1)
+    start = 0
+    for index, (offset, (red_weight, green_weight, blue_weight)) in enumerate(_BT601_LIMITED_YUV):
+        plane = red.float().mul_(red_weight)
+        plane = plane.add_(green, alpha=green_weight).add_(blue, alpha=blue_weight)
+        if index:
+            plane = torch.nn.functional.avg_pool2d(plane, 2)
+        plane = plane.add_(offset).round_().clamp_(0, 255)
+        size = plane[0].numel()
+        out[:, start : start + size] = plane.reshape(num_frames, size)
+        start += size
+    return out
+
+
+def _yuv420p_on_host(video: torch.Tensor) -> torch.Tensor:
+    """Return the :func:`_rgb24_to_yuv420p` frames of ``video`` in host memory.
+
+    The serial path uses this function. The GPU converts one group of frames at a time, as in
+    chunked mode, so the float32 planes stay small.
+    """
+    num_frames, height, width, _ = video.shape
+    frame_bytes = height * width * 3 // 2
+    frames_per_group = max(1, _PIPE_GROUP_BYTES // frame_bytes)
+    host = torch.empty((num_frames, frame_bytes), dtype=torch.uint8)
+    for start in range(0, num_frames, frames_per_group):
+        group = video[start : start + frames_per_group]
+        host[start : start + group.shape[0]].copy_(_rgb24_to_yuv420p(group))
+    return host
+
+
+def _pipe_frames_chunked(
+    process: "subprocess.Popen[bytes]", video: torch.Tensor, yuv420p: bool = False
+) -> bytes:
     """Feed ``video`` to ffmpeg's stdin one group of frames at a time, then wait for ffmpeg.
 
     A group is as many frames as fit in ``_PIPE_GROUP_BYTES``: at least one, at most the clip.
@@ -172,6 +327,10 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
     serial path runs, on the calling thread and in its current CUDA stream, and the bytes
     written are those of ``video.contiguous().cpu()``.
 
+    With ``yuv420p``, the GPU converts each group with :func:`_rgb24_to_yuv420p` before the
+    download. The bytes written are then those of :func:`_yuv420p_on_host`, and a group holds
+    yuv420p frames.
+
     If ffmpeg stops reading, so that a write fails with ``BrokenPipeError``, the frames count
     as delivered and ffmpeg is not killed: its exit status and stderr report the failure, as
     on the serial path. If the frames cannot be produced, or a write fails for another reason,
@@ -182,6 +341,8 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
         process: The ffmpeg process; its stdin, stdout and stderr are pipes.
         video: Dense frames ``[T, H, W, 3]``, dtype ``uint8``, at least one, on any device,
             contiguous or not.
+        yuv420p: Give ffmpeg the yuv420p frames that the GPU makes. ``video`` must then be on
+            a CUDA device, with an even height and width.
 
     Returns:
         What ffmpeg wrote to stderr.
@@ -190,8 +351,13 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
     if stdin is None or stdout is None or stderr is None:
         raise ValueError("ffmpeg must be started with stdin, stdout and stderr as pipes")
 
+    on_host = video.device.type == "cpu"
+    if yuv420p and on_host:
+        raise ValueError("The GPU yuv420p conversion needs a clip on a CUDA device")
     num_frames = video.shape[0]
-    frames_per_group = max(1, _PIPE_GROUP_BYTES // math.prod(video.shape[1:]))
+    # The shape of one frame in a host buffer, as ffmpeg reads it.
+    frame_shape = (math.prod(video.shape[1:]) // 2,) if yuv420p else tuple(video.shape[1:])
+    frames_per_group = max(1, _PIPE_GROUP_BYTES // math.prod(frame_shape))
     frames_per_group = min(frames_per_group, num_frames)
 
     # A larger pipe costs fewer writer/reader hand-overs per frame. Linux only; best effort.
@@ -200,15 +366,16 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
         with contextlib.suppress(OSError):
             fcntl.fcntl(stdin.fileno(), set_pipe_size, _PIPE_CAPACITY_BYTES)
 
-    on_host = video.device.type == "cpu"
     buffers: List[Optional[torch.Tensor]] = [None, None]
 
     def download(group: torch.Tensor, slot: int) -> torch.Tensor:
         buffer = buffers[slot]
         if buffer is None:
             buffer = buffers[slot] = torch.empty(
-                (frames_per_group, *video.shape[1:]), dtype=video.dtype, device="cpu"
+                (frames_per_group, *frame_shape), dtype=video.dtype, device="cpu"
             )
+        if yuv420p:
+            group = _rgb24_to_yuv420p(group)
         return buffer[: group.shape[0]].copy_(group)
 
     # The hand-over to the writing thread. A slot stands for one staging buffer: it is taken
@@ -296,8 +463,8 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
 
     if all_written.is_set():
         logger.debug(
-            f"Piped {num_frames} frames from {video.device} to ffmpeg "
-            f"in groups of {frames_per_group}"
+            f"Piped {num_frames} {'yuv420p' if yuv420p else 'rgb24'} frames from "
+            f"{video.device} to ffmpeg in groups of {frames_per_group}"
         )
     return b"".join(stderr_data)
 
@@ -371,7 +538,10 @@ class _VideoEncoder(ABC):
 
 
 class _FfmpegCliEncoder(_VideoEncoder):
-    """Pipe raw RGB frames to ffmpeg for H.264/MP4 encoding (with optional audio)."""
+    """Pipe raw frames to ffmpeg for H.264/MP4 encoding (with optional audio).
+
+    The frames are rgb24, or yuv420p that the GPU makes; see :func:`_gpu_yuv420p`.
+    """
 
     def encode_video(
         self,
@@ -384,6 +554,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
         self._validate_video_tensor(video)
 
         pipe_mode = _pipe_mode()
+        gpu_yuv = _gpu_yuv420p(video)
         # Anything but a non-empty dense uint8 clip keeps to the serial path and its errors.
         feed_in_groups = (
             pipe_mode == "chunked"
@@ -396,6 +567,10 @@ class _FfmpegCliEncoder(_VideoEncoder):
         if feed_in_groups:
             # The frames stay where they are until ffmpeg runs; see _pipe_frames_chunked.
             num_frames, height, width, channels = video.shape
+        elif gpu_yuv:
+            # The serial path with the GPU conversion: the yuv420p frames in one host buffer.
+            num_frames, height, width, channels = video.shape
+            raw_frames = memoryview(_yuv420p_on_host(video).numpy().reshape(-1))
         else:
             # Pipeline frames are channels-last in shape but planar in memory. Make them contiguous
             # in torch (on the tensor's device; a CPU copy uses torch's intra-op threads), otherwise
@@ -439,7 +614,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "rgb24",
+                "yuv420p" if gpu_yuv else "rgb24",
                 "-s",
                 f"{width}x{height}",
                 "-r",
@@ -463,16 +638,11 @@ class _FfmpegCliEncoder(_VideoEncoder):
             # wrote from a file that was at the output path before.
             earlier_output = _file_stamp(output_path) if feed_in_groups else None
             try:
-                process = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
+                process = _popen_ffmpeg(cmd)
                 if feed_in_groups:
                     pipe_returned = False
                     try:
-                        stderr = _pipe_frames_chunked(process, video)
+                        stderr = _pipe_frames_chunked(process, video, yuv420p=gpu_yuv)
                         pipe_returned = True
                     finally:
                         if not pipe_returned:
