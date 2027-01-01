@@ -9279,6 +9279,50 @@ class TestColdPrefixResumePreflight:
         )
         assert mgr_partial_fit._can_fit_context_resume(partial_req, partial_cold) is True
 
+        # Partial-match transient writable-copy slot: KvCache::resume allocates 1 writable copy
+        # slot before activate() migrates cold_blocks, so cold_blocks + 1 > available fails as
+        # an unconditional prefix-resume failure (failed_chunk=None), while available=2 fits.
+        partial_15_req = make_ctx_request(3, 64, prompt_len=64)
+        partial_15_req.is_disagg_generation_init_state = False
+        partial_15_cold = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(0, 15),
+            num_committed_tokens=15,
+            capacity=32,
+        )
+        mgr_partial_resume_fail = _make_preflight_manager_stub(
+            tokens_per_block=32, available=1, total=10
+        )
+        mgr_partial_resume_fail._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert (
+            mgr_partial_resume_fail._can_fit_context_resume(partial_15_req, partial_15_cold)
+            is False
+        )
+        assert mgr_partial_resume_fail._last_preflight_failed_chunk_tokens is None
+
+        mgr_partial_resume_ok = _make_preflight_manager_stub(
+            tokens_per_block=32, available=2, total=20
+        )
+        mgr_partial_resume_ok._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert (
+            mgr_partial_resume_ok._can_fit_context_resume(partial_15_req, partial_15_cold) is True
+        )
+
+        # Utilization above max_util_for_resume also fails as an unconditional resume failure
+        # (failed_chunk=None), even when cold_blocks <= available and resize would exceed room.
+        mgr_over_util = _make_preflight_manager_stub(
+            tokens_per_block=32, available=12, total=100, max_util_for_resume=0.85
+        )
+        mgr_over_util._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=256, chunk_unit_size=64, draft_len=0
+        )
+        assert mgr_over_util._can_fit_context_resume(req, cold_cache) is False
+        assert mgr_over_util._last_preflight_failed_chunk_tokens is None
+
         # End-to-end wiring through real prepare_context_cache: rejection skips
         # _resume_context_cache and records failed chunk; fitting chunk resumes once.
         mgr_real = _make_preflight_manager_stub(tokens_per_block=32, available=15, total=100)
@@ -9719,6 +9763,71 @@ class TestColdPrefixResumePreflight:
             assert sched_pas._ctx_prepare_failed is False
             assert preempt_pas == []
 
+        # 3d. Non-chunked mode, partial-match resume failure (tpb=32, 15 cold tokens, prompt=64,
+        #     available=1): transient writable-copy slot fails in resume (failed_chunk=None),
+        #     so scheduler treats it as prefix-resume STOP + _ctx_prepare_failed + _preempt_for_resume.
+        pf_partial = _make_preflight_manager_stub(tokens_per_block=32, available=1, total=10)
+        partial_15_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(0, 15),
+            num_committed_tokens=15,
+            capacity=32,
+        )
+
+        def prepare_partial_resume(req: Mock, reuse_limit: int | None = None) -> bool:
+            if req.py_request_id == 1:
+                pf_partial._context_preflight_spec = mgr5._context_preflight_spec
+                ok = pf_partial._can_fit_context_resume(req, partial_15_cache)
+                mgr5._last_preflight_failed_chunk_tokens = (
+                    pf_partial._last_preflight_failed_chunk_tokens
+                )
+                mgr5._last_preflight_failed_position = pf_partial._last_preflight_failed_position
+                return ok
+            return True
+
+        mgr5 = make_kv_cache_manager(
+            tokens_per_block=32,
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_partial_resume,
+        )
+        mgr5.can_resume_fresh_cache.return_value = True
+        sched5 = make_scheduler(mgr5, max_num_tokens=1024, ctx_chunk_config=None)
+        preempt_partial: list[int] = []
+        sched5._preempt_for_resume = lambda req, _pfp: preempt_partial.append(req.py_request_id)
+        req_p15 = make_ctx_request(1, 64, prompt_len=64)
+        req_p15.is_disagg_generation_init_state = False
+        out5 = sched5.schedule_request([req_p15, make_ctx_request(2, 32, prompt_len=32)], set())
+        assert out5.context_requests == []
+        assert mgr5.prepare_context.call_count == 1
+        assert sched5._ctx_prepare_failed is True
+        assert preempt_partial == [1]
+
+        # 3e. Non-chunked mode, preflight_chunk > 0 while !_snapshot_gpu_can_resume() (exceeding
+        #     max_util_for_resume): treats as prefix-resume failure, sets _ctx_prepare_failed,
+        #     invokes _preempt_for_resume, latches _gpu_resume_pressure, and returns STOP.
+        def prepare_over_util(req: Mock, reuse_limit: int | None = None) -> bool:
+            if req.py_request_id == 1:
+                mgr6._last_preflight_failed_chunk_tokens = 256
+                mgr6._last_preflight_failed_position = 128
+                return False
+            return True
+
+        mgr6 = make_kv_cache_manager(
+            tokens_per_block=64,
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_over_util,
+        )
+        mgr6.can_resume_fresh_cache.return_value = False
+        sched6 = make_scheduler(mgr6, max_num_tokens=1024, ctx_chunk_config=None)
+        preempt_over_util: list[int] = []
+        sched6._preempt_for_resume = lambda req, _pfp: preempt_over_util.append(req.py_request_id)
+        out6 = sched6.schedule_request([make_ctx_request(1, 256), make_ctx_request(2, 128)], set())
+        assert out6.context_requests == []
+        assert mgr6.prepare_context.call_count == 1
+        assert sched6._ctx_prepare_failed is True
+        assert sched6._gpu_resume_pressure is True
+        assert preempt_over_util == [1]
+
     def test_ctx_oop_retry_gate_handoff_for_preflight_failures(self) -> None:
         """Chunk-dependent preflight failures allow smaller-chunk retries in ctx_oop_retry_gate."""
         prepare_calls: list[int] = []
@@ -9799,7 +9908,7 @@ class TestColdPrefixResumePreflight:
         # tpb=64, chunk_unit=64, prompt_len=193, reused=128 (2 cold blocks), available=3.
         # Pass 1 (budget=128) clips to 65 (2 new blocks -> 2+2 > 3) and must record 128 (not 65);
         # Pass 2 (budget=100) retries (100 < 128), rounds down to 64 (2+1 <= 3), and schedules.
-        preflight_stub = _make_preflight_manager_stub(tokens_per_block=64, available=3, total=100)
+        preflight_stub = _make_preflight_manager_stub(tokens_per_block=64, available=3, total=20)
         cold_128 = SimpleNamespace(
             is_active=False,
             cached_tokens_by_level=(0, 128),
@@ -9831,7 +9940,7 @@ class TestColdPrefixResumePreflight:
         mgr_suffix.impl = SimpleNamespace(
             cache_tier_list=(0, 1),
             get_storage_statistics=lambda _level=0: [
-                SimpleNamespace(total=100, available=3, unavailable=97, evictable=0)
+                SimpleNamespace(total=20, available=3, unavailable=17, evictable=0)
             ],
         )
         sched_suffix = make_scheduler(

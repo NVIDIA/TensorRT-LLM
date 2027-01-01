@@ -10309,8 +10309,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return False before cold-tier H2D migration if GPU slots cannot fit prefix + chunk.
 
         Exits before reading storage statistics when the request has no cold cached tokens.
-        Leaves failed chunk fields as None when ``cold_blocks > available``. Records the
-        pre-alignment chunk budget and settled position when ``cold_blocks + new_blocks > available``.
+        Leaves failed chunk fields as None when native ``KvCache::resume`` itself would fail
+        (above ``max_util_for_resume`` or ``cold_blocks + partial_copy_slot > available``).
+        Records the pre-alignment chunk budget and settled position when only
+        ``cold_blocks + new_blocks > available``.
         """
         self._last_preflight_failed_chunk_tokens = None
         self._last_preflight_failed_position = None
@@ -10346,11 +10348,21 @@ class KVCacheManagerV2(BaseResourceManager):
         st = stats[0]
         if not (_is_strict_int(st.total) and _is_strict_int(st.available) and st.total > 0):
             return True
-        if cold_blocks > st.available:
+        py_config = getattr(self, "kv_cache_manager_py_config", None)
+        max_util = getattr(py_config, "max_util_for_resume", None)
+        if (
+            _is_strict_int(getattr(st, "unavailable", None))
+            and isinstance(max_util, (int, float))
+            and not isinstance(max_util, bool)
+            and (np.float32(st.unavailable) / np.float32(st.total)) > np.float32(max_util)
+        ):
+            return False
+        reused = kv_cache.num_committed_tokens
+        resume_blocks = cold_blocks + int(reused % self.tokens_per_block != 0)
+        if resume_blocks > st.available:
             return False
         if spec is None:
             return True
-        reused = kv_cache.num_committed_tokens
         eff_pos = min(max(reused, req.py_served_prefix_end), max(req.prompt_len - 1, 0))
         remaining = req.prompt_len - eff_pos
         if remaining <= 0:

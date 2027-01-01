@@ -3324,7 +3324,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         if not self._prepare_context_pair_with_preflight(req, preflight_spec):
             preflight_chunk, _ = self._consume_preflight_failure()
-            if preflight_chunk > 0:
+            if preflight_chunk > 0 and self._snapshot_gpu_can_resume():
                 if self.enable_prefix_aware_scheduling and not budget.can_fit_tokens(
                     preflight_chunk + draft_len
                 ):
