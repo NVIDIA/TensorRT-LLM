@@ -14,12 +14,15 @@ device tables (rewritten before each replay).
 """
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
+import numpy as np
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheRole
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chunk_window import (
@@ -38,6 +41,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_packed import (
     csa2_indexer_plan,
     csa2_indexer_topk_packed,
+    gvr_v2_group_supported,
+    gvr_v2_max_rows,
+    load_gvr_v2_prefill,
+    reserve_gvr_v2_prefill,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
     csa2_mxfp8_linear,
@@ -64,6 +71,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_local_window,
     csa2_shared_plan,
     csa2_shared_stage,
+    has_full_swa_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
     csa2_sparse_context_o_a_input,
@@ -83,6 +91,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.comm.engine_comm im
     engine_allgather,
 )
 
+from ..common import KvPools
 from ..swa_tables import swa_table_static
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
@@ -104,6 +113,7 @@ _SWA_ONLY = object()  # the staging-group key of the layers without compressed a
 # Context steps of at least this many rows project the query as stock's fused query path does (`csa2_query_gemm_rope`:
 # stock's `fused_query` from 1024 rows); smaller ones keep `csa2_mxfp8_linear` with a separate RoPE.
 _QUERY_ROPE_GEMM_MIN_ROWS = 1024
+_GVR_V2_MIN_PROMPT_TOKENS = 256 * 1024
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
 
 
@@ -167,7 +177,7 @@ class StepCtx:
     cs: torch.Tensor  # [n] first position of the token's request in this step
     ce: torch.Tensor  # [n] one past its last position
     segs: List[Tuple[int, int, int, int]]  # (t0, t1, row, span) per request
-    kvm: object  # the CSA2CacheManager
+    kvm: KvPools
     rope: Dict[int, torch.Tensor]  # 0: base-theta table, 1: compressed-KV (YaRN) table
     nreq: int  # table rows (requests in the batch, padding included)
     topk: Optional[torch.Tensor] = None  # latest index source's picks
@@ -197,6 +207,8 @@ class StepCtx:
         None  # local rows whose ratio-2 compressor state the next step reads
     )
     cp_state_counts: Optional[List[int]] = None  # every rank's number of those rows
+    swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
+    cp_prompt_len: int = 0  # Original prompt length for a single CP request, zero if unknown.
 
 
 def _publish_mask(ctx) -> Optional[torch.Tensor]:
@@ -477,6 +489,47 @@ def _pool(ctx: StepCtx, layer: int, role: str) -> torch.Tensor:
     return ctx.cache[key]
 
 
+def reserve_gvr_v2(
+    layers: Iterable["_Attention"], max_rows: int, max_seq_len: Optional[int]
+) -> None:
+    """Share a single prefill arena across the eligible layers before KV cache sizing."""
+    layers = tuple(layers)
+    for layer in layers:
+        layer._gvr_v2 = None
+    # Off by default to avoid reserving GPU memory. Opt in on both CEP2 ranks
+    # before model load for single-request long-context prefill.
+    selector = os.getenv("TLLM_CSA2_PREFILL_TOPK", "").strip()
+    if selector.lower() in ("", "off", "0"):
+        return
+    if selector != "GVR_V2_Fused":
+        raise ValueError(f"Unknown TLLM_CSA2_PREFILL_TOPK={selector!r}. Use GVR_V2_Fused or off.")
+    # Admission reserves at least one output token, including for context-only requests.
+    if max_seq_len is not None and max_seq_len <= _GVR_V2_MIN_PROMPT_TOKENS:
+        return
+    workspace = None
+    for layer in layers:
+        if (
+            layer.is_index_source
+            and layer.prefill_self_sampling
+            and not layer.is_cand_source
+            and not layer.uses_cands
+            and (layer.ratio, layer.index_heads, layer.index_hd, layer.index_topk)
+            == (2, 32, 128, 512)
+        ):
+            if workspace is None:
+                device = layer.wq_a.device
+                if not load_gvr_v2_prefill(device):
+                    return
+                max_keys = (
+                    524288 if max_seq_len is None else min(524288, max_seq_len // layer.ratio)
+                )
+                rows = gvr_v2_max_rows(max_rows, max_keys, layer.indexer_mqa_budget)
+                if rows == 0:
+                    return
+                workspace = reserve_gvr_v2_prefill(device, rows, max_keys)
+            layer._gvr_v2 = workspace
+
+
 class _Attention(nn.Module):
     # The engine's `enable_heuristic_topk` (`sparse_attention_config`): wide selections run the hint-free self-sampling
     # GVR top-k when set, the exact radix top-k otherwise (exact either way, up to ties). Set by the layer from the
@@ -513,6 +566,7 @@ class _Attention(nn.Module):
         )
         # Fixed at load so per-step code does not re-read TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET.
         self.indexer_mqa_budget = get_indexer_mqa_logits_elem_budget()
+        self._gvr_v2 = None
         # attention context parallelism (routing's cep2 layout): the block is replicated on both ranks, every rank runs
         # all the heads (64: `cep2_refused` declines another count)
         self.tp, self.tp_rank = 1, 0
@@ -653,6 +707,43 @@ class _Attention(nn.Module):
             ),
         )
 
+    def _use_gvr_v2(self, ctx: StepCtx, groups: list[tuple]) -> bool:
+        """Require one local slice and a fully mapped prefix before unmasked scoring."""
+        if (
+            self._gvr_v2 is None
+            or ctx.cp_mapping is None
+            or ctx.nreq != 1
+            or ctx.cp_prompt_len < _GVR_V2_MIN_PROMPT_TOKENS
+            or len(ctx.segs) != 1
+            or ctx.segs[0][2] != 0
+            or ctx.paged
+            or ctx.published
+            or ctx.publish is not None
+            or ctx.floor is not None
+            or self.owner is None
+            or not any(gvr_v2_group_supported(group) for group in groups)
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return False
+        width = ctx.segs[0][3] // self.ratio
+        columns = _table(ctx, self.owner, GLOBAL).shape[1]
+        per_page = _STATE_PAGE_ROWS // self.ratio
+        pages = (width + per_page - 1) // per_page
+        if not 0 < pages <= columns:
+            return False
+        start = np.zeros(1, dtype=np.int64)
+        return bool(
+            ctx.kvm.kvm.batch_intervals_mapped(
+                [(self.owner, CSA2CacheRole.GLOBAL)],
+                start,
+                np.asarray([pages], dtype=np.int64),
+                columns,
+                rows=start,
+            )
+        )
+
     def _index_topk(self, ctx, x, qr, pos):
         o = self.owner
         q = qr  # (data, scales): the fused store quantized the index queries
@@ -699,6 +790,7 @@ class _Attention(nn.Module):
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 self.prefill_self_sampling,
                 scheds,
+                fused_prefix=self._gvr_v2 if self._use_gvr_v2(ctx, plan[0]) else None,
             )
         else:
             span = -(-max(s[3] for s in ctx.segs) // self.ratio)
@@ -1010,7 +1102,20 @@ class _Attention(nn.Module):
             None if q.dtype == torch.float8_e4m3fn else q_scale
         )  # an E4M3 query is already at unit scale
         data, scale = csa2_sparse_context_o_a_input(
-            q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
+            q,
+            bank,
+            idx,
+            lens,
+            q_scale,
+            bmm1,
+            bmm2,
+            self.attn_sink,
+            pos,
+            rope_q,
+            self.gl,
+            full_swa_window=not self.ratio
+            and ctx.nreq == 1
+            and has_full_swa_window(ctx.segs, self.window, ctx.swa_read_floor),
         )
         return csa2_o_projection_fp8_in(
             data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha, out

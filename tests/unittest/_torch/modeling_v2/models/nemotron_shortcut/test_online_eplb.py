@@ -15,9 +15,9 @@ import torch
 import tensorrt_llm.bindings.internal.runtime as _tbr
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_mod
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.eplb import eplb as eplb_runtime
+from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
@@ -242,7 +242,7 @@ def _patch_cpu_decoder_init(monkeypatch: pytest.MonkeyPatch, balancer: _Recordin
         lambda device: SimpleNamespace(multi_processor_count=1, major=10, minor=3),
     )
     monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: MagicMock())
-    monkeypatch.setattr(eplb_mod, "get_moe_load_balancer", lambda: balancer)
+    monkeypatch.setattr(eplb_runtime, "get_moe_load_balancer", lambda: balancer)
 
 
 def _assert_host_copies_match_slots(core: dec_mod.ShortcutDecoder) -> None:
@@ -392,11 +392,12 @@ def test_forward_scope_releases_trunk_and_mtp(monkeypatch: pytest.MonkeyPatch) -
     mtp = _RecordingLayer(online=True, load_expert_ids=[0, 1, 2, 3], repeat_count=2)
     eplb_trunk = layers.add(EplbLayer(trunk, slots))
     eplb_mtp = layers.add(EplbLayer(mtp, slots))
-    monkeypatch.setattr(eplb_mod, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(eplb_runtime, "eplb_route", lambda ids, layer, offset: ids)
 
     core = SimpleNamespace(
         eplb=layers,
         attn_dp=False,
+        batch_invariant=True,
         topk=2,
         routed_scale=1.0,
         moe_ep_rank=0,
@@ -404,12 +405,19 @@ def test_forward_scope_releases_trunk_and_mtp(monkeypatch: pytest.MonkeyPatch) -
         eps=1e-5,
         num_layers=1,
         tp_reduce=lambda x: x,
-        mm=lambda x, w, out_dtype=None: torch.zeros(
+        mm=lambda x, w, out_dtype=None, quantized=None: torch.zeros(
             (x.shape[0], w.shape[-1]), dtype=out_dtype or x.dtype
         ),
         _norm=lambda x, w: x,
-        _mlp=lambda x, up, down, tp_reduce: torch.zeros_like(x),
+        _mlp=lambda x, up, down, tp_reduce, x_q=None, plan_down=None: torch.zeros_like(x),
         attention=lambda *args, **kwargs: torch.zeros((2, 4)),
+    )
+    core._route = dec_mod.ShortcutDecoder._route.__get__(core, dec_mod.ShortcutDecoder)
+    core._call_experts = dec_mod.ShortcutDecoder._call_experts.__get__(
+        core, dec_mod.ShortcutDecoder
+    )
+    core._norm_rounded_q = dec_mod.ShortcutDecoder._norm_rounded_q.__get__(
+        core, dec_mod.ShortcutDecoder
     )
     core.moe = dec_mod.ShortcutDecoder.moe.__get__(core, dec_mod.ShortcutDecoder)
 
@@ -425,13 +433,9 @@ def test_forward_scope_releases_trunk_and_mtp(monkeypatch: pytest.MonkeyPatch) -
             "shared_down": torch.zeros((4, 4)),
             "experts_up": torch.zeros((4, 4, 4)),
             "experts_down": torch.zeros((4, 4, 4)),
-            "expert_op": lambda latent,
-            slot_ids,
-            weights,
-            up,
-            down,
-            ep_rank,
-            clamp: torch.zeros_like(latent),
+            "expert_op": lambda latent, slot_ids, weights, up, down, ep_rank, clamp: (
+                torch.zeros_like(latent)
+            ),
         }
 
     p_trunk = make_moe_p(eplb_trunk)

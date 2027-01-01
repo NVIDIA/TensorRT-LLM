@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generation-phase attention through FlashAttention-4 (CuTe DSL) on SM90 and SM100.
+"""Generation-phase attention through FlashAttention-4 (CuTe DSL).
 
 Serves the generation rows of a batch, plain decode (one query token per row) and
 linear speculative-decoding verification (``q_len = 1 + K`` tokens per row), for dense

@@ -18,6 +18,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention
     deco_attention,
     deco_attention_ineligible_reason,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 _CERTIFIED_CAPABILITIES = {
@@ -37,12 +38,8 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
     [pytest.param(cell.spec, id=cell.why) for cell in deco_attention.CELLS]
     + [
         pytest.param(
-            dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
-            id="untagged-per-sample-padding-1over256",
-        ),
-        pytest.param(
-            dict(v_dtype="fp8", tokens=8448, padding=(256, 0), qk_smoothing=False),
-            id="tagged-per-sample-padding-no-smoothing",
+            dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 4),
+            id="untagged-per-sample-padding-1over4",
         ),
     ],
 )
@@ -69,21 +66,16 @@ def test_deco_attention(spec, require_deco_kernels):
     tokens_mask = torch.arange(tokens, device="cuda")[None] < valid[:, None]
     sampling = {}
     if untagged_rate is not None:
-        sampling = dict(
-            q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
-        )
-    if "qk_smoothing" in spec:
-        sampling["qk_smoothing"] = spec["qk_smoothing"]
+        sampling = dict(q_sample_rate=untagged_rate, k_sample_rate=untagged_rate)
     kwargs = dict(
         recipe=DeCoQuantAttentionConfig(
             qk_dtype=qk_dtype,
             v_dtype=v_dtype,
             basis=basis,
             **sampling,
-        )
+        ),
+        token_tags=Modality.VISUAL,
     )
-    qk_smoothing = spec.get("qk_smoothing", True)
-    assert kwargs["recipe"].qk_smoothing is qk_smoothing
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
         k[~tokens_mask] = float("nan")
@@ -102,17 +94,15 @@ def test_deco_attention(spec, require_deco_kernels):
     if quantized:
         assert prepare.call_args.kwargs["qk"] == qk_dtype
         assert prepare.call_args.kwargs["bases"] == basis
-        assert prepare.call_args.kwargs["qk_smoothing"] is qk_smoothing
+        assert prepare.call_args.kwargs["qk_smoothing"] is True
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
-        if "token_tags" in kwargs:
+        if isinstance(kwargs["token_tags"], torch.Tensor):
             assert prepare.call_args.kwargs["rows"] is None
             assert prepare.call_args.kwargs["grams"] is not None
-            assert (prepare.call_args.kwargs["k_mean"] is not None) is qk_smoothing
+            assert prepare.call_args.kwargs["k_mean"] is not None
         else:
-            rows = provider.sample_rows(
-                tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64
-            )
+            rows = provider.sample_rows(tokens, q.device, tokens=tokens_mask, rate=untagged_rate)
             torch.testing.assert_close(prepare.call_args.kwargs["rows"], rows)
             # Compare the op's non-default sampling recipe to the explicit shared kernel.
             args, options = prepare.call_args
@@ -139,10 +129,8 @@ def test_deco_attention(spec, require_deco_kernels):
                 pv=v_dtype,
                 qk=qk_dtype,
                 bases=basis,
-                qk_smoothing=qk_smoothing,
                 q_sample_rate=recipe.q_sample_rate,
                 k_sample_rate=recipe.k_sample_rate,
-                min_sample_rows=recipe.min_sample_rows,
                 key_padding_mask=numeric_mask,
                 token_tags=kwargs.get("token_tags"),
             )
@@ -274,8 +262,22 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
     v_short = torch.randn_like(q_short)
     numeric_mask = torch.tensor([[2, 2, 2, 2, 2, 0, 0, 0]], dtype=torch.int32)
     recipe = DeCoQuantAttentionConfig(v_dtype="fp8")
-    deco_attention.is_valid(q_short, k_short, v_short, recipe=recipe, key_padding_mask=numeric_mask)
-    out = deco_attention(q_short, k_short, v_short, recipe=recipe, key_padding_mask=numeric_mask)
+    deco_attention.is_valid(
+        q_short,
+        k_short,
+        v_short,
+        recipe=recipe,
+        token_tags=Modality.VISUAL,
+        key_padding_mask=numeric_mask,
+    )
+    out = deco_attention(
+        q_short,
+        k_short,
+        v_short,
+        recipe=recipe,
+        token_tags=Modality.VISUAL,
+        key_padding_mask=numeric_mask,
+    )
     ref = deco_attention.reference(
         q_short, k_short, v_short, recipe=recipe, key_padding_mask=numeric_mask.bool()
     )
@@ -310,8 +312,8 @@ def test_deco_eligibility_without_kernels_and_is_valid_fails_loudly(
         deco_attention_ineligible_reason(cpu_q, cpu_k, cpu_v)
         == "inputs that are not on a CUDA device"
     )
-    deco_attention.is_valid(cpu_q, cpu_k, cpu_v, recipe=recipe)
-    out = deco_attention(cpu_q, cpu_k, cpu_v, recipe=recipe)
+    deco_attention.is_valid(cpu_q, cpu_k, cpu_v, recipe=recipe, token_tags=Modality.VISUAL)
+    out = deco_attention(cpu_q, cpu_k, cpu_v, recipe=recipe, token_tags=Modality.VISUAL)
     assert out.shape == cpu_q.shape
 
     eligible = cast(
@@ -326,7 +328,9 @@ def test_deco_eligibility_without_kernels_and_is_valid_fails_loudly(
     )
     assert deco_attention_ineligible_reason(eligible, eligible, eligible) is None
     with pytest.raises(AssertionError):
-        deco_attention.is_valid(eligible, eligible, eligible, recipe=recipe)
+        deco_attention.is_valid(
+            eligible, eligible, eligible, recipe=recipe, token_tags=Modality.VISUAL
+        )
 
 
 @pytest.mark.cpu_only

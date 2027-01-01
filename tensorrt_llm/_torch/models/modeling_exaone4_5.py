@@ -2,10 +2,19 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import torch
-from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrainedModel
+import transformers
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    BatchEncoding,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+    ProcessorMixin,
+)
 from transformers.models.auto import CONFIG_MAPPING
 
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -19,6 +28,7 @@ from ...inputs import (
     TextPrompt,
     register_input_processor,
 )
+from ...inputs.tokenization import MediaTokenizer
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from .checkpoints.hf.exaone4_5_weight_mapper import Exaone4_5HfWeightMapper
@@ -109,7 +119,36 @@ except ImportError:
     AutoConfig.register(Exaone4_5Config.model_type, Exaone4_5Config, exist_ok=True)
 
 
+class _ExaoneMediaTokenizer(MediaTokenizer):
+    _markers = ("<|endofturn|>", "<vision>", "</vision>")
+    _media_markers = _markers[1:]
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        import transformers
+
+        return (
+            type(processor) is getattr(transformers, "Exaone4_5_Processor", None)
+            and type(getattr(processor, "tokenizer", None)) is transformers.PreTrainedTokenizerFast
+        )
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is True
+            and isinstance(kwargs.get("padding_side"), str)
+            and kwargs["padding_side"] == "right"
+            and isinstance(kwargs.get("return_tensors"), str)
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 3
+        ):
+            return BatchEncoding(self._encode(prompt), tensor_type="pt")
+        return None
+
+
 class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
+    media_tokenizer = _ExaoneMediaTokenizer
+
     def __init__(
         self,
         model_path: str,
@@ -136,8 +175,21 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
             "EXAONE4.5-VL does not use M-RoPE."
         )
 
+    def _detokenize_to_text_prompt(
+        self, inputs: TextPrompt, sampling_params: SamplingParams
+    ) -> TextPrompt:
+        if inputs.get("multi_modal_data") is not None:
+            # The processor encodes the decoded text again, which can merge
+            # tokens the caller sent apart, with media and without.
+            raise ValueError(
+                "Cannot keep the prompt token IDs of a request with "
+                "multi_modal_data: the EXAONE 4.5 processor encodes the prompt "
+                "text itself. Send the prompt as text."
+            )
+        return super()._detokenize_to_text_prompt(inputs, sampling_params)
+
     @torch.inference_mode()
-    def __call__(
+    def call_with_text_prompt(
         self,
         inputs: TextPrompt,
         sampling_params: SamplingParams,
@@ -147,6 +199,16 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
             inputs.get("multi_modal_data", {}),
             inputs.get("mm_processor_kwargs", {}),
         )
+        # Before transformers 5.8, AutoProcessor has no EXAONE 4.5 processor
+        # and returns the tokenizer, which reads no media.
+        if isinstance(self.processor, PreTrainedTokenizerBase) and (
+            mm_data.get("image") or mm_data.get("video")
+        ):
+            raise ValueError(
+                "EXAONE 4.5 image and video inputs need its HF processor "
+                f"(transformers >= 5.8); transformers {transformers.__version__} "
+                f"loaded {type(self.processor).__name__}"
+            )
         processed_inputs = self._preprocess(text_prompt, mm_data, mm_processor_kwargs)
 
         multimodal_data = {}

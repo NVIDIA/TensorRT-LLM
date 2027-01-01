@@ -114,13 +114,30 @@ async def test_remote_openengine_allows_routing_load_and_warns_on_empty_startup_
         engine_dead=False,
         check_health=lambda: True,
     )
-    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+    options = {"video": {"num_frames": 6}}
+    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model", media_io_kwargs=options)
     try:
+        assert server._inference._media_defaults == options
         await server.start()
         assert load_calls == 1
         assert any("empty KV-cache load snapshot" in msg for msg in warnings)
     finally:
         await server.stop()
+
+
+def test_launch_rejects_invalid_video_options_before_model_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    monkeypatch.setattr(oe_server, "PyTorchLLM", lambda **kwargs: pytest.fail("model load"))
+    with pytest.raises(ValueError, match="media_io_kwargs.video.num_frames"):
+        oe_server.launch_server(
+            "127.0.0.1",
+            0,
+            {"backend": "pytorch", "model": "test-model"},
+            media_io_kwargs={"video": {"num_frames": 1.5}},
+        )
 
 
 @pytest.mark.parametrize("fail_stop", [False, True])
@@ -1203,3 +1220,62 @@ def test_encoder_ipc_collection_skips_transport_poisoned_during_drain(
     assert events.index("native_shutdown") < events.index("eligibility_after_shutdown")
     assert "initialized" not in events and "collect" not in events
     assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]
+
+
+def test_cli_passes_media_defaults_to_openengine(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(oe_server, "PyTorchLLM", Mock())
+    server = Mock(side_effect=_StopLaunch)
+    monkeypatch.setattr(oe_server, "OpenEngineServer", server)
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--grpc",
+            "--grpc-protocol",
+            "openengine",
+            "--gpus_per_node",
+            "1",
+            "--port",
+            "0",
+            "--media_io_kwargs",
+            '{"video":{"num_frames":6}}',
+        ],
+    )
+    assert isinstance(result.exception, _StopLaunch), result.output or result.exception
+    assert server.call_args.kwargs["media_io_kwargs"] == {"video": {"num_frames": 6}}
+
+
+@pytest.mark.parametrize("with_options", [False, True])
+def test_cli_warns_once_for_unused_smg_media_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_options: bool
+) -> None:
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+
+    pytest.importorskip("smg_grpc_proto")
+    import tensorrt_llm.grpc.smg.server as smg_server
+
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(smg_server, "launch_smg_server", Mock(side_effect=_StopLaunch))
+    warning = Mock()
+    monkeypatch.setattr(serve_mod.logger, "warning", warning)
+    args = [str(tmp_path), "--grpc", "--gpus_per_node", "1", "--port", "0"]
+    if with_options:
+        args.extend(["--media_io_kwargs", '{"video":{"num_frames":6}}'])
+    result = CliRunner().invoke(serve_mod.serve, args)
+    assert isinstance(result.exception, _StopLaunch), result.output or result.exception
+    messages = [
+        call.args[0] for call in warning.call_args_list if "--media_io_kwargs" in call.args[0]
+    ]
+    assert len(messages) == int(with_options)
+    if with_options:
+        assert "--grpc-protocol smg" in messages[0] and "has no effect" in messages[0]

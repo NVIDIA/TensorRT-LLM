@@ -15,9 +15,11 @@ from dataclasses import replace
 import torch
 import torch.nn as nn
 
+from tensorrt_llm._torch.visual_gen.utils import Modality as TokenModality
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 
 from ..ltx2.ltx2_core.adaln import AdaLayerNormSingle
+from ..ltx2.ltx2_core.perturbations import BatchedPerturbationConfig
 from ..ltx2.ltx2_core.transformer_args import MultiModalTransformerArgsPreprocessor
 from ..ltx2.ltx2_core.utils_ltx2 import (
     apply_fused_gate_resid,
@@ -70,7 +72,16 @@ class LTX23TransformerBlock(nn.Module):
             dense_config = config.model_copy(update={"attention": attention})
 
         def attn(
-            name, query_dim, context_dim, kv, gated, model_config=dense_config, *, parallel=False
+            name,
+            query_dim,
+            context_dim,
+            kv,
+            gated,
+            model_config=dense_config,
+            *,
+            parallel=False,
+            modality,
+            kv_modality=None,
         ):
             return LTX2Attention(
                 query_dim=query_dim,
@@ -84,29 +95,64 @@ class LTX23TransformerBlock(nn.Module):
                 layer_idx=idx,
                 module_name=f"transformer_blocks.{idx}.{name}",
                 enable_sequence_parallel=parallel,
+                modality=modality,
+                kv_modality=kv_modality,
             )
 
         if video is not None:
             gated_v = video.apply_gated_attention
             # Quantized attention applies only to video self-attention; audio
             # head dimensions and cross-attention require the dense backend.
-            self.attn1 = attn("attn1", video.dim, None, video, gated_v, config, parallel=True)
-            self.attn2 = attn("attn2", video.dim, video.context_dim, video, gated_v)
+            self.attn1 = attn(
+                "attn1",
+                video.dim,
+                None,
+                video,
+                gated_v,
+                config,
+                parallel=True,
+                modality=TokenModality.VISUAL,
+            )
+            self.attn2 = attn(
+                "attn2",
+                video.dim,
+                video.context_dim,
+                video,
+                gated_v,
+                modality=TokenModality.VISUAL,
+                kv_modality=TokenModality.TEXT,
+            )
             self.ff = BasicAVTransformerBlock._make_mlp(video, config, idx)
             self.scale_shift_table = nn.Parameter(torch.empty(9, video.dim))
             self.prompt_scale_shift_table = nn.Parameter(torch.empty(2, video.dim))
 
         if audio is not None:
             gated_a = audio.apply_gated_attention
-            self.audio_attn1 = attn("audio_attn1", audio.dim, None, audio, gated_a)
-            self.audio_attn2 = attn("audio_attn2", audio.dim, audio.context_dim, audio, gated_a)
+            self.audio_attn1 = attn(
+                "audio_attn1", audio.dim, None, audio, gated_a, modality=TokenModality.AUDIO
+            )
+            self.audio_attn2 = attn(
+                "audio_attn2",
+                audio.dim,
+                audio.context_dim,
+                audio,
+                gated_a,
+                modality=TokenModality.AUDIO,
+                kv_modality=TokenModality.TEXT,
+            )
             self.audio_ff = BasicAVTransformerBlock._make_mlp(audio, config, idx)
             self.audio_scale_shift_table = nn.Parameter(torch.empty(9, audio.dim))
             self.audio_prompt_scale_shift_table = nn.Parameter(torch.empty(2, audio.dim))
 
         if audio is not None and video is not None:
             self.audio_to_video_attn = attn(
-                "audio_to_video_attn", video.dim, audio.dim, audio, video.apply_gated_attention
+                "audio_to_video_attn",
+                video.dim,
+                audio.dim,
+                audio,
+                video.apply_gated_attention,
+                modality=TokenModality.VISUAL,
+                kv_modality=TokenModality.AUDIO,
             )
             self.video_to_audio_attn = attn(
                 "video_to_audio_attn",
@@ -115,6 +161,8 @@ class LTX23TransformerBlock(nn.Module):
                 audio,
                 audio.apply_gated_attention,
                 parallel=True,
+                modality=TokenModality.AUDIO,
+                kv_modality=TokenModality.VISUAL,
             )
             self.scale_shift_table_a2v_ca_audio = nn.Parameter(torch.empty(5, audio.dim))
             self.scale_shift_table_a2v_ca_video = nn.Parameter(torch.empty(5, video.dim))
@@ -359,6 +407,22 @@ class LTX23Model(LTXModel):
     _transformer_block_class = LTX23TransformerBlock
     _cache_text_kv = False
 
+    def _cache_dit_block_kwargs(
+        self,
+        index: int,
+        *,
+        perturbations: BatchedPerturbationConfig | None = None,
+        video_prompt_timestep: torch.Tensor | None = None,
+        audio_prompt_timestep: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Forward only LTX-2.3's step-dependent prompt modulation to its blocks."""
+        if perturbations is not None:
+            raise NotImplementedError("LTX-2.3 Cache-DiT does not support perturbations.")
+        return {
+            "video_prompt_timestep": video_prompt_timestep,
+            "audio_prompt_timestep": audio_prompt_timestep,
+        }
+
     @property
     def _audio_shard_mode(self) -> AudioShardMode:
         """Replicate the short audio stream and shard its v2a attention queries."""
@@ -392,10 +456,6 @@ class LTX23Model(LTXModel):
         self._init_stream(
             self.audio_inner_dim, in_channels, out_channels, norm_eps, prefix="audio_"
         )
-
-    def _uses_cache_dit(self) -> bool:
-        # The LTX-2 Cache-DiT wrapper does not accept prompt timestep inputs.
-        return False
 
     def _compute_prompt_timestep(self, adaln, sigma, batch_size, dtype):
         """prompt_timestep from the global sigma (drives context K/V modulation)."""
@@ -478,13 +538,22 @@ class LTX23Model(LTXModel):
         if audio_args is not None and audio_padding_mask is not None:
             audio_args = replace(audio_args, audio_padding_mask=audio_padding_mask)
 
-        for block in self.transformer_blocks:
-            video_args, audio_args = block(
+        if self._uses_cache_dit():
+            video_args, audio_args = self._run_cache_dit_blocks(
                 video_args,
                 audio_args,
+                text_cache,
                 video_prompt_timestep=video_prompt_ts,
                 audio_prompt_timestep=audio_prompt_ts,
             )
+        else:
+            for block in self.transformer_blocks:
+                video_args, audio_args = block(
+                    video_args,
+                    audio_args,
+                    video_prompt_timestep=video_prompt_ts,
+                    audio_prompt_timestep=audio_prompt_ts,
+                )
 
         video_output = self._stream_output(video_args, is_audio=False)
         audio_output = self._stream_output(audio_args, is_audio=True)

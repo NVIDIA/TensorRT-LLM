@@ -126,6 +126,7 @@ request initialization
   -> prepare method state
 
 prefill / chunked prefill
+  -> observe each completed local chunk before positions advance
   -> final context chunk completes
   -> optional context-final compression
 
@@ -138,7 +139,7 @@ request completes or aborts
   -> release method state
 ```
 
-`KVCacheCompressionManager` exposes five semantic hooks at these lifecycle
+`KVCacheCompressionManager` exposes six semantic hooks at these lifecycle
 points. Algorithms override only the hooks they need.
 
 ### Lifecycle hooks
@@ -146,19 +147,111 @@ points. Algorithms override only the hooks they need.
 | Hook | Exact trigger | Appropriate work |
 |---|---|---|
 | `on_request_init(request)` | Before a request's first prefill chunk | Initialize request-local compression state |
-| `on_context_step_end(requests)` | After a request's final prefill chunk | Compress the completed context before generation, when needed |
+| `on_context_chunk_end(requests)` | After each local prefill forward, including the last chunk | Accumulate per-request statistics from the current chunk |
+| `on_context_step_end(requests)` | After the final prefill chunk, for requests that still own resources | Compress the live context before generation |
 | `on_generation_step_begin(scheduled_batch)` | Before each scheduled forward iteration | Prepare an iteration-level compression action, when needed |
 | `on_generation_step_end(scheduled_batch)` | After each scheduled forward iteration and KV-cache update | Compress the updated KV state before the next iteration, when needed |
 | `on_request_finish(request)` | When a request completes or aborts | Release request-local compression state |
 
-All five hooks default to no-op. For example, an algorithm that can derive all
-round inputs at generation end does not need a generation-begin snapshot.
+The chunk hook is optional. PyExecutor calls it after the caller stream joins a successful
+forward and before the next scheduling pass. An intermediate pipeline stage can complete
+without local logits. Warmup, dummy rows and cancelled forwards do not produce observations.
+
+Use this hook only to read inputs. Handle missing observations in the method.
+Track coverage by request and position if the algorithm requires a complete prompt.
+A replay can repeat a position. Release cancels the pending final-prefill callback
+for that execution, even if the same request has already restarted. Unexpected hook
+exceptions propagate to the execution loop like other resource callback failures.
+
+Register the same manager on every participating rank. All ranks confirm binding once per
+resource setup, even if only some stages exchange data during inference. Profiling borrows
+an injected manager. The executor decides when teardown is safe.
+After a partial bind, wait for the plugin's own work before releasing its buffers.
+Reserve `shutdown()` for final cleanup, including a failed startup.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
 compression manager and invokes the corresponding hooks. Developers only need
 to subclass `KVCacheCompressionManager` and implement the hooks their method
 uses; the framework handles registration and callback wiring.
+
+### Fixed buffers
+
+Start with `super().bind_kv_cache_managers(target, draft)`.
+The base manager creates a fresh `self.kvcc_buffers` for each binding.
+Before binding and after unbinding, `self.kvcc_buffers` is `None`.
+Declare storage by name. Each binding owns one device allocation and, if needed, one persistent host allocation.
+
+```python
+buffers = self.kvcc_buffers
+buffers.reserve("scores", (capacity, width), torch.float32)
+buffers.reserve("indices", (capacity,), host=True)
+buffers.constant("layer_ids", layer_ids, torch.int32)
+buffers.allocate(device)
+self.scores = buffers["scores"]
+self.indices = buffers["indices"]
+self.layer_ids = buffers["layer_ids"]
+```
+
+Use `reserve` for scratch space. Use `constant` for known values.
+Keep CPU inputs readable until `allocate()` returns.
+If another stream produced a GPU input, make the current stream wait for that producer.
+Call `allocate()` once after all declarations.
+It uploads CPU constants together and releases the temporary host storage.
+GPU copies run on the current CUDA stream and may finish after `allocate()` returns.
+Keep each GPU input alive and unchanged until its copy completes.
+If another stream will reuse the input, make it wait for the copy stream first.
+Before another stream uses a view, ensure that it waits for allocation and initialization.
+Use `wait_stream()` or `wait_event()` if the executor has not already ordered the streams.
+
+Initialize scratch rows before the first kernel that reads them.
+Use the bound views for kernel compilation and graph capture.
+Do not resize them.
+The allocator groups views by alignment within the host, device constant and scratch regions.
+Use the default dtype alignment unless a kernel requires a stricter address.
+For example, TriAttention requests `alignment=128` for TMA descriptors.
+The allocator accepts powers of two up to 128 bytes.
+It checks the base address of each allocation before publishing any views.
+`buffers.device_bytes` counts the requested device storage. `buffers.host_bytes` counts the persistent host storage.
+Both include alignment gaps.
+Empty views consume no bytes or padding.
+
+In `unbind_kv_cache_managers()`, wait for outstanding work that uses the buffers.
+Release the policy's tensor views.
+Call `super().unbind_kv_cache_managers()`.
+
+TriAttention reserves score, selection and move buffers for one round at bind time.
+Each worker targets 64 MiB of FP32 scores and reserves at least one row.
+A row can exceed the target. Larger batches reuse the same storage in consecutive rounds.
+Each target, draft or retry codec has a separate buffer lifetime.
+KVCM owns the KV pages. Do not reserve them here.
+
+### Token eviction
+
+Declare verified layouts and deployments in `EvictionCapabilities` and list supported speculative modes.
+Declare only the stages that exchange inputs or scores in `cross_rank_stages` for the current mapping.
+KVCC rejects a cross-rank stage when no ranks share requests.
+Each method chooses its communication group, round size and kernel parallelism before reserving buffers.
+Participants must process the same requests and enter collectives in the same order.
+A method that shortens KV based on local observations must agree on those decisions
+across ranks that share the request. Independent attention-DP workers can handle different requests.
+
+Dense compaction sizes each page-table snapshot from its target or draft KVCM.
+Use the snapshot's strides to locate a request in each pool. A scoring round can be smaller than the table.
+
+After KV writes, call `collect_eviction_requests` with next-step reservations.
+The policy decides when to evict in `should_evict`. On the ordered stream, call
+`prepare_inputs`, select increasing absolute positions and compact. Preserve committed
+history. Call `self.commit_eviction` after each successful move to update lengths and release unused pages.
+
+TriAttention requires head-major dense KV and rejects the Vanilla backend on both target and draft models.
+It selects page shards for each active request count using the local layer count, KV heads and GPU SM count.
+Scoring and normalization use the same shard count, including for a single request in TP union.
+It preserves sliding windows. PP needs per-layer decisions.
+Replicated KV heads require union scoring. MLA compaction is unimplemented.
+KVCC checks the worker’s actual role before callback registration. Connectors that track
+only appended pages cannot safely follow shrinking and regrowth. This release excludes
+Mooncake Store with methods that shorten KV, including capacity-only roles.
 
 ## Storage-bound methods
 
@@ -190,11 +283,24 @@ defines its compressed format and implements the relevant APIs below.
 |---|---|
 | `create_cold_page_codec()` | Create the cold-page codec |
 | `build_codec_state()` | Define the format state and the layers it handles |
-| `build_lifecycle_metadata()` | Define and validate the cold-page layout |
+| `build_lifecycle_metadata()` | Build all launch tables in one allocation per codec |
 | `encode_cold_pages()` | Encode a batch of KV Pages into the cold-page representation |
 | `decode_cold_pages()` | Decode a batch of cold Pages back into the hot KV representation |
 | `cold_page_format_version` | Version of the encoded page format, required with a cold-page codec. Bump this version when a change to the codec would cause existing pages to decode incorrectly with the same settings; changing a setting such as the TurboQuant seed already changes the Mooncake lookup key, so it does not need a version bump |
 | `cold_page_fingerprint_settings()` | Effective settings that decide the encoded bytes, digested with `cold_page_format_version` into `cold_page_encoding_fingerprint()` for stores outside KVCM; the default is every config field |
+
+### Migrating a cold-page codec
+
+Replace `build_lifecycle_metadata(codec_state, lifecycle)` with
+`build_lifecycle_metadata(buffers, codec_state, lifecycles)`.
+Declare the launch tables for all lifecycles in the supplied `KVCCBuffers`.
+Call `buffers.allocate()` once. Return one metadata entry per lifecycle in input order.
+Custom codec states must provide writable `buffers` and `lifecycle_metadata` fields.
+Initialize them to `None` and `()`, respectively.
+KVCM configures each codec once. Discard the codec if configuration fails.
+An empty configuration allocates no storage.
+
+### Connector integration
 
 The codec KVCM retains also serves KV connectors that store pages outside it.
 KVCM exposes it through `encode_cold_pages` and `decode_cold_pages` on its native
@@ -387,8 +493,10 @@ for each quantized piece and in where it receives Page indices.
   lifecycle is stored unchanged by the provider; the other DeepSeek-V4
   lifecycles keep the lossless fallback.
 - Draft KVCMs ignore `skip_rope_quantization` and quantize whole vectors, as
-  for NVFP4. Every KVCM still gets its own codec state; the seed-determined
-  rotations and codebooks are shared by the KVCMs of one provider.
+  for NVFP4. Each KVCM owns its codec state.
+  The provider shares rotation matrices across codecs for each device and vector width.
+  Each codec shares read-only centroid tables across its lifecycles by vector width.
+  Each lifecycle group owns its writable split masks and selection flags.
 - Each vector carries one BF16 scale per TurboQuant instance: one with 2, 3, or
   4 bits (three for the 576-value latent), and two (one per channel group: a
   quarter of the channels, then the rest) with fractional bits. Fractional bits

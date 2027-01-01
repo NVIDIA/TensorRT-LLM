@@ -912,3 +912,28 @@ def test_runner_rejects_invalid_relu2_clamp():
         config.update(kwargs)
         with pytest.raises(ValueError):
             Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(**config)
+
+
+@blackwell
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_nvfp4_fused_moe_sentinel_ids_and_duplicate_rejection(batch_invariant: bool) -> None:
+    """Allow repeated -1 and num_slots sentinels with zero contribution while rejecting real duplicates."""
+    args = list(_case(tokens=3, local_experts=4, hidden=256, inter=256, topk=2, num_slots=4))
+    num_slots = 4
+    args[1] = torch.tensor(
+        [[-1, -1], [num_slots, num_slots], [0, -1]], device="cuda", dtype=torch.int32
+    ).contiguous()
+    args[-1] = batch_invariant
+    nvfp4_fused_moe.is_valid(*args)
+    with true_fp32_matmul():
+        actual = nvfp4_fused_moe(*args)
+        expected = nvfp4_fused_moe.reference(*args)
+    torch.testing.assert_close(actual[:2], torch.zeros_like(actual[:2]), rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.05)
+
+    dup_args = list(args)
+    dup_args[1] = torch.tensor(
+        [[0, 0], [1, 2], [0, -1]], device="cuda", dtype=torch.int32
+    ).contiguous()
+    with pytest.raises(AssertionError):
+        nvfp4_fused_moe.is_valid(*dup_args)

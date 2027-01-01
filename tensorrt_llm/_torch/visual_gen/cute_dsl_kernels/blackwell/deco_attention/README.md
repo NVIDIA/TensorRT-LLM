@@ -52,8 +52,8 @@ attention(operands, out)                   # BF16 [B, SQ, H, 128] out
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases, qk, qk_smoothing, seq_len_kv)` | The bytes of workspace of a call, which grow with the query length and with the key length `seq_len_kv` (that of `k` and `v` in cross-attention) at the head count of `q`. |
-| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean, valid_kv_lens, valid_q_lens)` | The operands of the attention, views into the workspace that hold until it is written again. |
-| `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
+| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean, valid_kv_lens, valid_q_lens, key_tags, perm)` | The operands of the attention, views into the workspace that hold until it is written again. |
+| `attention(operands, out, *, rescale_threshold, lse)` | `out`, written by the attention kernel, and with `lse` (FP32 `[B, SQ, H]`, disjoint from `out`) the log2 LSE of every query row. With `qk_smoothing` the LSE is that of the scores of `K - Operands.k_mean`. |
 | `sample_count(s, rank=None, rate=None, min_rows=None, *, qk=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, qk)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight, kv_token_tags)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. `kv_token_tags` `[SK]`: the tags of the keys when SK differs from SQ. |
@@ -70,7 +70,7 @@ exclusive with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple o
 - **Grouped K/V heads.** `k` and `v` may hold Hkv heads, `[B, SK, Hkv, 128]`, where H is a multiple of Hkv. Head h
   of `q` attends head `h // (H / Hkv)` of `k` and `v`: the preparation reads that head in place, so the caller does
   not repeat heads. `workspace_size` takes the head count of `q`, and the output equals that of a call with each
-  K/V head repeated H / Hkv times. With a hot tile (Method) the two outputs can differ. A kernel of the preparation
+  K/V head repeated H / Hkv times. A kernel of the preparation
   compiles per H / Hkv.
 - **Cross-attention.** `k` and `v` may have a sequence length SK of their own, with the batch of `q`.
   `workspace_size` then takes `seq_len_kv=SK`. The default draw samples the rows of K over SK, and a caller's
@@ -94,10 +94,11 @@ exclusive with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple o
   the SM count.
 - **CUDA graphs.** After an eager warm-up with the same shape and arguments, `prepare` and `attention` can
   run in one graph using the supplied workspace and output. Warm-up compiles their kernels and builds the
-  sampled rows and rotation matrix. A first use of any of them during capture raises a `RuntimeError`.
-  Use `torch.cuda.graph` for masked sampling and for tagged Grams so PyTorch manages
+  sampled rows, rotation matrix, priority table, and unmasked key order. A first use of any of them during
+  capture raises a `RuntimeError`. Unmasked, untagged `prepare` and `attention` allocate nothing. Use
+  `torch.cuda.graph` for masked sampling, tagged Grams, and tagged or masked `prepare` calls so PyTorch manages
   the intermediate storage throughout replay. Replay reads the current contents of the mask and tags.
-  Clone sampled rows before modifying them because eager calls can share a cached draw.
+  Clone cached `sample_rows` or `key_order` results before modifying them because eager calls can share them.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -137,9 +138,9 @@ attention(operands, out, rescale_threshold=2.0)
   tensor on the device of `q` at a 16-byte aligned address (as every allocation is). A pair `(rows_q, rows_k)`
   gives Gq and Gk rows of their own. Both tensors must be one-dimensional, or both must use the
   per-sample form `[B, m]` with `valid_seq_lens`. Their sample counts can differ. The default,
-  `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and
-  at least twice the channels of the larger term (never fewer than 64). `rate` and `min_rows` change both:
-  `sample_rows(seq_len, rank=rank, rate=1 / 64, min_rows=256)`; the draws of one length are nested, a smaller one
+  `sample_rows(seq_len, rank=rank)`, holds 1/64 of the tokens and
+  at least twice the channels of the larger term (never fewer than 1,024). `rate` and `min_rows` change both, as in
+  `sample_rows(seq_len, rank=rank, rate=1 / 128, min_rows=256)`. Draws of one length are nested, with a smaller one
   being the start of a larger one. With a boolean `tokens` mask of shape `[B, seq_len]`, each sample draws
   from its first `n` rows, where `n` is the number of true mask entries. Rows follow the unmasked permutation
   order and repeat as needed to fill the `[B, m]` output. An empty prefix gives row 0.
@@ -150,7 +151,8 @@ attention(operands, out, rescale_threshold=2.0)
   so each call samples them again. A draw may hold fewer rows than the default. An empty one is rejected. A
   Gram matrix is summed in parts (`GRAM_PART_ROWS` rows, per family), so that a basis of many rows, up to every
   token, is as accurate as one of few.
-- **Packed modalities.** Pass the result of `modality_grams` to `prepare(..., grams=...)`. Supply
+- **Packed modalities.** Pass the result of `modality_grams` to `prepare(..., grams=..., key_tags=...)`, using
+  `kv_token_tags` as `key_tags` when keys have separate tags. Supply
   `visual_weight` in `[0, 1]` along with the visual row budgets `q_rows` and `k_rows`. When both groups are
   present, each Gram is `visual_weight` times the mean outer product of the sampled visual rows plus
   `1 - visual_weight` times the mean over all valid text and audio rows. A sample with one valid group
@@ -214,11 +216,13 @@ preparation rotates the 128 head channels of Q and K with a fixed sign-randomize
 basis rows the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the
 rounding residual of one operand, projected on the directions of its term, against the projection of the other
 operand. The QK is then one block-scaled product over 192 or 256 channels in NVFP4 and over 128, 160 or 192 channels
-in MXFP8. Standalone `prepare` defaults to `qk_smoothing=False`; VisualGen's `DeCoQuantAttentionConfig` defaults to
-`qk_smoothing=True`. With `qk_smoothing=True`, preparation draws up to 512 stratified valid rows on chip and moves the
-sampled K mean toward zero, at most to the sampled midrange (`0` when their signs differ). It then equalizes the
-per-channel token-normalized peaks of Q and K within `[1/32, 32]`. A supplied K Gram whose uncentered trace is below
-`MIN_GRAM_TRACE` still counts as zero.
+in MXFP8. Standalone `prepare` defaults to `qk_smoothing=False`, `run_attention` defaults to `qk_smoothing=True` (and
+still accepts `qk_smoothing=False`), and VisualGen's `DeCoQuantAttentionConfig` always smooths Q and K. With
+`qk_smoothing=True`, preparation draws stratified valid rows on
+chip (`QK_SMOOTHING_SAMPLE_ROWS` in `constants.py`) and moves the sampled K mean toward zero, at most to the sampled
+midrange (`0` when their signs differ). It then equalizes the per-channel token-normalized peaks of Q and K within the
+`QK_SMOOTHING_MAX_FACTOR` bound. A supplied K Gram whose uncentered trace is below `MIN_GRAM_TRACE` still counts as
+zero.
 
 The attention runs the online softmax over tiles of 128 keys. It forms P without an exponential instruction: a fused
 multiply-add puts the scaled score on the subnormal grid of FP32, and a hardware conversion rounds it to E4M3 or
@@ -228,10 +232,12 @@ default T; a smaller weight rounds to zero and leaves the row sum with it, so a 
 keys that far below its maximum loses that mass. V smoothing subtracts from V its means over blocks of keys before
 the cast and adds them back weighted by the block sums of P.
 
-**Hot key tile.** With FP8 PV and no valid lengths, the preparation moves the 128 highest-score keys of each K/V
-head to the last full key tile, so the online softmax reaches its maximum late and the other keys keep their weights
-on the E4M3 grid of P. The score of a key is its dot product with the mean of the sampled rows of Q. Keys and values
-move together, so the exact result is unchanged.
+**Key ordering.** On all kernel families and PV formats (`fp8` and `nvfp4`), preparation gathers K and V through a
+deterministic intra-modal permutation (`key_order`) shared across heads. It groups valid keys by ascending modality
+tag (`tag == 0` visual first, then each distinct `tag > 0` modality without mixing modalities). It orders keys inside
+each modality with a fixed 30-bit integer hash. Padded keys (`tag < 0` or past `valid_seq_lens`/`valid_kv_lens`) stay
+in the tail in caller order. Because keys and values move together, exact attention does not change, while non-visual
+sinks follow visual keys and local spikes disperse.
 
 ## Layout
 
@@ -239,13 +245,14 @@ move together, so the exact result is unchanged.
 tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
   api.py          workspace_size, prepare, attention and the queries of the GPU: argument checks, defaults,
                   dispatch to the family
-  inputs.py       compensation ranks, sampled rows, weighted modality Grams and the Hadamard rotation
+  inputs.py       compensation ranks, sampled rows, key_order, prefix_lengths, weighted modality Grams and the
+                  Hadamard rotation
   constants.py    head dimension, QK channels and blocks, bases, rescale threshold, score prescale
   target.py       compile target and the hardware capabilities the kernels branch on
   runtime.py      the buffers of a call in the workspace, pointers, the current stream, the compile cache
   common/         what both families use: inline PTX and its emitter (ptx.py), DSL primitive imports (dsl.py),
                   typed memory access (mem.py), packing and scaling arithmetic (expmath.py), the state object of
-                  a kernel body (state.py), the hot key tile (hot_tile.py)
+                  a kernel body (state.py)
   tcgen05/        B200, GB300, Rubin
     ptx.py, tmem.py   inline PTX of the family, tensor-memory loads and stores
     qk.py             the NVFP4 and MXFP8 QK

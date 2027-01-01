@@ -169,6 +169,8 @@ UNIFIED_TEST_PARAMS = [
     pytest.param(batch_name,
                  kv_cache_dtype,
                  sparse_attn_algo,
+                 marks=pytest.mark.post_merge if sparse_attn_algo == "dsa" else
+                 (),
                  id=f"{sparse_attn_algo}-{kv_cache_dtype}-{batch_name}")
     for batch_name in BATCH_SPECS if batch_name not in LONG_PROMPT_BATCHES
     for sparse_attn_algo in SPARSE_ATTN_ALGOS

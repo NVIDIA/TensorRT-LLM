@@ -26,6 +26,8 @@ from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
@@ -224,10 +226,10 @@ class MlaLatentWriteTarget:
     By default the row goes to the token's position in the paged cache. A
     target instead stores it in one row of a flat row array, such as a sparse
     cache arena: pool 0 of ``pool_pointers`` starts at the array, the layer's
-    ``pool_mapping`` row selects pool 0, and each request owns a one-token page
-    whose block offset in ``block_offsets`` [1, requests, 2, 1] is its row.
+    ``pool_mapping`` row selects pool 0, and each query token owns a one-token page.
+    Its block offset in ``block_offsets`` [1, requests, 2, queries] names the arena row.
     An NVFP4 cache's pointers are [1, 2, 2]: the block scales go to the same row
-    of a second array. ``write_slots`` [tokens] is 0 for a token to store and
+    of a second array. ``write_slots`` [tokens] holds the per-request page index or
     -1 for a token to skip, such as CUDA graph padding.
     """
 
@@ -1258,17 +1260,17 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             num_tokens = len(helix_position_offsets)
             self.helix_position_offsets_cpu[:num_tokens].copy_(
                 torch.tensor(helix_position_offsets, dtype=torch.int))
-            step_inputs.copy_metadata_(
-                self.helix_position_offsets[:num_tokens],
-                self.helix_position_offsets_cpu[:num_tokens])
+            device_copy.copy(CopySite.ATTN_HELIX_POSITION_OFFSETS,
+                             self.helix_position_offsets[:num_tokens],
+                             self.helix_position_offsets_cpu[:num_tokens])
 
         if helix_is_inactive_rank is not None and self.helix_is_inactive_rank is not None:
             batch_size = len(helix_is_inactive_rank)
             self.helix_is_inactive_rank_cpu[:batch_size].copy_(
                 torch.tensor(helix_is_inactive_rank, dtype=torch.bool))
-            step_inputs.copy_metadata_(
-                self.helix_is_inactive_rank[:batch_size],
-                self.helix_is_inactive_rank_cpu[:batch_size])
+            device_copy.copy(CopySite.ATTN_HELIX_IS_INACTIVE_RANK,
+                             self.helix_is_inactive_rank[:batch_size],
+                             self.helix_is_inactive_rank_cpu[:batch_size])
 
         self._helix_spec_tokens_valid = False
         if helix_owned_new_tokens is not None:
@@ -1287,9 +1289,9 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             torch.add(self.helix_position_offsets_cpu[:num_generations],
                       1,
                       out=self.helix_global_kv_lens_cpu[:num_generations])
-            step_inputs.copy_metadata_(
-                self.helix_global_kv_lens[:num_generations],
-                self.helix_global_kv_lens_cpu[:num_generations])
+            device_copy.copy(CopySite.ATTN_HELIX_GLOBAL_KV_LENS,
+                             self.helix_global_kv_lens[:num_generations],
+                             self.helix_global_kv_lens_cpu[:num_generations])
 
     def _prepare_helix_context_slots(
             self, cached_token_lens: Optional[torch.Tensor]) -> None:
@@ -3744,11 +3746,17 @@ def _resize_locality_domain_workspaces_from_domain0(metadata) -> None:
     if target_numel == 0:
         return
     runtime = metadata.locality_domain_runtime
+    from ...memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
     for locality_domain_id, workspace in enumerate(workspaces[1:], start=1):
         if workspace.numel() >= target_numel:
             continue
         with runtime.partition_context(locality_domain_id):
-            workspace.resize_(target_numel)
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                target_numel,
+                site="_resize_locality_domain_workspaces_from_domain0",
+            )
 
 
 _LOCALITY_DOMAIN_GEN_INDEXED_SPEC_FIELDS = (
@@ -4519,10 +4527,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             return False
 
         use_paged_context_fmha = (
-            metadata.runtime_features.chunked_prefill
-            or metadata.runtime_features.cache_reuse
-            or metadata.runtime_features.has_speculative_draft_tokens
-        ) if metadata.runtime_features else False
+            metadata.kv_cache_manager is not None
+            and metadata.runtime_features is not None
+            and (metadata.runtime_features.chunked_prefill
+                 or metadata.runtime_features.cache_reuse
+                 or metadata.runtime_features.has_speculative_draft_tokens))
 
         return self._is_nvfp4_output_kernel_available(
             tokens_per_block=metadata.tokens_per_block,
@@ -4819,10 +4828,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             raise ValueError(
                 "variable-window bounds are supported only for context attention"
             )
-        assert isinstance(
-            metadata,
-            TrtllmAttentionMetadata,
-        )
+        assert isinstance(metadata,
+                          (TrtllmAttentionMetadata, TrtllmCoreMetadata))
         token_major_view = (metadata.token_major_gen_view()
                             if forward_args.attention_input_type
                             == AttentionInputType.generation_only else None)
@@ -5846,8 +5853,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                     "A latent write target needs the per-token write slots, which Helix "
                     "speculative verify groups and the fused KV norm do not leave free"
                 )
-            # Each request's one-token page is the target row; the per-token slot
-            # 0 addresses it, and -1 skips the token.
+            # Each token selects its one-token page in the request's table. Padding uses -1.
             helix_tensor_params.append(latent_write_target.write_slots)
         elif metadata._helix_spec_tokens_valid:
             # Speculative verify groups: per-token KV write slots (-1 = this

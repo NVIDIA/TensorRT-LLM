@@ -56,6 +56,14 @@ enum class GemmAllreduceRunnerKind : int64_t
     kFp8Rowwise,
 };
 
+// GEMM all-reduce kernels store peer pointers in fixed eight-entry arrays.
+constexpr int kMaxAllreduceRanks = 8;
+
+void checkAllreduceRanks(int ranks, char const* opName)
+{
+    TORCH_CHECK(ranks <= kMaxAllreduceRanks, opName, " supports at most eight ranks");
+}
+
 using LaunchConfigKey = std::array<int64_t, 6>;
 
 LaunchConfigKey launchConfigKey(GemmAllReduceImplInterface::LaunchConfig const& config)
@@ -567,6 +575,7 @@ public:
         , mRendezvous(tensorrt_llm::runtime::makeTorchDistIpcNvlsRendezvous(std::move(processGroup)))
         , mRank(mRendezvous->rank())
     {
+        checkAllreduceRanks(mRendezvous->size(), "FP8 block-scale GEMM+allreduce");
         for (int rank = 0; rank < mRendezvous->size(); ++rank)
         {
             mGroup.insert(rank);
@@ -686,9 +695,7 @@ public:
         , mRendezvous(tensorrt_llm::runtime::makeTorchDistIpcNvlsRendezvous(std::move(processGroup)))
         , mRank(mRendezvous->rank())
     {
-        // The dense collective stores peer pointers in fixed eight-entry arrays.
-        constexpr int kMaxRanks = 8;
-        TORCH_CHECK(mRendezvous->size() <= kMaxRanks, "Dense GEMM+allreduce supports at most eight ranks");
+        checkAllreduceRanks(mRendezvous->size(), "Dense GEMM+allreduce");
         for (int rank = 0; rank < mRendezvous->size(); ++rank)
         {
             mGroup.insert(rank);
@@ -798,9 +805,7 @@ public:
         , mRendezvous(tensorrt_llm::runtime::makeTorchDistIpcNvlsRendezvous(std::move(processGroup)))
         , mRank(mRendezvous->rank())
     {
-        // The dense collective stores peer pointers in fixed eight-entry arrays.
-        constexpr int kMaxRanks = 8;
-        TORCH_CHECK(mRendezvous->size() <= kMaxRanks, "FP8 rowwise GEMM+allreduce supports at most eight ranks");
+        checkAllreduceRanks(mRendezvous->size(), "FP8 rowwise GEMM+allreduce");
         for (int rank = 0; rank < mRendezvous->size(); ++rank)
         {
             mGroup.insert(rank);
