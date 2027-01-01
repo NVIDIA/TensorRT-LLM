@@ -1018,6 +1018,36 @@ def test_v2_scheduler_disagg_gen_init_disk_io_error_recovers_on_next_pass():
     assert [r.py_request_id for r in out.fitting_disagg_gen_init_requests] == [1]
 
 
+def test_v2_scheduler_context_admission_disk_io_error_recovers_on_next_pass():
+    """Verify first-chunk context admission recovers from DiskIoError on the next pass."""
+    sched, mgr = _make_v2_scheduler_and_mgr(disk_tier_enabled=True)
+    ctx_req = _make_v2_ctx_request(1)
+    failed = False
+
+    def _prepare_context(req):
+        nonlocal failed
+        mgr.kv_cache_map[req.py_request_id] = Mock()
+        if not failed:
+            failed = True
+            raise DiskIoError("context disk read failed")
+        return True
+
+    mgr.prepare_context.side_effect = _prepare_context
+    mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
+
+    out = sched.schedule_request([ctx_req], set())
+    assert out.context_requests == []
+    assert out.failed_requests == []
+    mgr.free_resources.assert_called_once_with(ctx_req)
+    assert ctx_req.py_request_id not in mgr.kv_cache_map
+    assert sched.take_lost_kv_requests() == []
+
+    out = sched.schedule_request([ctx_req], set())
+    assert [r.py_request_id for r in out.context_requests] == [1]
+    assert out.failed_requests == []
+    assert sched.take_lost_kv_requests() == []
+
+
 def test_rebalance_cancels_onboards_catches_disk_io_error_and_reraises_on_lockstep():
     """Verify rebalance cancels onboards, catches DiskIoError, and re-raises on lock-step."""
     req_paused = _request(1)
@@ -1063,6 +1093,39 @@ def test_rebalance_cancels_onboards_catches_disk_io_error_and_reraises_on_lockst
     mgr.impl.adjust.reset_mock()
     with pytest.raises(DiskIoError, match="held failed page"):
         PyExecutor._rebalance_kv_pools_now(executor)
+
+
+def test_resume_padding_dummies_after_rebalance_releases_pair_on_disk_io_error():
+    """Verify dummy resume DiskIoError releases the pair once after both attempts."""
+    dummy_low = _request(10)
+    dummy_high = _request(11)
+    resource_manager = object()
+    events = []
+
+    def _resume_request(req):
+        events.append(("resume", req.py_request_id))
+        if req is dummy_low:
+            raise DiskIoError("dummy disk read failed")
+        return True
+
+    mgr = SimpleNamespace(resume_request=Mock(side_effect=_resume_request))
+    runner = SimpleNamespace(
+        release_padding_dummy=Mock(
+            side_effect=lambda rm, draft_len: events.append(("release", rm, draft_len))
+        )
+    )
+    executor = SimpleNamespace(
+        model_engine=SimpleNamespace(cuda_graph_runner=runner),
+        resource_manager=resource_manager,
+    )
+
+    PyExecutor._resume_padding_dummies_after_rebalance(
+        executor,
+        mgr,
+        [(4, 0, dummy_low), (4, 1, dummy_high)],
+    )
+    assert events == [("resume", 10), ("resume", 11), ("release", resource_manager, 4)]
+    runner.release_padding_dummy.assert_called_once_with(resource_manager, 4)
 
 
 def test_zero_claim_limit_skips_disk_probe_and_onboard():
