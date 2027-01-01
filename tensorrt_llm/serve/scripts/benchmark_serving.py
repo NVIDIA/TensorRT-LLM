@@ -95,14 +95,12 @@ class BenchmarkMetrics:
     percentiles_avg_decoded_tokens_per_iter: list[tuple[float, float]]
 
 
-async def get_request(
+def get_request(
     input_requests: list[SampleRequest],
     request_rate: float,
     burstiness: float = 1.0,
 ) -> AsyncGenerator[SampleRequest, None]:
-    """
-    Asynchronously generates requests at a specified rate
-    with OPTIONAL burstiness.
+    """Validate the arrival parameters and return an async request generator.
 
     Args:
         input_requests:
@@ -118,23 +116,21 @@ async def get_request(
             in more bursty requests, while a higher burstiness value
             (burstiness > 1) results in a more uniform arrival of requests.
     """
-    input_requests: Iterable[SampleRequest] = iter(input_requests)
-
-    # Calculate scale parameter theta to maintain the desired request_rate.
+    if not request_rate > 0:
+        raise ValueError("request_rate must be positive.")
     assert burstiness > 0, (
         f"A positive burstiness factor is expected, but given {burstiness}.")
     theta = 1.0 / (request_rate * burstiness)
-    for request in input_requests:
-        yield request
-        if request_rate == float("inf"):
-            # If the request rate is infinity, then we don't need to wait.
-            continue
 
-        # Sample the request interval from the gamma distribution.
-        # If burstiness is 1, it follows exponential distribution.
-        interval = np.random.gamma(shape=burstiness, scale=theta)
-        # The next request will be sent after the interval.
-        await asyncio.sleep(interval)
+    async def generate() -> AsyncGenerator[SampleRequest, None]:
+        for index, request in enumerate(input_requests):
+            # Send the first request immediately. Wait only between requests.
+            if index > 0 and request_rate != float("inf"):
+                interval = np.random.gamma(shape=burstiness, scale=theta)
+                await asyncio.sleep(interval)
+            yield request
+
+    return generate()
 
 
 def calculate_metrics(
@@ -333,6 +329,7 @@ async def benchmark(
     else:
         raise ValueError(f"Unknown backend: {backend}")
 
+    requests = get_request(input_requests, request_rate, burstiness)
     if not no_test_input:
         print("Starting initial single prompt test run...")
         test_prompt, test_prompt_len, test_output_len, test_mm_content = \
@@ -437,7 +434,7 @@ async def benchmark(
                                         force_close=True))
 
     i = 0
-    async for request in get_request(input_requests, request_rate, burstiness):
+    async for request in requests:
         prompt, prompt_len, output_len, mm_content = request.prompt, \
             request.prompt_len, request.expected_output_len, request.multi_modal_data
 
@@ -588,8 +585,8 @@ async def benchmark(
             "total_gpu_power_w": metrics.total_gpu_power_w,
         }
 
-    def format_metric(value: float | None) -> str:
-        return "N/A" if value is None else f"{value:.2f}"
+    def format_metric(value: float | None, precision: int = 2) -> str:
+        return "N/A" if value is None else f"{value:.{precision}f}"
 
     def process_one_metric(
         # E.g., "ttft"
@@ -678,11 +675,12 @@ async def benchmark(
         print("{s:{c}^{n}}".format(s=' Energy Metrics ', n=50, c='-'))
         print("{:<40} {:<10.4f}".format("Total Energy (J):",
                                         metrics.total_energy_j))
-        print("{:<40} {:<10.4f}".format(
+        print("{:<40} {:<10}".format(
             "Output Tokens per Second per Watt (tps/W):",
-            metrics.output_tps_per_w))
-        print("{:<40} {:<10.4f}".format("Total GPU Power (W):",
-                                        metrics.total_gpu_power_w))
+            format_metric(metrics.output_tps_per_w, precision=4)))
+        print("{:<40} {:<10}".format(
+            "Total GPU Power (W):",
+            format_metric(metrics.total_gpu_power_w, precision=4)))
 
     print("=" * 50)
 
