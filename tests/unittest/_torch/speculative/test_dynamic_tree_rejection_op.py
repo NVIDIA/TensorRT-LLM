@@ -103,6 +103,33 @@ def test_first_token_follows_the_target() -> None:
     assert tv < 0.02, f"total-variation distance {tv:.4f} from the root target"
 
 
+def test_correction_sampling_spans_multiple_vocab_tiles() -> None:
+    """Vocab above one 1024-wide tile: the correction scan passes a tile first.
+
+    Regression for #24569. All mass sits on token 0 (first tile, 0.4) and the
+    last token (second tile, 0.6), and both draft children have zero target
+    probability, so every row rejects them and samples the correction across
+    both tiles. A row whose target mass lands in (0.4, 0.8) passes the first
+    tile, which is where the block used to race on the shared prefix base.
+    """
+    rows, vocab = 256, 2048
+    probs = torch.zeros(rows, NUM_NODES, vocab, dtype=torch.float32, device=DEV)
+    probs[:, :, 0] = 0.4
+    probs[:, :, -1] = 0.6
+    draft = torch.tensor([[1, 2]], dtype=torch.int64, device=DEV).expand(rows, -1).contiguous()
+    tokens = _verify(
+        draft,
+        probs,
+        torch.arange(rows, dtype=torch.int64, device=DEV),
+        torch.zeros(rows, dtype=torch.int64, device=DEV),
+    )[:, 0]
+    assert set(tokens.tolist()) <= {0, vocab - 1}
+    first_tile_share = (tokens == 0).float().mean().item()
+    assert 0.25 < first_tile_share < 0.55, (
+        f"first-tile share {first_tile_share:.3f}, expected about 0.4"
+    )
+
+
 def test_op_rejects_a_shared_rng_entry() -> None:
     rows, vocab = 4, 64
     draft = torch.zeros(rows, NUM_NODES - 1, dtype=torch.int64, device=DEV)

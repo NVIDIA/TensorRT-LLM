@@ -628,7 +628,10 @@ __global__ void verifyDynamicTreeRejectionKernel(int64_t* acceptIndex, int64_t* 
         }
         __syncthreads();
 
-        if (sPrefixBase + sDiffSum > sTargetMass)
+        bool const crossesTarget = sPrefixBase + sDiffSum > sTargetMass;
+        __syncthreads();
+
+        if (crossesTarget)
         {
             float inclusive[kVecSize];
             BlockScan(tempStorage.scan).template InclusiveSum<kVecSize>(value, inclusive);
