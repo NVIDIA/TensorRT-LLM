@@ -516,23 +516,25 @@ class _RecordingBuffers:
 def _buffer_metadata(
     metadata_cls: type[MiniMaxM3MsaSparseAttentionMetadata] = MiniMaxM3MsaSparseAttention.Metadata,
     **manager_fields,
-) -> MiniMaxM3MsaSparseAttentionMetadata:
-    """Metadata ready for _create_msa_buffers, under capture."""
+) -> tuple[MiniMaxM3MsaSparseAttentionMetadata, SimpleNamespace, _RecordingBuffers]:
+    """Return the metadata and the two test doubles installed for graph capture."""
     metadata = metadata_cls.__new__(metadata_cls)
-    metadata.kv_cache_manager = SimpleNamespace(
+    manager = SimpleNamespace(
         max_blocks_per_seq=MAX_BLOCKS_PER_SEQ,
         tokens_per_block=128,
         get_index_k_buffer=lambda layer_idx: None,
         **manager_fields,
     )
+    buffers = _RecordingBuffers()
+    metadata.kv_cache_manager = manager
     metadata.is_cuda_graph = True
-    metadata.cuda_graph_buffers = _RecordingBuffers()
+    metadata.cuda_graph_buffers = buffers
     metadata.max_num_sequences = MAX_NUM_SEQUENCES
     metadata.max_num_tokens = 512
     # No sparse params, so the fmha_sm100 proxy scratch is skipped and this
     # exercises only the layer-invariant buffers.
     metadata._msa_params = None
-    return metadata
+    return metadata, manager, buffers
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -540,14 +542,14 @@ def test_msa_buffers_include_graph_stable_block_table():
     """The 2-D page table and per-request length the decode kernels take must
     come from the graph buffer pool at the manager's worst-case geometry, so
     their addresses survive capture."""
-    metadata = _buffer_metadata()
+    metadata, _, buffers = _buffer_metadata()
 
     metadata._create_msa_buffers()
 
     assert metadata._msa_buffers_ready
     assert metadata.msa_block_table.shape == (MAX_NUM_SEQUENCES, MAX_BLOCKS_PER_SEQ)
     assert metadata.msa_seq_lens_cuda.shape == (MAX_NUM_SEQUENCES,)
-    requested = metadata.cuda_graph_buffers.requested
+    requested = buffers.requested
     assert requested["msa_block_table"] == (
         (MAX_NUM_SEQUENCES, MAX_BLOCKS_PER_SEQ),
         torch.int32,
@@ -563,7 +565,7 @@ def test_msa_buffers_include_graph_stable_block_table():
 def test_msa_device_prefix_sum_reads_merged_seq_lens(
     metadata_cls: type[MiniMaxM3MsaSparseAttentionMetadata],
 ) -> None:
-    metadata = _buffer_metadata(
+    metadata, _, _ = _buffer_metadata(
         metadata_cls,
         dtype=DataType.NVFP4,
         get_block_ids_per_seq=lambda ids: torch.tensor([[1], [2]], dtype=torch.int32),
@@ -592,7 +594,7 @@ def test_msa_eager_expansion_reads_this_steps_table(
     metadata_cls: type[MiniMaxM3MsaSparseAttentionMetadata], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sys.modules[metadata_cls.__module__], "SUBPAGE_IN_GRAPH", False)
-    metadata = _buffer_metadata(
+    metadata, _, _ = _buffer_metadata(
         metadata_cls,
         layer_offsets={0: 0},
         get_kv_subpage_pool=lambda layer, layout: (None, 4),
@@ -619,11 +621,10 @@ def test_msa_buffers_stage_local_cache_views(monkeypatch: pytest.MonkeyPatch, nv
     """Stage zero-copy cache views only for sparse layers on the local rank."""
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
 
-    metadata = _buffer_metadata(sparse_layer_ids=[3, 4], layer_offsets={3: 0})
+    metadata, manager, _ = _buffer_metadata(sparse_layer_ids=[3, 4], layer_offsets={3: 0})
     main_cache = torch.zeros(2, 2, 1, 128, 128)
     index_cache = torch.zeros(2, 1, 128, 128)
     scale_cache = torch.zeros(2, 2, 1, 128, 8, dtype=torch.uint8)
-    manager = metadata.kv_cache_manager
     manager.get_buffers = Mock(return_value=main_cache)
     manager.is_nvfp4_layer = lambda layer_idx: nvfp4
     manager.get_block_scale_buffers = Mock(return_value=scale_cache)
@@ -664,14 +665,13 @@ def test_msa_buffers_stage_no_views_for_offloaded_layers(monkeypatch: pytest.Mon
     """
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
 
-    metadata = _buffer_metadata(
+    metadata, manager, _ = _buffer_metadata(
         sparse_layer_ids=[3, 4],
         layer_offsets={3: 0, 4: 1},
         _enable_kv_cache_offload=True,
         offloads_layer=lambda layer_idx: True,
         is_nvfp4_layer=lambda layer_idx: True,
     )
-    manager = metadata.kv_cache_manager
     getters = (
         "get_buffers",
         "get_block_scale_buffers",
@@ -712,7 +712,7 @@ def test_msa_buffers_reserve_cumulative_lengths_for_csr_prefill(
     NVFP4 cache reserves them."""
     from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_backend
 
-    metadata = _buffer_metadata(dtype=kv_dtype, sparse_layer_ids=[], layer_offsets={})
+    metadata, _, _ = _buffer_metadata(dtype=kv_dtype, sparse_layer_ids=[], layer_offsets={})
     reserved = {}
 
     def get_empty(buffers, shape, **kwargs):
@@ -746,7 +746,7 @@ def test_msa_buffers_stage_the_subpage_table_only_for_a_uniform_pool(factors, ex
     sub-pages per slot. Where they disagree, no table is staged and each dense
     layer expands its own.
     """
-    metadata = _buffer_metadata(
+    metadata, _, buffers = _buffer_metadata(
         layer_offsets=dict.fromkeys(range(len(factors)), 0),
         get_kv_subpage_pool=lambda layer_idx, kv_layout="HND": (None, factors[layer_idx]),
     )
@@ -756,11 +756,11 @@ def test_msa_buffers_stage_the_subpage_table_only_for_a_uniform_pool(factors, ex
     assert metadata._msa_subpages_per_slot == expected
     if expected == 0:
         assert metadata.msa_subpage_block_table is None
-        assert "msa_subpage_block_table" not in metadata.cuda_graph_buffers.requested
+        assert "msa_subpage_block_table" not in buffers.requested
     else:
         # One K row and one V row per slot, at the same worst-case geometry as
         # the slot table it expands.
-        assert metadata.cuda_graph_buffers.requested["msa_subpage_block_table"] == (
+        assert buffers.requested["msa_subpage_block_table"] == (
             (MAX_NUM_SEQUENCES, 2, MAX_BLOCKS_PER_SEQ),
             torch.int32,
             True,
