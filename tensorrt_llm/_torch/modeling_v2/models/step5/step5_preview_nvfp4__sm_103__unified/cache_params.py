@@ -19,10 +19,9 @@ engine's limits are here too, as plain functions of those limits.
 """
 
 import math
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Optional
+from typing import Any, Final
 
 import torch
 
@@ -39,10 +38,6 @@ STEP5_INDEX_Z_PLANE: Final = 1
 # under a dedicated coalescing group so they never coalesce with K/V.
 STEP5_DEFAULT_KZ_SLIDING_WINDOW: Final = 32
 STEP5_SUMMARY_COALESCING_GROUP: Final = 3
-# Keep the packed 2-pool indexer cache layout off by default (0) for exact
-# backward compatibility; set TRTLLM_STEP5_COMPACT_KZ=1 for the 3-pool compact
-# sliding [k|z] + summary layout that saves ~19 GiB/GPU on long contexts.
-STEP5_COMPACT_KZ_ENV_VAR: Final = "TRTLLM_STEP5_COMPACT_KZ"
 
 # Target retained SWA prefix-cache endpoints as a multiple of generation capacity
 # when endpoint-aware SWA reuse is active, capped so full-attention stays >= 84%
@@ -50,9 +45,6 @@ STEP5_COMPACT_KZ_ENV_VAR: Final = "TRTLLM_STEP5_COMPACT_KZ"
 STEP5_SWA_REUSE_SESSION_MULTIPLIER: Final = 4
 STEP5_SWA_REUSE_MIN_SESSIONS: Final = 32
 STEP5_SWA_REUSE_MAX_GPU_FRACTION: Final = 0.16
-
-_TRUTHY_ENV_VALUES: Final = frozenset({"1", "true", "yes", "on"})
-_FALSY_ENV_VALUES: Final = frozenset({"0", "false", "no", "off"})
 
 
 def step5_kv_head_dim(head_dim: int) -> int:
@@ -183,35 +175,6 @@ def _field(container: Any, name: str) -> Any:
     return getattr(container, name, None)
 
 
-def step5_compact_kz_enabled(config: Any = None, explicit: Optional[bool] = None) -> bool:
-    """Resolve whether Step-5's 3-pool compact ``kz`` layout is enabled.
-
-    Precedence: explicit boolean argument > ``text_config.sparse_config.compact_kz``
-    > ``TRTLLM_STEP5_COMPACT_KZ`` environment variable > ``False``.
-    """
-    if explicit is not None:
-        return bool(explicit)
-    if config is not None:
-        text = step5_text_config(config)
-        sparse_config = getattr(text, "sparse_config", None)
-        if sparse_config is not None:
-            cfg_flag = _field(sparse_config, "compact_kz")
-            if cfg_flag is not None:
-                return bool(cfg_flag)
-    raw = os.environ.get(STEP5_COMPACT_KZ_ENV_VAR)
-    if raw is not None:
-        norm = raw.strip().lower()
-        if norm in _TRUTHY_ENV_VALUES:
-            return True
-        if norm in _FALSY_ENV_VALUES or not norm:
-            return False
-        raise ValueError(
-            f"Invalid {STEP5_COMPACT_KZ_ENV_VAR}={raw!r}; expected one of "
-            f"{sorted(_TRUTHY_ENV_VALUES | _FALSY_ENV_VALUES)}"
-        )
-    return False
-
-
 @dataclass(frozen=True)
 class Step5IndexerCacheGeometry:
     """Which layers carry indexer state, and how wide that state is."""
@@ -285,11 +248,6 @@ class Step5IndexerCacheGeometry:
         """Bytes of region summary one token accounts for."""
         return self.proxy_dim * STEP5_INDEX_SUMMARY_DTYPE.itemsize // self.region_block_size
 
-    @property
-    def bytes_per_token(self) -> int:
-        """All indexer state one token of one sparse layer costs."""
-        return self.kz_bytes_per_token + self.summary_bytes_per_token
-
     def regions_per_block(self, tokens_per_block: int) -> int:
         """Regions in one KV block; a region never straddles two blocks."""
         if tokens_per_block % self.region_block_size:
@@ -305,7 +263,6 @@ class Step5IndexerCacheGeometry:
 
 
 __all__ = [
-    "STEP5_COMPACT_KZ_ENV_VAR",
     "STEP5_DEFAULT_KZ_SLIDING_WINDOW",
     "STEP5_INDEX_KEY_PLANE",
     "STEP5_INDEX_KZ_DTYPE",
@@ -317,7 +274,6 @@ __all__ = [
     "STEP5_SWA_REUSE_MIN_SESSIONS",
     "STEP5_SWA_REUSE_SESSION_MULTIPLIER",
     "Step5IndexerCacheGeometry",
-    "step5_compact_kz_enabled",
     "step5_kv_head_dim",
     "step5_kz_pool_blocks",
     "step5_sliding_pool_blocks",

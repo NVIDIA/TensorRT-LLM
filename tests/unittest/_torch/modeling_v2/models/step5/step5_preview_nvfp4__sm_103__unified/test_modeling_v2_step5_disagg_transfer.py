@@ -302,9 +302,7 @@ def _pattern(keys: list[int], layer: int, role: int, heads: list[int], nbytes: i
 
 
 def _expected_head_dim(layer: int) -> int:
-    if layer in FULL_LAYERS and os.environ.get("TRTLLM_STEP5_NATIVE_SPARSE_KV") == "1":
-        return NATIVE_HEAD_DIM
-    return POOL_HEAD_DIM
+    return NATIVE_HEAD_DIM if layer in FULL_LAYERS else POOL_HEAD_DIM
 
 
 def _kv_pages(cm: Step5CacheManager, layer: int) -> torch.Tensor:
@@ -350,13 +348,13 @@ def _views(cm: Step5CacheManager, layer: int, first_head: int):
 def _request_views(cm: Step5CacheManager, first_head: int, request_id: int, prompt_len: int):
     """Associate each transferable view with the slots read by the first decode step."""
     blocks = -(-prompt_len // TOKENS_PER_BLOCK)
-    kz_slots = cm.get_kz_slot_table([request_id])[0][:blocks] if cm.is_compact_kz else None
+    kz_slots = cm.get_kz_slot_table([request_id])[0][:blocks]
     for layer in range(DECODER_LAYERS):
         layer_slots = cm.get_slot_table([request_id], layer)[0][:blocks]
         for role, view, heads in _views(cm, layer, first_head):
             slots = layer_slots
             window = SLIDING_WINDOW if layer in SLIDING_LAYERS else None
-            if role == _KZ and kz_slots is not None:
+            if role == _KZ:
                 slots = kz_slots
                 window = cm.kz_window_size
             first = 0 if window is None else max(0, prompt_len + 1 - window) // TOKENS_PER_BLOCK
@@ -412,7 +410,7 @@ def test_page_table_names_every_pool(pretrained, layout: str) -> None:
     try:
         assert cm.dtype == DataType.BF16
         groups = build_page_table_from_manager(cm).layer_groups
-        assert len(groups) == (3 if cm.is_compact_kz else 2)
+        assert len(groups) == 3
         by_layers: dict[tuple[int, ...], AttentionLayerGroup] = {}
         for group in groups:
             assert isinstance(group, AttentionLayerGroup)
@@ -436,17 +434,14 @@ def test_page_table_names_every_pool(pretrained, layout: str) -> None:
         assert len(index_view.buffer_entries) == len(FULL_LAYERS)
         summary_page = TOKENS_PER_BLOCK // REGION * SUMMARY_BYTES
         kz_page = TOKENS_PER_BLOCK * 2 * PROXY_DIM * 2
-        if cm.is_compact_kz:
-            assert index_view.bytes_per_layer == summary_page
-            kz = by_layers[tuple(DECODER_LAYERS + layer for layer in FULL_LAYERS)]
-            assert kz.sliding_window_size == cm.kz_window_size
-            (kz_view,) = kz.pool_views
-            assert set(kz_view.pool_role) == {str(INDEX_KZ)}
-            assert kz_view.mapper_kind == MapperKind.REPLICATED
-            assert len(kz_view.buffer_entries) == len(FULL_LAYERS)
-            assert kz_view.bytes_per_layer == kz_page
-        else:
-            assert index_view.bytes_per_layer == kz_page + summary_page
+        assert index_view.bytes_per_layer == summary_page
+        kz = by_layers[tuple(DECODER_LAYERS + layer for layer in FULL_LAYERS)]
+        assert kz.sliding_window_size == cm.kz_window_size
+        (kz_view,) = kz.pool_views
+        assert set(kz_view.pool_role) == {str(INDEX_KZ)}
+        assert kz_view.mapper_kind == MapperKind.REPLICATED
+        assert len(kz_view.buffer_entries) == len(FULL_LAYERS)
+        assert kz_view.bytes_per_layer == kz_page
     finally:
         cm.shutdown()
 
@@ -664,8 +659,7 @@ def test_generation_reads_what_the_context_wrote(harness, pretrained, topology: 
         # prefix; the generation instance restored no more than that prefix.
         reuse = reports[REUSE_INDEX]
         assert all(0 < at <= REUSE_SHARED for at in reuse["ctx_resumed"].values()), reuse
-        if ctx_cms[0].is_compact_kz:
-            assert all(at % TOKENS_PER_BLOCK == 0 for at in reuse["ctx_resumed"].values()), reuse
+        assert all(at % TOKENS_PER_BLOCK == 0 for at in reuse["ctx_resumed"].values()), reuse
         assert all(0 <= cached <= REUSE_SHARED for cached in reuse["gen_cached"].values()), reuse
     finally:
         for tc in ctx_tcs + gen_tcs:

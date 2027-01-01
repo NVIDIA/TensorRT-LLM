@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-import os
-
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -213,33 +211,6 @@ class Step5OprojPushRuntime:
                     self.use_pdl,
                     self.device.index,
                 )
-        # TRTLLM_STEP5_OPROJ_PUSH_LOG=1 samples the first 85 rank-zero dispatches
-        # to verify shape coverage. Leave it unset to avoid Python instrumentation.
-        if self.ws.rank == 0 and os.environ.get("TRTLLM_STEP5_OPROJ_PUSH_LOG") == "1":
-            self._log_first_layers()
-
-    def _log_first_layers(self):
-        """Count the first 85 calls on rank zero. Restore normal dispatch after the sample."""
-        run = self.run
-        counts = {}
-
-        def sample(x, w_t, residual, weight, eps, scale):
-            outputs = run(x, w_t, residual, weight, eps, scale)
-            rows = x.shape[0]
-            counts[rows] = counts.get(rows, 0) + 1
-            if sum(counts.values()) == 85:
-                del self.run
-                print(
-                    f"STEP5_OPROJ_PUSH tp={self.world} hits_by_rows={counts} "
-                    f"input={tuple(x.shape)} weight={tuple(w_t.shape)} stride={w_t.stride()} "
-                    f"dtype={w_t.dtype} norm={tuple(weight.shape)}/{weight.dtype} "
-                    f"scale={tuple(scale.shape)}/{scale.dtype} "
-                    f"capture={torch.cuda.is_current_stream_capturing()}",
-                    flush=True,
-                )
-            return outputs
-
-        self.run = sample
 
     def project(self, compiled, x: torch.Tensor, w_t: torch.Tensor, out: torch.Tensor):
         compiled(

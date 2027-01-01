@@ -65,7 +65,7 @@ def test_step5_oproj_push_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.gpu4
 @torch.inference_mode()
-def test_step5_oproj_push_multicast(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_step5_oproj_push_multicast() -> None:
     """Run four MPI ranks on one GB300 tray. Exercise both GEMMs and the slot wrap."""
     from mpi4py import MPI
 
@@ -85,7 +85,6 @@ def test_step5_oproj_push_multicast(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.cuda.set_device(rank)
     if not all(comm.allgather(torch.cuda.get_device_capability() == (10, 3))):
         pytest.skip("Requires SM103")
-    monkeypatch.delenv("TRTLLM_STEP5_OPROJ_PUSH_LOG", raising=False)
     MnnvlMemory.initialize()
     mapping = Mapping(world_size=4, rank=rank, tp_size=4, gpus_per_node=4)
     runtime = op.Step5OprojPushRuntime(mapping, max_rows=44)

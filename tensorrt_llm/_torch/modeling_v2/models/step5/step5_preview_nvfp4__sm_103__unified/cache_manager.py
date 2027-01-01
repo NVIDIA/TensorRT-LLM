@@ -8,38 +8,27 @@ The sliding layers keep a ``sliding_window``-token window (the engine derives
 the per-layer windows from ``layer_types`` and ``mtp_layer_types``, so V2 gives
 them a life cycle of their own); the full-attention layers keep the whole
 sequence and, beside their K/V, the sparse indexer's state. Sliding and draft
-heads are padded to 256 for paged FMHA. The full-attention layers can store
-their native 192 columns when ``TRTLLM_STEP5_NATIVE_SPARSE_KV=1`` is set.
+heads are padded to 256 for paged FMHA, while full-attention layers store their
+native 192 columns.
 
-Two indexer storage layouts are supported:
+Once an 8-token region is compressed into its 512-byte BF16 summary, its bf16
+``[k | z]`` rows are never read again. The manager decouples the two lifetimes
+natively inside ``KVCacheManagerV2`` in a 3-pool layout:
 
-1. **Packed 2-pool layout (default, ``compact_kz=False``)**:
-   Each full-attention block stores one ``Role.INDEX_KEY`` page holding
-   ``tokens_per_block`` bf16 ``[k | z]`` rows followed by
-   ``tokens_per_block // region_block_size`` BF16 region summaries. Both
-   parts share the full-attention life cycle and slot space, and partial block
-   reuse stays enabled.
-
-2. **Compact 3-pool layout (opt-in, ``compact_kz=True`` or
-   :class:`Step5CompactCacheManager`)**:
-   Once an 8-token region is compressed into its 512-byte BF16 summary, its bf16
-   ``[k | z]`` rows are never read again. Compact mode decouples the two
-   lifetimes natively inside ``KVCacheManagerV2``:
-
-   * ``Role.INDEX_KEY`` on each full-attention layer holds only the BF16 region
-     summaries (``2,048 B/block`` = ``64 B/token``) under dedicated
-     ``coalescing_group=3`` so V2 places summaries in their own physical pool
-     across every KV-head split.
-   * Per-token bf16 ``[k | z]`` (``32,768 B/block``) lives in appended virtual
-     ``AttentionLayerConfig`` layers with ``DataRole("index_kz")``, a small
-     sliding window (default ``kz_window_size=32``), and ``ReusePolicy.PRIVATE``.
-   * Partial reuse is disabled so resumed requests align to complete
-     ``tokens_per_block`` (32-token = 4-region) boundaries and never depend on
-     historical ``[k | z]`` rows from a donor block.
-   * Disaggregated serving (``page_table_spec``, ``get_disagg_role_mapper_kinds``,
-     ``get_disagg_global_layer_ids``) exposes ``INDEX_KZ`` as ``REPLICATED``
-     with its sliding window so NIXL transfers full-history summaries plus only
-     the active tail 1-2 ``[k | z]`` blocks.
+* ``Role.INDEX_KEY`` on each full-attention layer holds only the BF16 region
+  summaries (``2,048 B/block`` = ``64 B/token``) under dedicated
+  ``coalescing_group=3`` so V2 places summaries in their own physical pool
+  across every KV-head split.
+* Per-token bf16 ``[k | z]`` (``32,768 B/block``) lives in appended virtual
+  ``AttentionLayerConfig`` layers with ``DataRole("index_kz")``, a small
+  sliding window (default ``kz_window_size=32``), and ``ReusePolicy.PRIVATE``.
+* Partial reuse is disabled so resumed requests align to complete
+  ``tokens_per_block`` (32-token = 4-region) boundaries and never depend on
+  historical ``[k | z]`` rows from a donor block.
+* Disaggregated serving (``page_table_spec``, ``get_disagg_role_mapper_kinds``,
+  ``get_disagg_global_layer_ids``) exposes ``INDEX_KZ`` as ``REPLICATED``
+  with its sliding window so NIXL transfers full-history summaries plus only
+  the active tail 1-2 ``[k | z]`` blocks.
 
 Every view this manager serves is slot-major: index it with the raw slot ids of
 the request's block table (``get_batch_cache_indices(..., raw_indices=True)``,
@@ -52,15 +41,14 @@ The GPU budget is split between the life cycles by the engine's limits:
   (padded for ``max_util_for_resume``).
 * Each reusable sliding-window pool receives its active batch windows plus,
   when endpoint-aware SWA reuse is active (``swa_endpoint_rewind_tokens > 0``
-  or a non-``ALL_REUSABLE`` reuse policy), retained endpoint slots capped at 8%
-  of GPU grains so multi-session prefix reuse avoids SWA starvation without
-  over-shrinking the full-attention pool.
+  or a non-``ALL_REUSABLE`` reuse policy), retained endpoint slots capped at
+  ``STEP5_SWA_REUSE_MAX_GPU_FRACTION`` of GPU grains so multi-session prefix
+  reuse avoids SWA starvation without over-shrinking the full-attention pool.
 * The full-attention life cycle takes every remaining grain.
 """
 
 import copy
 import math
-import os
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -98,7 +86,6 @@ from .cache_params import (
     STEP5_SUMMARY_COALESCING_GROUP,
     STEP5_SWA_REUSE_MAX_GPU_FRACTION,
     Step5IndexerCacheGeometry,
-    step5_compact_kz_enabled,
     step5_kv_head_dim,
     step5_kz_pool_blocks,
     step5_sliding_pool_blocks,
@@ -117,14 +104,7 @@ def _cache_head_dims(
 ) -> list[int]:
     """Keep the native width only on layers served exclusively by sparse attention."""
     padded = step5_kv_head_dim(head_dim)
-    # Default off (0): use uniform 256-wide pages everywhere; set
-    # TRTLLM_STEP5_NATIVE_SPARSE_KV=1 at manager construction to store native
-    # 192-column pages on sparse layers and save 25% full-attention KV bytes.
-    native = os.environ.get("TRTLLM_STEP5_NATIVE_SPARSE_KV") == "1"
-    return [
-        head_dim if native and geometry.is_sparse_layer(layer) else padded
-        for layer in range(num_layers)
-    ]
+    return [head_dim if geometry.is_sparse_layer(layer) else padded for layer in range(num_layers)]
 
 
 @dataclass(frozen=True)
@@ -140,7 +120,7 @@ class Step5PoolSplit:
     sliding_grains: int
     full_grains: int
     grain_bytes: int
-    # Slots and allocator grains reserved for the private compact ``kz`` pool (0 when packed).
+    # Slots and allocator grains reserved for the private compact ``kz`` pool.
     kz_blocks: int = 0
     kz_grains: int = 0
 
@@ -150,14 +130,12 @@ class Step5CacheManager(KVCacheManagerV2):
 
     # Keep a bounded part of the assistant response reusable in the next turn.
     _swa_protected_decode_tokens = 4096
-    _default_compact_kz: bool = False
 
     def __init__(
         self,
         *args,
         pretrained_config: Optional[Any] = None,
         sparse_attention_config: Optional[Any] = None,
-        compact_kz: Optional[bool] = None,
         kz_window_size: int = STEP5_DEFAULT_KZ_SLIDING_WINDOW,
         use_coalescing_isolation: bool = True,
         **kwargs,
@@ -170,12 +148,6 @@ class Step5CacheManager(KVCacheManagerV2):
                 "a sparse_attention_config would describe a different algorithm"
             )
         text_config = step5_text_config(pretrained_config)
-        if compact_kz is not None:
-            self.compact_kz = bool(compact_kz)
-        elif self._default_compact_kz:
-            self.compact_kz = True
-        else:
-            self.compact_kz = step5_compact_kz_enabled(text_config)
         if int(kz_window_size) <= 0:
             raise ValueError(f"kz_window_size must be positive, got {kz_window_size}")
         self.kz_window_size = int(kz_window_size)
@@ -195,9 +167,9 @@ class Step5CacheManager(KVCacheManagerV2):
         self._enable_block_reuse_requested = bool(
             getattr(kv_cache_config, "enable_block_reuse", False)
         )
-        # Decoupled PRIVATE kz blocks are not in the radix tree, so compact mode
-        # aligns prefix reuse to whole tokens_per_block boundaries.
-        self._supports_partial_reuse = not self.compact_kz
+        # Decoupled PRIVATE kz blocks are not in the radix tree, so prefix reuse
+        # aligns to whole tokens_per_block boundaries.
+        self._supports_partial_reuse = False
         # Set before super().__init__: _build_base_config calls
         # _extra_buffers_per_layer and get_layer_bytes_per_token, which read it.
         self.step5_geometry = Step5IndexerCacheGeometry.from_config(text_config)
@@ -239,14 +211,8 @@ class Step5CacheManager(KVCacheManagerV2):
             raise ValueError(f"Step-5 keeps both K and V, got cache type {self.kv_cache_type}")
         self.step5_regions_per_block = self.step5_geometry.regions_per_block(self.tokens_per_block)
         self._check_index_page_mapping()
-        if self.compact_kz:
-            self._init_kz_pool_state()
-            self._check_compact_invariants()
-
-    @property
-    def is_compact_kz(self) -> bool:
-        """Whether ``[k | z]`` is decoupled into its own sliding-window pool."""
-        return self.compact_kz
+        self._init_kz_pool_state()
+        self._check_compact_invariants()
 
     # ------------------------------------------------------------------
     # Layer bookkeeping
@@ -301,13 +267,11 @@ class Step5CacheManager(KVCacheManagerV2):
         return life_cycles, windows
 
     def _build_cache_config(self, config: Any) -> Any:
-        """Register compact virtual ``kz`` layers when enabled and derive or
-        adapt the GPU life-cycle split.
-        """
+        """Register compact virtual ``kz`` layers and derive or adapt the GPU life-cycle split."""
         config = super()._build_cache_config(config)
         self._kz_virtual_layer_by_global = {}
         self._kz_global_layer_by_virtual = {}
-        if self.compact_kz and self.local_sparse_layer_ids:
+        if self.local_sparse_layer_ids:
             layers = list(config.layers)
             kz_bytes = self._kz_page_bytes(config.tokens_per_block)
             next_local_id = len(layers)
@@ -335,7 +299,7 @@ class Step5CacheManager(KVCacheManagerV2):
 
         self.step5_pool_split = None
         if config.initial_pool_ratio is not None:
-            if self.compact_kz and self._kz_virtual_layer_by_global:
+            if self._kz_virtual_layer_by_global:
                 return self._adapt_initial_pool_ratio_for_kz(config)
             return config
         if config.typical_step is not None:
@@ -561,7 +525,7 @@ class Step5CacheManager(KVCacheManagerV2):
         )
 
     def _get_pool_roles(self, pool_id: int) -> Tuple[DataRole, Optional[DataRole]]:
-        if self.compact_kz and (pool_id, INDEX_KZ) in self._pool_layer_ids_by_role:
+        if (pool_id, INDEX_KZ) in self._pool_layer_ids_by_role:
             return INDEX_KZ, None
         return super()._get_pool_roles(pool_id)
 
@@ -571,70 +535,24 @@ class Step5CacheManager(KVCacheManagerV2):
     def _summary_page_bytes(self, tokens_per_block: int) -> int:
         return self.step5_geometry.summary_bytes_per_token * tokens_per_block
 
-    def _index_page_bytes(self, tokens_per_block: int) -> int:
-        if self.compact_kz:
-            return self._summary_page_bytes(tokens_per_block)
-        return self.step5_geometry.bytes_per_token * tokens_per_block
-
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, list[BufferConfig]]:
-        """One ``Role.INDEX_KEY`` page per block on every local sparse layer."""
+        """One summary-only ``Role.INDEX_KEY`` page per block on every local sparse layer."""
         self.step5_geometry.regions_per_block(tokens_per_block)
-        if self.compact_kz:
-            summary_bytes = self._summary_page_bytes(tokens_per_block)
-            cg = STEP5_SUMMARY_COALESCING_GROUP if self._use_coalescing_isolation else 0
-            return {
-                local_idx: [
-                    BufferConfig(role=Role.INDEX_KEY, size=summary_bytes, coalescing_group=cg)
-                ]
-                for local_idx, layer_id in enumerate(self.pp_layers)
-                if self.step5_geometry.is_sparse_layer(layer_id)
-            }
-        page_bytes = self._index_page_bytes(tokens_per_block)
-        main_sizes = self._main_page_sizes(tokens_per_block)
-        if page_bytes in main_sizes:
-            raise ValueError(
-                f"A {page_bytes}-byte Step-5 indexer page would coalesce into a K/V pool "
-                f"(main page sizes {sorted(main_sizes)})"
-            )
+        summary_bytes = self._summary_page_bytes(tokens_per_block)
+        cg = STEP5_SUMMARY_COALESCING_GROUP if self._use_coalescing_isolation else 0
         return {
-            local_idx: [BufferConfig(role=Role.INDEX_KEY, size=page_bytes)]
+            local_idx: [BufferConfig(role=Role.INDEX_KEY, size=summary_bytes, coalescing_group=cg)]
             for local_idx, layer_id in enumerate(self.pp_layers)
             if self.step5_geometry.is_sparse_layer(layer_id)
         }
 
-    def _main_page_sizes(self, tokens_per_block: int) -> set[int]:
-        """Every K/V page size a local layer can have, at any
-        split of its KV heads over ranks; the same on every TP and DP layout.
-        """
-        sizes = set()
-        for local_idx, layer_id in enumerate(self.pp_layers):
-            heads = self.num_kv_heads_per_layer[local_idx]
-            total = (
-                self.num_kv_heads
-                if isinstance(self.num_kv_heads, int)
-                else self.num_kv_heads[layer_id]
-            )
-            if not heads or not total:
-                continue
-            for role in self._get_buffer_roles_for_layer(local_idx):
-                page = (
-                    KVCacheManagerV2.get_layer_bytes_per_token(self, local_idx, role)
-                    * tokens_per_block
-                )
-                sizes.update(page // heads * h for h in range(1, total + 1))
-        return sizes
-
     def get_layer_bytes_per_token(self, local_layer_idx: int, data_role: DataRole) -> int:
-        if self.compact_kz and local_layer_idx >= self.num_local_layers:
+        if local_layer_idx >= self.num_local_layers:
             if data_role in (INDEX_KZ, Role.ALL):
                 return self.step5_geometry.kz_bytes_per_token
             return 0
         sparse = self._is_local_sparse(local_layer_idx)
-        index_bpt = (
-            self.step5_geometry.summary_bytes_per_token
-            if self.compact_kz
-            else self.step5_geometry.bytes_per_token
-        )
+        index_bpt = self.step5_geometry.summary_bytes_per_token
         if data_role == Role.INDEX_KEY:
             return index_bpt if sparse else 0
         cache_bytes = super().get_layer_bytes_per_token(local_layer_idx, data_role)
@@ -650,11 +568,10 @@ class Step5CacheManager(KVCacheManagerV2):
 
     def _get_runtime_cache_size_layer_components(self) -> tuple[List[int], List[Optional[int]]]:
         layer_sizes, attention_windows = super()._get_runtime_cache_size_layer_components()
-        if self.compact_kz:
-            kz_bpt = self.step5_geometry.kz_bytes_per_token
-            for _ in self.local_sparse_layer_ids:
-                layer_sizes.append(kz_bpt)
-                attention_windows.append(self.kz_window_size)
+        kz_bpt = self.step5_geometry.kz_bytes_per_token
+        for _ in self.local_sparse_layer_ids:
+            layer_sizes.append(kz_bpt)
+            attention_windows.append(self.kz_window_size)
         return layer_sizes, attention_windows
 
     @staticmethod
@@ -690,29 +607,19 @@ class Step5CacheManager(KVCacheManagerV2):
         return sum(geometry.is_sparse_layer(layer) for layer in local_layers)
 
     @classmethod
-    def _resolve_static_compact_kz(cls, pretrained_config: Any, compact_kz: Optional[bool]) -> bool:
-        if compact_kz is not None:
-            return bool(compact_kz)
-        if cls._default_compact_kz:
-            return True
-        return step5_compact_kz_enabled(pretrained_config)
-
-    @classmethod
     def get_cache_size_per_token(
         cls,
         model_config: Any,
         mapping: Any,
         num_layers: Optional[int] = None,
         *,
-        compact_kz: Optional[bool] = None,
         kz_window_size: int = STEP5_DEFAULT_KZ_SLIDING_WINDOW,
         **kwargs,
     ):
-        """V2's affine cost of the K/V pools plus the indexer state of the
-        local sparse layers.
+        """V2's affine cost of the K/V pools plus the compact indexer state of
+        the local sparse layers.
 
-        In packed mode the full indexer state adds to the per-token slope. In
-        compact mode only the BF16 summaries add to the per-token slope while the
+        BF16 region summaries add to the per-token slope while the private
         sliding ``kz`` pool adds a small fixed intercept.
         """
         text_model_config = cls._text_model_config(model_config, num_layers)
@@ -721,12 +628,6 @@ class Step5CacheManager(KVCacheManagerV2):
         )
         geometry = Step5IndexerCacheGeometry.from_config(text_model_config.pretrained_config)
         num_sparse = cls._local_sparse_layer_count(text_model_config, mapping, num_layers)
-        use_compact = cls._resolve_static_compact_kz(
-            text_model_config.pretrained_config, compact_kz
-        )
-        if not use_compact:
-            return slope + num_sparse * geometry.bytes_per_token, fixed_cost
-
         if isinstance(fixed_cost, (int, float)) and num_sparse > 0:
             tokens_per_block = int(kwargs.get("tokens_per_block") or 32)
             max_batch_size = int(kwargs.get("max_batch_size") or 0)
@@ -756,7 +657,6 @@ class Step5CacheManager(KVCacheManagerV2):
         max_seq_len: Optional[int] = None,
         spec_config=None,
         is_draft: bool = False,
-        compact_kz: Optional[bool] = None,
         kz_window_size: int = STEP5_DEFAULT_KZ_SLIDING_WINDOW,
         **kwargs,
     ) -> Optional[int]:
@@ -780,11 +680,6 @@ class Step5CacheManager(KVCacheManagerV2):
         full_tokens = math.ceil((int(max_seq_len) + headroom) / tokens_per_block) * tokens_per_block
         geometry = Step5IndexerCacheGeometry.from_config(text_model_config.pretrained_config)
         num_sparse = cls._local_sparse_layer_count(text_model_config, mapping, num_layers)
-        use_compact = cls._resolve_static_compact_kz(
-            text_model_config.pretrained_config, compact_kz
-        )
-        if not use_compact:
-            return spend + num_sparse * geometry.bytes_per_token * full_tokens
         kz_tokens = (
             step5_window_blocks(int(kz_window_size), tokens_per_block, headroom) * tokens_per_block
         )
@@ -926,26 +821,15 @@ class Step5CacheManager(KVCacheManagerV2):
         ``s`` holds its proxy key at ``[s, t, 0]`` and its z logits at
         ``[s, t, 1]``. None for a layer without indexer state on this rank.
 
-        In compact mode, ``slots`` is the sliding-window ``kz`` slot space
-        addressed by :meth:`get_block_offset_slot_scale_kz` /
-        :meth:`get_kz_slot_table`.
+        ``slots`` is the sliding-window ``kz`` slot space addressed by
+        :meth:`get_block_offset_slot_scale_kz` / :meth:`get_kz_slot_table`.
         """
-        if self.compact_kz:
-            virt_local = self._kz_virtual_layer_by_global.get(layer_idx)
-            if virt_local is None:
-                return None
-            pages = self._slot_pages_by_local(virt_local, INDEX_KZ)[:, 0]
-            return self._typed(
-                pages,
-                STEP5_INDEX_KZ_DTYPE,
-                [self.tokens_per_block, STEP5_INDEX_KZ_PLANES, self.step5_geometry.proxy_dim],
-            )
-        if layer_idx not in self.local_sparse_layer_ids:
+        virt_local = self._kz_virtual_layer_by_global.get(layer_idx)
+        if virt_local is None:
             return None
-        pages = self._slot_pages(layer_idx, Role.INDEX_KEY)[:, 0]
-        kz_bytes = self._kz_page_bytes(self.tokens_per_block)
+        pages = self._slot_pages_by_local(virt_local, INDEX_KZ)[:, 0]
         return self._typed(
-            pages[:, :kz_bytes],
+            pages,
             STEP5_INDEX_KZ_DTYPE,
             [self.tokens_per_block, STEP5_INDEX_KZ_PLANES, self.step5_geometry.proxy_dim],
         )
@@ -959,12 +843,8 @@ class Step5CacheManager(KVCacheManagerV2):
         if layer_idx not in self.local_sparse_layer_ids:
             return None
         pages = self._slot_pages(layer_idx, Role.INDEX_KEY)[:, 0]
-        if self.compact_kz:
-            raw = pages
-        else:
-            raw = pages[:, self._kz_page_bytes(self.tokens_per_block) :]
         return self._typed(
-            raw,
+            pages,
             STEP5_INDEX_SUMMARY_DTYPE,
             [self.step5_regions_per_block, self.step5_geometry.proxy_dim],
         )
@@ -1003,19 +883,10 @@ class Step5CacheManager(KVCacheManagerV2):
         return pool, int(self.index_scales[pool])
 
     def get_block_offset_slot_scale_kz(self) -> tuple[int, int]:
-        """``(kz_pool, kz_scale)`` for ``kv_cache_block_offsets[kz_pool, :, 0] // kz_scale``.
-
-        In compact mode this points to the private sliding-window ``kz`` pool;
-        in packed mode it returns the full-attention pool pair so model forwards
-        can consume one uniform API in both modes.
-        """
-        if self.compact_kz:
-            if self._kz_pool_id is None:
-                raise RuntimeError("No local sparse layers on this rank")
-            return self._kz_pool_id, int(self.index_scales[self._kz_pool_id])
-        if not self.local_sparse_layer_ids:
+        """``(kz_pool, kz_scale)`` for ``kv_cache_block_offsets[kz_pool, :, 0] // kz_scale``."""
+        if self._kz_pool_id is None:
             raise RuntimeError("No local sparse layers on this rank")
-        return self.get_block_offset_slot_scale(self.local_sparse_layer_ids[0])
+        return self._kz_pool_id, int(self.index_scales[self._kz_pool_id])
 
     def get_slot_table(self, request_ids: List[int], layer_idx: int) -> List[List[int]]:
         """Host slot ids of each request's blocks in ``layer_idx``'s life cycle."""
@@ -1028,15 +899,9 @@ class Step5CacheManager(KVCacheManagerV2):
         return self.get_slot_table(request_ids, self.local_sparse_layer_ids[0])
 
     def get_kz_slot_table(self, request_ids: List[int]) -> List[List[int]]:
-        """Host slot ids of each request's blocks in the ``[k | z]`` slot space.
-
-        In compact mode these address the private sliding-window ``kz`` pool; in
-        packed mode they match :meth:`get_index_slot_table`.
-        """
+        """Host slot ids of each request's blocks in the private sliding-window ``[k | z]`` pool."""
         if not self.local_sparse_layer_ids:
             return [[] for _ in request_ids]
-        if not self.compact_kz:
-            return self.get_index_slot_table(request_ids)
         assert self._kz_pool_id is not None
         return [
             list(self.kv_cache_map[req_id].get_base_page_indices(self._kz_pool_id))
@@ -1048,7 +913,7 @@ class Step5CacheManager(KVCacheManagerV2):
     # ------------------------------------------------------------------
     def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
         kinds = super().get_disagg_role_mapper_kinds()
-        if not self.compact_kz or not self._kz_virtual_layer_by_global:
+        if not self._kz_virtual_layer_by_global:
             return kinds
         return {**kinds, INDEX_KZ: MapperKind.REPLICATED}
 
@@ -1056,7 +921,7 @@ class Step5CacheManager(KVCacheManagerV2):
         local_layer_ids = list(
             dict.fromkeys(int(buffer.layer_id) for buffer in self.impl.buffer_grouping[lg_idx])
         )
-        if not self.compact_kz or not self._kz_virtual_layer_by_global:
+        if not self._kz_virtual_layer_by_global:
             return [int(self.pp_layers[lid]) for lid in local_layer_ids]
         kz_base = self._kz_disagg_global_layer_base
         return [
@@ -1068,7 +933,7 @@ class Step5CacheManager(KVCacheManagerV2):
 
     def page_table_spec(self) -> PageTableSpec:
         spec = super().page_table_spec()
-        if not self.compact_kz or not self._kz_virtual_layer_by_global:
+        if not self._kz_virtual_layer_by_global:
             return spec
         layer_ids: dict[int, tuple[int, int]] = {
             local: (int(global_id), int(global_id))
@@ -1084,15 +949,8 @@ class Step5CacheManager(KVCacheManagerV2):
         )
 
 
-class Step5CompactCacheManager(Step5CacheManager):
-    """``Step5CacheManager`` defaulting to the 3-pool compact ``kz`` layout."""
-
-    _default_compact_kz = True
-
-
 __all__ = [
     "INDEX_KZ",
     "Step5CacheManager",
-    "Step5CompactCacheManager",
     "Step5PoolSplit",
 ]

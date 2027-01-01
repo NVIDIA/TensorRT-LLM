@@ -40,10 +40,10 @@ Keep ranks in one NVLink domain when attention uses tensor parallelism.
 
 Keep `kv_cache_config.dtype: auto` and `use_kv_cache_manager_v2: true`. The
 checkpoint uses BF16 for attention K/V. Step-5 also keeps the sparse indexer's
-token state and region summaries in BF16. Sliding-window attention pads the
-192-wide heads to 256 and adjusts the softmax scale. Full-attention pages use
-the same padding by default. Set `TRTLLM_STEP5_NATIVE_SPARSE_KV=1` on all
-ranks to store just the 192 active columns of full-attention pages.
+token state and region summaries in BF16, with region summaries on the full
+history and per-token `[k | z]` rows in a compact sliding-window pool.
+Sliding-window attention pads the 192-wide heads to 256 and adjusts the softmax
+scale, while full-attention pages store the 192 active columns natively.
 
 For linear one-model MTP, add the following block to the serving configuration.
 The checkpoint has three draft heads sharing one BF16 sliding-window cache.

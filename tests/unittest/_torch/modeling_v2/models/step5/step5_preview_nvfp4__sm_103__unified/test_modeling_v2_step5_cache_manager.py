@@ -49,9 +49,12 @@ from utils.llm_data import llm_models_root
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_manager import (
+    INDEX_KZ,
     Step5CacheManager,
 )
 from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_params import (
+    STEP5_DEFAULT_KZ_SLIDING_WINDOW,
+    step5_kz_pool_blocks,
     step5_sliding_pool_blocks,
     step5_text_config,
     step5_window_blocks,
@@ -96,10 +99,10 @@ KV_HEADS, HEAD_DIM = 4, 192
 # The attention kernels run on heads zero-padded to 256, so the K/V pools hold 256.
 POOL_HEAD_DIM = 256
 PROXY_DIM, REGION = 256, 8
-# One indexer page per block: bf16 [k | z] per token, then a BF16 summary per region.
+# Separate compact indexer pages per block: bf16 [k | z] in a private sliding
+# pool and BF16 region summaries in the full-attention pool.
 KZ_PAGE = TOKENS_PER_BLOCK * 2 * PROXY_DIM * 2
 SUMMARY_PAGE = TOKENS_PER_BLOCK // REGION * PROXY_DIM * 2
-INDEX_PAGE = KZ_PAGE + SUMMARY_PAGE
 
 # (tp_size, enable_attention_dp) on a four-rank world; this process is rank 0.
 LAYOUTS = {"attn_tp4": (4, False), "attn_dp4": (4, True)}
@@ -188,9 +191,9 @@ def _small_cache_config(**overrides) -> KvCacheConfig:
     return KvCacheConfig(**kwargs)
 
 
-def _kv_page_bytes(heads: int) -> int:
+def _kv_page_bytes(heads: int, width: int = POOL_HEAD_DIM) -> int:
     """Size of a single BF16 key or value page on one layer."""
-    return TOKENS_PER_BLOCK * heads * POOL_HEAD_DIM * 2
+    return TOKENS_PER_BLOCK * heads * width * 2
 
 
 def _sliding_layers() -> list[int]:
@@ -227,10 +230,14 @@ def test_windows_come_from_layer_types(pretrained, layout: str) -> None:
             cm.layer_to_pool_mapping_dict[cm.layer_offsets[i]] for i in _sliding_layers()
         }
         full_pools = {cm.layer_to_pool_mapping_dict[cm.layer_offsets[i]] for i in FULL_LAYERS}
+        kz_pool, _ = cm.get_block_offset_slot_scale_kz()
         assert len(sliding_pools) == len(full_pools) == 1 and sliding_pools != full_pools
+        assert kz_pool not in sliding_pools and kz_pool not in full_pools
         assert cm.num_kv_heads_per_layer == [_heads_per_rank(layout)] * DECODER_LAYERS
         assert step5_text_config(pretrained).head_dim == HEAD_DIM
-        assert cm.head_dim_per_layer == [POOL_HEAD_DIM] * DECODER_LAYERS
+        assert cm.head_dim_per_layer == [
+            HEAD_DIM if layer in FULL_LAYERS else POOL_HEAD_DIM for layer in range(DECODER_LAYERS)
+        ]
     finally:
         cm.shutdown()
 
@@ -260,24 +267,42 @@ def _probe_slots(num_slots: int) -> list[int]:
 
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_pools_and_views(pretrained, layout: str) -> None:
-    """Every full-attention layer owns one indexer page per block in its K/V's
-    slot with BF16 proxy keys, logits and summaries. Sliding layers own none.
-    The views follow the HND layout used by the attention op and do not overlap."""
+    """Every full-attention layer owns one native 192-wide K/V page and one
+    summary page per block in the full-attention slot space, plus a private
+    sliding-window ``[k | z]`` page. Sliding layers hold padded 256-wide K/V
+    and no indexer state. All views follow HND and do not overlap."""
     heads = _heads_per_rank(layout)
-    data_page = _kv_page_bytes(heads)
 
     cm = _build(_model_config(pretrained, layout), _small_cache_config())
     try:
         assert cm.dtype == DataType.BF16
         assert cm.get_disagg_role_mapper_kinds()[Role.INDEX_KEY] == MapperKind.REPLICATED
+        assert cm.get_disagg_role_mapper_kinds()[INDEX_KZ] == MapperKind.REPLICATED
 
-        slot_counts = set()
+        summary_slot_counts = set()
+        kz_slot_counts = set()
         views = []
+        first_full = cm.layer_offsets[FULL_LAYERS[0]]
+        summary_pool_base = cm.impl.get_mem_pool_base_address(
+            first_full, Role.INDEX_KEY, PageIndexMode.SHARED
+        )
+        summary_pool_base -= (
+            int(cm.impl.get_page_index_converter(first_full, Role.INDEX_KEY).layer_offset)
+            * SUMMARY_PAGE
+        )
+        first_kz = cm._kz_virtual_layer_by_global[FULL_LAYERS[0]]
+        kz_pool_base = cm.impl.get_mem_pool_base_address(first_kz, INDEX_KZ, PageIndexMode.SHARED)
+        kz_pool_base -= (
+            int(cm.impl.get_page_index_converter(first_kz, INDEX_KZ).layer_offset) * KZ_PAGE
+        )
+
         for layer in range(DECODER_LAYERS):
             local = cm.layer_offsets[layer]
+            width = HEAD_DIM if layer in FULL_LAYERS else POOL_HEAD_DIM
+            data_page = _kv_page_bytes(heads, width)
             kv = cm.get_kv_slot_buffers(layer, kv_layout="HND")
             assert kv is not None
-            assert kv.dtype == torch.bfloat16 and kv.shape[1:] == (2, heads, 32, POOL_HEAD_DIM)
+            assert kv.dtype == torch.bfloat16 and kv.shape[1:] == (2, heads, 32, width)
 
             for slot in _probe_slots(kv.shape[0]):
                 key, value = _thop_addresses(cm, layer, slot, data_page)
@@ -290,30 +315,29 @@ def test_pools_and_views(pretrained, layout: str) -> None:
             if layer not in FULL_LAYERS:
                 assert kz is None and summary is None
                 continue
-            assert kz.dtype == torch.bfloat16 and kz.shape[1:] == (32, 2, PROXY_DIM)
-            assert summary is not None
-            assert summary.dtype == torch.bfloat16 and summary.shape[1:] == (4, PROXY_DIM)
-            assert kz.shape[0] == summary.shape[0] == kv.shape[0]
-            slot_counts.add(kz.shape[0])
-            assert cm.impl.get_page_stride(local, Role.INDEX_KEY) == INDEX_PAGE
+            assert kz is not None and kz.dtype == torch.bfloat16
+            assert kz.shape[1:] == (32, 2, PROXY_DIM)
+            assert summary is not None and summary.dtype == torch.bfloat16
+            assert summary.shape[1:] == (4, PROXY_DIM)
+            assert summary.shape[0] == kv.shape[0]
+            summary_slot_counts.add(summary.shape[0])
+            kz_slot_counts.add(kz.shape[0])
+            assert cm.impl.get_page_stride(local, Role.INDEX_KEY) == SUMMARY_PAGE
             assert cm.impl.get_page_index_scale(local, Role.INDEX_KEY) == len(FULL_LAYERS)
-            # Slot s of this layer is page `scale * s + layer_offset` of the indexer
-            # pool, [k | z] first and the summaries after them.
-            first = cm.layer_offsets[FULL_LAYERS[0]]
-            pool_base = cm.impl.get_mem_pool_base_address(
-                first, Role.INDEX_KEY, PageIndexMode.SHARED
-            )
-            pool_base -= (
-                int(cm.impl.get_page_index_converter(first, Role.INDEX_KEY).layer_offset)
-                * INDEX_PAGE
-            )
             layer_offset = int(cm.impl.get_page_index_converter(local, Role.INDEX_KEY).layer_offset)
+            for slot in _probe_slots(summary.shape[0]):
+                page = summary_pool_base + (len(FULL_LAYERS) * slot + layer_offset) * SUMMARY_PAGE
+                assert summary[slot].data_ptr() == page, (layer, slot)
+
+            virt_local = cm._kz_virtual_layer_by_global[layer]
+            assert cm.impl.get_page_stride(virt_local, INDEX_KZ) == KZ_PAGE
+            assert cm.impl.get_page_index_scale(virt_local, INDEX_KZ) == len(FULL_LAYERS)
+            kz_offset = int(cm.impl.get_page_index_converter(virt_local, INDEX_KZ).layer_offset)
             for slot in _probe_slots(kz.shape[0]):
-                page = pool_base + (len(FULL_LAYERS) * slot + layer_offset) * INDEX_PAGE
+                page = kz_pool_base + (len(FULL_LAYERS) * slot + kz_offset) * KZ_PAGE
                 assert kz[slot].data_ptr() == page, (layer, slot)
-                assert summary[slot].data_ptr() == page + KZ_PAGE, (layer, slot)
             views += [kz, summary]
-        assert len(slot_counts) == 1
+        assert len(summary_slot_counts) == 1 and len(kz_slot_counts) == 1
 
         # One slot written through every view reads back unchanged through each.
         raws = [view[view.shape[0] - 1].view(torch.uint8) for view in views]
@@ -391,9 +415,16 @@ class _Forward:
         assert bool((slots >= 0).all()), f"layer {layer} holds no page for some of {positions}"
         return slots.to(positions.device)
 
+    def _kz_slots(self, request_id: int, positions: torch.Tensor) -> torch.Tensor:
+        table = torch.tensor(self.cm.get_kz_slot_table([request_id])[0], dtype=torch.int64)
+        slots = table[(positions // self.tpb).cpu()]
+        assert bool((slots >= 0).all()), f"kz pool holds no page for some of {positions}"
+        return slots.to(positions.device)
+
     def check_device_block_table(self, request_id: int) -> None:
         """The engine's device block offsets give the forward the same slots: the
-        K lane holds ``slot * scale`` (``get_block_offset_slot_scale``)."""
+        K lane holds ``slot * scale`` (``get_block_offset_slot_scale`` and
+        ``get_block_offset_slot_scale_kz``)."""
         cm = self.cm
         offsets = torch.zeros(
             cm.num_pools, 1, 2, cm.max_blocks_per_seq, dtype=torch.int32, device="cuda"
@@ -407,6 +438,12 @@ class _Forward:
             device = offsets[pool, 0, 0, : host.numel()].cpu().to(torch.int64)
             assert torch.equal(device[live] // scale, host[live]), layer
             assert torch.equal(device[live] % scale, torch.zeros_like(host[live])), layer
+        kz_pool, kz_scale = cm.get_block_offset_slot_scale_kz()
+        kz_host = torch.tensor(cm.get_kz_slot_table([request_id])[0], dtype=torch.int64)
+        kz_live = kz_host >= 0
+        kz_device = offsets[kz_pool, 0, 0, : kz_host.numel()].cpu().to(torch.int64)
+        assert torch.equal(kz_device[kz_live] // kz_scale, kz_host[kz_live]), "kz"
+        assert torch.equal(kz_device[kz_live] % kz_scale, torch.zeros_like(kz_host[kz_live])), "kz"
 
     def _layer_rows(self, layer: int, hashes: torch.Tensor):
         """K/V rows written by a cold prefill."""
@@ -416,6 +453,7 @@ class _Forward:
     def write(self, request_id: int, hashes: torch.Tensor, start: int, end: int) -> None:
         positions = torch.arange(start, end, device="cuda")
         within = positions % self.tpb
+        kz_slots = self._kz_slots(request_id, positions)
         for layer in range(DECODER_LAYERS):
             slots = self._slots(request_id, layer, positions)
             data = self._layer_rows(layer, hashes[start:end])
@@ -424,9 +462,9 @@ class _Forward:
 
             if layer not in FULL_LAYERS:
                 continue
-            self.kz[layer][slots, within] = _kz_rows(hashes[start:end], layer)
+            self.kz[layer][kz_slots, within] = _kz_rows(hashes[start:end], layer)
             # A region's summary is written by the step that writes its last token,
-            # from the [k | z] rows in the pool -- reused ones included.
+            # from the [k | z] rows in the private kz pool.
             regions = [
                 r
                 for r in range(start // REGION, end // REGION + 1)
@@ -438,17 +476,26 @@ class _Forward:
                 torch.tensor(regions, device="cuda")[:, None] * REGION
                 + torch.arange(REGION, device="cuda")[None, :]
             )
-            member_slots = self._slots(request_id, layer, members.flatten()).view(members.shape)
-            rows = self.kz[layer][member_slots, members % self.tpb]
-            self.summary[layer][member_slots[:, 0], (members[:, 0] % self.tpb) // REGION] = (
+            member_kz_slots = self._kz_slots(request_id, members.flatten()).view(members.shape)
+            member_full_slots = self._slots(request_id, layer, members[:, 0])
+            rows = self.kz[layer][member_kz_slots, members % self.tpb]
+            self.summary[layer][member_full_slots, (members[:, 0] % self.tpb) // REGION] = (
                 _compress(rows)
             )
 
-    def check(self, request_id: int, hashes: torch.Tensor, end: int, label: str) -> None:
+    def check(
+        self,
+        request_id: int,
+        hashes: torch.Tensor,
+        end: int,
+        label: str,
+        *,
+        check_kz: bool = True,
+    ) -> None:
         """Every page this request can read holds what a cold prefill of its first
-        ``end`` tokens writes: all of them on the full-attention layers (K/V, ``[k | z]``
-        and the summary of every completed region), the window before ``end`` on the
-        sliding ones."""
+        ``end`` tokens writes: full-history K/V and region summaries on the
+        full-attention layers, active tail ``[k | z]`` rows when written, and the
+        sliding window before ``end`` on the sliding layers."""
         for layer in range(DECODER_LAYERS):
             first = 0 if layer in FULL_LAYERS else max(0, end - SLIDING_WINDOW)
             positions = torch.arange(first, end, device="cuda")
@@ -463,9 +510,13 @@ class _Forward:
             if layer not in FULL_LAYERS:
                 continue
             expected_kz = _kz_rows(hashes[:end], layer)
-            assert torch.equal(self.kz[layer][slots, within], expected_kz), (
-                f"{label}: layer {layer} [k|z]"
-            )
+            if check_kz:
+                kz_first = max(0, end - self.cm.kz_window_size)
+                kz_pos = torch.arange(kz_first, end, device="cuda")
+                kz_slots = self._kz_slots(request_id, kz_pos)
+                assert torch.equal(
+                    self.kz[layer][kz_slots, kz_pos % self.tpb], expected_kz[kz_first:end]
+                ), f"{label}: layer {layer} [k|z]"
             complete = end // REGION
             if complete == 0:
                 continue
@@ -534,16 +585,18 @@ def _reused_blocks(cm: Step5CacheManager) -> dict[int, tuple[int, int]]:
 
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_block_reuse_across_both_kinds(pretrained, layout: str) -> None:
-    """A second request sharing a prefix reuses its blocks in both windows, and
-    what it resumes on -- mid-region, 803 tokens in, so inside the window of the
-    sliding layers -- is what a cold prefill computes; so is everything after."""
+    """A second request sharing a prefix reuses whole blocks in both windows,
+    resuming at a whole-block (and therefore region) boundary so private ``kz``
+    never reads historical donor rows; everything before and after matches a
+    cold prefill."""
     cm = _build(_model_config(pretrained, layout), _small_cache_config())
     try:
-        assert cm.enable_partial_reuse
+        assert not cm.enable_partial_reuse
         forward = _Forward(cm)
         rng = random.Random(0)
         prompt_a = [rng.randrange(100, 120_000) for _ in range(1000)]
         shared = 803
+        shared_aligned = (shared // TOKENS_PER_BLOCK) * TOKENS_PER_BLOCK
         prompt_b = prompt_a[:shared] + [rng.randrange(100, 120_000) for _ in range(397)]
         prompt_c = prompt_a + [rng.randrange(100, 120_000) for _ in range(200)]
 
@@ -552,40 +605,51 @@ def test_block_reuse_across_both_kinds(pretrained, layout: str) -> None:
         _prefill(cm, forward, a, hashes_a, CHUNK)
         forward.check(1, hashes_a, len(prompt_a), "A after prefill")
         _finish(cm, a)
-        assert _reused_blocks(cm) == {SLIDING_WINDOW: (0, 0), MAX_SEQ_LEN: (0, 0)}
+        assert _reused_blocks(cm) == {
+            STEP5_DEFAULT_KZ_SLIDING_WINDOW: (0, 0),
+            SLIDING_WINDOW: (0, 0),
+            MAX_SEQ_LEN: (0, 0),
+        }
 
-        # B shares A's first 803 tokens: a partial block, mid-region, past the window.
+        # B shares A's first 803 tokens: whole-block reuse aligns to token 800.
         b, hashes_b = _request(2, prompt_b), _prefix_hashes(prompt_b)
         resumed = {}
 
         def b_resumes(request: LlmRequest) -> None:
             resumed["at"] = request.context_current_position
-            forward.check(2, hashes_b, request.context_current_position, "B on resume")
+            forward.check(
+                2, hashes_b, request.context_current_position, "B on resume", check_kz=False
+            )
 
         _prefill(cm, forward, b, hashes_b, MAX_NUM_TOKENS, on_resume=b_resumes)
-        assert resumed["at"] == shared
+        assert resumed["at"] == shared_aligned
         reused = _reused_blocks(cm)
-        # Full-attention layers: blocks 0-24 whole and block 25 in part; sliding
-        # layers: only the blocks of the window before token 803.
-        assert reused[MAX_SEQ_LEN] == (shared // TOKENS_PER_BLOCK, 1), reused
-        first_window_block = (shared - SLIDING_WINDOW) // TOKENS_PER_BLOCK
-        assert reused[SLIDING_WINDOW] == (shared // TOKENS_PER_BLOCK - first_window_block, 1), (
-            reused
-        )
+        # Full-attention layers: blocks 0-24 whole, 0 partial; sliding layers:
+        # only the whole blocks in the window before token 800; private kz: 0.
+        assert reused[MAX_SEQ_LEN] == (shared_aligned // TOKENS_PER_BLOCK, 0), reused
+        first_window_block = (shared_aligned - SLIDING_WINDOW) // TOKENS_PER_BLOCK
+        assert reused[SLIDING_WINDOW] == (
+            shared_aligned // TOKENS_PER_BLOCK - first_window_block,
+            0,
+        ), reused
+        assert reused[STEP5_DEFAULT_KZ_SLIDING_WINDOW] == (0, 0), reused
         forward.check(2, hashes_b, len(prompt_b), "B after prefill")
         _finish(cm, b)
 
-        # C extends all of A: it resumes at A's end, mid-block on a region boundary.
+        # C extends all of A: resumes at the last complete block boundary (992).
         c, hashes_c = _request(3, prompt_c), _prefix_hashes(prompt_c)
 
         def c_resumes(request: LlmRequest) -> None:
             resumed["at"] = request.context_current_position
-            forward.check(3, hashes_c, request.context_current_position, "C on resume")
+            forward.check(
+                3, hashes_c, request.context_current_position, "C on resume", check_kz=False
+            )
 
         _prefill(cm, forward, c, hashes_c, CHUNK, on_resume=c_resumes)
-        assert resumed["at"] == len(prompt_a)
+        assert resumed["at"] == (len(prompt_a) // TOKENS_PER_BLOCK) * TOKENS_PER_BLOCK
         reused = _reused_blocks(cm)
-        assert all(full > 0 for full, _ in reused.values()), reused
+        assert reused[MAX_SEQ_LEN][0] > 0 and reused[SLIDING_WINDOW][0] > 0, reused
+        assert reused[STEP5_DEFAULT_KZ_SLIDING_WINDOW] == (0, 0), reused
         forward.check(3, hashes_c, len(prompt_c), "C after prefill")
         _finish(cm, c)
     finally:
@@ -623,9 +687,7 @@ def _slots_in(slot_sizes: list[int], grains: int, grain: int) -> int:
     return slots
 
 
-def test_native_pages_keep_pool_indexed_offsets_during_profiling(pretrained, monkeypatch):
-    monkeypatch.setenv("TRTLLM_STEP5_NATIVE_SPARSE_KV", "1")
-    monkeypatch.setenv("TRTLLM_STEP5_COMPACT_KZ", "1")
+def test_native_pages_keep_pool_indexed_offsets_during_profiling(pretrained):
     cm = _build(_model_config(pretrained, "attn_tp4"), _small_cache_config(), estimating=True)
     try:
         assert cm.is_estimating_kv_cache
@@ -636,14 +698,11 @@ def test_native_pages_keep_pool_indexed_offsets_during_profiling(pretrained, mon
         cm.shutdown()
 
 
-def test_sparse_native_pages(pretrained, monkeypatch):
+def test_sparse_native_pages(pretrained):
     """Native full-history pages coexist with padded sliding pages and a private KZ pool."""
-    monkeypatch.setenv("TRTLLM_STEP5_NATIVE_SPARSE_KV", "1")
-    monkeypatch.setenv("TRTLLM_STEP5_COMPACT_KZ", "1")
     config = _model_config(pretrained, "attn_tp4")
     cm = _build(config, _small_cache_config())
     try:
-        assert cm.is_compact_kz
         for layer in range(DECODER_LAYERS):
             native = layer in FULL_LAYERS
             width = HEAD_DIM if native else POOL_HEAD_DIM
@@ -716,9 +775,8 @@ def test_static_size_counts_replicated_heads(pretrained, tp: int) -> None:
         max_seq_len=MAX_SEQ_LEN,
         max_batch_size=MAX_BATCH_SIZE,
         max_num_tokens=MAX_NUM_TOKENS,
-        compact_kz=True,
     )
-    assert slope == len(FULL_LAYERS) * (2 * POOL_HEAD_DIM * 2 + SUMMARY_PAGE // TOKENS_PER_BLOCK)
+    assert slope == len(FULL_LAYERS) * (2 * HEAD_DIM * 2 + SUMMARY_PAGE // TOKENS_PER_BLOCK)
     assert step5_text_config(pretrained).num_key_value_heads == KV_HEADS
 
 
@@ -726,21 +784,22 @@ def test_static_size_counts_replicated_heads(pretrained, tp: int) -> None:
 def test_sizing_charges_every_pool(checkpoint, pretrained, layout: str) -> None:
     """At ``kv_cache_fraction`` 0.7, ``max_batch_size`` 128, ``max_seq_len`` 9216 and
     ``max_num_tokens`` 8192: the static cost the creator splits the budget with
-    charges the indexer state of every full-attention layer; the pools V2 allocates
-    hold it in the K/V's slot and fit the budget; the split is the one the limits
-    derive -- the sliding pool holds the 2432 slots of 128 windows (17 blocks each)
-    plus one 8192-token step (256 blocks), rounded to the allocator's grains, and the
-    full-attention pool every other grain; and the quota-to-token conversion the
-    scheduler admits by promises the full-attention pool's tokens.
+    charges native 192-wide K/V and region summaries in the full-attention slope
+    and private ``kz`` windows in the fixed intercept; the 3 pools V2 allocates fit
+    the budget and match the derived life-cycle split; and the quota-to-token
+    conversion the scheduler admits by promises the full-attention pool's tokens.
     """
     model_config = _model_config(pretrained, layout)
     mapping = model_config.mapping
     heads = _heads_per_rank(layout)
-    data_page = _kv_page_bytes(heads)
-    kv_per_token = 2 * data_page // TOKENS_PER_BLOCK
-    assert kv_per_token == KV_BYTES_PER_TOKEN[layout]
+    sliding_data_page = _kv_page_bytes(heads, POOL_HEAD_DIM)
+    full_data_page = _kv_page_bytes(heads, HEAD_DIM)
+    sliding_kv_per_token = 2 * sliding_data_page // TOKENS_PER_BLOCK
+    full_kv_per_token = 2 * full_data_page // TOKENS_PER_BLOCK
+    assert sliding_kv_per_token == KV_BYTES_PER_TOKEN[layout]
 
-    indexer_per_token = INDEX_PAGE // TOKENS_PER_BLOCK
+    summary_per_token = SUMMARY_PAGE // TOKENS_PER_BLOCK
+    kz_per_token = KZ_PAGE // TOKENS_PER_BLOCK
     num_full, num_sliding = len(FULL_LAYERS), DECODER_LAYERS - len(FULL_LAYERS)
 
     windows = _util._derive_v2_layer_type_attention_windows(
@@ -760,11 +819,15 @@ def test_sizing_charges_every_pool(checkpoint, pretrained, layout: str) -> None:
     base_slope, base_fixed = KVCacheManagerV2.get_cache_size_per_token(
         text_model_config, mapping, **static_kwargs
     )
-    # Full-attention layers grow with the sequence: K/V plus the indexer state.
-    assert slope == num_full * (kv_per_token + indexer_per_token)
-    assert slope - base_slope == num_full * indexer_per_token
-    # Sliding layers are a per-request intercept: their window for every request.
-    assert fixed == base_fixed > 0
+    # Full-attention layers grow with the sequence: native 192-wide K/V plus summaries.
+    assert slope == num_full * (full_kv_per_token + summary_per_token)
+    assert slope - base_slope == num_full * summary_per_token
+    # Sliding and private kz layers are per-request intercepts.
+    kz_win_tokens = (
+        step5_window_blocks(STEP5_DEFAULT_KZ_SLIDING_WINDOW, TOKENS_PER_BLOCK, 1) * TOKENS_PER_BLOCK
+    )
+    expected_kz_fixed = num_full * kz_per_token * (kz_win_tokens * MAX_BATCH_SIZE + MAX_NUM_TOKENS)
+    assert fixed - base_fixed == expected_kz_fixed and base_fixed > 0
 
     free, total = torch.cuda.mem_get_info()
     peak = (total - free) + _weights_per_rank(checkpoint, mapping.world_size)
@@ -778,7 +841,7 @@ def test_sizing_charges_every_pool(checkpoint, pretrained, layout: str) -> None:
     cm = _build(model_config, kv_cache_config)
     try:
         assert cm.get_cache_bytes_per_token() == (
-            num_full * (kv_per_token + indexer_per_token) + num_sliding * kv_per_token
+            num_full * (full_kv_per_token + summary_per_token) + num_sliding * sliding_kv_per_token
         )
         quota = cm.impl.get_quota(GPU_LEVEL)
         assert cm.get_kv_cache_stats().allocated_bytes == quota
@@ -786,12 +849,16 @@ def test_sizing_charges_every_pool(checkpoint, pretrained, layout: str) -> None:
         groups = {window: group for group, window, _ in cm._stats_life_cycle_metadata().values()}
         stats = cm._get_storage_statistics(GPU_LEVEL)
 
-        full_slot = [num_full * INDEX_PAGE, 2 * num_full * data_page]
-        sliding_slot = [2 * num_sliding * data_page]
+        full_slot = [num_full * SUMMARY_PAGE, 2 * num_full * full_data_page]
+        sliding_slot = [2 * num_sliding * sliding_data_page]
+        kz_slot = [num_full * KZ_PAGE]
 
-        full_stats, sliding_stats = stats[groups[MAX_SEQ_LEN]], stats[groups[SLIDING_WINDOW]]
+        full_stats = stats[groups[MAX_SEQ_LEN]]
+        sliding_stats = stats[groups[SLIDING_WINDOW]]
+        kz_stats = stats[groups[STEP5_DEFAULT_KZ_SLIDING_WINDOW]]
         assert sorted(cm._stats_slot_sizes(full_stats)) == sorted(full_slot)
         assert sorted(cm._stats_slot_sizes(sliding_stats)) == sorted(sliding_slot)
+        assert sorted(cm._stats_slot_sizes(kz_stats)) == sorted(kz_slot)
         # Every pool is carved from the budget: each is a whole number of the GPU
         # allocator's chunks, so the total is the budget to within a chunk per pool.
         num_pools = sum(len(cm._stats_slot_sizes(stat)) for stat in stats)
@@ -800,56 +867,64 @@ def test_sizing_charges_every_pool(checkpoint, pretrained, layout: str) -> None:
         assert pool_bytes <= quota
 
         # The quota/token conversion the scheduler and the cross-rank capacity sync
-        # use charges a full-attention token its K/V and its indexer state.
+        # use charges a full-attention token its native K/V and region summary.
         grown = cm._get_quota_from_max_tokens(MAX_NUM_TOKENS + 1000)
         assert grown - cm._get_quota_from_max_tokens(MAX_NUM_TOKENS) == 1000 * slope
 
-        # The split comes from the engine's limits, not V2's modelled average
-        # sequence: the sliding pool holds max_batch_size windows plus one step's
-        # max_num_tokens context tokens, in the allocator's grains, and the
-        # full-attention pool every other grain of the quota.
+        # The split comes from the engine's limits: sliding holds max_batch_size
+        # windows plus one step, private kz holds active kz windows, and
+        # full-attention takes every remaining grain.
         split = cm.step5_pool_split
         assert split is not None
-        assert split.sliding_blocks == {SLIDING_WINDOW: SLIDING_NEED}
+        expected_kz_blocks = step5_kz_pool_blocks(
+            max_batch_size=MAX_BATCH_SIZE,
+            kz_window=STEP5_DEFAULT_KZ_SLIDING_WINDOW,
+            chunk_tokens=MAX_NUM_TOKENS,
+            tokens_per_block=TOKENS_PER_BLOCK,
+            headroom=1,
+        )
+        assert split.sliding_blocks == {
+            SLIDING_WINDOW: SLIDING_NEED,
+            STEP5_DEFAULT_KZ_SLIDING_WINDOW: expected_kz_blocks,
+        }
+        assert split.kz_blocks == expected_kz_blocks
         grain = _gpu_alloc_granularity(budget)
         assert split.grain_bytes == grain and quota % grain == 0
         sliding_grains = _grains(sliding_slot, SLIDING_NEED, grain)
-        assert split.sliding_grains == sliding_grains
-        # The full-attention pool gets every grain of the quota the sliding pool
-        # leaves (V2 allocates the grains its pools fill, at most one short per pool).
+        kz_grains = _grains(kz_slot, expected_kz_blocks, grain)
+        assert split.kz_grains == kz_grains
+        assert split.sliding_grains == sliding_grains + kz_grains
         assert 0 <= split.sliding_grains + split.full_grains - quota // grain < num_pools
-        # Each pool rounds separately. The allocator can spend the full
-        # group's last unusable grain on additional sliding-window slots.
         actual_sliding = _grains(sliding_slot, sliding_stats.total, grain)
+        actual_kz = _grains(kz_slot, kz_stats.total, grain)
         actual_full = _grains(full_slot, full_stats.total, grain)
         assert sliding_grains <= actual_sliding <= sliding_grains + 1
-        assert actual_full + actual_sliding == quota // grain
+        assert kz_grains <= actual_kz <= kz_grains + 1
+        assert actual_full + actual_sliding + actual_kz == quota // grain
         assert sliding_stats.total == _slots_in(sliding_slot, actual_sliding, grain)
-        assert SLIDING_NEED <= sliding_stats.total
-        assert sliding_stats.total < SLIDING_NEED + MAX_BATCH_SIZE
+        assert kz_stats.total == _slots_in(kz_slot, actual_kz, grain)
+        assert SLIDING_NEED <= sliding_stats.total < SLIDING_NEED + MAX_BATCH_SIZE
         assert full_stats.total == _slots_in(full_slot, actual_full, grain)
 
         # Full-attention capacity: every token of the pool is a token the
         # scheduler's quota-to-token conversion promises, to within the grains
-        # the two pools round to.
+        # the pools round to.
         full_tokens = full_stats.total * TOKENS_PER_BLOCK
         promised = cm._get_max_tokens_from_quota(quota)
         rounding = num_pools * grain // sum(full_slot) * TOKENS_PER_BLOCK + TOKENS_PER_BLOCK
         assert abs(full_tokens - promised) <= rounding, (full_tokens, promised, rounding)
         envelope = MAX_BATCH_SIZE * MAX_SEQ_LEN
-        # The bytes the envelope needs beside the sliding pool, against the
-        # full-attention pool's.
         full_need = MAX_BATCH_SIZE * -(-MAX_SEQ_LEN // TOKENS_PER_BLOCK) * sum(full_slot)
         print(
-            f"\n[{layout} BF16] budget {budget / 2**30:.2f} GiB, quota {quota / 2**30:.2f} GiB, "
-            f"pools {pool_bytes / 2**30:.2f} GiB; sliding slots {sliding_stats.total} "
-            f"({sliding_stats.total / MAX_BATCH_SIZE:.2f} per request at batch {MAX_BATCH_SIZE}, "
+            f"\n[{layout} BF16 compact+native192] budget {budget / 2**30:.2f} GiB, "
+            f"quota {quota / 2**30:.2f} GiB, pools {pool_bytes / 2**30:.2f} GiB; "
+            f"sliding slots {sliding_stats.total} ({sliding_stats.total / MAX_BATCH_SIZE:.2f}/req, "
             f"need {SLIDING_NEED}), {sliding_stats.total * sum(sliding_slot) / 2**30:.2f} GiB; "
+            f"kz slots {kz_stats.total}, {kz_stats.total * sum(kz_slot) / 2**30:.2f} GiB; "
             f"full-attention slots {full_stats.total} ({full_tokens} tokens, "
             f"{full_tokens / envelope:.3f}x of {MAX_BATCH_SIZE}x{MAX_SEQ_LEN}), "
-            f"{full_stats.total * sum(full_slot) / 2**30:.2f} GiB of the "
-            f"{full_need / 2**30:.2f} GiB the envelope needs; quota->tokens {promised:.0f}; "
-            f"static slope {slope} B/token, intercept {fixed} B"
+            f"{full_stats.total * sum(full_slot) / 2**30:.2f} GiB of {full_need / 2**30:.2f} GiB; "
+            f"quota->tokens {promised:.0f}; static slope {slope} B/token, intercept {fixed} B"
         )
     finally:
         cm.shutdown()
@@ -860,19 +935,29 @@ def _sliding_slots(cm: Step5CacheManager) -> int:
     return cm._get_storage_statistics(GPU_LEVEL)[groups[SLIDING_WINDOW]].total
 
 
+def _kz_slots_total(cm: Step5CacheManager) -> int:
+    groups = {window: group for group, window, _ in cm._stats_life_cycle_metadata().values()}
+    return cm._get_storage_statistics(GPU_LEVEL)[groups[STEP5_DEFAULT_KZ_SLIDING_WINDOW]].total
+
+
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_configured_split_wins(pretrained, layout: str) -> None:
     """Without a ``pool_ratio`` or ``avg_seq_len`` the manager pins the split the
     limits derive; either one, set in the KV cache config, hands the split back
-    to V2."""
+    to V2 (adapting a 2-group ``pool_ratio`` around the private ``kz`` pool)."""
     model_config = _model_config(pretrained, layout)
-    data_page = _kv_page_bytes(_heads_per_rank(layout))
+    data_page = _kv_page_bytes(_heads_per_rank(layout), POOL_HEAD_DIM)
     sliding_slot = [2 * (DECODER_LAYERS - len(FULL_LAYERS)) * data_page]
+    kz_slot_bytes = len(FULL_LAYERS) * KZ_PAGE
 
     cm = _build(model_config, _small_cache_config())
     try:
         split = cm.step5_pool_split
-        assert split is not None and split.sliding_blocks == {SLIDING_WINDOW: SLIDING_NEED}
+        assert split is not None
+        assert split.sliding_blocks == {
+            SLIDING_WINDOW: SLIDING_NEED,
+            STEP5_DEFAULT_KZ_SLIDING_WINDOW: split.kz_blocks,
+        }
         grain = split.grain_bytes
         derived = _sliding_slots(cm)
         assert derived == _slots_in(sliding_slot, _grains(sliding_slot, SLIDING_NEED, grain), grain)
@@ -890,19 +975,19 @@ def test_configured_split_wins(pretrained, layout: str) -> None:
     try:
         assert cm.step5_pool_split is None
         quota = cm.impl.get_quota(GPU_LEVEL)
+        kz_bytes = _kz_slots_total(cm) * kz_slot_bytes
         sliding_bytes = _sliding_slots(cm) * sum(sliding_slot)
-        assert abs(sliding_bytes - quota // 2) <= _gpu_alloc_granularity(quota) + sum(sliding_slot)
+        remaining = quota - kz_bytes
+        assert abs(sliding_bytes - remaining // 2) <= (
+            2 * _gpu_alloc_granularity(quota) + sum(sliding_slot)
+        )
     finally:
         cm.shutdown()
 
 
 @pytest.mark.parametrize(("tp_size", "attention_dp", "kv_heads"), [(4, False, 1), (4, True, 4)])
-@pytest.mark.parametrize("width", [192, 256])
-def test_static_cost_charges_kv_and_indexer(
-    pretrained, tp_size, attention_dp, kv_heads, width, monkeypatch
-) -> None:
-    """Charge the physical key and value plus the BF16 indexer on full layers."""
-    monkeypatch.setenv("TRTLLM_STEP5_NATIVE_SPARSE_KV", "1" if width == 192 else "0")
+def test_static_cost_charges_kv_and_indexer(pretrained, tp_size, attention_dp, kv_heads) -> None:
+    """Charge native 192-wide key/value and BF16 region summaries on full layers."""
     mapping = Mapping(world_size=tp_size, rank=0, tp_size=tp_size, enable_attention_dp=attention_dp)
     model_config = ModelConfig(pretrained_config=pretrained, mapping=mapping)
     windows = _util._derive_v2_layer_type_attention_windows(
@@ -916,11 +1001,10 @@ def test_static_cost_charges_kv_and_indexer(
         max_seq_len=MAX_SEQ_LEN,
         max_batch_size=MAX_BATCH_SIZE,
         max_num_tokens=MAX_NUM_TOKENS,
-        compact_kz=False,
     )
-    bf16_kv_per_token = 2 * kv_heads * width * 2
-    indexer_per_token = 2 * PROXY_DIM * 2 + PROXY_DIM * 2 // REGION
-    assert slope == len(FULL_LAYERS) * (bf16_kv_per_token + indexer_per_token)
+    bf16_kv_per_token = 2 * kv_heads * HEAD_DIM * 2
+    summary_per_token = PROXY_DIM * 2 // REGION
+    assert slope == len(FULL_LAYERS) * (bf16_kv_per_token + summary_per_token)
     assert fixed > 0
 
 

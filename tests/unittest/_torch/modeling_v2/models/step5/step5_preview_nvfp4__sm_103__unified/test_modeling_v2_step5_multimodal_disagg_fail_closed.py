@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU regression tests for fail-closed multimodal prefix reuse in KVCacheManagerV2.
 
-Covers both 2-pool packed and 3-pool compact Step5CacheManager layouts:
+Covers the 3-pool compact Step5CacheManager layout:
   * Hashless multimodal spans (positions + lengths without multimodal_hashes, as
     forwarded by disaggregated serving proxies) never alias across requests while
     preserving reuse of pure-text prefix blocks strictly before the first image.
@@ -29,9 +29,6 @@ import transformers
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_manager import (
     Step5CacheManager,
-)
-from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.cache_params import (
-    STEP5_COMPACT_KZ_ENV_VAR,
 )
 from tensorrt_llm._torch.modeling_v2.models.step5.step5_preview_nvfp4__sm_103__unified.modeling import (
     ModelingV2Step5PreviewNvfp4Sm103Unified,
@@ -84,8 +81,7 @@ def _make_synthetic_step5_config() -> transformers.PretrainedConfig:
     )
 
 
-def _build_cm(monkeypatch: pytest.MonkeyPatch, compact_kz: bool) -> Step5CacheManager:
-    monkeypatch.setenv(STEP5_COMPACT_KZ_ENV_VAR, "1" if compact_kz else "0")
+def _build_cm() -> Step5CacheManager:
     pretrained = _make_synthetic_step5_config()
     mapping = Mapping(world_size=4, rank=0, tp_size=4, pp_size=1, enable_attention_dp=False)
     model_config = ModelConfig(
@@ -105,7 +101,7 @@ def _build_cm(monkeypatch: pytest.MonkeyPatch, compact_kz: bool) -> Step5CacheMa
         base_cls,
     )
     assert cls is Step5CacheManager
-    cm = _util._create_kv_cache_manager(
+    return _util._create_kv_cache_manager(
         None,
         cls,
         mapping,
@@ -122,8 +118,6 @@ def _build_cm(monkeypatch: pytest.MonkeyPatch, compact_kz: bool) -> Step5CacheMa
         model_config=model_config,
         dtype=torch.bfloat16,
     )
-    assert cm.is_compact_kz is compact_kz
-    return cm
 
 
 def _make_mm_request(
@@ -189,10 +183,9 @@ def _run_prefill_and_commit(
     return cached_tokens
 
 
-@pytest.mark.parametrize("compact_kz", [False, True], ids=["2pool_packed", "3pool_compact"])
-def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_kz: bool) -> None:
+def test_multimodal_disagg_fail_closed() -> None:
     """Hashless multimodal spans fail closed while preserving safe text and hashed MM reuse."""
-    cm = _build_cm(monkeypatch, compact_kz=compact_kz)
+    cm = _build_cm()
     rid = 1
     try:
         sys_prefix = [100 + i for i in range(64)]
@@ -201,8 +194,8 @@ def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_
         prompt_with_prefix = sys_prefix + im_span + suffix
         prompt_early_mm = [1, 2, 3, 4] + [IM_PATCH_ID] * 160 + [3000 + i for i in range(24)]
 
-        # 1. Early-MM hashless (pos=4, len=160): only pure-text header [0..4) may reuse
-        #    (0 in compact mode because reuse aligns to whole 32-token blocks).
+        # 1. Early-MM hashless (pos=4, len=160): 0 tokens reused because reuse
+        #    aligns to whole 32-token blocks.
         r_red = _make_mm_request(rid, prompt_early_mm, positions=[4], lengths=[160], hashes=None)
         rid += 1
         h_red = _run_prefill_and_commit(cm, r_red)
@@ -210,8 +203,7 @@ def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_
         rid += 1
         h_blue = _run_prefill_and_commit(cm, r_blue)
         assert h_red == 0
-        expected_early = 0 if compact_kz else 4
-        assert h_blue == expected_early, f"Hashless MM leaked past pos=4: {h_blue}"
+        assert h_blue == 0, f"Hashless MM leaked past pos=4: {h_blue}"
 
         # 2. Hashless MM at pos=0: zero tokens reused.
         prompt_pos0 = [IM_PATCH_ID] * 160 + [3500 + i for i in range(28)]
@@ -230,15 +222,14 @@ def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_
         rid += 1
         assert _run_prefill_and_commit(cm, rp2) == 64
 
-        # 4. Pure text-only control: full prefix reuse preserved (block-aligned in compact mode).
+        # 4. Pure text-only control: full block-aligned prefix reuse preserved.
         text_prompt = [5000 + i for i in range(188)]
         rt1 = _make_mm_request(rid, text_prompt)
         rid += 1
         _run_prefill_and_commit(cm, rt1)
         rt2 = _make_mm_request(rid, text_prompt)
         rid += 1
-        expected_text = 160 if compact_kz else 187
-        assert _run_prefill_and_commit(cm, rt2) == expected_text
+        assert _run_prefill_and_commit(cm, rt2) == 160
 
         # 5. Hashed multimodal (SHA-256): same image hits fully, different image stops at 64.
         hash_red = [_sha256_to_int32_list(b"RED_512x512_PNG_BYTES")]
@@ -249,7 +240,7 @@ def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_
         assert _run_prefill_and_commit(cm, rh1) == 0
         rh2 = _make_mm_request(rid, mm_hashed_prompt, positions=[64], lengths=[96], hashes=hash_red)
         rid += 1
-        assert _run_prefill_and_commit(cm, rh2) == expected_text
+        assert _run_prefill_and_commit(cm, rh2) == 160
         rh3 = _make_mm_request(
             rid, mm_hashed_prompt, positions=[64], lengths=[96], hashes=hash_blue
         )
@@ -282,8 +273,7 @@ def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_
         _run_prefill_and_commit(cm, rmr1)
         rmr2 = _make_mm_request(rid, p_mrope, mm_data={"mrope_config": {"dummy": True}})
         rid += 1
-        expected_mrope = 96 if compact_kz else 127
-        assert _run_prefill_and_commit(cm, rmr2) == expected_mrope
+        assert _run_prefill_and_commit(cm, rmr2) == 96
     finally:
         cm.shutdown()
         del cm
@@ -291,9 +281,7 @@ def test_multimodal_disagg_fail_closed(monkeypatch: pytest.MonkeyPatch, compact_
         torch.cuda.empty_cache()
 
 
-def test_executor_request_to_llm_request_disagg_mm_fail_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_executor_request_to_llm_request_disagg_mm_fail_closed() -> None:
     """GEN-only ExecutorRequest carrying spans only in disaggregated_params must fail closed."""
     from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
     from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
@@ -328,7 +316,7 @@ def test_executor_request_to_llm_request_disagg_mm_fail_closed(
     assert r1.multimodal_lengths == [160]
     assert r1.multimodal_hashes is None
 
-    cm = _build_cm(monkeypatch, compact_kz=True)
+    cm = _build_cm()
     try:
         keys1 = list(cm._augment_tokens_for_block_reuse(prompt, r1, 0, len(prompt)))
         keys2 = list(cm._augment_tokens_for_block_reuse(prompt, r2, 0, len(prompt)))

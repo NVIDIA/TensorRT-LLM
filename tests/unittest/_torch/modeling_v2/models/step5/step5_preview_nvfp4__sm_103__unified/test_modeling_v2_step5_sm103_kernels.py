@@ -41,6 +41,10 @@ def test_copy_plan_and_runtime_hooks_contract():
     assert isinstance(plan, CopyPlan) and bool(plan)
     assert isinstance(hooks, RuntimeHooks)
     assert not hooks.pack_step_inputs
+    assert hooks.steady_decode_prepare
+    assert hooks.pack_spec_rng_uploads
+    assert hooks.spec_tail_bookkeep
+    assert hooks.context_onehot_index_fill
     assert hooks.loop_on_execution_stream
     assert hooks.merge_tuned_tactics_across_ranks
     check_one_copy_path(M.ModelingV2Step5PreviewNvfp4Sm103Unified, plan, hooks)
@@ -80,82 +84,6 @@ def test_sparse_prefill_limits_to_live_pages() -> None:
         assert table.stride() == (pages, 1)
         torch.testing.assert_close(table, offsets[0, row : row + 1, 0, :pages])
     assert plan.kz_slot.tolist() == [48, 65, 66, 83]
-
-
-@pytest.mark.cpu_only
-def test_step5_piecewise_prefill_guards(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise row and capture guards without initializing CUDA."""
-    stream = SimpleNamespace(cuda_stream=1)
-    target = M.PrefillTarget.__new__(M.PrefillTarget)
-    target._piecewise = False
-    target._pieces = {}
-    assert target._piece(1024, stream) is None
-    target._piecewise = True
-    assert target._piece(512, stream) is None
-    assert target._piece(2049, stream) is None
-    assert target._piece(1024, None) is None
-    assert target._piece(1024, SimpleNamespace(cuda_stream=0)) is None
-    with torch.enable_grad():
-        assert target._piece(1024, stream) is None
-    with torch.no_grad():
-        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-        assert target._piece(1024, stream) is None
-        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-        monkeypatch.setattr(M, "is_in_breakable_cuda_graph", lambda: True)
-        assert target._piece(1024, stream) is None
-        monkeypatch.setattr(M, "is_in_breakable_cuda_graph", lambda: False)
-        monkeypatch.setattr(
-            M, "AutoTuner", SimpleNamespace(get=lambda: SimpleNamespace(is_tuning_mode=True))
-        )
-        assert target._piece(1024, stream) is None
-    assert not target._pieces
-
-
-@torch.inference_mode()
-def test_step5_piecewise_prefill_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check two graphs in one pool with new inputs and shrinking or growing row counts."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA graph replay requires one GPU")
-
-    captured = False
-
-    def run(piece: M._PrefillPiece, core: object, layer: SimpleNamespace) -> None:
-        nonlocal captured
-        captured |= torch.cuda.is_current_stream_capturing()
-        update = piece.attention.float() * layer.index
-        piece.residual.add_(update)
-        piece.output.copy_(piece.residual)
-
-    monkeypatch.setattr(M._PrefillPiece, "_run", run)
-    target = M.PrefillTarget.__new__(M.PrefillTarget)
-    target.core = SimpleNamespace(
-        dims=SimpleNamespace(hidden=4, heads=1, head_dim=4, dtype=torch.bfloat16)
-    )
-    target._pieces = {}
-    target._piecewise = True
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        piece = target._piece(513, stream)
-        assert piece is not None and piece.residual.shape == (1024, 4)
-        assert target._piece(1024, torch.cuda.Stream()) is None
-        for rows, bucket in ((1025, 1536), (2048, 2048)):
-            other = target._piece(rows, stream)
-            assert other is not None and other.attention.shape == (bucket, 4)
-        for step, rows in enumerate((1024, 513, 1024, 777)):
-            piece.residual.fill_(torch.nan)
-            piece.attention.fill_(torch.nan)
-            h = torch.full((rows, 4), step, dtype=torch.bfloat16, device="cuda")
-            residual = piece.begin(h)
-            assert residual.shape == h.shape and residual.dtype == torch.float32
-            expected = h.float()
-            for index in (3, 4):
-                attn = torch.full_like(h, step + index)
-                output = piece.apply(target.core, SimpleNamespace(index=index), attn)
-                expected.add_(attn.float(), alpha=index)
-                torch.testing.assert_close(residual, expected, rtol=0, atol=0)
-                torch.testing.assert_close(output, expected.bfloat16(), rtol=0, atol=0)
-            assert not torch.count_nonzero(piece.residual[rows:])
-        assert captured
 
 
 # ------------------------------------------------------------------ SM10x kernel parity --

@@ -94,8 +94,6 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import device_copy
-from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.vocab_parallel import vocab_parallel_argmax_enabled
@@ -116,6 +114,7 @@ from .kernels.step5_lowm_mm import repack_cutlass_to_trtllm_gen_nvfp4
 from .kernels.step5_mnnvl_ar_cute import MAX_SLOT_ROWS as _MNNVL_MAX_SLOT_ROWS
 from .kernels.step5_mnnvl_ar_cute import Step5MnnvlArRuntime, build_step5_mnnvl_ar_runtime
 from .kernels.step5_nvls_prefill_ar_cute import Step5NvlsPrefillRuntime
+from .kernels.step5_oproj_push import Step5OprojPushRuntime
 from .kernels.step5_prefill_ipc_cute import Step5PrefillIpcRuntime, build_step5_prefill_ipc_runtime
 from .kernels.step5_router_topk_cute import MAX_ROUTER_CUTE_ROWS as _ROUTER_CUTE_MAX_ROWS
 from .kernels.step5_router_topk_cute import Step5RouterTopkRuntime
@@ -244,15 +243,11 @@ _STEP5_COPY_PLAN = CopyPlan(
     parallel_scatter=True,
     final_flush=InGraph(early_copy=True),
 )
-# Off by default. Enable steady host preparation for repeated linear MTP decode steps.
-_STEP5_STEADY_MTP = os.environ.get("TRTLLM_STEP5_STEADY_MTP", "0") == "1"
-# Off by default. Enable the single-KV-head schedule for small GB300 MTP3 batches.
-_STEP5_SPARSE_WAVE = os.environ.get("TRTLLM_STEP5_SPARSE_WAVE") == "1"
 _STEP5_RUNTIME_HOOKS = RuntimeHooks(
-    steady_decode_prepare=_STEP5_STEADY_MTP,
-    pack_spec_rng_uploads=_STEP5_STEADY_MTP,
-    spec_tail_bookkeep=_STEP5_STEADY_MTP,
-    context_onehot_index_fill=_STEP5_STEADY_MTP,
+    steady_decode_prepare=True,
+    pack_spec_rng_uploads=True,
+    spec_tail_bookkeep=True,
+    context_onehot_index_fill=True,
     loop_on_execution_stream=True,
     merge_tuned_tactics_across_ranks=True,
     iteration_timing_one_event=True,
@@ -549,18 +544,6 @@ class Step5PreviewModelingV2(DecoderModel):
         self._tg_moe_runner: FP4BlockScaleMoERunner | None = None
         self._tg_moe_runner_decode: FP4BlockScaleMoERunner | None = None
         self._tg_moe_tactic_cache: dict[tuple[bool, int], list[int]] = {}
-        # Diagnostic load-time switches (all default ON; set to "0" only for A/B debugging):
-        # - TRTLLM_STEP5_MOE_FASTPATH: direct cached C++ fp4_block_scale_moe_runner call bypassing
-        #   per-step AutoTuner Python dispatch; set to "0" to force the AutoTuner wrapper.
-        # - TRTLLM_STEP5_MOE_DECODE_TUNING: split decode vs prefill MoE tactic cache so decode
-        #   uses latency-optimal tactics; set to "0" to share one tactic runner across phases.
-        # - TRTLLM_STEP5_SWA_DECODE_CUTE: native D=192 CuTe DSL SWA-512 decode kernel; set to "0"
-        #   to compare against the padded D=256 TRT-LLM FMHA decode fallback.
-        self._use_moe_fastpath: bool = os.environ.get("TRTLLM_STEP5_MOE_FASTPATH", "1") != "0"
-        self._use_moe_decode_tuning: bool = (
-            os.environ.get("TRTLLM_STEP5_MOE_DECODE_TUNING", "1") != "0"
-        )
-        self._use_swa_decode_cute: bool = os.environ.get("TRTLLM_STEP5_SWA_DECODE_CUTE", "1") != "0"
         self._sm103_moe_rows: tuple[int, ...] = ()
         self._use_tile8_tables = False
         self._moe_pdl = get_env_enable_pdl()
@@ -574,28 +557,11 @@ class Step5PreviewModelingV2(DecoderModel):
         self._sum_fp32: Callable | None = None
         self._nvlink: Step5Nvlink5Collectives | None = None
         self._mnnvl_ar: Step5MnnvlArRuntime | None = None
-        self._oproj_push = None
+        self._oproj_push: Step5OprojPushRuntime | None = None
         self._nvls_prefill: Step5NvlsPrefillRuntime | None = None
         self._moe_a2a_nvfp4 = None
         self._moe_a2a_bf16 = None
-        # Load-time switch for same-NVL72 MNNVL fused Slot AllReduce+RMSNorm+FP4
-        # (TEP4/TEP8/TEP16); defaults to on ("1"). Set "0" only to isolate
-        # single-node NVLink-5 IPC / NCCL fallback behavior.
-        self._use_mnnvl_ar: bool = os.environ.get("TRTLLM_STEP5_MNNVL_AR", "1") != "0"
-        # Load-time switch for Wide-EP NVLinkOneSided sentinel All-to-All on
-        # DEP8/DEP16/DEP32; defaults to on ("1"). Set "0" for AllGather/RS A/B.
-        self._use_dep_a2a: bool = os.environ.get("TRTLLM_STEP5_DEP_A2A", "1") != "0"
-        # Load-time switch to enable NVLinkOneSided All-to-All on single-node DEP4 prefill
-        # (max_rows > _NVLINK_MAX_DECODE_ROWS); decode (<= 256) stays on Lamport packed AG/RS.
-        self._use_dep4_a2a: bool = os.environ.get("TRTLLM_STEP5_DEP4_A2A", "1") != "0"
         self._prefill_ipc: Step5PrefillIpcRuntime | None = None
-        # Load-time switch for TP4 prefill NVLink-5 IPC algorithm; defaults to
-        # "2stage_mcst" (fastest verified path on GB300). Change only for A/B
-        # diagnostics against other prefill IPC variants.
-        self._prefill_tp4_algo: str = os.environ.get("TRTLLM_STEP5_PREFILL_TP4_ALGO", "2stage_mcst")
-        # Load-time switch for TP4 Lamport fused MoE-output AllReduce+RMSNorm;
-        # defaults to on ("1"). Set "0" only to isolate NCCL fallback behavior.
-        self._use_tp4_lamport_moe: bool = os.environ.get("TRTLLM_STEP5_TP4_LAMPORT_MOE", "1") != "0"
         self._router_cute: Step5RouterTopkRuntime | None = None
         self._side_stream: torch.cuda.Stream | None = None
         self._side_fork: torch.cuda.Event | None = None
@@ -703,29 +669,24 @@ class Step5PreviewModelingV2(DecoderModel):
                     _TG_ACT_SWIGLU,
                     tune_max_num_tokens=self.tune_max_num_tokens,
                 )
-                self._tg_moe_runner_decode = (
-                    FP4BlockScaleMoERunner(
-                        d.num_experts,
-                        self.topk,
-                        None,
-                        None,
-                        d.moe_inter,
-                        d.expert_offset,
-                        d.local_experts,
-                        None,
-                        _TG_ROUTING_METHOD,
-                        True,
-                        _TG_ACT_SWIGLU,
-                        tune_max_num_tokens=self.tune_max_num_tokens,
-                        decode_tuning=True,
-                    )
-                    if self._use_moe_decode_tuning
-                    else None
+                self._tg_moe_runner_decode = FP4BlockScaleMoERunner(
+                    d.num_experts,
+                    self.topk,
+                    None,
+                    None,
+                    d.moe_inter,
+                    d.expert_offset,
+                    d.local_experts,
+                    None,
+                    _TG_ROUTING_METHOD,
+                    True,
+                    _TG_ACT_SWIGLU,
+                    tune_max_num_tokens=self.tune_max_num_tokens,
+                    decode_tuning=True,
                 )
                 self._tg_moe_tactic_cache.clear()
                 self._use_tile8_tables = (
-                    self._use_moe_fastpath
-                    and self.dp_size == 1
+                    self.dp_size == 1
                     and (d.attn_tp, d.moe_tp, d.moe_ep, d.local_experts) == (4, 1, 4, 88)
                     and (d.hidden, d.moe_inter, d.num_experts, self.topk) == (4096, 1536, 352, 8)
                     and device.type == "cuda"
@@ -733,10 +694,8 @@ class Step5PreviewModelingV2(DecoderModel):
                 )
                 if self._use_tile8_tables:
                     warmup_tile8_tables(device, self._moe_pdl)
-                # Opt in for low-row TP8 decode on builds with the SM103 MoE extension.
                 if (
-                    os.environ.get("TRTLLM_STEP5_MOE_LOWM", "0") == "1"
-                    and self.dp_size == 1
+                    self.dp_size == 1
                     and d.attn_tp == 8
                     and (d.hidden, d.num_experts, self.topk) == (4096, 352, 8)
                     and (d.moe_tp, d.moe_ep, d.moe_inter) in ((1, 8, 1536), (2, 4, 768))
@@ -774,7 +733,6 @@ class Step5PreviewModelingV2(DecoderModel):
         self._sum_bf16, self._sum_fp32 = _tp_sums(self)
         if (
             self._mnnvl_ar is None
-            and self._use_mnnvl_ar
             and device.type == "cuda"
             and torch.cuda.get_device_capability(device)[0] == 10
             and d.hidden == 4096
@@ -784,24 +742,14 @@ class Step5PreviewModelingV2(DecoderModel):
             self._mnnvl_ar = build_step5_mnnvl_ar_runtime(
                 self.model_config.mapping, max_rows=_MNNVL_MAX_SLOT_ROWS
             )
-            # Opt in to projection multicast for short decode batches. Lower the default
-            # 128-row ceiling to reserve fewer compiled tactics on smaller deployments.
-            if (
-                self._mnnvl_ar is not None
-                and d.attn_tp in (4, 8)
-                and os.environ.get("TRTLLM_STEP5_OPROJ_PUSH") == "1"
-            ):
-                from .kernels.step5_oproj_push import Step5OprojPushRuntime
-
-                max_rows = int(os.environ.get("TRTLLM_STEP5_OPROJ_PUSH_MAX_ROWS", "128"))
-                self._oproj_push = Step5OprojPushRuntime(self.model_config.mapping, max_rows)
+            if self._mnnvl_ar is not None and d.attn_tp in (4, 8):
+                self._oproj_push = Step5OprojPushRuntime(self.model_config.mapping)
                 self._oproj_push.warmup()
         if (
             self._moe_a2a_nvfp4 is None
-            and self._use_dep_a2a
             and device.type == "cuda"
             and torch.cuda.get_device_capability(device)[0] == 10
-            and (self.dp_size >= 8 or (self.dp_size == 4 and self._use_dep4_a2a))
+            and self.dp_size >= 4
             and d.moe_ep == self.model_config.mapping.world_size
             and d.hidden == 4096
         ):
@@ -838,10 +786,8 @@ class Step5PreviewModelingV2(DecoderModel):
                 self._nvlink = build_step5_nvlink5_collectives(self.model_config.mapping, "tp4")
             elif self.dp_size == 4:
                 self._nvlink = build_step5_nvlink5_collectives(self.model_config.mapping, "dep4")
-        # Prefer hardware NVLS for prefill by default. Disable to measure the IPC fallback.
         if (
             self._nvls_prefill is None
-            and os.environ.get("TRTLLM_STEP5_NVLS_PREFILL", "1") != "0"
             and device.type == "cuda"
             and torch.cuda.get_device_capability(device)[0] == 10
             and d.hidden == 4096
@@ -850,13 +796,10 @@ class Step5PreviewModelingV2(DecoderModel):
             self._nvls_prefill = Step5NvlsPrefillRuntime.from_mapping(
                 self.model_config.mapping, zc_max_rows=16384
             )
-        # Load-time switch for SM103 NVLink-5 pipelined Lamport prefill IPC;
-        # defaults to on ("1"). Skipped when hardware NVLS prefill runtime is active
-        # (saves 634 MiB/GPU symmetric workspace). Set "0" only to isolate NCCL fallback.
+        # Skipped when hardware NVLS prefill runtime is active (saves 634 MiB/GPU symmetric workspace).
         if (
             self._nvls_prefill is None
             and self._prefill_ipc is None
-            and os.environ.get("TRTLLM_STEP5_PREFILL_IPC", "1") != "0"
             and device.type == "cuda"
             and torch.cuda.get_device_capability(device)[0] == 10
             and d.hidden == 4096
@@ -869,11 +812,8 @@ class Step5PreviewModelingV2(DecoderModel):
                 self._prefill_ipc = build_step5_prefill_ipc_runtime(
                     self.model_config.mapping, "dep4"
                 )
-        # Load-time switch for SM103 fused CuTe DSL MoE router+top-k kernel;
-        # defaults to on ("1"). Set "0" only for parity/fallback diagnostics.
         if (
             self._router_cute is None
-            and os.environ.get("TRTLLM_STEP5_ROUTER_CUTE", "1") != "0"
             and device.type == "cuda"
             and torch.cuda.get_device_capability(device)[0] == 10
             and d.hidden == 4096
@@ -1171,9 +1111,7 @@ def _tp4_prefill_ar_rmsnorm(
     rows = inp.shape[0]
     aligned = rows & ~3
     if aligned == rows:
-        return collectives.tp_norm(
-            prefill_ipc, inp, residual, norm_w, core.eps, shared=shared, algo=core._prefill_tp4_algo
-        )[0]
+        return collectives.tp_norm(prefill_ipc, inp, residual, norm_w, core.eps, shared=shared)[0]
     out = torch.empty((rows, inp.shape[1]), dtype=torch.bfloat16, device=inp.device)
     collectives.tp_norm(
         prefill_ipc,
@@ -1182,7 +1120,6 @@ def _tp4_prefill_ar_rmsnorm(
         norm_w,
         core.eps,
         shared=shared[:aligned] if shared is not None else None,
-        algo=core._prefill_tp4_algo,
         out=out[:aligned],
     )
     nvlink = core._nvlink
@@ -1195,7 +1132,7 @@ def _tp4_prefill_ar_rmsnorm(
             core.eps,
             shared=shared[aligned:] if shared is not None else None,
             fp32_wire=shared is not None,
-            lamport=shared is not None and core._use_tp4_lamport_moe,
+            lamport=shared is not None,
         )[0]
         out[aligned:].copy_(tail)
         return out
@@ -1356,7 +1293,7 @@ def _experts_tg_prerouted(
             runner=core._tg_moe_runner,
             decode_runner=core._tg_moe_runner_decode,
             tactics=core._tg_moe_tactic_cache,
-            fastpath=core._use_moe_fastpath and not is_tuning,
+            fastpath=not is_tuning,
             lowm_rows=core._sm103_moe_rows,
             use_tables=core._use_tile8_tables,
             use_pdl=core._moe_pdl,
@@ -1600,7 +1537,7 @@ def _moe_and_norm(
                     core.eps,
                     shared=shared,
                     fp32_wire=runtime is nvlink,
-                    lamport=runtime is nvlink and core._use_tp4_lamport_moe,
+                    lamport=runtime is nvlink,
                 )[0]
         prefill_ipc = core._prefill_ipc
         if (
@@ -1747,11 +1684,8 @@ def _slot_table(core, md, rows: int) -> torch.Tensor:
 def _kz_slot_table(core, md, rows: int, full_table: torch.Tensor) -> torch.Tensor:
     """`[rows, blocks]` int32 slot ids of each request's `[k | z]` blocks.
 
-    Zero-cost identity in 2-pool mode; converts the dedicated sliding-window `kz` pool
-    block offsets in 3-pool compact mode (CUDA-graph safe)."""
+    Converts the dedicated sliding-window `kz` pool block offsets (CUDA-graph safe)."""
     b = core._bound
-    if b.kz_pool == b.slot_pool and b.kz_scale == b.slot_scale:
-        return full_table
     offsets = md.kv_cache_block_offsets[b.kz_pool, :rows, 0]
     kz_tbl = torch.div(offsets, b.kz_scale, rounding_mode="floor")
     return torch.where(full_table >= 0, kz_tbl, -1).to(torch.int32).contiguous()
@@ -1847,74 +1781,6 @@ class _PrefillPlan(NamedTuple):
     swa_table: torch.Tensor | None
 
 
-class _PieceSite(device_copy.CopySiteEnum):
-    RESIDUAL = ("step5.piece.residual", device_copy.Direction.D2D)
-    ATTENTION = ("step5.piece.attention", device_copy.Direction.D2D)
-    OUTPUT = ("step5.piece.output", device_copy.Direction.D2D)
-    RESIDUAL_PAD = ("step5.piece.residual_pad", device_copy.Direction.FILL)
-    ATTENTION_PAD = ("step5.piece.attention_pad", device_copy.Direction.FILL)
-
-
-class _PrefillPiece:
-    """Capture the token-local section between attention and the next QKV projection.
-
-    A target owns one pool per row bucket. Its layers always replay in order on one stream.
-    Only the three buffers outside the pool can hold values across a graph boundary.
-    """
-
-    def __init__(self, rows: int, core: Step5PreviewModelingV2, stream: torch.cuda.Stream) -> None:
-        d = core.dims
-        self.stream = stream
-        self.pool = torch.cuda.graph_pool_handle()
-        self.residual = torch.empty((rows, d.hidden), dtype=torch.float32, device=stream.device)
-        self.attention = torch.empty(
-            (rows, d.heads * d.head_dim), dtype=d.dtype, device=stream.device
-        )
-        self.output = torch.empty((rows, d.hidden), dtype=d.dtype, device=stream.device)
-        self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.warmed: set[int] = set()
-
-    def begin(self, h: torch.Tensor) -> torch.Tensor:
-        """Initialize the fp32 residual from the current [tokens, hidden] embedding."""
-        rows = h.shape[0]
-        residual = self.residual[:rows]
-        device_copy.copy(_PieceSite.RESIDUAL, residual, h)
-        device_copy.fill_tail(_PieceSite.RESIDUAL_PAD, self.residual, rows, 0)
-        device_copy.fill_tail(_PieceSite.ATTENTION_PAD, self.attention, rows, 0)
-        return residual
-
-    def _run(self, core: Step5PreviewModelingV2, layer: _Layer) -> None:
-        x, prequant = _post_attn_norm(core, layer, self.attention, self.residual)
-        out = _moe_and_norm(
-            core, layer, x, self.residual, 0, prequant=prequant, cur_stream=self.stream
-        )
-        assert out is not None
-        device_copy.copy(_PieceSite.OUTPUT, self.output, out)
-
-    def apply(
-        self, core: Step5PreviewModelingV2, layer: _Layer, attention: torch.Tensor
-    ) -> torch.Tensor:
-        """Return a temporary [tokens, hidden] view for the next eager projection."""
-        rows = attention.shape[0]
-        device_copy.copy(_PieceSite.ATTENTION, self.attention[:rows], attention)
-        graph = self.graphs.get(layer.index)
-        if graph is None:
-            if layer.index not in self.warmed:
-                self._run(core, layer)
-                self.warmed.add(layer.index)
-                return self.output[:rows]
-            # Capture on the warmed execution stream. Avoid a global synchronization per layer.
-            graph = torch.cuda.CUDAGraph()
-            graph.capture_begin(pool=self.pool, capture_error_mode="thread_local")
-            try:
-                self._run(core, layer)
-            finally:
-                graph.capture_end()
-            self.graphs[layer.index] = graph
-        graph.replay()
-        return self.output[:rows]
-
-
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows beside them."""
 
@@ -1925,34 +1791,6 @@ class PrefillTarget:
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
         self._layers = _layer_views(core)
-        self._pieces: dict[int, _PrefillPiece] = {}
-        # Off by default. Capture repeated TP4 prefill buckets when the extra graph memory fits.
-        self._piecewise = (
-            os.environ.get("TRTLLM_STEP5_PIECEWISE_PREFILL") == "1"
-            and core.dp_size == 1
-            and core.dims.attn_tp == 4
-            and core.dims.hidden == 4096
-            and core.dims.dtype == torch.bfloat16
-            and core._nvls_prefill is not None
-        )
-
-    def _piece(self, rows: int, stream: torch.cuda.Stream | None) -> _PrefillPiece | None:
-        if (
-            not self._piecewise
-            or not 512 < rows <= 2048
-            or stream is None
-            or not stream.cuda_stream
-            or torch.is_grad_enabled()
-            or torch.cuda.is_current_stream_capturing()
-            or is_in_breakable_cuda_graph()
-            or AutoTuner.get().is_tuning_mode
-        ):
-            return None
-        bucket = (rows + 511) // 512 * 512
-        piece = self._pieces.get(bucket)
-        if piece is None:
-            piece = self._pieces[bucket] = _PrefillPiece(bucket, self.core, stream)
-        return piece if piece.stream == stream else None
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field
@@ -2256,10 +2094,8 @@ class PrefillTarget:
 
         b = core._bound
         assert b is not None
-        use_cute_swa = (
-            (plan.gen == rows or core._use_swa_decode_cute)
-            and plan.swa_table is not None
-            and swa_prefill.supports(dev, d.head_dim, d.heads, d.kv_heads, rows)
+        use_cute_swa = plan.swa_table is not None and swa_prefill.supports(
+            dev, d.head_dim, d.heads, d.kv_heads, rows
         )
         attn: torch.Tensor | None = (
             None
@@ -2283,8 +2119,7 @@ class PrefillTarget:
             swa_v_buf = torch.empty((max_kv, d.kv_heads, d.head_dim), dtype=d.dtype, device=dev)
         cur_stream = torch.cuda.current_stream(dev) if dev.type == "cuda" else None
 
-        piece = self._piece(rows, cur_stream)
-        residual = h.float() if piece is None else piece.begin(h)
+        residual = h.float()
         x = cuda_tile_rms_norm(
             residual, self._norm0, core.eps, _NORM_PERSISTENT, _NORM_GATHER, _ZERO_CENTRED
         ).to(d.dtype)
@@ -2387,9 +2222,6 @@ class PrefillTarget:
                     region_ids,
                     gen_scores_buf,
                 )
-            if piece is not None and L.tg_meta is not None and L.norm_next is not None:
-                x = piece.apply(core, L, o_in)
-                continue
             x, prequant = _post_attn_norm(core, L, o_in, residual)
             if L.router is None:
                 x = _dense_mlp_and_norm(core, L, x, residual)
@@ -2507,7 +2339,7 @@ class DecodeTarget:
             tokens_per_block=b.tokens_per_block,
             softmax_scale=core.softmax_scale,
             gen_p=gen_p,
-            wave=_STEP5_SPARSE_WAVE,
+            wave=True,
         )
 
     def forward(
@@ -2553,8 +2385,7 @@ class DecodeTarget:
         swa_table = _swa_slot_table(core, md, num_seqs)
         columns = max(1, -(-md.max_seq_len // region))
         use_cute_swa_decode = (
-            core._use_swa_decode_cute
-            and swa_table is not None
+            swa_table is not None
             and swa_decode.supports(dev, d.head_dim, d.kv_heads, rows)
             and not getattr(md, "is_spec_dec_tree", False)
         )
@@ -2682,8 +2513,7 @@ class Step5TokenEmbedding(nn.Module):
 
 class Step5MTPSharedHead(nn.Module):
     """Untied per-layer MTP output head (`shared_head.norm` + `shared_head.output`)
-    with optional rowwise FP8 quantization (`STEP5_MTP_HEAD_FP8=1`, default on) and
-    SM103 CuTe fused norm/quant + W8A16 GEMV."""
+    using rowwise FP8 quantization and SM103 CuTe fused norm/quant + W8A16 GEMV."""
 
     def __init__(self, core: Step5PreviewModelingV2, layer_idx: int) -> None:
         super().__init__()
@@ -2698,10 +2528,7 @@ class Step5MTPSharedHead(nn.Module):
 
     def prepare_weights(self) -> None:
         w = self.core.w[f"l{self.layer_idx}_head_out"]
-        # Use row-wise FP8 draft weights by default for lower projection latency.
-        # Set STEP5_MTP_HEAD_FP8=0 to compare draft predictions with the BF16 head.
-        use_fp8 = os.environ.get("STEP5_MTP_HEAD_FP8", "1") != "0"
-        if use_fp8 and w.is_cuda and w.shape[0] % 16 == 0:
+        if w.is_cuda and w.shape[0] % 16 == 0:
             amax = w.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
             scale_w = (amax / 448.0).to(torch.float32)
             w_q = (w.float() / scale_w).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
@@ -2922,7 +2749,7 @@ class Step5MTPLayerModule(nn.Module):
                 v["norm2"],
                 core.eps,
                 fp32_wire=True,
-                lamport=core._use_tp4_lamport_moe,
+                lamport=True,
             )[0]
         elif d.attn_tp == 1:
             x2 = torch.empty_like(o_partial)
@@ -3035,9 +2862,7 @@ class ModelingV2Step5PreviewNvfp4Sm103Unified(
                 vectorized_rejection_rows=linear_rejection,
             )
             self.spec_worker.set_draft_model(self.draft_model)
-            # Off by default. Enable for captured full-TP MTP3 decode to scatter sampler
-            # outputs at the graph tail and overlap their host readback on a side stream.
-            if full_tp_rejection and os.environ.get("TRTLLM_STEP5_FOLD_STORE", "0") == "1":
+            if full_tp_rejection:
                 self._step_fold = Step5StoreFold()
                 self.runtime_hooks = replace(
                     self.runtime_hooks, spec_step_fold=self._step_fold, sampler_d2h_side_stream=True
