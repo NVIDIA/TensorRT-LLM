@@ -25,7 +25,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
     _OOP_GATE_MAX_SKIP,
     _StoreLeaseTouch,
 )
-from tensorrt_llm.llmapi.llm_args import ContextSchedulingPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -41,6 +41,8 @@ ENV = (
     "TLLM_CTX_REQUEST_CHUNK_CAP",
     "TRTLLM_DISABLE_CTX_FILL",
     "TLLM_STORE_LEASE_TOUCH",
+    "TLLM_CTX_SRPT_MAX_WAIT_PASSES",
+    "TRTLLM_CTX_OOP_RETRY_GATE",
 )
 
 
@@ -152,6 +154,29 @@ def test_a_failed_prepare_preempts_on_the_first_attempt(monkeypatch, opted_in, c
     assert sorted(ids(out.context_requests)) == ([1, 2] if chunked and not opted_in else [])
 
 
+def test_a_failed_prepare_never_reports_a_ledger_shortfall_under_guaranteed_no_evict(monkeypatch):
+    """GUARANTEED_NO_EVICT gives nothing up, and a prepare can fail before the completion ledger
+    admitted the request, so the failure neither preempts nor reports a ledger shortfall."""
+    _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=1000,
+        enable_recompute_pause=False,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+    )
+    monkeypatch.setattr(sched, "_report_completion_shortfall", report := Mock())
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+
+    sched.schedule_request([requester, _started(1, 128, context_only=True)], set())
+
+    assert _victims(mgr) == [] and not report.called
+
+
 @pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])
 def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in, held):
     """A context-only first chunk whose prepare fails frees pages, or every slot can wait. The
@@ -205,6 +230,25 @@ def test_srpt_max_wait_seconds_come_from_the_scheduler_config(configured, expect
         srpt_max_wait_s=configured,
     )
     assert sched._ctx_srpt_max_wait_s == expected
+
+
+@pytest.mark.parametrize(
+    ("aging", "configured", "warns"),
+    [(False, 30.0, True), (True, 30.0, False), (False, None, False)],
+)
+def test_an_ignored_srpt_max_wait_is_reported(monkeypatch, aging, configured, warns):
+    warning = Mock()
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.logger.warning", warning
+    )
+    sched = make_scheduler(
+        make_kv_cache_manager(),
+        context_scheduling_policy=SRPT,
+        srpt_aging=aging,
+        srpt_max_wait_s=configured,
+    )
+    assert sched._ctx_srpt_max_wait_s == (30.0 if aging else 0.0)
+    assert any("context_srpt_max_wait_s" in c.args[0] for c in warning.call_args_list) is warns
 
 
 # ---- context fill and store-aware ranking ----

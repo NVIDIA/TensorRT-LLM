@@ -835,6 +835,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             if ctx_srpt_aging and self._ranks_schedule_independently(kv_cache_manager)
             else 0.0
         )
+        if srpt_max_wait_s is not None and self._ctx_srpt_max_wait_s <= 0:
+            logger.warning(
+                "scheduler_config.context_srpt_max_wait_s is ignored: it needs "
+                "shortest-uncached-first aging (a model opt-in or "
+                "TLLM_CTX_SRPT_MAX_WAIT_PASSES > 0) on ranks that schedule their own requests"
+            )
         self._ctx_srpt_arrival_s: dict[int, float] = {}
         self._ctx_srpt_now = 0.0
         self._ctx_srpt_hold_start_s: Optional[float] = None
@@ -3517,8 +3523,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
 
     def _prepare_failure_preempts(self, req: LlmRequest) -> bool:
-        """Whether a failed prepare_context of *req* preempts on a context worker."""
-        return self._ctx_only_preempt and getattr(req, "is_context_only_request", False) is True
+        """Whether a failed prepare_context of *req* preempts on a context worker.
+
+        Not under GUARANTEED_NO_EVICT: nothing is given up there, and a prepare can fail
+        before the completion ledger has admitted the request.
+        """
+        return (
+            self._ctx_only_preempt
+            and not self._guarantees_completion
+            and getattr(req, "is_context_only_request", False) is True
+        )
 
     def _try_schedule_context_chunked(
         self,
