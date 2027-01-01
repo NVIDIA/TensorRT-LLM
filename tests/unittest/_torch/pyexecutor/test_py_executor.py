@@ -29,7 +29,6 @@ import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
-from _torch.pyexecutor.kv_cache.test_kv_cache_v2_capacity_only import _generation_manager
 from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_kv_cache_manager,
     make_scheduler,
@@ -108,6 +107,7 @@ from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
+    ContextSchedulingPolicy,
     EncodeCudaGraphConfig,
     KvCacheConfig,
     MTPDecodingConfig,
@@ -9457,7 +9457,7 @@ def test_overlap_keeps_inflight_context_batch_when_not_eligible(
     assert observed_at_forward == [(True, False, False, 0)]
 
 
-def _make_redrain_executor(
+def _make_refetch_executor(
     *,
     world_size: int = 1,
     max_num_active_requests: int = 4,
@@ -9465,13 +9465,15 @@ def _make_redrain_executor(
     batch_wait_timeout_ms: float = 0.0,
     enable_attention_dp: bool = False,
     drafter: object | None = None,
-    ctx_decoder_batcher: object | None = None,
     gen_preemption: object | None = None,
     kv_cache_transceiver: object | None = None,
     kv_connector_manager: object | None = None,
     batch_wait_timeout_iters: int = 0,
     prepare_context_fn: Callable[..., bool] | None = None,
     try_allocate_generation_fn: Callable[[Mock], bool] | None = None,
+    enable_block_reuse: bool = False,
+    tokens_per_block: int = 64,
+    **scheduler_kwargs: object,
 ) -> PyExecutor:
     """Build a PyExecutor over real ExecutorRequestQueue and KVCacheV2Scheduler."""
     dist = types.SimpleNamespace(
@@ -9486,15 +9488,20 @@ def _make_redrain_executor(
         cp_config={},
     )
     kv_cache_manager = make_kv_cache_manager(
+        tokens_per_block=tokens_per_block,
         prepare_context_fn=prepare_context_fn,
         try_allocate_generation_fn=try_allocate_generation_fn,
+        enable_block_reuse=enable_block_reuse,
     )
+    if enable_block_reuse:
+        kv_cache_manager.can_share_inflight_prefix = True
     kv_cache_manager.num_locality_domains = 1
     kv_cache_manager.pick_locality_domain.return_value = 0
     scheduler = make_scheduler(
         kv_cache_manager,
         max_batch_size=max_num_active_requests,
         max_num_tokens=2048,
+        **scheduler_kwargs,
     )
     rank0_state = types.SimpleNamespace(
         rank=0,
@@ -9569,18 +9576,19 @@ def _make_redrain_executor(
         track_unique_tokens=False,
         _num_embeddings=128,
         _num_skipped_forward_ctx_chunks=0,
+        _num_dropped_ctx_chunks=0,
         _num_reverted_ctx_tokens=0,
         enable_batch_waiting=batch_wait_timeout_iters > 0,
         batch_wait_timeout_iters=batch_wait_timeout_iters,
         batch_wait_max_tokens_ratio=0.0,
         batch_wait_iters_count=0,
         drafter=drafter,
-        ctx_decoder_batcher=ctx_decoder_batcher,
         adp_prefill_sync=None,
         _gen_preemption=gen_preemption,
         kv_cache_transceiver=kv_cache_transceiver,
         kv_connector_manager=kv_connector_manager,
         dense_dwdp_manager=None,
+        _control_handlers={},
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
         adp_router=adp_router,
@@ -9627,16 +9635,20 @@ def _make_redrain_executor(
     return ex
 
 
-def _enqueue_normal_request(ex: PyExecutor) -> int:
+def _enqueue_normal_request(ex: PyExecutor, input_token_ids: list[int] | None = None) -> int:
     return ex.executor_request_queue.enqueue_request(
-        Request(input_token_ids=[1, 2, 3], max_tokens=4, sampling_config=SamplingConfig())
+        Request(
+            input_token_ids=input_token_ids if input_token_ids is not None else [1, 2, 3],
+            max_tokens=4,
+            sampling_config=SamplingConfig(),
+        )
     )
 
 
-def test_prepare_and_schedule_batch_redrains_idle_burst_before_schedule() -> None:
+def test_prepare_and_schedule_batch_refetches_idle_burst_before_schedule() -> None:
     """Siblings already queued when an idle blocking get returns join the first context batch."""
     prepared: list[int] = []
-    ex = _make_redrain_executor(
+    ex = _make_refetch_executor(
         max_num_active_requests=4,
         enable_iter_perf_stats=True,
         prepare_context_fn=lambda req, reuse_limit=None: (
@@ -9647,7 +9659,7 @@ def test_prepare_and_schedule_batch_redrains_idle_burst_before_schedule() -> Non
     orig_get = q.get
     injected: list[int] = []
 
-    def burst_on_idle_wait(block=True, timeout=None):
+    def burst_on_idle_wait(block: bool = True, timeout: float | None = None) -> object:
         if block and not injected:
             injected.append(_enqueue_normal_request(ex))
             injected.append(_enqueue_normal_request(ex))
@@ -9666,10 +9678,10 @@ def test_prepare_and_schedule_batch_redrains_idle_burst_before_schedule() -> Non
     assert iter_stats.num_new_active_requests == 2
 
 
-def test_prepare_and_schedule_batch_redrain_skips_extra_batch_wait(
+def test_prepare_and_schedule_batch_refetch_skips_extra_batch_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pre- and post-schedule re-drains skip extra waits, rollback KV, and refresh stats."""
+    """Pre- and post-schedule refetches skip extra waits, rollback KV in place, and refresh stats."""
     now = [100.0]
     wall = [1000.0]
 
@@ -9696,30 +9708,35 @@ def test_prepare_and_schedule_batch_redrain_skips_extra_batch_wait(
     req3_id: int | None = None
     initial_latency: float | None = None
 
-    def prepare_context(req, reuse_limit=None) -> bool:
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
         nonlocal req3_id, initial_latency
         prepared.append(req.py_request_id)
+        entry = ex.kv_cache_manager.kv_cache_map[req.py_request_id]
+        entry.capacity = req.prompt_len
         if req3_id is None and req.py_request_id == req2_id:
             initial_latency = ex.new_active_requests_queue_latency_ms
             req3_id = _enqueue_normal_request(ex)
         return True
 
-    ex = _make_redrain_executor(
+    ex = _make_refetch_executor(
         max_num_active_requests=4,
         enable_iter_perf_stats=True,
         batch_wait_timeout_ms=50.0,
         prepare_context_fn=prepare_context,
     )
-    ex.kv_cache_manager.revert_unexecuted_context_chunk.side_effect = lambda req: (
-        reverted.append(req.py_request_id),
-        ex.kv_cache_manager.kv_cache_map.pop(req.py_request_id, None),
-    )
+
+    def revert_in_place(req: LlmRequest) -> None:
+        reverted.append(req.py_request_id)
+        # Real KVCacheManagerV2 shrinks capacity in place while retaining the entry.
+        ex.kv_cache_manager.kv_cache_map[req.py_request_id].capacity = 0
+
+    ex.kv_cache_manager.revert_unexecuted_context_chunk.side_effect = revert_in_place
     req1_id = _enqueue_normal_request(ex)
 
     orig_get = ex.executor_request_queue.request_queue.get
     wait_timeouts: list[float] = []
 
-    def spy_get(block=True, timeout=None):
+    def spy_get(block: bool = True, timeout: float | None = None) -> object:
         if timeout is not None:
             wait_timeouts.append(timeout)
             now[0] += timeout
@@ -9729,7 +9746,7 @@ def test_prepare_and_schedule_batch_redrain_skips_extra_batch_wait(
 
     orig_validate = ex._respond_if_invalid
 
-    def enqueue_before_schedule(req, failed_children):
+    def enqueue_before_schedule(req: LlmRequest, failed_children: set[int]) -> bool:
         nonlocal req2_id
         if req2_id is None:
             req2_id = _enqueue_normal_request(ex)
@@ -9745,6 +9762,8 @@ def test_prepare_and_schedule_batch_redrain_skips_extra_batch_wait(
     assert wait_timeouts == pytest.approx([0.05])
     assert reverted == [req1_id, req2_id]
     assert prepared == [req1_id, req2_id, req1_id, req2_id, req3_id]
+    assert req1_id in ex.kv_cache_manager.kv_cache_map
+    assert req2_id in ex.kv_cache_manager.kv_cache_map
     assert iter_stats is not None
     assert iter_stats.num_active_requests == 3
     assert iter_stats.num_new_active_requests == 3
@@ -9756,88 +9775,244 @@ def test_prepare_and_schedule_batch_redrain_skips_extra_batch_wait(
     assert ex.num_scheduled_requests == 3
     assert ex.num_unscheduled_requests == 0
     assert ex._num_skipped_forward_ctx_chunks == 0
+    assert ex._num_dropped_ctx_chunks == 0
     assert ex._num_reverted_ctx_tokens == 0
 
 
-def test_prepare_and_schedule_batch_redrain_rolls_back_mixed_gen_batch() -> None:
-    """Post-schedule re-drain rolls back and retains an active generation request's KV."""
-    committed_kv = 10
-    gen_manager, gen_cache = _generation_manager(draft_len=0, capacity=committed_kv)
-    gen_cache.history_length = committed_kv
-
-    def resize_with_history(new_capacity, history_length=None):
-        if new_capacity is not None:
-            gen_cache.capacity = new_capacity
-        if history_length is not None:
-            gen_cache.history_length = history_length
-        return True
-
-    gen_cache.resize.side_effect = resize_with_history
+@pytest.mark.parametrize("active_kind", ["generation", "chunked_prefill"])
+def test_prepare_and_schedule_batch_skips_post_schedule_refetch_when_not_idle(
+    active_kind: str,
+) -> None:
+    """Busy steps (active generation or continuing chunked prefill) keep their first schedule."""
     req2_id: int | None = None
 
-    def prepare_context(req, reuse_limit=None) -> bool:
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
         nonlocal req2_id
         if req2_id is None:
             req2_id = _enqueue_normal_request(ex)
         return True
 
-    ex = _make_redrain_executor(
+    ex = _make_refetch_executor(
         max_num_active_requests=4,
         enable_iter_perf_stats=True,
         prepare_context_fn=prepare_context,
-        try_allocate_generation_fn=gen_manager.try_allocate_generation,
     )
-    ex.kv_cache_manager.revert_allocate_generation.side_effect = (
-        gen_manager.revert_allocate_generation
-    )
-    ex.kv_cache_manager.revert_unexecuted_context_chunk.side_effect = (
-        lambda req: ex.kv_cache_manager.kv_cache_map.pop(req.py_request_id, None)
-    )
-    gen_req = _make_logits_request(1, max_new_tokens=4, streaming=True)
-    gen_req.move_to_next_context_chunk()
-    gen_req.state = LlmRequestState.GENERATION_IN_PROGRESS
-    gen_manager.kv_cache_map[gen_req.py_request_id] = gen_cache
-    ex.active_requests = [gen_req]
+    existing = _make_logits_request(1, max_new_tokens=4, streaming=True)
+    if active_kind == "generation":
+        existing.move_to_next_context_chunk()
+        existing.state = LlmRequestState.GENERATION_IN_PROGRESS
+    else:
+        existing.context_chunk_size = 2
+        existing.move_to_next_context_chunk()
+    ex.active_requests = [existing]
     req1_id = _enqueue_normal_request(ex)
 
     batch, iter_stats = ex._prepare_and_schedule_batch()
     ex._take_pending_new_active_requests(iter_stats)
 
     assert batch is not None
+    assert req2_id is not None
+    ex.kv_cache_manager.revert_allocate_generation.assert_not_called()
+    ex.kv_cache_manager.revert_unexecuted_context_chunk.assert_not_called()
+    if active_kind == "generation":
+        assert [r.py_request_id for r in batch.context_requests] == [req1_id]
+        assert [r.py_request_id for r in batch.generation_requests] == [1]
+    else:
+        assert [r.py_request_id for r in batch.context_requests] == [1, req1_id]
+    assert ex.executor_request_queue.get_request_queue_size() == 1
+
+
+def test_prepare_and_schedule_batch_refetch_keeps_first_batch_when_nothing_activated() -> None:
+    """An arrival that fails activation must not revert KV growth or reschedule."""
+    invalid_id: int | None = None
+    rejected: list[int] = []
+
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
+        nonlocal invalid_id
+        if invalid_id is None:
+            invalid_id = _enqueue_normal_request(ex)
+        return True
+
+    ex = _make_refetch_executor(max_num_active_requests=4, prepare_context_fn=prepare_context)
+    req1_id = _enqueue_normal_request(ex)
+
+    def reject_invalid(req: LlmRequest, failed_children: set[int]) -> bool:
+        if req.py_request_id == invalid_id:
+            rejected.append(req.py_request_id)
+            return True
+        return False
+
+    ex._respond_if_invalid = reject_invalid
+
+    batch, _ = ex._prepare_and_schedule_batch()
+
+    assert batch is not None
+    assert invalid_id is not None
+    assert rejected == [invalid_id]
+    assert ex.executor_request_queue.get_request_queue_size() == 0
+    assert [r.py_request_id for r in batch.context_requests] == [req1_id]
+    ex.kv_cache_manager.revert_unexecuted_context_chunk.assert_not_called()
+
+
+def test_prepare_and_schedule_batch_refetch_defers_control_behind_arrival() -> None:
+    """A drain=False control queued behind a normal arrival stays deferred until the next step."""
+    req2_id: int | None = None
+    handler_calls: list[str | None] = []
+
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
+        nonlocal req2_id
+        if req2_id is None:
+            req2_id = _enqueue_normal_request(ex)
+            ex.executor_request_queue.enqueue_control_request(
+                drain=False,
+                control_id="ctrl-behind",
+                handler="test_ctrl",
+            )
+        return True
+
+    ex = _make_refetch_executor(max_num_active_requests=4, prepare_context_fn=prepare_context)
+    ex._control_handlers["test_ctrl"] = handler_calls.append
+    req1_id = _enqueue_normal_request(ex)
+
+    batch, _ = ex._prepare_and_schedule_batch()
+
+    assert batch is not None
+    assert req2_id is not None
     assert [r.py_request_id for r in batch.context_requests] == [req1_id, req2_id]
-    assert [r.py_request_id for r in batch.generation_requests] == [1]
-    ex.kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_req)
-    assert gen_cache.history_length == committed_kv
-    assert gen_cache.capacity == committed_kv + 1
-    assert gen_manager._inflight_draft_lens == {1: [0]}
-    assert iter_stats is not None
-    assert iter_stats.num_active_requests == 3
-    assert iter_stats.num_new_active_requests == 2
+    assert len(ex.control_requests) == 1
+    assert ex.control_requests[0].control_id == "ctrl-behind"
+    assert handler_calls == []
+
+
+def test_prepare_and_schedule_batch_refetch_restores_drop_counters_and_pass_clocks() -> None:
+    """Discarding the first pass must not double-count dropped chunks or advance V2 pass clocks."""
+    req3_id: int | None = None
+    prepare_calls = 0
+
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
+        nonlocal req3_id, prepare_calls
+        prepare_calls += 1
+        if req3_id is None and prepare_calls == 2:
+            req3_id = _enqueue_normal_request(ex)
+        return True
+
+    ex = _make_refetch_executor(
+        max_num_active_requests=4,
+        prepare_context_fn=prepare_context,
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        srpt_aging=True,
+    )
+    ex._cap_context_by_total_kv_len = lambda reqs: reqs[:1]
+    v2_sched = ex._find_kv_cache_v2_scheduler()
+    assert v2_sched is not None
+    assert v2_sched._ctx_srpt_max_wait_passes > 0
+    req1_id = _enqueue_normal_request(ex)
+    req2_id = _enqueue_normal_request(ex)
+
+    batch, _ = ex._prepare_and_schedule_batch()
+
+    assert batch is not None
+    assert req3_id is not None
+    assert [r.py_request_id for r in batch.context_requests] == [req1_id]
+    assert sorted(r.py_request_id for r in ex.active_requests) == [req1_id, req2_id, req3_id]
+    # Only the kept second pass's 2 dropped chunks (req2 and req3, 3 tokens each) are counted.
+    assert ex._num_dropped_ctx_chunks == 2
+    assert ex._num_reverted_ctx_tokens == 6
+    assert ex._num_skipped_forward_ctx_chunks == 0
+    # Pass and SRPT aging clocks advance once for the kept schedule, not twice.
+    assert v2_sched._sched_iter == 1
+    assert v2_sched._oop_gate_iter == 1
+    assert v2_sched._ctx_srpt_pass == 1
+    assert v2_sched._ctx_srpt_waiting_since == {req1_id: 1, req2_id: 1, req3_id: 1}
+    assert set(v2_sched._ctx_srpt_arrival_s) == {req1_id, req2_id, req3_id}
+
+
+def test_prepare_and_schedule_batch_refetch_restores_prefix_wait_passes() -> None:
+    """Prefix-wait budgets advance once per kept forward when an idle-wake pass is rescheduled."""
+    shared_prompt = [7] * 513
+    req3_id: int | None = None
+
+    def prepare_context(req: LlmRequest, reuse_limit: int | None = None) -> bool:
+        nonlocal req3_id
+        # Populate kv_cache_map just like real KVCacheManagerV2.prepare_context.
+        ex.kv_cache_manager.kv_cache_map[req.py_request_id].capacity = req.prompt_len
+        if req3_id is None:
+            req3_id = _enqueue_normal_request(ex, input_token_ids=shared_prompt)
+        return True
+
+    ex = _make_refetch_executor(
+        max_num_active_requests=4,
+        prepare_context_fn=prepare_context,
+        enable_block_reuse=True,
+        tokens_per_block=1,
+    )
+    v2_sched = ex._find_kv_cache_v2_scheduler()
+    assert v2_sched is not None
+    assert v2_sched._prefix_wait_planner is not None
+    req1_id = _enqueue_normal_request(ex, input_token_ids=shared_prompt)
+    req2_id = _enqueue_normal_request(ex, input_token_ids=shared_prompt)
+
+    batch, _ = ex._prepare_and_schedule_batch()
+
+    assert batch is not None
+    assert req3_id is not None
+    assert [r.py_request_id for r in batch.context_requests] == [req1_id]
+    assert v2_sched._sched_iter == 1
+    assert v2_sched._oop_gate_iter == 1
+    assert v2_sched._prefix_wait_planner.snapshot_wait_passes() == {req2_id: 1, req3_id: 1}
 
 
 @pytest.mark.parametrize(
-    "case",
+    "special_field", ["paused_requests", "recompute_paused_requests", "encoder_requests"]
+)
+def test_prepare_and_schedule_batch_skips_post_schedule_refetch_for_special_batches(
+    special_field: str,
+) -> None:
+    """Post-schedule refetch is skipped when the first schedule contains paused or encoder rows."""
+    ex = _make_refetch_executor(max_num_active_requests=4)
+    req1_id = _enqueue_normal_request(ex)
+    orig_schedule = ex._schedule
+    injected_id: int | None = None
+
+    def schedule_with_special() -> tuple[ScheduledRequests, list[LlmRequest], int]:
+        nonlocal injected_id
+        batch, disagg_init, num_fitting = orig_schedule()
+        if injected_id is None:
+            injected_id = _enqueue_normal_request(ex)
+            getattr(batch, special_field).append(Mock())
+        return batch, disagg_init, num_fitting
+
+    ex._schedule = schedule_with_special
+
+    batch, _ = ex._prepare_and_schedule_batch()
+
+    assert batch is not None
+    assert injected_id is not None
+    assert [r.py_request_id for r in batch.context_requests] == [req1_id]
+    ex.kv_cache_manager.revert_unexecuted_context_chunk.assert_not_called()
+    assert ex.executor_request_queue.get_request_queue_size() == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_queue_size"),
     [
-        "multi_rank",
-        "attention_dp",
-        "transceiver",
-        "kv_connector",
-        "gen_preemption",
-        "drafter",
-        "ctx_decoder_batcher",
-        "batch_wait_timeout_iters",
-        "capacity_full",
-        "generation_only",
-        "control_ahead",
+        ("multi_rank", 1),
+        ("attention_dp", 1),
+        ("transceiver", 1),
+        ("kv_connector", 1),
+        ("gen_preemption", 1),
+        ("drafter", 1),
+        ("batch_wait_timeout_iters", 1),
+        ("capacity_full", 1),
+        ("generation_only", 1),
+        ("control_ahead", 2),
     ],
 )
-def test_prepare_and_schedule_batch_skips_redrain_when_ineligible(case: str) -> None:
+def test_prepare_and_schedule_batch_skips_refetch_when_ineligible(
+    case: str,
+    expected_queue_size: int,
+) -> None:
     """Ineligible paths leave arrivals queued across both pre- and post-schedule boundaries."""
-    batcher = (
-        types.SimpleNamespace(before_schedule=lambda *a: None, after_schedule=lambda: None)
-        if case == "ctx_decoder_batcher"
-        else None
-    )
     drafter = (
         types.SimpleNamespace(draft_len_schedule=None, should_use_spec_decode=lambda *a, **k: False)
         if case == "drafter"
@@ -9874,7 +10049,7 @@ def test_prepare_and_schedule_batch_skips_redrain_when_ineligible(case: str) -> 
             ex.executor_request_queue.enqueue_control_request(drain=False, control_id="ctrl-1")
         _enqueue_normal_request(ex)
 
-    ex = _make_redrain_executor(
+    ex = _make_refetch_executor(
         world_size=2 if case == "multi_rank" else 1,
         max_num_active_requests=1 if case == "capacity_full" else 4,
         enable_attention_dp=(case == "attention_dp"),
@@ -9882,7 +10057,6 @@ def test_prepare_and_schedule_batch_skips_redrain_when_ineligible(case: str) -> 
         kv_connector_manager=kv_connector,
         gen_preemption=gen_preemption,
         drafter=drafter,
-        ctx_decoder_batcher=batcher,
         batch_wait_timeout_iters=2 if case == "batch_wait_timeout_iters" else 0,
         try_allocate_generation_fn=(
             (lambda req: (inject_sibling(), True)[1]) if case == "generation_only" else None
@@ -9913,4 +10087,4 @@ def test_prepare_and_schedule_batch_skips_redrain_when_ineligible(case: str) -> 
         assert [r.py_request_id for r in batch.generation_requests] == [req1_id]
     else:
         assert [r.py_request_id for r in batch.context_requests] == [req1_id]
-    assert ex.executor_request_queue.get_request_queue_size() >= 1
+    assert ex.executor_request_queue.get_request_queue_size() == expected_queue_size

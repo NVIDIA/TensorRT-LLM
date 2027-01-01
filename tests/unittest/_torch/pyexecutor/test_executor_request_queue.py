@@ -654,12 +654,13 @@ def test_idle_wait_preserves_batch_fill_after_late_arrival(
     ] == pytest.approx([1.0, 0.005])
 
 
-def test_has_pending_normal_requests(executor_queue):
+def test_has_normal_request_before_control(
+        executor_queue: ExecutorRequestQueue) -> None:
     """Normal requests count only when no control or shutdown item sits ahead."""
 
     def check(expected: bool) -> None:
         before = list(executor_queue.request_queue.queue)
-        assert executor_queue.has_pending_normal_requests() is expected
+        assert executor_queue.has_normal_request_before_control() is expected
         assert list(executor_queue.request_queue.queue) == before
 
     check(False)

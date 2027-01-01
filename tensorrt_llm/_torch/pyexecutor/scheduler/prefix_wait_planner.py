@@ -111,6 +111,14 @@ class PrefixWaitPlanner:
             del self._fingerprints[request_id]
         return waiting
 
+    def snapshot_wait_passes(self) -> dict[int, int]:
+        """Capture per-request wait pass counts before a retryable scheduling pass."""
+        return dict(self._wait_passes)
+
+    def restore_wait_passes(self, wait_passes: dict[int, int]) -> None:
+        """Restore per-request wait pass counts after a discarded scheduling pass."""
+        self._wait_passes = dict(wait_passes)
+
     def add_owner(self, req: LlmRequest) -> None:
         """Let later requests wait for the prefix of ``req``, admitted with a fresh claim."""
         request_id = req.py_request_id
