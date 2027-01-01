@@ -46,6 +46,8 @@ from cutlass.cutlass_dsl import T
 from cutlass.experimental import cuda as cuda_tma
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.cute_dsl_barrier import cluster_pipeline
+
 from ...ops.attention._k3_fp4_mla_cute_dsl_utils import _compile_cutedsl, _current_cu_stream
 
 nvvm_add_packed_f32x2 = partial(prims.add_packed_f32x2, rnd=prims.FPRoundingMode.RN)
@@ -99,13 +101,24 @@ def _mapa_shared_cluster(address, rank, *, loc=None, ip=None):
 
 
 @ctm.dsl_user_op
-def _mbarrier_arrive_release_cta_shared_cluster(mbar, count=1, *, loc=None, ip=None) -> None:
-    prims.mbarrier_arrive(
-        mbar,
-        count=count,
-        scope=prims.MemScope.CTA,
+def _try_wait_cluster(barrier, phase, *, loc=None, ip=None):
+    return prims.mbarrier_try_wait_parity(
+        barrier,
+        phase,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.ACQUIRE,
         loc=loc,
         ip=ip,
+    )
+
+
+@ctm.dsl_user_op
+def _publish_mla_tile(barrier, *, loc=None, ip=None) -> None:
+    """Order tensor memory operations and local shared stores before signaling the peer."""
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC, loc=loc, ip=ip)
+    prims.fence_sync_restrict(prims.MemOrder.RELEASE, loc=loc, ip=ip)
+    prims.mbarrier_arrive(
+        barrier, count=1, scope=prims.MemScope.CLUSTER, relaxed=True, loc=loc, ip=ip
     )
 
 
@@ -1553,7 +1566,7 @@ def _load_qk_qonly_kblock_stage(
         )
     if cutlass.const_expr(manage_mbarrier):
         if cta_rank == ctm.Int32(0):
-            while not prims.mbarrier_try_wait_parity(q_tma_mbar, q_tma_phase, time_limit=10000000):
+            while not _try_wait_cluster(q_tma_mbar, q_tma_phase):
                 pass
         prims.fence_proxy(kind=prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
 
@@ -1958,9 +1971,8 @@ def _load_runtime_t336_qk_tile(
                 * CLUSTER_SHAPE_MNK[0],
             )
         if cutlass.const_expr(split_prefix_owner):
-            prims.barrier(
-                barrier_id=SMEM_P4_QK1_SPLIT_ARM_BAR_ID,
-                number_of_threads=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QK1_SPLIT_ARM_BAR_ID, thread_count=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS
             )
     if prims.elect_sync():
         sB_slot = sB.subview(qk_slot_idx * ctm.Int32(SMEM_P4_K_COMPACT_SLOT_BYTES // 4))
@@ -2155,9 +2167,8 @@ def _issue_runtime_t336_qk_prefix_rank1(
     qk_slot_idx: ctm.Int32,
     page_size: ctm.Constexpr,
 ) -> None:
-    prims.barrier(
-        barrier_id=SMEM_P4_QK1_SPLIT_ARM_BAR_ID,
-        number_of_threads=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS,
+    prims.barrier_cta_sync(
+        SMEM_P4_QK1_SPLIT_ARM_BAR_ID, thread_count=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS
     )
     qk_bulk_tma_mbar = ctm.Array(qk_bulk_ready_mbar_ptr + qk_slot_idx, shape=1)
     if prims.elect_sync():
@@ -2322,7 +2333,7 @@ def _load_v_tile_stage(
     if cutlass.const_expr(manage_mbarrier):
         should_wait_v_tma = cta_rank == ctm.Int32(0)
         if should_wait_v_tma:
-            while not prims.mbarrier_try_wait_parity(v_tma_mbar, v_tma_phase, time_limit=10000000):
+            while not _try_wait_cluster(v_tma_mbar, v_tma_phase):
                 pass
         prims.fence_proxy(kind=prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
 
@@ -3280,7 +3291,6 @@ def _store_raw_trtllm_qsf_128dp_unique_owner_to_tmem_from_smem(
 ) -> None:
     qsf_col_id = base_col_id + ctm.Int32(SMEM_P4_RESIDENT_Q_SF_COL_OFFSET)
     qsf_subp = cta_rank * ctm.Int32(SMEM_P4_BMM1_M // 32) + (local_warp_idx & ctm.Int32(1))
-    qsf_row_subp = qsf_subp
     if cutlass.const_expr(qk_kblocks != QK_MMA_KBLOCKS):
         raise ValueError("raw TRT QSF publication requires the complete resident QK tile")
     for qk_kblock_idx in ctm.range_constexpr(QK_MMA_KBLOCKS):
@@ -3296,7 +3306,7 @@ def _store_raw_trtllm_qsf_128dp_unique_owner_to_tmem_from_smem(
             )
             qsf_word_ptr = ctm.inttoptr(qsf_stage_ptr + ctm.Int64(qsf_word_offset), 3, ctm.Int32)
             qsf_word = qsf_word_ptr.load()
-            qsf_row_id = base_row_id + qsf_row_subp * ctm.Int32(32)
+            qsf_row_id = base_row_id + local_warp_idx * ctm.Int32(32)
             qsf_tmem_addr = qsf_row_id << ctm.Int32(16) | qsf_col_id + ctm.Int32(qk_kblock_idx)
             qsf_tmem = ctm.inttoptr(qsf_tmem_addr, 6, ctm.Int32)
             prims.tcgen05_st(prims.Tcgen05LdStShape.SHAPE_32X32B, qsf_tmem, qsf_word)
@@ -3322,7 +3332,7 @@ def _store_raw_trtllm_qsf_128dp_unique_owner_to_tmem_from_smem(
         prims.PermuteMode.DEFAULT,
         hi=raw_odd_word,
     )
-    qsf_row_id = base_row_id + qsf_row_subp * ctm.Int32(32)
+    qsf_row_id = base_row_id + local_warp_idx * ctm.Int32(32)
     for tail_kblock_idx in ctm.range_constexpr(2):
         logical_word = logical_even_word
         if cutlass.const_expr(tail_kblock_idx == 1):
@@ -3630,12 +3640,12 @@ def _smem_p4_n256_psf_source_word_offset(
 def _cross_arrive_smem_p4_cta2_mbar(mbar) -> None:
     for peer_cta_rank in ctm.range_constexpr(CLUSTER_SHAPE_MNK[0]):
         peer_mbar = _mapa_shared_cluster(mbar, peer_cta_rank)
-        _mbarrier_arrive_release_cta_shared_cluster(peer_mbar)
+        _publish_mla_tile(peer_mbar)
 
 
 @cute.jit
 def _arrive_smem_p4_mapped_leader_mbar(leader_mbar) -> None:
-    _mbarrier_arrive_release_cta_shared_cluster(leader_mbar)
+    _publish_mla_tile(leader_mbar)
 
 
 @cute.jit
@@ -3782,7 +3792,7 @@ def _load_p4_n256_score_half_from_tmem(
 ) -> tuple:
     col_band = producer_col_band
     if cutlass.const_expr(wait_for_qk_full):
-        while not prims.mbarrier_try_wait_parity(qk_full_mbar, qk_phase, time_limit=10000000):
+        while not _try_wait_cluster(qk_full_mbar, qk_phase):
             pass
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
     score_half_n: ctm.Constexpr = SMEM_P4_BMM1_N // SMEM_P4_N256_SCORE_HALVES
@@ -4656,7 +4666,7 @@ def _store_final_o_from_tmem(
     row_band = local_warp_idx & ctm.Int32(1)
     col_band = local_warp_idx >> ctm.Int32(1)
     local_row = row_band * ctm.Int32(32) + (tidx & ctm.Int32(31))
-    row_id_with_warp_offset = base_row_id + row_band * ctm.Int32(64) + col_band * ctm.Int32(32)
+    row_id_with_warp_offset = base_row_id + local_warp_idx * ctm.Int32(32)
     m_tile_idx = bidx // ctm.Int32(CLUSTER_SHAPE_MNK[0])
     row = (
         m_tile_idx * ctm.Int32(SMEM_P4_CTA_GROUP_M)
@@ -4745,8 +4755,8 @@ def _dealloc_tmem_cluster(
         prims.tcgen05_relinquish_alloc_permit(group=prims.CTAGroup.CTA_2)
         peer_cta_rank = cta_rank ^ 1
         peer_mbar = _mapa_shared_cluster(tmem_dealloc_mbar, peer_cta_rank)
-        _mbarrier_arrive_release_cta_shared_cluster(peer_mbar)
-        while not prims.mbarrier_try_wait_parity(tmem_dealloc_mbar, 0, time_limit=10000000):
+        _publish_mla_tile(peer_mbar)
+        while not _try_wait_cluster(tmem_dealloc_mbar, 0):
             pass
         prims.tcgen05_dealloc(
             acc_tmem_ptr,
@@ -4790,8 +4800,9 @@ def _runtime_issue_pv_tile_slot(
     p_source_ready_mbar = pair_overlap_sync_mbars.subview(
         SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
     )
-    while not prims.mbarrier_try_wait_parity(p_source_ready_mbar, pair_phase, time_limit=10000000):
+    while not _try_wait_cluster(p_source_ready_mbar, pair_phase):
         pass
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
     _issue_p4_n256_psf_bank_to_tmem_from_desc(prefetched_psf_desc, prefetched_psf_tmem)
     prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
     p_archive_col_offset = ctm.Int32(SMEM_P4_P_ARCHIVE_TMEM_COLS[0]) + bank_idx * ctm.Int32(
@@ -4912,9 +4923,7 @@ def _runtime_refill_qk_tile_state(
     # The score bank's previous tile was read before its scores were consumed,
     # which this warp waited on before issuing this QK.
     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-    while not prims.mbarrier_try_wait_parity(
-        qk_bulk_ready_mbars.subview(qk_bulk_slot_idx), qk_bulk_phase, time_limit=10000000
-    ):
+    while not _try_wait_cluster(qk_bulk_ready_mbars.subview(qk_bulk_slot_idx), qk_bulk_phase):
         pass
     sK_slot = sB.subview(qk_bulk_slot_idx * ctm.Int32(SMEM_P4_K_COMPACT_SLOT_BYTES // 4))
     sKSF_slot = sSFB.subview(qk_bulk_slot_idx * ctm.Int32(SMEM_P4_KSF_COMPACT_SLOT_BYTES))
@@ -4951,7 +4960,7 @@ def _runtime_refill_qk_tile_state(
     )
     if split_qk15_stage1:
         qk15_stage1_ready_mbar = pair_overlap_sync_mbars.subview(SMEM_P4_QK15_STAGE1_MBAR_OFFSET)
-        while not prims.mbarrier_try_wait_parity(qk15_stage1_ready_mbar, 0, time_limit=10000000):
+        while not _try_wait_cluster(qk15_stage1_ready_mbar, 0):
             pass
     _issue_smem_p4_qk_ksf_stage_from_desc(
         desc_ksf_s2t_root.advance_start_address(QK_SFB_STAGE_BYTES),
@@ -5190,10 +5199,7 @@ def _runtime_t336_prepare_p_source(
     )
     if is_compute_warp:
         p4_smem_slot0_producer.acquire()
-    prims.barrier(
-        barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-        number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-    )
+    prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
     if cutlass.const_expr(mask_valid_k):
         new_row_max, new_row_valid = _load_p4_n256_atomic_running_rowmax_with_validity(
             sAtomicRunningRowMax,
@@ -5273,7 +5279,6 @@ def _runtime_t336_producer_tile(
     qk_full_mbar,
     pair_overlap_sync_mbars,
     leader_pair_overlap_sync_mbars,
-    leader_pair_overlap_sync_mbars_dsmem,
     p4_smem_slot0_producer,
     p4_smem_slot0_mbar_ptr,
     tmem_score_slot0_consumer,
@@ -5311,9 +5316,6 @@ def _runtime_t336_producer_tile(
         SMEM_P4_PAIR_DIRECT_P_READY_MBAR_OFFSET + bank_idx
     )
     leader_pair_p_source_ready_mbar = leader_pair_overlap_sync_mbars.subview(
-        SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
-    )
-    leader_pair_p_source_ready_dsmem_mbar = leader_pair_overlap_sync_mbars_dsmem.subview(
         SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
     )
     qk_score_chunk_col_offset = ctm.Int32(SMEM_P4_QK_ACC_COL_OFFSET) + bank_idx * ctm.Int32(
@@ -5423,10 +5425,7 @@ def _runtime_t336_producer_tile(
         )
     if is_compute_warp:
         p4_smem_slot0_producer.acquire()
-    prims.barrier(
-        barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-        number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-    )
+    prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
     new_row_max = running_row_max
     new_row_valid = ctm.Boolean(True)
     if cutlass.const_expr(is_final_tile):
@@ -5528,15 +5527,8 @@ def _runtime_t336_producer_tile(
             use_mixed_imlp=use_mixed_imlp,
         )
     if has_previous_tile:
-        common_source_ready_pred = prims.elect_sync() & ~warp_rebase
-        if common_source_ready_pred:
-            prims.mbarrier_arrive(
-                leader_pair_p_source_ready_dsmem_mbar,
-                count=1,
-                scope=prims.MemScope.CLUSTER,
-                relaxed=True,
-            )
-        if warp_rebase:
+        # Warp 0 observes each completed PV phase even when no row needs rescaling.
+        if warp_rebase | (warp_idx == ctm.Int32(0)):
             pv_done_li_idx = stream_li_idx - ctm.Int32(1)
             pv_done_slot = pv_done_li_idx % ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
             pv_done_phase = (
@@ -5544,16 +5536,13 @@ def _runtime_t336_producer_tile(
                 // ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
                 % ctm.Int32(SMEM_P4_MBAR_PARITY_PHASES)
             )
-            while not prims.mbarrier_try_wait_parity(
-                pv_full_mbar.subview(pv_done_slot), pv_done_phase, time_limit=10000000
-            ):
+            while not _try_wait_cluster(pv_full_mbar.subview(pv_done_slot), pv_done_phase):
                 pass
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        if warp_rebase:
             current_old_scale = _compute_smem_p4_lazy_rebase_scale(lane_rebase, anchor_delta_log2)
             _rescale_smem_p4_resident_o_in_tmem(corr_o_acc_tmem, current_old_scale)
-            if prims.elect_sync():
-                _arrive_smem_p4_mapped_leader_mbar(leader_pair_p_source_ready_mbar)
-    elif prims.elect_sync():
+    if prims.elect_sync():
         _arrive_smem_p4_mapped_leader_mbar(leader_pair_p_source_ready_mbar)
     if is_compute_warp:
         if cutlass.const_expr(not is_final_tile):
@@ -5574,15 +5563,11 @@ def _runtime_t336_producer_tile(
             )
             tmem_score_slot0_consumer.advance()
     if is_compute_warp:
-        prims.barrier(
-            barrier_id=SMEM_P4_P4_SLOT0_BAR_ID,
-            number_of_threads=SMEM_P4_SCORE_SLOT_PRODUCER_THREADS,
+        prims.barrier_cta_sync(
+            SMEM_P4_P4_SLOT0_BAR_ID, thread_count=SMEM_P4_SCORE_SLOT_PRODUCER_THREADS
         )
     else:
-        prims.barrier(
-            barrier_id=SMEM_P4_P4_SLOT1_BAR_ID,
-            number_of_threads=SMEM_P4_CORRECTION_THREADS,
-        )
+        prims.barrier_cta_sync(SMEM_P4_P4_SLOT1_BAR_ID, thread_count=SMEM_P4_CORRECTION_THREADS)
     row_sum = prequant_row_sum
     rowsum_empty_mbar = pair_overlap_sync_mbars.subview(
         SMEM_P4_PAIR_HALF1_ROWSUM_READY_MBAR_OFFSET + bank_idx
@@ -5644,9 +5629,7 @@ def _issue_pipelined_score_loads(
         ctm.Int32(SMEM_P4_QK_ACC_COL_OFFSET)
         + bank_idx * ctm.Int32(SMEM_P4_QK_PIPELINE_SLOT_STRIDE),
     )
-    while not prims.mbarrier_try_wait_parity(
-        qk_full_mbar.subview(bank_idx), qk_phase, time_limit=10000000
-    ):
+    while not _try_wait_cluster(qk_full_mbar.subview(bank_idx), qk_phase):
         pass
     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
     pending = []
@@ -5761,7 +5744,6 @@ def _finalize_pipelined_tile(
     sPSF,
     pair_overlap_sync_mbars,
     leader_pair_overlap_sync_mbars,
-    leader_pair_overlap_sync_mbars_dsmem,
     p4_smem_slot0_producer,
     pv_full_mbar,
     corr_o_acc_tmem,
@@ -5798,15 +5780,9 @@ def _finalize_pipelined_tile(
     leader_pair_p_source_ready_mbar = leader_pair_overlap_sync_mbars.subview(
         SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
     )
-    leader_pair_p_source_ready_dsmem_mbar = leader_pair_overlap_sync_mbars_dsmem.subview(
-        SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
-    )
     if is_compute_warp:
         p4_smem_slot0_producer.acquire()
-    prims.barrier(
-        barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-        number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-    )
+    prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
     parity = stream_li_idx & ctm.Int32(1)
     new_row_max = cute.arch.fmax(
         running_row_max,
@@ -5826,6 +5802,11 @@ def _finalize_pipelined_tile(
     if is_compute_warp:
         if prims.elect_sync():
             prims.mbarrier_arrive(pair_rowmax_read_done_mbar)
+        # The pipelined path must observe this phase before the next arrival on this bank.
+        if warp_idx == ctm.Int32(0):
+            rowmax_phase = (stream_li_idx // ctm.Int32(SMEM_P4_TMEM_BANKS)) & ctm.Int32(1)
+            while not prims.mbarrier_try_wait_parity(pair_rowmax_read_done_mbar, rowmax_phase):
+                pass
     _store_prepacked_p4_n256_score_half_to_direct_a(
         sP,
         packed_p4_words,
@@ -5855,15 +5836,8 @@ def _finalize_pipelined_tile(
     current_old_scale = ctm.Float32(1.0)
     warp_rebase = cute.arch.vote_any_sync(lane_rebase)
     if has_previous_tile:
-        common_source_ready_pred = prims.elect_sync() & ~warp_rebase
-        if common_source_ready_pred:
-            prims.mbarrier_arrive(
-                leader_pair_p_source_ready_dsmem_mbar,
-                count=1,
-                scope=prims.MemScope.CLUSTER,
-                relaxed=True,
-            )
-        if warp_rebase:
+        # Warp 0 observes each completed PV phase even when no row needs rescaling.
+        if warp_rebase | (warp_idx == ctm.Int32(0)):
             pv_done_li_idx = stream_li_idx - ctm.Int32(1)
             pv_done_slot = pv_done_li_idx % ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
             pv_done_phase = (
@@ -5871,16 +5845,13 @@ def _finalize_pipelined_tile(
                 // ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
                 % ctm.Int32(SMEM_P4_MBAR_PARITY_PHASES)
             )
-            while not prims.mbarrier_try_wait_parity(
-                pv_full_mbar.subview(pv_done_slot), pv_done_phase, time_limit=10000000
-            ):
+            while not _try_wait_cluster(pv_full_mbar.subview(pv_done_slot), pv_done_phase):
                 pass
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        if warp_rebase:
             current_old_scale = _compute_smem_p4_lazy_rebase_scale(lane_rebase, anchor_delta_log2)
             _rescale_smem_p4_resident_o_in_tmem(corr_o_acc_tmem, current_old_scale)
-            if prims.elect_sync():
-                _arrive_smem_p4_mapped_leader_mbar(leader_pair_p_source_ready_mbar)
-    elif prims.elect_sync():
+    if prims.elect_sync():
         _arrive_smem_p4_mapped_leader_mbar(leader_pair_p_source_ready_mbar)
     if is_compute_warp:
         p4_smem_slot0_producer.advance()
@@ -5897,7 +5868,6 @@ def _run_pipelined_leading_tiles(
     qk_full_mbar,
     pair_overlap_sync_mbars,
     leader_pair_overlap_sync_mbars,
-    leader_pair_overlap_sync_mbars_dsmem,
     p4_smem_slot0_producer,
     pv_full_mbar,
     corr_o_acc_tmem,
@@ -5941,7 +5911,6 @@ def _run_pipelined_leading_tiles(
             sPSF,
             pair_overlap_sync_mbars,
             leader_pair_overlap_sync_mbars,
-            leader_pair_overlap_sync_mbars_dsmem,
             p4_smem_slot0_producer,
             pv_full_mbar,
             corr_o_acc_tmem,
@@ -5982,7 +5951,6 @@ def _run_pipelined_leading_tiles(
         sPSF,
         pair_overlap_sync_mbars,
         leader_pair_overlap_sync_mbars,
-        leader_pair_overlap_sync_mbars_dsmem,
         p4_smem_slot0_producer,
         pv_full_mbar,
         corr_o_acc_tmem,
@@ -6017,7 +5985,6 @@ def _runtime_t336_producer_tile_v23(
     qk_full_mbar,
     pair_overlap_sync_mbars,
     leader_pair_overlap_sync_mbars,
-    leader_pair_overlap_sync_mbars_dsmem,
     p4_smem_slot0_producer,
     pv_full_mbar,
     corr_o_acc_tmem,
@@ -6051,9 +6018,6 @@ def _runtime_t336_producer_tile_v23(
         SMEM_P4_PAIR_ROWMAX_READ_DONE_MBAR_OFFSET + bank_idx
     )
     leader_pair_p_source_ready_mbar = leader_pair_overlap_sync_mbars.subview(
-        SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
-    )
-    leader_pair_p_source_ready_dsmem_mbar = leader_pair_overlap_sync_mbars_dsmem.subview(
         SMEM_P4_PAIR_P_SOURCE_READY_MBAR_OFFSET + bank_idx
     )
     leader_score_consumed_mbar = leader_pair_overlap_sync_mbars.subview(
@@ -6158,15 +6122,8 @@ def _runtime_t336_producer_tile_v23(
     current_old_scale = ctm.Float32(1.0)
     warp_rebase = cute.arch.vote_any_sync(lane_rebase)
     if has_previous_tile:
-        common_source_ready_pred = prims.elect_sync() & ~warp_rebase
-        if common_source_ready_pred:
-            prims.mbarrier_arrive(
-                leader_pair_p_source_ready_dsmem_mbar,
-                count=1,
-                scope=prims.MemScope.CLUSTER,
-                relaxed=True,
-            )
-        if warp_rebase:
+        # Warp 0 observes each completed PV phase even when no row needs rescaling.
+        if warp_rebase | (warp_idx == ctm.Int32(0)):
             pv_done_li_idx = stream_li_idx - ctm.Int32(1)
             pv_done_slot = pv_done_li_idx % ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
             pv_done_phase = (
@@ -6174,16 +6131,13 @@ def _runtime_t336_producer_tile_v23(
                 // ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
                 % ctm.Int32(SMEM_P4_MBAR_PARITY_PHASES)
             )
-            while not prims.mbarrier_try_wait_parity(
-                pv_full_mbar.subview(pv_done_slot), pv_done_phase, time_limit=10000000
-            ):
+            while not _try_wait_cluster(pv_full_mbar.subview(pv_done_slot), pv_done_phase):
                 pass
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        if warp_rebase:
             current_old_scale = _compute_smem_p4_lazy_rebase_scale(lane_rebase, anchor_delta_log2)
             _rescale_smem_p4_resident_o_in_tmem(corr_o_acc_tmem, current_old_scale)
-            if prims.elect_sync():
-                _arrive_smem_p4_mapped_leader_mbar(leader_pair_p_source_ready_mbar)
-    elif prims.elect_sync():
+    if prims.elect_sync():
         _arrive_smem_p4_mapped_leader_mbar(leader_pair_p_source_ready_mbar)
     # P_SOURCE_READY is the only P-side signal the MMA warp needs: it implies
     # this tile's P/PSF are in smem and its score bank has been read.
@@ -6710,44 +6664,52 @@ def _run_mla_decode_body(
     qk_bulk_ready_mbar_ptr = cute.make_ptr(
         ctm.Int64, qk_bulk_ready_mbars.data_ptr().toint(), cute.AddressSpace.smem
     )
-    q_smem_producer, q_smem_consumer = pipeline.PipelineTmaUmma.create(
-        num_stages=NUM_QK_Q_PIPELINE_STAGE,
-        producer_group=tma_group,
-        consumer_group=umma_group,
-        tx_count=q_tma_bytes,
-        barrier_storage=q_smem_mbar_ptr,
-        cta_layout_vmnk=cta_layout_vmnk,
-        defer_sync=True,
-        name="fp4_q_smem",
+    q_smem_producer, q_smem_consumer = cluster_pipeline(
+        pipeline.PipelineTmaUmma.create(
+            num_stages=NUM_QK_Q_PIPELINE_STAGE,
+            producer_group=tma_group,
+            consumer_group=umma_group,
+            tx_count=q_tma_bytes,
+            barrier_storage=q_smem_mbar_ptr,
+            cta_layout_vmnk=cta_layout_vmnk,
+            defer_sync=True,
+            name="fp4_q_smem",
+        )
     ).make_participants()
-    qk_smem_producer, qk_smem_consumer = pipeline.PipelineTmaUmma.create(
-        num_stages=SMEM_P4_QK_BARRIER_STAGES,
-        producer_group=tma_group,
-        consumer_group=umma_group,
-        tx_count=qk_tma_bytes,
-        barrier_storage=qk_smem_mbar_ptr,
-        cta_layout_vmnk=cta_layout_vmnk,
-        defer_sync=True,
-        name="fp4_qk_smem",
+    qk_smem_producer, qk_smem_consumer = cluster_pipeline(
+        pipeline.PipelineTmaUmma.create(
+            num_stages=SMEM_P4_QK_BARRIER_STAGES,
+            producer_group=tma_group,
+            consumer_group=umma_group,
+            tx_count=qk_tma_bytes,
+            barrier_storage=qk_smem_mbar_ptr,
+            cta_layout_vmnk=cta_layout_vmnk,
+            defer_sync=True,
+            name="fp4_qk_smem",
+        )
     ).make_participants()
-    v_smem_producer, v_smem_consumer = pipeline.PipelineTmaUmma.create(
-        num_stages=SMEM_P4_V_PIPELINE_STAGES,
-        producer_group=tma_group,
-        consumer_group=umma_group,
-        tx_count=v_tma_bytes,
-        barrier_storage=v_smem_mbar_ptr,
-        cta_layout_vmnk=cta_layout_vmnk,
-        defer_sync=True,
-        name="fp4_v_smem",
+    v_smem_producer, v_smem_consumer = cluster_pipeline(
+        pipeline.PipelineTmaUmma.create(
+            num_stages=SMEM_P4_V_PIPELINE_STAGES,
+            producer_group=tma_group,
+            consumer_group=umma_group,
+            tx_count=v_tma_bytes,
+            barrier_storage=v_smem_mbar_ptr,
+            cta_layout_vmnk=cta_layout_vmnk,
+            defer_sync=True,
+            name="fp4_v_smem",
+        )
     ).make_participants()
-    p4_smem_slot0_producer, _ = pipeline.PipelineAsyncUmma.create(
-        num_stages=SMEM_P4_P4_PIPELINE_STAGES,
-        producer_group=p4_stage_group,
-        consumer_group=umma_group,
-        barrier_storage=p4_smem_slot0_mbar_ptr,
-        cta_layout_vmnk=cta_layout_vmnk,
-        defer_sync=True,
-        name="fp4_p4_smem_slot0",
+    p4_smem_slot0_producer, _ = cluster_pipeline(
+        pipeline.PipelineAsyncUmma.create(
+            num_stages=SMEM_P4_P4_PIPELINE_STAGES,
+            producer_group=p4_stage_group,
+            consumer_group=umma_group,
+            barrier_storage=p4_smem_slot0_mbar_ptr,
+            cta_layout_vmnk=cta_layout_vmnk,
+            defer_sync=True,
+            name="fp4_p4_smem_slot0",
+        )
     ).make_participants()
     if warp_idx == 0:
         if prims.elect_sync():
@@ -6834,7 +6796,7 @@ def _run_mla_decode_body(
                 is_exclusive=SMEM_P4_TMEM_ALLOC_EXCLUSIVE,
                 group=prims.CTAGroup.CTA_2,
             )
-            prims.barrier(barrier_id=TMEM_BAR_ID, number_of_threads=TMEM_BAR_THREADS)
+            prims.barrier_cta_sync(TMEM_BAR_ID, thread_count=TMEM_BAR_THREADS)
         if warp_idx == TMA_QK_WARP_ID:
             if cutlass.const_expr(not pdl_wait):
                 for q_stage_idx in ctm.range_constexpr(NUM_QK_Q_STAGE):
@@ -6863,7 +6825,8 @@ def _run_mla_decode_body(
                         q_tma_phase=q_stage_idx,
                         manage_mbarrier=False,
                     )
-            qk0_handle = qk_smem_producer.acquire_and_advance()
+            # The leader can finish the first tile before its peer checks the initial empty phase.
+            qk0_handle = qk_smem_producer.acquire_and_advance(ctm.Boolean(True))
             qk0_tma_mbar = ctm.Array(qk0_handle.barrier, shape=1)
             if is_leader_cta:
                 if cutlass.const_expr(use_smem_page_plan):
@@ -7138,7 +7101,7 @@ def _run_mla_decode_body(
                         )
             v_smem_producer.tail()
         if warp_idx == PV_ISSUE_WARP_ID:
-            prims.barrier(barrier_id=TMEM_BAR_ID, number_of_threads=TMEM_BAR_THREADS)
+            prims.barrier_cta_sync(TMEM_BAR_ID, thread_count=TMEM_BAR_THREADS)
             if is_leader_cta:
                 qk_prefix_end = min(kv_tiles, ctm.Int32(3))
                 for qk_prefix_li_idx in cutlass.range(1, qk_prefix_end, 1, unroll=1):
@@ -7206,22 +7169,18 @@ def _run_mla_decode_body(
                 q_smem_consumer.advance()
                 _fence_async_shared_cta()
                 if prims.elect_sync():
-                    for qsf_ready_cta_rank in ctm.range_constexpr(CLUSTER_SHAPE_MNK[0]):
-                        qsf_ready_peer_mbar = _mapa_shared_cluster(
-                            qsf_owner_ready_mbar, qsf_ready_cta_rank
-                        )
-                        _mbarrier_arrive_release_cta_shared_cluster(qsf_ready_peer_mbar)
-                prims.barrier(
-                    barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                    number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+                    # The leader already waited for the Q transfers. Only the peer needs a signal.
+                    qsf_ready_peer_mbar = _mapa_shared_cluster(qsf_owner_ready_mbar, 1)
+                    prims.mbarrier_arrive(
+                        qsf_ready_peer_mbar, count=1, scope=prims.MemScope.CLUSTER
+                    )
+                prims.barrier_cta_sync(
+                    SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
                 )
-                prims.barrier(
-                    barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                    number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+                prims.barrier_cta_sync(
+                    SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
                 )
-                while not prims.mbarrier_try_wait_parity(
-                    qsf_owner_done_mbar, 0, time_limit=10000000
-                ):
+                while not _try_wait_cluster(qsf_owner_done_mbar, 0):
                     pass
                 stream_li_total = kv_tiles
                 qk0_handle = qk_smem_consumer.wait()
@@ -7307,12 +7266,11 @@ def _run_mla_decode_body(
                             // ctm.Int32(SMEM_P4_TMEM_BANKS)
                             % ctm.Int32(SMEM_P4_MBAR_PARITY_PHASES)
                         )
-                        while not prims.mbarrier_try_wait_parity(
+                        while not _try_wait_cluster(
                             pair_overlap_sync_mbars.subview(
                                 SMEM_P4_PAIR_SCORE_CONSUMED_MBAR_OFFSET + score_bank_idx
                             ),
                             score_consumed_phase,
-                            time_limit=10000000,
                         ):
                             pass
                         _runtime_refill_qk_tile_at(
@@ -7333,16 +7291,14 @@ def _run_mla_decode_body(
                 q_res_handle1.release()
                 q_res_handle2.release()
         if warp_idx == MMA_WARP_ID and (not is_leader_cta):
-            while not prims.mbarrier_try_wait_parity(qsf_owner_ready_mbar, 0, time_limit=10000000):
+            while not _try_wait_cluster(qsf_owner_ready_mbar, 0):
                 pass
             _fence_async_shared_cta()
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
     if warp_idx < MMA_WARP_ID:
         prims.setmaxregister(SMEM_P4_ALU_REGISTER_BUDGET, prims.SetMaxRegisterAction.INCREASE)
@@ -7355,15 +7311,14 @@ def _run_mla_decode_body(
             sPipelinedRowMax[warp_idx * ctm.Int32(32) + (tidx & ctm.Int32(31))] = (
                 _float_to_ordered_u32_for_atomic_max(ctm.Float32(-ctm.Float32.inf))
             )
-        prims.barrier(barrier_id=TMEM_BAR_ID, number_of_threads=TMEM_BAR_THREADS)
+        prims.barrier_cta_sync(TMEM_BAR_ID, thread_count=TMEM_BAR_THREADS)
         is_correction_warp = warp_idx >= ctm.Int32(SMEM_P4_CORRECTION_WARP_ID_BEGIN)
         if warp_idx < ctm.Int32(SMEM_P4_COMPUTE_WARPS):
             qsf_tmem_raw_addr = tmem_holding_buf.load()
             qsf_tmem_base_col_id = qsf_tmem_raw_addr & ctm.Int32(65535)
             qsf_tmem_base_row_id = qsf_tmem_raw_addr >> ctm.Int32(16)
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
             if warp_idx < ctm.Int32(SMEM_P4_BMM1_M // 32):
                 _permute_raw_trtllm_q_tail_in_smem(sA, warp_idx, tidx & ctm.Int32(31))
@@ -7376,14 +7331,13 @@ def _run_mla_decode_body(
                 warp_idx,
                 tidx & ctm.Int32(31),
             )
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
             if warp_idx == 0:
                 if prims.elect_sync():
                     qsf_done_peer_mbar = _mapa_shared_cluster(qsf_owner_done_mbar, ctm.Int32(0))
-                    _mbarrier_arrive_release_cta_shared_cluster(qsf_done_peer_mbar)
+                    _publish_mla_tile(qsf_done_peer_mbar)
         stream_li_total = kv_tiles
         producer_valid_k = valid_k_for_l
         if cutlass.const_expr(packed_query_heads > 0 and query_len_per_seq > 1):
@@ -7428,10 +7382,7 @@ def _run_mla_decode_body(
         p4_tmem_base_row_id = p4_tmem_raw_addr >> ctm.Int32(16)
         corr_local_warp_idx = warp_idx & ctm.Int32(3)
         corr_row_band = corr_local_warp_idx & ctm.Int32(1)
-        corr_col_band = corr_local_warp_idx >> ctm.Int32(1)
-        corr_row_id = (
-            p4_tmem_base_row_id + corr_row_band * ctm.Int32(64) + corr_col_band * ctm.Int32(32)
-        )
+        corr_row_id = p4_tmem_base_row_id + corr_local_warp_idx * ctm.Int32(32)
         corr_n_tile_idx = ctm.Int32(1) - (warp_idx >> ctm.Int32(2))
         corr_col_id = (
             p4_tmem_base_col_id
@@ -7441,7 +7392,6 @@ def _run_mla_decode_body(
         corr_tmem_addr = corr_row_id << ctm.Int32(16) | corr_col_id
         corr_o_acc_tmem = ctm.inttoptr(corr_tmem_addr, 6, ctm.Float32)
         leader_pair_overlap_sync_mbars = _mapa_shared_cluster(pair_overlap_sync_mbars, ctm.Int32(0))
-        leader_pair_overlap_sync_mbars_dsmem = leader_pair_overlap_sync_mbars
         carried_dq1024 = ctm.Int32(0)
         carried_old_scale = ctm.Float32(1.0)
         running_part_sum = ctm.Float32(0.0)
@@ -7472,7 +7422,6 @@ def _run_mla_decode_body(
                     qk_full_mbar,
                     pair_overlap_sync_mbars,
                     leader_pair_overlap_sync_mbars,
-                    leader_pair_overlap_sync_mbars_dsmem,
                     p4_smem_slot0_producer,
                     pv_full_mbar,
                     corr_o_acc_tmem,
@@ -7518,7 +7467,6 @@ def _run_mla_decode_body(
                 qk_full_mbar,
                 pair_overlap_sync_mbars,
                 leader_pair_overlap_sync_mbars,
-                leader_pair_overlap_sync_mbars_dsmem,
                 p4_smem_slot0_producer,
                 pv_full_mbar,
                 corr_o_acc_tmem,
@@ -7567,7 +7515,6 @@ def _run_mla_decode_body(
             qk_full_mbar,
             pair_overlap_sync_mbars,
             leader_pair_overlap_sync_mbars,
-            leader_pair_overlap_sync_mbars_dsmem,
             p4_smem_slot0_producer,
             pv_full_mbar,
             corr_o_acc_tmem,
@@ -7594,10 +7541,7 @@ def _run_mla_decode_body(
         part_idx = (warp_idx >> ctm.Int32(2)) * ctm.Int32(2) + (part_local_warp_idx >> ctm.Int32(1))
         part_row = (part_local_warp_idx & ctm.Int32(1)) * ctm.Int32(32) + (tidx & ctm.Int32(31))
         sScoreSlotRowMax[part_idx * ctm.Int32(SMEM_P4_BMM1_M) + part_row] = running_part_sum
-        prims.barrier(
-            barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-            number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-        )
+        prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
         if cutlass.const_expr(launch_dependents == LAUNCH_DEPENDENTS_EPILOGUE):
             _griddepcontrol_launch_dependents()
         if is_correction_warp:
@@ -7664,10 +7608,9 @@ def _run_mla_decode_body(
                 // ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
                 % ctm.Int32(SMEM_P4_MBAR_PARITY_PHASES)
             )
-            while not prims.mbarrier_try_wait_parity(
-                pv_full_mbar.subview(last_pv_slot), last_pv_phase, time_limit=10000000
-            ):
+            while not _try_wait_cluster(pv_full_mbar.subview(last_pv_slot), last_pv_phase):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             if cutlass.const_expr(store_split and packed_query_heads > 0):
                 if packed_single_task:
                     _store_final_o_from_tmem(
@@ -7745,7 +7688,7 @@ def _run_mla_decode_body(
                     store_split=store_split,
                     producer_warp_base=SMEM_P4_CORRECTION_WARP_ID_BEGIN,
                 )
-            prims.barrier(barrier_id=O_STORE_BAR_ID, number_of_threads=O_STORE_BAR_THREADS)
+            prims.barrier_cta_sync(O_STORE_BAR_ID, thread_count=O_STORE_BAR_THREADS)
             _dealloc_tmem_cluster(
                 tmem_dealloc_mbar,
                 tmem_holding_buf,
