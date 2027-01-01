@@ -157,6 +157,7 @@ __all__ = [
     "StoreHostDonor",
     "active_donor",
     "adopt_store_segment",
+    "check_store_pool",
     "cgroup_memory",
     "egm_lending_stopped",
     "egm_segment_bytes",
@@ -2023,11 +2024,15 @@ class StoreHostDonor:
         #: Why EGM lending stopped for good, or None.
         self._egm_stop: Optional[str] = None
         self._egm_held_stop = False  # whether memory this donor keeps until exit caused it
-        #: This rank's offer for the name its node's ranks share an
-        #: uncharged stop under (see `set_egm_scope`).
+        #: This rank's offer for the name its node's ranks share a
+        #: lending permit under (see `set_egm_scope`).
         self.egm_scope_token = uuid.uuid4().hex
         #: The name this server's ranks on the node agreed on, or None.
         self._egm_scope: Optional[str] = None
+        #: Whether `set_egm_scope` already tried to issue the lending permit.
+        self._permit_issued = False
+        #: Whether it failed, so this rank lends no AUTO share.
+        self._permit_failed = False
         #: GPU memory this rank lends next to the host shares, or None.
         self.hbm_lend = hbm_lend
         if ssd_tier is not None and not self.egm:
@@ -2590,6 +2595,17 @@ class StoreHostDonor:
                 self._publish_uncharged(required=_egm_kind(reg.phase) != "late")
             self._release_pending_stop()
 
+    def check_store_pool(self, master: str, metadata_server: str) -> None:
+        """Raise unless ``master`` and ``metadata_server``, the KV connector's
+        pool, are this donor's. The master compares however its host is
+        spelled, as the pool checks compare it."""
+        if not _same_master(master, self.master) or metadata_server != self.metadata_server:
+            raise RuntimeError(
+                f"{EGM_TAG}: the KV connector uses pool (master={master!r}, "
+                f"metadata={metadata_server!r}) but the store host donor serves "
+                f"(master={self.master!r}, metadata={self.metadata_server!r})"
+            )
+
     def adopt_store_segment(
         self, size: int, master: str, metadata_server: str, hostname: Optional[str] = None
     ) -> int:
@@ -2602,13 +2618,7 @@ class StoreHostDonor:
         """
         if not self.egm:
             raise RuntimeError(f"{EGM_TAG}: segment adoption needs protocol {EGM_PROTOCOL!r}")
-        # The same master however its host is spelled, as the pool checks compare it.
-        if not _same_master(master, self.master) or metadata_server != self.metadata_server:
-            raise RuntimeError(
-                f"{EGM_TAG}: the KV connector uses pool (master={master!r}, "
-                f"metadata={metadata_server!r}) but the store host donor serves "
-                f"(master={self.master!r}, metadata={self.metadata_server!r})"
-            )
+        self.check_store_pool(master, metadata_server)
         if not self.numa_nodes:
             raise RuntimeError(f"{EGM_TAG}: segment adoption needs the NUMA node list")
         # Ranks fill the sockets in order. When the socket count does not
@@ -3061,39 +3071,94 @@ class StoreHostDonor:
         return self._egm_stop is None
 
     def set_egm_scope(self, scope: str) -> None:
-        """Name the marker an uncharged stop leaves for this server's ranks on the node.
+        """Name the lending permit this server's ranks on the node share.
 
         Every rank of the server on the node passes the same ``scope``, agreed
-        at startup, so a stop that one finds during a late pass reaches the
-        others whether or not their pass runs at the same time.
+        at startup. Under an AUTO late size the first call issues the permit:
+        a file beside the node lock that an uncharged segment revokes, so the
+        stop reaches the others whether or not their setups run at the same
+        time. A later call never issues it again. A rank that cannot issue
+        it lends no AUTO share.
         """
         self._egm_scope = scope
+        if self.late_auto is None or self._permit_issued:
+            return
+        self._permit_issued = True
+        permit, _ = self._lend_permit()
+        if permit is None:
+            return
+        try:
+            # Under the node lock, which also creates its directory.
+            with self._node_serialized():
+                # Created anew, never opened if present: the directory is
+                # shared with other accounts.
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
+                os.close(os.open(permit, flags, 0o644))
+        except FileExistsError:
+            pass
+        except (OSError, RuntimeError) as error:
+            self._permit_failed = True
+            logger.error(f"{EGM_TAG}: cannot write {permit}, so no AUTO share is lent: {error}")
 
-    def _uncharged_marker(self) -> Optional[str]:
-        """The marker file beside the node lock, or None without a lock or a scope."""
+    def _lend_permit(self) -> Tuple[Optional[str], Optional[str]]:
+        """The permit file beside the node lock and the file that revokes it,
+        or Nones without a lock or a scope."""
         lock_path = self._node_lock_path
         if lock_path == "":
             lock_path, _ = node_lock_path()
         if not lock_path or not self._egm_scope:
-            return None
+            return None, None
         digest = hashlib.sha256(self._egm_scope.encode()).hexdigest()[:32]
-        return os.path.join(os.path.dirname(lock_path), f"egm-uncharged-{digest}")
+        directory = os.path.dirname(lock_path)
+        return (
+            os.path.join(directory, f"egm-permit-{digest}"),
+            os.path.join(directory, f"egm-revoked-{digest}"),
+        )
 
     def _mark_uncharged(self) -> None:
-        """Tell this server's other ranks on the node to stop lending. Call with
-        the node lock held."""
-        marker = self._uncharged_marker()
-        if marker is None:
+        """Tell this server's other ranks on the node to stop lending: remove
+        the permit and leave the revocation, either of which stops them. Call
+        with the node lock held."""
+        permit, revoked = self._lend_permit()
+        if permit is None:
             return
+        errors = []
         try:
-            # Created anew, never opened if present: the directory is shared
-            # with other accounts, and any file there already stops the peers.
+            os.unlink(permit)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            errors.append(error)
+        try:
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
-            os.close(os.open(marker, flags, 0o644))
+            os.close(os.open(revoked, flags, 0o644))
         except FileExistsError:
             pass
         except OSError as error:
-            logger.error(f"{EGM_TAG}: cannot write {marker}, so peers keep lending: {error}")
+            errors.append(error)
+        if len(errors) == 2:
+            logger.error(
+                f"{EGM_TAG}: cannot remove {permit} nor write {revoked}, so peers may keep "
+                f"lending: {errors}"
+            )
+
+    def _release_permit(self) -> None:
+        """Remove this server's permit files on the node at shutdown, best effort.
+
+        The revocation goes only once the permit is gone, so a peer still
+        running never sees a permit without its revocation.
+        """
+        permit, revoked = self._lend_permit()
+        if permit is None:
+            return
+        try:
+            os.unlink(permit)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
+        with contextlib.suppress(OSError):
+            os.unlink(revoked)
 
     def _stop_if_marked_locked(self, reg: _Registration) -> bool:
         """Stop lending if a rank of this server marked an uncharged segment on
@@ -3112,10 +3177,36 @@ class StoreHostDonor:
         return True
 
     def _uncharged_marked(self) -> bool:
-        """Whether a rank of this server on the node left the marker. Call with
-        the node lock held."""
-        marker = self._uncharged_marker()
-        return marker is not None and os.path.lexists(marker)
+        """Whether this rank may no longer lend AUTO shares: it could not issue
+        the permit, a rank of this server on the node revoked it, or it cannot
+        be read. Call with the node lock held.
+
+        Only an AUTO late size, which comes from the job cgroup, needs the
+        permit; a fixed one is checked against the node's free memory.
+        """
+        permit, revoked = self._lend_permit()
+        if self.late_auto is None or permit is None:
+            return False
+        if self._permit_failed:
+            return True
+        try:
+            os.lstat(permit)
+        except OSError:
+            # Missing, or unreadable: fail closed.
+            return True
+        try:
+            os.lstat(revoked)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
+        try:
+            os.lstat(permit)
+        except OSError:
+            # Missing, or unreadable: fail closed.
+            return True
+        return False
 
     def _lend_egm_locked(
         self,
@@ -3929,7 +4020,10 @@ class StoreHostDonor:
         """
         self.retire_requested = True
         with self._close_lock:
-            return self._close_locked()
+            released = self._close_locked()
+        if released:
+            self._release_permit()
+        return released
 
     def _close_locked(self) -> bool:
         if self._closed:
@@ -4028,6 +4122,17 @@ def egm_lending_stopped() -> bool:
             logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={donor.rank}: {error}")
             donor.stop_lending("egm_registry_unreadable")
     return donor.egm_stop is not None
+
+
+def check_store_pool(master: str, metadata_server: str) -> None:
+    """Raise unless an active NVLink donor serves the KV connector's pool.
+
+    Checked whatever the connector's segment size: one that contributes no
+    segment still reads and writes the pool the donor lends to.
+    """
+    donor = active_donor()
+    if donor is not None and donor.egm:
+        donor.check_store_pool(master, metadata_server)
 
 
 def adopt_store_segment(
@@ -4313,6 +4418,7 @@ def _build_donor(
             _store_type(factory),
             EGM_PROTOCOL if egm else config.protocol,
             bridge=config.hbm_lend_bridge_path is not None,
+            bridge_path=config.hbm_lend_bridge_path,
         )
         if not egm:
             from .connectors.mooncake_store.gpudirect import select_registration_path

@@ -1217,7 +1217,8 @@ memory and move pages with NVLink copies instead of RDMA. Set `protocol: nvlink`
 config of every server that shares the pool, and in its `store_host_donor`. It needs:
 
 - `store_host_donor` with `protocol: nvlink`, which provides every EGM segment, including this
-  server's own `segment_size`; a connector on another protocol next to such a donor is refused;
+  server's own `segment_size`. A connector with `segment_size: 0` needs no donor, but must use the
+  donor's pool when one runs. A connector on another protocol next to such a donor is refused;
 - a Mooncake wheel whose `setup` can allocate the EGM store pool, and whose
   `batch_get_into_multi_buffers` takes the argument that groups copies by segment;
 - the same protocol on every rank: the ranks compare it at startup and refuse to start otherwise.
@@ -1245,10 +1246,11 @@ memory, which does see it. A segment set up without a node reading, without a cg
 a cgroup memory limit, or while its binding cgroup appeared or changed, stops further lending on
 that rank whatever the late size. The
 server keeps the capacity it already lent. An uncharged segment that stops lending also stops the
-server's other ranks on the node. The ranks share a stop found at startup after startup. A stop
-found later leaves a marker file beside the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
-the marker under the node lock before it lends a late share, so the stop also reaches a late pass
-that runs at the same time or after a delay.
+server's other ranks on the node. The ranks share a stop found at startup after startup. For a
+later stop, the ranks issue a permit file beside the node lock at startup, under a name they agree
+on. An uncharged segment removes the permit. Each rank checks the permit under the node lock before
+it lends an AUTO share or adopts the connector's segment. A rank stops lending when the permit is
+missing, or when it cannot write or read the permit.
 
 `store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
 binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned
