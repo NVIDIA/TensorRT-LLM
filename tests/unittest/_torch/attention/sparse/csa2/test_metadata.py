@@ -1216,11 +1216,12 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     # At this power-of-two geometry, eager and graph arenas have equal size.
     # Compare the estimator declaration against real retained GPU storage, plus
     # one prefill group's FP32 logits (padded to 16 rows x 512 columns even
-    # under a sub-tile budget) and block maxima. Per attended token, the ratio-1 owner's
+    # under a sub-tile budget, each row 256 columns wider as DeepGEMM allocates
+    # it) and block maxima. Per attended token, the ratio-1 owner's
     # shared bank stages a BF16 row and a selection word, and one indexer group
     # gathers a 69-byte key; neither depends on the logits budget.
     rate = 512 * 2 + 4 + 69
-    logits = 16 * 512
+    logits = 16 * (512 + 256)
     for budget in (1 << 31, 1024):
         monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(budget))
         assert get_attention_workspace_fixed_bytes(
@@ -1246,7 +1247,8 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
         max_seq_len=1 << 20,
         enable_cuda_graph=False,
     )
-    prefill, decode = 1 << 30, 2 << 30
+    # The prefill logits' 512 rows are each 256 columns wider, as DeepGEMM allocates them.
+    prefill, decode = (1 << 30) + 4 * 512 * 256, 2 << 30
     assert wide() == (prefill + decode) * 9 // 8
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     assert wide() == prefill * 9 // 8
@@ -2873,7 +2875,7 @@ def test_steady_decode_refreshes_page_tables_across_pages(manager_requests, monk
     monkeypatch.setattr(
         metadata,
         "_refresh_steady_page_tables",
-        lambda *args: refreshed.append(args[2][0]) or refresh(*args),
+        lambda *args, **kwargs: refreshed.append(args[2][0]) or refresh(*args, **kwargs),
     )
     # Consecutive steps stay on the steady path; crossing the page at 128
     # re-reads the tables, which must equal a full preparation's.
