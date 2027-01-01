@@ -18,6 +18,7 @@ Runs without Mooncake, a GPU or NUMA hardware: the client is a fake whose
 dictionary setup charges a simulated job cgroup, as EGM does.
 """
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -710,6 +711,95 @@ def test_a_revocation_stops_peers_when_the_permit_cannot_be_removed(logs, tmp_pa
     assert peer.adopt_store_segment(4 * GIB, *POOL) == 0 and driver.calls == []
     # A clean shutdown removes the server's permit files.
     assert first.close() and not list(tmp_path.glob("egm-*"))
+
+
+def test_shutdown_removes_the_permit_files_under_the_node_lock(tmp_path, monkeypatch):
+    import errno
+
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    auto = _late_auto()
+    first = make_donor(
+        [], node, Driver(node, {0: 10**15, 1: 10**15}), node_lock=lock, late_auto=auto
+    )
+    first.set_egm_scope("server")
+
+    def busy(path, *args, **kwargs):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    real_unlink = shd.os.unlink
+    monkeypatch.setattr(shd.os, "unlink", busy)
+    first._mark_uncharged()
+    monkeypatch.setattr(shd.os, "unlink", real_unlink)
+
+    holds, current = [], []
+    real_lock = shd.node_lock
+
+    @contextlib.contextmanager
+    def tracked(lock_path="", stop=None):
+        with real_lock(lock_path, stop):
+            holds.append((lock_path, []))
+            current.append(holds[-1][1])
+            try:
+                yield
+            finally:
+                current.pop()
+
+    def unlink(path, *args, **kwargs):
+        if os.path.basename(str(path)).startswith("egm-"):
+            assert current, "permit files removed without the node lock"
+            current[-1].append(os.path.basename(str(path)))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(shd, "node_lock", tracked)
+    monkeypatch.setattr(shd.os, "unlink", unlink)
+    assert first.close() and not list(tmp_path.glob("egm-*"))
+    # Both files go in one hold of the donor's own node lock.
+    removed = [(path, names) for path, names in holds if names]
+    assert len(removed) == 1 and removed[0][0] == lock
+    # The permit goes first, so a failure in between leaves the revocation.
+    assert [n.split("-")[1] for n in removed[0][1]] == ["permit", "revoked"]
+
+
+def test_shutdown_leaves_the_permit_files_when_the_node_lock_is_unusable(tmp_path, monkeypatch):
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    first = make_donor(
+        [], node, Driver(node, {0: 10**15, 1: 10**15}), node_lock=lock, late_auto=_late_auto()
+    )
+    first.set_egm_scope("server")
+    permit, revoked = first._lend_permit()
+    open(revoked, "w").close()
+
+    @contextlib.contextmanager
+    def broken(*args, **kwargs):
+        raise OSError(37, "No locks available")
+        yield
+
+    monkeypatch.setattr(shd, "node_lock", broken)
+    assert first.close()
+    assert os.path.exists(permit) and os.path.exists(revoked)
+
+
+def test_shutdown_gives_up_on_a_busy_node_lock(tmp_path, monkeypatch):
+    import fcntl
+
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    first = make_donor(
+        [], node, Driver(node, {0: 10**15, 1: 10**15}), node_lock=lock, late_auto=_late_auto()
+    )
+    first.set_egm_scope("server")
+    monkeypatch.setattr(shd, "_PERMIT_RELEASE_WAIT_S", 0.3)
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        started = time.monotonic()
+        assert first.close()
+        assert 0.25 <= time.monotonic() - started < 5
+    finally:
+        os.close(fd)
+    assert list(tmp_path.glob("egm-permit-*"))
 
 
 def test_client_cap_stops_late_lends(monkeypatch):
