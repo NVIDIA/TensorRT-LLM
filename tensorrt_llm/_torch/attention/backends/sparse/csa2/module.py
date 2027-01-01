@@ -757,7 +757,7 @@ class DeepseekV41Attention(nn.Module):
         o_a_scale = getattr(self, "_o_a_mxfp8_scale", None)
         if (
             max_num_tokens > 0
-            and self._o_a_fp8_block128
+            and (self._o_a_fp8_block128 or self._o_a_lowm_scale is not None)
             and o_a_scale is not None
             and self.o_a_proj is not None
             and self.o_a_proj.is_cuda
