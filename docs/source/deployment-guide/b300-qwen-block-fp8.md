@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Deployment Guide for Qwen3.5-27B and Qwen3.8-27B Block-FP8 Prefill on TensorRT LLM - Blackwell Hardware (B300)
@@ -10,9 +10,12 @@ uses one B300, tensor parallelism 1, BF16 activations and DeepGEMM.
 
 ## Select the execution path
 
-The reference video workload used Qwen3.8-27B on a 148-SM B300. The table
-describes runtime eligibility. The 152-SM Gate/Up kernel still needs validation
-on GB300 hardware.
+The reference video workload used Qwen3.8-27B on a 148-SM B300.
+All seven Gate/Up GPU tests passed on a 152-SM GB300. They checked kernel
+correctness and fallback behavior. Full-model accuracy and performance on
+GB300 remain unverified.
+
+The table describes runtime eligibility.
 
 | Operation | Runtime requirements for the fused path | Default and control |
 | --- | --- | --- |
