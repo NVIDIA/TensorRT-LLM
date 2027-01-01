@@ -1968,9 +1968,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             starved_candidates = [
                 req for req in starved_ctx if req.py_request_id not in prior_waiter_ids
             ]
-        # Reserve each remaining share before filling the budget in shortest-first order.
-        starved_shares = self._starved_ctx_shares(starved_candidates, budget)
-        budget.hold(sum(starved_shares), len(starved_candidates))
+        protected_ctx: RequestList = []
+        regular_ctx = pending_ctx
+        if protected_onboard_req_id is not None and starved_candidates:
+            protected_ctx = [r for r in pending_ctx if r.py_request_id == protected_onboard_req_id]
+            if protected_ctx:
+                regular_ctx = [
+                    r for r in pending_ctx if r.py_request_id != protected_onboard_req_id
+                ]
+        starved_shares: list[int] = []
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
@@ -1999,8 +2005,21 @@ class KVCacheV2Scheduler(RequestScheduler):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
 
-        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
-            if starved_pass:
+        ctx_passes: list[tuple[str, RequestList]] = []
+        if protected_ctx:
+            ctx_passes.append(("protected", protected_ctx))
+        ctx_passes.append(("regular", regular_ctx))
+        ctx_passes.append(("starved", starved_candidates))
+
+        for pass_kind, ctx_requests in ctx_passes:
+            starved_pass = pass_kind == "starved"
+            if pass_kind == "regular":
+                if ctx_stopped:
+                    break
+                # Reserve each remaining share before filling the budget in shortest-first order.
+                starved_shares = self._starved_ctx_shares(starved_candidates, budget)
+                budget.hold(sum(starved_shares), len(starved_candidates))
+            elif starved_pass:
                 if not ctx_requests:
                     break
                 held = sum(starved_shares)

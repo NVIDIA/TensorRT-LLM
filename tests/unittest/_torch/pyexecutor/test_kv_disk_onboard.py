@@ -1921,11 +1921,12 @@ def test_eviction_protection_overlap_blocked_failed_limits_and_order():
 
 
 def test_eviction_protection_overrides_shortest_first_and_demotion():
-    """Verify admission protection keeps its slot under shortest-first and demotion policies."""
-    for scheduler_kwargs, ids, estimates in (
+    """Verify admission protection keeps its slot under shortest-first, starvation, and demotion."""
+    for scheduler_kwargs, ids, estimates, since_iters in (
         (
             {"context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST},
             (30, 31),
+            (None, None),
             (None, None),
         ),
         (
@@ -1936,6 +1937,7 @@ def test_eviction_protection_overrides_shortest_first_and_demotion():
             },
             (40, 41),
             (64, 256),
+            (None, None),
         ),
         (
             {
@@ -1945,10 +1947,32 @@ def test_eviction_protection_overrides_shortest_first_and_demotion():
             },
             (50, 51),
             (64, 64),
+            (None, None),
+        ),
+        (
+            {
+                "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+                "ctx_chunk_config": (None, 64),
+                "context_starvation_iterations": 2,
+            },
+            (60, 61),
+            (None, None),
+            (5, 1),
+        ),
+        (
+            {
+                "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+                "ctx_chunk_config": (None, 64),
+                "context_starvation_iterations": 2,
+            },
+            (70, 71),
+            (None, None),
+            (1, None),
         ),
     ):
         short_id, long_id = ids
         short_est, long_est = estimates
+        short_since, long_since = since_iters
         manager, sched, _ = _make_evicting_onboard_harness(
             host_capacity=2,
             prefetch_limit=2,
@@ -1958,6 +1982,10 @@ def test_eviction_protection_overrides_shortest_first_and_demotion():
         )
         req_short = _make_v2_ctx_request(short_id, prompt_len=64, uncached_prefill_tokens=short_est)
         req_long = _make_v2_ctx_request(long_id, prompt_len=256, uncached_prefill_tokens=long_est)
+        if short_since is not None or long_since is not None:
+            sched._sched_iter = 10
+            req_short.py_ctx_sched_since_iter = short_since
+            req_long.py_ctx_sched_since_iter = long_since
         assert manager.start_context_onboard(req_long) and manager.poll_context_onboards() == [
             req_long
         ]
