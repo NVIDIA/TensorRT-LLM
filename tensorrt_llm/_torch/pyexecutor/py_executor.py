@@ -233,6 +233,9 @@ _UNBOUNDED_STATS_MAX_LEN = -1
 # Minimum interval before re-probing a host-resident queued request for
 # host-to-disk eviction. The scheduler guard catches earlier evictions.
 _HOST_ONBOARD_RECHECK_INTERVAL_S = 0.25
+# Maximum wait before a schedulable byte-budget-refused request bypasses to
+# synchronous resume so younger smaller requests cannot starve it.
+_BYTE_BUDGET_BYPASS_WAIT_S = 4 * _HOST_ONBOARD_RECHECK_INTERVAL_S
 
 # Per-rank int64 words of the DSpark attention-DP agreement, all-gathered once
 # per generation step:
@@ -1836,6 +1839,7 @@ class PyExecutor:
         self._prefetched_request_ids: set[int] = set()
         self._host_verified_at: dict[int, float] = {}
         self._inflight_onboard_ids: set[int] = set()
+        self._byte_refused_onboard_times: dict[int, tuple[float, float]] = {}
         self.enable_kv_cache_events = (
             self.kv_cache_manager.event_buffer_max_size > 0 or getattr(
                 self.kv_cache_manager, "streaming_kv_events_enabled", False))
@@ -8137,10 +8141,6 @@ class PyExecutor:
             elif (not is_context_request_waiting_for_kv_onboard(other)
                   and not other.is_disagg_generation_init_state):
                 return True
-        has_pending_writes = getattr(kv_cache_manager,
-                                     "has_pending_disk_writes", None)
-        if has_pending_writes is not None and has_pending_writes():
-            return True
         return False
 
     def _maybe_release_oom_context_onboard(self, kv_cache_manager,
@@ -8172,9 +8172,10 @@ class PyExecutor:
         if allow_bypass is not None:
             allow_bypass(first_oom.py_request_id)
         logger.warning(
-            f"KV cache disk onboarding could not fit request "
-            f"{first_oom.py_request_id} in host memory with no other "
-            f"progressing work; allowing synchronous resume")
+            f"KV cache disk onboarding could not admit request "
+            f"{first_oom.py_request_id} with no other progressing work "
+            f"(budget={getattr(kv_cache_manager, 'context_onboard_byte_budget', 0)}); "
+            f"allowing synchronous resume")
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
@@ -8197,10 +8198,9 @@ class PyExecutor:
         limit = kv_cache_manager.disk_prefetch_num_reqs
         if limit <= 0:
             return
-        disk_enabled = getattr(kv_cache_manager, "_disk_tier_enabled",
-                               False) is True
-        gate = disk_enabled and kv_cache_manager.can_gate_context_onboards
-        if not gate:
+        if not kv_cache_manager.context_onboard_gating_enabled:
+            if getattr(kv_cache_manager, "_has_host_cache_tier", True) is False:
+                return
             # Without a disk tier or on lock-step ranks, keep deterministic
             # prefetch selection so rank timing stays aligned.
             candidates = []
@@ -8225,6 +8225,8 @@ class PyExecutor:
         if inflight_ids is None:
             inflight_ids = set()
             self._inflight_onboard_ids = inflight_ids
+        byte_refused_times = self.__dict__.setdefault(
+            "_byte_refused_onboard_times", {})
 
         active_req_ids = {req.py_request_id for req in self.active_requests}
         for stale_id in [
@@ -8232,13 +8234,17 @@ class PyExecutor:
                 if req_id not in active_req_ids
         ]:
             del host_verified_at[stale_id]
+        for stale_id in [
+                k for k in byte_refused_times if k not in active_req_ids
+        ]:
+            del byte_refused_times[stale_id]
         inflight_ids.intersection_update(active_req_ids)
 
         now = time.monotonic()
         end_protection = getattr(kv_cache_manager,
                                  "end_ready_onboard_admission_protection", None)
         if callable(end_protection):
-            end_protection()
+            end_protection(attempted=False)
 
         just_finished_ids: set[int] = set()
         for request in kv_cache_manager.poll_context_onboards():
@@ -8336,6 +8342,12 @@ class PyExecutor:
                          if callable(launch_prio) and
                          (needs_protection or bool(failed_protected)) else
                          self.active_requests)
+        is_waiter_fn = getattr(kv_cache_manager, "is_completion_waiter", None)
+        allow_bypass_fn = getattr(kv_cache_manager,
+                                  "allow_context_onboard_bypass", None)
+        is_sched_fn = getattr(kv_cache_manager,
+                              "_is_onboard_candidate_schedulable", None)
+
         for req in scan_requests:
             req_id = req.py_request_id
             if (not req.is_first_context_chunk or req.is_dummy
@@ -8357,6 +8369,10 @@ class PyExecutor:
                         inflight_ids.add(req_id)
                     req.py_kv_onboard_pending = False
                 continue
+            if is_waiter_fn is not None and is_waiter_fn(req_id):
+                req.py_kv_onboard_pending = False
+                byte_refused_times.pop(req_id, None)
+                continue
             if is_bypassed_fn is not None and is_bypassed_fn(req_id):
                 continue
             if is_ready_fn is not None and is_ready_fn(req_id):
@@ -8372,9 +8388,31 @@ class PyExecutor:
                 if budget <= 0 or not fits_bytes:
                     if byte_budget > 0 and (not fits_bytes
                                             or _over_onboard_byte_budget()):
-                        if not kv_cache_manager.has_disk_resident_prefix(req):
+                        first_refused, last_probed = byte_refused_times.get(
+                            req_id, (now, -1.0))
+                        if last_probed < 0.0 or (
+                                now - last_probed
+                        ) >= _HOST_ONBOARD_RECHECK_INTERVAL_S:
+                            if not kv_cache_manager.has_disk_resident_prefix(
+                                    req):
+                                req.py_kv_onboard_pending = False
+                                host_verified_at[req_id] = now
+                                byte_refused_times.pop(req_id, None)
+                                continue
+                            last_probed = now
+                        byte_refused_times[req_id] = (first_refused,
+                                                      last_probed)
+                        if ((now - first_refused) >= _BYTE_BUDGET_BYPASS_WAIT_S
+                                and (not callable(is_sched_fn) or is_sched_fn(
+                                    req, scheduler, ignore_pending=True))):
                             req.py_kv_onboard_pending = False
-                            host_verified_at[req_id] = now
+                            byte_refused_times.pop(req_id, None)
+                            if allow_bypass_fn is not None:
+                                allow_bypass_fn(req_id)
+                            logger.warning(
+                                f"KV cache disk onboard budget deferred request {req_id} "
+                                f"for {now - first_refused:.2f}s; allowing sync resume"
+                            )
                         else:
                             deferred_oom_reqs.append(req)
                     continue
@@ -8387,20 +8425,23 @@ class PyExecutor:
                     req.py_kv_onboard_pending = True
                     inflight_ids.add(req_id)
                     host_verified_at.pop(req_id, None)
+                    byte_refused_times.pop(req_id, None)
                 elif status == ContextOnboardStatus.NO_DISK_WORK:
                     req.py_kv_onboard_pending = False
                     host_verified_at[req_id] = now
+                    byte_refused_times.pop(req_id, None)
                 else:
-                    budget -= 1
-                    req.py_kv_onboard_pending = True
-                    deferred_oom_reqs.append(req)
+                    req.py_kv_onboard_pending = False
+                    byte_refused_times.pop(req_id, None)
+                    if allow_bypass_fn is not None:
+                        allow_bypass_fn(req_id)
                 continue
 
             last_verified = host_verified_at.get(req_id)
             if last_verified is not None:
-                if (budget > 0 and head_rechecks_left > 0
-                        and _can_start_within_byte_budget(req) and
-                    (now - last_verified) >= _HOST_ONBOARD_RECHECK_INTERVAL_S):
+                if (budget > 0 and head_rechecks_left > 0 and
+                    (now - last_verified) >= _HOST_ONBOARD_RECHECK_INTERVAL_S
+                        and _can_start_within_byte_budget(req)):
                     head_rechecks_left -= 1
                     if kv_cache_manager.has_disk_resident_prefix(req):
                         status = PyExecutor._try_start_context_onboard(
@@ -8413,10 +8454,10 @@ class PyExecutor:
                             inflight_ids.add(req_id)
                             host_verified_at.pop(req_id, None)
                         elif status == ContextOnboardStatus.OUT_OF_PAGES:
-                            budget -= 1
-                            req.py_kv_onboard_pending = True
+                            req.py_kv_onboard_pending = False
                             host_verified_at.pop(req_id, None)
-                            deferred_oom_reqs.append(req)
+                            if allow_bypass_fn is not None:
+                                allow_bypass_fn(req_id)
                         else:
                             host_verified_at[req_id] = now
                     else:
@@ -8441,13 +8482,14 @@ class PyExecutor:
                     req.py_kv_onboard_pending = False
                     host_verified_at[req_id] = now
                 else:
-                    budget -= 1
-                    req.py_kv_onboard_pending = True
-                    deferred_oom_reqs.append(req)
+                    req.py_kv_onboard_pending = False
+                    if allow_bypass_fn is not None:
+                        allow_bypass_fn(req_id)
             else:
                 req.py_kv_onboard_pending = True
                 if byte_budget > 0 and (not fits_bytes
                                         or _over_onboard_byte_budget()):
+                    byte_refused_times.setdefault(req_id, (now, -1.0))
                     deferred_oom_reqs.append(req)
 
         if deferred_oom_reqs and protected_req_id is None:
@@ -11097,6 +11139,8 @@ class PyExecutor:
             # onboarding caches do not hold disk or host pages across rebalance.
             host_verified_at = getattr(self, "_host_verified_at", None)
             inflight_ids = getattr(self, "_inflight_onboard_ids", None)
+            if hasattr(self, "_byte_refused_onboard_times"):
+                self._byte_refused_onboard_times.clear()
             for cancelled_req in mgr.cancel_all_context_onboards():
                 self._prefetched_request_ids.discard(
                     cancelled_req.py_request_id)
@@ -15267,9 +15311,10 @@ class PyExecutor:
         Returns:
             The number of active requests eligible for scheduling.
         """
-        can_gate_onboards = (self._is_kv_manager_v2 and getattr(
-            self.kv_cache_manager, "context_onboard_gating_enabled", False)
-                             is True)
+        can_gate_onboards = (getattr(self, "_is_kv_manager_v2", False)
+                             and getattr(self.kv_cache_manager,
+                                         "context_onboard_gating_enabled",
+                                         False) is True)
         if (not self._enable_scheduler_aware_adp_dummy
                 or self.kv_cache_transceiver is None):
             if self.kv_cache_transceiver is None:

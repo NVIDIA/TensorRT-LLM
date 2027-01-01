@@ -6022,6 +6022,13 @@ def test_context_request_onboarding_from_disk_is_not_schedulable():
     disabled.active_requests = _NoIterList([disabled_req])
     assert disabled._count_schedulable_active_requests() == 1
 
+    # Stubs that omit _is_kv_manager_v2 (for example MockPadDummyExecutor) fall back cleanly.
+    no_v2_attr = _make_adp_executor(enable_non_overlap_adp_forward_intent=False)
+    no_v2_attr.kv_cache_transceiver = None
+    no_v2_attr.active_requests = _NoIterList([disabled_req])
+    assert not hasattr(no_v2_attr, "_is_kv_manager_v2")
+    assert no_v2_attr._count_schedulable_active_requests() == 1
+
 
 def test_decoder_context_waiting_for_encoder_output_is_not_counted():
     stub = _make_adp_executor()

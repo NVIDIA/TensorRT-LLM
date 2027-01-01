@@ -3297,6 +3297,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # True when a disk tier is configured. Declared on the class so instances built without
     # __init__ can safely check onboarding, resume, and release paths.
     _disk_tier_enabled: bool = False
+    _has_host_cache_tier: bool = False
+    disk_prefetch_num_reqs: int = 0
+    _cached_onboard_bytes_per_token: int | None = None
     # Host history pages the smallest rank's pool has for requests once dummy
     # requests are set aside, the most one request can be given; None when no
     # rank offloads sparse history.
@@ -4645,9 +4648,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocation_ready: dict[int, dict[str, torch.cuda.Event]] = {}
         self._request_stats_enabled_ids: set[int] = set()
         self._host_cache_quota = int(host_quota) if host_quota > 0 else 0
+        self._has_host_cache_tier = has_host_cache_tier
         self._disk_tier_enabled = any(
             isinstance(tier, DiskCacheTierConfig) for tier in config.cache_tiers
         )
+        self._cached_onboard_bytes_per_token: int | None = None
         self._context_onboards: dict[int, _ContextOnboard] = {}
         # Completed async disk-to-host onboards stay held until prepare_context_cache() consumes
         # them or the request terminates. Count is bounded by 2 * disk_prefetch_num_reqs.
@@ -10618,6 +10623,10 @@ class KVCacheManagerV2(BaseResourceManager):
             and not req.is_dummy
         )
 
+    def is_completion_waiter(self, request_id: int) -> bool:
+        """Return whether ``request_id`` holds the completion fairness gate."""
+        return self._completion_waiter == request_id
+
     def reserve_context_completion(self, req: LlmRequest) -> bool:
         """Bound a first context chunk before allocating its pages.
 
@@ -16531,9 +16540,10 @@ class KVCacheManagerV2(BaseResourceManager):
     def context_onboard_gating_enabled(self) -> bool:
         """Return whether async disk onboarding can gate context requests."""
         return (
-            getattr(self, "_disk_tier_enabled", False) is True
+            self._disk_tier_enabled
+            and self._has_host_cache_tier
             and bool(self.enable_block_reuse)
-            and getattr(self, "disk_prefetch_num_reqs", 0) > 0
+            and self.disk_prefetch_num_reqs > 0
             and self.can_gate_context_onboards
         )
 
@@ -16680,15 +16690,11 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
     def _estimate_onboard_bytes(self, req: LlmRequest, kv_cache: Optional[_KVCache] = None) -> int:
-        bytes_per_token = 0
-        fn = getattr(self, "get_cache_bytes_per_token", None)
-        if callable(fn):
-            try:
-                val = fn()
-                if isinstance(val, int) and val > 0:
-                    bytes_per_token = val
-            except Exception:
-                bytes_per_token = 0
+        bytes_per_token = self._cached_onboard_bytes_per_token
+        if bytes_per_token is None:
+            val = self.get_cache_bytes_per_token()
+            bytes_per_token = val if isinstance(val, int) and val > 0 else 0
+            self._cached_onboard_bytes_per_token = bytes_per_token
         if bytes_per_token <= 0:
             return 0
         matched = getattr(kv_cache, "num_committed_tokens", None) if kv_cache is not None else None
@@ -16715,12 +16721,6 @@ class KVCacheManagerV2(BaseResourceManager):
         est_bytes = self._estimate_onboard_bytes(req)
         return held_bytes + est_bytes <= byte_budget
 
-    def has_pending_disk_writes(self) -> bool:
-        """Return whether queued host-to-disk writes hold deferred host slots."""
-        if not getattr(self, "_disk_tier_enabled", False):
-            return False
-        return int(self.impl.pending_disk_write_bytes) > 0
-
     @property
     def needs_ready_onboard_protection(self) -> bool:
         """Return whether repeated ready evictions require admission protection."""
@@ -16739,12 +16739,14 @@ class KVCacheManagerV2(BaseResourceManager):
             1 if self.needs_ready_onboard_protection else getattr(self, "disk_prefetch_num_reqs", 0)
         )
 
-    def end_ready_onboard_admission_protection(self) -> None:
+    def end_ready_onboard_admission_protection(self, *, attempted: bool = True) -> None:
         """End single-pass admission protection after scheduling finishes."""
         req_id = getattr(self, "_protected_ready_onboard_req_id", None)
         if req_id is None:
             return
         self._protected_ready_onboard_req_id = None
+        if not attempted:
+            return
         self._ready_onboard_evictions = 0
         failed = getattr(self, "_failed_protected_onboard_ids", None)
         if isinstance(failed, set):
@@ -16874,7 +16876,12 @@ class KVCacheManagerV2(BaseResourceManager):
         waiting on disk reads, and ``OUT_OF_PAGES`` when the host tier cannot absorb
         the prefix.
         """
-        if not self._disk_tier_enabled or not self.enable_block_reuse or not self.can_evict:
+        if not (
+            self._disk_tier_enabled
+            and self._has_host_cache_tier
+            and self.enable_block_reuse
+            and self.can_evict
+        ):
             return ContextOnboardStatus.NO_DISK_WORK
         req_id = req.py_request_id
         if req_id in self._context_onboards:
@@ -16892,7 +16899,8 @@ class KVCacheManagerV2(BaseResourceManager):
             if not ok:
                 ready.pop(req_id, None)
                 onboard.kv_cache.close()
-                return ContextOnboardStatus.OUT_OF_PAGES
+                self.allow_context_onboard_bypass(req_id)
+                return ContextOnboardStatus.NO_DISK_WORK
             status = onboard.kv_cache.poll_disk_reads()
             if status == DiskReadStatus.PENDING:
                 ready.pop(req_id, None)
@@ -16925,7 +16933,8 @@ class KVCacheManagerV2(BaseResourceManager):
             logger.warning(f"prefetch for request {req_id} failed: {error}")
             return ContextOnboardStatus.NO_DISK_WORK
         if kv_cache is None:
-            return ContextOnboardStatus.OUT_OF_PAGES
+            self.allow_context_onboard_bypass(req_id)
+            return ContextOnboardStatus.NO_DISK_WORK
         try:
             status = kv_cache.poll_disk_reads()
             if status == DiskReadStatus.PENDING:
@@ -16969,6 +16978,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if (
             not self._disk_tier_enabled
+            or not self._has_host_cache_tier
             or not self.enable_block_reuse
             or not self.can_evict
             or req.py_request_id in self._context_onboards
@@ -17035,6 +17045,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 skip_request_ids is not None and request_id in skip_request_ids
             ):
                 continue
+            if self.is_completion_waiter(request_id):
+                if self.has_disk_resident_prefix(onboard.request):
+                    ready.pop(request_id, None)
+                    onboard.kv_cache.close()
+                continue
             eff_limit = self._ready_onboard_concurrency_limit()
             at_concurrency_cap = protected_id is not None or (
                 eff_limit > 0 and len(self._context_onboards) >= eff_limit
@@ -17067,7 +17082,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if not ok:
                 ready.pop(request_id, None)
                 onboard.kv_cache.close()
-                oom_requests.append(onboard.request)
+                self.allow_context_onboard_bypass(request_id)
                 continue
             status = onboard.kv_cache.poll_disk_reads()
             if status == DiskReadStatus.PENDING:
@@ -17124,6 +17139,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if (
             not getattr(self, "_disk_tier_enabled", False)
+            or not self._has_host_cache_tier
             or not self.enable_block_reuse
             or not getattr(self, "can_evict", True)
             or getattr(self, "disk_prefetch_num_reqs", 0) <= 0
@@ -17133,7 +17149,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             return False
         req_id = req.py_request_id
-        if self.is_context_onboard_bypassed(req_id):
+        if self.is_context_onboard_bypassed(req_id) or self.is_completion_waiter(req_id):
             return False
         if req_id in self._context_onboards:
             req.py_kv_onboard_pending = True

@@ -140,7 +140,11 @@ def _manager(
     manager = object.__new__(KVCacheManagerV2)
     manager.enable_block_reuse = block_reuse
     manager._disk_tier_enabled = disk_tier_enabled
+    manager._has_host_cache_tier = CacheTier.HOST_MEM in cache_tier_list
     manager._can_evict = can_evict
+    manager._completion_waiter = None
+    manager._completion_waiter_seq = None
+    manager.get_cache_bytes_per_token = lambda: 0
     manager.mapping = SimpleNamespace(
         enable_attention_dp=False,
         tp_size=1 if can_gate else 2,
@@ -223,7 +227,6 @@ def _manager(
         cache_tier_list=list(cache_tier_list),
         any_remote_level_failed=False,
         disk_failure_count=0,
-        pending_disk_write_bytes=0,
         create_kv_cache=Mock(side_effect=list(kv_caches)),
         start_prefetch_reuse=Mock(side_effect=_start_prefetch_reuse),
         prefetch_reuse=Mock(return_value=True),
@@ -275,7 +278,7 @@ def test_start_keeps_the_cache_open_while_reads_are_pending():
     [
         ([DiskReadStatus.OK], True, 0, ContextOnboardStatus.NO_DISK_WORK, 0, 0, 0),
         ([DiskReadStatus.OK], True, 2, ContextOnboardStatus.NO_DISK_WORK, 1, 1, 0),
-        ([DiskReadStatus.PENDING], False, 0, ContextOnboardStatus.OUT_OF_PAGES, 0, 0, 0),
+        ([DiskReadStatus.PENDING], False, 0, ContextOnboardStatus.NO_DISK_WORK, 0, 0, 0),
         ([DiskReadStatus.FAILED], True, 2, ContextOnboardStatus.NO_DISK_WORK, 0, 0, 1),
     ],
 )
@@ -291,6 +294,7 @@ def test_start_closes_or_holds_ready_when_there_is_nothing_to_wait_for(
     kv_cache = _FakeKvCache(statuses, prefetch_result, blocks_migrated=blocks_migrated)
     manager = _manager(kv_cache)
     assert manager.try_start_context_onboard(_request(7)) is expected_status
+    assert manager.is_context_onboard_bypassed(7) is (not prefetch_result)
     assert manager.num_context_onboards == 0
     assert manager.num_ready_context_onboards == expected_ready
     if expected_ready:
@@ -508,6 +512,7 @@ class _OnboardingKvManager:
     def __init__(self, on_disk, limit=1, can_gate=True, disk_tier_enabled=True):
         self.enable_block_reuse = True
         self._disk_tier_enabled = disk_tier_enabled
+        self._has_host_cache_tier = True
         self.disk_prefetch_num_reqs = limit
         self.can_gate_context_onboards = can_gate
         self.kv_cache_map = {}
@@ -517,6 +522,16 @@ class _OnboardingKvManager:
         self.disk_checked = []
         self._finished = []
         self.prefetch_calls = []
+
+    @property
+    def context_onboard_gating_enabled(self):
+        return (
+            self._disk_tier_enabled
+            and self._has_host_cache_tier
+            and self.enable_block_reuse
+            and self.disk_prefetch_num_reqs > 0
+            and self.can_gate_context_onboards
+        )
 
     @property
     def num_context_onboards(self):
@@ -1486,100 +1501,102 @@ def test_cancel_all_context_onboards_closes_ready_and_clears_rebalance_tracking(
     assert not manager.is_context_onboard_bypassed(203)
 
 
-def test_path2a_transient_out_of_pages_defers_and_retries_without_sync_bypass():
-    """Verify host OutOfPagesError keeps the request gated while other work runs."""
+def test_host_oom_bypasses_oversized_request_under_load():
+    """Verify host OutOfPagesError grants bypass under load so peers still onboard."""
     oom_cache = _FakeKvCache([DiskReadStatus.PENDING], prefetch_result=False)
     retry_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK], prefetch_result=True)
-    manager = _manager(oom_cache, retry_cache, prefetch_limit=2)
+    manager = _manager(oom_cache, retry_cache, prefetch_limit=1)
     manager.impl.has_disk_resident_prefix.return_value = True
+    assert not hasattr(manager, "has_pending_disk_writes")
 
     running_req = _context_request(40, is_first_context_chunk=False)
     manager.kv_cache_map[40] = object()
     waiting_req = _context_request(41, lora_task_id=None, cache_salt=None)
-    executor = _executor(manager, [running_req, waiting_req])
+    peer_req = _context_request(42, lora_task_id=None, cache_salt=None)
+    executor = _executor(manager, [running_req, waiting_req, peer_req])
 
-    # Iter 1: Host cannot fit waiting_req yet; running_req is active so do not bypass.
+    # Iter 1: Host cannot fit waiting_req; it bypasses immediately and peer_req onboards.
     PyExecutor._prefetch_for_context_requests(executor)
     assert oom_cache.closed
-    assert waiting_req.py_kv_onboard_pending is True
-    assert not manager.is_context_onboard_bypassed(41)
-    assert manager.num_context_onboards == 0
-
-    # Iter 2: Host frees up and retry starts async onboarding.
-    PyExecutor._prefetch_for_context_requests(executor)
-    assert waiting_req.py_kv_onboard_pending is True
+    assert waiting_req.py_kv_onboard_pending is False
+    assert manager.is_context_onboard_bypassed(41)
+    assert manager.should_defer_context_for_disk_onboard(waiting_req) is False
+    assert peer_req.py_kv_onboard_pending is True
     assert manager.num_context_onboards == 1
     assert not retry_cache.closed
 
-    # Iter 3: Onboard completes.
+    # Iter 2: Peer onboard completes; refresh OOM also bypasses immediately.
     PyExecutor._prefetch_for_context_requests(executor)
-    assert waiting_req.py_kv_onboard_pending is False
+    assert peer_req.py_kv_onboard_pending is False
     assert manager.num_ready_context_onboards == 1
+    retry_cache.prefetch_result = False
+    assert manager.refresh_ready_context_onboards({42}) == ([], [])
+    assert retry_cache.closed and manager.is_context_onboard_bypassed(42)
 
 
-def test_path2b_deadlock_escape_valve_waits_for_pending_writes_then_releases_single_giant_request():
-    """Verify the escape valve waits for pending writes then releases one giant request."""
-    oom_caches = [_FakeKvCache([DiskReadStatus.PENDING], prefetch_result=False) for _ in range(5)]
+def test_completion_waiter_never_gates_and_no_host_tier_skips():
+    """Verify completion waiters bypass gating and missing host tiers skip scanning."""
+    oom_caches = [_FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK]) for _ in range(2)]
     manager = _manager(*oom_caches, prefetch_limit=2)
     manager.impl.has_disk_resident_prefix.return_value = True
     req1 = _context_request(51, lora_task_id=None, cache_salt=None)
     req2 = _context_request(52, lora_task_id=None, cache_salt=None)
     executor = _executor(manager, [req1, req2])
 
-    # Pending write checks read pending_disk_write_bytes without draining I/O counters.
-    sample = _disk_io_sample(
-        read_bytes=4096, write_bytes=8192, read_ops=2, write_ops=3, read_errors=1, write_errors=2
-    )
-    manager.impl.get_and_reset_disk_io_stats = Mock(return_value=sample)
-    manager.impl.pending_disk_write_bytes = 1 << 20
-    assert manager.has_pending_disk_writes() is True
-    assert manager.has_pending_disk_writes() is True
-    manager.impl.get_and_reset_disk_io_stats.assert_not_called()
-    drained = manager.impl.get_and_reset_disk_io_stats(include_pool_stats=True)
-    assert (drained.read_bytes, drained.write_bytes) == (4096, 8192)
-    assert (drained.read_ops, drained.write_ops) == (2, 3)
-    assert (drained.read_errors, drained.write_errors) == (1, 2)
+    assert manager.start_context_onboard(req1) and manager.poll_context_onboards() == [req1]
+    manager._completion_waiter = 51
+    req1.py_kv_onboard_pending = True
 
-    # While pending disk writes drain deferred host slots, keep both requests gated.
     PyExecutor._prefetch_for_context_requests(executor)
-    assert req1.py_kv_onboard_pending is True
-    assert req2.py_kv_onboard_pending is True
-    assert not manager.is_context_onboard_bypassed(51)
-
-    # After pending writes drain to 0 with no other progressing work, release only req1.
-    manager.impl.pending_disk_write_bytes = 0
-    PyExecutor._prefetch_for_context_requests(executor)
+    assert oom_caches[0].closed
     assert req1.py_kv_onboard_pending is False
     assert req2.py_kv_onboard_pending is True
-    assert manager.is_context_onboard_bypassed(51)
-    assert not manager.is_context_onboard_bypassed(52)
+    assert manager.is_context_onboard_inflight(52)
 
-    # The JIT scheduler guard honors the escape-valve bypass so req1 proceeds.
+    # The JIT scheduler guard honors the completion waiter so req1 proceeds.
     assert manager.should_defer_context_for_disk_onboard(req1) is False
     assert manager.should_defer_context_for_disk_onboard(req2) is True
 
+    # Missing host tier disables gating and skips scanning active_requests.
+    class _NoIterList(list):
+        def __iter__(self):
+            raise AssertionError("prefetch must skip scanning without a host cache tier")
 
-def test_path2b_escape_valve_releases_unscheduled_ready_holds_before_bypassing():
-    """Verify the escape valve releases unscheduled ready holds before sync bypass."""
-    held_ready_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
-    oom_cache = _FakeKvCache([DiskReadStatus.PENDING], prefetch_result=False)
-    retry_ok_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK], prefetch_result=True)
-    manager = _manager(held_ready_cache, oom_cache, retry_ok_cache, prefetch_limit=1)
+    no_host = _manager(cache_tier_list=(CacheTier.GPU_MEM, CacheTier.DISK), prefetch_limit=2)
+    assert not no_host.context_onboard_gating_enabled
+    PyExecutor._prefetch_for_context_requests(_executor(no_host, _NoIterList([req1])))
+
+
+def test_byte_refused_throttles_probes_and_bypasses_after_wait(monkeypatch):
+    """Verify byte-refused pending requests throttle disk probes and bypass after wait."""
+    gib, clock = 1 << 30, [100.0]
+    for var in (
+        "TLLM_KV_ONBOARD_BYTE_BUDGET_GIB",
+        "TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION",
+        "TLLM_KV_ONBOARD_RESERVE_SHARE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(py_executor_module.time, "monotonic", lambda: clock[0])
+    held_ready_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.OK])
+    manager = _manager(held_ready_cache, prefetch_limit=4)
+    manager._context_onboard_byte_budget = 25 * gib
+    manager.get_cache_bytes_per_token = lambda: 20 * gib // 1024
     manager.impl.has_disk_resident_prefix.return_value = True
 
-    # Request 61 finished onboarding while waiting on its disagg peer.
     peer_wait_req = _context_request(
         61,
         lora_task_id=None,
         cache_salt=None,
-        state=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER,
-        state_value=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER.value,
-        is_context_init_state=False,
+        prompt_len=512,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_context_init_state=True,
     )
     ready_req = _context_request(
         62,
         lora_task_id=None,
         cache_salt=None,
+        prompt_len=1024,
         state=LlmRequestState.CONTEXT_INIT,
         state_value=LlmRequestState.CONTEXT_INIT.value,
         is_context_init_state=True,
@@ -1601,14 +1618,22 @@ def test_path2b_escape_valve_releases_unscheduled_ready_holds_before_bypassing()
 
     executor = _executor(manager, [peer_wait_req, ready_req])
     executor.scheduler = scheduler
-    # Escape valve releases held_ready_cache and retries ready_req without sync bypass.
     PyExecutor._prefetch_for_context_requests(executor)
-    assert held_ready_cache.closed
-    assert manager.num_ready_context_onboards == 0
-    assert manager.num_context_onboards == 1
     assert ready_req.py_kv_onboard_pending is True
+    p1 = manager.impl.has_disk_resident_prefix.call_count
+    PyExecutor._prefetch_for_context_requests(executor)
+    p2 = manager.impl.has_disk_resident_prefix.call_count
+    assert p2 == p1 + 1
+    for _ in range(3):
+        clock[0] += 0.01
+        PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.impl.has_disk_resident_prefix.call_count == p2
     assert not manager.is_context_onboard_bypassed(62)
-    assert not retry_ok_cache.closed
+
+    clock[0] += py_executor_module._BYTE_BUDGET_BYPASS_WAIT_S
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert ready_req.py_kv_onboard_pending is False
+    assert manager.is_context_onboard_bypassed(62)
 
 
 @pytest.mark.parametrize("already_pending", [False, True], ids=["fresh", "pending_reentry"])
@@ -2125,3 +2150,35 @@ def test_eviction_protection_overrides_shortest_first_and_demotion():
             for r in sched.schedule_request(executor.active_requests, set()).context_requests
         ] == [long_id]
         assert manager._protected_ready_onboard_req_id is None
+
+
+def test_scheduler_preserves_srpt_age_demote_skips_and_protection_across_onboard_and_adp_hold():
+    """Verify onboarding holds keep SRPT age and demotion skips, and ADP hold keeps protection."""
+    _, sched, _ = _make_evicting_onboard_harness(
+        host_capacity=2,
+        prefetch_limit=2,
+        scheduler_kwargs={
+            "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            "srpt_aging": True,
+            "ctx_chunk_config": (None, 64),
+            "context_demote_uncached_tokens": 128,
+        },
+    )
+    req_held = _make_v2_ctx_request(80, prompt_len=256, uncached_prefill_tokens=256)
+    req_held.py_kv_onboard_pending = True
+    sched._ctx_srpt_waiting_since[80] = 0
+    sched._ctx_srpt_arrival_s[80] = 1.0
+    sched._ctx_demote_skips[80] = 3
+    sched._ctx_demote_released.add(80)
+    assert sched.schedule_request([req_held], set()).context_requests == []
+    assert sched._ctx_srpt_waiting_since[80] == 0 and sched._ctx_srpt_arrival_s[80] == 1.0
+    assert sched._ctx_demote_skips[80] == 3 and 80 in sched._ctx_demote_released
+
+    manager, sched_hold, _ = _make_evicting_onboard_harness(host_capacity=2, prefetch_limit=1)
+    manager._ready_onboard_evictions = 2
+    manager._protected_ready_onboard_req_id = 82
+    sched_hold._adp_prefill_hold = True
+    assert sched_hold.schedule_request([_make_v2_ctx_request(82)], set()).context_requests == []
+    assert manager._protected_ready_onboard_req_id is None
+    assert manager._ready_onboard_evictions == 2
+    assert 82 not in manager._failed_protected_onboard_ids

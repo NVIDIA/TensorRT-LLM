@@ -327,6 +327,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _uncharged_park_ids: frozenset[int] = frozenset()
     _ctx_chunk_cost_policy: Optional["ContextChunkCostPolicy"] = None
     _gen_paused_ids: frozenset[int] = frozenset()
+    _onboard_held_ctx_ids: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -934,6 +935,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._adp_prefill_hold = False
         self._adp_prefill_cap: Optional[int] = None
         self._adp_cap_held_tokens = 0
+        self._onboard_held_ctx_ids: frozenset[int] = frozenset()
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
 
@@ -1329,18 +1331,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._store_probes:
             self._prune_store_probes(active_requests)
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
-        gating_onboards = (
-            getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
-        )
-        protected_req_id: int | None = None
-        if gating_onboards:
-            active_requests = drop_context_requests_waiting_for_kv_onboard(active_requests)
-            cand = getattr(self.kv_cache_manager, "_protected_ready_onboard_req_id", None)
-            if isinstance(cand, int) and not isinstance(cand, bool):
-                protected_req_id = cand
-                active_requests = sorted(
-                    active_requests, key=lambda r: r.py_request_id != protected_req_id
-                )
         if self._ctx_srpt_max_wait_passes > 0:
             if self._adp_prefill_hold:
                 if (
@@ -1351,6 +1341,25 @@ class KVCacheV2Scheduler(RequestScheduler):
                     self._ctx_srpt_hold_start_s = time.monotonic()
             else:
                 self._advance_ctx_srpt_clock(active_requests)
+        gating_onboards = (
+            getattr(self.kv_cache_manager, "context_onboard_gating_enabled", False) is True
+        )
+        protected_req_id: int | None = None
+        self._onboard_held_ctx_ids = frozenset()
+        if gating_onboards:
+            filtered_requests = drop_context_requests_waiting_for_kv_onboard(active_requests)
+            if len(filtered_requests) != len(active_requests):
+                kept_ids = {r.py_request_id for r in filtered_requests}
+                self._onboard_held_ctx_ids = frozenset(
+                    r.py_request_id for r in active_requests if r.py_request_id not in kept_ids
+                )
+            active_requests = filtered_requests
+            cand = getattr(self.kv_cache_manager, "_protected_ready_onboard_req_id", None)
+            if isinstance(cand, int) and not isinstance(cand, bool):
+                protected_req_id = cand
+                active_requests = sorted(
+                    active_requests, key=lambda r: r.py_request_id != protected_req_id
+                )
         if self._ctx_only_preempt:
             self._track_launched_context(active_requests)
         # Checked per pass: the manager answers False under attention DP, for a
@@ -1373,10 +1382,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 protected_onboard_req_id=protected_req_id,
             )
         finally:
+            self._onboard_held_ctx_ids = frozenset()
             if protected_req_id is not None and hasattr(
                 self.kv_cache_manager, "end_ready_onboard_admission_protection"
             ):
-                self.kv_cache_manager.end_ready_onboard_admission_protection()
+                self.kv_cache_manager.end_ready_onboard_admission_protection(
+                    attempted=not self._adp_prefill_hold
+                )
         (
             scheduled_encoder,
             scheduled_ctx,
@@ -2322,7 +2334,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
 
         if self._ctx_demote_uncached_tokens:
-            active_ids = {req.py_request_id for req in active_requests}
+            held_ids = self._onboard_held_ctx_ids
+            active_ids = {req.py_request_id for req in active_requests} | held_ids
             if self._adp_prefill_hold:
                 # Preserve demotion counters on hold passes while pruning departed requests.
                 self._ctx_demote_skips = {
@@ -2330,10 +2343,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 }
             else:
                 # Iterations spent demoted. Rebuilt every iteration from the
-                # requests demoted in it, so it cannot leak.
-                self._ctx_demote_skips = {
-                    rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
-                }
+                # requests demoted in it, preserving counts for held onboards.
+                prev_skips = self._ctx_demote_skips
+                self._ctx_demote_skips = {rid: prev_skips.get(rid, 0) + 1 for rid in demoted_ids}
+                for rid in held_ids:
+                    if rid in prev_skips and rid not in self._ctx_demote_skips:
+                        self._ctx_demote_skips[rid] = prev_skips[rid]
             self._ctx_demote_released.intersection_update(active_ids)
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
