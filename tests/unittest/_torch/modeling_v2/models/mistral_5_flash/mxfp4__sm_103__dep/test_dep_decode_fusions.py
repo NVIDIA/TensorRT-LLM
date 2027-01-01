@@ -503,35 +503,112 @@ def test_dep_fused_clamped_relu2_exhaustive_bf16_domain() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. DEP modeling.py Width-Contract & Wiring Verification (AST + Live Exec)
+# 4. DEP Decode Fusion OpWrapper Parity (Live Exec)
 # ---------------------------------------------------------------------------
 
 
-def _extract_dep_modeling_methods(names: tuple[str, ...]) -> dict[str, ast.FunctionDef]:
-    modeling_path = _DEP_DIR / "modeling.py"
-    tree = ast.parse(modeling_path.read_text(encoding="utf-8"), filename=str(modeling_path))
-    found: dict[str, ast.FunctionDef] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in names:
-            found[node.name] = node
-    assert set(found.keys()) == set(names), f"Missing methods: {set(names) - set(found.keys())}"
-    return found
+def test_dep_decode_fusion_op_wrappers_match_reference_across_cells() -> None:
+    """Drive DepClampedRelu2, DepRouterTop10, and DepRouterAndLatentMxfp8 across their CELLS."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep.ops import (
+        decode_fusions as dep_ops,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device="cpu").manual_seed(203)
+
+    assert len(dep_ops.DepClampedRelu2.CELLS) > 0
+    for cell in dep_ops.DepClampedRelu2.CELLS:
+        spec = cell.spec
+        x = torch.randn((spec["rows"], spec["cols"]), generator=gen, dtype=torch.bfloat16).to(
+            device
+        )
+        dep_ops.dep_clamped_relu2.is_valid(x, clamp_value=spec["clamp_value"])
+        got = dep_ops.dep_clamped_relu2(x, clamp_value=spec["clamp_value"])
+        ref = dep_ops.dep_clamped_relu2.reference(x, clamp_value=spec["clamp_value"])
+        torch.testing.assert_close(got.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+    assert len(dep_ops.DepRouterTop10.CELLS) > 0
+    for cell in dep_ops.DepRouterTop10.CELLS:
+        spec = cell.spec
+        logits = torch.randn(
+            (spec["rows"], spec["num_experts"]), generator=gen, dtype=torch.bfloat16
+        ).to(device)
+        bias = (torch.randn(spec["num_experts"], generator=gen, dtype=torch.float32) * 0.25).to(
+            device
+        )
+        kw = dict(
+            topk=spec["topk"],
+            routed_scale=3.16,
+            bias_space=spec["bias_space"],
+            pad_to_12=spec["pad_to_12"],
+        )
+        dep_ops.dep_router_top10.is_valid(logits, bias, **kw)
+        ids_got, w_got = dep_ops.dep_router_top10(logits, bias, **kw)
+        ids_ref, w_ref = dep_ops.dep_router_top10.reference(logits, bias, **kw)
+        assert torch.equal(ids_got, ids_ref)
+        torch.testing.assert_close(w_got, w_ref, atol=1e-4, rtol=1e-4)
+
+    assert len(dep_ops.DepRouterAndLatentMxfp8.CELLS) > 0
+    for cell in dep_ops.DepRouterAndLatentMxfp8.CELLS:
+        spec = cell.spec
+        rows = spec["rows"]
+        lat_dim = spec["latent_dim"]
+        if spec["strided"]:
+            packed = torch.randn((rows, 512 + lat_dim), generator=gen, dtype=torch.bfloat16).to(
+                device
+            )
+            logits = packed[:, :512]
+            latent = packed[:, 512:]
+        else:
+            logits = torch.randn((rows, 512), generator=gen, dtype=torch.bfloat16).to(device)
+            latent = torch.randn((rows, lat_dim), generator=gen, dtype=torch.bfloat16).to(device)
+        bias = (torch.randn(512, generator=gen, dtype=torch.float32) * 0.25).to(device)
+        kw = dict(topk=10, routed_scale=3.16, bias_space=spec["bias_space"], pad_to_12=True)
+        dep_ops.dep_router_and_latent_mxfp8.is_valid(logits, latent, bias, **kw)
+        ids_g, w_g, q_g, sf_g = dep_ops.dep_router_and_latent_mxfp8(logits, latent, bias, **kw)
+        ids_r, w_r, q_r, sf_r = dep_ops.dep_router_and_latent_mxfp8.reference(
+            logits, latent, bias, **kw
+        )
+        assert torch.equal(ids_g, ids_r)
+        torch.testing.assert_close(w_g, w_r, atol=1e-4, rtol=1e-4)
+        assert torch.equal(sf_g, sf_r)
+        torch.testing.assert_close(q_g.float(), q_r.float(), atol=0.0, rtol=0.0)
 
 
 def test_dep_modeling_wiring_and_stack_compat() -> None:
-    """Verify modeling.py wires fused router + clamped_relu2 cleanly and stays SM103 default/b4-mxfp8 ready."""
-    modeling_src = (_DEP_DIR / "modeling.py").read_text(encoding="utf-8")
-    assert "dep_fused_router_top10" in modeling_src
-    assert "dep_fused_clamped_relu2" in modeling_src
-    assert "dep_decode_fusions_enabled" in modeling_src
-    assert 'hasattr(self, "_run_router_and_fc1_latent")' in modeling_src
-    assert "_route_dep_moe" in modeling_src
-    assert "_can_pad_router_to_12_local" in modeling_src
-    assert "sm103_moe_prefill_min_tokens" in modeling_src
-    assert "shared_input_mxfp8" in modeling_src
-    # Must NEVER import from TEP or default target.
-    assert "mxfp4__sm_103__tep" not in modeling_src
-    assert "mxfp4__sm_10x__default" not in modeling_src
+    """Verify DEP decoder routes through DepRouterTop10 and respects padding width contracts."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep import (
+        modeling as dep_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep.ops import (
+        decode_fusions as dep_ops,
+    )
+
+    assert dep_modeling.dep_clamped_relu2 is dep_ops.dep_clamped_relu2
+    assert dep_modeling.dep_router_top10 is dep_ops.dep_router_top10
+    assert dep_modeling.dep_router_and_latent_mxfp8 is dep_ops.dep_router_and_latent_mxfp8
+
+    dec = object.__new__(dep_modeling.Mistral5FlashSm103DepDecoder)
+    dec.topk = 10
+    dec.routed_scale = 3.16
+    dec.router_bias_space = "logit"
+    dec.num_experts = 512
+    dec.moe_ep_size = 4
+    dec._tp_group = [0, 1, 2, 3]
+    dec.packed_experts = {"moe.0": types.SimpleNamespace(num_local_experts=128)}
+    moe_stub = types.SimpleNamespace(prefix="moe.0", router_bias=torch.zeros(512))
+
+    # Empty ADP rank preserves padded width 12 without launching any kernel.
+    empty_ids, empty_w = dec._route_dep_moe(
+        moe_stub,
+        torch.empty((0, 512), dtype=torch.bfloat16),
+        torch.empty((0, 1536)),
+        pad_to_12=True,
+    )
+    assert empty_ids.shape == (0, 12) and empty_w.shape == (0, 12)
+
+    # Multi-rank dp_sizes forbids local pad_to_12 on NCCL fallback.
+    assert not dec._can_pad_router_to_12_local(moe_stub, torch.zeros((4, 1536)), [4, 4, 4, 4])
 
 
 # ---------------------------------------------------------------------------

@@ -38,3 +38,4 @@ class Mistral5FlashMxfp4ForCausalLM(Mistral5FlashForCausalLM):
 
     def load_checkpoint(self, checkpoint_dir: str) -> None:
         load_mistral_5_flash_checkpoint(self, checkpoint_dir)
+        self.post_load_weights()

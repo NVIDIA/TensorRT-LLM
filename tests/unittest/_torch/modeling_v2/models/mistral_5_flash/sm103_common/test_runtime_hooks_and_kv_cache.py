@@ -558,7 +558,9 @@ def _load_b4_modules():
             "Sm103MXFP8DraftHead", (), {"__init__": lambda self, inner: None}
         )
         logits_mod.Sm103TepDraftSharedHead = type(  # type: ignore[attr-defined]
-            "Sm103TepDraftSharedHead", (), {"__init__": lambda self, base: None}
+            "Sm103TepDraftSharedHead",
+            (),
+            {"__init__": lambda self, base, *, gather_output=True: None},
         )
         logits_mod.sm103_fused_target_argmax_enabled = lambda: True  # type: ignore[attr-defined]
         logits_mod.sm103_fused_target_argmax_min_rows = lambda: 32  # type: ignore[attr-defined]
@@ -642,6 +644,8 @@ def _make_routing_inputs(
         gdp_conv_kernel=4,
         num_key_value_heads=1,
         head_dim=256,
+        index_n_heads=8,
+        index_head_dim=128,
         tie_word_embeddings=False,
         mlp_hidden_act="relu2",
         activation_clamp_value=7.0,
@@ -844,3 +848,69 @@ def test_all_runtime_hooks_fields_exist_in_engine_definition() -> None:
     hooks = sm103_cm.get_sm103_runtime_hooks()
     for f in fields(hooks):
         assert f.name in valid_fields
+
+
+@pytest.mark.cpu_only
+def test_f5_pdl_env_resolved_once_and_draft_shared_head_is_immutable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F5: PDL env resolved once (not per launch) and draft shared head never mutated per step."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm import (
+        low_m_bf16,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm import (
+        gdp_decode_tep_v2,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.logits import (
+        Sm103Fp32LogitsProcessor,
+        Sm103TepDraftSharedHead,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.mtp import (
+        Sm103DraftModel,
+    )
+
+    pdl_before = low_m_bf16.sm103_low_m_bf16_pdl_enabled()
+    gdp_pdl_before = gdp_decode_tep_v2.sm103_tep_gdp_v2_pdl_enabled()
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0" if pdl_before else "1")
+    assert low_m_bf16.sm103_low_m_bf16_pdl_enabled() == pdl_before
+    assert gdp_decode_tep_v2.sm103_tep_gdp_v2_pdl_enabled() == gdp_pdl_before
+
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _RecordingBase(Sm103Fp32LogitsProcessor):
+        def __init__(self) -> None:
+            pass
+
+        def __call__(
+            self,
+            hidden_states: Any,
+            lm_head: Any,
+            attn_metadata: Any,
+            return_context_logits: bool = False,
+            **kwargs: Any,
+        ) -> Any:
+            seen_kwargs.append(dict(kwargs))
+            return hidden_states
+
+    base = _RecordingBase()
+    draft_model = Sm103DraftModel(
+        core=types.SimpleNamespace(w={}), lm_head=object(), logits_processor=base
+    )
+    gather_head = draft_model.mtp_layers[0].shared_head
+    assert isinstance(gather_head, Sm103TepDraftSharedHead)
+    assert not hasattr(gather_head, "_greedy_draft_shard_mode")
+    assert gather_head.gather_output is True
+
+    shard_view = draft_model.for_step(gather_output=False)
+    gather_view = draft_model.for_step(gather_output=True)
+    assert gather_view is draft_model
+    assert shard_view is not draft_model
+    assert shard_view.mtp_layers[0].shared_head.gather_output is False
+    assert draft_model.mtp_layers[0].shared_head.gather_output is True
+
+    dummy = torch.zeros((2, 4), dtype=torch.bfloat16)
+    shard_view.mtp_layers[0].shared_head(dummy, None, None, True)
+    gather_view.mtp_layers[0].shared_head(dummy, None, None, True)
+    assert seen_kwargs[0].get("gather_output") is False
+    assert "gather_output" not in seen_kwargs[1]
+    assert draft_model.mtp_layers[0].shared_head.gather_output is True

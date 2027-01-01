@@ -13,3 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """SM103 TEP-specific OpWrapper package for Mistral 5 Flash."""
+
+from .decode_fusions import (
+    TepClampedRelu2,
+    TepRouterAndLatentMxfp8,
+    TepRouterTop10Pad12,
+    tep_clamped_relu2,
+    tep_router_and_latent_mxfp8,
+    tep_router_top10_pad12,
+)
+
+__all__ = [
+    "TepClampedRelu2",
+    "TepRouterAndLatentMxfp8",
+    "TepRouterTop10Pad12",
+    "tep_clamped_relu2",
+    "tep_router_and_latent_mxfp8",
+    "tep_router_top10_pad12",
+]

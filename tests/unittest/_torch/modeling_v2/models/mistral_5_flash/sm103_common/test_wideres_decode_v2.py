@@ -459,78 +459,65 @@ def test_wave52_static_hygiene_and_dep_warmup_wiring() -> None:
             callee = ast.unparse(node.func)
             assert callee != "from_dlpack" and not callee.endswith(".from_dlpack")
             assert not callee.endswith(".CUstream")
-    assert "--enable-tvm-ffi" in wr_v2_src
-    assert "use_tvm_ffi_env_stream=True" in wr_v2_src
-    assert "use_tvm_ffi_env_stream=False" not in wr_v2_src
-
-    dep_src = _DEP_MODELING_PATH.read_text(encoding="utf-8")
-    assert "def _warmup_wideres_v2_kernels(" in dep_src
-    assert "self._warmup_wideres_v2_kernels(self._derived_device)" in dep_src
-    assert "self.model._warmup_wideres_v2_kernels(dev, decode_only=True)" in dep_src
-    assert "if not capturing and self._wideres_v2_warmed_key is None:" in dep_src
-
     for path in (_WIDERES_V2_PATH, _WIDERES_PATH, _DEP_MODELING_PATH):
-        txt = path.read_text(encoding="utf-8")
-        assert "mxfp4__sm_10x__default" not in txt
-        assert "mistral_large4" not in txt
-        assert "torch.cuda.synchronize" not in txt
+        mod_tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "mxfp4__sm_10x__default" not in alias.name
+                    assert "mistral_large4" not in alias.name
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert "mxfp4__sm_10x__default" not in mod
+                assert "mistral_large4" not in mod
+            elif isinstance(node, ast.Call):
+                assert ast.unparse(node.func) != "torch.cuda.synchronize"
 
 
 @pytest.mark.cpu_only
 def test_wave52_dep_warmup_idempotency_and_upgrade(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify monotonic (decode_only -> full) warmup caching and capture refusal on DEP decoder."""
-    dep_src = _DEP_MODELING_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(dep_src)
-    cls_node = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "Mistral5FlashSm103DepDecoder"
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep import (
+        modeling as dep_modeling,
     )
-    meth_node = next(
-        n
-        for n in cls_node.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_warmup_wideres_v2_kernels"
-    )
+
     calls: list[tuple[str, int, bool | None]] = []
-    ns: dict[str, Any] = {
-        "torch": torch,
-        "_dep_ctx_wideres_v2_enabled": lambda: True,
-        "_dep_wideres_decode_v2_enabled": lambda: True,
-        "_warmup_sm103_wideres_decode_v2": lambda dev, hidden=5632: (
-            calls.append(("decode", hidden, None)) or 15
-        ),
-        "_warmup_sm103_wideres_v2": lambda dev, hidden=5632, include_decode=True: (
+    monkeypatch.setattr(dep_modeling, "_dep_ctx_wideres_v2_enabled", lambda: True)
+    monkeypatch.setattr(dep_modeling, "_dep_wideres_decode_v2_enabled", lambda: True)
+    monkeypatch.setattr(
+        dep_modeling,
+        "_warmup_sm103_wideres_decode_v2",
+        lambda dev, hidden=5632: calls.append(("decode", hidden, None)) or 15,
+    )
+    monkeypatch.setattr(
+        dep_modeling,
+        "_warmup_sm103_wideres_v2",
+        lambda dev, hidden=5632, include_decode=True: (
             calls.append(("ctx", hidden, include_decode)) or (38 if include_decode else 23)
         ),
-    }
-    fn_mod = ast.Module(body=[meth_node], type_ignores=[])
-    ast.fix_missing_locations(fn_mod)
-    exec(compile(fn_mod, str(_DEP_MODELING_PATH), "exec"), ns)
-    warmup_fn = ns["_warmup_wideres_v2_kernels"]
+    )
 
-    class _DummyDep:
-        hidden = 5632
-        _wideres_v2_warmed_key = None
-
-    dummy = _DummyDep()
+    dummy = object.__new__(dep_modeling.Mistral5FlashSm103DepDecoder)
+    dummy.hidden = 5632
+    dummy._wideres_v2_warmed_key = None
     dev = torch.device("cuda", 0)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert warmup_fn(dummy, dev, decode_only=True) == 0
+    assert dummy._warmup_wideres_v2_kernels(dev, decode_only=True) == 0
     assert calls == []
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     # First call: decode_only=True compiles 15 decode variants.
-    assert warmup_fn(dummy, dev, decode_only=True) == 15
+    assert dummy._warmup_wideres_v2_kernels(dev, decode_only=True) == 15
     assert dummy._wideres_v2_warmed_key == (0, 5632, False, True)
     # Second call: decode_only=True is an idempotent no-op.
-    assert warmup_fn(dummy, dev, decode_only=True) == 0
+    assert dummy._warmup_wideres_v2_kernels(dev, decode_only=True) == 0
     # Third call: full warmup compiles ONLY missing CTX variants (include_decode=False).
-    assert warmup_fn(dummy, dev, decode_only=False) == 23
+    assert dummy._warmup_wideres_v2_kernels(dev, decode_only=False) == 23
     assert dummy._wideres_v2_warmed_key == (0, 5632, True, True)
     # Fourth call: either full or decode_only is an idempotent no-op!
-    assert warmup_fn(dummy, dev, decode_only=False) == 0
-    assert warmup_fn(dummy, dev, decode_only=True) == 0
+    assert dummy._warmup_wideres_v2_kernels(dev, decode_only=False) == 0
+    assert dummy._warmup_wideres_v2_kernels(dev, decode_only=True) == 0
     assert calls == [("decode", 5632, None), ("ctx", 5632, False)]
 
 

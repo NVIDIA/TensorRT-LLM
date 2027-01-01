@@ -29,7 +29,6 @@ from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm.functional import AllReduceStrategy
 
 from ..attention_metadata import attention_step_args
-from ..ops.moe.mxfp4_clamped_relu2 import clamped_relu2
 from ..sm103_common import layer_views as _sm103_layer_views
 
 try:
@@ -122,13 +121,7 @@ from ..sm103_common.layer_views import (
     sigmoid_logit_bias_routing,
 )
 from ..sm103_common.mtp import Sm103MTPEagleWorker
-from .kernels.decode_fusions import (
-    DEP_ROUTER_QUANT_MAX_ROWS,  # noqa: F401
-    dep_decode_fusions_enabled,
-    dep_fused_clamped_relu2,
-    dep_fused_router_and_latent_mxfp8,  # noqa: F401
-    dep_fused_router_top10,
-)
+from .kernels.decode_fusions import DEP_ROUTER_QUANT_MAX_ROWS  # noqa: F401
 from .ops.adp_vocab_head import DEFAULT_MAX_ROWS as _ADP_HEAD_DEFAULT_MAX_ROWS
 from .ops.adp_vocab_head import MODE_SHARD_ARGMAX as _MODE_SHARD_ARGMAX
 from .ops.adp_vocab_head import MODE_SHARD_FP32 as _MODE_SHARD_FP32
@@ -143,6 +136,7 @@ from .ops.adp_vocab_head import (
     reserve_adp_head_workspace,
     select_adp_head_mode,
 )
+from .ops.decode_fusions import dep_clamped_relu2, dep_router_and_latent_mxfp8, dep_router_top10
 from .ops.ep_moe_fused import (
     Ml5EpMoeFused,
     dep_ep_a2a_v2_enabled,  # noqa: F401
@@ -681,8 +675,8 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
                 torch.empty((0, out_k), dtype=torch.int32, device=router_logits.device),
                 torch.empty((0, out_k), dtype=torch.float32, device=router_logits.device),
             )
-        if dep_decode_fusions_enabled() and router_logits.is_cuda:
-            return dep_fused_router_top10(
+        if router_logits.is_cuda:
+            return dep_router_top10(
                 router_logits,
                 moe.router_bias,
                 topk=topk,
@@ -730,13 +724,16 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
         if rows > 1024 or rows >= sm103_moe_prefill_min_tokens():
             return False
         packed = self.packed_experts[moe.prefix]
-        return (
-            _sm103_layer_views.sm103_moe_backend() != "baseline"
-            and self.num_experts == 512
-            and self.topk == 10
-            and packed.num_local_experts * self.moe_ep_size <= 512
-            and _sm103_layer_views.is_sm103_cutedsl_moe_available(latent_in.device, packed)
-        )
+        if (
+            self.num_experts != 512
+            or self.topk != 10
+            or packed.num_local_experts * self.moe_ep_size > 512
+        ):
+            return False
+        if hasattr(self, "_resolve_sm103_moe_dispatch"):
+            use_cutedsl, _ = self._resolve_sm103_moe_dispatch(moe.prefix, latent_in.device, packed)
+            return use_cutedsl
+        return bool(_sm103_layer_views.is_sm103_cutedsl_moe_available(latent_in.device, packed))
 
     def _run_routed_branch_push_a2a(
         self,
@@ -764,21 +761,13 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
         assert self._ep_moe_fused is not None
         packed = self.packed_experts[moe.prefix]
         rows = int(shortcut_input.shape[0])
-        _v2_fn = globals().get("dep_ep_a2a_v2_enabled")
-        _rq_fn = globals().get("dep_fused_router_and_latent_mxfp8")
-        _rq_max = int(globals().get("DEP_ROUTER_QUANT_MAX_ROWS", 512))
         _ep_sz = len(dp_sizes) if dp_sizes else int(getattr(self, "moe_ep_size", 1))
-        try:
-            _v2_on = bool(_v2_fn(ep_size=_ep_sz)) if _v2_fn is not None else False
-        except TypeError:
-            _v2_on = bool(_v2_fn()) if _v2_fn is not None else False
+        _v2_on = bool(dep_ep_a2a_v2_enabled(ep_size=_ep_sz))
         fuse_router_quant = (
             _v2_on
-            and _rq_fn is not None
-            and dep_decode_fusions_enabled()
             and shortcut_input.is_cuda
             and shortcut_input.dtype == torch.bfloat16
-            and 0 < rows <= _rq_max
+            and 0 < rows <= int(DEP_ROUTER_QUANT_MAX_ROWS)
             and int(getattr(self, "latent", 0)) == 1536
             and int(getattr(self, "num_experts", 0)) == 512
             and int(getattr(self, "topk", 0)) == 10
@@ -802,15 +791,16 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
         prequant_x_fp8: torch.Tensor | None = None
         prequant_x_sf: torch.Tensor | None = None
         if fuse_router_quant:
-            assert _rq_fn is not None
-            selected_experts, final_scales, prequant_x_fp8, prequant_x_sf = _rq_fn(
-                router_logits,
-                latent_in,
-                moe.router_bias,
-                topk=int(self.topk),
-                routed_scale=self.routed_scale,
-                bias_space=self.router_bias_space,
-                pad_to_12=True,
+            selected_experts, final_scales, prequant_x_fp8, prequant_x_sf = (
+                dep_router_and_latent_mxfp8(
+                    router_logits,
+                    latent_in,
+                    moe.router_bias,
+                    topk=int(self.topk),
+                    routed_scale=self.routed_scale,
+                    bias_space=self.router_bias_space,
+                    pad_to_12=True,
+                )
             )
         else:
             selected_experts, final_scales = self._route_dep_moe(
@@ -856,11 +846,7 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
                 moe.shared_up,
                 weight_t=moe.shared_up_t,
             )
-        shared_up = (
-            dep_fused_clamped_relu2(shared_up_raw, clamp_value=self.activation_clamp_value)
-            if dep_decode_fusions_enabled()
-            else clamped_relu2(shared_up_raw, clamp_value=self.activation_clamp_value)
-        )
+        shared_up = dep_clamped_relu2(shared_up_raw, clamp_value=self.activation_clamp_value)
         return self._reduce_shared(
             linear_bf16_or_ref(
                 shared_up,
@@ -952,7 +938,7 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
             )
             return routed_out + shared_out
 
-        if not dep_decode_fusions_enabled() or not routed_input.is_cuda:
+        if not routed_input.is_cuda:
             return super()._run_moe_view(
                 moe,
                 routed_input,
@@ -1200,11 +1186,7 @@ class Mistral5FlashSm103DepDecoder(Sm103BaseDecoder):
                     layer.mlp_up,
                     weight_t=layer.mlp_up_t,
                 )
-                up = (
-                    dep_fused_clamped_relu2(up_raw, clamp_value=self.activation_clamp_value)
-                    if dep_decode_fusions_enabled()
-                    else clamped_relu2(up_raw, clamp_value=self.activation_clamp_value)
-                )
+                up = dep_clamped_relu2(up_raw, clamp_value=self.activation_clamp_value)
                 update = self._reduce_mixer(
                     linear_bf16_or_ref(
                         up,

@@ -553,11 +553,18 @@ def test_triton_39_ast_hygiene_and_stack_v6_compatibility() -> None:
                 f"{path.name}:{node.lineno} @triton.jit {node.name} leaks globals {leaked}"
             )
 
-    # Verify modeling.py preserves SM103 default/v6b compatibility (_run_router_and_fc1_latent hook).
-    modeling_src = (_TEP_DIR / "modeling.py").read_text(encoding="utf-8")
-    assert 'hasattr(self, "_run_router_and_fc1_latent")' in modeling_src
-    assert "_route_tep_moe" in modeling_src
-    assert "tep_fused_clamped_relu2" in modeling_src
+    # Verify TEP modeling exports and wires local OpWrappers cleanly.
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep import (
+        modeling as tep_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep.ops import (
+        decode_fusions as tep_ops,
+    )
+
+    assert tep_modeling.tep_clamped_relu2 is tep_ops.tep_clamped_relu2
+    assert tep_modeling.tep_router_top10_pad12 is tep_ops.tep_router_top10_pad12
+    assert tep_modeling.tep_router_and_latent_mxfp8 is tep_ops.tep_router_and_latent_mxfp8
+    assert hasattr(tep_modeling.Mistral5FlashSm103TepDecoder, "_route_tep_moe")
 
     # Verify real Modeling V2 CBTS family isolation checks pass.
     ci_path = _REPO_ROOT / "tests/unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py"
@@ -580,35 +587,14 @@ def test_f4_f5_router_eligibility_guard_contiguous_pad_false_and_do_not_speciali
     """[F4 & F5] Verify num_local_experts*ep<=512 guard, contiguous pad_to_12=False, and do_not_specialize."""
     _, _, df_mod, _ = _load_tep_modules()
 
-    # 1. [F4a] modeling.py::_route_tep_moe mirrors packed.num_local_experts * self.moe_ep_size <= 512.
-    modeling_path = _TEP_DIR / "modeling.py"
-    modeling_src = modeling_path.read_text(encoding="utf-8")
-    assert "packed.num_local_experts * self.moe_ep_size <= 512" in modeling_src
-
-    # Execute the exact `_route_tep_moe` eligibility method on a lightweight stub to verify that
-    # `num_local_experts * moe_ep_size > 512` forces `pad_to_12=False` (never passing [M, 12] to baseline!).
-    m_tree = ast.parse(modeling_src, filename=str(modeling_path))
-    route_fn = None
-    for node in ast.walk(m_tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_route_tep_moe":
-            route_fn = node
-            break
-    assert route_fn is not None
+    # 1. [F4a] Execute real Mistral5FlashSm103TepDecoder._route_tep_moe on a lightweight stub to
+    #    verify that `num_local_experts * moe_ep_size > 512` or prefill rows >= prefill_min
+    #    forces `pad_to_12=False` (never passing [M, 12] to baseline!).
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep import (
+        modeling as tep_modeling,
+    )
 
     seen_pad_flags: list[bool] = []
-
-    class _FakeLayerViews:
-        @staticmethod
-        def sm103_moe_backend() -> str:
-            return "auto"
-
-        @staticmethod
-        def is_sm103_cutedsl_moe_available(dev, packed) -> bool:
-            return True
-
-        @staticmethod
-        def sm103_moe_prefill_min_tokens() -> int:
-            return 2048
 
     def _spy_router(logits, bias, *, topk, routed_scale, bias_space, pad_to_12):
         seen_pad_flags.append(bool(pad_to_12))
@@ -616,16 +602,14 @@ def test_f4_f5_router_eligibility_guard_contiguous_pad_false_and_do_not_speciali
             (logits.shape[0], 12 if pad_to_12 else topk), dtype=torch.int32
         ), torch.zeros((logits.shape[0], 12 if pad_to_12 else topk), dtype=torch.float32)
 
-    ns = {
-        "torch": torch,
-        "_sm103_layer_views": _FakeLayerViews,
-        "tep_decode_fusions_enabled": lambda: True,
-        "tep_fused_router_top10_pad12": _spy_router,
-        "sigmoid_logit_bias_routing": lambda *a, **kw: (None, None),
-        "MoeLayerView": object,
-    }
-    exec(compile(ast.Module(body=[route_fn], type_ignores=[]), str(modeling_path), "exec"), ns)
-    bound_route = ns["_route_tep_moe"]
+    monkeypatch.setattr(tep_modeling, "tep_router_top10_pad12", _spy_router)
+    monkeypatch.setattr(
+        tep_modeling._sm103_layer_views, "is_sm103_cutedsl_moe_available", lambda _d, _p: True
+    )
+    monkeypatch.setattr(
+        tep_modeling._sm103_layer_views, "sm103_moe_prefill_min_tokens", lambda: 2048
+    )
+    bound_route = tep_modeling.Mistral5FlashSm103TepDecoder._route_tep_moe
 
     class _FakeCudaTensor:
         is_cuda = True
@@ -647,7 +631,7 @@ def test_f4_f5_router_eligibility_guard_contiguous_pad_false_and_do_not_speciali
     moe_stub = types.SimpleNamespace(prefix="moe.0", router_bias=torch.zeros(512))
     # 128 * 4 == 512, T=4 < 2048 -> eligible for CuTe-DSL pad_to_12=True.
     bound_route(_StubDecoder(128), moe_stub, _FakeCudaTensor(), _FakeCudaTensor())
-    # 129 * 4 == 516 > 512 -> MUST pass pad_to_12=False (mirroring _should_use_sm103_cutedsl_moe).
+    # 129 * 4 == 516 > 512 -> MUST pass pad_to_12=False.
     bound_route(_StubDecoder(129), moe_stub, _FakeCudaTensor(), _FakeCudaTensor())
     # Challenger [L2]: T=2048 >= sm103_moe_prefill_min_tokens() -> MUST pass pad_to_12=False!
     prefill_fake = _FakeCudaTensor()
@@ -684,6 +668,7 @@ def test_f4_f5_router_eligibility_guard_contiguous_pad_false_and_do_not_speciali
         def is_contiguous(self) -> bool:
             return True
 
+    orig_router_kernel = df_mod._tep_fused_router_512_top10_pad12_kernel
     monkeypatch.setattr(df_mod, "_HAS_TRITON", True)
     monkeypatch.setattr(df_mod, "tep_decode_fusions_enabled", lambda: True)
     monkeypatch.setattr(df_mod, "_tep_fused_router_512_top10_pad12_kernel", _MockKernel())
@@ -712,10 +697,10 @@ def test_f4_f5_router_eligibility_guard_contiguous_pad_false_and_do_not_speciali
     assert w12.shape == (4, 12) and w12.is_contiguous() and w12.stride() == (12, 1)
     assert launched_calls[-1]["kwargs"]["OUT_K"] == 12
 
-    # 3. [F5] Verify do_not_specialize on both Triton kernels in decode_fusions.py.
-    df_src = (_TEP_DIR / "kernels/decode_fusions.py").read_text(encoding="utf-8")
-    assert '@triton.jit(do_not_specialize=["n_cols"])' in df_src
-    assert '@triton.jit(do_not_specialize=["stride_m"])' in df_src
+    # 3. [F5] Verify do_not_specialize runtime metadata on Triton kernels in decode_fusions.py.
+    if orig_router_kernel is not None:
+        assert "n_cols" in df_mod._tep_clamped_relu2_kernel.do_not_specialize
+        assert "stride_m" in orig_router_kernel.do_not_specialize
 
 
 def test_offline_sm103a_triton_ptx_sass_zero_spills() -> None:
@@ -993,3 +978,72 @@ def test_offline_sm103a_cutedsl_lamport_ptx_sass_zero_spills_and_pdl_cfg() -> No
             assert "0 bytes spill stores, 0 bytes spill loads" in proc.stderr, (
                 f"{name} had register spills:\n{proc.stderr}"
             )
+
+
+def test_tep_decode_fusion_op_wrappers_match_reference_across_cells() -> None:
+    """Drive TepClampedRelu2, TepRouterTop10Pad12, and TepRouterAndLatentMxfp8 across their CELLS."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep.ops import (
+        decode_fusions as tep_ops,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device="cpu").manual_seed(103)
+
+    assert len(tep_ops.TepClampedRelu2.CELLS) > 0
+    for cell in tep_ops.TepClampedRelu2.CELLS:
+        spec = cell.spec
+        x = torch.randn((spec["rows"], spec["cols"]), generator=gen, dtype=torch.bfloat16).to(
+            device
+        )
+        tep_ops.tep_clamped_relu2.is_valid(x, clamp_value=spec["clamp_value"])
+        got = tep_ops.tep_clamped_relu2(x, clamp_value=spec["clamp_value"])
+        ref = tep_ops.tep_clamped_relu2.reference(x, clamp_value=spec["clamp_value"])
+        torch.testing.assert_close(got.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+    assert len(tep_ops.TepRouterTop10Pad12.CELLS) > 0
+    for cell in tep_ops.TepRouterTop10Pad12.CELLS:
+        spec = cell.spec
+        logits = torch.randn(
+            (spec["rows"], spec["num_experts"]), generator=gen, dtype=torch.bfloat16
+        ).to(device)
+        bias = (torch.randn(spec["num_experts"], generator=gen, dtype=torch.float32) * 0.25).to(
+            device
+        )
+        kw = dict(
+            topk=spec["topk"],
+            routed_scale=3.16,
+            bias_space=spec["bias_space"],
+            pad_to_12=spec["pad_to_12"],
+        )
+        tep_ops.tep_router_top10_pad12.is_valid(logits, bias, **kw)
+        ids_got, w_got = tep_ops.tep_router_top10_pad12(logits, bias, **kw)
+        ids_ref, w_ref = tep_ops.tep_router_top10_pad12.reference(logits, bias, **kw)
+        assert torch.equal(ids_got, ids_ref)
+        torch.testing.assert_close(w_got, w_ref, atol=1e-4, rtol=1e-4)
+
+    assert len(tep_ops.TepRouterAndLatentMxfp8.CELLS) > 0
+    for cell in tep_ops.TepRouterAndLatentMxfp8.CELLS:
+        spec = cell.spec
+        rows = spec["rows"]
+        lat_dim = spec["latent_dim"]
+        if spec["strided"]:
+            packed = torch.randn((rows, 512 + lat_dim), generator=gen, dtype=torch.bfloat16).to(
+                device
+            )
+            logits = packed[:, :512]
+            latent = packed[:, 512:]
+        else:
+            logits = torch.randn((rows, 512), generator=gen, dtype=torch.bfloat16).to(device)
+            latent = torch.randn((rows, lat_dim), generator=gen, dtype=torch.bfloat16).to(device)
+        bias = (torch.randn(512, generator=gen, dtype=torch.float32) * 0.25).to(device)
+        kw = dict(topk=10, routed_scale=3.16, bias_space=spec["bias_space"], pad_to_12=True)
+        tep_ops.tep_router_and_latent_mxfp8.is_valid(logits, latent, bias, **kw)
+        ids_g, w_g, q_g, sf_g = tep_ops.tep_router_and_latent_mxfp8(logits, latent, bias, **kw)
+        ids_r, w_r, q_r, sf_r = tep_ops.tep_router_and_latent_mxfp8.reference(
+            logits, latent, bias, **kw
+        )
+        assert torch.equal(ids_g, ids_r)
+        torch.testing.assert_close(w_g, w_r, atol=1e-4, rtol=1e-4)
+        assert q_g is not None and sf_g is not None and q_r is not None and sf_r is not None
+        assert torch.equal(sf_g, sf_r)
+        torch.testing.assert_close(q_g.float(), q_r.float(), atol=0.0, rtol=0.0)

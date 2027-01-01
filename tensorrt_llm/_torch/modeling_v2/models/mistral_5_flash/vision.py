@@ -24,6 +24,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from tensorrt_llm._torch.configs.mistral_5_flash import Mistral5FlashVisionConfig
+from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 VISION_WEIGHT_PREFIXES = (
@@ -31,6 +32,87 @@ VISION_WEIGHT_PREFIXES = (
     "pre_mm_projector_norm.",
     "patch_merger.",
     "vision_language_adapter.",
+)
+
+# Head sizes supported by `thop_attention` in encoder-only bidirectional FMHA mode
+# (production Pixtral vision config uses head_dim=128).
+_THOP_VISION_HEAD_DIMS = frozenset((64, 72, 80, 96, 128, 256))
+
+# `thop_attention` encoder-only mode: no KV cache pool, bidirectional padding mask
+# (`mask_type=0`) confining each image segment to itself.
+_VISION_THOP_CALL_CONSTANTS: dict[str, Any] = dict(
+    k=None,
+    v=None,
+    output_sf=None,
+    kv_cache_block_offsets=None,
+    host_kv_cache_pool_pointers=None,
+    host_kv_cache_pool_mapping=None,
+    tokens_per_block=None,
+    use_paged_context_fmha=False,
+    is_fused_qkv=True,
+    update_kv_cache=True,
+    predicted_tokens_per_seq=1,
+    local_layer_idx=0,
+    max_context_q_len_override=None,
+    cache_indirection=None,
+    kv_scale_orig_quant=None,
+    kv_scale_quant_orig=None,
+    out_scale=None,
+    quant_mode=0,
+    beam_width=1,
+    mask_type=0,
+    q_scaling=1.0,
+    position_embedding_type=0,
+    rotary_inv_freq=None,
+    rotary_cos_sin=None,
+    rope_dim=0,
+    rope_base=10000.0,
+    rope_scale_type=0,
+    rope_scale=1.0,
+    rope_short_m_scale=1.0,
+    rope_long_m_scale=1.0,
+    rope_max_positions=1024,
+    rope_original_max_positions=1024,
+    attention_input_type=0,
+    is_mla_enable=False,
+    chunked_prefill_buffer_batch_size=1,
+    attention_sinks=None,
+    block_ids_per_seq=None,
+    latent_cache=None,
+    q_pe=None,
+    q_lora_rank=None,
+    kv_lora_rank=None,
+    qk_nope_head_dim=None,
+    qk_rope_head_dim=None,
+    v_head_dim=None,
+    rope_append=None,
+    attention_chunk_size=None,
+    softmax_stats_tensor=None,
+    is_spec_decoding_enabled=False,
+    use_spec_decoding=False,
+    is_spec_dec_tree=False,
+    spec_decoding_generation_lengths=None,
+    spec_decoding_position_offsets=None,
+    spec_decoding_packed_mask=None,
+    spec_decoding_bl_tree_mask_offset=None,
+    spec_decoding_bl_tree_mask=None,
+    spec_bl_tree_first_sparse_mask_offset_kv=None,
+    sparse_kv_indices=None,
+    sparse_kv_offsets=None,
+    sparse_attn_indices=None,
+    sparse_attn_offsets=None,
+    sparse_attn_indices_block_size=0,
+    mrope_rotary_cos_sin=None,
+    mrope_position_deltas=None,
+    helix_position_offsets=None,
+    helix_is_inactive_rank=None,
+    is_cross=False,
+    cross_kv=None,
+    relative_attention_bias=None,
+    relative_attention_max_distance=0,
+    kv_norm_weight=None,
+    kv_norm_eps=1e-6,
+    skip_correction_threshold=0.0,
 )
 
 
@@ -215,6 +297,7 @@ class Mistral5FlashVisionFrontend(nn.Module):
         self.rms_norm_eps = vision_config.rms_norm_eps
         self.tanh_approximate = vision_config.projector_gelu_tanh_approximate
         self.w: dict[str, torch.Tensor] = {}
+        self._attn_ws: torch.Tensor | None = None
 
     def load_weights(self, weights: Mapping[str, torch.Tensor]) -> None:
         """Load vision tower and multimodal projector tensors onto the active device."""
@@ -288,18 +371,13 @@ class Mistral5FlashVisionFrontend(nn.Module):
             return cos_parts[0], sin_parts[0]
         return torch.cat(cos_parts, dim=0), torch.cat(sin_parts, dim=0)
 
-    @staticmethod
-    def _build_block_diagonal_mask(
-        patch_counts: Sequence[int],
-        device: torch.device,
-    ) -> torch.Tensor:
-        """Build a ``[1, 1, total_patches, total_patches]`` boolean mask isolating each image."""
-        doc_ids = torch.repeat_interleave(
-            torch.arange(len(patch_counts), device=device, dtype=torch.int32),
-            torch.tensor(patch_counts, device=device, dtype=torch.int32),
+    def _use_thop_attention(self, x: torch.Tensor) -> bool:
+        """Use variable-length fused FMHA (`thop_attention`) for BF16/FP16 CUDA vision batches."""
+        return (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.head_dim in _THOP_VISION_HEAD_DIMS
         )
-        total = int(doc_ids.numel())
-        return (doc_ids.unsqueeze(0) == doc_ids.unsqueeze(1)).view(1, 1, total, total)
 
     def _merge_patches(
         self,
@@ -363,9 +441,16 @@ class Mistral5FlashVisionFrontend(nn.Module):
         cos, sin = self._build_packed_rope(grid_sizes, device)
 
         uniform_seq_len = len(set(patch_counts)) == 1
-        attn_mask = (
-            None if uniform_seq_len else self._build_block_diagonal_mask(patch_counts, device)
-        )
+        use_thop = self._use_thop_attention(x)
+        if use_thop:
+            max_seg = max(patch_counts)
+            host_lens = torch.tensor(patch_counts, dtype=torch.int32)
+            host_types = torch.zeros((num_images,), dtype=torch.int32)
+            host_total = torch.tensor([total_patches, 0], dtype=torch.int32)
+            dev_lens = host_lens.to(device=device, non_blocking=True)
+            if self._attn_ws is None or self._attn_ws.device != device:
+                self._attn_ws = torch.empty((0,), dtype=torch.int8, device=device)
+            thop_out = torch.empty((total_patches, hidden), dtype=x.dtype, device=device)
 
         for layer_idx in range(self.num_layers):
             prefix = f"layers.{layer_idx}."
@@ -374,9 +459,34 @@ class Mistral5FlashVisionFrontend(nn.Module):
             q, k, v = qkv.chunk(3, dim=-1)
             q = q.view(total_patches, self.num_heads, self.head_dim)
             k = k.view(total_patches, self.num_heads, self.head_dim)
-            v = v.view(total_patches, self.num_heads, self.head_dim)
             q, k = apply_pixtral_rope_2d(q, k, cos, sin)
-            if uniform_seq_len:
+            if use_thop:
+                # Overwrite Q and K slots in-place; V stays packed at [:, 2 * hidden:].
+                qkv[:, :hidden].copy_(q.reshape(total_patches, hidden))
+                qkv[:, hidden : 2 * hidden].copy_(k.reshape(total_patches, hidden))
+                attn_out = thop_attention(
+                    q=qkv,
+                    output=thop_out,
+                    workspace=self._attn_ws,
+                    sequence_length=dev_lens,
+                    host_past_key_value_lengths=host_lens,
+                    host_total_kv_lens=host_total,
+                    context_lengths=dev_lens,
+                    host_context_lengths=host_lens,
+                    host_request_types=host_types,
+                    max_num_requests=num_images,
+                    max_context_length=max_seg,
+                    max_seq_len=max_seg,
+                    attention_window_size=max_seg,
+                    num_contexts=num_images,
+                    num_ctx_tokens=total_patches,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_heads,
+                    head_size=self.head_dim,
+                    **_VISION_THOP_CALL_CONSTANTS,
+                )
+            elif uniform_seq_len:
+                v = v.view(total_patches, self.num_heads, self.head_dim)
                 seq_len = patch_counts[0]
                 attn_out = F.scaled_dot_product_attention(
                     q.view(num_images, seq_len, self.num_heads, self.head_dim).transpose(1, 2),
@@ -386,14 +496,24 @@ class Mistral5FlashVisionFrontend(nn.Module):
                 )
                 attn_out = attn_out.transpose(1, 2).reshape(total_patches, hidden)
             else:
-                attn_out = F.scaled_dot_product_attention(
-                    q.transpose(0, 1).unsqueeze(0),
-                    k.transpose(0, 1).unsqueeze(0),
-                    v.transpose(0, 1).unsqueeze(0),
-                    attn_mask=attn_mask,
-                    is_causal=False,
-                )
-                attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(total_patches, hidden)
+                v = v.view(total_patches, self.num_heads, self.head_dim)
+                parts = [
+                    F.scaled_dot_product_attention(
+                        qi.transpose(0, 1).unsqueeze(0),
+                        ki.transpose(0, 1).unsqueeze(0),
+                        vi.transpose(0, 1).unsqueeze(0),
+                        is_causal=False,
+                    )
+                    .squeeze(0)
+                    .transpose(0, 1)
+                    .reshape(qi.shape[0], hidden)
+                    for qi, ki, vi in zip(
+                        q.split(patch_counts, dim=0),
+                        k.split(patch_counts, dim=0),
+                        v.split(patch_counts, dim=0),
+                    )
+                ]
+                attn_out = torch.cat(parts, dim=0)
             x = x + F.linear(attn_out, self.w[f"{prefix}wo"])
 
             ffn_in = vision_rms_norm(x, self.w[f"{prefix}ffn_norm"], self.rms_norm_eps)

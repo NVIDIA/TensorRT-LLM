@@ -35,3 +35,4 @@ class Mistral5FlashMxfp4ForConditionalGenerationV2(Mistral5FlashMultimodalModel)
 
     def load_checkpoint(self, checkpoint_dir: str) -> None:
         load_mistral_5_flash_checkpoint(self, checkpoint_dir)
+        self.llm.post_load_weights()

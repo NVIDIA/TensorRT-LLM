@@ -214,8 +214,29 @@ def _validate_mistral_5_flash(
             "Mistral 5 Flash supports BF16 (auto), fp8, and fp8_ds_mla KV caches; "
             f"got kv_cache_quant={kv_quant!r}."
         )
-    if cfg.index_topk is not None and cfg.index_topk % 4 != 0:
-        raise NoTarget("Sparse DSA requires index_topk divisible by 4.")
+    if kv_quant is not None and cfg.head_dim != 256:
+        raise NoTarget(
+            "Mistral 5 Flash FP8 KV cache requires head_dim=256 "
+            f"(got head_dim={cfg.head_dim} with kv_cache_quant={kv_quant!r})."
+        )
+    if cfg.index_topk is not None:
+        if cfg.index_topk != 2048:
+            raise NoTarget(
+                "Mistral 5 Flash sparse DSA fast path requires index_topk=2048 "
+                f"(got index_topk={cfg.index_topk})."
+            )
+        index_head_dim = getattr(cfg, "index_head_dim", None)
+        if index_head_dim != 128:
+            raise NoTarget(
+                "Mistral 5 Flash sparse DSA fast path requires index_head_dim=128 "
+                f"(got index_head_dim={index_head_dim})."
+            )
+        index_n_heads = getattr(cfg, "index_n_heads", None)
+        if index_n_heads is None or not (1 <= index_n_heads <= 32):
+            raise NoTarget(
+                "Mistral 5 Flash sparse DSA fast path requires 1 <= index_n_heads <= 32 "
+                f"(got index_n_heads={index_n_heads})."
+            )
 
     _check_cache_transceiver(llm_args)
 

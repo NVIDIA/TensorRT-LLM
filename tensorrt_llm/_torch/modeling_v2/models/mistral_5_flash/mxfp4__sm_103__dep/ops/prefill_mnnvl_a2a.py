@@ -55,7 +55,6 @@ from ...sm103_common.kernels.moe.prefill_group_gemm import probe_flashinfer_grou
 from ...sm103_common.kernels.moe.runner import (
     is_sm103_cutedsl_moe_available,
     resolve_prefill_moe_backend,
-    sm103_moe_backend,
 )
 from ..kernels.comm import prefill_mnnvl_a2a as _pm
 
@@ -142,7 +141,7 @@ class Ml5DepPrefillMnnvlA2A:
 
         Must be called outside CUDA-graph capture in identical order across all EP ranks.
         """
-        if not dep_prefill_mnnvl_a2a_enabled() or sm103_moe_backend() == "baseline":
+        if not dep_prefill_mnnvl_a2a_enabled():
             return None
         if self._workspace is not None:
             return self._workspace
@@ -217,8 +216,6 @@ class Ml5DepPrefillMnnvlA2A:
             ``not torch.cuda.is_current_stream_capturing()``, and static MNNVL readiness.
         """
         if not dep_prefill_mnnvl_a2a_enabled():
-            return False, False, None
-        if sm103_moe_backend() == "baseline":
             return False, False, None
         if dp_sizes is None or len(dp_sizes) != self.world:
             return False, False, None

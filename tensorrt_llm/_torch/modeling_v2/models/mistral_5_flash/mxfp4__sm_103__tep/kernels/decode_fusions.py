@@ -533,7 +533,14 @@ def tep_fused_router_top10_pad12(
         )
         return ids_out, weights_out
 
-    return _ref_routing(logits, bias, topk, routed_scale, bias_space=bias_space)
+    ids_ref, w_ref = _ref_routing(logits, bias, topk, routed_scale, bias_space=bias_space)
+    if pad_to_12 and num_experts == ML5_NUM_EXPERTS and topk == ML5_TOP_K:
+        ids_pad = torch.full((rows, ML5_TOP_K_PAD), -1, dtype=torch.int32, device=logits.device)
+        w_pad = torch.zeros((rows, ML5_TOP_K_PAD), dtype=torch.float32, device=logits.device)
+        ids_pad[:, :topk].copy_(ids_ref)
+        w_pad[:, :topk].copy_(w_ref)
+        return ids_pad, w_pad
+    return ids_ref, w_ref
 
 
 def mxfp8_quantize_linear_ue8m0_ref(

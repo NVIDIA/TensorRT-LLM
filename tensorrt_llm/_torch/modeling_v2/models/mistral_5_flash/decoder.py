@@ -333,20 +333,177 @@ class Fp32LogitsProcessor(LogitsProcessor):
         return local_logits
 
 
-@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
-class PrefillTarget:
-    """Step target marker for prefill steps."""
+# MV2-EXCEPTION(target): PrefillTarget and DecodeTarget share the 56-block execution loop and
+# differ only in the load-fixed step kind (`decode`), keeping op order top-to-bottom.
+class _Mistral5FlashStepTarget:
+    """Executable step target running the 56 folded wide-residual decoder blocks."""
+
+    decode: bool = False
 
     def __init__(self, core: Mistral5FlashDecoder) -> None:
         self.core = core
 
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """Execute all folded wide-residual decoder blocks for one prefill or decode step."""
+        del position_ids
+        from .attention_metadata import attention_step_args
+        from .gdp import prepare_gdp_step
+
+        core = self.core
+        if inputs_embeds is not None:
+            hidden = inputs_embeds
+        else:
+            if input_ids is None:
+                raise ValueError("Either input_ids or inputs_embeds must be provided.")
+            hidden = core.embed_tokens(input_ids)
+
+        rows = hidden.shape[0]
+        if core._validate_step_contract:
+            core.validate_attention_metadata(attn_metadata, rows)
+
+        core._ensure_indexer_warmed(attn_metadata, hidden.device)
+        all_rank_num_tokens = kwargs.get("all_rank_num_tokens")
+        if all_rank_num_tokens is None:
+            all_rank_num_tokens = getattr(attn_metadata, "all_rank_num_tokens", None)
+        dp_sizes = core._dp_sizes(all_rank_num_tokens, rows) if core.attn_dp else None
+        peer_active = core.attn_dp and any(dp_sizes or ())
+
+        # Initialize wide-residual streams in FP32 (`wide_embedding=False` -> broadcast).
+        streams = hidden.float().unsqueeze(1).expand(-1, core.streams, -1).contiguous()
+        out_dtype = hidden.dtype
+
+        step_args = (
+            attention_step_args(attn_metadata, decode=self.decode, n_rows=rows) if rows else None
+        )
+        gdp_step = prepare_gdp_step(attn_metadata, rows) if rows else None
+        requests, max_kv_len = (
+            core._prepare_attention_requests(attn_metadata, rows, hidden.device)
+            if rows
+            else (None, 0)
+        )
+        last_topk_indices: torch.Tensor | None = None
+
+        for i, kind in enumerate(core.kinds):
+            prefix = f"l{i}_"
+            if kind == _GDP:
+                if rows:
+                    x = wide_residual_read(
+                        streams, core.w[f"{prefix}res_read"], out_dtype=out_dtype
+                    )
+                    x_norm = rms_norm(x, core.w[f"{prefix}norm_in"], core.eps)
+                    update = core._run_gdp(i, prefix, x_norm, gdp_step, attn_metadata)
+                    streams = wide_residual_write(
+                        streams,
+                        update,
+                        core.w[f"{prefix}res_write"],
+                        core.w[f"{prefix}res_retain"],
+                        max_forget=core.max_forget,
+                    )
+            elif kind == _MLP:
+                if rows:
+                    x = wide_residual_read(
+                        streams, core.w[f"{prefix}res_read"], out_dtype=out_dtype
+                    )
+                    x_norm = rms_norm(x, core.w[f"{prefix}norm_in"], core.eps)
+                    up = clamped_relu2(
+                        _linear(x_norm, core.w[f"{prefix}up"]),
+                        clamp_value=core.activation_clamp_value,
+                    )
+                    update = core.tp_reduce(_linear(up, core.w[f"{prefix}down"]))
+                    streams = wide_residual_write(
+                        streams,
+                        update,
+                        core.w[f"{prefix}res_write"],
+                        core.w[f"{prefix}res_retain"],
+                        max_forget=core.max_forget,
+                    )
+            elif kind in (_ATTN_MOE, _GDP_MOE):
+                # Position-1 shortcut MoE reads pre-mixer stream state for routed experts.
+                shortcut_input = (
+                    rms_norm(
+                        wide_residual_read(
+                            streams, core.w[f"{prefix}shortcut_read"], out_dtype=out_dtype
+                        ),
+                        core.w[f"{prefix}shortcut_norm"],
+                        core.eps,
+                    )
+                    if rows
+                    else hidden
+                )
+                if rows:
+                    x = wide_residual_read(
+                        streams, core.w[f"{prefix}mix_read"], out_dtype=out_dtype
+                    )
+                    x_norm = rms_norm(x, core.w[f"{prefix}norm_in"], core.eps)
+                    if kind == _ATTN_MOE:
+                        shared_idx = (
+                            last_topk_indices if core.index_sharing[i] == "shared" else None
+                        )
+                        mix_out, last_topk_indices = core._run_attention(
+                            i,
+                            prefix,
+                            x_norm,
+                            x,
+                            step_args,
+                            attn_metadata,
+                            requests=requests,
+                            max_kv_len=max_kv_len,
+                            shared_topk_indices=shared_idx,
+                        )
+                    else:
+                        mix_out = core._run_gdp(i, prefix, x_norm, gdp_step, attn_metadata)
+                    streams = wide_residual_write(
+                        streams,
+                        mix_out,
+                        core.w[f"{prefix}mix_write"],
+                        core.w[f"{prefix}mix_retain"],
+                        max_forget=core.max_forget,
+                    )
+                    post_mix = wide_residual_read(
+                        streams, core.w[f"{prefix}moe_read"], out_dtype=out_dtype
+                    )
+                    shared_input = rms_norm(post_mix, core.w[f"{prefix}pre_moe_norm"], core.eps)
+                else:
+                    shared_input = hidden
+
+                if rows or peer_active:
+                    moe_out = core._run_moe(prefix, shortcut_input, shared_input, dp_sizes)
+                    if rows:
+                        streams = wide_residual_write(
+                            streams,
+                            moe_out,
+                            core.w[f"{prefix}moe_write"],
+                            core.w[f"{prefix}moe_retain"],
+                            max_forget=core.max_forget,
+                        )
+            else:
+                raise ValueError(f"Unsupported block kind {kind!r} at block {i}.")
+
+        if rows == 0:
+            return hidden
+        readout = wide_residual_read(streams, core.w["readout"], out_dtype=out_dtype)
+        return rms_norm(readout, core.w["final_norm"], core.eps)
+
 
 @PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
-class DecodeTarget:
-    """Step target marker for decode steps."""
+class PrefillTarget(_Mistral5FlashStepTarget):
+    """Executable step target for context and mixed prefill+decode steps."""
 
-    def __init__(self, core: Mistral5FlashDecoder) -> None:
-        self.core = core
+    decode = False
+
+
+@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
+class DecodeTarget(_Mistral5FlashStepTarget):
+    """Executable step target for pure decode steps."""
+
+    decode = True
 
 
 def _resolve_tp_allreduce_strategy(
@@ -547,6 +704,7 @@ class Mistral5FlashDecoder(DecoderModel):
 
         # Packed MXFP4 routed expert handles populated during weight loading.
         self.packed_experts: dict[str, Any] = {}
+        self._moe_backends: dict[str, str] = {}
         self.mtp: dict[str, Any] = {}
 
         dt = model_config.torch_dtype or torch.bfloat16
@@ -1250,6 +1408,24 @@ class Mistral5FlashDecoder(DecoderModel):
         proj = _linear(mixed, self.w[f"{prefix}gdp_out"])
         return self.tp_reduce(proj)
 
+    def post_load_weights(self) -> None:
+        """Resolve per-layer MXFP4 MoE backends once after weights are loaded."""
+        from .ops.moe.mxfp4_clamped_relu2 import resolve_mxfp4_moe_backend
+
+        self._moe_backends.clear()
+        for prefix, packed in self.packed_experts.items():
+            self._moe_backends[prefix] = resolve_mxfp4_moe_backend(packed.w1_weight.device, packed)
+
+    def _moe_backend_for(self, prefix: str, device: torch.device, packed: Any) -> str:
+        """Return the load-resolved MXFP4 MoE backend (fixing once on first use if uninitialized)."""
+        backend = self._moe_backends.get(prefix)
+        if backend is None:
+            from .ops.moe.mxfp4_clamped_relu2 import resolve_mxfp4_moe_backend
+
+            backend = resolve_mxfp4_moe_backend(device, packed)
+            self._moe_backends[prefix] = backend
+        return backend
+
     def _run_moe(
         self,
         prefix: str,
@@ -1272,6 +1448,7 @@ class Mistral5FlashDecoder(DecoderModel):
         latent_in = _linear(routed_input, self.w[f"{prefix}fc1_latent"])
 
         packed = self.packed_experts[prefix]
+        moe_backend = self._moe_backend_for(prefix, latent_in.device, packed)
         if self.attn_dp and dp_sizes is not None and len(self._tp_group) > 1:
             sizes = None if len(set(dp_sizes)) == 1 else dp_sizes
             global_latent = allgather(
@@ -1294,7 +1471,7 @@ class Mistral5FlashDecoder(DecoderModel):
                 tp_rank=self.moe_tp_rank,
                 tp_size=self.moe_tp_size,
                 mapping=None,
-                backend="auto",
+                backend=moe_backend,
             )
             routed_latent = reducescatter(
                 global_out.contiguous(), sizes, self._tp_group, self._process_group
@@ -1311,7 +1488,7 @@ class Mistral5FlashDecoder(DecoderModel):
                 tp_rank=self.moe_tp_rank,
                 tp_size=self.moe_tp_size,
                 mapping=None,
-                backend="auto",
+                backend=moe_backend,
             )
             routed_latent = self.tp_reduce(local_out)
 
@@ -1527,6 +1704,12 @@ class Mistral5FlashDecoder(DecoderModel):
                     f"with at least {num_seqs} entries"
                 )
 
+    def _select_target(self, attn_metadata: AttentionMetadata) -> PrefillTarget | DecodeTarget:
+        """Select ``DecodeTarget`` for pure decode steps and ``PrefillTarget`` otherwise."""
+        if int(getattr(attn_metadata, "num_contexts", 0)) == 0:
+            return self.decode_target
+        return self.prefill_target
+
     def forward(
         self,
         attn_metadata: AttentionMetadata,
@@ -1535,146 +1718,15 @@ class Mistral5FlashDecoder(DecoderModel):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        """Execute all 56 folded wide-residual decoder blocks."""
-        del position_ids
-        from .attention_metadata import attention_step_args
-        from .gdp import prepare_gdp_step
-
-        if inputs_embeds is not None:
-            hidden = inputs_embeds
-        else:
-            if input_ids is None:
-                raise ValueError("Either input_ids or inputs_embeds must be provided.")
-            hidden = self.embed_tokens(input_ids)
-
-        rows = hidden.shape[0]
-        if self._validate_step_contract:
-            self.validate_attention_metadata(attn_metadata, rows)
-
-        self._ensure_indexer_warmed(attn_metadata, hidden.device)
-        all_rank_num_tokens = kwargs.get("all_rank_num_tokens")
-        if all_rank_num_tokens is None:
-            all_rank_num_tokens = getattr(attn_metadata, "all_rank_num_tokens", None)
-        dp_sizes = self._dp_sizes(all_rank_num_tokens, rows) if self.attn_dp else None
-        peer_active = self.attn_dp and any(dp_sizes or ())
-
-        # Initialize wide-residual streams in FP32 (`wide_embedding=False` -> broadcast).
-        streams = hidden.float().unsqueeze(1).expand(-1, self.streams, -1).contiguous()
-        out_dtype = hidden.dtype
-
-        step_args = (
-            attention_step_args(attn_metadata, decode=attn_metadata.num_contexts == 0, n_rows=rows)
-            if rows
-            else None
+        """Dispatch to ``DecodeTarget`` or ``PrefillTarget`` and execute the step."""
+        target = self._select_target(attn_metadata)
+        return target.forward(
+            attn_metadata=attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
         )
-        gdp_step = prepare_gdp_step(attn_metadata, rows) if rows else None
-        requests, max_kv_len = (
-            self._prepare_attention_requests(attn_metadata, rows, hidden.device)
-            if rows
-            else (None, 0)
-        )
-        last_topk_indices: torch.Tensor | None = None
-
-        for i, kind in enumerate(self.kinds):
-            prefix = f"l{i}_"
-            if kind == _GDP:
-                if rows:
-                    x = wide_residual_read(
-                        streams, self.w[f"{prefix}res_read"], out_dtype=out_dtype
-                    )
-                    x_norm = rms_norm(x, self.w[f"{prefix}norm_in"], self.eps)
-                    update = self._run_gdp(i, prefix, x_norm, gdp_step, attn_metadata)
-                    streams = wide_residual_write(
-                        streams,
-                        update,
-                        self.w[f"{prefix}res_write"],
-                        self.w[f"{prefix}res_retain"],
-                        max_forget=self.max_forget,
-                    )
-            elif kind == _MLP:
-                if rows:
-                    x = wide_residual_read(
-                        streams, self.w[f"{prefix}res_read"], out_dtype=out_dtype
-                    )
-                    x_norm = rms_norm(x, self.w[f"{prefix}norm_in"], self.eps)
-                    up = clamped_relu2(
-                        _linear(x_norm, self.w[f"{prefix}up"]),
-                        clamp_value=self.activation_clamp_value,
-                    )
-                    update = self.tp_reduce(_linear(up, self.w[f"{prefix}down"]))
-                    streams = wide_residual_write(
-                        streams,
-                        update,
-                        self.w[f"{prefix}res_write"],
-                        self.w[f"{prefix}res_retain"],
-                        max_forget=self.max_forget,
-                    )
-            elif kind in (_ATTN_MOE, _GDP_MOE):
-                # Position-1 shortcut MoE reads pre-mixer stream state for routed experts.
-                shortcut_input = (
-                    rms_norm(
-                        wide_residual_read(
-                            streams, self.w[f"{prefix}shortcut_read"], out_dtype=out_dtype
-                        ),
-                        self.w[f"{prefix}shortcut_norm"],
-                        self.eps,
-                    )
-                    if rows
-                    else hidden
-                )
-                if rows:
-                    x = wide_residual_read(
-                        streams, self.w[f"{prefix}mix_read"], out_dtype=out_dtype
-                    )
-                    x_norm = rms_norm(x, self.w[f"{prefix}norm_in"], self.eps)
-                    if kind == _ATTN_MOE:
-                        shared_idx = (
-                            last_topk_indices if self.index_sharing[i] == "shared" else None
-                        )
-                        mix_out, last_topk_indices = self._run_attention(
-                            i,
-                            prefix,
-                            x_norm,
-                            x,
-                            step_args,
-                            attn_metadata,
-                            requests=requests,
-                            max_kv_len=max_kv_len,
-                            shared_topk_indices=shared_idx,
-                        )
-                    else:
-                        mix_out = self._run_gdp(i, prefix, x_norm, gdp_step, attn_metadata)
-                    streams = wide_residual_write(
-                        streams,
-                        mix_out,
-                        self.w[f"{prefix}mix_write"],
-                        self.w[f"{prefix}mix_retain"],
-                        max_forget=self.max_forget,
-                    )
-                    post_mix = wide_residual_read(
-                        streams, self.w[f"{prefix}moe_read"], out_dtype=out_dtype
-                    )
-                    shared_input = rms_norm(post_mix, self.w[f"{prefix}pre_moe_norm"], self.eps)
-                else:
-                    shared_input = hidden
-
-                if rows or peer_active:
-                    moe_out = self._run_moe(prefix, shortcut_input, shared_input, dp_sizes)
-                    if rows:
-                        streams = wide_residual_write(
-                            streams,
-                            moe_out,
-                            self.w[f"{prefix}moe_write"],
-                            self.w[f"{prefix}moe_retain"],
-                            max_forget=self.max_forget,
-                        )
-            else:
-                raise ValueError(f"Unsupported block kind {kind!r} at block {i}.")
-
-        if rows == 0:
-            return hidden
-        readout = wide_residual_read(streams, self.w["readout"], out_dtype=out_dtype)
-        return rms_norm(readout, self.w["final_norm"], self.eps)
 
 
 class Mistral5FlashForCausalLM(DecoderModelForCausalLM):
@@ -1790,6 +1842,10 @@ class Mistral5FlashForCausalLM(DecoderModelForCausalLM):
             resource_manager=kwargs.get("resource_manager"),
         )
 
+    def post_load_weights(self) -> None:
+        self.model.post_load_weights()
+
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         del args, kwargs
         self.weight_loader(self, weights)
+        self.post_load_weights()

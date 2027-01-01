@@ -2373,9 +2373,16 @@ _COMPILED_V3_CACHE: dict[tuple[int, int, int, int, bool, int], Any] = {}
 _COMPILE_V3_LOCK = threading.Lock()
 
 
+_TRTLLM_ENABLE_PDL_DEFAULT: bool = os.environ.get("TRTLLM_ENABLE_PDL", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
 def _default_pdl() -> bool:
-    raw = os.environ.get("TRTLLM_ENABLE_PDL", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return _TRTLLM_ENABLE_PDL_DEFAULT
 
 
 def is_smqa_v3_compiled(

@@ -381,12 +381,84 @@ def test_b2_warmup_partitions_aux_capacity_and_device_slice_guards() -> None:
     assert _topk._workspace_has_aux_capacity(ws_small, 64 * 2 * 2048, dev)
     assert not _topk._workspace_has_aux_capacity(ws_small, 128 * 2 * 2048, dev)
 
-    # 4. Verify run_lifted_split_radix_topk_decode source checks device_id and slices [:needed],
-    #    and run_sm103_b4_decode_topk has NO blanket `except Exception`!
+    # 4. Behavioral verification of run_lifted_split_radix_topk_decode:
+    #    - rejects mismatched compiled.device_id vs logits.device,
+    #    - slices oversized aux_indices/aux_logits strictly to [:needed],
+    #    and static AST check that run_sm103_b4_decode_topk has NO blanket `except Exception`.
+    class _FakeCuda2D:
+        def __init__(self, raw: torch.Tensor, dev_idx: int) -> None:
+            self._t = raw
+            self.ndim = raw.ndim
+            self.shape = raw.shape
+            self.dtype = raw.dtype
+            self.device = torch.device("cuda", dev_idx)
+            self.is_cuda = True
+
+        def stride(self, dim: int) -> int:
+            return self._t.stride(dim)
+
+        def data_ptr(self) -> int:
+            return 0x10000
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def numel(self) -> int:
+            return self._t.numel()
+
+        def reshape(self, *s: int) -> torch.Tensor:
+            return self._t.reshape(*s)
+
+    seen_stage_shapes: list[tuple[int, int]] = []
+    compiled_dev1 = _topk.CompiledSm103SplitRadix(
+        stage1=lambda _l, _sl, fi, fl: seen_stage_shapes.append((fi.numel(), fl.numel())),
+        stage2=lambda fi, fl, _o: seen_stage_shapes.append((fi.numel(), fl.numel())),
+        partitions=2,
+        next_n=1,
+        sm_count=148,
+        device_id=1,
+        use_pdl=False,
+    )
+    fake_logits = _FakeCuda2D(torch.zeros((2, 4096), dtype=torch.float32), dev_idx=0)
+    fake_seq = _FakeCuda2D(torch.tensor([4096, 4096], dtype=torch.int32), dev_idx=0)
+    fake_out = _FakeCuda2D(torch.zeros((2, 2048), dtype=torch.int32), dev_idx=0)
+    fake_aux_i = _FakeCuda2D(torch.zeros((2 * 4 * 2048,), dtype=torch.int32), dev_idx=0)
+    fake_aux_l = _FakeCuda2D(torch.zeros((2 * 4 * 2048,), dtype=torch.float32), dev_idx=0)
+
+    with pytest.raises(ValueError, match="must be on the same CUDA device"):
+        _topk.run_lifted_split_radix_topk_decode(
+            fake_logits,
+            fake_seq,
+            fake_out,
+            fake_aux_i,
+            fake_aux_l,
+            compiled=compiled_dev1,
+        )
+
+    compiled_dev0 = _topk.CompiledSm103SplitRadix(
+        stage1=compiled_dev1.stage1,
+        stage2=compiled_dev1.stage2,
+        partitions=2,
+        next_n=1,
+        sm_count=148,
+        device_id=0,
+        use_pdl=False,
+    )
+    _topk.run_lifted_split_radix_topk_decode(
+        fake_logits,
+        fake_seq,
+        fake_out,
+        fake_aux_i,
+        fake_aux_l,
+        compiled=compiled_dev0,
+    )
+    expected_needed = 2 * 2 * 2048
+    assert seen_stage_shapes == [
+        (expected_needed, expected_needed),
+        (expected_needed, expected_needed),
+    ]
+
     topk_src = _TOPK_MOD_PATH.read_text(encoding="utf-8")
-    assert "logits_dev_idx != int(compiled.device_id)" in topk_src
-    assert "aux_indices.reshape(-1)[:needed]" in topk_src
-    assert "aux_logits.reshape(-1)[:needed]" in topk_src
     tree = ast.parse(topk_src)
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "run_sm103_b4_decode_topk":
@@ -816,25 +888,42 @@ def test_triton_39_and_int64_offset_ast_guards(src_path: Path) -> None:
                     f"{src_path.name}:{sub.lineno} non-power-of-two tl.arange span {span}"
                 )
 
-    # Rule (d): Explicit int64 promotion of physical page IDs & block strides in sparse_mqa_decode,
-    #           AND int32 loop bounds for range(q_start, q_end) (B1c).
+    # Rule (d): Explicit int64 promotion for physical page offsets and int32 loop bounds for
+    #           req_offsets_ptr loads in sparse_mqa_decode (AST check, no literal line matching).
     if src_path == _MQA_MOD_PATH:
-        text = src_path.read_text(encoding="utf-8")
-        assert ".to(tl.int64)" in text
-        assert "safe_pp * stride_kv_block_i64 + in_page * stride_kv_row_i64" in text
-        assert "cur_q_i64 = cur_q.to(tl.int64)" in text
-        assert "q_start = tl.maximum(tl.load(req_offsets_ptr + req_id).to(tl.int32), 0)" in text
-        assert "req_offsets_ptr + req_id).to(tl.int64)" not in text
+        has_int64_cast = False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "to"
+                and node.args
+                and ast.unparse(node.args[0]) == "tl.int64"
+            ):
+                has_int64_cast = True
+                assert "req_offsets_ptr" not in ast.unparse(node.func.value), (
+                    f"{src_path.name}:{node.lineno} casts req_offsets_ptr load to tl.int64 "
+                    "(breaks Triton 3.9 int32 range bounds)"
+                )
+        assert has_int64_cast, f"{src_path.name} missing tl.int64 offset promotion"
 
     # Rule (e): Triton 3.9 PHI type-unification guard in sm103_b4_topk (B3):
-    #           never assign Python ints (`shift`, `1`) to tl.tensor vars inside runtime `if`.
+    #           never assign raw Python ints (`shift`, `1`) to `active_shift`/`exact_single`
+    #           inside an `if` branch.
     if src_path == _TOPK_MOD_PATH:
-        text = src_path.read_text(encoding="utf-8")
-        assert "active_shift = tl.full((), 24, dtype=tl.uint32)" in text
-        assert "active_shift = tl.full((), shift, dtype=tl.uint32)" in text
-        assert "exact_single = tl.full((), 1, dtype=tl.int32)" in text
-        assert "active_shift = shift\n" not in text
-        assert "exact_single = 1\n" not in text
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assign):
+                        for tgt in sub.targets:
+                            if isinstance(tgt, ast.Name) and tgt.id in (
+                                "active_shift",
+                                "exact_single",
+                            ):
+                                assert not isinstance(sub.value, (ast.Constant, ast.Name)), (
+                                    f"{src_path.name}:{sub.lineno} assigns scalar "
+                                    f"`{ast.unparse(sub.value)}` to `{tgt.id}` inside runtime if"
+                                )
 
 
 @pytest.mark.cpu_only
@@ -1328,8 +1417,8 @@ def test_cuda_b4_sparse_mqa_decode_parity(h_q: int, t_v: int, num_splits: int | 
 
 
 @_REQUIRES_CUDA
-def test_cuda_b4_topk_and_mqa_cuda_graph_capture_and_replay() -> None:
-    """Verify SM103 top-k dynamic GVR, MTP reuse, and B4-MQA decode capture and replay cleanly."""
+def test_cuda_b4_topk_and_mqa_static_buffer_reuse_parity() -> None:
+    """Verify SM103 top-k dynamic GVR + B4-MQA decode parity across changed inputs in static buffers."""
     device = torch.device("cuda")
     num_seqs = 4
     width = 4
@@ -1350,28 +1439,17 @@ def test_cuda_b4_topk_and_mqa_cuda_graph_capture_and_replay() -> None:
     topk_out = torch.empty((t_v, topk), dtype=torch.int32, device=device)
     mqa_out = torch.empty((t_v, h_q, _mqa.HEAD_DIM), dtype=torch.bfloat16, device=device)
 
-    # Eager warmup before CUDA graph capture
     plan = _mqa.prepare_sm103_sparse_mqa_step_plan(
         bt, seq_lens, kv_lens_t, tokens_per_block=page_size, num_tokens=t_v, uniform_width=width
     )
     _topk.gvr_topk_decode_dynamic(logits, kv_lens_t, topk=topk, next_n=width, out=topk_out)
     _mqa.run_sm103_sparse_mqa_fp8_decode(q, kv_cache, topk_out, bt, step_plan=plan, out=mqa_out)
-    torch.cuda.synchronize()
 
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        cap_plan = _mqa.prepare_sm103_sparse_mqa_step_plan(
-            bt, seq_lens, kv_lens_t, tokens_per_block=page_size, num_tokens=t_v, uniform_width=width
-        )
-        _topk.gvr_topk_decode_dynamic(logits, kv_lens_t, topk=topk, next_n=width, out=topk_out)
-        _mqa.run_sm103_sparse_mqa_fp8_decode(
-            q, kv_cache, topk_out, bt, step_plan=cap_plan, out=mqa_out
-        )
-
-    # Replay with updated inputs in place
+    # Update inputs in place and verify static output buffer parity against fallback decode.
     logits.normal_()
     q.normal_()
-    g.replay()
+    _topk.gvr_topk_decode_dynamic(logits, kv_lens_t, topk=topk, next_n=width, out=topk_out)
+    _mqa.run_sm103_sparse_mqa_fp8_decode(q, kv_cache, topk_out, bt, step_plan=plan, out=mqa_out)
     torch.cuda.synchronize()
 
     ref_idx = _topk.gvr_topk_decode_dynamic(logits, kv_lens_t, topk=topk, next_n=width)

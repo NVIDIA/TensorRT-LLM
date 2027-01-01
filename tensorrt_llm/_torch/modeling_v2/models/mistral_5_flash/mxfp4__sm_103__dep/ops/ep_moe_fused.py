@@ -66,7 +66,6 @@ from ...sm103_common.kernels.moe.runner import (
     EARLY_RELEASE_MAX_ROWS,
     get_streamk_workspace,
     is_sm103_cutedsl_moe_available,
-    sm103_moe_backend,
 )
 from ...sm103_common.kernels.moe.w4a8_clamped_relu2_1cta import (
     MMA_M,
@@ -485,7 +484,7 @@ class Ml5EpMoeFused:
         Every rank in the EP group MUST invoke this in the same order (e.g. from
         ``post_load_weights`` / ``cache_derived_state`` or first eager step).
         """
-        if not dep_push_a2a_enabled() or sm103_moe_backend() == "baseline":
+        if not dep_push_a2a_enabled():
             return None
         if self._workspace is not None:
             return self._workspace
@@ -564,7 +563,7 @@ class Ml5EpMoeFused:
         When ``tmax > ws.max_tokens`` or ``W * tmax > MAX_DISPATCH_ROWS`` (prefill steps), returns
         True iff chunked prefill push-A2A is enabled (``sm103_dep_ep_moe``).
         """
-        if not dep_push_a2a_enabled() or sm103_moe_backend() == "baseline":
+        if not dep_push_a2a_enabled():
             return False
         if dp_sizes is None or len(dp_sizes) != self.world:
             return False

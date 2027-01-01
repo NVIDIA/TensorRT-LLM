@@ -90,11 +90,6 @@ _STREAMK_WORKSPACES: dict[int, torch.Tensor] = {}
 _CAPABILITY_CACHE: dict[str, Any] = {}
 
 
-def sm103_moe_backend() -> str:
-    """Return calibrated SM103 MoE backend selector (auto -> CuTe-DSL with fallback)."""
-    return "auto"
-
-
 def sm103_cutedsl_moe_enabled(*, default: bool = True) -> bool:
     """Return True (SM103 CuTe-DSL W4A8 clamped-ReLU2 MoE backend is enabled)."""
     return True
@@ -541,8 +536,6 @@ def resolve_prefill_moe_backend(
         or workspace is not None
     ):
         return None
-    if sm103_moe_backend() in ("cutedsl", "baseline"):
-        return None
     if num_tokens < sm103_moe_prefill_min_tokens():
         return None
     if device.type != "cuda":
@@ -981,7 +974,6 @@ __all__ = [
     "run_sm103_w4a8_clamped_relu2_moe",
     "select_group_gemm_tiling",
     "sm103_cutedsl_moe_enabled",
-    "sm103_moe_backend",
     "sm103_moe_prefill_backend",
     "sm103_moe_prefill_chunk_tokens",
     "sm103_moe_prefill_min_tokens",

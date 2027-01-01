@@ -159,14 +159,17 @@ def sm103_tep_gdp_v2_enabled(*, default: bool = True) -> bool:
     return bool(default)
 
 
+_TRTLLM_ENABLE_PDL_DEFAULT: bool = os.environ.get("TRTLLM_ENABLE_PDL", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
 def sm103_tep_gdp_v2_pdl_enabled() -> bool:
-    """Return whether PDL is enabled via core TRTLLM_ENABLE_PDL."""
-    return os.environ.get("TRTLLM_ENABLE_PDL", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    """Return whether PDL is enabled via core TRTLLM_ENABLE_PDL (resolved once at import)."""
+    return _TRTLLM_ENABLE_PDL_DEFAULT
 
 
 @functools.lru_cache(maxsize=32)

@@ -54,7 +54,7 @@ from ..ops.attention.fp8_dsa_indexer import (
     run_fp8_dsa_indexer,
     warmup_radix_topk_decode,
 )
-from ..ops.moe.mxfp4_clamped_relu2 import run_mxfp4_clamped_relu2_moe
+from ..ops.moe.mxfp4_clamped_relu2 import resolve_mxfp4_moe_backend
 from .cache_manager import (
     MidchunkSnapshotPlan,
     get_sm103_runtime_hooks,
@@ -158,14 +158,11 @@ from .kernels.gemm import (
     sm103_low_m_bf16_gemm_enabled,
     warmup_ml5_low_m_bf16_tactics,
 )
-from .kernels.moe.router_and_sort import NUM_EXPERTS as _SM103_MOE_MAX_EXPERTS
-from .kernels.moe.router_and_sort import TOP_K_PAD as _SM103_MOE_TOP_K_PAD
 from .kernels.moe.runner import (
     is_sm103_cutedsl_moe_available,
-    run_sm103_w4a8_clamped_relu2_moe,
-    sm103_moe_backend,
     sm103_moe_prefill_min_tokens,  # noqa: F401
 )
+from .ops.moe import sm103_w4a8_clamped_relu2_moe
 
 try:
     from .kernels.wide_residual_v2_cutedsl import (
@@ -1497,6 +1494,9 @@ class Sm103BaseDecoder(DecoderModel):
         self._qkv_side_stream: torch.cuda.Stream | None = None
         self._qkv_ready_ev: torch.cuda.Event | None = None
         self._qkv_done_ev: torch.cuda.Event | None = None
+        # Load-resolved SM103 CuTe-DSL / fallback MoE availability per expert prefix.
+        self._sm103_cutedsl_moe_available: dict[str, bool] = {}
+        self._fallback_moe_backends: dict[str, str] = {}
 
     def _declare_attention(
         self,
@@ -1738,6 +1738,14 @@ class Sm103BaseDecoder(DecoderModel):
             self._qkv_done_ev = None
         self._prefill = self.prefill_target_cls(self)
         self._decode = self.decode_target_cls(self)
+        self._sm103_cutedsl_moe_available.clear()
+        self._fallback_moe_backends.clear()
+        for prefix, packed in self.packed_experts.items():
+            p_dev = packed.w1_weight.device
+            self._sm103_cutedsl_moe_available[prefix] = bool(
+                is_sm103_cutedsl_moe_available(p_dev, packed)
+            )
+            self._fallback_moe_backends[prefix] = resolve_mxfp4_moe_backend(p_dev, packed)
         self._derived_device = dev
         self._derived_ready = True
 
@@ -3322,28 +3330,21 @@ class Sm103BaseDecoder(DecoderModel):
             shared_up_raw=shared_up_raw,
         )
 
-    def _should_use_sm103_cutedsl_moe(
+    def _resolve_sm103_moe_dispatch(
         self,
+        prefix: str,
+        device: torch.device,
         packed: Any,
-        latent_in: torch.Tensor,
-        selected_experts: torch.Tensor,
-    ) -> tuple[bool, bool]:
-        """Return ``(use_cutedsl, force_cutedsl)`` for the current SM103 MoE dispatch."""
-        backend = sm103_moe_backend()
-        if backend == "baseline":
-            return False, False
-        if backend == "cutedsl":
-            return True, True
-        # backend == "auto": use custom SM103 CuTe-DSL W4A8 MoE on all supported SM100+/SM103
-        # CUDA shapes (L=1536, E<=512, top_k<=12, inter_local % 128 == 0), falling back cleanly
-        # to baseline mxfp4_clamped_relu2 on CPU or unsupported geometries.
-        top_k = selected_experts.shape[1] if selected_experts.ndim == 2 else 0
-        supported = (
-            1 <= top_k <= _SM103_MOE_TOP_K_PAD
-            and packed.num_local_experts * self.moe_ep_size <= _SM103_MOE_MAX_EXPERTS
-            and is_sm103_cutedsl_moe_available(latent_in.device, packed)
-        )
-        return supported, False
+    ) -> tuple[bool, str]:
+        """Return load-resolved ``(use_cutedsl_kernel, fallback_backend)`` for ``prefix``."""
+        use_cutedsl = self._sm103_cutedsl_moe_available.get(prefix)
+        fallback_backend = self._fallback_moe_backends.get(prefix)
+        if use_cutedsl is None or fallback_backend is None:
+            use_cutedsl = bool(is_sm103_cutedsl_moe_available(device, packed))
+            fallback_backend = resolve_mxfp4_moe_backend(device, packed)
+            self._sm103_cutedsl_moe_available[prefix] = use_cutedsl
+            self._fallback_moe_backends[prefix] = fallback_backend
+        return use_cutedsl, fallback_backend
 
     def _run_local_mxfp4_moe(
         self,
@@ -3358,41 +3359,12 @@ class Sm103BaseDecoder(DecoderModel):
         output: torch.Tensor | None = None,
         use_streamk: bool | None = None,
     ) -> torch.Tensor | None:
-        """Execute rank-local MXFP4 clamped-ReLU2 experts for ``prefix``.
-
-        Dispatches to the dedicated SM103 CuTe-DSL ungated W4A8 ``clamped_relu2`` kernel on
-        supported SM100+/SM103 CUDA tensors by default (``sm103_layer_views``),
-        with automatic fallback to baseline ``run_mxfp4_clamped_relu2_moe`` for unsupported or
-        CPU shapes, and clean A/B isolation via ``sm103_layer_views|cutedsl``.
-        When ``lamport_tail_push`` is supplied on supported CuTe-DSL CUDA shapes, fuses
-        ``Ml5LamportTailPushKernel`` directly into ``MoeFinalizeFp32``'s epilogue (returning
-        ``None`` because the sanitized partial was pushed straight into the Lamport slot!).
-        Pass ``use_streamk=False`` when running on a concurrent side stream so inter-CTA Stream-K
-        or full-SM grid barriers cannot spin-deadlock against ``main_stream``.
-        """
+        """Execute rank-local MXFP4 clamped-ReLU2 experts through ``Sm103W4a8ClampedRelu2Moe``."""
         packed = self.packed_experts[prefix]
-        use_cutedsl, force_cutedsl = self._should_use_sm103_cutedsl_moe(
-            packed, latent_in, selected_experts
+        use_cutedsl, fallback_backend = self._resolve_sm103_moe_dispatch(
+            prefix, latent_in.device, packed
         )
-        if use_cutedsl:
-            return run_sm103_w4a8_clamped_relu2_moe(
-                latent_in,
-                packed,
-                selected_experts,
-                final_scales,
-                clamp_value=self.activation_clamp_value,
-                ep_rank=self.moe_ep_rank,
-                ep_size=self.moe_ep_size,
-                tp_rank=self.moe_tp_rank,
-                tp_size=self.moe_tp_size,
-                use_streamk=use_streamk,
-                fallback_on_unsupported=not force_cutedsl,
-                prequant_x_fp8=prequant_x_fp8,
-                prequant_x_sf=prequant_x_sf,
-                lamport_tail_push=lamport_tail_push,
-                output=output,
-            )
-        out = run_mxfp4_clamped_relu2_moe(
+        return sm103_w4a8_clamped_relu2_moe(
             latent_in,
             packed,
             selected_experts,
@@ -3402,13 +3374,14 @@ class Sm103BaseDecoder(DecoderModel):
             ep_size=self.moe_ep_size,
             tp_rank=self.moe_tp_rank,
             tp_size=self.moe_tp_size,
-            mapping=None,
-            backend="auto",
+            use_cutedsl_kernel=use_cutedsl,
+            fallback_backend=fallback_backend,
+            use_streamk=use_streamk,
+            prequant_x_fp8=prequant_x_fp8,
+            prequant_x_sf=prequant_x_sf,
+            lamport_tail_push=lamport_tail_push,
+            output=output,
         )
-        if output is not None:
-            output.copy_(out.to(output.dtype))
-            return output
-        return out
 
     def _block_entry_spec(
         self, layer: LayerView

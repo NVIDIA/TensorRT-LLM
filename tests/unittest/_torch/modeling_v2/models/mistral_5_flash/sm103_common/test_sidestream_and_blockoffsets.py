@@ -950,24 +950,112 @@ def test_component2_fp8_sparse_mqa_skips_duplicate_kv_append_when_pre_appended(
 
 
 @pytest.mark.cpu_only
-def test_component2_and_3_nesting_uses_disjoint_streams_for_dep_and_tep() -> None:
-    """Verify AST & stream-attribute separation: QKV overlap uses `_qkv_side_stream` while
-    DEP SM103 / TEP shortcut-MoE overlap use `_side_stream` (zero stream/event aliasing)."""
-    lv_src = _LAYER_VIEWS_PATH.read_text(encoding="utf-8")
-    tep_src = _TEP_MODELING_PATH.read_text(encoding="utf-8")
-    dep_src = _DEP_MODELING_PATH.read_text(encoding="utf-8")
+def test_component2_and_3_nesting_uses_disjoint_streams_for_dep_and_tep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify behavioral stream separation: QKV overlap uses `_qkv_side_stream` while
+    DEP/TEP shortcut-MoE overlap uses `_side_stream` (zero stream/event aliasing)."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep import (
+        modeling as dep_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep import (
+        modeling as tep_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
+        layer_views as sm103_lv,
+    )
 
-    # Base decoder initializes distinct private_stream names and distinct event pairs.
-    assert 'private_stream(dev_idx, "ml5_shortcut_moe")' in lv_src
-    assert 'private_stream(dev_idx, "ml5_decode_qkv_append")' in lv_src
-    assert "self._qkv_ready_ev" in lv_src and "self._qkv_done_ev" in lv_src
-    assert "self._shortcut_ready_ev" in lv_src and "self._shortcut_done_ev" in lv_src
-    assert "side_stream is not self._side_stream" in lv_src
+    created_streams: list[tuple[int, str, object]] = []
+    created_events: list[object] = []
 
-    # Both TEP (_run_attention_pre_o) and DEP (inherited Sm103BaseDecoder._run_attention_view)
-    # route pure-decode attention through _can_overlap_decode_qkv_and_indexer without touching _side_stream.
-    assert "_can_overlap_decode_qkv_and_indexer" in lv_src
-    assert "_can_overlap_decode_qkv_and_indexer" in tep_src
+    class _FakeStream:
+        def __init__(self, dev_idx: int, name: str) -> None:
+            self.device = torch.device("cuda", dev_idx)
+            self.name = name
+
+    class _FakeEvent:
+        pass
+
+    def _fake_private_stream(dev_idx: int, name: str) -> _FakeStream:
+        st = _FakeStream(dev_idx, name)
+        created_streams.append((dev_idx, name, st))
+        return st
+
+    def _fake_event() -> _FakeEvent:
+        ev = _FakeEvent()
+        created_events.append(ev)
+        return ev
+
+    monkeypatch.setattr(sm103_lv, "private_stream", _fake_private_stream)
+    monkeypatch.setattr(sm103_lv.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sm103_lv.torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(sm103_lv.torch.cuda, "Event", _fake_event)
+    monkeypatch.setattr(sm103_lv, "build_layer_views", lambda _dec: ())
+    monkeypatch.setattr(sm103_lv, "build_mtp_view", lambda _dec: None)
+
+    stub = object.__new__(sm103_lv.Sm103BaseDecoder)
+    stub.w = {
+        "embed": SimpleNamespace(device=torch.device("cuda", 0)),
+        "readout": torch.zeros(3, dtype=torch.float32),
+    }
+    stub.packed_experts = {}
+    stub.prefill_target_cls = lambda d: ("prefill", d)
+    stub.decode_target_cls = lambda d: ("decode", d)
+    stub._derived_ready = False
+    stub._derived_device = None
+    stub._side_stream = None
+    stub._shortcut_ready_ev = None
+    stub._shortcut_done_ev = None
+    stub._qkv_side_stream = None
+    stub._qkv_ready_ev = None
+    stub._qkv_done_ev = None
+    stub._sm103_cutedsl_moe_available = {}
+    stub._fallback_moe_backends = {}
+    stub.hidden = 256
+    stub.index_topk = None
+    stub.gdp_dk = 64
+
+    stub.post_load_weights()
+
+    stream_names = [name for _, name, _ in created_streams]
+    assert stream_names == ["ml5_shortcut_moe", "ml5_decode_qkv_append"]
+    assert stub._side_stream is not None and stub._qkv_side_stream is not None
+    assert stub._qkv_side_stream is not stub._side_stream
     assert (
-        "_qkv_side_stream" not in dep_src
-    )  # DEP inherits _qkv_side_stream cleanly via Sm103BaseDecoder
+        len(
+            {stub._shortcut_ready_ev, stub._shortcut_done_ev, stub._qkv_ready_ev, stub._qkv_done_ev}
+        )
+        == 4
+    )
+
+    # Behavioral overlap guard: enabled on non-ADP pure-decode tiny batches with disjoint streams,
+    # disabled on ADP (`attn_dp=True`), missing `_qkv_side_stream`, or batch > MAX_ROWS.
+    stub.attn_dp = False
+    stub.index_topk = 2048
+    monkeypatch.setattr(sm103_lv, "do_multi_stream", lambda: True)
+    cuda_dev = torch.device("cuda", 0)
+    fake_kv = torch.empty(1, dtype=torch.uint8)
+    assert stub._can_overlap_decode_qkv_and_indexer(
+        num_tokens=4, is_pure_decode=True, has_indexer=True, fp8_kv_buffer=fake_kv, device=cuda_dev
+    )
+    assert not stub._can_overlap_decode_qkv_and_indexer(
+        num_tokens=sm103_lv.SM103_DECODE_QKV_IDX_OVERLAP_MAX_ROWS + 1,
+        is_pure_decode=True,
+        has_indexer=True,
+        fp8_kv_buffer=fake_kv,
+        device=cuda_dev,
+    )
+    stub.attn_dp = True
+    assert not stub._can_overlap_decode_qkv_and_indexer(
+        num_tokens=4, is_pure_decode=True, has_indexer=True, fp8_kv_buffer=fake_kv, device=cuda_dev
+    )
+    stub.attn_dp = False
+    stub._qkv_side_stream = None
+    assert not stub._can_overlap_decode_qkv_and_indexer(
+        num_tokens=4, is_pure_decode=True, has_indexer=True, fp8_kv_buffer=fake_kv, device=cuda_dev
+    )
+    assert issubclass(tep_modeling.Mistral5FlashSm103TepDecoder, sm103_lv.Sm103BaseDecoder)
+    assert issubclass(dep_modeling.Mistral5FlashSm103DepDecoder, sm103_lv.Sm103BaseDecoder)
+    assert dep_modeling.Mistral5FlashSm103DepDecoder._run_attention_view is (
+        sm103_lv.Sm103BaseDecoder._run_attention_view
+    )

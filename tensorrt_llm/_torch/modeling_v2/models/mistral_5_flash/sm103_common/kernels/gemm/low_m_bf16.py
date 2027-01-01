@@ -334,14 +334,17 @@ def sm103_low_m_bf16_max_m() -> int:
     return HIGHBW_V2_DEFAULT_MAX_M
 
 
+_TRTLLM_ENABLE_PDL_DEFAULT: bool = os.environ.get("TRTLLM_ENABLE_PDL", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
 def sm103_low_m_bf16_pdl_enabled() -> bool:
-    """Return whether PDL is enabled via core TRTLLM_ENABLE_PDL."""
-    return os.environ.get("TRTLLM_ENABLE_PDL", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    """Return whether PDL is enabled via core TRTLLM_ENABLE_PDL (resolved once at import)."""
+    return _TRTLLM_ENABLE_PDL_DEFAULT
 
 
 @functools.lru_cache(maxsize=32)
@@ -3194,6 +3197,11 @@ def low_m_bf16_gemm(
             return out
         return a.new_empty((0, weight.shape[0]), dtype=a.dtype)
 
+    use_pdl = (
+        sm103_low_m_bf16_pdl_enabled()
+        if pdl is None
+        else (bool(pdl) and sm103_low_m_bf16_pdl_enabled())
+    )
     tactic = can_use_sm103_low_m_bf16_gemm(
         a,
         weight,
@@ -3201,7 +3209,7 @@ def low_m_bf16_gemm(
         max_m=max_m,
         allow_heuristic=allow_heuristic,
         plan_table=plan_table,
-        pdl=pdl,
+        pdl=use_pdl,
     )
     if tactic is None:
         return _cublas_or_ref_linear(a, weight, weight_t=weight_t, out=out)
@@ -3221,11 +3229,6 @@ def low_m_bf16_gemm(
         dst = torch.empty((a.shape[0], weight.shape[0]), dtype=a.dtype, device=a.device)
 
     w_t = weight.t() if weight_t is None else weight_t
-    use_pdl = (
-        sm103_low_m_bf16_pdl_enabled()
-        if pdl is None
-        else (bool(pdl) and sm103_low_m_bf16_pdl_enabled())
-    )
     # Challenger [L1]: canonicalize 2-D strides BEFORE _is_tactic_compiled so M=1 strided slices
     # match the exact canonical compile cache keys of _launch_tactic.
     a_canon = _canonicalize_2d_row_major_stride(a)

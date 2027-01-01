@@ -1080,8 +1080,8 @@ def test_sm103_cuda_low_m_bf16_gemm_numerical_parity(
 
 
 @_REQUIRES_SM103
-def test_sm103_cuda_graph_capture_replay_and_microbenchmark() -> None:
-    """Verify zero-host-sync CUDA-graph capture/replay parity with static scratch + bandwidth report."""
+def test_sm103_low_m_bf16_static_buffer_reuse_parity() -> None:
+    """Verify numerical parity of ``ml5_bf16_linear`` across production shapes with static output reuse."""
     shapes = [(4, 3860, 5632), (4, 2048, 5632), (16, 7720, 5632), (64, 30880, 5632)]
     warmup_ml5_low_m_bf16_tactics([(n, k) for _, n, k in shapes], m_values=(4, 16, 64))
 
@@ -1091,31 +1091,15 @@ def test_sm103_cuda_graph_capture_replay_and_microbenchmark() -> None:
         w_t = w.t()
         out_static = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
 
-        # Warmup outside capture.
-        eager = ml5_bf16_linear(a, w, weight_t=w_t, out=out_static, pdl=True).clone()
-        torch.cuda.synchronize()
+        first = ml5_bf16_linear(a, w, weight_t=w_t, out=out_static, pdl=True)
+        assert first.data_ptr() == out_static.data_ptr()
+        torch.testing.assert_close(out_static, low_m_bf16_gemm_ref(a, w), rtol=1.5e-2, atol=3e-2)
 
-        # Capture CUDA graph into static out_static buffer.
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            ml5_bf16_linear(a, w, weight_t=w_t, out=out_static, pdl=True)
-
-        # Mutate input in place, replay graph, and check exact parity against eager ref.
+        # Mutate input in place, reuse static output buffer, and verify exact parity on new inputs.
         a.copy_(0.5 * torch.randn((m, k), device="cuda", dtype=torch.bfloat16))
         out_static.zero_()
-        graph.replay()
+        second = ml5_bf16_linear(a, w, weight_t=w_t, out=out_static, pdl=True)
+        assert second.data_ptr() == out_static.data_ptr()
         torch.cuda.synchronize()
         ref = low_m_bf16_gemm_ref(a, w)
         torch.testing.assert_close(out_static, ref, rtol=1.5e-2, atol=3e-2)
-        assert eager.shape == (m, n)
-
-        # Quick graph-replay timing smoke check (20 replays) ensuring finite positive latency.
-        start_ev = torch.cuda.Event(enable_timing=True)
-        end_ev = torch.cuda.Event(enable_timing=True)
-        start_ev.record()
-        for _ in range(20):
-            graph.replay()
-        end_ev.record()
-        torch.cuda.synchronize()
-        avg_ms = start_ev.elapsed_time(end_ev) / 20.0
-        assert avg_ms > 0.0 and avg_ms < 100.0

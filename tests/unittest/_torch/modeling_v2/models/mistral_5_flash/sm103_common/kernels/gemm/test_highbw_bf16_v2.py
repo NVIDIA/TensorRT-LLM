@@ -268,18 +268,70 @@ _ML5_WAVE5_SHAPES: list[tuple[str, int, int, bool]] = [
 # ===========================================================================
 
 
-def test_part_b_semantic_guard_shortcut_vs_mtp_and_qkv_side_stream_preserved() -> None:
+def test_part_b_semantic_guard_shortcut_vs_mtp_and_qkv_side_stream_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify 3-way MoE packing activates only on co-input MTP and preserves _qkv_side_stream."""
-    lv_src = (_COMMON_DIR / "layer_views.py").read_text(encoding="utf-8")
-    # 1. _build_moe_view ONLY creates router_fc1_shared_up_packed when `not include_shortcut` (MTP layer 56)!
-    assert "not include_shortcut" in lv_src
-    assert "router_fc1_shared_up_packed" in lv_src
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
+        layer_views as sm103_lv,
+    )
+
+    h, e, lat, sh = 128, 8, 64, 64
+    prefix = "layers.0."
+    w = {
+        f"{prefix}shortcut_read": torch.zeros(3, dtype=torch.bfloat16),
+        f"{prefix}shortcut_norm": torch.ones(h, dtype=torch.bfloat16),
+        f"{prefix}pre_moe_norm": torch.ones(h, dtype=torch.bfloat16),
+        f"{prefix}router": torch.randn(e, h, dtype=torch.bfloat16),
+        f"{prefix}router_bias": torch.zeros(e, dtype=torch.float32),
+        f"{prefix}fc1_latent": torch.randn(lat, h, dtype=torch.bfloat16),
+        f"{prefix}fc2_norm": torch.ones(lat, dtype=torch.bfloat16),
+        f"{prefix}fc2_latent": torch.randn(h, lat, dtype=torch.bfloat16),
+        f"{prefix}shared_up": torch.randn(sh, h, dtype=torch.bfloat16),
+        f"{prefix}shared_down": torch.randn(h, sh, dtype=torch.bfloat16),
+    }
+    dec = object.__new__(sm103_lv.Sm103BaseDecoder)
+    dec.w = w
+    dec.enable_attention_dp = False
+    dec.index_topk = 2048
+    dec._side_stream = object()
+    dec._qkv_side_stream = object()
+    dec._qkv_ready_ev = object()
+    dec._qkv_done_ev = object()
+
+    # 1. _build_moe_view ONLY creates router_fc1_shared_up_packed when `not include_shortcut` (MTP).
+    shortcut_view = sm103_lv._build_moe_view(w, prefix, include_shortcut=True)
+    mtp_view = sm103_lv._build_moe_view(w, prefix, include_shortcut=False)
+    assert shortcut_view.router_fc1_shared_up_packed is None
+    assert mtp_view.router_fc1_shared_up_packed is not None
+
     # 2. _can_use_packed_router_fc1_shared_up requires `routed_input is shared_input`!
-    assert "routed_input is shared_input" in lv_src
-    # 3. _can_overlap_decode_qkv_and_indexer + _qkv_side_stream at M <= 8 remains 100% preserved!
-    assert "_qkv_side_stream" in lv_src
-    assert "SM103_DECODE_QKV_IDX_OVERLAP_MAX_ROWS" in lv_src
-    assert "_run_decode_qkv_and_indexer_overlapped" in lv_src
+    x = torch.randn(4, h, dtype=torch.bfloat16)
+    x_other = x.clone()
+    assert dec._can_use_packed_router_fc1_shared_up(mtp_view, x, x) is True
+    assert dec._can_use_packed_router_fc1_shared_up(mtp_view, x, x_other) is False
+    assert dec._can_use_packed_router_fc1_shared_up(shortcut_view, x, x) is False
+
+    # 3. _can_overlap_decode_qkv_and_indexer + _qkv_side_stream at M <= 8 remains preserved!
+    monkeypatch.setattr(sm103_lv, "do_multi_stream", lambda: True)
+    cuda_dev = torch.device("cuda", 0)
+    fake_kv = torch.empty(1, dtype=torch.uint8)
+    assert dec._can_overlap_decode_qkv_and_indexer(
+        num_tokens=sm103_lv.SM103_DECODE_QKV_IDX_OVERLAP_MAX_ROWS,
+        is_pure_decode=True,
+        has_indexer=True,
+        fp8_kv_buffer=fake_kv,
+        device=cuda_dev,
+    )
+    assert not dec._can_overlap_decode_qkv_and_indexer(
+        num_tokens=sm103_lv.SM103_DECODE_QKV_IDX_OVERLAP_MAX_ROWS + 1,
+        is_pure_decode=True,
+        has_indexer=True,
+        fp8_kv_buffer=fake_kv,
+        device=cuda_dev,
+    )
+    assert callable(dec._run_decode_qkv_and_indexer_overlapped)
 
 
 # ===========================================================================

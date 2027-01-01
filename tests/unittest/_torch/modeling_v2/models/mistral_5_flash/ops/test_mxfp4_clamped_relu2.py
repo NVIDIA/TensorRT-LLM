@@ -469,3 +469,121 @@ def test_auto_backend_on_cuda_raises_without_flashinfer(monkeypatch: pytest.Monk
     assert moe_mod._resolve_backend("bf16_dequant", cuda_dev, packed) == "bf16_dequant"
     assert moe_mod._resolve_backend("ref", cuda_dev, packed) == "ref"
     assert moe_mod._resolve_backend("auto", torch.device("cpu"), packed) == "ref"
+
+
+@pytest.mark.cpu_only
+def test_sm103_w4a8_clamped_relu2_moe_op_wrapper_cells_and_load_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drive Sm103W4a8ClampedRelu2Moe.CELLS and verify load-time MoE backend resolution."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash import decoder as decoder_mod
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.ops.moe import (
+        mxfp4_clamped_relu2 as moe_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
+        layer_views as lv_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops import (
+        moe as sm103_moe_ops,
+    )
+
+    # 1. Drive Sm103W4a8ClampedRelu2Moe across all declared CELLS.
+    assert len(sm103_moe_ops.Sm103W4a8ClampedRelu2Moe.CELLS) > 0
+    for idx, cell in enumerate(sm103_moe_ops.Sm103W4a8ClampedRelu2Moe.CELLS):
+        spec = cell.spec
+        ep_size = spec["ep_size"]
+        local_e = spec["num_experts"] // ep_size
+        w1_u8, w1_sf, w2_u8, w2_sf = _make_random_mxfp4_weights(
+            local_e, spec["hidden"], spec["inter"], seed=100 + idx
+        )
+        packed = pack_mxfp4_expert_weights(w1_u8, w1_sf, w2_u8, w2_sf)
+        gen = torch.Generator(device="cpu").manual_seed(200 + idx)
+        x = torch.randn((spec["num_tokens"], spec["hidden"]), generator=gen, dtype=torch.bfloat16)
+        ids = torch.randint(
+            0,
+            spec["num_experts"],
+            (spec["num_tokens"], spec["topk"]),
+            generator=gen,
+            dtype=torch.int32,
+        )
+        scales = torch.rand((spec["num_tokens"], spec["topk"]), generator=gen, dtype=torch.float32)
+        sm103_moe_ops.sm103_w4a8_clamped_relu2_moe.is_valid(
+            x,
+            packed,
+            ids,
+            scales,
+            clamp_value=7.0,
+            ep_rank=0,
+            ep_size=ep_size,
+            use_cutedsl_kernel=False,
+            fallback_backend="ref",
+        )
+        got = sm103_moe_ops.sm103_w4a8_clamped_relu2_moe(
+            x,
+            packed,
+            ids,
+            scales,
+            clamp_value=7.0,
+            ep_rank=0,
+            ep_size=ep_size,
+            use_cutedsl_kernel=False,
+            fallback_backend="ref",
+        )
+        ref = sm103_moe_ops.sm103_w4a8_clamped_relu2_moe.reference(
+            x,
+            packed,
+            ids,
+            scales,
+            clamp_value=7.0,
+            ep_rank=0,
+            ep_size=ep_size,
+        )
+        assert got is not None
+        torch.testing.assert_close(got.float(), ref.float(), atol=0.0, rtol=0.0)
+
+    # 2. Default decoder resolves FlashInfer availability once at post_load_weights (not per step).
+    w1_u8, w1_sf, w2_u8, w2_sf = _make_random_mxfp4_weights(4, 64, 64, seed=9)
+    packed = pack_mxfp4_expert_weights(w1_u8, w1_sf, w2_u8, w2_sf)
+    resolve_calls: list[str] = []
+    orig_resolve = moe_mod.resolve_mxfp4_moe_backend
+
+    def _counting_resolve(dev, pk):
+        resolve_calls.append(dev.type)
+        return orig_resolve(dev, pk)
+
+    monkeypatch.setattr(moe_mod, "resolve_mxfp4_moe_backend", _counting_resolve)
+    dec = object.__new__(decoder_mod.Mistral5FlashDecoder)
+    dec.packed_experts = {"l0_": packed}
+    dec._moe_backends = {}
+    dec.post_load_weights()
+    assert resolve_calls == ["cpu"]
+    assert dec._moe_backend_for("l0_", torch.device("cpu"), packed) == "ref"
+    assert dec._moe_backend_for("l0_", torch.device("cpu"), packed) == "ref"
+    assert resolve_calls == ["cpu"]
+
+    # 3. SM103 base decoder resolves availability once and delegates shape dispatch to the op.
+    avail_calls: list[str] = []
+    monkeypatch.setattr(
+        lv_mod,
+        "is_sm103_cutedsl_moe_available",
+        lambda dev, _pk: avail_calls.append(dev.type) or False,
+    )
+    monkeypatch.setattr(lv_mod, "resolve_mxfp4_moe_backend", _counting_resolve)
+    sm103_dec = object.__new__(lv_mod.Sm103BaseDecoder)
+    sm103_dec.packed_experts = {"l0_": packed}
+    sm103_dec._sm103_cutedsl_moe_available = {}
+    sm103_dec._fallback_moe_backends = {}
+    sm103_dec.activation_clamp_value = 7.0
+    sm103_dec.moe_ep_rank = 0
+    sm103_dec.moe_ep_size = 1
+    sm103_dec.moe_tp_rank = 0
+    sm103_dec.moe_tp_size = 1
+    x_small = torch.randn((3, 64), dtype=torch.bfloat16)
+    ids_small = torch.zeros((3, 2), dtype=torch.int32)
+    scales_small = torch.ones((3, 2), dtype=torch.float32)
+    out1 = sm103_dec._run_local_mxfp4_moe("l0_", x_small, ids_small, scales_small)
+    out2 = sm103_dec._run_local_mxfp4_moe("l0_", x_small, ids_small, scales_small)
+    assert out1 is not None and out2 is not None
+    torch.testing.assert_close(out1.float(), out2.float(), atol=0.0, rtol=0.0)
+    assert avail_calls == ["cpu"]
+    assert resolve_calls == ["cpu", "cpu"]

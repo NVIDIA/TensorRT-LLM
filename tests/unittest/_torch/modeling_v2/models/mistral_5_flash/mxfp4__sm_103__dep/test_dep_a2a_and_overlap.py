@@ -640,9 +640,48 @@ def test_dep_b1_side_stream_disables_streamk_and_uses_private_stream(
     # DEP-M3: Second call reuses the exact same preallocated scratch buffer storage!
     assert h_ptrs[0] == h_ptrs[1]
 
-    # 3. Verify layer_views.py allocates _side_stream via private_stream(dev_idx, "ml5_shortcut_moe").
-    lv_src = (_COMMON_DIR / "layer_views.py").read_text(encoding="utf-8")
-    assert 'private_stream(dev_idx, "ml5_shortcut_moe")' in lv_src
+    # 3. Verify Sm103BaseDecoder.post_load_weights allocates _side_stream via private_stream.
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
+        layer_views as sm103_lv,
+    )
+
+    requested_streams: list[tuple[int, str]] = []
+
+    def _fake_priv_stream(dev_idx: int, name: str) -> Any:
+        requested_streams.append((dev_idx, name))
+        return SimpleNamespace(device=torch.device("cuda", dev_idx), name=name)
+
+    monkeypatch.setattr(sm103_lv, "private_stream", _fake_priv_stream)
+    monkeypatch.setattr(sm103_lv.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(sm103_lv.torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(sm103_lv.torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(sm103_lv, "build_layer_views", lambda _d: ())
+    monkeypatch.setattr(sm103_lv, "build_mtp_view", lambda _d: None)
+    dec_stub = object.__new__(sm103_lv.Sm103BaseDecoder)
+    dec_stub.w = {
+        "embed": SimpleNamespace(device=torch.device("cuda", 0)),
+        "readout": torch.zeros(3, dtype=torch.float32),
+    }
+    dec_stub.packed_experts = {}
+    dec_stub.prefill_target_cls = lambda d: ("prefill", d)
+    dec_stub.decode_target_cls = lambda d: ("decode", d)
+    dec_stub._derived_ready = False
+    dec_stub._derived_device = None
+    dec_stub._side_stream = None
+    dec_stub._shortcut_ready_ev = None
+    dec_stub._shortcut_done_ev = None
+    dec_stub._qkv_side_stream = None
+    dec_stub._qkv_ready_ev = None
+    dec_stub._qkv_done_ev = None
+    dec_stub._sm103_cutedsl_moe_available = {}
+    dec_stub._fallback_moe_backends = {}
+    dec_stub.hidden = 256
+    dec_stub.index_topk = None
+    dec_stub.gdp_dk = 64
+    dec_stub.post_load_weights()
+    assert (0, "ml5_shortcut_moe") in requested_streams
+    assert dec_stub._side_stream is not None
+    assert dec_stub._side_stream.name == "ml5_shortcut_moe"
 
 
 @pytest.mark.cpu_only
@@ -783,11 +822,7 @@ def test_dep_m1_fence_and_dep_m2_zero_weight_nan_guard() -> None:
         isinstance(stmts[0].value.func, ast.Name) and stmts[0].value.func.id == "fence_acq_rel_sys"
     )
 
-    # DEP-M2: Ml5EpCombineReduceKernel source guards `if wk != Float32(0.0):` before ld_cg_v4,
-    # and ep_combine_reduce_fp32_ref skips NaN/Inf in zero-weight slots without poisoning output.
-    kern_src = (_DEP_DIR / "kernels/moe/ep_moe_fused.py").read_text(encoding="utf-8")
-    assert "if wk != Float32(0.0):" in kern_src
-
+    # DEP-M2: ep_combine_reduce_fp32_ref skips NaN/Inf in zero-weight slots without poisoning output.
     slot_rows = torch.ones((4, _TOP_K_ACTUAL, 32), dtype=torch.bfloat16)
     slot_rows[0, 3, :] = float("nan")
     slot_rows[1, 7, :] = float("inf")

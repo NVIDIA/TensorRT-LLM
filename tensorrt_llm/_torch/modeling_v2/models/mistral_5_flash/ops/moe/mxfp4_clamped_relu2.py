@@ -567,11 +567,25 @@ def _probe_flashinfer_group_gemm() -> tuple[Any | None, Any | None]:
     return result
 
 
+_BLACKWELL_CAP_CACHE: dict[int, bool] = {}
+
+
 def _is_blackwell_device(device: torch.device) -> bool:
     if device.type != "cuda" or not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability(device)
-    return major >= 10
+    dev_idx = int(torch.cuda.current_device()) if device.index is None else int(device.index)
+    cached = _BLACKWELL_CAP_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    major, _ = torch.cuda.get_device_capability(dev_idx)
+    result = major >= 10
+    _BLACKWELL_CAP_CACHE[dev_idx] = result
+    return result
+
+
+def resolve_mxfp4_moe_backend(device: torch.device, packed: PackedMxfp4Experts) -> str:
+    """Resolve the MXFP4 clamped-ReLU² MoE backend once at load/warmup for ``(device, packed)``."""
+    return _resolve_backend("auto", device, packed)
 
 
 def _resolve_backend(backend: str, device: torch.device, packed: PackedMxfp4Experts) -> str:

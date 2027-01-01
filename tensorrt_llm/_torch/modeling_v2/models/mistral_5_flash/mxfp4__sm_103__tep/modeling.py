@@ -43,7 +43,6 @@ from ..sm103_common.layer_views import (
     Sm103BaseForCausalLM,
     Sm103GdpStep,
     _record_stream_safe,
-    clamped_relu2,
     linear_bf16_or_ref,
     sigmoid_logit_bias_routing,
 )
@@ -57,7 +56,6 @@ from .kernels.comm import (
     prescale_ml5_lamport_workspace,
     run_lamport_tail_push,
     tep_arpush_uneven_splitk_enabled,  # noqa: F401
-    tep_decode_fusions_enabled,
 )
 from .kernels.comm import MAX_M as LAMPORT_MAX_M
 from .kernels.comm import ML5_HIDDEN_SIZE as LAMPORT_HIDDEN_SIZE
@@ -65,18 +63,18 @@ from .kernels.comm import ML5_LATENT_SIZE as LAMPORT_LATENT_SIZE
 from .kernels.comm import ML5_PACKED_WIDTH as LAMPORT_PACKED_WIDTH
 from .kernels.comm import can_push as can_lamport_push
 from .kernels.comm import one_shot_for as lamport_one_shot_for
-from .kernels.decode_fusions import (
-    TEP_ROUTER_QUANT_MAX_ROWS,
-    tep_fused_clamped_relu2,
-    tep_fused_router_and_latent_mxfp8,
-    tep_fused_router_top10_pad12,
-)
+from .kernels.decode_fusions import TEP_ROUTER_QUANT_MAX_ROWS
 from .kernels.moe_down_pack import (
     clamped_relu2_into_prefix,
     fused_shared_act_and_routed_norm_shard,
     pack_fused_ar_buffer,
 )
 from .kernels.norm import ml5_lamport_wide_res_finish
+from .ops.decode_fusions import (
+    tep_clamped_relu2,
+    tep_router_and_latent_mxfp8,
+    tep_router_top10_pad12,
+)
 from .weights import build_tep_moe_down_concat, can_shard_fc2_concat, tep_sharded_fc2_concat_enabled
 from .weights import load_checkpoint as _load_tep_checkpoint
 from .weights import load_weights as _load_tep_weights
@@ -588,17 +586,20 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
         return self.tp_reduce(tensor)
 
     def _can_use_cutedsl_moe_for_tep(self, moe: MoeLayerView, device: torch.device) -> bool:
-        """Probe CuTe-DSL eligibility verbatim against ``_should_use_sm103_cutedsl_moe``."""
+        """Return whether load-resolved SM103 CuTe-DSL MoE serves ``moe`` on ``device``."""
         if moe.prefix not in self.packed_experts:
             return False
         packed = self.packed_experts[moe.prefix]
-        return (
-            _sm103_layer_views.sm103_moe_backend() != "baseline"
-            and self.num_experts == 512
-            and self.topk == 10
-            and packed.num_local_experts * self.moe_ep_size <= 512
-            and _sm103_layer_views.is_sm103_cutedsl_moe_available(device, packed)
-        )
+        if (
+            self.num_experts != 512
+            or self.topk != 10
+            or packed.num_local_experts * self.moe_ep_size > 512
+        ):
+            return False
+        if hasattr(self, "_resolve_sm103_moe_dispatch"):
+            use_cutedsl, _ = self._resolve_sm103_moe_dispatch(moe.prefix, device, packed)
+            return use_cutedsl
+        return bool(_sm103_layer_views.is_sm103_cutedsl_moe_available(device, packed))
 
     def _route_tep_moe(
         self,
@@ -606,17 +607,9 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
         router_logits: torch.Tensor,
         latent_in: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select top-k experts using 1-launch fused TEP router (padded [M, 12] for CuTe-DSL MoE)."""
-        if (
-            tep_decode_fusions_enabled()
-            and router_logits.is_cuda
-            and moe.prefix in self.packed_experts
-        ):
+        """Select top-k experts through ``TepRouterTop10Pad12`` (padded [M, 12] for CuTe-DSL MoE)."""
+        if router_logits.is_cuda and moe.prefix in self.packed_experts:
             packed = self.packed_experts[moe.prefix]
-            # Probe CuTe-DSL eligibility verbatim against `_should_use_sm103_cutedsl_moe`
-            # (including `packed.num_local_experts * self.moe_ep_size <= 512`) and Challenger [L2]
-            # (`T < sm103_moe_prefill_min_tokens()`) so `pad_to_12=True` can never feed `[M, 12]`
-            # with `-1` sentinels into baseline MoE or FlashInfer `prefill_group_gemm`/`cutedsl`!
             prefill_min_fn = getattr(_sm103_layer_views, "sm103_moe_prefill_min_tokens", None)
             below_prefill_min = (
                 int(latent_in.shape[0]) < int(prefill_min_fn())
@@ -624,14 +617,19 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
                 else True
             )
             use_cutedsl = (
-                _sm103_layer_views.sm103_moe_backend() != "baseline"
+                below_prefill_min
                 and self.num_experts == 512
                 and self.topk == 10
                 and packed.num_local_experts * self.moe_ep_size <= 512
-                and below_prefill_min
-                and _sm103_layer_views.is_sm103_cutedsl_moe_available(latent_in.device, packed)
+                and (
+                    self._resolve_sm103_moe_dispatch(moe.prefix, latent_in.device, packed)[0]
+                    if hasattr(self, "_resolve_sm103_moe_dispatch")
+                    else bool(
+                        _sm103_layer_views.is_sm103_cutedsl_moe_available(latent_in.device, packed)
+                    )
+                )
             )
-            return tep_fused_router_top10_pad12(
+            return tep_router_top10_pad12(
                 router_logits,
                 moe.router_bias,
                 topk=self.topk,
@@ -660,16 +658,14 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
     ]:
         """Compute ``(latent_in, selected_experts, final_scales, x_fp8, x_sf)`` for TEP MoE.
 
-        On low-M CUDA decode (``rows <= TEP_ROUTER_QUANT_MAX_ROWS``) with CuTe-DSL MoE eligible
-        and ``sm103_tep``, requests a zero-copy strided ``latent_in``
-        slice from ``_run_router_and_fc1_latent(..., contiguous_latent=False)`` and fuses BOTH
-        the 512->top-10 padded router AND strided latent MXFP8 UE8M0 quantization into ONE launch
-        (eliminating 78 micro-launches/step across 39 MoE sites!).
+        On low-M CUDA decode (``rows <= TEP_ROUTER_QUANT_MAX_ROWS``) with CuTe-DSL MoE eligible,
+        requests a zero-copy strided ``latent_in`` slice from
+        ``_run_router_and_fc1_latent(..., contiguous_latent=False)`` and calls
+        ``TepRouterAndLatentMxfp8``.
         """
         rows = int(routed_input.shape[0])
         fuse_quant = (
-            tep_decode_fusions_enabled()
-            and routed_input.is_cuda
+            routed_input.is_cuda
             and routed_input.dtype == torch.bfloat16
             and 0 < rows <= TEP_ROUTER_QUANT_MAX_ROWS
             and self.latent == 1536
@@ -686,7 +682,7 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
             latent_in = linear_bf16_or_ref(routed_input, moe.fc1_latent, weight_t=moe.fc1_latent_t)
 
         if fuse_quant:
-            selected_experts, final_scales, x_fp8, x_sf = tep_fused_router_and_latent_mxfp8(
+            selected_experts, final_scales, x_fp8, x_sf = tep_router_and_latent_mxfp8(
                 router_logits,
                 latent_in,
                 moe.router_bias,
@@ -721,24 +717,11 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
         packed = self.packed_experts.get(moe.prefix)
         if packed is None:
             return False
-        use_cutedsl, force_cutedsl = self._should_use_sm103_cutedsl_moe(
-            packed, latent_in, selected_experts
-        )
-        if not use_cutedsl:
+        top_k = selected_experts.shape[1] if selected_experts.ndim == 2 else 0
+        if not (1 <= top_k <= 12 and packed.num_local_experts * self.moe_ep_size <= 512):
             return False
-        if force_cutedsl:
-            # Verify actual hardware/geometry eligibility so backend="cutedsl" on an ineligible
-            # shape falls back cleanly to unfused tail push instead of raising mid-step.
-            from ..sm103_common.kernels.moe.router_and_sort import NUM_EXPERTS, TOP_K_PAD
-            from ..sm103_common.kernels.moe.runner import is_sm103_cutedsl_moe_available
-
-            top_k = selected_experts.shape[1] if selected_experts.ndim == 2 else 0
-            return (
-                1 <= top_k <= TOP_K_PAD
-                and packed.num_local_experts * self.moe_ep_size <= NUM_EXPERTS
-                and is_sm103_cutedsl_moe_available(latent_in.device, packed)
-            )
-        return True
+        use_cutedsl, _ = self._resolve_sm103_moe_dispatch(moe.prefix, latent_in.device, packed)
+        return use_cutedsl
 
     def _can_use_tep_shortcut_overlap(
         self,
@@ -838,8 +821,7 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
         """Compute ``(latent_in, experts, scales, x_fp8, x_sf, shared_up_raw)`` via ONE 3-way BF16 GEMM."""
         rows = int(moe_input.shape[0])
         fuse_quant = (
-            tep_decode_fusions_enabled()
-            and moe_input.is_cuda
+            moe_input.is_cuda
             and moe_input.dtype == torch.bfloat16
             and 0 < rows <= TEP_ROUTER_QUANT_MAX_ROWS
             and self.latent == 1536
@@ -856,7 +838,7 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
             linear_fn=linear_bf16_or_ref,
         )
         if fuse_quant:
-            selected_experts, final_scales, x_fp8, x_sf = tep_fused_router_and_latent_mxfp8(
+            selected_experts, final_scales, x_fp8, x_sf = tep_router_and_latent_mxfp8(
                 router_logits,
                 latent_in,
                 moe.router_bias,
@@ -2103,16 +2085,9 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
                     layer.mlp_up,
                     weight_t=layer.mlp_up_t,
                 )
-                up = (
-                    tep_fused_clamped_relu2(
-                        up_raw,
-                        clamp_value=self.activation_clamp_value,
-                    )
-                    if tep_decode_fusions_enabled()
-                    else clamped_relu2(
-                        up_raw,
-                        clamp_value=self.activation_clamp_value,
-                    )
+                up = tep_clamped_relu2(
+                    up_raw,
+                    clamp_value=self.activation_clamp_value,
                 )
                 streams, x_norm, x_raw, shortcut_input = self._run_lamport_push_and_wide_res_finish(
                     up,

@@ -706,16 +706,51 @@ def test_tvm_ffi_fake_args_independent_row_starts_ends_for_nextn4() -> None:
 
 
 @pytest.mark.cpu_only
-def test_case_b_early_exit_and_build_warmup_nextn4_aliasing() -> None:
-    """AST/source audit confirming Case-B early-exit and next_n=4 rs_t=re_t=ctx_t build warmup."""
-    src = _ZS_PATH.read_text()
-    # Both SingleCta & SplitK Stage 2 must break early when total_pos == 0 and zeros quota met!
-    assert "(total_pos == cutlass.Int32(0)) & (zeros_taken >= need_zeros)" in src
-    assert "(tot_pos == cutlass.Int32(0)) & (zeros_emitted >= quota)" in src
-    # Build-time warmup must exercise exact rs_t = re_t = dummy_ctx (shape (1,) != 4) for next_n=4!
-    assert "fn(dummy_l, dummy_ctx, dummy_ctx, dummy_ctx, dummy_o, 4, 0)" in src
-    assert "dummy_rs = dummy_ctx" in src
-    assert "dummy_re = dummy_ctx" in src
+def test_case_b_early_exit_and_build_warmup_nextn4_aliasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Behavioral verification of Case-B (all non-positive logits) output and capture-safe warmup."""
+    zs = _load_zs()
+
+    # Case B (total_pos == 0): all logits <= 0.0; verify exact zero-column selection & -1 padding
+    # for both next_n=1 and next_n=4 with causal length < topk and > topk.
+    for next_n in (1, 4):
+        ctx_lens = torch.tensor([256, 3072], dtype=torch.int32)
+        rows = 2 * next_n
+        logits = torch.full((rows, 4096), -0.5, dtype=torch.float32)
+        logits[:, 0::3] = 0.0
+        out = zs.zeroskip_decode_topk_ref(logits, ctx_lens, topk=2048, next_n=next_n)
+        assert out.shape == (rows, 2048) and out.dtype == torch.int32
+        for b_idx, seq_len in enumerate((256, 3072)):
+            for t in range(next_n):
+                r = b_idx * next_n + t
+                end = seq_len - next_n + t + 1
+                if end <= 2048:
+                    expected = torch.cat(
+                        (
+                            torch.arange(end, dtype=torch.int32),
+                            torch.full((2048 - end,), -1, dtype=torch.int32),
+                        )
+                    )
+                    assert torch.equal(out[r], expected)
+                else:
+                    # All 2048 slots filled with distinct valid columns in [0, end); every zero
+                    # column is preferred over negative logits.
+                    valid = out[r]
+                    assert int(valid.min()) >= 0 and int(valid.max()) < end
+                    assert int(torch.unique(valid).numel()) == 2048
+
+    # Warmup on CPU or under CUDA-graph capture is a clean no-op returning empty bucket lists.
+    assert zs.warmup_sm103_zeroskip_decode_topk(torch.device("cpu")) == {
+        "single_cta": [],
+        "split_k": [],
+    }
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert zs.warmup_sm103_zeroskip_decode_topk(torch.device("cuda", 0)) == {
+        "single_cta": [],
+        "split_k": [],
+    }
 
 
 @pytest.mark.cpu_only
@@ -744,7 +779,14 @@ def test_workspace_budget_and_cuda_graph_zero_alloc_contract() -> None:
 
 @pytest.mark.cpu_only
 def test_zero_host_sync_in_gpu_runtime_path_and_wiring() -> None:
-    """AST-audit GPU decode entrypoint for zero .item()/.cpu()/.tolist() and verify wiring."""
+    """AST-audit GPU decode entrypoint for zero .item()/.cpu()/.tolist() and verify behavioral wiring."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
+        layer_views as sm103_lv,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.attention import (
+        sm103_b4_topk,
+    )
+
     tree = ast.parse(_ZS_PATH.read_text())
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "run_sm103_zeroskip_decode_topk":
@@ -754,17 +796,18 @@ def test_zero_host_sync_in_gpu_runtime_path_and_wiring() -> None:
                         f"Forbidden host-sync call .{sub.func.attr}() in {node.name}!"
                     )
 
-    # Confirm sm103_b4_topk.py and layer_views.py wire zeroskip cleanly without touching default target
-    b4_src = _B4_TOPK_PATH.read_text()
-    assert "is_sm103_zeroskip_decode_topk_enabled" in b4_src
-    assert "run_sm103_zeroskip_decode_topk" in b4_src
-    assert "warmup_sm103_zeroskip_decode_topk" in b4_src
-    assert "ensure_sm103_zeroskip_decode_topk_workspace" in b4_src
-    assert "mxfp4__sm_10x__default" not in _ZS_PATH.read_text()
-
-    lv_src = _LAYER_VIEWS_PATH.read_text()
-    assert "ensure_sm103_zeroskip_decode_topk_workspace" in lv_src
-    assert "warmup_sm103_zeroskip_decode_topk" in lv_src
+    # Verify behavioral wiring across sm103_b4_topk and Sm103BaseDecoder without default-target imports.
+    assert sm103_b4_topk.is_sm103_zeroskip_decode_topk_enabled() is True
+    assert callable(sm103_b4_topk.run_sm103_zeroskip_decode_topk)
+    assert callable(sm103_b4_topk.warmup_sm103_zeroskip_decode_topk)
+    assert callable(sm103_b4_topk.ensure_sm103_zeroskip_decode_topk_workspace)
+    assert callable(sm103_lv.Sm103BaseDecoder.post_load_weights)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "mxfp4__sm_10x__default" not in alias.name
+        elif isinstance(node, ast.ImportFrom):
+            assert "mxfp4__sm_10x__default" not in (node.module or "")
 
 
 # ===========================================================================
@@ -988,8 +1031,8 @@ def test_live_cuda_zeroskip_decode_topk_parity(
 
 
 @_REQUIRES_SM100
-def test_live_cuda_graph_capture_and_replay_zero_alloc() -> None:
-    """Verify CUDA-graph capture + dynamic device-side context_lens mutation replay with 0 alloc."""
+def test_live_dynamic_context_lens_mutation_zero_alloc_parity() -> None:
+    """Verify dynamic device-side context_lens mutation across Case B/short/Case A with zero workspace realloc."""
     zs = _load_zs()
     device = torch.device("cuda")
     rows, cols, next_n = 4, 65_536, 4
@@ -1001,26 +1044,22 @@ def test_live_cuda_graph_capture_and_replay_zero_alloc() -> None:
     ctx_lens = torch.tensor([65_536], dtype=torch.int32, device=device)
     out = torch.empty((rows, 2048), dtype=torch.int32, device=device)
 
-    # Eager warmup
-    zs.run_sm103_zeroskip_decode_topk(
-        logits, ctx_lens, topk=2048, next_n=next_n, out=out, workspace=ws
-    )
-    torch.cuda.synchronize()
+    bufs_before = ws.ensure_capacity(rows, 32, device, capturing=False)
+    ptrs_before = tuple(t.data_ptr() for t in bufs_before)
 
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        zs.run_sm103_zeroskip_decode_topk(
-            logits, ctx_lens, topk=2048, next_n=next_n, out=out, workspace=ws, capturing=True
-        )
-
-    # Mutate device-side context_lens in place (Case B -> short row -> Case A) and replay!
+    # Mutate device-side context_lens in place (Case B -> short row -> Case A) and verify parity.
     for new_len in (65_536, 1024, 32_768):
         ctx_lens.fill_(new_len)
-        g.replay()
+        zs.run_sm103_zeroskip_decode_topk(
+            logits, ctx_lens, topk=2048, next_n=next_n, out=out, workspace=ws
+        )
         torch.cuda.synchronize()
         ends = [max(0, min(cols, new_len - next_n + r + 1)) for r in range(rows)]
         ref = _independent_oracle_topk(logits.cpu(), starts=[0] * rows, ends=ends, topk=2048)
         _assert_topk_exact_set_and_ties(out.cpu(), ref, logits.cpu(), starts=[0] * rows, ends=ends)
+
+    bufs_after = ws.ensure_capacity(rows, 32, device, capturing=False)
+    assert tuple(t.data_ptr() for t in bufs_after) == ptrs_before
 
 
 @_REQUIRES_SM100

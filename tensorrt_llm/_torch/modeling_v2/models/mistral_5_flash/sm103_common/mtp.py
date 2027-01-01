@@ -379,6 +379,25 @@ class Sm103DraftLayer:
         return fast_rmsnorm(x, mtp.final_norm, core.eps)
 
 
+class _Sm103DraftModelGatherView:
+    """Immutable per-step draft-model view binding a fixed ``gather_output`` draft head."""
+
+    def __init__(self, base: Sm103DraftModel, mtp_layers: list[Sm103DraftLayer]) -> None:
+        self._base = base
+        self.core = base.core
+        self.lm_head = base.lm_head
+        self.takes_kept_rows = base.takes_kept_rows
+        self.promotes_target_state_beside = base.promotes_target_state_beside
+        self.mtp_layers = mtp_layers
+
+    @property
+    def embed_tokens(self) -> torch.Tensor:
+        return self._base.embed_tokens
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 class Sm103DraftModel:
     """Expose the repeated SM103 MTP layer and shared embedding/head to ``Sm103MTPEagleWorker``."""
 
@@ -392,10 +411,19 @@ class Sm103DraftModel:
         self.core = core
         self.lm_head = lm_head
         if isinstance(logits_processor, Sm103Fp32LogitsProcessor):
-            draft_shared_head: Any = Sm103TepDraftSharedHead(logits_processor)
+            gather_head: Any = Sm103TepDraftSharedHead(logits_processor, gather_output=True)
+            shard_head: Any = Sm103TepDraftSharedHead(logits_processor, gather_output=False)
+            self.mtp_layers = [Sm103DraftLayer(core, gather_head)]
+            self._sharded_view: Any = _Sm103DraftModelGatherView(
+                self, [Sm103DraftLayer(core, shard_head)]
+            )
         else:
-            draft_shared_head = logits_processor
-        self.mtp_layers = [Sm103DraftLayer(core, draft_shared_head)]
+            self.mtp_layers = [Sm103DraftLayer(core, logits_processor)]
+            self._sharded_view = self
+
+    def for_step(self, *, gather_output: bool) -> Any:
+        """Return an immutable draft-model view with the requested vocab-gather policy."""
+        return self if gather_output else self._sharded_view
 
     @property
     def embed_tokens(self) -> torch.Tensor:
@@ -945,18 +973,12 @@ class Sm103MTPEagleWorker(MTPEagleWorker):
         draft_model: Any,
         resource_manager: Any = None,
     ) -> Any:
-        shared_head = None
-        mtp_layers = getattr(draft_model, "mtp_layers", None)
-        if mtp_layers:
-            candidate = getattr(mtp_layers[0], "shared_head", None)
-            if isinstance(candidate, Sm103TepDraftSharedHead):
-                shared_head = candidate
-
-        prev_shard_mode = shared_head._greedy_draft_shard_mode if shared_head is not None else False
-        if shared_head is not None:
-            shared_head._greedy_draft_shard_mode = self._can_use_tep_greedy_draft_shard(
-                spec_metadata
-            )
+        use_draft_shard = self._can_use_tep_greedy_draft_shard(spec_metadata)
+        step_draft_model = (
+            draft_model.for_step(gather_output=not use_draft_shard)
+            if isinstance(draft_model, Sm103DraftModel)
+            else draft_model
+        )
 
         num_contexts = int(getattr(attn_metadata, "num_contexts", 0) or 0)
         num_seqs = int(getattr(attn_metadata, "num_seqs", 0) or 0)
@@ -1001,7 +1023,7 @@ class Sm103MTPEagleWorker(MTPEagleWorker):
                         logits,
                         attn_metadata,
                         spec_metadata,
-                        draft_model,
+                        step_draft_model,
                         resource_manager=resource_manager,
                     )
             return super()._forward_impl(
@@ -1011,11 +1033,9 @@ class Sm103MTPEagleWorker(MTPEagleWorker):
                 logits,
                 attn_metadata,
                 spec_metadata,
-                draft_model,
+                step_draft_model,
                 resource_manager=resource_manager,
             )
         finally:
             self._promotion_stream = saved_stream_for_step
             self._clear_pending_fused_target_tokens()
-            if shared_head is not None:
-                shared_head._greedy_draft_shard_mode = prev_shard_mode

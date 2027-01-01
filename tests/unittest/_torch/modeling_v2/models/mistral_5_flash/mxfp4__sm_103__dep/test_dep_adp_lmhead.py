@@ -993,6 +993,7 @@ def test_head_b3_ptx_early_clobber_and_workspace_hardening(
     assert seen_ok == [False]
 
     # HEAD-L1: reserve_adp_head_workspace retains superseded workspace in _RETIRED_WORKSPACES.
+    orig_ws_cls = adp_ops.Ml5AdpExchangeWorkspace
     assert hasattr(adp_ops, "_RETIRED_WORKSPACES")
     mapping = _make_fake_mapping(world=4, rank=0)
     key = adp_ops._workspace_key(mapping)
@@ -1014,9 +1015,63 @@ def test_head_b3_ptx_early_clobber_and_workspace_hardening(
     assert adp_ops._RETIRED_WORKSPACES[-1] is old_ws
     del adp_ops._RETIRED_WORKSPACES[retired_before:]
 
-    # HEAD-M2: return_fp32_logits checks 16B pointer alignment on caller-supplied out.
-    ops_src = (_DEP_DIR / "ops/adp_vocab_head.py").read_text(encoding="utf-8")
-    assert "out.data_ptr() % 16 != 0" in ops_src
+    # HEAD-M2: return_fp32_logits handles misaligned (data_ptr % 16 != 0) caller-supplied out
+    # by writing into an aligned staging buffer and copying back into out.
+    captured_dst_ptrs: list[int] = []
+    aligned_staging: list[torch.Tensor] = []
+
+    class _FakeCudaTensor:
+        def __init__(self, raw: torch.Tensor, *, ptr_override: int | None = None) -> None:
+            self._t = raw
+            self._ptr = ptr_override if ptr_override is not None else raw.data_ptr()
+            self.dtype = raw.dtype
+            self.shape = raw.shape
+            self.device = torch.device("cuda", 0)
+            self.is_cuda = True
+
+        def is_contiguous(self) -> bool:
+            return self._t.is_contiguous()
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def copy_(self, src: torch.Tensor) -> None:
+            self._t.copy_(src)
+
+    fake_ws = object.__new__(orig_ws_cls)
+    fake_ws.world = 2
+    fake_ws.rank = 0
+    fake_ws.vocab = 16
+    fake_ws.max_fp32_return_rows = 4
+    fake_ws.num_sms = 8
+    fake_ws.peers = SimpleNamespace(data_ptr=lambda: 0x1000)
+    fake_ws.base = 0x2000
+    fake_ws.roff = 0x3000
+    fake_ws._stream = lambda: 0
+
+    def _fake_empty(shape, *, dtype, device):
+        buf = torch.full(shape, 7.25, dtype=dtype)
+        aligned_staging.append(buf)
+        return buf
+
+    monkeypatch.setattr(adp_ops.torch, "empty", _fake_empty)
+    monkeypatch.setattr(
+        adp_ops._x,
+        "compiled_fp32_return",
+        lambda _w, _cb: lambda _l, _p, _b, _r, dst_ptr, *_rest: captured_dst_ptrs.append(
+            int(dst_ptr)
+        ),
+    )
+
+    local_logits = _FakeCudaTensor(torch.zeros((4, 8), dtype=torch.float32), ptr_override=0x4000)
+    misaligned_raw = torch.zeros((2, 16), dtype=torch.float32)
+    misaligned_out = _FakeCudaTensor(misaligned_raw, ptr_override=0x5004)
+    got_out = fake_ws.return_fp32_logits(local_logits, padded=2, rows=2, out=misaligned_out)
+    assert got_out is misaligned_out
+    assert len(aligned_staging) == 1
+    assert captured_dst_ptrs == [aligned_staging[0].data_ptr()]
+    assert captured_dst_ptrs[0] != 0x5004
+    assert torch.all(misaligned_raw == 7.25)
 
 
 # ---------------------------------------------------------------------------

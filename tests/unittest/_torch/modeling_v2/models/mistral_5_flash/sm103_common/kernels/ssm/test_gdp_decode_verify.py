@@ -1168,24 +1168,104 @@ def test_cuda_graph_capture_safety_zero_host_syncs_on_cuda_paths() -> None:
                     )
 
 
-def test_promotion_stream_event_ordering_contract() -> None:
-    """Verify Sm103MTPEagleWorker + eagle3 _promotion_stream event ordering discipline."""
-    # Verify eagle3.py's stream synchronization around _commit_accepted_base_state:
-    #   1. _promotion_stream.wait_stream(current_stream) before _commit_accepted_base_state
-    #   2. _promotion_done.record() inside `with torch.cuda.stream(self._promotion_stream)`
-    #   3. current_stream.wait_event(self._promotion_done) in `finally:`
-    eagle3_src = (_REPO_ROOT / "tensorrt_llm" / "_torch" / "speculative" / "eagle3.py").read_text()
-    assert "self._promotion_stream.wait_stream(torch.cuda.current_stream())" in eagle3_src
-    assert "with torch.cuda.stream(self._promotion_stream):" in eagle3_src
-    assert "self._commit_accepted_base_state(acceptance)" in eagle3_src
-    assert "self._promotion_done.record()" in eagle3_src
-    assert "torch.cuda.current_stream().wait_event(self._promotion_done)" in eagle3_src
+def test_promotion_stream_event_ordering_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Sm103MTPEagleWorker + eagle3 _promotion_stream behavioral allocation and ordering."""
+    from contextlib import contextmanager
 
-    # Verify Sm103MTPEagleWorker allocates a private non-blocking _promotion_stream + _promotion_done
-    # event so CUDA-graph capture records strict event edges without stream-pool aliasing.
-    mtp_src = _MTP_PATH.read_text()
-    assert 'private_stream(torch.cuda.current_device(), "ml5_gdp_promotion")' in mtp_src
-    assert "self._promotion_done = torch.cuda.Event()" in mtp_src
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import mtp as sm103_mtp
+    from tensorrt_llm._torch.speculative import eagle3 as eagle3_mod
+
+    # 1. Verify _allocate_promotion_stream requests dedicated private_stream("ml5_gdp_promotion")
+    #    and Sm103MTPEagleWorker.set_draft_model binds both stream & Event.
+    seen_priv: list[tuple[int, str]] = []
+    fake_promo_stream = object()
+    monkeypatch.setattr(sm103_mtp.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        sm103_mtp,
+        "private_stream",
+        lambda dev_idx, name: seen_priv.append((dev_idx, name)) or fake_promo_stream,
+    )
+    assert sm103_mtp._allocate_promotion_stream() is fake_promo_stream
+    assert seen_priv == [(0, "ml5_gdp_promotion")]
+
+    # 2. Behavioral event-ordering check on Eagle3OneModelWorker.forward:
+    #    wait_stream -> enter _promotion_stream -> _commit_accepted_base_state ->
+    #    _promotion_done.record() -> exit stream -> current_stream.wait_event(_promotion_done).
+    events_log: list[str] = []
+
+    class _FakeCurrentStream:
+        def wait_event(self, ev: Any) -> None:
+            assert ev is fake_done_ev
+            events_log.append("current_wait_event")
+
+    class _FakePromoStream:
+        def wait_stream(self, cur: Any) -> None:
+            assert cur is fake_cur_stream
+            events_log.append("promo_wait_stream")
+
+    class _FakeDoneEvent:
+        def record(self) -> None:
+            events_log.append("promo_record_done")
+
+    fake_cur_stream = _FakeCurrentStream()
+    fake_promo = _FakePromoStream()
+    fake_done_ev = _FakeDoneEvent()
+
+    @contextmanager
+    def _fake_stream_ctx(st: Any):
+        assert st is fake_promo
+        events_log.append("enter_promo_stream")
+        try:
+            yield
+        finally:
+            events_log.append("exit_promo_stream")
+
+    class _StopAfterPromotion(RuntimeError):
+        pass
+
+    monkeypatch.setattr(eagle3_mod, "do_multi_stream", lambda: True)
+    monkeypatch.setattr(eagle3_mod.torch.cuda, "current_stream", lambda: fake_cur_stream)
+    monkeypatch.setattr(eagle3_mod.torch.cuda, "stream", _fake_stream_ctx)
+
+    worker = object.__new__(eagle3_mod.Eagle3OneModelWorker)
+    worker._promotion_stream = fake_promo
+    worker._promotion_done = fake_done_ev
+    worker.sa_enhancer = None
+    worker._uses_external_shared_target_kv = False
+    worker._execute_guided_decoder_if_present = lambda _logits: None
+    worker.sample_and_accept_draft_tokens = lambda *_a, **_kw: (
+        torch.zeros(1, dtype=torch.int32),
+        torch.ones(1, dtype=torch.int32),
+    )
+    worker._commit_accepted_base_state = lambda _acc: events_log.append("commit_base_state")
+
+    class _AbortSpecMeta:
+        runtime_draft_len = 1
+
+        @property
+        def spec_resource_manager(self) -> Any:
+            raise _StopAfterPromotion()
+
+    attn_md = SimpleNamespace(num_seqs=1, num_contexts=0, has_spec_dec_saved_state=False)
+    with pytest.raises(_StopAfterPromotion):
+        worker.forward(
+            input_ids=torch.zeros(1, dtype=torch.int32),
+            position_ids=torch.zeros(1, dtype=torch.int32),
+            hidden_states=torch.zeros(1, 4),
+            logits=torch.zeros(1, 4),
+            attn_metadata=attn_md,
+            spec_metadata=_AbortSpecMeta(),
+            draft_model=None,
+        )
+
+    assert events_log == [
+        "promo_wait_stream",
+        "enter_promo_stream",
+        "commit_base_state",
+        "promo_record_done",
+        "exit_promo_stream",
+        "current_wait_event",
+    ]
 
 
 def test_ast_triton_hygiene_no_non_constexpr_globals_or_scalar_param_to() -> None:

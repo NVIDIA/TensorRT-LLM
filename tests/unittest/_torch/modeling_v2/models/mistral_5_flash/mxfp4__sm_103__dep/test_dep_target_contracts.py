@@ -52,8 +52,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import 
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.mapping import Mapping
 
-pytestmark = pytest.mark.cpu_only
-
 
 def _tiny_dep_config() -> Mistral5FlashConfig:
     return Mistral5FlashConfig(
@@ -228,6 +226,7 @@ def _deterministic_cpu_gdp(
     return torch.nn.functional.linear(mixed, gdp_out)
 
 
+@pytest.mark.cpu_only
 def test_dep_step_targets_replicated_shapes_and_contracts() -> None:
     """Verify innermost step_targets, replicated attention/GDP shapes, and non-ADP rejection."""
     assert Mistral5FlashMxfp4Sm103DepForCausalLM.step_targets == (PrefillTarget, DecodeTarget)
@@ -261,6 +260,7 @@ def test_dep_step_targets_replicated_shapes_and_contracts() -> None:
         )
 
 
+@pytest.mark.cpu_only
 def test_dep_adp_moe_collective_invocation_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify DEP invokes 3x allgather + local MoE + reducescatter matching default ADP semantics."""
     cfg = _tiny_dep_config()
@@ -290,7 +290,10 @@ def test_dep_adp_moe_collective_invocation_parity(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(dep_modeling, "allgather", _fake_allgather)
     monkeypatch.setattr(dep_modeling, "reducescatter", _fake_reducescatter)
-    monkeypatch.setattr(sm103_views, "run_mxfp4_clamped_relu2_moe", _cpu_ref_moe)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.ops.moe.mxfp4_clamped_relu2.run_mxfp4_clamped_relu2_moe",
+        _cpu_ref_moe,
+    )
 
     moe_layer = next(v for v in dep_model.model.layer_views if v.moe is not None)
     assert moe_layer.moe is not None
@@ -304,6 +307,7 @@ def test_dep_adp_moe_collective_invocation_parity(monkeypatch: pytest.MonkeyPatc
     assert rs_calls[0] == ((6, cfg.moe_latent_size), None)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("is_decode", [False, True], ids=["prefill", "decode"])
 def test_dep_idle_rank_rows_zero_participates_in_moe_collectives(
     monkeypatch: pytest.MonkeyPatch,
@@ -338,17 +342,20 @@ def test_dep_idle_rank_rows_zero_participates_in_moe_collectives(
         rs_calls.append((tuple(tensor.shape), sizes))
         return tensor[:0]
 
-    def _cpu_ref_moe(latent_in: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        local_moe_rows.append(latent_in.shape[0])
-        kwargs["backend"] = "ref"
-        return run_mxfp4_clamped_relu2_moe(latent_in, *args, **kwargs)
-
     def _forbid_mixer(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("Idle rank (rows == 0) must not execute attention or GDP mixers.")
 
+    orig_sm103_moe = sm103_views.sm103_w4a8_clamped_relu2_moe
+
+    def _spy_sm103_moe(latent_in: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        local_moe_rows.append(latent_in.shape[0])
+        kwargs["fallback_backend"] = "ref"
+        kwargs["use_cutedsl_kernel"] = False
+        return orig_sm103_moe(latent_in, *args, **kwargs)
+
     monkeypatch.setattr(dep_modeling, "allgather", _fake_allgather)
     monkeypatch.setattr(dep_modeling, "reducescatter", _fake_reducescatter)
-    monkeypatch.setattr(sm103_views, "run_mxfp4_clamped_relu2_moe", _cpu_ref_moe)
+    monkeypatch.setattr(sm103_views, "sm103_w4a8_clamped_relu2_moe", _spy_sm103_moe)
     monkeypatch.setattr(sm103_views.Sm103BaseDecoder, "_run_attention_view", _forbid_mixer)
     monkeypatch.setattr(sm103_views.Sm103BaseDecoder, "_run_gdp_view", _forbid_mixer)
 
@@ -392,6 +399,7 @@ def test_dep_idle_rank_rows_zero_participates_in_moe_collectives(
     assert local_moe_rows == [peer_rows] * num_moe_blocks
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("is_decode", [False, True], ids=["prefill", "decode"])
 def test_dep_forward_numerical_parity_against_default_tiny_cpu(
     monkeypatch: pytest.MonkeyPatch, is_decode: bool
@@ -499,7 +507,6 @@ def test_dep_forward_numerical_parity_against_default_tiny_cpu(
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.ops.moe.mxfp4_clamped_relu2.run_mxfp4_clamped_relu2_moe",
         _cpu_ref_moe,
     )
-    monkeypatch.setattr(sm103_views, "run_mxfp4_clamped_relu2_moe", _cpu_ref_moe)
 
     called_targets: list[type] = []
     orig_prefill = dep_modeling.PrefillTarget.forward
@@ -526,3 +533,203 @@ def test_dep_forward_numerical_parity_against_default_tiny_cpu(
     assert got_logits.shape == ref_logits.shape
     assert got_logits.dtype == torch.float32
     torch.testing.assert_close(got_logits, ref_logits, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="Blackwell SM103 GPU required",
+)
+def test_cuda_dep_decoder_step_cuda_graph_replay() -> None:
+    """Capture SM103 DEP DecodeTarget once, replay on changed inputs, and verify parity with eager."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.ops.attention.fp8_dsa_indexer import (
+        INDEXER_CACHE_BYTES_PER_TOKEN,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.ops.attention.sparse_mqa_fp8 import (
+        FP8_ROW_BYTES,
+    )
+    from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
+
+    device = torch.device("cuda")
+    cfg = Mistral5FlashConfig(
+        vocab_size=64,
+        hidden_size=256,
+        intermediate_size=256,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=256,
+        hybrid_layer_pattern="*E*E",
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_num_householder=3,
+        gdp_head_dim=64,
+        gdp_key_head_dim=64,
+        gdp_conv_kernel=4,
+        wide_residual_num_streams=3,
+        index_topk=2048,
+        index_n_heads=8,
+        index_head_dim=128,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        n_shared_experts=1,
+        moe_shared_expert_intermediate_size=256,
+        moe_latent_size=256,
+        mtp_num_hidden_layers=0,
+        num_nextn_predict_layers=0,
+        vision_config=None,
+        torch_dtype=torch.bfloat16,
+    )
+    weights = {k: v.to(device) for k, v in _synthetic_weights(cfg, seed=609).items()}
+    model = Mistral5FlashMxfp4Sm103DepForCausalLM(
+        _make_model_config(cfg, world_size=1, rank=0, moe_ep_size=1, enable_attention_dp=True)
+    )
+    model.load_weights(weights)
+    model.post_load_weights()
+
+    kv_lens = (2560, 3072)
+    max_seq_len = 4096
+    tokens_per_block = 32
+    num_seqs = len(kv_lens)
+    max_blocks = max_seq_len // tokens_per_block
+    num_blocks = num_seqs * max_blocks
+    block_table = torch.arange(num_blocks, dtype=torch.int32, device=device).view(
+        num_seqs, max_blocks
+    )
+    gen = torch.Generator(device="cpu").manual_seed(610)
+    fp8_caches: dict[int, torch.Tensor] = {}
+    idx_caches: dict[int, torch.Tensor] = {}
+    one_scales = torch.full((4,), 0.25, dtype=torch.float32).view(torch.uint8)
+    for layer_idx in (0, 1):
+        kv_buf = torch.zeros(
+            (num_blocks, tokens_per_block, FP8_ROW_BYTES), dtype=torch.uint8, device=device
+        )
+        kv_buf[:, :, :512].copy_(
+            torch.randint(
+                0x20, 0x40, (num_blocks, tokens_per_block, 512), generator=gen, dtype=torch.uint8
+            )
+        )
+        kv_buf[:, :, 512:].copy_(one_scales)
+        fp8_caches[layer_idx] = kv_buf
+        idx_buf = torch.zeros(
+            (num_blocks, tokens_per_block, 1, INDEXER_CACHE_BYTES_PER_TOKEN),
+            dtype=torch.uint8,
+            device=device,
+        )
+        idx_buf.view(num_blocks, -1)[:, : tokens_per_block * 128].copy_(
+            torch.randint(
+                0x20, 0x40, (num_blocks, tokens_per_block * 128), generator=gen, dtype=torch.uint8
+            )
+        )
+        idx_buf.view(num_blocks, -1)[:, tokens_per_block * 128 :].copy_(
+            torch.full((num_blocks, tokens_per_block), 0.5, dtype=torch.float32)
+            .view(torch.uint8)
+            .reshape(num_blocks, tokens_per_block * 4)
+        )
+        idx_caches[layer_idx] = idx_buf
+
+    class _FakeKvManager:
+        use_fp8_sparse_mqa = True
+        tokens_per_block = 32
+        indexer_k_cache_page_scale = 1
+
+        def get_sparse_mqa_fp8_kv_buffer(self, layer_idx: int) -> torch.Tensor:
+            return fp8_caches[layer_idx]
+
+        def get_index_k_buffers(self, layer_idx: int) -> tuple[torch.Tensor, None]:
+            return idx_caches[layer_idx], None
+
+    seq_lens_cpu = torch.ones(num_seqs, dtype=torch.int32)
+    kv_lens_cpu = torch.tensor(kv_lens, dtype=torch.int32)
+    seq_lens_dev = seq_lens_cpu.to(device)
+    kv_lens_dev = kv_lens_cpu.to(device)
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    sched = get_paged_mqa_logits_metadata(kv_lens_dev.view(-1, 1).contiguous(), 64, sm_count)
+    kv_block_offsets = torch.stack((block_table, block_table), dim=1).unsqueeze(0).contiguous()
+    md = SimpleNamespace(
+        num_seqs=num_seqs,
+        num_contexts=0,
+        num_ctx_tokens=0,
+        max_seq_len=max_seq_len,
+        max_context_length=max_seq_len,
+        max_num_requests=num_seqs,
+        max_num_sequences=num_seqs,
+        tokens_per_block=tokens_per_block,
+        seq_lens=seq_lens_cpu,
+        seq_lens_cuda=seq_lens_dev,
+        prompt_lens_cpu_runtime=seq_lens_cpu,
+        prompt_lens_cuda_runtime=seq_lens_dev,
+        kv_lens=kv_lens_cpu,
+        kv_lens_cuda=kv_lens_dev,
+        kv_lens_runtime=kv_lens_cpu,
+        kv_lens_cuda_runtime=kv_lens_dev,
+        host_total_kv_lens=kv_lens_cpu,
+        host_request_types_runtime=torch.ones(num_seqs, dtype=torch.int32),
+        kv_cache_block_offsets=kv_block_offsets,
+        host_kv_cache_pool_pointers=None,
+        host_kv_cache_pool_mapping=None,
+        effective_workspace=None,
+        block_table=block_table,
+        block_ids_per_seq=block_table,
+        indexer_scheduler_metadata=sched,
+        kv_cache_manager=_FakeKvManager(),
+        trtllm_gen_jit_warmup=False,
+        use_paged_context_fmha=False,
+        effective_beam_width=1,
+        cache_indirection=None,
+        max_context_q_len_override=None,
+        is_cross=False,
+        is_spec_decoding_enabled=False,
+        use_spec_decoding=False,
+        is_spec_dec_tree=False,
+        spec_decoding_generation_lengths=None,
+        spec_decoding_position_offsets=None,
+        spec_decoding_packed_mask=None,
+        spec_decoding_bl_tree_mask_offset=None,
+        spec_decoding_bl_tree_mask=None,
+        spec_bl_tree_first_sparse_mask_offset_kv=None,
+        max_total_draft_tokens=0,
+        num_sparse_topk=2048,
+        flash_mla_tile_scheduler_metadata=None,
+        flash_mla_num_splits=None,
+        force_prepare_spec_dec_tree_mask=False,
+        mamba_metadata=SimpleNamespace(
+            state_indices=torch.arange(num_seqs, dtype=torch.int32, device=device),
+            has_initial_states=torch.zeros(num_seqs, dtype=torch.bool, device=device),
+            query_start_loc=torch.zeros(1, dtype=torch.int32, device=device),
+            query_start_loc_long=torch.zeros(1, dtype=torch.int64, device=device),
+        ),
+        is_cuda_graph=True,
+    )
+    decoder = model.model
+    input_ids = torch.tensor([6, 31], dtype=torch.int32, device=device)
+    position_ids = torch.tensor([2559, 3071], dtype=torch.int32, device=device)
+
+    with torch.inference_mode():
+        _ = decoder.forward(md, input_ids=input_ids, position_ids=position_ids)
+        torch.cuda.synchronize()
+        fp8_snap = {k: v.clone() for k, v in fp8_caches.items()}
+        idx_snap = {k: v.clone() for k, v in idx_caches.items()}
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_graph = decoder.forward(md, input_ids=input_ids, position_ids=position_ids)
+        out_capture = out_graph.clone()
+
+        for k, v in fp8_snap.items():
+            fp8_caches[k].copy_(v)
+        for k, v in idx_snap.items():
+            idx_caches[k].copy_(v)
+        input_ids.copy_(torch.tensor([53, 13], dtype=torch.int32, device=device))
+        graph.replay()
+        torch.cuda.synchronize()
+        out_replay = out_graph.clone()
+
+        for k, v in fp8_snap.items():
+            fp8_caches[k].copy_(v)
+        for k, v in idx_snap.items():
+            idx_caches[k].copy_(v)
+        out_eager = decoder.forward(md, input_ids=input_ids, position_ids=position_ids)
+        torch.cuda.synchronize()
+
+    assert not torch.equal(out_replay, out_capture), "DEP graph replay ignored changed inputs"
+    torch.testing.assert_close(out_replay, out_eager, rtol=1.5e-2, atol=3e-2)

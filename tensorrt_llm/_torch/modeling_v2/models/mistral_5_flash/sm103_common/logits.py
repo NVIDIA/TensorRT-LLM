@@ -340,11 +340,11 @@ class Sm103Fp32LogitsProcessor(LogitsProcessor):
 
 
 class Sm103TepDraftSharedHead:
-    """Draft-step shared head wrapper that skips full-vocab TP AllGather on greedy drafts.
+    """Immutable draft-step shared head adapter with explicit vocab-gather policy.
 
-    When ``Sm103MTPEagleWorker`` sets ``_greedy_draft_shard_mode = True`` (i.e. TP > 1,
-    no attention DP, no advanced draft sampling, and no guided decoder), this head returns
-    only this rank's contiguous FP32 vocab shard ``[B, V/tp]`` via
+    When constructed with ``gather_output=False`` (used by ``Sm103DraftModel.for_step`` for
+    greedy TP > 1 drafts without attention DP, advanced draft sampling, or guided decoding),
+    this head returns only this rank's contiguous FP32 vocab shard ``[B, V/tp]`` via
     ``torch.mm(..., out_dtype=torch.float32)``. ``MTPEagleWorker.greedy_sample_draft_with_tp_gather``
     then detects ``logits.shape[-1] < vocab_size`` and runs ``TPKeyExchange.argmax_logits``
     (or NCCL 8 B/row pair all-gather) without ever materializing ``[B, V]`` FP32 logits.
@@ -352,9 +352,18 @@ class Sm103TepDraftSharedHead:
 
     plain_lm_head_projection: bool = True
 
-    def __init__(self, base_processor: Sm103Fp32LogitsProcessor) -> None:
+    def __init__(
+        self,
+        base_processor: Sm103Fp32LogitsProcessor,
+        *,
+        gather_output: bool = True,
+    ) -> None:
         self._base = base_processor
-        self._greedy_draft_shard_mode: bool = False
+        self._gather_output: bool = bool(gather_output)
+
+    @property
+    def gather_output(self) -> bool:
+        return self._gather_output
 
     def __call__(
         self,
@@ -364,7 +373,7 @@ class Sm103TepDraftSharedHead:
         return_context_logits: bool = False,
         **kwargs: Any,
     ) -> torch.Tensor:
-        if self._greedy_draft_shard_mode:
+        if "gather_output" not in kwargs and not self._gather_output:
             kwargs = {**kwargs, "gather_output": False}
         return self._base(
             hidden_states,

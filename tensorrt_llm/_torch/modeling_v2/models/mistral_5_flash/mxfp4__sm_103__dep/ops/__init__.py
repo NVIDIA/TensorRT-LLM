@@ -13,3 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """SM103 DEP-specific OpWrapper package for Mistral 5 Flash."""
+
+from .decode_fusions import (
+    DepClampedRelu2,
+    DepRouterAndLatentMxfp8,
+    DepRouterTop10,
+    dep_clamped_relu2,
+    dep_router_and_latent_mxfp8,
+    dep_router_top10,
+)
+
+__all__ = [
+    "DepClampedRelu2",
+    "DepRouterAndLatentMxfp8",
+    "DepRouterTop10",
+    "dep_clamped_relu2",
+    "dep_router_and_latent_mxfp8",
+    "dep_router_top10",
+]

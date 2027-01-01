@@ -14,6 +14,7 @@
 # limitations under the License.
 """SM103-shared ops package for Mistral 5 Flash GB300 targets."""
 
+from .moe import Sm103W4a8ClampedRelu2Moe, sm103_w4a8_clamped_relu2_moe
 from .mxfp8_layout import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SF_COL_TILE,
@@ -30,9 +31,11 @@ __all__ = [
     "MXFP8_BLOCK_SIZE",
     "MXFP8_SF_COL_TILE",
     "MXFP8_SF_ROW_TILE",
+    "Sm103W4a8ClampedRelu2Moe",
     "dequantize_mxfp8",
     "pad_up",
     "quantize_mxfp8_reference",
+    "sm103_w4a8_clamped_relu2_moe",
     "swizzle_sf_128x4",
     "swizzled_sf_numel",
     "unswizzle_sf_128x4",

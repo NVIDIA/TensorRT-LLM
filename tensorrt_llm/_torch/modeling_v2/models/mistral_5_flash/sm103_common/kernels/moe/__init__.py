@@ -98,7 +98,6 @@ from .runner import (
     resolve_prefill_moe_backend,
     run_sm103_w4a8_clamped_relu2_moe,
     sm103_cutedsl_moe_enabled,
-    sm103_moe_backend,
 )
 from .w4a8_clamped_relu2_1cta import (
     DEFAULT_HIDDEN,
@@ -195,7 +194,6 @@ __all__ = [
     "sm103_ctx_moe_fc1_epilogue_v2_enabled",
     "sm103_ctx_moe_gather_swizzle_v2_enabled",
     "sm103_cutedsl_moe_enabled",
-    "sm103_moe_backend",
     "sm103_moe_prefill_backend",
     "sm103_moe_prefill_chunk_tokens",
     "sm103_moe_prefill_min_tokens",

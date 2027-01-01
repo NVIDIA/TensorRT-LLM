@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import ast
 import importlib
+import math
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -94,6 +97,22 @@ def _import_op_module(rel_module: str):
         return importlib.import_module(f"{_OPS_PACKAGE}.{rel_module}")
     except (ImportError, OSError, RuntimeError) as exc:
         pytest.skip(f"{rel_module} unavailable in this environment: {exc}")
+
+
+def _load_op_cells(rel_module: str, op_name: str) -> tuple[Cell, ...]:
+    """Return ``op.CELLS`` for parametrized GPU tests, or empty tuple if unavailable on CPU."""
+    try:
+        mod = importlib.import_module(f"{_OPS_PACKAGE}.{rel_module}")
+    except (ImportError, OSError, RuntimeError):
+        return ()
+    return tuple(getattr(mod, op_name).CELLS)
+
+
+def _cell_params(rel_module: str, op_name: str) -> list:
+    cells = _load_op_cells(rel_module, op_name)
+    if not cells:
+        return [pytest.param(None, id=f"{op_name}-unavailable")]
+    return [pytest.param(cell, id=cell.why[:72]) for cell in cells]
 
 
 def _make_mxfp4_packed(
@@ -528,12 +547,170 @@ def test_cpu_reference_and_is_valid_sparse_mqa_fp8(certifying) -> None:  # noqa:
         prefill_op.is_valid(q, kv_u8, seq_slots, req_idx, gather_query_threshold=-1)
 
 
+def _compute_indexer_ref_row_scores(
+    x: torch.Tensor,
+    weights: fp8_dsa_indexer_mod.M5IndexerWeights,
+    k_cache_fp8: torch.Tensor,
+    k_cache_scales: torch.Tensor | None,
+    meta: Any,
+    spec: dict,
+    *,
+    norm_eps: float = 1e-6,
+) -> list[tuple[int, torch.Tensor]]:
+    """Return ``(causal_len, scores_f64)`` per output row matching ``fp8_dsa_indexer`` math."""
+    n_heads = int(spec["n_heads"])
+    head_dim = int(spec["head_dim"])
+    num_tokens, hidden_size = x.shape
+    batch = fp8_dsa_indexer_mod._parse_attn_metadata(meta, num_tokens, k_cache_fp8, head_dim)
+    q_in = F.layer_norm(
+        x,
+        (hidden_size,),
+        weights.q_input_norm_weight,
+        weights.q_input_norm_bias,
+        eps=norm_eps,
+    )
+    q = F.linear(q_in, weights.wq_b).view(num_tokens, n_heads, head_dim)
+    head_weights = F.linear(x, weights.weights_proj).float()
+    weights_scale = (head_dim**-0.5) * (n_heads**-0.5)
+    q_fp8, q_scale = fp8_dsa_indexer_mod.quantize_fp8_ue8m0(
+        q, amax_floor=fp8_dsa_indexer_mod.DEFAULT_Q_AMAX_FLOOR
+    )
+    w_scaled = head_weights * q_scale * weights_scale
+
+    rows_out: list[tuple[int, torch.Tensor]] = []
+    row_offset = 0
+    for req_idx, (sl, kl) in enumerate(zip(batch.seq_lens, batch.kv_lens)):
+        if sl == 0:
+            continue
+        k_seq_fp8, k_seq_scale = fp8_dsa_indexer_mod._gather_seq_keys(
+            k_cache_fp8, k_cache_scales, batch, req_idx, head_dim
+        )
+        q_seq = q_fp8[row_offset : row_offset + sl].float().double()
+        w_seq = w_scaled[row_offset : row_offset + sl].double()
+        k_seq = k_seq_fp8.float().double()
+        ks_seq = k_seq_scale.double()
+        scores = torch.zeros((sl, kl), dtype=torch.float64, device=x.device)
+        for h in range(n_heads):
+            scores += (q_seq[:, h] @ k_seq.t()).relu() * w_seq[:, h : h + 1]
+        scores *= ks_seq.unsqueeze(0)
+        start_pos = kl - sl
+        for local_r in range(sl):
+            causal_len = start_pos + local_r + 1
+            rows_out.append((causal_len, scores[local_r, :causal_len]))
+        row_offset += sl
+    return rows_out
+
+
+def _assert_dsa_indexer_parity(
+    out_call: torch.Tensor,
+    out_ref: torch.Tensor,
+    *,
+    x: torch.Tensor,
+    weights: fp8_dsa_indexer_mod.M5IndexerWeights,
+    cache_call: torch.Tensor,
+    cache_ref: torch.Tensor,
+    scales_call: torch.Tensor | None,
+    scales_ref: torch.Tensor | None,
+    meta: Any,
+    spec: dict,
+    score_rtol: float = 1e-3,
+    score_atol: float = 1e-4,
+) -> None:
+    """Verify exact short-row prefix/padding, ranked top-k IDs with tie/rounding policy, and written caches."""
+    assert out_call.shape == out_ref.shape and out_call.dtype == out_ref.dtype == torch.int32
+    # 1. Written cache & scales parity (separate or fused 132-byte paged layout).
+    assert torch.equal(cache_call.view(torch.uint8), cache_ref.view(torch.uint8)), (
+        "written indexer K cache bytes differ from reference"
+    )
+    assert bool((cache_call.view(torch.uint8) != 0).any()), "indexer K cache was not written"
+    if scales_call is not None or scales_ref is not None:
+        assert scales_call is not None and scales_ref is not None
+        assert torch.equal(scales_call, scales_ref), (
+            "written indexer K scales differ from reference"
+        )
+        assert bool((scales_call > 0).all()), "written indexer K scales must be strictly positive"
+    else:
+        head_dim = int(spec["head_dim"])
+        batch = fp8_dsa_indexer_mod._parse_attn_metadata(meta, x.shape[0], cache_call, head_dim)
+        for req_idx, (sl, kl) in enumerate(zip(batch.seq_lens, batch.kv_lens)):
+            if sl == 0:
+                continue
+            _, k_seq_scale = fp8_dsa_indexer_mod._gather_seq_keys(
+                cache_call, None, batch, req_idx, head_dim
+            )
+            written_scales = k_seq_scale[kl - sl : kl]
+            assert bool(torch.isfinite(written_scales).all() and (written_scales > 0).all()), (
+                f"fused paged K scales for request {req_idx} must be finite and positive"
+            )
+
+    topk = int(spec["topk"])
+    row_info = _compute_indexer_ref_row_scores(x, weights, cache_ref, scales_ref, meta, spec)
+    assert len(row_info) == out_call.shape[0]
+
+    for row, (causal_len, row_scores) in enumerate(row_info):
+        got_row = out_call[row]
+        ref_row = out_ref[row]
+        if causal_len <= topk:
+            # 2. Short rows: exact causal identity prefix [0..causal_len-1] followed by -1 padding.
+            expected = torch.full((topk,), -1, dtype=torch.int32, device=got_row.device)
+            expected[:causal_len] = torch.arange(
+                causal_len, dtype=torch.int32, device=got_row.device
+            )
+            assert torch.equal(got_row, expected), (
+                f"short row {row} (len={causal_len}, topk={topk}) must be exact causal prefix + -1 padding"
+            )
+            assert torch.equal(ref_row, expected)
+            continue
+
+        # 3. Ranked rows: valid, distinct, causal, and matching reference IDs up to explicit tie/rounding band.
+        assert bool((got_row >= 0).all() and (got_row < causal_len).all()), (
+            f"ranked row {row} has out-of-range or -1 index (causal_len={causal_len})"
+        )
+        assert got_row.unique().numel() == topk, f"ranked row {row} has duplicate indices"
+
+        ref_sorted_scores = row_scores.sort(descending=True).values
+        kth_score = float(ref_sorted_scores[topk - 1].item())
+        max_abs = float(row_scores.abs().max().item()) if row_scores.numel() else 0.0
+        # Explicit policy for ties and FP8/FP32 accumulation differences around the k-th threshold:
+        # every key strictly above kth + band must be selected, every selected key must be >= kth - band,
+        # and when the k-th score is strictly separated from the (k+1)-th by > 2 * band, selected ID sets
+        # must match exactly.
+        band = max(score_atol, score_rtol * max_abs)
+        got_set = set(got_row.tolist())
+        ref_set = set(ref_row.tolist())
+
+        must_select = set((row_scores > kth_score + band).nonzero(as_tuple=True)[0].tolist())
+        missed = must_select - got_set
+        assert not missed, (
+            f"ranked row {row} missed keys strictly above cutoff+{band:.3e}: {sorted(missed)[:8]}"
+        )
+
+        got_scores = row_scores[got_row.long()]
+        min_selected = float(got_scores.min().item())
+        assert min_selected >= kth_score - band, (
+            f"ranked row {row} selected key with score {min_selected:.6g} below cutoff-band "
+            f"({kth_score - band:.6g}, kth={kth_score:.6g}, band={band:.3e})"
+        )
+        if causal_len > topk:
+            next_score = float(ref_sorted_scores[topk].item())
+            if kth_score - next_score > 2.0 * band:
+                assert got_set == ref_set, (
+                    f"ranked row {row} differs from reference despite unambiguous cutoff gap "
+                    f"({kth_score - next_score:.3e} > {2.0 * band:.3e})"
+                )
+        got_sorted_scores = got_scores.sort(descending=True).values
+        torch.testing.assert_close(
+            got_sorted_scores, ref_sorted_scores[:topk], rtol=score_rtol, atol=score_atol
+        )
+
+
 @pytest.mark.cpu_only
 def test_cpu_reference_and_is_valid_fp8_dsa_indexer(certifying) -> None:  # noqa: F811
-    """Exercise fp8_dsa_indexer.CELLS on CPU through certifying."""
+    """Exercise fp8_dsa_indexer.CELLS on CPU through certifying with full F7 parity & negative checks."""
     op = fp8_dsa_indexer_mod.fp8_dsa_indexer
     certifying(op)
 
+    last_ranked: tuple | None = None
     for cell in op.CELLS:
         spec = cell.spec
         x, weights, cache_call, scales_call, meta = _build_indexer_cell_inputs(
@@ -561,10 +738,87 @@ def test_cpu_reference_and_is_valid_fp8_dsa_indexer(certifying) -> None:  # noqa
             n_heads=spec["n_heads"],
             head_dim=spec["head_dim"],
         )
-        assert torch.equal(out_call, out_ref)
-        assert torch.equal(cache_call, cache_ref)
-        if scales_call is not None:
-            assert torch.equal(scales_call, scales_ref)
+        _assert_dsa_indexer_parity(
+            out_call,
+            out_ref,
+            x=x,
+            weights=weights,
+            cache_call=cache_call,
+            cache_ref=cache_ref,
+            scales_call=scales_call,
+            scales_ref=scales_ref,
+            meta=meta,
+            spec=spec,
+        )
+        if not spec.get("paged", False) and spec["seq_len"] > spec["topk"]:
+            last_ranked = (
+                out_call,
+                out_ref,
+                x,
+                weights,
+                cache_call,
+                cache_ref,
+                scales_call,
+                scales_ref,
+                meta,
+                spec,
+            )
+
+    # Negative checks proving _assert_dsa_indexer_parity catches every failure mode F7 flags:
+    assert last_ranked is not None
+    out_c, out_r, x_r, w_r, cc, cr, sc, sr, m_r, sp_r = last_ranked
+    # (a) Short row with wrong prefix order fails even though valid count is unchanged.
+    bad_short = out_c.clone()
+    bad_short[3, 0], bad_short[3, 1] = bad_short[3, 1].item(), bad_short[3, 0].item()
+    with pytest.raises(AssertionError, match="short row"):
+        _assert_dsa_indexer_parity(
+            bad_short,
+            out_r,
+            x=x_r,
+            weights=w_r,
+            cache_call=cc,
+            cache_ref=cr,
+            scales_call=sc,
+            scales_ref=sr,
+            meta=m_r,
+            spec=sp_r,
+        )
+    # (b) Ranked row selecting different IDs with the same valid count fails.
+    bad_ranked = out_c.clone()
+    bad_ranked[-1] = torch.arange(sp_r["topk"], dtype=torch.int32)
+    if set(bad_ranked[-1].tolist()) == set(out_r[-1].tolist()):
+        bad_ranked[-1] = torch.arange(
+            sp_r["seq_len"] - sp_r["topk"], sp_r["seq_len"], dtype=torch.int32
+        )
+    with pytest.raises(AssertionError):
+        _assert_dsa_indexer_parity(
+            bad_ranked,
+            out_r,
+            x=x_r,
+            weights=w_r,
+            cache_call=cc,
+            cache_ref=cr,
+            scales_call=sc,
+            scales_ref=sr,
+            meta=m_r,
+            spec=sp_r,
+        )
+    # (c) Corrupted written cache fails.
+    bad_cache = cc.clone()
+    bad_cache.view(torch.uint8)[0, 0] ^= 0xFF
+    with pytest.raises(AssertionError, match="K cache bytes"):
+        _assert_dsa_indexer_parity(
+            out_c,
+            out_r,
+            x=x_r,
+            weights=w_r,
+            cache_call=bad_cache,
+            cache_ref=cr,
+            scales_call=sc,
+            scales_ref=sr,
+            meta=m_r,
+            spec=sp_r,
+        )
 
     with pytest.raises(AssertionError, match="head_dim"):
         op.is_valid(
@@ -951,7 +1205,7 @@ def test_cuda_sparse_mqa_fp8_cells(certifying) -> None:  # noqa: F811
     ids=lambda c: c.why,
 )
 def test_cuda_fp8_dsa_indexer_cells(cell: Cell, certifying) -> None:  # noqa: F811
-    """CUDA parity for fp8_dsa_indexer across its CELLS."""
+    """CUDA parity for fp8_dsa_indexer across its CELLS with exact short/ranked/cache checks."""
     op = fp8_dsa_indexer_mod.fp8_dsa_indexer
     device = _require_arch(op.ARCHS)
     certifying(op)
@@ -980,158 +1234,650 @@ def test_cuda_fp8_dsa_indexer_cells(cell: Cell, certifying) -> None:  # noqa: F8
         n_heads=spec["n_heads"],
         head_dim=spec["head_dim"],
     )
-    assert out_call.shape == out_ref.shape
-    for row in range(out_call.shape[0]):
-        call_valid = out_call[row][out_call[row] >= 0].sort().values
-        ref_valid = out_ref[row][out_ref[row] >= 0].sort().values
-        assert call_valid.numel() == ref_valid.numel()
+    _assert_dsa_indexer_parity(
+        out_call,
+        out_ref,
+        x=x,
+        weights=weights,
+        cache_call=cache_call,
+        cache_ref=cache_ref,
+        scales_call=scales_call,
+        scales_ref=scales_ref,
+        meta=meta,
+        spec=spec,
+    )
 
 
-def test_cuda_indexer_topk_decode_parity(certifying) -> None:  # noqa: F811
-    """Bounded SM10x CUDA parity for indexer_topk_decode (single-block & split-work paths)."""
+_MQA_ULP = 2.0**-23
+_MQA_MAX_ULP = 8.0
+_E4M3_MAX = 448.0
+_TOPK_POISON = 1.0e9
+_TOPK_UNWRITTEN = -7
+_RADIX_PAD_KEY = 0xFF7FFFFF
+_RADIX_SPECIAL_BITS = (
+    0x7FC00000,
+    0x7F800001,
+    0xFFC00000,
+    0xFF800001,
+    0x7F800000,
+    0xFF800000,
+    0xFF7FFFFF,
+    0x7F7FFFFF,
+    0x80000000,
+    0x00000000,
+    0x00000001,
+    0x80000001,
+)
+
+
+def _mqa_term_magnitude(
+    q: torch.Tensor, k: torch.Tensor, k_scale: torch.Tensor, weights: torch.Tensor
+) -> torch.Tensor:
+    qa, ka, wa = q.float().abs(), k.float().abs(), weights.float().abs()
+    mag = torch.zeros((q.shape[0], k.shape[0]), dtype=torch.float32, device=q.device)
+    with true_fp32_matmul():
+        for h in range(q.shape[1]):
+            mag += (qa[:, h] @ ka.t()) * wa[:, h : h + 1]
+    return mag * k_scale.float().abs().unsqueeze(0)
+
+
+def _check_mqa_logits_blocked(
+    out: torch.Tensor,
+    op: OpWrapper,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    w: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    *,
+    ref_elem_budget: int = 1 << 24,
+) -> None:
+    """Compare FP8 MQA logits against ``op.reference`` in row slices to bound fp64 memory at 1M."""
+    n = int(k.shape[0])
+    assert out.dtype == torch.float32 and tuple(out.shape) == (q.shape[0], n)
+    ref_rows = max(1, min(int(q.shape[0]), ref_elem_budget // max(n, 1)))
+    max_ulp, sq_err, sq_ref = 0.0, 0.0, 0.0
+    for lo in range(0, int(q.shape[0]), ref_rows):
+        rows = slice(lo, lo + ref_rows)
+        c0 = max(0, min(int(ks[rows].min()), n))
+        c1 = max(min(int(ke[rows].max()), n), c0)
+        block = out[rows]
+        assert bool(torch.isneginf(block[:, :c0]).all() and torch.isneginf(block[:, c1:]).all()), (
+            "out-of-window logit entry is not -inf"
+        )
+        if c1 == c0:
+            continue
+        q_s, k_s, ks_s, w_s = q[rows], k[c0:c1], k_scale[c0:c1], w[rows]
+        ref = op.reference(q_s, (k_s, ks_s), w_s, ks[rows] - c0, ke[rows] - c0)
+        got = block[:, c0:c1]
+        assert torch.equal(torch.isneginf(got), torch.isneginf(ref))
+        live = torch.isfinite(ref)
+        assert bool(torch.isfinite(got[live]).all())
+        o = torch.where(live, got, torch.zeros_like(got)).double()
+        r = torch.where(live, ref, torch.zeros_like(ref)).double()
+        mag = _mqa_term_magnitude(q_s, k_s, ks_s, w_s).double().clamp_min(1e-30)
+        if o.numel():
+            max_ulp = max(max_ulp, float(((o - r).abs() / mag).max()) / _MQA_ULP)
+        sq_err += float(((o - r) ** 2).sum())
+        sq_ref += float((r**2).sum())
+    assert max_ulp <= _MQA_MAX_ULP, f"max error {max_ulp:.3g} ulp > {_MQA_MAX_ULP}"
+    rel_rms = (sq_err**0.5) / max(sq_ref**0.5, 1e-30) / _MQA_ULP
+    assert rel_rms <= _MQA_MAX_ULP, f"relative RMS {rel_rms:.3g} ulp > {_MQA_MAX_ULP}"
+
+
+def _decode_row_ends(seq_lens: list[int], next_n: int, rows: int, width: int) -> list[int]:
+    return [
+        max(0, min(width, seq_lens[r // next_n] - next_n + r % next_n + 1)) for r in range(rows)
+    ]
+
+
+def _radix_ordered_keys(values: torch.Tensor) -> torch.Tensor:
+    bits = values.contiguous().view(torch.int32).long() & 0xFFFFFFFF
+    return torch.where(bits >= 0x80000000, bits, (~bits) & 0x7FFFFFFF)
+
+
+def _make_decode_topk_row_scores(
+    kind: str, row: int, end: int, gen: torch.Generator
+) -> torch.Tensor:
+    if kind == "perm":
+        return torch.randperm(end, generator=gen).float()
+    if kind == "indexer":
+        s = (torch.randn(8, end, generator=gen) - 2.0).clamp_min_(0)
+        w = torch.randn(8, 1, generator=gen)
+        return (s * w).sum(0)
+    if kind == "ties":
+        if row % 3 == 0:
+            return torch.randint(0, 16, (end,), generator=gen).float()
+        zeros = torch.zeros(end)
+        if row % 3 == 2:
+            zeros[torch.rand(end, generator=gen) < 0.5] = -0.0
+        return zeros
+    if kind == "wide":
+        exponent = torch.randperm(end, generator=gen).double() / max(end, 1) * 200.0 - 100.0
+        sign = torch.where(torch.rand(end, generator=gen) < 0.5, -1.0, 1.0).double()
+        return (sign * torch.exp2(exponent)).float()
+    if kind == "special":
+        vals = torch.randperm(end, generator=gen).float() - end / 2
+        pick = torch.randint(0, len(_RADIX_SPECIAL_BITS), (end,), generator=gen)
+        bits = torch.tensor(_RADIX_SPECIAL_BITS, dtype=torch.int64)[pick]
+        special = (bits - (bits >= 2**31).long() * 2**32).to(torch.int32).view(torch.float32)
+        frac = 0.7 if row % 2 == 0 else 0.95
+        return torch.where(torch.rand(end, generator=gen) < frac, special, vals)
+    if kind == "negnan":
+        if row % 2 == 0:
+            vals = torch.randperm(end, generator=gen).float() - end / 3
+        else:
+            vals = torch.zeros(end)
+            k_pos = min(1000, end)
+            vals[torch.randperm(end, generator=gen)[:k_pos]] = (
+                torch.rand(k_pos, generator=gen) + 1.0
+            )
+        nan_bits = torch.tensor([0xFFC00000, 0xFF800001, 0x7FC00000], dtype=torch.int64)
+        pick = nan_bits[torch.randint(0, 3, (end,), generator=gen)]
+        nans = (pick - (pick >= 2**31).long() * 2**32).to(torch.int32).view(torch.float32)
+        return torch.where(torch.rand(end, generator=gen) < 0.03, nans, vals)
+    if kind == "crowded":
+        if row % 2 == 0:
+            vals = torch.zeros(end)
+            k_pos = min(1000, end)
+            vals[torch.randperm(end, generator=gen)[:k_pos]] = (
+                torch.rand(k_pos, generator=gen) + 1.0
+            )
+            return vals
+        return 1.0 + torch.randperm(end, generator=gen).float() / (4.0 * max(end, 1))
+    raise ValueError(f"Unsupported decode top-k score pattern: {kind!r}")
+
+
+def _make_decode_topk_logits(
+    spec: dict,
+    seq_lens: list[int],
+    *,
+    device: torch.device,
+    seed: int,
+) -> torch.Tensor:
+    next_n = int(spec["next_n"])
+    width = int(spec["width"])
+    row_pad = int(spec.get("row_pad", 0))
+    rows = len(seq_lens) * next_n
+    stride = width + row_pad
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    score_kind = str(spec.get("scores", "perm"))
+    parent = torch.full((rows, stride), _TOPK_POISON, dtype=torch.float32)
+    for r in range(rows):
+        end = _decode_row_ends(seq_lens, next_n, rows, width)[r]
+        if end > 0:
+            parent[r, :end] = _make_decode_topk_row_scores(score_kind, r, end, gen)
+    return parent.to(device)[:, :width]
+
+
+@pytest.mark.parametrize(
+    "cell",
+    _cell_params("attention.indexer_topk_decode", "indexer_topk_decode"),
+)
+def test_cuda_indexer_topk_decode_cells(cell: Cell | None, certifying) -> None:  # noqa: F811
+    """CELLS-driven SM10x CUDA parity for indexer_topk_decode."""
     mod = _import_op_module("attention.indexer_topk_decode")
     op = mod.indexer_topk_decode
     device = _require_arch(op.ARCHS)
-    assert len(op.CELLS) >= 1
+    assert cell is not None and cell in op.CELLS
     certifying(op)
 
-    for width, topk in ((256, 32), (4096, 2048)):
-        torch.manual_seed(59 + width)
-        logits = torch.randn((4, width), dtype=torch.float32, device=device)
-        seq_lens = torch.tensor(
-            [16, topk, min(width, topk + 512), width], dtype=torch.int32, device=device
-        )
-        indices = torch.full((4, topk), -7, dtype=torch.int32, device=device)
-        aux_i = (
-            torch.empty((4, 10, topk), dtype=torch.int32, device=device) if width >= 4096 else None
-        )
-        aux_l = (
-            torch.empty((4, 10, topk), dtype=torch.float32, device=device)
-            if width >= 4096
-            else None
-        )
-        out_call = op(logits, seq_lens, indices, 1, topk, 1, aux_i, aux_l)
-        out_ref = op.reference(logits, seq_lens, indices, 1, topk, 1, aux_i, aux_l)
-        for r in range(4):
-            got = out_call[r][out_call[r] >= 0].sort().values
-            ref = out_ref[r][out_ref[r] >= 0].sort().values
-            assert torch.equal(got, ref)
+    spec = cell.spec
+    next_n = int(spec["next_n"])
+    width = int(spec["width"])
+    topk = int(spec["index_topk"])
+    seq_lens_all = list(spec["seq_lens"])
+    by_score = spec.get("scores") == "ties"
+    batches = list(spec.get("batches") or spec.get("graph_batches") or (len(seq_lens_all),))
+    seed = zlib.crc32(cell.why.encode()) % (2**31)
+    logits_full = _make_decode_topk_logits(spec, seq_lens_all, device=device, seed=seed)
+    aux_rows = int(spec.get("aux_rows", max(16, max(batches) * next_n)))
+    aux_i = torch.empty((aux_rows, 10, topk), dtype=torch.int32, device=device)
+    aux_l = torch.empty((aux_rows, 10, topk), dtype=torch.float32, device=device)
+
+    for batch in batches:
+        seq_lens = seq_lens_all[:batch]
+        rows = batch * next_n
+        logits = logits_full[:rows]
+        lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        tail_of = spec.get("tail_of")
+        if tail_of is not None:
+            buf = torch.full(
+                (int(tail_of), topk), _TOPK_UNWRITTEN, dtype=torch.int32, device=device
+            )
+            indices = buf[int(tail_of) - rows :]
+        else:
+            buf = torch.full((rows, topk), _TOPK_UNWRITTEN, dtype=torch.int32, device=device)
+            indices = buf
+        out_call = op(logits, lens_t, indices, next_n, topk, 1, aux_i, aux_l)
+        out_ref = op.reference(logits, lens_t, indices.clone(), next_n, topk, 1, aux_i, aux_l)
+        if tail_of is not None:
+            assert bool((buf[: int(tail_of) - rows] == _TOPK_UNWRITTEN).all())
+        ends = _decode_row_ends(seq_lens, next_n, rows, width)
+        for r, end in enumerate(ends):
+            n = min(topk, end)
+            row = out_call[r]
+            assert bool((row[n:] == -1).all() and (row[:n] >= 0).all())
+            won = row[:n].long()
+            assert won.unique().numel() == n and bool((won < end).all())
+            if by_score:
+                assert torch.equal(
+                    logits[r, won].sort().values,
+                    logits[r, out_ref[r, :n].long()].sort().values,
+                )
+            else:
+                assert torch.equal(won.sort().values, out_ref[r, :n].long().sort().values)
+    del logits_full, aux_i, aux_l
+    torch.cuda.empty_cache()
 
 
-def test_cuda_fp8_mqa_logits_parity(certifying) -> None:  # noqa: F811
-    """Bounded SM100/SM103 CUDA parity for fp8_mqa_logits with and without schedule_meta."""
+@pytest.mark.parametrize(
+    "cell",
+    _cell_params("attention.fp8_mqa_logits", "fp8_mqa_logits"),
+)
+def test_cuda_fp8_mqa_logits_cells(cell: Cell | None, certifying) -> None:  # noqa: F811
+    """CELLS-driven SM100/SM103 CUDA parity for fp8_mqa_logits with and without schedule_meta."""
     mod = _import_op_module("attention.fp8_mqa_logits")
     op = mod.fp8_mqa_logits
     device = _require_arch(op.ARCHS)
-    assert len(op.CELLS) >= 1
+    assert cell is not None and cell in op.CELLS
     certifying(op)
 
-    torch.manual_seed(61)
-    q = torch.randn((16, 32, 128), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
-    k = torch.randn((64, 128), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
-    s = torch.rand((64,), dtype=torch.float32, device=device) + 0.1
-    w = torch.randn((16, 32), dtype=torch.float32, device=device)
-    ks = torch.zeros((16,), dtype=torch.int32, device=device)
-    ke = torch.arange(1, 17, dtype=torch.int32, device=device) * 4
-    sched = mod.mqa_logits_schedule(ks, ke, 64, 32)
-    out_plain = op(q, (k, s), w, ks, ke)
-    out_sched = op(q, (k, s), w, ks, ke, schedule_meta=sched)
-    ref = op.reference(q, (k, s), w, ks, ke)
-    live = torch.isfinite(ref)
-    torch.testing.assert_close(out_plain[live], ref[live], rtol=1e-3, atol=1e-3)
-    torch.testing.assert_close(out_sched[live], ref[live], rtol=1e-3, atol=1e-3)
+    spec = cell.spec
+    seed = zlib.crc32(cell.why.encode()) % (2**31)
+    gen = torch.Generator(device=device).manual_seed(seed)
+    heads, dim = int(spec["heads"]), int(spec["head_dim"])
+    starts, ends, col = [], [], 0
+    for cached, new in spec["seqs"]:
+        for t in range(new):
+            starts.append(col)
+            ends.append(col + cached + t + 1)
+        col += cached + new
+    total_rows = len(starts)
+    lo, hi = spec.get("rows", (0, total_rows))
+    rows = hi - lo
+    q = torch.randn((rows, heads, dim), generator=gen, device=device).to(torch.float8_e4m3fn)
+    k_raw = torch.randn((col, dim), generator=gen, device=device)
+    k_scale = (k_raw.abs().amax(dim=-1) / _E4M3_MAX).clamp_min(1e-12).contiguous()
+    k = (k_raw / k_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    w = (
+        torch.randn((rows, heads), generator=gen, device=device) * (dim**-0.5 * heads**-0.5)
+    ).contiguous()
+    ks = torch.tensor(starts[lo:hi], dtype=torch.int32, device=device)
+    ke = torch.tensor(ends[lo:hi], dtype=torch.int32, device=device)
+
+    out_plain = op(q, (k, k_scale), w, ks, ke)
+    assert out_plain.stride(1) == 1 and out_plain.stride(0) == (col + 256 + 255) // 256 * 256
+    _check_mqa_logits_blocked(out_plain, op, q, k, k_scale, w, ks, ke)
+
+    sched = mod.mqa_logits_schedule(ks, ke, col, heads)
+    out_sched = op(q, (k, k_scale), w, ks, ke, schedule_meta=sched)
+    _check_mqa_logits_blocked(out_sched, op, q, k, k_scale, w, ks, ke)
+    del out_plain, out_sched, q, k, k_scale, w, ks, ke, sched
+    torch.cuda.empty_cache()
 
 
-def test_cuda_triton_fp8_mqa_logits_parity(certifying) -> None:  # noqa: F811
-    """Bounded SM107 CUDA parity for triton_fp8_mqa_logits."""
+@pytest.mark.parametrize(
+    "cell",
+    _cell_params("attention.triton_fp8_mqa_logits", "triton_fp8_mqa_logits"),
+)
+def test_cuda_triton_fp8_mqa_logits_cells(cell: Cell | None, certifying) -> None:  # noqa: F811
+    """CELLS-driven SM107 CUDA parity for triton_fp8_mqa_logits (including 32K and 1M tiles)."""
     mod = _import_op_module("attention.triton_fp8_mqa_logits")
     op = mod.triton_fp8_mqa_logits
     device = _require_arch(op.ARCHS)
-    assert len(op.CELLS) >= 1
+    assert cell is not None and cell in op.CELLS
     certifying(op)
 
-    torch.manual_seed(67)
-    q = torch.randn((17, 32, 128), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
-    k = torch.randn((65, 128), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
-    s = torch.rand((65,), dtype=torch.float32, device=device) + 0.1
-    w = torch.randn((17, 32), dtype=torch.float32, device=device)
-    ks = torch.zeros((17,), dtype=torch.int32, device=device)
-    ke = torch.arange(1, 18, dtype=torch.int32, device=device) * 3
-    out_call = op(q, (k, s), w, ks, ke)
-    ref = op.reference(q, (k, s), w, ks, ke)
-    live = torch.isfinite(ref)
-    torch.testing.assert_close(out_call[live], ref[live], rtol=1e-3, atol=1e-3)
+    spec = cell.spec
+    m, n = int(spec["m"]), int(spec["n"])
+    strided = bool(spec.get("strided", False))
+    seed = zlib.crc32(cell.why.encode()) % (2**31)
+    gen = torch.Generator(device=device).manual_seed(seed)
+    q = torch.randn((m, 32, 128), generator=gen, device=device).to(torch.float8_e4m3fn)
+    k = torch.randn((n, 128), generator=gen, device=device).to(torch.float8_e4m3fn)
+    scale = torch.rand((n,), generator=gen, device=device) + 0.01
+    weight = torch.randn((m, 32), generator=gen, device=device) * (128**-0.5 * 32**-0.5)
+    start = torch.arange(m, dtype=torch.int32, device=device) % max(n // 2, 1)
+    end = (start + torch.arange(m, dtype=torch.int32, device=device) * 71 + 1).clamp(max=n + 17)
+    if m > 1:
+        end[0] = start[0]
+    if strided:
+
+        def _strided(t: torch.Tensor) -> torch.Tensor:
+            buf = torch.zeros(t.numel() * 2, dtype=t.dtype, device=t.device)
+            buf[::2].copy_(t)
+            return buf[::2]
+
+        scale, start, end = (_strided(t) for t in (scale, start, end))
+        weight_buf = torch.randn((m, 64), generator=gen, device=device) * (128**-0.5 * 32**-0.5)
+        weight = weight_buf[:, ::2]
+
+    out_call = op(q, (k, scale), weight, start, end)
+    assert out_call.stride(0) % 4 == 0
+    _check_mqa_logits_blocked(out_call, op, q, k, scale, weight, start, end)
+    del out_call, q, k, scale, weight, start, end
+    torch.cuda.empty_cache()
 
 
-def test_cuda_cute_dsl_fp8_paged_mqa_logits_parity(certifying) -> None:  # noqa: F811
-    """Bounded SM10x CUDA parity for cute_dsl_fp8_paged_mqa_logits."""
+def _write_fused_index_keys(
+    kv_fused: torch.Tensor, pages: list[int], n: int, gen: torch.Generator
+) -> None:
+    tpb, dim = int(kv_fused.shape[1]), int(kv_fused.shape[3]) - 4
+    device = kv_fused.device
+    keys = torch.randn((n, dim), generator=gen, device=device)
+    scale = (keys.abs().amax(-1) / _E4M3_MAX).clamp_min(1e-12)
+    codes = (keys / scale.unsqueeze(-1)).to(torch.float8_e4m3fn).view(torch.uint8)
+    flat = kv_fused.view(kv_fused.shape[0], -1)
+    tok = torch.arange(n, device=device)
+    page = torch.as_tensor(pages, device=device).long()[tok // tpb].unsqueeze(1)
+    slot = (tok % tpb).unsqueeze(1)
+    flat[page, slot * dim + torch.arange(dim, device=device)] = codes
+    flat[page, tpb * dim + slot * 4 + torch.arange(4, device=device)] = scale.view(
+        torch.uint8
+    ).view(n, 4)
+
+
+@pytest.mark.parametrize(
+    "cell",
+    _cell_params("attention.cute_dsl_fp8_paged_mqa_logits", "cute_dsl_fp8_paged_mqa_logits"),
+)
+def test_cuda_cute_dsl_fp8_paged_mqa_logits_cells(
+    cell: Cell | None,
+    certifying,  # noqa: F811
+) -> None:
+    """CELLS-driven SM10x CUDA parity for cute_dsl_fp8_paged_mqa_logits (v2 pools & manager_v2)."""
     mod = _import_op_module("attention.cute_dsl_fp8_paged_mqa_logits")
     op = mod.cute_dsl_fp8_paged_mqa_logits
     device = _require_arch(op.ARCHS)
-    assert len(op.CELLS) >= 1
+    assert cell is not None and cell in op.CELLS
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 
     certifying(op)
-    torch.manual_seed(71)
-    k_fp8 = torch.randn((8, 32, 128), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
-    k_scales = torch.rand((8, 32), dtype=torch.float32, device=device) + 0.1
-    kv_fused = _pack_fused_index_pages(k_fp8, k_scales, page_size=32)
-    q = torch.randn((2, 1, 32, 128), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
-    w = torch.randn((2, 32), dtype=torch.float32, device=device)
-    ctx_lens = torch.tensor([48, 96], dtype=torch.int32, device=device)
-    bt = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int32, device=device)
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    sched = get_paged_mqa_logits_metadata(ctx_lens.view(-1, 1).contiguous(), 64, sm_count)
-    out_call = op(q, kv_fused, w, ctx_lens, bt, sched, 256)
-    ref = op.reference(q, kv_fused, w, ctx_lens, bt, sched, 256)
-    live = torch.isfinite(ref)
-    torch.testing.assert_close(out_call[live], ref[live], rtol=1e-3, atol=1e-3)
+    spec = cell.spec
+    seed = zlib.crc32(cell.why.encode()) % (2**31)
+    gen = torch.Generator(device=device).manual_seed(seed)
+    cpu_gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    heads = int(spec["heads"])
+    dim = int(spec["head_dim"])
+    tpb = int(spec["tokens_per_block"])
+    next_n = int(spec["next_n"])
+    max_ctx = int(spec["max_context_len"])
+    lens = list(spec["context_lens"])
+    batch = len(lens)
+    pad = int(spec.get("padding", 0))
+    live = batch - pad
+    seqs = list(lens[:live]) + list(lens[live : live + 1])
+    need = [math.ceil(n / tpb) for n in seqs]
+    first_seq = int(spec.get("first_seq", 0))
+    q_offset = int(spec.get("q_offset", 0))
+    table_rows = int(spec.get("table_rows", first_seq + batch))
+    table_width = int(spec.get("table_width", max(need)))
+    layout = spec.get("layout", "v2")
+    poison_byte = 0x7F
+    manager = None
+    owned = None
+
+    try:
+        if layout == "manager_v2":
+            from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
+                DSACacheManagerV2,
+            )
+            from tensorrt_llm.bindings import DataType
+            from tensorrt_llm.bindings.internal.batch_manager import CacheType
+            from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
+            from tensorrt_llm.mapping import Mapping
+
+            torch.cuda.empty_cache()
+            pool_layers = int(spec["pool_layers"])
+            pattern = [1 if i < pool_layers else 0 for i in range(72)]
+            manager = DSACacheManagerV2(
+                kv_cache_config=KvCacheConfig(
+                    enable_block_reuse=False, max_tokens=int(spec["max_tokens"]), host_cache_size=0
+                ),
+                kv_cache_type=CacheType.SELFKONLY,
+                num_layers=72,
+                num_kv_heads=1,
+                head_dim=576,
+                tokens_per_block=tpb,
+                max_seq_len=max_ctx,
+                max_batch_size=16,
+                mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+                dtype=DataType.FP8,
+                sparse_attention_config=DeepSeekSparseAttentionConfig(index_head_dim=dim),
+                pretrained_config=SimpleNamespace(
+                    num_hidden_layers=72, qk_rope_head_dim=64, index_topk_pattern=pattern
+                ),
+                max_num_tokens=int(spec.get("max_num_tokens", 32768)),
+            )
+            ids = list(range(len(seqs)))
+            added = manager.add_dummy_requests(ids, seqs, is_gen=False)
+            assert added is not None
+            blocks_t = manager.get_pool_block_indices(
+                len(ids), request_ids=ids, num_contexts=len(ids)
+            )
+            page_table_mgr = (blocks_t.long() * manager.indexer_k_cache_page_scale).to(torch.int32)
+            kv_fused = manager.get_indexer_k_cache_buffers(int(spec["layer"]))
+            kv_fused.fill_(poison_byte)
+            page_lists = [page_table_mgr[b, :k] for b, k in enumerate(need)]
+            table_full = torch.zeros((table_rows, table_width), dtype=torch.int32, device=device)
+        else:
+            page_bytes = tpb * (dim + 4)
+            rows_pool = int(spec["pool_layers"])
+            row_pool = int(spec["pool_row"])
+            num_blocks = int(spec["num_blocks"])
+            owned = torch.full(
+                (num_blocks * rows_pool * page_bytes,),
+                poison_byte,
+                dtype=torch.uint8,
+                device=device,
+            )
+            kv_fused = owned[row_pool * page_bytes :].view(
+                num_blocks * rows_pool - row_pool, tpb, 1, dim + 4
+            )
+            if sum(need) <= num_blocks:
+                if spec.get("tail"):
+                    ids_t = torch.arange(num_blocks - sum(need), num_blocks)
+                    ids_t = ids_t[torch.randperm(sum(need), generator=cpu_gen)]
+                else:
+                    ids_t = torch.randperm(num_blocks, generator=cpu_gen)[: sum(need)]
+            else:
+                usable = num_blocks - 8
+                ids_t = torch.cat([torch.randperm(usable, generator=cpu_gen)[:k] for k in need])
+            page_lists = [(p * rows_pool).to(torch.int32) for p in torch.split(ids_t, need)]
+            free_mask = torch.ones(num_blocks, dtype=torch.bool)
+            free_mask[ids_t] = False
+            free_ids = free_mask.nonzero().flatten()
+            stale = torch.randint(0, free_ids.numel(), (table_rows, table_width), generator=cpu_gen)
+            table_full = (free_ids[stale] * rows_pool).to(torch.int32).to(device)
+
+        for b in range(batch):
+            pages = page_lists[min(b, live)]
+            table_full[first_seq + b, : pages.numel()] = pages.to(device)
+        for pages, n_tok in zip(page_lists, seqs):
+            _write_fused_index_keys(kv_fused, pages.tolist(), n_tok, gen)
+
+        q_parent = torch.randn(
+            (q_offset + batch * next_n, heads, dim), generator=gen, device=device
+        ).to(torch.float8_e4m3fn)
+        q = q_parent[q_offset:].view(batch, next_n, heads, dim)
+        w = (
+            torch.randn((batch * next_n, heads), generator=gen, device=device)
+            * (dim**-0.5 * heads**-0.5)
+        ).contiguous()
+        ctx_t = torch.tensor(lens, dtype=torch.int32, device=device)
+        bt = table_full[first_seq : first_seq + batch]
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        sched = get_paged_mqa_logits_metadata(ctx_t.view(-1, 1).contiguous(), 64, sm_count)
+
+        out_call = op(q, kv_fused, w, ctx_t, bt, sched, max_ctx)
+        out_ref = op.reference(q, kv_fused, w, ctx_t, bt, sched, max_ctx)
+        assert out_call.shape == out_ref.shape == (batch * next_n, max_ctx)
+        assert torch.equal(torch.isneginf(out_call), torch.isneginf(out_ref))
+        live_mask = torch.isfinite(out_ref)
+        assert bool(torch.isfinite(out_call[live_mask]).all())
+        torch.testing.assert_close(out_call[live_mask], out_ref[live_mask], rtol=1e-3, atol=1e-3)
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        del owned
+        torch.cuda.empty_cache()
 
 
-def test_cuda_cute_dsl_gvr_topk_prefill_parity(certifying) -> None:  # noqa: F811
-    """Bounded SM10x CUDA parity for cute_dsl_gvr_topk_prefill (short and >top_k windows)."""
+def _gvr_windows(
+    requests: list[tuple[int, int, int | None]], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    starts, ends, offset = [], [], 0
+    for cached, new, taken in requests:
+        first = 0 if taken is None else new - taken
+        for j in range(first, new):
+            starts.append(offset)
+            ends.append(offset + cached + j + 1)
+        offset += cached + new
+    return (
+        torch.tensor(starts, dtype=torch.int32, device=device),
+        torch.tensor(ends, dtype=torch.int32, device=device),
+        offset,
+    )
+
+
+@pytest.mark.parametrize(
+    "cell",
+    _cell_params("attention.cute_dsl_gvr_topk_prefill", "cute_dsl_gvr_topk_prefill"),
+)
+def test_cuda_cute_dsl_gvr_topk_prefill_cells(
+    cell: Cell | None,
+    certifying,  # noqa: F811
+) -> None:
+    """CELLS-driven SM10x CUDA parity for cute_dsl_gvr_topk_prefill across tiers & score patterns."""
     mod = _import_op_module("attention.cute_dsl_gvr_topk_prefill")
     op = mod.cute_dsl_gvr_topk_prefill
     device = _require_arch(op.ARCHS)
-    assert len(op.CELLS) >= 1
+    assert cell is not None and cell in op.CELLS
     certifying(op)
 
+    spec = cell.spec
+    top_k = int(spec["top_k"])
+    values_kind = str(spec["values"])
     ws = mod.gvr_workspace(device)
-    top_k = 2048
-    for width in (512, 4096):
-        torch.manual_seed(73 + width)
-        scores = torch.randn((4, width), dtype=torch.float32, device=device)
-        starts = torch.zeros((4,), dtype=torch.int32, device=device)
-        ends = torch.tensor(
-            [16, min(width, top_k), min(width, top_k + 256), width],
-            dtype=torch.int32,
-            device=device,
-        )
-        out_call = torch.full((4, top_k), -7, dtype=torch.int32, device=device)
-        op(scores, starts, ends, out_call, top_k, ws)
-        out_ref = op.reference(scores, starts, ends, out_call, top_k, ws)
-        for r in range(4):
-            got = out_call[r][out_call[r] >= 0].sort().values
-            ref = out_ref[r][out_ref[r] >= 0].sort().values
-            assert torch.equal(got, ref)
+    seed = zlib.crc32(cell.why.encode()) % (2**31)
+
+    for blk_idx, requests in enumerate(spec["blocks"]):
+        gen = torch.Generator(device=device).manual_seed(seed + blk_idx)
+        row_starts, row_ends, width = _gvr_windows(requests, device)
+        rows = int(row_starts.shape[0])
+        if values_kind == "logits":
+            cap = torch.cuda.get_device_capability(device)
+            scorer_mod = _import_op_module(
+                "attention.triton_fp8_mqa_logits" if cap == (10, 7) else "attention.fp8_mqa_logits"
+            )
+            scorer = (
+                scorer_mod.triton_fp8_mqa_logits if cap == (10, 7) else scorer_mod.fp8_mqa_logits
+            )
+            q = torch.randn((rows, 32, 128), generator=gen, device=device).to(torch.float8_e4m3fn)
+            k = torch.randn((width, 128), generator=gen, device=device).to(torch.float8_e4m3fn)
+            k_scale = torch.rand((width,), generator=gen, device=device) + 0.5
+            w = torch.randn((rows, 32), generator=gen, device=device) * (128 * 32) ** -0.5
+            input_values = scorer(q, (k, k_scale), w, row_starts, row_ends)
+            del q, k, k_scale, w
+        else:
+            if values_kind == "ties":
+                scores = torch.randint(0, 4, (rows, width), generator=gen, device=device).float()
+            else:
+                perm = torch.rand((rows, width), generator=gen, device=device)
+                for lo in range(0, rows, 1024):
+                    perm[lo : lo + 1024] = perm[lo : lo + 1024].argsort(dim=1).float()
+                if values_kind == "distinct":
+                    scores = perm
+                elif values_kind == "narrow":
+                    scores = perm.mul_(2.0**-20).add_(1.0)
+                else:
+                    assert values_kind == "spread", values_kind
+                    scores = perm.sub_(width - 1).mul_(2.0**-13).add_(15.0).exp2_()
+            cols = torch.arange(width, device=device)
+            outside = (cols < row_starts[:, None]) | (cols >= row_ends[:, None])
+            scores.masked_fill_(outside, 1.0e30)
+            del outside
+            stride = (width + 255) // 256 * 256 + 256
+            base = torch.full((rows, stride), 1.0e30, dtype=torch.float32, device=device)
+            base[:, :width] = scores
+            del scores
+            input_values = base[:, :width]
+
+        out_call = torch.full((rows, top_k), _TOPK_UNWRITTEN, dtype=torch.int32, device=device)
+        op(input_values, row_starts, row_ends, out_call, top_k, ws)
+        out_ref = op.reference(input_values, row_starts, row_ends, out_call.clone(), top_k, ws)
+        for r in range(rows):
+            win_len = int(row_ends[r]) - int(row_starts[r])
+            if win_len <= top_k:
+                expected = torch.full((top_k,), -1, dtype=torch.int32, device=device)
+                if win_len > 0:
+                    expected[:win_len] = torch.arange(win_len, dtype=torch.int32, device=device)
+                assert torch.equal(out_call[r], expected)
+            else:
+                assert bool((out_call[r] >= 0).all() and (out_call[r] < win_len).all())
+                assert out_call[r].unique().numel() == top_k
+                assert torch.equal(out_call[r].sort().values, out_ref[r].sort().values)
+        del input_values, out_call, out_ref
+        torch.cuda.empty_cache()
 
 
-def test_cuda_cute_dsl_radix_topk_decode_parity(certifying) -> None:  # noqa: F811
-    """Bounded SM10x CUDA parity for cute_dsl_radix_topk_decode."""
+@pytest.mark.parametrize(
+    "cell",
+    _cell_params("attention.cute_dsl_radix_topk_decode", "cute_dsl_radix_topk_decode"),
+)
+def test_cuda_cute_dsl_radix_topk_decode_cells(
+    cell: Cell | None,
+    certifying,  # noqa: F811
+) -> None:
+    """CELLS-driven SM10x CUDA parity for cute_dsl_radix_topk_decode across widths & score patterns."""
     mod = _import_op_module("attention.cute_dsl_radix_topk_decode")
     op = mod.cute_dsl_radix_topk_decode
     device = _require_arch(op.ARCHS)
-    assert len(op.CELLS) >= 1
-    compiled = mod.build(device.index or 0, next_n=1)
+    assert cell is not None and cell in op.CELLS
     certifying(op)
 
-    torch.manual_seed(79)
-    logits = torch.randn((4, 4096), dtype=torch.float32, device=device)
-    seq_lens = torch.tensor([1, 2048, 2049, 4096], dtype=torch.int32, device=device)
-    indices = torch.full((4, mod.TOP_K), -7, dtype=torch.int32, device=device)
-    out_call = op(logits, seq_lens, indices, next_n=1, compiled=compiled)
-    out_ref = op.reference(logits, seq_lens, indices, next_n=1, compiled=compiled)
-    for r in range(4):
-        got = out_call[r][out_call[r] >= 0].sort().values
-        ref = out_ref[r][out_ref[r] >= 0].sort().values
-        assert torch.equal(got, ref)
+    spec = cell.spec
+    next_n = int(spec["next_n"])
+    width = int(spec["width"])
+    seq_lens_all = list(spec["seq_lens"])
+    compiled = mod.build(device.index or 0, next_n=next_n)
+    batches = list(spec.get("batches") or spec.get("graph_batches") or (len(seq_lens_all),))
+    seed = zlib.crc32(cell.why.encode()) % (2**31)
+    logits_full = _make_decode_topk_logits(spec, seq_lens_all, device=device, seed=seed)
+
+    for batch in batches:
+        seq_lens = seq_lens_all[:batch]
+        rows = batch * next_n
+        logits = logits_full[:rows]
+        lens_t = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        tail_of = spec.get("tail_of")
+        if tail_of is not None:
+            buf = torch.full(
+                (int(tail_of), mod.TOP_K), _TOPK_UNWRITTEN, dtype=torch.int32, device=device
+            )
+            indices = buf[int(tail_of) - rows :]
+        else:
+            buf = torch.full((rows, mod.TOP_K), _TOPK_UNWRITTEN, dtype=torch.int32, device=device)
+            indices = buf
+        out_call = op(logits, lens_t, indices, next_n=next_n, compiled=compiled)
+        assert out_call is indices
+        out_ref = op.reference(logits, lens_t, indices.clone(), next_n=next_n, compiled=compiled)
+        if tail_of is not None:
+            assert bool((buf[: int(tail_of) - rows] == _TOPK_UNWRITTEN).all())
+        keys = _radix_ordered_keys(logits)
+        ends = _decode_row_ends(seq_lens, next_n, rows, width)
+        for r, end in enumerate(ends):
+            sets = []
+            for sel in (out_call[r], out_ref[r]):
+                cols = sel[sel >= 0].long()
+                assert bool(((sel >= 0) | (sel == -1)).all())
+                assert cols.unique().numel() == cols.numel()
+                assert bool((cols < end).all())
+                pads = torch.full((int((sel == -1).sum()),), _RADIX_PAD_KEY, device=device)
+                sets.append(torch.cat([keys[r, cols], pads]).sort().values)
+            assert torch.equal(sets[0], sets[1]), f"row {r} (end={end}) key multiset differs"
+    del logits_full
+    torch.cuda.empty_cache()

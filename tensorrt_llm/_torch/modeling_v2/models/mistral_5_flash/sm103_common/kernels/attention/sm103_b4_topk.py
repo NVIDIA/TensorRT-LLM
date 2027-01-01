@@ -855,6 +855,23 @@ def _compute_warmup_partition_set(
     return sorted(p for p in part_set if 2 <= p <= cap)
 
 
+_RAW_TRTLLM_ENABLE_PDL = os.environ.get("TRTLLM_ENABLE_PDL")
+_TRTLLM_ENABLE_PDL_OVERRIDE: bool | None = (
+    None
+    if _RAW_TRTLLM_ENABLE_PDL is None or not _RAW_TRTLLM_ENABLE_PDL.strip()
+    else _RAW_TRTLLM_ENABLE_PDL.strip().lower() not in ("0", "false", "no", "off")
+)
+
+
+def _resolve_warmup_pdl(dev: torch.device, use_pdl: bool | None) -> bool:
+    if use_pdl is not None:
+        return bool(use_pdl)
+    if _TRTLLM_ENABLE_PDL_OVERRIDE is not None:
+        return _TRTLLM_ENABLE_PDL_OVERRIDE
+    major, _ = torch.cuda.get_device_capability(dev)
+    return major >= 9
+
+
 def warmup_sm103_b4_topk(
     device: torch.device | int,
     *,
@@ -885,15 +902,7 @@ def warmup_sm103_b4_topk(
 
     device_id = _resolve_cuda_device_index(dev)
     dev = torch.device("cuda", device_id)
-    if use_pdl is None:
-        env_pdl = os.environ.get("TRTLLM_ENABLE_PDL")
-        if env_pdl is not None and env_pdl.strip():
-            eff_pdl = env_pdl.strip().lower() not in ("0", "false", "no", "off")
-        else:
-            major, _ = torch.cuda.get_device_capability(dev)
-            eff_pdl = major >= 9
-    else:
-        eff_pdl = bool(use_pdl)
+    eff_pdl = _resolve_warmup_pdl(dev, use_pdl)
     sm_count = _get_sm_count(device_id)
     part_list = _compute_warmup_partition_set(
         sm_count=sm_count,

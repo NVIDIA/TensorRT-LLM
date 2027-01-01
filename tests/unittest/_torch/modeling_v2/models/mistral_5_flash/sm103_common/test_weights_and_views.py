@@ -646,7 +646,6 @@ def test_sm103_draft_layer_and_model_forward_parity_vs_default_mtp(
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.ops.moe.mxfp4_clamped_relu2.run_mxfp4_clamped_relu2_moe",
         _cpu_ref_moe,
     )
-    monkeypatch.setattr(sm103_views, "run_mxfp4_clamped_relu2_moe", _cpu_ref_moe)
 
     torch.manual_seed(66)
     input_ids = torch.tensor([3, 11, 19], dtype=torch.int32)

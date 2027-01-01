@@ -802,32 +802,45 @@ def test_m4_prefill_paged_ref_bounds_checks_short_block_table() -> None:
 
 @pytest.mark.cpu_only
 def test_m2_cuda_paged_decode_op_requires_real_schedule_meta() -> None:
-    """Verify M2 AST guard: schedule_meta build does not gate on `paged_decode_op is None`."""
-    src = (_ATTN_PKG_DIR / "fp8_mqa_logits_8h.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    run_fn = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "run_sm103_fp8_dsa_indexer"
-    )
-    # Walk AST: no `paged_decode_op is None` comparison anywhere in run_sm103_fp8_dsa_indexer,
-    # and the dummy (2, 2) fallback is gated by `device.type != "cuda"`.
-    for sub in ast.walk(run_fn):
-        if (
-            isinstance(sub, ast.Compare)
-            and isinstance(sub.left, ast.Name)
-            and sub.left.id == "paged_decode_op"
-            and len(sub.ops) == 1
-            and isinstance(sub.ops[0], ast.Is)
-            and len(sub.comparators) == 1
-            and isinstance(sub.comparators[0], ast.Constant)
-            and sub.comparators[0].value is None
-        ):
-            raise AssertionError(
-                "run_sm103_fp8_dsa_indexer must not gate schedule_meta on `paged_decode_op is None`"
-            )
-    fn_src = ast.get_source_segment(src, run_fn) or ""
-    assert 'device.type != "cuda"' in fn_src
+    """Verify M2: supplied scheduler_metadata is forwarded verbatim to paged_decode_op
+    whereas absent scheduler_metadata falls back to the CPU-only dummy (2, 2) tensor."""
+    seen_scheds: list[torch.Tensor] = []
+
+    def _spy_paged_op(q, k_cache, w, kv_lens, block_table, sched, max_ctx, *_extra):
+        del q, k_cache, w, block_table
+        seen_scheds.append(sched)
+        return torch.zeros((int(kv_lens.numel()), int(max_ctx)), dtype=torch.float32)
+
+    weights = _make_indexer_weights(hidden_size=32, n_heads=8, head_dim=128)
+    hidden = torch.randn((2, 32), dtype=torch.bfloat16)
+    k_cache = torch.zeros((4, 64, 1, 132), dtype=torch.uint8)
+    bt = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    real_sched = torch.tensor([[11, 22], [33, 44]], dtype=torch.int32)
+
+    for sched_val in (real_sched, None):
+        md = SimpleNamespace(
+            num_contexts=0,
+            num_seqs=2,
+            seq_lens=torch.tensor([1, 1], dtype=torch.int32),
+            kv_lens_runtime=torch.tensor([80, 96], dtype=torch.int32),
+            max_seq_len=128,
+            block_table=bt,
+            tokens_per_block=64,
+            scheduler_metadata=sched_val,
+        )
+        run_sm103_fp8_dsa_indexer(
+            hidden,
+            weights,
+            k_cache,
+            None,
+            md,
+            topk=16,
+            paged_decode_op=_spy_paged_op,
+        )
+
+    assert len(seen_scheds) == 2
+    assert seen_scheds[0] is real_sched
+    assert tuple(seen_scheds[1].shape) == (2, 2)
 
 
 # ===========================================================================

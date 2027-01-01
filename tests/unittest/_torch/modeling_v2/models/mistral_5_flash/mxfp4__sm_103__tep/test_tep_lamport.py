@@ -1048,7 +1048,9 @@ def test_m2_workspace_retention_zero_alloc_push_and_prescale(
 
 
 @pytest.mark.cpu_only
-def test_m3_device_index_cache_keys_and_tep2_fused_one_shot() -> None:
+def test_m3_device_index_cache_keys_and_tep2_fused_one_shot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """[M3] Verify device_index in compiled cache keys, ws.flags.device stream, and TEP2 cap."""
     # 1. FUSED_ONE_SHOT_MAX_ROWS includes world=2 (TEP2).
     assert 2 in FUSED_ONE_SHOT_MAX_ROWS
@@ -1057,28 +1059,47 @@ def test_m3_device_index_cache_keys_and_tep2_fused_one_shot() -> None:
     assert fused_one_shot_max_rows(8) == 15
     assert fused_one_shot_max_rows(16) == 8
 
-    # 2. AST verification of device_index parameters in _compiled_finish, _compiled_tail_push,
-    #    _compiled_wide_res_finish, and explicit ws.flags.device in run_lamport_finish_in_place.
-    lam_path = _TEP_DIR / "kernels" / "comm" / "lamport_ar.py"
-    wr_path = _TEP_DIR / "kernels" / "norm" / "wide_res_lamport.py"
-    lam_tree = ast.parse(lam_path.read_text(encoding="utf-8"), filename=str(lam_path))
-    wr_tree = ast.parse(wr_path.read_text(encoding="utf-8"), filename=str(wr_path))
+    # 2. Runtime signature verification of device_index parameters in compiled kernel factories.
+    assert "device_index" in inspect.signature(lam_mod._compiled_finish).parameters
+    assert "device_index" in inspect.signature(lam_mod._compiled_tail_push).parameters
+    assert "device_index" in inspect.signature(lam_mod._compiled_push_gemm).parameters
+    assert "device_index" in inspect.signature(wr_mod._compiled_wide_res_finish).parameters
 
-    def _fn_arg_names(tree: ast.AST, name: str) -> list[str]:
-        for n in ast.walk(tree):
-            if isinstance(n, ast.FunctionDef) and n.name == name:
-                return [a.arg for a in n.args.args]
-        raise AssertionError(f"Function {name} not found")
+    # 3. Behavioral verification: run_lamport_finish_in_place passes ws.flags.device to
+    #    _current_stream and forwards the device index to _compiled_finish.
+    seen_stream_devices: list[torch.device] = []
+    seen_compile_args: list[tuple] = []
+    seen_launch_args: list[tuple] = []
 
-    assert "device_index" in _fn_arg_names(lam_tree, "_compiled_finish")
-    assert "device_index" in _fn_arg_names(lam_tree, "_compiled_tail_push")
-    assert "device_index" in _fn_arg_names(lam_tree, "_compiled_push_gemm")
-    assert "device_index" in _fn_arg_names(wr_tree, "_compiled_wide_res_finish")
+    fake_ws = lam_mod.Ml5LamportWorkspace(
+        world=4,
+        rank=0,
+        uc_local=0x1000,
+        mc_base=0x2000,
+        peer_ptrs=torch.zeros((4,), dtype=torch.int64),
+        flags=torch.zeros((9,), dtype=torch.uint32),
+        bytes_per_buffer=4 * 1024 * 1024,
+    )
+    monkeypatch.setattr(lam_mod, "_HAS_CUTEDSL", True)
+    monkeypatch.setattr(lam_mod, "Int64", int)
+    monkeypatch.setattr(lam_mod, "Int32", int)
+    monkeypatch.setattr(
+        lam_mod,
+        "_current_stream",
+        lambda dev: seen_stream_devices.append(dev) or f"stream:{dev}",
+    )
 
-    # Verify run_lamport_finish_in_place passes ws.flags.device to _current_stream (not empty call).
-    in_place_src = inspect.getsource(lam_mod.run_lamport_finish_in_place)
-    assert "_current_stream(ws.flags.device)" in in_place_src
-    assert "_current_stream()" not in in_place_src
+    def _fake_compiled_finish(*args):
+        seen_compile_args.append(args)
+        return lambda *launch_args: seen_launch_args.append(launch_args)
+
+    monkeypatch.setattr(lam_mod, "_compiled_finish", _fake_compiled_finish)
+    lam_mod.run_lamport_finish_in_place(fake_ws, num_tokens=4, width=ML5_HIDDEN_SIZE)
+    assert seen_stream_devices == [fake_ws.flags.device]
+    assert len(seen_compile_args) == 1 and seen_compile_args[0][4] == 0
+    assert (
+        len(seen_launch_args) == 1 and seen_launch_args[0][-1] == f"stream:{fake_ws.flags.device}"
+    )
 
 
 @pytest.mark.cpu_only

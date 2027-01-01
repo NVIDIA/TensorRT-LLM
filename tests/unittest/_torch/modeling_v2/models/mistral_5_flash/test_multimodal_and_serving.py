@@ -73,8 +73,6 @@ from tensorrt_llm.serve.parsers.tool.tool_parser_factory import (
 )
 from tensorrt_llm.serve.serving_extensions import get_serving_extension, required_tool_choice_mode
 
-pytestmark = pytest.mark.cpu_only
-
 _REPO_ROOT = Path(__file__).resolve().parents[6]
 
 
@@ -285,6 +283,7 @@ def _load_disagg_module():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only
 def test_vision_frontend_feature_flags() -> None:
     """Check encoder cache, device-path prefetch, and disabled P0 flags on the tower."""
     assert Mistral5FlashVisionFrontend.supports_encoder_cache is True
@@ -297,6 +296,7 @@ def test_vision_frontend_feature_flags() -> None:
     )
 
 
+@pytest.mark.cpu_only
 def test_vision_packed_multi_image_parity_fp32() -> None:
     """Verify packed multi-image encoding matches single-image outputs across aspect ratios."""
     vcfg = _make_tiny_vision_config()
@@ -315,6 +315,7 @@ def test_vision_packed_multi_image_parity_fp32() -> None:
     assert max_abs_err < 1e-5, f"FP32 packed parity error {max_abs_err:.3e} >= 1e-5"
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "shapes",
     [
@@ -322,6 +323,7 @@ def test_vision_packed_multi_image_parity_fp32() -> None:
         [(3, 16, 16), (3, 16, 16)],
     ],
 )
+@pytest.mark.cpu_only
 def test_vision_packed_multi_image_parity_bf16(shapes: list[tuple[int, int, int]]) -> None:
     """Verify BF16 parity for both heterogeneous-resolution and uniform-resolution batches."""
     vcfg = _make_tiny_vision_config()
@@ -337,6 +339,136 @@ def test_vision_packed_multi_image_parity_bf16(shapes: list[tuple[int, int, int]
     assert max_abs_err < 1e-3, f"BF16 packed parity error {max_abs_err:.3e} >= 1e-3"
 
 
+@pytest.mark.cpu_only
+def test_vision_mixed_sizes_dispatches_variable_length_thop_attention_without_square_mask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify mixed-size batches use variable-length `thop_attention` on CUDA with zero O(N^2) mask."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash import vision as vision_mod
+
+    assert not hasattr(Mistral5FlashVisionFrontend, "_build_block_diagonal_mask")
+
+    vcfg = Mistral5FlashVisionConfig(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        head_dim=128,
+        image_size=64,
+        patch_size=4,
+        spatial_merge_size=2,
+    )
+    frontend = _build_frontend(vcfg, llm_hidden=32, dtype=torch.bfloat16)
+    gen = torch.Generator(device="cpu").manual_seed(29)
+    images = [
+        torch.randn(3, 8, 8, generator=gen, dtype=torch.bfloat16),
+        torch.randn(3, 8, 16, generator=gen, dtype=torch.bfloat16),
+        torch.randn(3, 16, 8, generator=gen, dtype=torch.bfloat16),
+    ]
+    reference = torch.cat([frontend.forward([img]) for img in images], dim=0)
+
+    recorded_calls: list[dict[str, object]] = []
+
+    def _ref_thop_attention(**kwargs):
+        recorded_calls.append(
+            {
+                "is_fused_qkv": kwargs["is_fused_qkv"],
+                "update_kv_cache": kwargs["update_kv_cache"],
+                "mask_type": kwargs["mask_type"],
+                "kv_cache_block_offsets": kwargs["kv_cache_block_offsets"],
+                "host_context_lengths": kwargs["host_context_lengths"].tolist(),
+                "num_contexts": kwargs["num_contexts"],
+                "num_ctx_tokens": kwargs["num_ctx_tokens"],
+                "max_seq_len": kwargs["max_seq_len"],
+                "head_size": kwargs["head_size"],
+                "num_heads": kwargs["num_heads"],
+                "num_kv_heads": kwargs["num_kv_heads"],
+            }
+        )
+        qkv = kwargs["q"]
+        out = kwargs["output"]
+        heads = kwargs["num_heads"]
+        hd = kwargs["head_size"]
+        seg_lens = kwargs["host_context_lengths"].tolist()
+        q_all, k_all, v_all = qkv.chunk(3, dim=-1)
+        q_all = q_all.view(-1, heads, hd)
+        k_all = k_all.view(-1, heads, hd)
+        v_all = v_all.view(-1, heads, hd)
+        parts = [
+            torch.nn.functional.scaled_dot_product_attention(
+                qi.transpose(0, 1).unsqueeze(0),
+                ki.transpose(0, 1).unsqueeze(0),
+                vi.transpose(0, 1).unsqueeze(0),
+                is_causal=False,
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+            .reshape(qi.shape[0], heads * hd)
+            for qi, ki, vi in zip(
+                q_all.split(seg_lens, dim=0),
+                k_all.split(seg_lens, dim=0),
+                v_all.split(seg_lens, dim=0),
+            )
+        ]
+        out.copy_(torch.cat(parts, dim=0))
+        return out
+
+    monkeypatch.setattr(frontend, "_use_thop_attention", lambda _x: True)
+    monkeypatch.setattr(vision_mod, "thop_attention", _ref_thop_attention)
+    packed = frontend.forward(images)
+
+    assert len(recorded_calls) == vcfg.num_hidden_layers
+    for call in recorded_calls:
+        assert call == {
+            "is_fused_qkv": True,
+            "update_kv_cache": True,
+            "mask_type": 0,
+            "kv_cache_block_offsets": None,
+            "host_context_lengths": [4, 8, 8],
+            "num_contexts": 3,
+            "num_ctx_tokens": 20,
+            "max_seq_len": 8,
+            "head_size": 128,
+            "num_heads": 2,
+            "num_kv_heads": 2,
+        }
+    max_abs_err = (packed.float() - reference.float()).abs().max().item()
+    assert max_abs_err < 1e-2, f"thop_attention packed parity error {max_abs_err:.3e} >= 1e-2"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_vision_mixed_sizes_thop_attention_parity_bf16() -> None:
+    """Verify live CUDA `thop_attention` packed multi-image encoding at production head_dim=128."""
+    vcfg = Mistral5FlashVisionConfig(
+        hidden_size=2048,
+        intermediate_size=1024,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        head_dim=128,
+        image_size=224,
+        patch_size=14,
+        spatial_merge_size=2,
+    )
+    weights = _make_tiny_vision_weights(vcfg, llm_hidden=64)
+    frontend = Mistral5FlashVisionFrontend(vcfg, dtype=torch.bfloat16)
+    frontend.load_weights(weights)
+
+    gen = torch.Generator(device="cpu").manual_seed(41)
+    images = [
+        torch.randn(3, 56, 56, generator=gen, dtype=torch.bfloat16, device="cpu").cuda(),
+        torch.randn(3, 56, 112, generator=gen, dtype=torch.bfloat16, device="cpu").cuda(),
+        torch.randn(3, 112, 84, generator=gen, dtype=torch.bfloat16, device="cpu").cuda(),
+    ]
+    with torch.inference_mode():
+        packed = frontend.forward(images)
+        reference = torch.cat([frontend.forward([img]) for img in images], dim=0)
+
+    assert packed.shape == reference.shape
+    max_abs_err = (packed.float() - reference.float()).abs().max().item()
+    assert max_abs_err < 5e-2, f"CUDA thop_attention parity error {max_abs_err:.3e} >= 5e-2"
+
+
+@pytest.mark.cpu_only
 def test_vision_prepare_image_avoids_redundant_copy() -> None:
     """Return already-staged tensors directly without allocating a duplicate copy."""
     vcfg = _make_tiny_vision_config()
@@ -350,6 +482,7 @@ def test_vision_prepare_image_avoids_redundant_copy() -> None:
     assert casted.dtype == torch.float32
 
 
+@pytest.mark.cpu_only
 def test_vision_build_batched_input_crops_by_image_sizes() -> None:
     """Verify ``build_batched_input`` crops padded 4D image tensors using ``image_sizes``."""
     vcfg = _make_tiny_vision_config()
@@ -378,6 +511,7 @@ def test_vision_build_batched_input_crops_by_image_sizes() -> None:
     ]
 
 
+@pytest.mark.cpu_only
 def test_multimodal_composite_flags_and_disable_mm_encoder() -> None:
     """Check composite feature flags, ``support_mm_disagg``, and ``disable_mm_encoder``."""
     assert Mistral5FlashMultimodalModel.supports_encoder_cache is True
@@ -394,6 +528,7 @@ def test_multimodal_composite_flags_and_disable_mm_encoder() -> None:
     ]
 
 
+@pytest.mark.cpu_only
 def test_multimodal_build_encoder_input_trims_padding_for_partial_cache_hit() -> None:
     """Trim trailing spatial padding when selecting a subset of cached-miss images."""
     model, _ = _make_stub_composite()
@@ -421,6 +556,7 @@ def test_multimodal_build_encoder_input_trims_padding_for_partial_cache_hit() ->
     )
 
 
+@pytest.mark.cpu_only
 def test_multimodal_encoder_cache_full_and_partial_hit() -> None:
     """Verify full-hit reordering and partial-hit encoding through the real encoder cache."""
     model, _ = _make_stub_composite(llm_hidden=24, dtype=torch.float32)
@@ -532,12 +668,14 @@ def test_multimodal_encoder_cache_full_and_partial_hit() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only
 def test_input_processor_support_mm_disagg_flag() -> None:
     """Confirm disaggregated multimodal support flags on both processor and composite."""
     assert Mistral5FlashInputProcessor.support_mm_disagg is True
     assert Mistral5FlashMultimodalModel.support_mm_disagg is True
 
 
+@pytest.mark.cpu_only
 def test_build_disagg_prefill_from_native_grid_tokens() -> None:
     """Reconstruct ``MultimodalParams`` over pre-expanded Pixtral native image grids."""
     proc = _make_bare_input_processor(hidden_size=24)
@@ -566,6 +704,7 @@ def test_build_disagg_prefill_from_native_grid_tokens() -> None:
     assert params.multimodal_input.multimodal_hashes == hashes
 
 
+@pytest.mark.cpu_only
 def test_build_disagg_prefill_from_bare_placeholders_and_validation() -> None:
     """Expand bare ``[IMG]`` tokens or text placeholders and reject malformed handles."""
     proc = _make_bare_input_processor(hidden_size=24)
@@ -616,6 +755,7 @@ def test_build_disagg_prefill_from_bare_placeholders_and_validation() -> None:
         )
 
 
+@pytest.mark.cpu_only
 def test_build_disagg_prefill_from_encoder_layout() -> None:
     """Honor an exported ``MultimodalInputLayout`` and reject mismatched lengths or modalities."""
     proc = _make_bare_input_processor(hidden_size=24)
@@ -675,6 +815,7 @@ def test_build_disagg_prefill_from_encoder_layout() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only
 def test_auto_detection_reuses_mistral_large_4_parsers(tmp_path: Path) -> None:
     """Auto-detect ``mistral_large_4`` tool and reasoning parsers for ``mistral_5_flash``."""
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "mistral_5_flash"}))
@@ -685,6 +826,7 @@ def test_auto_detection_reuses_mistral_large_4_parsers(tmp_path: Path) -> None:
     assert MODEL_TYPE_TO_REASONING_PARSER["mistral_5_flash"] == "mistral_large_4"
 
 
+@pytest.mark.cpu_only
 def test_mistral_5_flash_serving_extension_contracts() -> None:
     """Verify serving extension properties and forced ``llguidance`` tool grammar rules."""
     ext = get_serving_extension("mistral_5_flash")
@@ -819,6 +961,7 @@ def _sample_tools() -> list[ChatCompletionToolsParam]:
     ]
 
 
+@pytest.mark.cpu_only
 def test_reasoning_and_tool_parsers_single_parallel_and_combined() -> None:
     """Verify one-shot parsing for single, parallel, and combined reasoning + tool outputs."""
     tools = _sample_tools()
@@ -860,6 +1003,7 @@ def test_reasoning_and_tool_parsers_single_parallel_and_combined() -> None:
     ]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 11])
 def test_reasoning_and_tool_parsers_streaming_across_chunk_boundaries(chunk_size: int) -> None:
     """Confirm streamed reasoning + parallel tool parsing matches one-shot parsing."""
@@ -919,6 +1063,7 @@ def test_reasoning_and_tool_parsers_streaming_across_chunk_boundaries(chunk_size
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only
 def test_disagg_presets_and_multimodal_png_helper(tmp_path: Path) -> None:
     """Verify disagg MTP presets, worker config builder, and image P->D PNG payload."""
     mod = _load_disagg_module()
@@ -966,6 +1111,7 @@ def test_disagg_presets_and_multimodal_png_helper(tmp_path: Path) -> None:
     assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
 
 
+@pytest.mark.cpu_only
 def test_routing_input_processor_registers_placeholder_metadata_and_native_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1023,6 +1169,7 @@ def test_routing_input_processor_registers_placeholder_metadata_and_native_dispa
             ] = saved
 
 
+@pytest.mark.cpu_only
 def test_input_processor_framing_token_ids_exclude_typed_delimiters() -> None:
     """Confirm get_mm_framing_token_ids keeps adjacent typed [IMG_END]/[IMG_BREAK] as text."""
     proc = _make_bare_input_processor(hidden_size=24)
