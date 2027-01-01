@@ -48,6 +48,9 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import (SubsetNamedBarrier,
+                                                  cluster_pipeline)
+
 from .mla_helpers import (LOG2_E, MAX_SPLITS, MLAStaticTileScheduler,
                           MLAStaticTileSchedulerParams, ceil_div,
                           compute_q_tile_layout,
@@ -284,7 +287,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         self.other_reg_num = 56
         # Named barriers
         # tmem_ptr_sync_bar: mma_qk(1) + mma_pv(1) + 8 compute + 4 correction = 14 warps * 32
-        self.tmem_ptr_sync_bar = pipeline.NamedBarrier(
+        self.tmem_ptr_sync_bar = SubsetNamedBarrier(
             barrier_id=1,
             num_threads=(
                 self.threads_per_warp * 2  # mma_qk + mma_pv
@@ -295,32 +298,32 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         )
         # softmax_exchange covers BOTH compute groups (8 warps) for cross-group
         # row_max / row_sum merge.
-        self.softmax_exchange_sync_bar_0 = pipeline.NamedBarrier(
+        self.softmax_exchange_sync_bar_0 = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=(self.threads_per_warp * self.num_compute_warps))
-        self.softmax_exchange_sync_bar_1 = pipeline.NamedBarrier(
+        self.softmax_exchange_sync_bar_1 = SubsetNamedBarrier(
             barrier_id=3,
             num_threads=(self.threads_per_warp * self.num_compute_warps))
-        self.epilogue_exchange_sync_bar = pipeline.NamedBarrier(
+        self.epilogue_exchange_sync_bar = SubsetNamedBarrier(
             barrier_id=4,
             num_threads=(self.threads_per_warp * self.num_compute_warps))
         # Pingpong order barriers (OrderedSequenceBarrier<1,2> pattern). Each
-        # group waits on its own bar via arrive_and_wait (= bar.sync); the OTHER
+        # group waits on its own bar via arrive_and_wait. The other
         # group signals via split-phase .arrive() (non-blocking). num_threads
         # MUST cover both groups (256 = wait-side 128 + signal-side 128) so the
         # bar releases only after BOTH have arrived - that's the cross-group
         # serialization that gives the TMEM peer-read its happens-before.
         # Init-phase trick: g1 pre-arrives bar_0 once at warp setup so g0's
         # first arrive_and_wait completes without waiting for g1's loop arrive.
-        self.softmax_order_bar_0 = pipeline.NamedBarrier(
+        self.softmax_order_bar_0 = SubsetNamedBarrier(
             barrier_id=5,
             num_threads=(self.threads_per_warp * self.num_total_compute_warps),
         )
-        self.softmax_order_bar_1 = pipeline.NamedBarrier(
+        self.softmax_order_bar_1 = SubsetNamedBarrier(
             barrier_id=6,
             num_threads=(self.threads_per_warp * self.num_total_compute_warps),
         )
-        self.softmax_warps_initial_sync_bar = pipeline.NamedBarrier(
+        self.softmax_warps_initial_sync_bar = SubsetNamedBarrier(
             barrier_id=7,
             num_threads=(self.threads_per_warp * self.num_total_compute_warps),
         )
@@ -1554,7 +1557,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         if warp_idx == self.mma_qk_warp_id:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
             # TMEM allocation done by W11; W8 just waits and retrieves the ptr.
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             load_q_consumer_state = pipeline.make_pipeline_state(
@@ -1626,7 +1629,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
             # W11 (mma_pv) owns TMEM lifetime: allocate here, free after the loop.
             tmem.allocate(cute.arch.get_max_tmem_alloc_cols("sm_100"))
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             load_v_consumer_state = pipeline.make_pipeline_state(
@@ -1705,7 +1708,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 pipeline.PipelineUserType.Producer, self.p_cor_stage)
             mma_o_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.mma_o_stage)
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             tile_sched = create_mla_static_tile_scheduler(
@@ -1795,6 +1798,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # Each compute group waits for the last multicast release of its own P slot.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Compute warp - second group (g1, warps 12-15, odd k-tiles).
@@ -1812,7 +1817,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                 pipeline.PipelineUserType.Producer, self.p_cor_stage)
             mma_o_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.mma_o_stage)
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             tile_sched = create_mla_static_tile_scheduler(
@@ -1908,6 +1913,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                         )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # Each compute group waits for the last multicast release of its own P slot.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
             # Neither compute group calls p_cor_pipeline.producer_tail().
 
         # ///////////////////////////////////////////////////////////////////////////////
@@ -1921,7 +1928,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             mma_o_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.mma_o_stage)
             # sync with mma warp before retrieving tmem ptr
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
 
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
@@ -3290,7 +3297,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         k_tile_count_init = k_tile_count
         while k_tile_count > 0:
             p_cor_consumer_state, row_sum, row_max, correction_factor, no_correction = (
-                self.get_correction_factor(common_params, p_cor_consumer_state))
+                self.get_correction_factor(common_params, p_cor_consumer_state,
+                                           k_tile_count == 1))
             if k_tile_count_init != k_tile_count:
                 mma_o_consumer_state = self.rescale(
                     common_params,
@@ -3396,9 +3404,11 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         init_tStS = cute.make_tensor(common_params.tmem_ptr, init_tStS_layout)
         init_tAcc = init_tStS[(None, None), 0, 0, 0]
 
+        # Preserve the accumulator's warp layout so each warp addresses its own TMEM lanes.
         init_corr_layout = cute.make_layout(
-            (init_tAcc.shape[0], 4, self.mma_s_stage),
-            stride=(init_tAcc.stride[0], 1, self.tmem_corr_stage_cols),
+            (init_tAcc.shape[0], (4, init_tAcc.shape[1][1]), self.mma_s_stage),
+            stride=(init_tAcc.stride[0], (1, init_tAcc.stride[1][1]),
+                    self.tmem_corr_stage_cols),
         )
         init_tCor = cute.make_tensor(
             common_params.tmem_ptr + self.correction_factor_offset,
@@ -3462,8 +3472,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tAcc = tStS[(None, None), 0, 0, 0]
 
         corr_layout = cute.make_layout(
-            (tAcc.shape[0], 4, self.mma_s_stage),
-            stride=(tAcc.stride[0], 1, self.tmem_corr_stage_cols),
+            (tAcc.shape[0], (4, tAcc.shape[1][1]), self.mma_s_stage),
+            stride=(tAcc.stride[0], (1, tAcc.stride[1][1]),
+                    self.tmem_corr_stage_cols),
         )
         tCor = cute.make_tensor(
             common_params.tmem_ptr + self.correction_factor_offset, corr_layout)
@@ -3492,18 +3503,11 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tAcc: cute.Tensor,
         tidx: cutlass.Int32,
     ) -> None:
-        """Late store of row_sum ONLY (slot 0 of corr region) at the previously
-        committed stage. No commit / advance - caller already committed via
-        exchange_p_cor_metadata's full store. Used in pingpong's split-write
-        scheme: early store commits (row_max + corr + no_corr + placeholder
-        row_sum) so the correction warp can rescale; this late store patches
-        in the real row_sum once it has been reduced. Correction warp uses
-        row_sum only at the LAST tile (separate is_local_last_tile path), so
-        race-on-row_sum is benign.
-        """
+        """Complete the sum for the peer softmax group before signaling its order barrier."""
         corr_layout_1 = cute.make_layout(
-            (tAcc.shape[0], 1, self.mma_s_stage),
-            stride=(tAcc.stride[0], 1, self.tmem_corr_stage_cols),
+            (tAcc.shape[0], (1, tAcc.shape[1][1]), self.mma_s_stage),
+            stride=(tAcc.stride[0], (1, tAcc.stride[1][1]),
+                    self.tmem_corr_stage_cols),
         )
         tCor = cute.make_tensor(
             common_params.tmem_ptr + self.correction_factor_offset,
@@ -3710,12 +3714,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
 
         softmax_params.mma_s_pipeline.consumer_release(mma_s_consumer_state)
 
-        # Intra-group warps_in_n=2 exchange across warps (0,1) <-> (2,3) within
-        # the group. Each group writes into its own half of softmax_smem_exchange:
-        # g0 -> slots [0, 128), g1 -> slots [128, 256). The named barrier covers
-        # both groups (one arrive_and_wait serves both the intra-group reduce
-        # AND the cross-group Sync #1 below - see the second smem_exchange read
-        # which gives this thread the PEER GROUP's row_max).
+        # Each group exchanges maxima in its own half of shared memory.
+        # The following order barrier also protects the peer reads from reuse.
         _group_offset = self.num_compute_warps * self.threads_per_warp
         if cutlass.const_expr(is_second_compute_warp):
             _my_base = _group_offset
@@ -3760,11 +3760,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             (row_max - row_max_new) * softmax_params.softmax_scale_log2,
             fastmath=True)
         saved_p_cor_idx = p_cor_producer_state.index
-        # Early store of (row_max_new, correction_factor, no_correction) - row_sum
-        # field carries the inherited peer-prev value (the global sum BEFORE this
-        # tile), which is a placeholder; the real updated row_sum is patched in
-        # via store_p_cor_row_sum below at saved_p_cor_idx. Safe because the
-        # correction warp uses row_sum only at the LAST tile path (separate is_local_last_tile branch).
+        # The correction group needs only the scale and flag on intermediate tiles.
         if not is_local_last_tile:
             p_cor_producer_state, row_max_new = self.exchange_p_cor_metadata(
                 common_params,
@@ -4043,10 +4039,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tTR_rAcc = cute.make_fragment_like(tTR_gO, self.acc_dtype)
         return tmem_load_tiled_copy, tAcc, tTR_tAcc, tTR_gO, tTR_cO, tTR_rAcc
 
+    @cute.jit
     def get_correction_factor(
         self,
         common_params: SimpleNamespace,
         p_cor_consumer_state: pipeline.PipelineState,
+        is_final: cutlass.Boolean,
     ) -> tuple[
             pipeline.PipelineState,
             cutlass.Float32,
@@ -4056,6 +4054,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
     ]:
         """Get the correction factor from the P correction consumer state.
 
+        :param is_final: Read the completed row statistics on the last tile.
         :param common_params: The common parameters
         :type common_params: SimpleNamespace
         :param p_cor_consumer_state: The P correction consumer state
@@ -4067,18 +4066,19 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         common_params.p_cor_pipeline.consumer_wait(p_cor_consumer_state)
         tidx = common_params.tidx % (self.num_compute_warps *
                                      self.threads_per_warp)
-        # load correction factor
+        # Read slots 2 and 3 without touching the peer group's live row sum in slot 0.
         _, tAcc, _, _, _, _ = self._tmem_load_partition(
             common_params, common_params.tiled_mma_pv, 0)
         corr_layout = cute.make_layout(
-            (tAcc.shape[0], (4, tAcc.shape[1][1]), self.p_cor_stage),
+            (tAcc.shape[0], (2, tAcc.shape[1][1]), self.p_cor_stage),
             stride=(tAcc.stride[0], (1, tAcc.stride[1][1]), 4),
         )
         tCor = cute.make_tensor(
-            common_params.tmem_ptr + self.correction_factor_offset, corr_layout)
+            common_params.tmem_ptr + self.correction_factor_offset + 2,
+            corr_layout)
         cCor = cute.make_identity_tensor(tCor.shape)
         corr_tmem_load_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(4)), self.acc_dtype)
+            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(2)), self.acc_dtype)
         corr_tmem_load_tiled_copy = tcgen05.make_tmem_copy(
             corr_tmem_load_atom, tCor)
         corr_tmem_load_thr_copy = corr_tmem_load_tiled_copy.get_slice(tidx)
@@ -4093,10 +4093,24 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             tCor_for_copy[None, None, None, p_cor_consumer_state.index],
             rCor,
         )
-        row_sum = rCor[0]
-        row_max = rCor[1]
-        correction_factor = rCor[2]
-        no_correction = rCor_int[3]
+        correction_factor = rCor[0]
+        no_correction = rCor_int[1]
+        # Intermediate stages can still be updating the row sum. Only the last
+        # stage publishes both statistics together with the correction factor.
+        row_sum = self.acc_dtype(0.0)
+        row_max = self.acc_dtype(0.0)
+        if is_final:
+            tStats = cute.make_tensor(
+                common_params.tmem_ptr + self.correction_factor_offset,
+                corr_layout)
+            tStats_for_copy = corr_tmem_load_thr_copy.partition_S(tStats)
+            cute.copy(
+                corr_tmem_load_tiled_copy,
+                tStats_for_copy[None, None, None, p_cor_consumer_state.index],
+                rCor,
+            )
+            row_sum = rCor[0]
+            row_max = rCor[1]
 
         # Wait for the tcgen05.ld above to complete before the stage is handed back
         # to the softmax warps, which overwrite it with tcgen05.st next.
@@ -4193,10 +4207,13 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         # exchange row_sum between warps (0, 1) and (2, 3)
         if cutlass.const_expr(self.warps_in_n == 2):
             common_params.smem_exchange[tidx] = row_sum
-            self.epilogue_exchange_sync_bar.wait()
+            self.epilogue_exchange_sync_bar.arrive_and_wait()
             # (64, 2)
             row_sum = (row_sum + common_params.smem_exchange[
                 (tidx + 64) % (self.num_compute_warps * self.threads_per_warp)])
+            if cutlass.const_expr(self.is_persistent):
+                # Finish all reads before the next work tile reuses the slots.
+                self.epilogue_exchange_sync_bar.arrive_and_wait()
         # FP8 PV commits each D tile separately; consume every pipeline entry.
         for iter_n in cutlass.range_constexpr(self.iterations_pv_n):
             common_params.mma_o_pipeline.consumer_wait(mma_o_consumer_state)
@@ -4385,7 +4402,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             pipeline.Agent.Thread, len([self.load_tma_k_warp_id]))
         load_qkv_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, len([self.mma_qk_warp_id]))
-        return pipeline.PipelineTmaUmma.create(
+        pipe = pipeline.PipelineTmaUmma.create(
             barrier_storage=load_qkv_mbar_ptr,
             num_stages=load_stages,
             producer_group=load_qkv_producer_group,
@@ -4394,6 +4411,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_mma_s_pipeline(
             self, mma_s_mbar_ptr,
@@ -4418,7 +4436,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        return pipeline.PipelineUmmaAsync.create(
+        pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_s_mbar_ptr,
             num_stages=self.mma_s_stage,
             producer_group=mma_s_producer_group,
@@ -4426,6 +4444,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_p_mma_pipeline(
             self, p_mma_mbar_ptr,
@@ -4450,7 +4469,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         )
         p_mma_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, len([self.mma_pv_warp_id]))
-        return pipeline.PipelineAsyncUmma.create(
+        pipe = pipeline.PipelineAsyncUmma.create(
             barrier_storage=p_mma_mbar_ptr,
             num_stages=self.p_mma_stage,
             producer_group=p_mma_producer_group,
@@ -4458,6 +4477,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_p_cor_pipeline(
             self, p_cor_mbar_ptr) -> pipeline.PipelineAsyncUmma:
@@ -4511,7 +4531,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        return pipeline.PipelineUmmaAsync.create(
+        pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_o_mbar_ptr,
             num_stages=self.mma_o_stage,
             producer_group=mma_o_producer_group,
@@ -4519,6 +4539,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     @staticmethod
     def _compute_grid(
