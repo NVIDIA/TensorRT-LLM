@@ -53,7 +53,7 @@ import urllib3.exceptions
 import urllib3.util.connection
 from blake3 import blake3
 from packaging.version import Version
-from PIL import Image
+from PIL import Image, ImageOps
 from requests.adapters import HTTPAdapter
 from typing_extensions import Self
 
@@ -541,9 +541,11 @@ async def _safe_aiohttp_get(
     raise RuntimeError("Too many redirects")
 
 
-def _load_and_convert_image(image):
+def _load_and_convert_image(image, *, apply_exif_orientation: bool = False):
     image = Image.open(image)
     image.load()
+    if apply_exif_orientation:
+        image = ImageOps.exif_transpose(image)
     return convert_image_mode(image, "RGB")
 
 

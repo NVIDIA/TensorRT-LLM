@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import numpy as np
@@ -41,7 +42,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     RoleSpec,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
-from tensorrt_llm.inputs.utils import load_image
+from tensorrt_llm.inputs.utils import convert_image_mode, load_image
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import SeaCacheConfig, VCQuantAttentionConfig
 
@@ -568,9 +569,13 @@ class H3PipelineBase(BasePipeline):
             if content is not None:
                 if isinstance(content, (bytes, bytearray, memoryview)):
                     with Image.open(BytesIO(bytes(content))) as image:
-                        keyframes.append(image.convert("RGB"))
+                        keyframes.append(convert_image_mode(ImageOps.exif_transpose(image), "RGB"))
+                elif isinstance(content, Image.Image):
+                    keyframes.append(load_image(content, apply_exif_orientation=True))
+                elif isinstance(content, (str, Path)):
+                    keyframes.append(load_image(str(content), apply_exif_orientation=True))
                 else:
-                    keyframes.append(load_image(content))
+                    keyframes.append(load_image(content, apply_exif_orientation=True))
                 keyframe_anchors.append(anchor)
         return keyframes, tuple(keyframe_anchors)
 

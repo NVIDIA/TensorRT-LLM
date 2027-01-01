@@ -17,7 +17,7 @@ import numpy as np
 import soundfile
 import torch
 from jinja2.exceptions import TemplateError
-from PIL import Image
+from PIL import Image, ImageOps
 from torchvision.transforms import ToTensor
 from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils import logging
@@ -63,7 +63,9 @@ from .media_io import read_media_bytes
 logger = logging.get_logger(__name__)
 
 
-def load_base64_image(parsed_url: ParseResult) -> Image.Image:
+def load_base64_image(parsed_url: ParseResult,
+                      *,
+                      apply_exif_orientation: bool = False) -> Image.Image:
     data_spec, data = parsed_url.path.split(",", 1)
     media_type, data_type = data_spec.split(";", 1)
 
@@ -72,22 +74,32 @@ def load_base64_image(parsed_url: ParseResult) -> Image.Image:
         raise NotImplementedError(msg)
 
     content = base64.b64decode(data)
-    image = _load_and_convert_image(BytesIO(content))
+    image = _load_and_convert_image(
+        BytesIO(content), apply_exif_orientation=apply_exif_orientation)
     return image
 
 
 def load_image(image: Union[str, Image.Image],
                format: str = "pil",
-               device: str = "cpu") -> Union[Image.Image, torch.Tensor]:
+               device: str = "cpu",
+               *,
+               apply_exif_orientation: bool = False) -> Union[Image.Image, torch.Tensor]:
     assert format in ["pt", "pil"], "format must be either Pytorch or PIL"
 
     if isinstance(image, Image.Image):
+        if apply_exif_orientation:
+            image = ImageOps.exif_transpose(image)
+            return convert_image_mode(image, "RGB")
         return image.convert('RGB')
 
     if isinstance(image, str) and urlparse(image).scheme in ("", "file"):
-        image = _load_and_convert_image(Path(_normalize_file_uri(image)))
+        image = _load_and_convert_image(
+            Path(_normalize_file_uri(image)),
+            apply_exif_orientation=apply_exif_orientation)
     else:
-        image = _load_and_convert_image(BytesIO(read_media_bytes(image)))
+        image = _load_and_convert_image(
+            BytesIO(read_media_bytes(image)),
+            apply_exif_orientation=apply_exif_orientation)
 
     if format == "pt":
         return ToTensor()(image).to(device=device)
