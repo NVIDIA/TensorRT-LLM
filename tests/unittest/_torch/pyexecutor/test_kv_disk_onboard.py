@@ -1314,6 +1314,8 @@ def test_path1b_ready_onboard_stays_pinned_refreshes_mru_and_closes_on_prepare_o
     real_cache = SimpleNamespace(
         cuda_stream=0,
         num_committed_tokens=64,
+        is_active=False,
+        cached_tokens_by_level=(),
         enable_swa_scratch_reuse=True,
         stop_committing=Mock(),
         drop_cached_token_attribution=Mock(),

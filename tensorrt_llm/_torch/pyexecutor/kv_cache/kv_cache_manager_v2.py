@@ -3051,6 +3051,29 @@ class _BlockOffsetPatch:
     pending: bool = False
 
 
+def _is_strict_int(value: object) -> bool:
+    """Return True if ``value`` is an ``int`` and not a ``bool``."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+@dataclass(frozen=True, slots=True)
+class _ContextPreflightSpec:
+    """Chunk-sizing parameters for first-chunk cold-prefix resume preflight.
+
+    ``budget_cap=None`` means uncapped token budget; ``chunk_unit_size=0`` disables
+    chunk-unit rounding (non-chunked full context); ``pre_prepare_remaining=None``
+    uses post-reuse remaining prompt tokens (prefix-aware scheduling).
+    """
+
+    budget_cap: int | None
+    chunk_unit_size: int
+    draft_len: int
+    block_aligned: bool = False
+    pre_prepare_remaining: int | None = None
+    cost_cap_fn: Callable[[int], int | None] | None = None
+    can_preempt_on_resize: bool = False
+
+
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
@@ -3364,6 +3387,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # subclasses) so subclasses with subclass-owned GPU storage stay excluded
     # from runtime OOM GPU-tier borrowing until explicitly opted in.
     supports_oom_gpu_borrow: bool = True
+    # Opt-in class capability checked via type(self).__dict__ (not inherited by
+    # subclasses) so subclasses with custom layout, replay, or resize semantics
+    # stay excluded from single-pool cold-prefix resume preflight until opted in.
+    supports_exact_resume_preflight: bool = True
     # Initial GPU quota recorded before the first runtime OOM borrow so warning
     # logs can report the reduced quota alongside the pre-borrow baseline.
     _oom_borrow_baseline_quota: Optional[int] = None
@@ -10289,11 +10316,239 @@ class KVCacheManagerV2(BaseResourceManager):
             directory=config.directory,
         )
 
+    # Chunk-sizing spec set by the V2 scheduler around first-chunk preparation.
+    _context_preflight_spec: _ContextPreflightSpec | None = None
+    # Pre-alignment chunk budget and settled post-reuse position of the last
+    # chunk-dependent preflight rejection. None when preflight passed, deferred,
+    # or rejected an unconditional resume failure (max_util_for_resume or resume_blocks).
+    _last_preflight_failed_chunk_tokens: int | None = None
+    _last_preflight_failed_position: int | None = None
+
+    @cached_property
+    def _supports_exact_resume_preflight_layout(self) -> bool:
+        """Return True if immutable manager layout satisfies single-pool ``tokens_per_block`` math."""
+        if not bool(type(self).__dict__.get("supports_exact_resume_preflight", False)):
+            return False
+        impl = getattr(self, "impl", None)
+        init_config = getattr(impl, "init_config", None)
+        py_config = getattr(self, "kv_cache_manager_py_config", None)
+        config = py_config if py_config is not None else init_config
+        if config is None:
+            return False
+        tokens_per_block = getattr(self, "tokens_per_block", None)
+        if not _is_strict_int(tokens_per_block) or tokens_per_block <= 0:
+            return False
+        ledger_tpb = getattr(self, "_ledger_tokens_per_block", tokens_per_block)
+        if not _is_strict_int(ledger_tpb) or ledger_tpb != tokens_per_block:
+            return False
+        if (
+            getattr(self, "dkv", None) is not None
+            or getattr(self, "_sparse_kv_offload", None) is not None
+            or getattr(self, "num_locality_domains", 1) > 1
+            or getattr(self, "max_beam_width", 1) != 1
+            or getattr(self, "_has_cp_helix", False)
+            or getattr(self, "mixed_precision_high_layers", None)
+            or getattr(self, "independent_draft_layer_ids", None)
+            or getattr(self, "_appended_draft_layer_specs", None)
+            or getattr(self, "_shared_draft_block_width", 0) > 0
+            or (
+                getattr(self, "layer_specs", None) is not None
+                and hasattr(self, "pp_layers")
+                and bool(self.draft_layer_ids)
+            )
+            or type(self).context_replay_tokens is not KVCacheManagerV2.context_replay_tokens
+            or getattr(config, "regions", None)
+            or (init_config is not None and getattr(init_config, "regions", None))
+        ):
+            return False
+        if init_config is not None:
+            cfg_tpb = getattr(init_config, "tokens_per_block", None)
+            if _is_strict_int(cfg_tpb) and cfg_tpb != tokens_per_block:
+                return False
+        layers = getattr(config, "layers", None)
+        if not layers:
+            return False
+        for layer in layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                return False
+            if getattr(layer, "sliding_window_size", None):
+                return False
+            if getattr(layer, "sparse_cache", None) is not None:
+                return False
+            for buf in getattr(layer, "buffers", ()):
+                if getattr(buf, "is_sparse", False):
+                    return False
+                tpb_override = getattr(buf, "tokens_per_block_override", None)
+                if tpb_override is not None and tpb_override != tokens_per_block:
+                    return False
+        return True
+
+    def _supports_exact_resume_preflight_config(self) -> bool:
+        """Return True if manager layout and runtime quota satisfy single-pool preflight math."""
+        return self._supports_exact_resume_preflight_layout and not _is_strict_int(
+            getattr(self, "_oom_borrow_baseline_quota", None)
+        )
+
+    def _resume_preflight_bypassed(self, req: LlmRequest) -> bool:
+        """Return True if preflight must defer to native ``KvCache::resume``."""
+        deferred_closes = getattr(self, "_deferred_closes", None)
+        return (
+            req.is_disagg_generation_init_state
+            or self._connector_may_serve(req)
+            or getattr(self, "is_estimating_kv_cache", False) is True
+            or KVCacheManagerV2._has_reclaimable_disagg_prealloc(self)
+            or (isinstance(deferred_closes, deque) and bool(deferred_closes))
+            or getattr(self, "_sleep_restore_mode", None) is not None
+        )
+
+    def _lower_tiers_can_absorb_eviction(self, evict_needed: int) -> bool:
+        """Return True if lower tiers are guaranteed to absorb ``evict_needed`` HELD GPU pages."""
+        if evict_needed <= 0:
+            return True
+        impl = getattr(self, "impl", None)
+        if impl is None or getattr(impl, "any_remote_level_failed", False):
+            return False
+        tiers = getattr(impl, "cache_tier_list", None)
+        if not isinstance(tiers, (list, tuple)) or len(tiers) <= 1:
+            return False
+        capacity = 0
+        last_level = len(tiers) - 1
+        for level in range(1, len(tiers)):
+            tier_stats = self._get_storage_statistics(CacheLevel(level))
+            if not isinstance(tier_stats, (list, tuple)) or len(tier_stats) != 1:
+                return False
+            tier_st = tier_stats[0]
+            room = (
+                getattr(tier_st, "available", None)
+                if level == last_level
+                else getattr(tier_st, "free", None)
+            )
+            if not _is_strict_int(room) or room < 0:
+                return False
+            capacity += room
+            if capacity >= evict_needed:
+                return True
+        return False
+
+    def _can_fit_context_resume(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        """Return False before cold-tier H2D migration if GPU slots cannot fit prefix + chunk.
+
+        Exits before reading storage statistics when the request has no cold cached tokens.
+        Leaves failed chunk fields as None when native ``KvCache::resume`` itself would fail
+        (above ``max_util_for_resume`` or ``cold_blocks + partial_copy_slot > available``).
+        Defers to native resume when matched hot GPU pages could be evictable in ``available``
+        (``available < resume_blocks + hot_blocks``) or when GPU eviction required for resume
+        cannot be guaranteed absorbed by lower tiers (``sum(mid.free) + last.available``).
+        Records the pre-alignment chunk budget and settled position when only
+        ``cold_blocks + new_blocks > available``.
+        """
+        self._last_preflight_failed_chunk_tokens = None
+        self._last_preflight_failed_position = None
+        if not req.is_first_context_chunk or kv_cache.is_active:
+            return True
+        spec = self._context_preflight_spec
+        if spec is not None and spec.can_preempt_on_resize:
+            return True
+        by_level = kv_cache.cached_tokens_by_level
+        if not isinstance(by_level, (list, tuple)) or len(by_level) <= 1:
+            return True
+        cold_tokens = sum(by_level[1:])
+        if cold_tokens <= 0:
+            return True
+        impl = getattr(self, "impl", None)
+        if (
+            impl is not None
+            and hasattr(impl, "cache_tier_list")
+            and not self.has_cache_tier_below_gpu
+        ):
+            return True
+        if (
+            self._resume_preflight_bypassed(req)
+            or not self._supports_exact_resume_preflight_config()
+        ):
+            return True
+        cold_blocks = ceil_div(cold_tokens, self.tokens_per_block)
+        if cold_blocks <= 0:
+            return True
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        if not isinstance(stats, (list, tuple)) or len(stats) != 1:
+            return True
+        st = stats[0]
+        if not (_is_strict_int(st.total) and _is_strict_int(st.available) and st.total > 0):
+            return True
+        py_config = getattr(self, "kv_cache_manager_py_config", None)
+        max_util = getattr(py_config, "max_util_for_resume", None)
+        if (
+            _is_strict_int(getattr(st, "unavailable", None))
+            and isinstance(max_util, (int, float))
+            and not isinstance(max_util, bool)
+            and (np.float32(st.unavailable) / np.float32(st.total)) > np.float32(max_util)
+        ):
+            return False
+        reused = kv_cache.num_committed_tokens
+        resume_blocks = cold_blocks + int(reused % self.tokens_per_block != 0)
+        if resume_blocks > st.available:
+            return False
+        if spec is None or self._reserves_completion or self._reserves_disagg_completion:
+            return True
+        hot_blocks = ceil_div(by_level[0], self.tokens_per_block) if by_level[0] > 0 else 0
+        if st.available < resume_blocks + hot_blocks:
+            return True
+        eff_pos = min(max(reused, req.py_served_prefix_end), max(req.prompt_len - 1, 0))
+        remaining = req.prompt_len - eff_pos
+        if remaining <= 0:
+            return True
+        budget_cap = spec.budget_cap
+        if spec.cost_cap_fn is not None:
+            cost_cap = spec.cost_cap_fn(eff_pos)
+            if cost_cap is not None:
+                if cost_cap <= 0:
+                    return True
+                budget_cap = cost_cap if budget_cap is None else min(budget_cap, cost_cap)
+        budget_remaining = (
+            remaining if spec.pre_prepare_remaining is None else spec.pre_prepare_remaining
+        )
+        budget_chunk = (
+            min(budget_cap, budget_remaining) if budget_cap is not None else budget_remaining
+        )
+        chunk = budget_chunk
+        if spec.chunk_unit_size > 0 and chunk < budget_remaining:
+            unit = (
+                self.tokens_per_block
+                if spec.block_aligned and chunk >= spec.chunk_unit_size
+                else spec.chunk_unit_size
+            )
+            chunk = (chunk // unit) * unit
+        chunk = min(chunk, remaining)
+        if chunk <= 0:
+            return True
+        resize_tokens = chunk + (spec.draft_len if chunk == remaining else 0)
+        target_cap = eff_pos + resize_tokens + self._kv_alloc_extra_tokens
+        cur_blocks = ceil_div(max(kv_cache.capacity, reused), self.tokens_per_block)
+        new_blocks = max(0, ceil_div(target_cap, self.tokens_per_block) - cur_blocks)
+        if cold_blocks + new_blocks > st.available:
+            gpu_free = getattr(st, "free", None)
+            if not _is_strict_int(gpu_free) or gpu_free < 0:
+                return True
+            evict_needed = (
+                resume_blocks
+                - gpu_free
+                + int(gpu_free == 0 and hot_blocks > 0 and reused % self.tokens_per_block != 0)
+            )
+            if evict_needed > 0 and not self._lower_tiers_can_absorb_eviction(evict_needed):
+                return True
+            self._last_preflight_failed_chunk_tokens = budget_chunk
+            self._last_preflight_failed_position = eff_pos
+            return False
+        return True
+
     def prepare_context_cache(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         """Create/resume a context cache without touching request cursors. ``reuse_limit``
         caps the claimed depth while retaining its lookahead evidence; the returned
         match lets the scheduler check both pools agree.
         """
+        self._last_preflight_failed_chunk_tokens = None
+        self._last_preflight_failed_position = None
         if req.is_first_context_chunk:
             if self.conversation_manager is not None:
                 self.conversation_manager.prepare_request(req)
@@ -10302,6 +10557,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # Stays None when the cache was resumed rather than freshly
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
+            is_fresh_cache = kv_cache is None
             if kv_cache is None:
                 try:
                     if self.enable_block_reuse:
@@ -10393,6 +10649,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Connector loads need persistent destination pages; scratch
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
+            if is_fresh_cache and not self._can_fit_context_resume(req, kv_cache):
+                return None
             if not self._resume_context_cache(req, kv_cache):
                 return None
             return kv_cache.num_committed_tokens

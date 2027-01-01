@@ -7,6 +7,8 @@ transceiver boundary controls acceptance; native I/O settlement is exercised in
 test_context_cancellation_retirement.py rather than simulated here.
 """
 
+__extra_import_path__ = ["."]
+
 import pickle
 import queue
 from contextlib import nullcontext
@@ -164,6 +166,25 @@ def _prepare_fetch(engine: PyExecutor) -> None:
     engine._disable_mpi = False
     engine.hang_detector = SimpleNamespace(pause=nullcontext)
     engine.request_broadcaster = RequestBroadcaster(engine.dist, engine.hang_detector)
+
+
+def _prepare_activation(engine: PyExecutor, max_active: int) -> None:
+    """Configure the CPU fixture for queue admission and activation.
+
+    Args:
+        engine: Executor that fetches the pending requests.
+        max_active: Maximum number of active requests.
+    """
+    engine.max_num_active_requests = max_active
+    engine.is_benchmark_disagg = False
+    engine.track_unique_tokens = False
+    engine.num_fetch_requests = 0
+    engine._kv_load_tracker = SimpleNamespace(begin_step=lambda *_: None, enabled=False)
+    engine._kv_cache_capacity = 0
+    engine.adp_router = SimpleNamespace(exclude_retiring_requests=False)
+    engine._should_exclude_last_generation_logits = Mock(return_value=False)
+    engine._num_embeddings = 1234
+    engine._mm_encoder_item_scheduling_enabled = False
 
 
 def _consume_abort(engine: PyExecutor, client_id: int, request_id: int | None) -> None:
@@ -486,18 +507,9 @@ def test_fetch_preserves_admission_result_when_completing_queued_context_cancel(
     executor.waiting_queue.add_requests([cancelled, pending])
     executor.canceled_req_ids = [11]
     executor._response_channel.result_wait_queues = {11: object(), 12: object()}
-    executor.max_num_active_requests = 1
-    executor.is_benchmark_disagg = False
-    executor.enable_iter_perf_stats = False
-    executor.track_unique_tokens = False
-    executor.num_fetch_requests = 0
-    executor._kv_load_tracker = SimpleNamespace(begin_step=lambda *_args: None, enabled=False)
-    executor._kv_cache_capacity = 0
-    executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
+    _prepare_activation(executor, max_active=1)
     executor.dist = SimpleNamespace(rank=0, tp_size=1, cp_config=None, cp_rank=0, cp_size=1)
     executor._fetch_and_enqueue_requests = Mock()
-    executor._should_exclude_last_generation_logits = Mock(return_value=False)
-    executor._num_embeddings = 1234
     # Keep the real queued cancellation and capacity admission. Conversion
     # is unrelated to the admission API's (requests, placement) return value.
     monkeypatch.setattr(

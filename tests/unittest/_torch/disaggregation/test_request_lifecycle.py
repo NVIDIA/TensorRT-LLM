@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Response publication and allocation lifetime across independent transfer owners."""
 
+__extra_import_path__ = ["."]
+
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
 from typing import NamedTuple
