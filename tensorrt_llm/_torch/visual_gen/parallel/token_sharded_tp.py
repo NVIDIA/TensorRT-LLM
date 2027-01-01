@@ -1529,20 +1529,19 @@ class TokenShardedSequenceSharder(SequenceSharder):
                 setattr(tp, mode_attr, "nccl")
         if fallbacks and dist.get_rank() == 0:
             logger.info(f"Token-sharded TP will use NCCL: {', '.join(fallbacks)}.")
-        if first.gather_mode == "copy_engine":
-            tp = next(
-                tp
-                for tp in helpers
-                if any(_fp8_block_scale_projection_ok(c) for c in tp._ce_consumers)
-            )
-            tp._require_ce_backend(tp._ensure_ce_state())
-        if first.reduce_scatter_mode == "copy_engine":
-            tp = next(
-                tp
-                for tp in helpers
-                if any(_fp8_block_scale_row_projection_ok(c) for c in tp._rs_consumers)
-            )
-            tp._require_rs_backend(tp._ensure_rs_state())
+        for tp in helpers:
+            if not any(_fp8_block_scale_projection_ok(c) for c in tp._ce_consumers):
+                tp.gather_mode = "nccl"
+            if not any(_fp8_block_scale_row_projection_ok(c) for c in tp._rs_consumers):
+                tp.reduce_scatter_mode = "nccl"
+        for tp in helpers:
+            if tp.gather_mode == "copy_engine":
+                tp._require_ce_backend(tp._ensure_ce_state())
+                break
+        for tp in helpers:
+            if tp.reduce_scatter_mode == "copy_engine":
+                tp._require_rs_backend(tp._ensure_rs_state())
+                break
 
     def graph_capture(self, *_args: object, **_kwargs: object) -> AbstractContextManager[None]:
         """Guard capture when the input shard plan is unknown."""

@@ -949,7 +949,16 @@ def test_mixed_ce_schedule_probes_explicit_modes_before_first_forward(
             else:
                 assert not module.registry
         assert bf16._ce_state is None and bf16._rs_state is None
+        assert bf16.gather_mode == bf16.reduce_scatter_mode == "nccl"
+        bf16.before_forward(None, ())
+        error = torch.OutOfMemoryError("BF16 capture failed")
+        with pytest.raises(torch.OutOfMemoryError) as caught, bf16.graph_capture():
+            raise error
+        assert caught.value is error
+        assert bf16._ce_state is None and bf16._rs_state is None
         if probe_ok:
+            pipeline.pipeline_config.cuda_graph = SimpleNamespace(enable=True)
+            assert pipeline._needs_eager_warmup_pass()
             plan = helper.begin(1, 16)
             activation = torch.zeros(16, 256, dtype=torch.bfloat16)
             assert plan.local_rows < 8192

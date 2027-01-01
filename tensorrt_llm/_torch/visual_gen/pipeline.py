@@ -1915,11 +1915,11 @@ class BasePipeline(nn.Module):
         cuda_graph = getattr(getattr(self, "pipeline_config", None), "cuda_graph", None)
         if not getattr(cuda_graph, "enable", False):
             return False
+        if not getattr(self, "transformer_components", ()):
+            return False
         return any(
-            getattr(
-                getattr(getattr(self, name, None), "sharder", None), "needs_eager_warmup", False
-            )
-            for name in getattr(self, "transformer_components", ())
+            getattr(getattr(model, "sharder", None), "needs_eager_warmup", False)
+            for _, model in self.transformer_quant_models()
         )
 
     def _run_warmup_pass(self, shapes, steps) -> None:
