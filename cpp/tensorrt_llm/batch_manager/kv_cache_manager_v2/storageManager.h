@@ -243,7 +243,7 @@ public:
     void excludeFromEviction(Page& page);
 
     //! Change priority only while detached from its current priority queue.
-    void updatePriority(Page& page, Priority priority);
+    void updatePriority(Page& page, Priority priority, std::optional<Priority> promotedFrom = std::nullopt);
 
     [[nodiscard]] bool hasDiskReusePromotion() const noexcept
     {

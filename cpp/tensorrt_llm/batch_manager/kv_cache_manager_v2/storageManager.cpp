@@ -3603,12 +3603,14 @@ void StorageManager::scheduleForEviction(Page& page)
     }
 }
 
-void StorageManager::updatePriority(Page& page, Priority priority)
+void StorageManager::updatePriority(Page& page, Priority priority, std::optional<Priority> promotedFrom)
 {
     TLLM_CHECK_WITH_INFO(
         kPriorityMin <= priority && priority <= kPriorityMax, "Retention priority must be between 0 and 100");
+    Priority const nextPromotedFrom = promotedFrom.value_or(Page::kNoPromotedFrom);
     if (priority == page.mPriority)
     {
+        page.mPromotedFrom = nextPromotedFrom;
         return;
     }
     // Keep ownership across removal: a droppable page may be owned only by its queue.
@@ -3620,6 +3622,7 @@ void StorageManager::updatePriority(Page& page, Priority priority)
     }
     auto const oldPriority = page.mPriority;
     page.mPriority = priority;
+    page.mPromotedFrom = nextPromotedFrom;
     if (queued)
     {
         mLevels.at(page.cacheLevel).controller.scheduleForEviction(page);
@@ -3645,7 +3648,7 @@ void StorageManager::promoteOnReuseLock(Page& page)
     if (prio >= effectiveColdMin && prio < mDiskPromoteBelowPriority)
     {
         TLLM_CHECK_DEBUG(!page.scheduledForEviction() && page.status() == PageStatus::LOCKED);
-        updatePriority(page, mDiskPromoteTargetPriority);
+        updatePriority(page, mDiskPromoteTargetPriority, prio);
     }
 }
 

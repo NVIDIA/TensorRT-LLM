@@ -106,8 +106,10 @@ public:
 
 private:
     friend class StorageManager;
+    static constexpr Priority kNoPromotedFrom = -1;
     Priority mPriority;
     int mPartialCopyHolders = 0;
+    Priority mPromotedFrom{kNoPromotedFrom}; //!< Pre-promotion priority for partial-copy retention inheritance.
     std::optional<std::chrono::milliseconds> mRetentionDuration;
     std::optional<RetentionExpiryQueue::iterator> mRetentionExpiry;
 };

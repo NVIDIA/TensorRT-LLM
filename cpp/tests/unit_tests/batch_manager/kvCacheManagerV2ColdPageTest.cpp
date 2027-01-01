@@ -2752,4 +2752,50 @@ TEST_F(DiskOffloadMinPriorityTest, DiskOffloadMinPriorityValidRetainedCopyPreser
     EXPECT_EQ(diskStatsAfterValid.evictable, 1);
 }
 
+TEST_F(DiskOffloadMinPriorityTest, DiskOffloadMinPriorityPartialCopyInheritsPrePromotionPriority)
+{
+    using RetentionConfig = tensorrt_llm::executor::KvCacheRetentionConfig;
+    initManager(/*diskOffloadMinPriority=*/45, /*coldOffloadMinPriority=*/35);
+
+    std::vector<TokenIdExt> tokens8;
+    auto const span8 = makeTokenSpan(tokens8, 8, /*firstToken=*/5300);
+    TokenSpan const span6{tokens8.data(), 6};
+
+    auto source
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(source->resume(mStream));
+    ASSERT_TRUE(source->resize(8));
+    source->commit(span8);
+    ASSERT_GE(source->blocks().size(), BlockOrdinal{2});
+    auto* pageBlock1 = source->blocks()[BlockOrdinal{1}].treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(pageBlock1, nullptr);
+    EXPECT_EQ(pageBlock1->priority(), Priority{40});
+    source->close();
+
+    // First and second partial readers match full block 0 and partial block 1:
+    // the private copy of block 1 inherits pre-promotion priority 40 while block 1's source stays promoted at 50.
+    for (int i = 0; i < 2; ++i)
+    {
+        auto reader = mManager->createKvCache({}, span6, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(mStream));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        EXPECT_EQ(reader->getPagePriorities(mLifeCycle), (std::vector<Priority>{Priority{50}, Priority{40}}));
+        EXPECT_EQ(pageBlock1->priority(), Priority{50});
+        reader->close();
+    }
+
+    // An explicit retention claim of 50 clears the promotion record so subsequent partial copies inherit 50.
+    RetentionConfig const retention50({RetentionConfig::TokenRangeRetentionConfig(0, std::nullopt, 50)}, 50);
+    {
+        auto claimer
+            = mManager->createKvCache({}, span8, mNextCacheId++, {}, std::nullopt, std::nullopt, false, retention50);
+        claimer->close();
+    }
+    auto readerAfterClaim = mManager->createKvCache({}, span6, mNextCacheId++);
+    ASSERT_TRUE(readerAfterClaim->resume(mStream));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    EXPECT_EQ(readerAfterClaim->getPagePriorities(mLifeCycle), (std::vector<Priority>{Priority{50}, Priority{50}}));
+    readerAfterClaim->close();
+}
+
 } // namespace

@@ -127,7 +127,9 @@ struct DiskCacheTierConfig
     //! enabled disk tiers) into one flat LRU bucket keyed at P so host-only pages compete by recency rather than being
     //! evicted ahead of older disk-eligible pages. Committed pages in [max(coldTierOffloadMinPriority, 0),
     //! offloadMinPriority) are promoted to P on a cache's first resume() lock or on a non-stale commit-dedup reuse
-    //! lock (a request replayed via a fresh KvCache that matches the same blocks counts as a reuse lock).
+    //! lock (a request replayed via a fresh KvCache that matches the same blocks counts as a reuse lock). A private
+    //! copy of a partially matched promoted page inherits the pre-promotion priority until a request explicitly claims
+    //! a priority on the source page.
     Priority offloadMinPriority = 0;
 
     [[nodiscard]] CacheTier tier() const noexcept

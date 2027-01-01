@@ -129,7 +129,9 @@ void Page::claimRetention(std::optional<Priority> priority, std::optional<std::c
 
 void Page::inheritRetention(Page const& source)
 {
-    claimRetention(source.mPriority, source.mRetentionDuration);
+    Priority const inheritedPriority
+        = source.mPromotedFrom != kNoPromotedFrom ? source.mPromotedFrom : source.mPriority;
+    claimRetention(inheritedPriority, source.mRetentionDuration);
 }
 
 bool Page::hasRetentionConsumers() const
