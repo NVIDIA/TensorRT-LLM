@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-_SUBNORMAL_THRESHOLD_F32 = 1.1754943508222875e-38
+_SUBNORMAL_THRESHOLD_F32 = tl.constexpr(1.1754943508222875e-38)
 
 
 @triton.jit
