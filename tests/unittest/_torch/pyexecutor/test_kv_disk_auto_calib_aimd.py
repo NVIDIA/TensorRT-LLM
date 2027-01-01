@@ -715,17 +715,15 @@ class TestLocksAccumulationAndEma:
 class TestDiskCalibStatsSerialization:
     """Pure-Python serialization tests for DiskCalibIterationStats."""
 
-    def test_serialize_and_append_disk_calib_stats(self):
+    def test_serialize_and_append_disk_calib_stats(self) -> None:
         calib = DiskCalibIterationStats(
             host_reserve_fraction=0.14,
             onboard_reserve_share=0.35,
-            host_immediate_free_bytes=24 * GIB,
         )
         serialized = serialize_disk_calib_iteration_stats(calib)
         assert serialized == {
             "hostReserveFraction": 0.14,
             "onboardReserveShare": 0.35,
-            "hostImmediateFreeBytes": 24 * GIB,
         }
 
         report = KVCacheV2IterationStatsReport(
@@ -733,11 +731,11 @@ class TestDiskCalibStatsSerialization:
             by_pool_group={},
             disk_calib_stats=calib,
         )
-        payload: dict = {}
+        payload: dict[str, object] = {}
         append_kv_cache_iteration_stats(payload, report)
         assert payload["iterDiskCalib"] == serialized
 
         empty_report = KVCacheV2IterationStatsReport(by_window_size={}, by_pool_group={})
-        empty_payload: dict = {}
+        empty_payload: dict[str, object] = {}
         append_kv_cache_iteration_stats(empty_payload, empty_report)
         assert "iterDiskCalib" not in empty_payload

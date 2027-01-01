@@ -164,7 +164,6 @@ class DiskCalibIterationStats:
 
     host_reserve_fraction: float = 0.0
     onboard_reserve_share: float = 0.0
-    host_immediate_free_bytes: int = 0
 
 
 @dataclass(slots=True)
@@ -184,7 +183,7 @@ class KVCacheV2IterationStatsReport:
     # Blocks the disk-prefetch mechanism actually migrated from disk to host during this
     # iteration. Counts prefetch movement only, not reuse hits served from disk.
     disk_prefetch_blocks: int = 0
-    # Disk host-reserve calibration gauges for this iteration; None when no disk tier is active.
+    # Disk host-reserve calibration gauges for this iteration; None when the controller is inactive.
     disk_calib_stats: DiskCalibIterationStats | None = None
     # Initial current-residency cached-token attribution for requests admitted during this
     # iteration, indexed by cache level so entry i is the i-th configured tier.
@@ -244,12 +243,11 @@ def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = Non
 
 def serialize_disk_calib_iteration_stats(
     stats: DiskCalibIterationStats,
-) -> dict[str, int | float]:
+) -> dict[str, float]:
     """Serialize a DiskCalibIterationStats sample into the camelCase iterDiskCalib JSON payload."""
     return {
         "hostReserveFraction": stats.host_reserve_fraction,
         "onboardReserveShare": stats.onboard_reserve_share,
-        "hostImmediateFreeBytes": stats.host_immediate_free_bytes,
     }
 
 

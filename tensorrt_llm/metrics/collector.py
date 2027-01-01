@@ -410,34 +410,27 @@ class PrometheusExposure:
                 "Resets only when the serving process restarts."),
             labelnames=iteration_labelnames)
         # V2 disk host-reserve calibration gauges, from iteration stats' iterDiskCalib.
-        self.kv_disk_host_reserve_fraction = Gauge(
-            name=self.metric_prefix + "kv_disk_host_reserve_fraction",
+        self.kv_cache_host_reserve_fraction = Gauge(
+            name=self.metric_prefix + "kv_cache_host_reserve_fraction",
             documentation=(
                 "Effective fraction of host KV cache slots reserved for "
-                "background eviction to the disk tier; refreshes on records "
-                "that fetch KV iteration stats "
+                "background eviction to the disk tier; reported only while the "
+                "calibration controller runs on this rank and refreshes on "
+                "records that fetch KV iteration stats "
                 "(kv_cache_config.iteration_stats_interval)"),
             labelnames=iteration_labelnames)
-        self.kv_disk_onboard_reserve_share = Gauge(
-            name=self.metric_prefix + "kv_disk_onboard_reserve_share",
+        self.kv_cache_disk_onboard_reserve_share = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_onboard_reserve_share",
             documentation=(
-                "Fraction of host reserve headroom budgeted for concurrent "
-                "disk-to-host context onboarding; refreshes on records that "
-                "fetch KV iteration stats "
-                "(kv_cache_config.iteration_stats_interval)"),
-            labelnames=iteration_labelnames)
-        self.kv_disk_host_immediate_free_bytes = Gauge(
-            name=self.metric_prefix + "kv_disk_host_immediate_free_bytes",
-            documentation=(
-                "Immediately free (unallocated) host KV cache bytes sampled "
-                "for disk-reserve calibration; refreshes on records that fetch "
-                "KV iteration stats "
+                "Share of host reserve headroom that sets the disk context "
+                "onboarding headroom gate's eviction floor; reported only "
+                "while the calibration controller runs on this rank and "
+                "refreshes on records that fetch KV iteration stats "
                 "(kv_cache_config.iteration_stats_interval)"),
             labelnames=iteration_labelnames)
         self._disk_calib_gauges = (
-            ("hostReserveFraction", self.kv_disk_host_reserve_fraction),
-            ("onboardReserveShare", self.kv_disk_onboard_reserve_share),
-            ("hostImmediateFreeBytes", self.kv_disk_host_immediate_free_bytes),
+            ("hostReserveFraction", self.kv_cache_host_reserve_fraction),
+            ("onboardReserveShare", self.kv_cache_disk_onboard_reserve_share),
         )
         self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
             name=self.metric_prefix +
