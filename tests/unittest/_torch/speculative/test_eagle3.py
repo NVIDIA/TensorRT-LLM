@@ -1810,6 +1810,8 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         view.prepare_all(step_inputs)
         if disagg_gen:
             target.prepare_all(core.inputs)
+        target_totals = [0, 250] if disagg_gen else [5, 38]
+        assert target.host_total_kv_lens.tolist() == target_totals
         hooks.begin_draft_loop_all(num_accepted)
         for step in range(runtime_draft_len):
             hooks.begin_draft_step_all(step)
@@ -1837,6 +1839,8 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
             assert view.seq_lens_cuda.tolist() == [1] * batch_size
             assert view.kv_lens_cuda_runtime.tolist() == (
                 [128, 115] if disagg_gen else [5, 12, 23])
+            assert view.host_total_kv_lens.tolist() == [0, sum(target_totals)]
+            assert target.host_total_kv_lens.tolist() == target_totals
             calls.append(input_ids)
             return recurrent_hidden_states, recurrent_hidden_states
 

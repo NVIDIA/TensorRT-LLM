@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -466,6 +466,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
             self.workspace = _fake_cuda(ws_addr)
             self.cuda_graph_workspace = _fake_cuda(cg_ws_addr) if is_cuda_graph else None
             self.workspace_buffer = _fake_cuda(fi_ws_addr) if is_cuda_graph else None
+            self.xqa_workspace: torch.Tensor | None = None
             self.locality_domain_workspaces = [_fake_cuda(ld_ws_addr)] if not is_cuda_graph else []
             self.locality_domain_cuda_graph_workspaces = (
                 [_fake_cuda(ld_cg_ws_addr)] if is_cuda_graph else []
@@ -653,7 +654,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core as qsa_mod
 
-    monkeypatch.setitem(fi_backend_mod._xqa_workspaces, 0, _fake_cuda(xqa_addr, nbytes=128 * MB))
+    eager_md.xqa_workspace = _fake_cuda(xqa_addr, nbytes=128 * MB)
     monkeypatch.setattr(
         csa2_mod,
         "_O_A_INPUT_WORKSPACES",
@@ -916,12 +917,14 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     md.workspace_buffer = None
     md.locality_domain_cuda_graph_workspaces = []
     eager_md.workspace = None
+    eager_md.xqa_workspace = None
     eager_md.locality_domain_workspaces = []
     pool.buffers["added"] = [SimpleNamespace(buffer=_fake_cuda(added_buf_addr))]
     updated_claims = claimed_runtime_storages(device_index=0)
     assert (ws_addr_new, ATTENTION_WORKSPACE) in updated_claims
     assert (added_buf_addr, MEMORY_BUFFERS) in updated_claims
     assert (ws_addr, ATTENTION_WORKSPACE) not in updated_claims
+    assert (xqa_addr, ATTENTION_WORKSPACE) not in updated_claims
     assert (ws_addr, MEMORY_BUFFERS) in updated_claims
 
     # 6. O(1) registry pruning: allocating fresh owners before dropping old ones crosses

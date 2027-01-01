@@ -901,6 +901,30 @@ def test_staging_lengths_follow_corrected_kv_lens(backend):
         assistant = shared.shared_kv_draft_view(accepted.fill_(2))
         assert assistant.get_mixed_precision_kv_view(0).lengths.tolist() == [[cached + 2]] * 2
         assert shared.mixed_precision_staging.lengths.tolist() == [[cached], [cached + 4]]
+
+        if backend is TrtllmAttention:
+            target = shared.create_cuda_graph_metadata(1, max_draft_tokens=3, buffers=Buffers())
+            target.prepare()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = target.shared_kv_draft_view(accepted)
+            staged = captured.get_mixed_precision_kv_view(0)
+            assert staged is not None
+            assert (
+                captured.kv_lens_cuda_runtime.data_ptr()
+                != assistant.kv_lens_cuda_runtime.data_ptr()
+            )
+            for end, count in ((cached + 4, 1), (cached + 3, 3)):
+                accepted.fill_(count)
+                shared.kv_lens_cuda_runtime.fill_(end)
+                target.kv_lens_cuda_runtime.fill_(end)
+                eager = shared.shared_kv_draft_view(accepted)
+                graph.replay()
+                torch.testing.assert_close(
+                    captured.kv_lens_cuda_runtime, eager.kv_lens_cuda_runtime
+                )
+                assert staged.lengths.tolist() == [[end - 4 + count]] * 2
+                assert target.kv_lens_cuda_runtime.tolist() == [end]
     finally:
         manager.shutdown()
         draft.shutdown()

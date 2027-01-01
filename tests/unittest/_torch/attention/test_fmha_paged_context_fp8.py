@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Causal FP8 attention through native TRTLLM-Gen prepared context."""
+"""Native TRTLLM-Gen prepared context and staged FP8 attention."""
 
 import math
 import os
@@ -563,6 +563,27 @@ def test_fmha_paged_context_fp8_declines_without_a_precompiled_kernel(
     )
     torch.cuda.synchronize()
     assert bool((out == 7.0).all()) is not ran
+
+
+def test_prepared_context_misaligned_query():
+    """A contiguous BF16 query can start two bytes past an aligned allocation."""
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    storage = torch.randn(1 + 32 * 4 * 128, dtype=torch.bfloat16, device="cuda", generator=rng)
+    query = storage[1:].view(32, 4, 128)
+    assert query.is_contiguous() and query.data_ptr() % 16 != 0
+    pool = torch.randn(2, 1, 32, 128, dtype=query.dtype, device="cuda", generator=rng)
+    original = pool.clone()
+    table = torch.tensor([[[0], [1]]], dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, 32], dtype=torch.int32, device="cuda")
+
+    def run(q):
+        out = torch.empty_like(q)
+        assert trtllm_gen_paged_context(q, pool, table, cu[1:], cu, cu, 32, 32, out, causal=True)
+        return out
+
+    expected = run(query.clone())
+    torch.testing.assert_close(run(query), expected, atol=0, rtol=0)
+    torch.testing.assert_close(pool, original, atol=0, rtol=0)
 
 
 def test_prepared_context_native_contract(monkeypatch):
