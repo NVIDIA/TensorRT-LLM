@@ -330,6 +330,36 @@ def test_a_refused_bridge_takes_nothing_and_a_failed_bridge_mount_keeps_the_buff
     assert lend.close() is False
 
 
+def test_a_bad_bridge_is_refused_before_the_model_loads(tmp_path, monkeypatch):
+    # The donor checks the bridge's build record and the binding's capsule
+    # accessor at start; the lend checks them again when it loads the bridge.
+    library = tmp_path / "_store.so"
+    library.write_bytes(b"mooncake store")
+    module = types.ModuleType("fake_mooncake_store_early")
+    module.__file__ = str(library)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    store_type = type("MooncakeDistributedStore", (BridgeStore,), {"__module__": module.__name__})
+    bridge = str(tmp_path / "bridge.so")
+    record = tmp_path / ("bridge.so" + lend_mod.STORE_RECORD_SUFFIX)
+    with pytest.raises(ValueError, match="hbm_lend_bridge_path.*bridge.so is missing"):
+        lend_mod.hbm_lend_binding_check(store_type, bridge=True, bridge_path=bridge)
+    (tmp_path / "bridge.so").write_bytes(b"bridge")
+    with pytest.raises(ValueError, match="hbm_lend_bridge_path.*sha256 is missing"):
+        lend_mod.hbm_lend_binding_check(store_type, bridge=True, bridge_path=bridge)
+    record.write_text(f"{'0' * 64}  {library}\n")
+    with pytest.raises(ValueError, match="hbm_lend_bridge_path.*was built for"):
+        lend_mod.hbm_lend_binding_check(store_type, bridge=True, bridge_path=bridge)
+    record.write_text(f"{hashlib.sha256(b'mooncake store').hexdigest()}  {library}\n")
+    lend_mod.hbm_lend_binding_check(store_type, bridge=True, bridge_path=bridge)
+    no_capsule = type(
+        "MooncakeDistributedStore",
+        (),
+        {"__module__": module.__name__, "mount_segment": BridgeStore.mount_segment},
+    )
+    with pytest.raises(ValueError, match="_get_pyclient_capsule"):
+        lend_mod.hbm_lend_binding_check(no_capsule, bridge=True, bridge_path=bridge)
+
+
 def test_the_bridge_must_be_built_for_the_loaded_store(tmp_path, monkeypatch):
     library = tmp_path / "_store.so"
     library.write_bytes(b"mooncake store")
@@ -338,6 +368,7 @@ def test_the_bridge_must_be_built_for_the_loaded_store(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     store = type("MooncakeDistributedStore", (), {"__module__": module.__name__})()
     bridge = str(tmp_path / "bridge.so")
+    (tmp_path / "bridge.so").write_bytes(b"bridge")
     record = tmp_path / ("bridge.so" + lend_mod.STORE_RECORD_SUFFIX)
     with pytest.raises(RuntimeError, match="is missing"):
         lend_mod.load_bridge(bridge, store)
@@ -609,6 +640,11 @@ def test_the_donor_lends_through_the_bridge(monkeypatch, egm):
         )
 
     monkeypatch.setattr(shd, "StoreHbmLend", lend)
+    # The bridge's record is checked before the model loads; it names this store.
+    early = []
+    monkeypatch.setattr(
+        lend_mod, "check_bridge_record", lambda path, store_type: early.append(path) or path
+    )
     monkeypatch.setattr(shd, "egm_wheel_check", lambda store_type, ssd_tier=False: None)
     monkeypatch.setattr(shd, "latch_egm_environment", lambda: {})
     monkeypatch.setattr(gpudirect, "select_registration_path", lambda *a, **kw: None)
@@ -626,7 +662,7 @@ def test_the_donor_lends_through_the_bridge(monkeypatch, egm):
     donor.register_late()
     donor.lend_hbm()
     protocol = "nvlink" if egm else "rdma"
-    assert loads == [BRIDGE]
+    assert early == [BRIDGE] and loads == [BRIDGE]
     assert journal == [
         ("allocate", 16 * GIB, 0, protocol),
         ("mount", POINTER, 16 * GIB, protocol.encode()),
