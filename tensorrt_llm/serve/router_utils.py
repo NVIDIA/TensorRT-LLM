@@ -503,17 +503,17 @@ class BlockHashMixin:
         """Worker fingerprints (summaries) a disagg coordinator published, by server."""
         self._published_render_fingerprints = dict(fingerprints)
 
-    def _tokenize_chat(self, request: ChatCompletionRequest) -> list[int]:
-        """Render a chat request with the shared core and decide on write-back."""
+    def _tokenize_chat(self, request: ChatCompletionRequest) -> tuple[list[int], bool]:
+        """Return routing IDs and whether they are trustworthy for a limited prefix."""
         if request.prompt_token_ids is not None:
-            return list(request.prompt_token_ids)
+            return list(request.prompt_token_ids), True
         if request.prompt_token_ids_b64:
             # The context worker's ids, which the orchestrator relays to the generation worker
             # with gen_tokids_ctxbytes. That worker serves them instead of the messages, which
             # gen_strip_message_history cuts to the last one, so they are not rendered here.
             return np.frombuffer(
                 base64.b64decode(request.prompt_token_ids_b64), dtype=np.int32
-            ).tolist()
+            ).tolist(), True
         # Outside the fallbacks below: resources that cannot be loaded are a configuration
         # error, not a request the router cannot render.
         resources = self._render_resources(request.model)
@@ -527,15 +527,15 @@ class BlockHashMixin:
         except UnrenderableMessagesError as error:
             # The exact render spent the request's message iterators; the worker has the raw body.
             logger.debug(f"Router could not render the messages ({error}); routing on no ids.")
-            return []
+            return [], False
         except (UnsupportedRenderError, ValueError) as error:
             # Media, an unsupported model, or an extension rejection: route on its text.
             logger.debug(f"Router could not render the request exactly ({error}).")
-            return self._length_chat_ids(request)
+            return self._length_chat_ids(request), False
         except HarmonyConversionError as error:
             # The router has no tokenizer for Harmony to fall back to; the worker answers it.
             logger.debug(f"Router could not convert the messages ({error}); routing on no ids.")
-            return []
+            return [], False
         # A forwarded request is an ordinary chat request carrying prompt_token_ids, so the
         # worker cannot see the rendered text and decides nothing from it: usage adjustments
         # (kimi_k3) and reasoning modes read off the prompt are lost. Ids whose serving
@@ -543,7 +543,7 @@ class BlockHashMixin:
         limit = request.truncate_prompt_tokens
         if limit is not None and len(rendered.token_ids) >= limit:
             # At the limit, replaying a suffix could change the worker's parser decisions.
-            return rendered.token_ids
+            return rendered.token_ids, False
         context = PreparedContext.model_validate(rendered.context)
         request_reason = None
         if getattr(request.tool_choice, "function", None) is not None:
@@ -560,7 +560,7 @@ class BlockHashMixin:
         if decision is not None and decision.allowed:
             request.prompt_token_ids = rendered.token_ids
             self._last_fallback_reason = None
-            return rendered.token_ids
+            return rendered.token_ids, True
         blockers = decision.mismatched if decision is not None else {}
         thinking_blockers = decision.needs_prompt_text if decision is not None else []
         if request_reason is not None:
@@ -584,7 +584,8 @@ class BlockHashMixin:
                     "Workers render the prompt themselves; routing is based on the router's ids."
                 )
         self._render_fallbacks = getattr(self, "_render_fallbacks", 0) + 1
-        return rendered.token_ids
+        # A parser may need the text even though every worker renders the same IDs.
+        return rendered.token_ids, bool(thinking_blockers)
 
     def _tokenize(self, request: OpenAIRequest) -> list[list[int]]:
         if isinstance(request, ResponsesRequest):
@@ -592,7 +593,7 @@ class BlockHashMixin:
 
         # Handle ChatCompletionRequest (has messages, not prompt)
         if isinstance(request, ChatCompletionRequest):
-            return [self._tokenize_chat(request)]
+            return [self._tokenize_chat(request)[0]]
 
         # Handle CompletionRequest (has prompt)
         prompts = request.prompt
@@ -609,9 +610,15 @@ class BlockHashMixin:
 
         tokenizer = self._get_tokenizer(request.model)
         token_lists = [tokenizer(prompt)["input_ids"] for prompt in prompts]
-        # Replace string prompts with token IDs so the worker server
-        # skips re-tokenization
-        if request.truncate_prompt_tokens is None:
+        # A nonbinding limit can reuse the IDs only if the worker would encode
+        # the same prompt. Echo needs the original text for response offsets.
+        limit = request.truncate_prompt_tokens
+        if limit is None or (
+            not request.echo
+            and request.add_special_tokens
+            and all(len(ids) <= limit for ids in token_lists)
+            and self._may_write_back_token_ids(request.model)
+        ):
             request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
         return token_lists
 
@@ -735,8 +742,17 @@ class BlockHashMixin:
         cache_salt: Optional[str] = None,
     ) -> tuple[list[list[int]], dict[str, list[list[BlockHash]]]]:
         """Synchronous tokenize + per-algorithm block hashes for thread offload."""
-        token_lists = self._tokenize(request)
-        if self._uncertain_prefix(request, token_lists):
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request.truncate_prompt_tokens is not None
+        ):
+            ids, trusted = self._tokenize_chat(request)
+            token_lists = [ids]
+            uncertain = not trusted or not ids or len(ids) > request.truncate_prompt_tokens
+        else:
+            token_lists = self._tokenize(request)
+            uncertain = self._uncertain_prefix(request, token_lists)
+        if uncertain:
             # Keep the load estimate even if the workers cannot share a prefix key.
             return token_lists, {}
         return token_lists, {

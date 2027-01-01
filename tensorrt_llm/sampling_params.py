@@ -311,7 +311,9 @@ class SamplingParams:
         detokenize (bool): Whether to detokenize the output. Defaults to True.
         add_special_tokens (bool): Whether to add special tokens to the prompt. Defaults to True.
         truncate_prompt_tokens (int, optional): Keep the last k prompt tokens for a
-            positive integer k. Defaults to None. Python callers must supply final
+            positive integer k. Defaults to None. If a text processor does not apply
+            the limit, the final ID slice drops any leading BOS token outside
+            the retained suffix. Python callers must supply final
             IDs for raw encoder inputs and prompts with positioned embedding rows.
             In chat, truncating a template's trailing reasoning marker can
             change whether output appears in reasoning or content.

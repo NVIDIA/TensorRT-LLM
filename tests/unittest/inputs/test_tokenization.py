@@ -64,14 +64,15 @@ def test_truncate_token_ids_requires_integer(limit: Any) -> None:
 
 
 @pytest.mark.parametrize("inputs", ["text", {"prompt_token_ids": [10, 20], "multi_modal_data": {}}])
-def test_truncate_plain_processor_output(inputs: Any) -> None:
+@pytest.mark.parametrize("limit", [1, 2])
+def test_truncate_plain_processor_output(inputs: Any, limit: int) -> None:
     from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
 
     seen = []
 
     def process(prompt, params):
         seen.append(prompt)
-        return [10, 20], {}
+        return [1, 10, 20], {}  # Processor prepends BOS and ignores the limit.
 
     llm = SimpleNamespace(
         _copy_prompt_inputs=BaseLLM._copy_prompt_inputs,
@@ -83,12 +84,12 @@ def test_truncate_plain_processor_output(inputs: Any) -> None:
     result, *_ = BaseLLM._preprocess(
         llm,
         inputs,
-        SamplingParams(truncate_prompt_tokens=1),
+        SamplingParams(truncate_prompt_tokens=limit),
         postproc_params=PostprocParams(postproc_args=args),
     )
     assert len(seen) == 1
-    assert result == [20]
-    assert args.num_truncated_prompt_tokens == 1
+    assert result == [10, 20][-limit:]
+    assert args.num_truncated_prompt_tokens == 3 - limit
 
 
 def test_truncate_token_ids_aligns_text_prompt_logprobs() -> None:
