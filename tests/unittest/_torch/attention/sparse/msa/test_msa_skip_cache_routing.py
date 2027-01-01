@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Check that a captured forward cannot invalidate an MSA upload record."""
 
@@ -22,7 +22,7 @@ _DEVICE_WRITTEN = {
     "kv_lens_cuda",
 }
 # Both backends may skip writes only to single-writer buffers.
-_SKIPPING = {"copy_msa_metadata"}
+_SKIPPING = {"copy_msa_metadata": "buffer", "copy": "dst"}
 
 
 def _receiver_names(node) -> set:
@@ -40,12 +40,18 @@ def _receiver_names(node) -> set:
 def _skipped_device_buffers(tree: ast.AST):
     hits = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
+        if not isinstance(node, ast.Call):
             continue
         f = node.func
         name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
-        if name in _SKIPPING and len(node.args) >= 2:
-            bad = _receiver_names(node.args[1]) & _DEVICE_WRITTEN
+        if name not in _SKIPPING:
+            continue
+        args = {kw.arg: kw.value for kw in node.keywords}
+        if name == "copy" and "unchanged" not in args:
+            continue
+        dst = node.args[1] if len(node.args) > 1 else args.get(_SKIPPING[name])
+        if dst is not None:
+            bad = _receiver_names(dst) & _DEVICE_WRITTEN
             if bad:
                 hits.append((node.lineno, name, sorted(bad)))
     return hits
@@ -55,7 +61,7 @@ def test_no_device_written_buffer_goes_through_the_skip_cache() -> None:
     found = []
     for path in sorted(_ROOT.rglob("*.py")):
         src = path.read_text()
-        if not any(helper in src for helper in _SKIPPING):
+        if "copy_msa_metadata" not in src and "unchanged" not in src:
             continue
         for line, helper, bad in _skipped_device_buffers(ast.parse(src)):
             found.append(f"{path.relative_to(_ROOT).as_posix()}:{line} {helper}({', '.join(bad)})")
@@ -66,9 +72,12 @@ def test_no_device_written_buffer_goes_through_the_skip_cache() -> None:
 
 def test_the_scan_sees_a_skipped_device_buffer() -> None:
     """The scan itself: a skipping helper writing a device-written buffer is reported, a never-skipping one is not."""
-    bad = ast.parse("copy_msa_metadata(site, self.msa_seq_lens_cuda, host)")
+    bad = ast.parse(
+        "copy_msa_metadata(site=site, buffer=self.msa_seq_lens_cuda, host=host)\n"
+        "device_copy.copy(site=site, dst=self.msa_out_cache_loc, src=host, unchanged=True)"
+    )
     ok = ast.parse(
         "device_copy.copy(site, self.msa_seq_lens_cuda, host)\ncopy_msa_metadata(site, self.msa_block_table, host)"
     )
-    assert [h[1] for h in _skipped_device_buffers(bad)] == ["copy_msa_metadata"]
+    assert [h[1] for h in _skipped_device_buffers(bad)] == ["copy_msa_metadata", "copy"]
     assert _skipped_device_buffers(ok) == []

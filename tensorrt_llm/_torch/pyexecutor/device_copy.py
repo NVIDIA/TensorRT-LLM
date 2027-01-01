@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """A step's small copies into graph-stable device buffers, merged as the model's copy plan says.
 
@@ -607,11 +607,15 @@ class _Pack:
     def on_graph_replay(self) -> None:
         """Release the window's operands once the graph reading their addresses has been queued."""
         self.graph_drops.clear()
-        if self.graph_staged:
+        self._record_stream(self.graph_staged)
+        self.graph_staged.clear()
+
+    def _record_stream(self, operands: list[torch.Tensor]) -> None:
+        # Scatter kernels receive raw addresses. The allocator cannot infer which tensors they use.
+        if operands:
             stream = torch.cuda.current_stream(self.dev.device)
-            for tensor in self.graph_staged:
+            for tensor in operands:
                 tensor.record_stream(stream)
-            self.graph_staged.clear()
 
     def _advance_slot(self) -> None:
         self.slot = (self.slot + 1) % self.RING
@@ -729,9 +733,14 @@ class _Pack:
                 self._clear()
             if self.used > self.CAPACITY or len(self.h2d) + len(self.d2d) >= self.MAX_DESC:
                 return False
+            # D2D ranges alternate destination and source. Issue earlier reads before staging a
+            # write to their source, since check mode poisons each destination immediately.
+            if self.d2d_ranges and _overlaps(dst_range, self.d2d_ranges[1::2]):
+                return False
             src_range = _byte_range(src)
             if self.check and not _overlaps(src_range, self.dst_ranges):
                 # A source no staged copy fills must not change before the flush reads it.
+                src.record_stream(torch.cuda.current_stream(src.device))
                 self.sources.append((site, src, src.clone()))
             self.d2d.append((dst.data_ptr(), src.data_ptr(), nbytes))
             self.d2d_ranges += (dst_range, src_range)
@@ -739,6 +748,8 @@ class _Pack:
         if on_drop is not None:
             self.drops.append(on_drop)
         if self.check:
+            # The check-mode clone and fill can outlive a discarded pack.
+            dst.record_stream(torch.cuda.current_stream(dst.device))
             self.dst_ranges.append(dst_range)
             dst.view(torch.uint8).fill_(_POISON)
             self.poisoned.append((site, dst))
@@ -771,6 +782,19 @@ class _Pack:
         host[seg : seg + 8 * len(desc)].view(torch.int64).copy_(
             torch.tensor(desc, dtype=torch.int64)
         )
+        event = self.events[self.slot]
+        if event is None:
+            event = self.events[self.slot] = _fence_event()
+        try:
+            self._submit(seg, host)
+        finally:
+            # Even a failed submission can leave the upload or a first scatter in flight.
+            self._record_stream(self.staged)
+            event.record()
+        self.seg = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
+        self._clear()
+
+    def _submit(self, seg: int, host: torch.Tensor) -> None:
         # Descriptors and data in one upload; the gap between them is unused padding.
         self.dev[seg : self.used].copy_(host[seg : self.used], non_blocking=True)
         if self.parallel_scatter and _parallel_ok(self.h2d, self.d2d):
@@ -786,13 +810,6 @@ class _Pack:
                 )
         else:
             torch.ops.trtllm.step_inputs_scatter(self.dev[seg:])
-        event = self.events[self.slot]
-        if event is None:
-            event = self.events[self.slot] = _fence_event()
-        event.record()
-        # The scatter is queued on the current stream: the caching allocator keeps the staged tensors' memory for it.
-        self.seg = (self.used + self.ALIGN - 1) // self.ALIGN * self.ALIGN
-        self._clear()
 
     def barrier(self) -> None:
         """Issue what is staged; the pack stays open for the rest of the step."""
@@ -1393,6 +1410,7 @@ class DeviceCopyBuffer:
         changed_span: bool = False,
         on_drop: Optional[Callable[[], None]] = None,
         before_issue: Optional[Callable[[], None]] = None,
+        snapshot: Optional[bool] = None,
     ) -> bool:
         """Upload ``host`` through the buffer's site unless the record says the buffer holds it; True if issued.
 
@@ -1408,11 +1426,15 @@ class DeviceCopyBuffer:
         ``CHANGED_SPAN_MAX_FRACTION`` of it, or when the copy is not merged (per-row eager copies would cost more than
         one). ``on_drop``: optional callback invoked alongside ``invalidate()`` if a staged upload is discarded.
         ``before_issue``: optional callback invoked right before issuing a device write.
+        ``snapshot``: override the eager snapshot policy for this upload only. The equality record
+        always retains its own copy of the values.
         """
         site = self._site
         if site is None:
             raise ValueError("a record-only DeviceCopyBuffer (site=None) does not issue copies")
-        snapshot = self._stage if self._snapshot_enabled else None
+        if snapshot is None:
+            snapshot = self._snapshot_enabled
+        stage = self._stage if snapshot else None
         if view is None:
             src = host if host.ndim == 1 else host.reshape(-1)
             dst = self._tensor
@@ -1431,9 +1453,14 @@ class DeviceCopyBuffer:
             if before_issue is not None:
                 before_issue()
             self.invalidate()
-            return copy(site, dst, src, snapshot=snapshot)
+            return copy(site, dst, src, snapshot=stage)
         if not force and self.matches(host, key=key, exact=exact):
-            return copy(site, dst, src, unchanged=True)
+            # Capture was ruled out above. Check the recorded values without querying CUDA again.
+            if CHECK_MODE:
+                _verify_upload(
+                    dst, src, _active.get(), f"copy {_site_name(site)} was passed unchanged=True"
+                )
+            return False
         if on_drop is None:
             drop_cb: Callable[[], None] = self.invalidate
         else:
@@ -1461,7 +1488,7 @@ class DeviceCopyBuffer:
                 src,
                 *old,
                 drop_cb=drop_cb,
-                snapshot=snapshot,
+                snapshot=stage,
                 before_issue=before_issue,
             )
             if old is not None
@@ -1472,7 +1499,7 @@ class DeviceCopyBuffer:
         else:
             if before_issue is not None:
                 before_issue()
-            issued = copy(site, dst, src, on_drop=drop_cb, snapshot=snapshot)
+            issued = copy(site, dst, src, on_drop=drop_cb, snapshot=stage)
         try:
             self._last_host_values, self._last_host_shape, self._copy_key = previous
             self.record(host, key=key)
@@ -1613,10 +1640,11 @@ class SharedStorageCopyCache:
         view: Optional[torch.Tensor] = None,
         changed_span: bool = False,
         pin_memory: bool = False,
+        snapshot: bool = True,
         force: bool = False,
         on_drop: Optional[Callable[[], None]] = None,
     ) -> bool:
-        """Update ``buf`` (or ``view``) and invalidate overlapping cached views before writing."""
+        """Update ``buf`` and invalidate overlapping views. Skip the eager snapshot only for a fresh host tensor."""
         rec = self._get(buf, site, pin_memory=pin_memory)
         dst = buf if view is None else view
         # Invalidate overlapping views right before a write so unchanged hits and empty
@@ -1626,6 +1654,7 @@ class SharedStorageCopyCache:
             force=force,
             view=view,
             changed_span=changed_span,
+            snapshot=snapshot,
             on_drop=on_drop,
             before_issue=(lambda: self.invalidate(dst, exclude=rec))
             if len(self._entries) > 1

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-M3 MSA decode-step preparation a model opts into (RuntimeHooks.msa).
 
@@ -161,7 +161,13 @@ def test_the_identity_table_follows_each_step(manager, skip_cache):
         else None
     ):
         for n_valid in ([2, 3], [2, 4], [2, 4], [16], [2, 3]):
+            device_copy.begin()
+            if metadata.msa_short_table is not None:
+                metadata.msa_short_table.fill_(-9)
             metadata._stage_msa_short_table(torch.tensor(n_valid, dtype=torch.int32), PARAMS)
+            if skip_cache:
+                assert device_copy.current().writes_pending(metadata.msa_short_table)
+            device_copy.flush()
             assert torch.equal(_staged(metadata, len(n_valid)), _identity(n_valid))
 
 

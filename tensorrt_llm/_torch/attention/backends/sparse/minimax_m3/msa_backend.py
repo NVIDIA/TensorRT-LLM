@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MSA-backed MiniMax-M3 sparse attention on the TrtllmAttention stack.
 
@@ -1423,6 +1423,7 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             self.msa_block_table,
             maybe_pin_memory(block_ids_cpu.to(torch.int32)),
             force=not SKIP_UNCHANGED_BLOCK_TABLE,
+            snapshot=False,  # The manager allocates a fresh table for each step.
         )
         device_copy.copy(MsaCopySite.SEQ_LENS, self.msa_seq_lens_cuda[:batch_size], kv_lens_cpu)
         if self.msa_cu_q_lens is not None:

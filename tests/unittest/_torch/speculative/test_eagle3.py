@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -569,6 +569,10 @@ def test_mtp_eagle_dynamic_tree_context_input_uses_prompt_lookahead() -> None:
 
 @skip_num_gpus_less_than(1)
 def test_eagle3_prepare_skipped_uploads_keep_slot_ids_current() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import \
+        msa_copy_plan
+    from tensorrt_llm._torch.pyexecutor import device_copy
+
     slots = {5: 2, 6: 0, 7: 3}
     md = object.__new__(Eagle3OneModelSpecMetadata)
     md.use_rejection_sampling = False
@@ -599,6 +603,21 @@ def test_eagle3_prepare_skipped_uploads_keep_slot_ids_current() -> None:
         n = len(request_ids)
         assert md.batch_indices_cuda[:n].tolist() == list(range(n))
         assert md.slot_ids[:n].tolist() == [slots[r] for r in request_ids]
+
+    # Reorder a warmed batch without flushing earlier Philox uploads.
+    copier = device_copy.DeviceCopier(msa_copy_plan(merge_rng=True),
+                                      md.slot_ids.device)
+    seeds = torch.zeros_like(md.slot_ids)
+    with device_copy.active(copier):
+        device_copy.begin()
+        device_copy.copy(device_copy.CopySite.SPEC_RNG_SEEDS, seeds[:3],
+                         torch.arange(3))
+        md.request_ids = [7, 5, 6]
+        md.prepare()
+        assert copier.writes_pending(seeds)
+        assert copier.writes_pending(md.slot_ids)
+        device_copy.flush()
+    assert md.slot_ids[:3].tolist() == [3, 2, 4]
 
 
 def test_external_shared_target_kv_step_prepares_next_new_tokens() -> None:

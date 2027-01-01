@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DeviceCopyBuffer.update(..., changed_span=True) through a site in the plan's changed_span: a changed merged 2-D
 upload stages only each row's changed span."""
@@ -388,10 +388,14 @@ def test_shared_storage_copy_cache_unchanged_hit_compares_once_and_preserves_ali
         return orig_matches(*args, **kwargs)
 
     monkeypatch.setattr(rec, "matches", _count_matches)
+    capture_queries = []
     with device_copy.active(pack):
         device_copy.begin()
-        assert cache.update(wide, _Site.TABLE, src_wide, view=wide, changed_span=True) is False
+        with monkeypatch.context() as spy:
+            spy.setattr(device_copy, "_capturing", lambda dst: capture_queries.append(dst) or False)
+            assert cache.update(wide, _Site.TABLE, src_wide, view=wide, changed_span=True) is False
         device_copy.flush()
+    assert len(capture_queries) == 1
     assert match_calls == [1]
     assert cache.has_valid_record(alias, _Site.TABLE)
 

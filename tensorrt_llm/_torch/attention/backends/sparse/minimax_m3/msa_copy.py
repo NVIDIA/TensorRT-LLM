@@ -1,5 +1,18 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Metadata uploads shared by both MiniMax sparse attention backends."""
 
 import torch
@@ -10,7 +23,11 @@ from tensorrt_llm._utils import prefer_pinned
 
 
 class MsaCopySite(CopySiteEnum):
-    """Graph inputs first read in the MiniMax forward pass."""
+    """Inputs read by the MiniMax forward unless preparation needs them earlier.
+
+    An eager device prefix sum reads SEQ_LENS and eager subpage expansion reads BLOCK_TABLE.
+    Both readers must issue any pending upload before reading the buffer.
+    """
 
     SHORT_TABLE = ("msa.short_table", Direction.H2D)
     VALID_BLOCKS = ("msa.valid_blocks", Direction.H2D)
@@ -26,21 +43,23 @@ class MsaCopySite(CopySiteEnum):
     BATCH_ROW = ("msa.batch_row", Direction.H2D)
     INTRA_ROW = ("msa.intra_row", Direction.H2D)
     STAGED_KV_LENS = ("msa.staged_kv_lens", Direction.H2D)
-    FOLD_SLOTS = ("msa.fold_slots", Direction.H2D)
-    FOLD_CONTROL = ("msa.fold_control", Direction.H2D)
 
 
 def copy_msa_metadata(
-    site: MsaCopySite,
+    site: CopySiteEnum,
     buffer: torch.Tensor,
     host: torch.Tensor,
     *,
     force: bool = False,
+    snapshot: bool = True,
 ) -> bool:
     """Update a single-writer table or fold buffer shared by the engine's graph keys.
 
-    Keep the record on the full buffer. Its live view can grow or shrink each step.
-    Graph-written buffers always go through device_copy.copy directly.
+    A 2-D host table updates the leading rows and columns of a 2-D device buffer.
+    A 1-D slot vector or control word updates the leading host.numel() elements of a
+    1-D device buffer. Keep the record on the full buffer as the live view changes.
+    Pass snapshot=False only for fresh sources that stay immutable through the upload.
+    Graph-written buffers go through device_copy.copy directly.
     """
     dst = buffer
     if host.shape != buffer.shape:
@@ -56,4 +75,5 @@ def copy_msa_metadata(
         changed_span=site is MsaCopySite.BLOCK_TABLE,
         force=force,
         pin_memory=prefer_pinned(),
+        snapshot=snapshot,
     )

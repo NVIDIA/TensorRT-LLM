@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The spec step fold of this target (``M3SpecStepFold``): the spec sampler's per-slot stores and the engine's
 next-step input gathers between two decode graphs of a one-model Eagle3 step."""
@@ -9,11 +9,7 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
-    MsaCopySite,
-    copy_msa_metadata,
-)
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm.logger import logger
 
 from ..kernels import m3_fold_tail, m3_spec_tail
@@ -101,13 +97,7 @@ class M3SpecStepFold:
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
         # The forward reads these buffers after the final flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_msa_metadata(MsaCopySite.FOLD_SLOTS, self._slots, slots)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_msa_metadata(MsaCopySite.FOLD_CONTROL, self._ctrl, ctrl)
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 

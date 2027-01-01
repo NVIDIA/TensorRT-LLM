@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Step-loop behaviour a model may opt into, read once by the engine.
 
@@ -489,7 +489,7 @@ class OverlapPrefetch:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
 
@@ -549,9 +549,7 @@ class RuntimeHooks:
     skip_greedy_rng_upload: bool = False
     # Let the steady MTP staging kernel also write the Philox seeds and offsets.
     stage_mtp_rng: bool = False
-    # The one-model speculative step's small per-step uploads: the accepted-draft
-    # counts can join the merged copies, and the spec sampler keeps its slot ids in
-    # a device buffer it re-uploads only when they change.
+    # Keep sampler slot IDs in a device buffer and upload them only when they change.
     spec_small_h2d: bool = False
     # Stage a decode step's inputs in fewer launches: attention metadata through a
     # private copy stream; a graph replay's ids, positions and speculative inputs in one launch each.

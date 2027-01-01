@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """A copy plan's parallel scatter and its in-graph final flush (``CopyPlan.parallel_scatter``, ``InGraph``)."""
 
@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from _torch.pyexecutor.copy_graph import capture_copy_graph, replay_copy_graph
 
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
@@ -190,31 +191,13 @@ def test_a_barrier_segment_scatters_in_parallel_too():
 def _graph_case(early=False, epoch=False):
     """A copier with the in-graph prologue and a graph that starts with it and then reads the destinations."""
     copier = _copier(parallel_scatter=True, final_flush=InGraph(early_copy=early, step_epoch=epoch))
-    a, b, c = _zeros(16), _zeros(16), _zeros(16)
-    out = _zeros(48)
-    graph = torch.cuda.CUDAGraph()
-    with device_copy.active(copier):
-        torch.cuda.synchronize()
-        with torch.cuda.graph(graph):
-            assert device_copy.capture_prologue() is copier
-            out.copy_(torch.cat([a, b, c]))
-    return copier, graph, (a, b, c), out
+    return capture_copy_graph(copier)
 
 
 def _step(copier, graph, dsts, values, overlap=False, flush=True):
-    a, b, c = dsts
-    with device_copy.active(copier):
-        device_copy.begin()
-        _copy(a, _host(values[0]))
-        _copy(b, _host(values[1]))
-        if overlap:
-            _copy(a[:4], _host([-1, -2, -3, -4]))
-        _copy(c, a)  # a device copy reading a host copy's destination
-        if not flush:
-            device_copy.discard()
-        device_copy.flush(in_graph=True)
-    graph.replay()
-    copier.on_graph_replay()
+    replay_copy_graph(
+        copier, graph, dsts, values, (_Site.H2D, _Site.H2D, _Site.D2D), overlap=overlap, flush=flush
+    )
 
 
 def test_in_graph_pack_is_issued_by_the_replay():

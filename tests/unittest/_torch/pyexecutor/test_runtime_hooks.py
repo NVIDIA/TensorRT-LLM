@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """How the engine reads the step-loop hooks a model declares (``runtime_hooks_of``).
 
@@ -132,7 +132,8 @@ def test_hooks_of_the_wrong_type_raise(declared):
         runtime_hooks_of(model)
 
 
-def test_hooks_are_immutable_once_declared():
+def test_hooks_are_keyword_only_and_immutable() -> None:
+    pytest.raises(TypeError, RuntimeHooks, False)
     hooks = RuntimeHooks()
 
     with pytest.raises(dataclasses.FrozenInstanceError):

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ModelingV2 target: MiniMax-M3.1 (MXFP8 + packed NVFP4 experts) / sm_107 / tp8 -- self-contained modeling code.
 
@@ -98,10 +98,6 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate,
 )
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
-    MsaCopySite,
-    copy_msa_metadata,
-)
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     FlashInferMXFP8GemmRunner,
@@ -127,6 +123,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
     _draft_moe_selection,
@@ -159,7 +156,7 @@ from tensorrt_llm._torch.speculative.interface import (
     should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
-from tensorrt_llm._utils import mpi_rank, prefer_pinned
+from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
@@ -4709,13 +4706,7 @@ class M3SpecStepFold:
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
         # Read only by this step's forward, so both uploads may wait for the copy plan's flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_msa_metadata(MsaCopySite.FOLD_SLOTS, self._slots, slots)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_msa_metadata(MsaCopySite.FOLD_CONTROL, self._ctrl, ctrl)
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 
@@ -6500,8 +6491,8 @@ _HOSTTAIL_OFF = m31_disabled("HOSTTAIL")
 # * HOST_D2H_SIDE (RuntimeHooks.sampler_d2h_side_stream): the spec sampler's store copies to the host on a side
 #   stream. TRTLLM_M31_DISABLE_HOST_D2H_SIDE=1: the stock copies on the main stream (the spec fold's store_copies_done
 #   event is then never re-recorded, so its tail wait is satisfied, and stream order keeps the copies ahead of it).
-# * SMALL_H2D (spec_small_h2d): the sampler's slot ids stay in a device buffer re-uploaded only on change and the
-#   accepted counts ride in the merged copies. TRTLLM_M31_DISABLE_SMALL_H2D=1: the stock per-step uploads.
+# * SMALL_H2D (spec_small_h2d): reuse the sampler's slot IDs until they change.
+#   TRTLLM_M31_DISABLE_SMALL_H2D=1 restores per-step uploads.
 # * PHILOX_PACK (merge_rng): sampled batches stage their Philox seed/offset uploads into the merge
 #   pack. TRTLLM_M31_DISABLE_PHILOX_PACK=1: the stock separate uploads.
 # * KV_LENS_ONCE (kv_lens_update_once): a speculative overlap step re-derives the MSA KV-length metadata once, after the

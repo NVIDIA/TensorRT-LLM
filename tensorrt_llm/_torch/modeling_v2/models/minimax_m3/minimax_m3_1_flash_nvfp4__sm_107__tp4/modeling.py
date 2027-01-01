@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ModelingV2 target: MiniMax-M3.1 (MXFP8 + packed NVFP4 experts) / sm_107 / tp4 -- self-contained modeling code.
 
@@ -95,10 +95,6 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate,
 )
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
-    MsaCopySite,
-    copy_msa_metadata,
-)
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import (
     AllReduce,
@@ -131,6 +127,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4_
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.add_rmsnorm import m31_fused_add_rmsnorm
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm._torch.models.modeling_speculative import (
     _draft_loader_moe_kwargs,
     _draft_moe_selection,
@@ -163,7 +160,7 @@ from tensorrt_llm._torch.speculative.interface import (
     should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
-from tensorrt_llm._utils import mpi_rank, prefer_pinned
+from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
@@ -1282,8 +1279,7 @@ STEP_SKIP_GREEDY_RNG_UPLOAD = True
 # Sampled speculative batches stage their four per-step Philox seed/offset uploads into the copy plan
 # (STEP_PACK_INPUTS) instead of issuing four copies between the step graphs.
 STEP_PACK_SPEC_RNG_UPLOADS = True
-# The spec step's small uploads: the accepted-draft counts ride the copy plan, and the sampler's slot ids stay in
-# a device buffer re-uploaded only when they change (a pageable upload every step otherwise).
+# Keep the sampler's slot IDs on the device and update them only when they change.
 STEP_SPEC_SMALL_H2D = True
 # BLOCKOFF_GUARD (RuntimeHooks.skip_unchanged_draft_block_offsets; ported from the sm_107 tp2 / tp8 targets): the
 # standalone DSpark drafter's separate KV cache manager skips its per-step block-table copy (one 128-thread launch
@@ -5294,13 +5290,7 @@ class M3SpecStepFold:
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
         # Read only by this step's forward, so both uploads may wait for the copy plan's flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_msa_metadata(MsaCopySite.FOLD_SLOTS, self._slots, slots)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_msa_metadata(MsaCopySite.FOLD_CONTROL, self._ctrl, ctrl)
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 
@@ -7042,8 +7032,8 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     * ``spec_step_fold``: the spec sampler's slot stores and the engine's next-step input gathers in one launch each.
     * ``parallel_scatter`` / ``in_graph`` / ``early_copy``: the pack's copies scatter in parallel, issued
       by the decode graph's own prologue from a window uploaded ahead of the replay on a side copy stream.
-    * ``merge_rng`` / ``spec_small_h2d``: the spec step's seeds, accepted counts and slot ids ride the pack
-      or stay on the device.
+    * ``merge_rng`` stages Philox state and batch slot IDs. ``spec_small_h2d`` reuses the sampler's
+      device slot IDs until they change.
     * ``sampler_d2h_side_stream`` / ``iteration_timing_one_event``: the sampler's store copies and the iteration timing
       leave the main stream.
     * ``spec_tail_bookkeep`` (``TAILBK``): the sampler tail's no-op bookkeeping launches dropped, bitwise.

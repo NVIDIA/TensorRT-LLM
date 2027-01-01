@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-M3 integration tests for its MSA sparse attention backend.
 
@@ -42,6 +42,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
 )
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import MsaCopySite
 from tensorrt_llm._torch.attention.backends.sparse.registry import _resolve_minimax_m3_backend_cls
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.msa_backend import (
     MiniMaxM31MsaSparseAttentionMetadata,
 )
@@ -512,7 +513,10 @@ class _RecordingBuffers:
         return torch.zeros(tensor_shape, device="cuda", dtype=dtype)
 
 
-def _buffer_metadata(metadata_cls=MiniMaxM3MsaSparseAttention.Metadata, **manager_fields):
+def _buffer_metadata(
+    metadata_cls: type[MiniMaxM3MsaSparseAttentionMetadata] = MiniMaxM3MsaSparseAttention.Metadata,
+    **manager_fields,
+) -> MiniMaxM3MsaSparseAttentionMetadata:
     """Metadata ready for _create_msa_buffers, under capture."""
     metadata = metadata_cls.__new__(metadata_cls)
     metadata.kv_cache_manager = SimpleNamespace(
@@ -556,7 +560,9 @@ def test_msa_buffers_include_graph_stable_block_table():
 @pytest.mark.parametrize(
     "metadata_cls", [MiniMaxM3MsaSparseAttentionMetadata, MiniMaxM31MsaSparseAttentionMetadata]
 )
-def test_msa_device_prefix_sum_reads_merged_seq_lens(metadata_cls):
+def test_msa_device_prefix_sum_reads_merged_seq_lens(
+    metadata_cls: type[MiniMaxM3MsaSparseAttentionMetadata],
+) -> None:
     metadata = _buffer_metadata(
         metadata_cls,
         dtype=DataType.NVFP4,
@@ -576,6 +582,35 @@ def test_msa_device_prefix_sum_reads_merged_seq_lens(metadata_cls):
         metadata._build_msa_fields()
         device_copy.flush()
     assert metadata.msa_cu_kv_lens[:3].tolist() == [0, 3, 8]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "metadata_cls", [MiniMaxM3MsaSparseAttentionMetadata, MiniMaxM31MsaSparseAttentionMetadata]
+)
+def test_msa_eager_expansion_reads_this_steps_table(
+    metadata_cls: type[MiniMaxM3MsaSparseAttentionMetadata], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys.modules[metadata_cls.__module__], "SUBPAGE_IN_GRAPH", False)
+    metadata = _buffer_metadata(
+        metadata_cls,
+        layer_offsets={0: 0},
+        get_kv_subpage_pool=lambda layer, layout: (None, 4),
+        get_block_ids_per_seq=lambda ids: torch.tensor([ids], dtype=torch.int32),
+    )
+    metadata._create_msa_buffers()
+    metadata._num_contexts = metadata._num_tokens = 1
+    metadata._msa_qo_lens_cpu = metadata._msa_kv_lens_cpu = torch.ones(1, dtype=torch.int32)
+    metadata._msa_qo_offset_cpu = torch.zeros(1, dtype=torch.int32)
+    metadata._msa_kv_lens_may_change = lambda: False
+    copier = device_copy.DeviceCopier(msa_copy_plan(), metadata.msa_block_table.device)
+    with device_copy.active(copier):
+        for page in (3, 7):
+            metadata.request_ids = [page]
+            device_copy.begin()
+            metadata._build_msa_fields()
+            assert metadata.msa_subpage_block_table[0, :, 0].tolist() == [4 * page, 4 * page + 1]
+            device_copy.flush()
 
 
 @pytest.mark.cpu_only

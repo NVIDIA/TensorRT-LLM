@@ -959,6 +959,10 @@ def _upload_host_values(dst: torch.Tensor,
         dst[:len(values)].copy_(src, non_blocking=True)
 
 
+# None means all zeros. After a discarded upload even a clear must be retried.
+_UNKNOWN_LOGPROB_DIVISORS = object()
+
+
 @dataclass
 class SpecMetadata:
     """
@@ -1528,10 +1532,24 @@ class SpecMetadata:
         buffer = self.request_logprob_divisors
         if buffer is None or found is uploaded or found == uploaded:
             return
-        values = np.zeros(buffer.numel(), dtype=np.float32)
+        # A known upload left zeros past its live rows. Clear retired rows on a
+        # shrink, and refresh the entire buffer after a discard or on a clear.
+        count = buffer.numel()
+        if found is not None and uploaded is not _UNKNOWN_LOGPROB_DIVISORS:
+            count = max(len(found),
+                        len(uploaded) if uploaded is not None else 0)
+        values = np.zeros(count, dtype=np.float32)
         if found is not None:
             values[:len(found)] = found
-        _upload_host_values(buffer, values, site=CopySite.SPEC_LOGPROB_DIVISORS)
+
+        def invalidate() -> None:
+            self._logprob_state[0] = _UNKNOWN_LOGPROB_DIVISORS
+
+        invalidate()
+        device_copy.copy(CopySite.SPEC_LOGPROB_DIVISORS,
+                         buffer[:count],
+                         maybe_pin_memory(torch.from_numpy(values)),
+                         on_drop=invalidate)
         self._logprob_state[0] = found
 
     def prepare_penalty_buffers(self):

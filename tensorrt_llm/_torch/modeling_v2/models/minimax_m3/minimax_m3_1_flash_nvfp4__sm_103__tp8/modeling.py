@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax-M3.1 TP8 implementation.
 
@@ -3477,7 +3477,7 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
     * `spec_step_fold`: the spec sampler's slot stores and the engine's next-step input gathers, inside a batch-1
       decode graph's tail.
     * `sampler_d2h_side_stream`, `spec_small_h2d`, `merge_rng` and `kv_lens_update_once`: the
-      sampler's store copies on its D2H side stream, static slot ids and packed accepted counts, the Philox uploads in
+      sampler's store copies on its D2H side stream, static sampler slot IDs, the Philox uploads in
       the pack, and one MSA KV-length re-derivation per speculative overlap step.
     * `skip_unchanged_draft_block_offsets`: the drafter's block-offset copy skipped when its rows are unchanged.
     * `spec_offsets_op`: the speculative step correction in one launch.

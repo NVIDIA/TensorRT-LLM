@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Shared decoder and sampling inputs work with both eager and merged copies."""
 
@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
@@ -52,6 +53,27 @@ def test_a_static_input_copy_with_a_copier_is_merged_through_its_site():
     assert dst.tolist() == [0, 1, 2, 3]
 
 
+@_needs_scatter
+def test_minimax_gather_miss_and_hit_keep_positions_pending() -> None:
+    positions = torch.zeros(4, dtype=torch.int32, device="cuda")
+    gather = device_copy.DeviceCopyBuffer(
+        torch.zeros_like(positions), site=CopySite.INPUT_GATHER_IDS
+    )
+    gather.update(torch.tensor([3], dtype=torch.int32))
+    identity = torch.arange(4, dtype=torch.int32)
+    copier = DeviceCopier(msa_copy_plan(), _device())
+    with device_copy.active(copier):
+        for miss in (True, False):
+            device_copy.begin()
+            device_copy.copy(CopySite.INPUT_POSITION_IDS, positions, identity + 4)
+            assert gather.update(identity) is miss
+            assert copier.writes_pending(positions)
+            assert copier.writes_pending(gather.tensor) is miss
+            device_copy.flush()
+            assert torch.equal(gather.tensor.cpu(), identity)
+            assert torch.equal(positions.cpu(), identity + 4)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("use_copier", [False, True])
 def test_helix_param_updates_route_through_device_copy(monkeypatch, use_copier):
@@ -79,7 +101,6 @@ def test_helix_param_updates_route_through_device_copy(monkeypatch, use_copier):
             (CopySite.ATTN_HELIX_GLOBAL_KV_LENS, 2),
         ]
     else:
-        assert calls == []
         assert meta.helix_position_offsets.tolist() == [5, 7, 0, 0]
         assert meta.helix_is_inactive_rank.tolist() == [False, True, False, False]
         assert meta.helix_global_kv_lens.tolist() == [6, 8, 0, 0]

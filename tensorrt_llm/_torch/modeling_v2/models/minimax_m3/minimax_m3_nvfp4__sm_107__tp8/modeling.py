@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ModelingV2 target: MiniMax-M3 NVFP4 / sm_107 / tp8 -- self-contained modeling code.
 
@@ -100,10 +100,6 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
     fp8_e4m3_saturate,
 )
-from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
-    MsaCopySite,
-    copy_msa_metadata,
-)
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     FlashInferMXFP8GemmRunner as FlashInferMXFP8GemmRunner,
@@ -196,6 +192,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm.mxfp8_state impo
     _Mxfp8GemmState as _Mxfp8GemmState,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.m3_router_tc import m3_router_tc
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import stage_fold_inputs
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.m3_capture_norm import (
     m3_capture_norm,
 )
@@ -247,7 +244,7 @@ from tensorrt_llm._torch.speculative.interface import (
     should_use_separate_draft_kv_cache as should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
-from tensorrt_llm._utils import mpi_rank, prefer_pinned
+from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
@@ -4089,13 +4086,7 @@ class M3SpecStepFold:
         self._staged_for = None
         armed = rows if rows is not None and 0 < len(rows) <= self._slots.numel() else None
         # Read only by this step's forward, so both uploads may wait for the copy plan's flush.
-        if armed is not None:
-            slots = torch.tensor(armed, dtype=torch.long, pin_memory=prefer_pinned())
-            copy_msa_metadata(MsaCopySite.FOLD_SLOTS, self._slots, slots)
-        ctrl = torch.tensor(
-            [len(armed) if armed is not None else 0], dtype=torch.int32, pin_memory=prefer_pinned()
-        )
-        copy_msa_metadata(MsaCopySite.FOLD_CONTROL, self._ctrl, ctrl)
+        stage_fold_inputs(armed, self._slots, self._ctrl)
         self._armed = armed
         return staged
 

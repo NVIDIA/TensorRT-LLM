@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Decoder attention and speculative metadata."""
@@ -292,9 +292,7 @@ class DecoderMetadata:
             if enable is not None:
                 enable()
         if self.runtime_hooks.spec_small_h2d:
-            logger.info(
-                "[M3 host] spec step small uploads off the boundary (accepted counts packed, static slot ids)"
-            )
+            logger.info("[M3 host] reuse static sampler slot IDs until they change")
         return self.spec_metadata
 
     @property

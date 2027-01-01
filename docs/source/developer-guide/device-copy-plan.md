@@ -30,7 +30,8 @@ Two questions decide what happens to a per-step copy, and two different owners a
   every replay. Owners that issue their own copies use `site=None` and track them with `matches()`, `record()`
   and `invalidate()`.
 
-An engine with `private_metadata_buffers=True` owns its metadata pool and upload records across graph keys.
+An engine with `CopyPlan.private_metadata_buffers=True` owns its metadata pool and upload records across graph keys.
+A graph runner can also use a private pool without a copier, in which case the pool has no copy-plan upload records.
 Only skip a copy when the record covers every writer. Refresh buffers that a graph can overwrite on replay.
 
 A plan can use native serial scatter for eager segments and a custom `InGraph` prologue for the final segment.

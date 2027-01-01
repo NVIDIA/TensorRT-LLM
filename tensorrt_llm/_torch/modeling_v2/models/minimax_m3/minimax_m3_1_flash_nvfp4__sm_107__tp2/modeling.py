@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """ModelingV2 target: MiniMax-M3.1 (MXFP8 + packed NVFP4 experts) / sm_107 / tp2 -- self-contained modeling code.
 
@@ -1694,8 +1694,7 @@ STEP_SKIP_GREEDY_RNG_UPLOAD = True
 # Sampled speculative batches stage their four per-step Philox seed/offset uploads into the copy plan
 # (STEP_PACK_INPUTS) instead of issuing four copies between the step graphs.
 STEP_PACK_SPEC_RNG_UPLOADS = True
-# The spec step's small uploads: the accepted-draft counts ride the copy plan, and the sampler's slot ids stay in
-# a device buffer re-uploaded only when they change (a pageable upload every step otherwise).
+# Keep the sampler's slot IDs on the device and update them only when they change.
 STEP_SPEC_SMALL_H2D = True
 STEP_SPEC_FOLD = True
 # The forward of a decode-only step stores its outputs into the spec sampler's store and stages the next step's inputs
@@ -9016,8 +9015,8 @@ _HOSTTAIL_OFF = m31_disabled("HOSTTAIL")
 # * HOST_D2H_SIDE (RuntimeHooks.sampler_d2h_side_stream): the spec sampler's store copies to the host on a side
 #   stream. TRTLLM_M31_DISABLE_HOST_D2H_SIDE=1: the stock copies on the main stream (the spec fold's store_copies_done
 #   event is then never re-recorded, so its tail wait is satisfied, and stream order keeps the copies ahead of it).
-# * SMALL_H2D (spec_small_h2d): the sampler's slot ids stay in a device buffer re-uploaded only on change and the
-#   accepted counts ride in the merged copies. TRTLLM_M31_DISABLE_SMALL_H2D=1: the stock per-step uploads.
+# * SMALL_H2D (spec_small_h2d): reuse the sampler's slot IDs until they change.
+#   TRTLLM_M31_DISABLE_SMALL_H2D=1 restores per-step uploads.
 # * PHILOX_PACK (merge_rng): sampled batches stage their Philox seed/offset uploads into the merge
 #   pack. TRTLLM_M31_DISABLE_PHILOX_PACK=1: the stock separate uploads.
 # * KV_LENS_ONCE (kv_lens_update_once): a speculative overlap step re-derives the MSA KV-length metadata once, after the
@@ -9083,8 +9082,8 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     * ``spec_step_fold``: the spec sampler's slot stores and the engine's next-step input gathers in one launch each.
     * ``parallel_scatter`` / ``in_graph`` / ``early_copy``: the pack's copies scatter in parallel, issued
       by the decode graph's own prologue from a window uploaded ahead of the replay on a side copy stream.
-    * ``merge_rng`` / ``spec_small_h2d``: the spec step's seeds, accepted counts and slot ids ride the pack
-      or stay on the device.
+    * ``merge_rng`` stages Philox state and batch slot IDs. ``spec_small_h2d`` reuses the sampler's
+      device slot IDs until they change.
     * ``sampler_d2h_side_stream`` / ``iteration_timing_one_event``: the sampler's store copies and the iteration timing
       leave the main stream.
     * MSA: identity selections for short sequences (and short/long graph families), the one-launch KV-length update,

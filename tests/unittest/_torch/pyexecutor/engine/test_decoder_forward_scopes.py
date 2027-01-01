@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """DecoderRunner.forward scopes the model's copier and upload records to its own step."""
 
@@ -13,6 +13,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import (
     copy_msa_metadata,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.copy_plan import msa_copy_plan
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.spec.fold_copy import FoldCopySite
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as decoder_runner_module
@@ -67,7 +68,14 @@ def test_forward_scopes_metadata_records_to_one_engine():
     assert torch.equal(dst[:, :3].cpu(), host)
     with device_copy.active(copier):
         assert not copy_msa_metadata(site, dst, host)
-    with device_copy.active(_copier()):
+    other = _copier()
+    with device_copy.active(other):
+        assert copy_msa_metadata(site, dst, host)
+        assert not copy_msa_metadata(site, dst, host)
+    other.metadata_copies.clear()
+    with device_copy.active(copier):
+        assert not copy_msa_metadata(site, dst, host)
+    with device_copy.active(other):
         assert copy_msa_metadata(site, dst, host)
 
 
@@ -91,7 +99,7 @@ def test_a_failed_step_discards_its_pack_and_clears_its_cache(monkeypatch):
     copier = _copier()
     dst = torch.zeros(3, dtype=torch.int32, device="cuda")
     values = torch.tensor([7, 8, 9], dtype=torch.int32)
-    site = MsaCopySite.FOLD_SLOTS
+    site = FoldCopySite.SLOTS
 
     def step(inputs, resource_manager, is_dummy=False):
         device_copy.begin()

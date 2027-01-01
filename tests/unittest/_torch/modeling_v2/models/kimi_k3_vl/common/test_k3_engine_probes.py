@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -309,7 +309,7 @@ def test_kda_inforward_snapshot_plan_on_the_private_metadata():
     )
 
     metadata = metadata_cls.__new__(metadata_cls)
-    metadata._state_indices_long = torch.zeros(4, dtype=torch.long)
+    metadata.state_indices = torch.zeros(4, dtype=torch.int32)
     metadata.kda_snapshot = None
     manager = SimpleNamespace(conv_state_shape=(12, 3), state_index={11: 7, 13: 2}.__getitem__)
     attn_metadata = SimpleNamespace(seq_lens=torch.tensor([200, 130, 96]), request_ids=[11, 12, 13])
