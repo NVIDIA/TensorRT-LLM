@@ -1852,7 +1852,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
-                    break
+                    req_it += 1
+                    continue
                 action, tokens, scheduled_beam_width, req_it_end = self._try_schedule_generation(
                     req,
                     budget,

@@ -4574,6 +4574,34 @@ class TestPEFT:
         out = sched.schedule_request(waiters, set())
         assert ids(out.fitting_disagg_gen_init_requests) == [1]
 
+    def test_transfer_complete_peft_pressure_keeps_partial_context_running(self, monkeypatch):
+        """Receiving KV does not ensure that the gen worker has loaded the adapter."""
+        monkeypatch.setenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "1")
+        peft = make_peft_cache_manager(max_device_pages=1)
+        peft.is_task_cached_device.side_effect = lambda task_id: task_id == 10
+        sched = make_scheduler(
+            make_kv_cache_manager(), max_batch_size=1, max_num_tokens=1, peft_cache_manager=peft
+        )
+        owner = make_ctx_request(0, 1, prompt_len=2, is_first_context_chunk=False, lora_task_id=10)
+        owner.context_current_position = 1
+        owner.is_generation_only_request = False
+        waiters = [make_gen_request(i, lora_task_id=20 + i) for i in (1, 2)]
+        for req in waiters:
+            req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+            req.state_value = req.state.value
+            req.is_generation_in_progress_state = False
+            req.is_generation_only_request = True
+            req.py_decoding_iter = 0
+
+        for _ in range(2):
+            out = sched.schedule_request([owner, *waiters], set())
+            assert ids(out.context_requests) == [0]
+            assert out.generation_requests == []
+
+        # Once the owner completes, the first transfer can load its adapter and run.
+        out = sched.schedule_request(waiters, set())
+        assert ids(out.generation_requests) == [1]
+
     @pytest.mark.parametrize("resident_id", [1, 99])
     def test_waiting_generation_keeps_resident_peft_claims(self, resident_id):
         mgr = make_kv_cache_manager(
