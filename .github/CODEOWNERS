@@ -22,7 +22,6 @@
 #   MoE                      			  @NVIDIA/trt-llm-moe-devs
 #   Top-K                     			  @NVIDIA/trt-llm-topk-devs
 #   VisualGen (AIGV)         			  @NVIDIA/trt-llm-visualgen-devs
-#   Scaffolding              			  @WeiHaocheng @dc3671
 #   Self-managed: Triton backend, Dynamo.  Governance/legal: unchanged.
 #
 # New handles (trt-llm-devs / doc / agent / runtime / models / perf / moe / kernels / multi-gpu-ci-review)
@@ -374,6 +373,7 @@
 # rule must stay below the directory rule above, so it cannot live in the KV
 # CACHE MANAGER section.
 /tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
+/tensorrt_llm/_torch/attention/backends/sparse/offload.py @NVIDIA/trt-llm-torch-attention-devs @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 # The KDA 2FP4 kernels, beside the KDA kernels in attention/kernels/blackwell/kimi_k3_kda.
@@ -446,10 +446,6 @@
 /tests/scripts/perf-sanity/visual_gen @NVIDIA/trt-llm-visualgen-devs
 /tests/unittest/serve/api/visual_gen @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-visualgen-devs
 /jenkins/scripts/cbts/cbts/rules/visual_gen.py @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-visualgen-devs
-
-# ===== SCAFFOLDING =====
-/tensorrt_llm/scaffolding @WeiHaocheng @dc3671
-/tests/unittest/scaffolding @WeiHaocheng @dc3671
 
 # The rule below requires that any PR modifying public APIs must be approved by at least one member
 # of the NVIDIA/trt-llm-committed-api-review-committee or NVIDIA/trt-llm-noncommitted-api-review-committee team.

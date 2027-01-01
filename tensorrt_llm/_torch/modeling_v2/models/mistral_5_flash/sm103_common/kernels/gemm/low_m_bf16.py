@@ -253,7 +253,7 @@ _WARP_SPLITK_MAX_M = 16
 #: (``K <= 64 * k_tile``, i.e. ``<= 16384`` for ``k_tile=256`` and ``<= 8192`` for ``k_tile=128``).
 _WARP_SPLITK_MAX_K_TILES = 64
 #: Proven live-certified upper bound on ``warp_splitk`` pipeline stages for SM103 GB300
-#: (FlashInfer 0.7.3 also enforces ``min_stages <= stages <= min(16, k // k_tile)``).
+#: (FlashInfer ``dense_bf16_gemm_warp_splitk`` also enforces ``min_stages <= stages <= min(16, k // k_tile)``).
 _WARP_SPLITK_MAX_STAGES = 7
 
 #: Power-of-two direct-kernel block sizes (16-byte vector width = 8 BF16 elements/lane).
@@ -976,7 +976,7 @@ def _extended_warp_or_splitk_plan(
         rows.append((1, _t_direct(direct_bs, direct_out)))
 
     # Warp split-K for M in 2..16 on shapes divisible by output_tile in {32, 16} and k_tile in {256, 128},
-    # strictly respecting FlashInfer 0.7.3's K <= 64 * k_tile (<= 16384 for k_tile=256),
+    # strictly respecting FlashInfer dense_bf16_gemm_warp_splitk's K <= 64 * k_tile (<= 16384 for k_tile=256),
     # 2 <= stages <= min(7, k // k_tile) (and avoiding k_tile=256, k_tiles=2), so K=22528
     # (DEP4 dense MLP down_proj) routes cleanly to tcgen05 splitk and TP8/TP4/TP2 k_tile=128
     # shapes ((5632, 1024) o_proj, (5632, 1408) eh_proj, (5632, 2176) down_concat, (5632, 1280)
@@ -2661,7 +2661,7 @@ def _get_compiled_direct(
         direct_tactic = _fi_direct.DirectTactic(
             tactic.block_size, tactic.outputs_per_block, rows_per_block
         )
-        # Prefer FlashInfer 0.7.3's public dynamic-M API (`run_direct_dense`) when available
+        # Prefer FlashInfer's public dynamic-M API (`run_direct_dense`) when available
         # and `DirectDenseGemmKernel.__init__` no longer accepts `num_rows`.
         if _direct_supports_public_run() and not _direct_kernel_accepts_num_rows():
             with torch.cuda.device(cuda_device):

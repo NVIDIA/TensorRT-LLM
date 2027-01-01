@@ -260,23 +260,14 @@ class ModelLoader:
             setattr(quant_config, key, value)
         self.llm_args.quant_config = quant_config
 
-    def _is_mistral_large4_checkpoint(self) -> bool:
-        """Whether the model is a Mistral-Large-4 checkpoint read in the Mistral-native format."""
+    def _is_mistral_native_config_checkpoint(self) -> bool:
+        """Whether the model uses a Mistral-native params.json with a dedicated config class."""
         if self.llm_args.checkpoint_format not in (
                 CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3):
             return False
         from .._torch.models.checkpoints.mistral.config_loader import \
-            is_mistral_large4_checkpoint
-        return is_mistral_large4_checkpoint(self._model_dir)
-
-    def _is_mistral_5_flash_checkpoint(self) -> bool:
-        """Return whether the model is a Mistral 5 Flash checkpoint in Mistral-native format."""
-        if self.llm_args.checkpoint_format not in (
-                CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3):
-            return False
-        from .._torch.models.checkpoints.mistral.config_loader import \
-            is_mistral_5_flash_checkpoint
-        return is_mistral_5_flash_checkpoint(self._model_dir)
+            is_mistral_native_config_checkpoint
+        return is_mistral_native_config_checkpoint(self._model_dir)
 
     def _update_from_hf_quant_config(self) -> bool:
         """Update quant_config from the config file of pre-quantized HF checkpoint.
@@ -340,10 +331,9 @@ class ModelLoader:
         hf_config_path = f"{self._model_dir}/config.json"
         hf_quant_config = None
         hf_config = None
-        if (self._is_mistral_large4_checkpoint()
-                or self._is_mistral_5_flash_checkpoint()):
-            # Its params.json states the ModelOpt quantization a config.json
-            # would.
+        if self._is_mistral_native_config_checkpoint():
+            # MistralConfigLoader adapts params.json into a PretrainedConfig
+            # carrying the checkpoint's quantization_config.
             from .._torch.models.checkpoints.mistral.config_loader import \
                 MistralConfigLoader
             hf_config = MistralConfigLoader().load_pretrained_config(

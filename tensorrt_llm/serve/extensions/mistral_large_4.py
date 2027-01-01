@@ -14,10 +14,9 @@
 # limitations under the License.
 """Serving extension for Mistral Large 4 and Mistral 5 Flash checkpoints.
 
-Both model types follow the Mistral-native chat rules (``mistral_native``). On top of
-them, this extension states the tool-call id format and the server chat template it
-ignores, and mistral-common builds the grammar that forces a required or named tool
-call.
+Both model types follow the Mistral-native chat rules (``mistral_native``). This
+extension adds the tool-call ID format and ignores the server chat template.
+mistral-common builds the grammar that forces a required or named tool call.
 """
 
 from typing import Any, Optional
@@ -53,7 +52,7 @@ def native_tool_guided_decoding(request, tokenizer):
 
 @register_serving_extension(model_types=("mistral_large_4", "mistral_5_flash"))
 class MistralLarge4ServingExtension(MistralNativeServingExtension):
-    """Mistral Large 4's hooks on top of the Mistral-native chat rules.
+    """Mistral Large 4 and Mistral 5 Flash hooks on top of Mistral-native chat rules.
 
     It adds the forced tool-call grammar and where structured outputs start.
     """

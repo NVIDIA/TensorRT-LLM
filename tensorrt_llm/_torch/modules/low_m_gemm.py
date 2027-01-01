@@ -1058,6 +1058,45 @@ def lowm_mma_options() -> Tuple[bool, bool]:
     return is_blackwell_datacenter(), is_blackwell_datacenter()
 
 
+@functools.lru_cache(maxsize=None)
+def sm103_mhc_build_available(device: torch.device) -> bool:
+    """Check the device and the SM103 build target shared with mHC."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (10, 3):
+        return False
+    with torch.cuda.device(device):
+        return bool(torch.ops.trtllm.mhc_sm103_supported())
+
+
+def sm103_router_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Validate router inputs before selecting the vectorized kernel."""
+    return (
+        x.ndim == 2
+        and x.shape[0] in (2, 6)
+        and x.shape[1] == 5120
+        and x.dtype == torch.bfloat16
+        and x.device == weight.device
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and sm103_mhc_build_available(x.device)
+        and get_env_enable_pdl()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 16 == 0
+    )
+
+
+def sm103_o_a_tiles_tunable(rows: int, weight: torch.Tensor) -> bool:
+    """Offer two N tiles only for the six-row TP8 O-A projection."""
+    return (
+        rows == 6
+        and weight.shape == (1, 1024, 4096)
+        and weight.dtype == torch.float8_e4m3fn
+        and not torch.compiler.is_compiling()
+        and sm103_mhc_build_available(weight.device)
+        and get_env_enable_pdl()
+    )
+
+
 def lowm_tiles(n: int, rows: int, group_n: int = 0) -> int:
     """8-column tiles per CTA that let the MMA kernel swap its operands at <= 8 rows, else 1."""
     if 0 < rows <= 8 and lowm_mma_options()[1] and n % 16 == 0 and group_n % 16 == 0:

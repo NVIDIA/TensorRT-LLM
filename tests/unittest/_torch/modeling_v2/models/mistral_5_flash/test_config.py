@@ -184,7 +184,7 @@ def _assert_mistral_5_flash_fields(cfg: Mistral5FlashConfig) -> None:
 
     # MTP
     assert cfg.mtp_num_hidden_layers == 1
-    assert cfg.mtp_depth == 3
+    assert cfg.num_nextn_predict_layers == 3
     assert cfg.mtp_use_repeated_layer is True
     assert cfg.moe_shortcut_disable_mtp is True
 
@@ -211,16 +211,13 @@ def _assert_mistral_5_flash_fields(cfg: Mistral5FlashConfig) -> None:
 
 @pytest.mark.cpu_only
 def test_fold_hybrid_layer_pattern_92_to_56() -> None:
-    block_types, sublayer_indices, sublayer_to_block = fold_hybrid_layer_pattern(
-        DEFAULT_HYBRID_LAYER_PATTERN
-    )
+    block_types, sublayer_indices = fold_hybrid_layer_pattern(DEFAULT_HYBRID_LAYER_PATTERN)
     assert len(DEFAULT_HYBRID_LAYER_PATTERN) == 92
     assert len(block_types) == 56
     assert len(sublayer_indices) == 56
-    assert set(sublayer_to_block.keys()) == set(range(92))
-    assert max(sublayer_to_block.values()) == 55
-    for block_idx, sub_idx in enumerate(sublayer_indices):
-        assert sublayer_to_block[sub_idx] == block_idx
+    assert sublayer_indices[0] == 0
+    assert sublayer_indices[-1] == 91
+    assert sublayer_indices == sorted(sublayer_indices)
 
 
 @pytest.mark.cpu_only

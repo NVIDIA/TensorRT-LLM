@@ -59,8 +59,8 @@ across 36 shortcut-MoE layers, ``7.6%`` of balanced CTX GPU time / ``8.1%`` post
      SM103 Run ``744f6a46``/``9418f6b8``) proved:
      * FlashInfer's ``group_gemm_mxfp8_mxfp4_nt_groupwise`` (``Sm100ArrayTmaUmmaWarpSpecializedBlockScaled``)
        already sustains **`92.7%` of 5.0 PFLOPS W4A8 TC SOL** (`28.04 ms / 8K` across 72 calls),
-       is an opaque precompiled FlashInfer 0.7.3 C++ binary with NO activation/requant epilogue
-       hook, and FlashInfer 0.7.3's ``cute_dsl_fused_moe`` lacks ``ClampedRelu2`` (only >= 0.7.7).
+       is an opaque precompiled FlashInfer C++ binary with NO activation/requant epilogue
+       hook, and FlashInfer's ``cute_dsl_fused_moe`` does not expose ``ClampedRelu2`` on this path.
      * Attempting to replace FlashInfer's 2-SM FC1 with a Python CuTe-DSL kernel (`CTX_MOE_2CTA_PREFILL`,
        SM103 Runs ``744f6a46`` & ``9418f6b8``) regressed `2.0x-3.4x` (`0.735 ms -> 2.432 ms/L`),
        which is why `CTX_MOE_2CTA_PREFILL` is permanently refuted as a HARD NO-GO.
@@ -127,7 +127,7 @@ except ImportError:  # pragma: no cover - CPU-only environments without cutlass
 #: opt-in via ``"1"`` for diagnostics only.
 
 #: Optional future hook env toggle for FC1 epilogue fusion (honest SOL audit: defaults OFF ``"0"``
-#: because FlashInfer 0.7.3's 92.7%-SOL ``Sm100ArrayTmaUmmaWarpSpecializedBlockScaled`` exposes no
+#: because FlashInfer's 92.7%-SOL ``Sm100ArrayTmaUmmaWarpSpecializedBlockScaled`` exposes no
 #: BF16-bypass activation epilogue hook and standalone Python CuTe-DSL 2-CTA FC1 regressed 2.0-3.4x).
 
 #: Default CTA thread count for :class:`Sm103PrefillGatherSwizzleV2Kernel` (8 warps = 256 threads).

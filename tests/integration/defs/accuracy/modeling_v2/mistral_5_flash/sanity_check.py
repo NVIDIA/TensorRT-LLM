@@ -18,6 +18,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn.functional as F
 
+from .._env import scoped_env_overrides
 from .._extra_checks import sparse_topk_exceeded
 
 DEFAULT_INDEX_TOPK = 2048
@@ -149,18 +150,22 @@ def run_quick_sanity_check(
         "Compute 19 * 23 and give only the number:",
     ]
     passkey = "64829"
-    with LLM(
-        checkpoint_dir,
-        checkpoint_format="mistral",
-        modeling_v2="require",
-        tensor_parallel_size=tp_size,
-        moe_expert_parallel_size=ep_size,
-        enable_attention_dp=enable_attention_dp,
-        max_batch_size=4,
-        max_num_tokens=max(8192, long_context_tokens + 512),
-        max_seq_len=max(8192, long_context_tokens + 512),
-        kv_cache_config=KvCacheConfig(enable_block_reuse=False, free_gpu_memory_fraction=0.85),
-    ) as llm:
+    with (
+        scoped_env_overrides({}) as rank_env,
+        LLM(
+            checkpoint_dir,
+            checkpoint_format="mistral",
+            modeling_v2="require",
+            tensor_parallel_size=tp_size,
+            moe_expert_parallel_size=ep_size,
+            enable_attention_dp=enable_attention_dp,
+            max_batch_size=4,
+            max_num_tokens=max(8192, long_context_tokens + 512),
+            max_seq_len=max(8192, long_context_tokens + 512),
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False, free_gpu_memory_fraction=0.85),
+            env_overrides=rank_env,
+        ) as llm,
+    ):
         smoke_outputs = llm.generate(
             prompts, SamplingParams(temperature=0.0, top_k=1, max_tokens=24, logprobs=5)
         )

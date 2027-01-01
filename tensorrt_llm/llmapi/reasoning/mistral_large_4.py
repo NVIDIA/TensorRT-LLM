@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Reasoning parser for Mistral-Large-4's ``[THINK]`` sections."""
+"""Reasoning parser for Mistral Large 4 and Mistral 5 Flash ``[THINK]`` sections."""
 
 from typing import Any, Optional
 
@@ -22,11 +22,11 @@ from .registry import register_reasoning_parser
 
 @register_reasoning_parser("mistral_large_4", model_types=("mistral_large_4", "mistral_5_flash"))
 class MistralLarge4ReasoningParser(BaseReasoningParser):
-    """Reasoning parser for Mistral-Large-4.
+    """Reasoning parser for Mistral Large 4 and Mistral 5 Flash.
 
-    Mistral-Large-4 (mistral-common Tekken v15) writes its reasoning between
-    the control tokens ``[THINK]`` and ``[/THINK]``, and starts its tool calls
-    with ``[TOOL_CALLS]``. The rules follow vLLM's Mistral parser
+    Mistral Large 4 and Mistral 5 Flash (mistral-common Tekken v15) write their
+    reasoning between the control tokens ``[THINK]`` and ``[/THINK]``, and start
+    tool calls with ``[TOOL_CALLS]``. The rules follow vLLM's Mistral parser
     (``vllm/parser/mistral.py``):
 
     * the output starts as content; ``[THINK]`` opens reasoning and

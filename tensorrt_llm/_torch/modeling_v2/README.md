@@ -353,13 +353,23 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral 5 Flash (sm100, sm103, sm107) | MXFP4 default (`Mistral5FlashMxfp4ForConditionalGenerationV2` on sm100/sm107), SM103 TEP (`Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2`), SM103 DEP (`Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2`) | — | MXFP4 (`Mistral5FlashMxfp4ForCausalLM`, `Mistral5FlashMxfp4Sm103TepForCausalLM`, `Mistral5FlashMxfp4Sm103DepForCausalLM`, or composite with `disable_mm_encoder: true`) | Item scheduling (`supports_mm_encoder_item_scheduling=False`, vision tower encodes inline), encoder data parallelism (`supports_mm_encoder_data_parallel=False`, replicated vision tower), breakable prefill CUDA graphs (`supports_multimodal_breakable_cuda_graph=False`; decoders set `supports_prefill_cuda_graph=False`), uint8 media (`supports_vision_gpu_normalize=False`, mistral-common normalizes images on CPU); M-RoPE P→D handoff is not applicable (Pixtral 2D RoPE is vision-only) |
-| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
+| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | NVFP4 default on sm103 (TP4, TEP4 and DEP4, speculation off) | — |
 | Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode
-inline or with side-stream prefetch. They support neither
-item scheduling nor encoder CUDA graphs. A composite with `disable_mm_encoder`,
+inline or with side-stream prefetch. Neither supports item scheduling.
+
+The FP8 checkpoint also supports encoder CUDA graphs for images and video.
+Graphs are off by default. Disable side-stream prefetch before you enable graphs.
+For example, set `multimodal_config.encoder_cuda_graph.vision` to
+`{buckets: [[784, 1]], enable_padding: false}` for one 448 x 448 image.
+A pair specifies the total patch count and the number of frame groups.
+The tower runs eagerly when no bucket fits. The physical limit is 32768 patches.
+Padding reserves one of these patches. Automatic capture respects this limit.
+Use at most 32767 real patches per explicit padded bucket.
+
+A composite with `disable_mm_encoder`,
 such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`, builds no
 tower and serves text only. Admission refuses media and attached
 embeddings one request at a time.
