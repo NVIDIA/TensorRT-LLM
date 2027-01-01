@@ -3487,6 +3487,15 @@ def _current_stream(device: torch.device) -> cuda.CUstream:
     return cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
 
 
+def _compile_stream() -> cuda.CUstream:
+    """The stream argument of a compile; each call gives its own stream.
+
+    The CuTe DSL puts the compile values in the name of the compiled function. The current stream
+    would give the name, and the key in the CuTe DSL file cache, a value that changes between processes.
+    """
+    return cuda.CUstream(0)
+
+
 @process_built("fp8_block_scale_low_m_gemm")
 def _compiled_kernel(n: int, k: int, tactic: LowMTactic, use_pdl: bool, gated: bool, sigmoid: bool):
     kernel = Fp8BlockScaleLowMGemmKernel(n, k, tactic, use_pdl, gated=gated, sigmoid=sigmoid)
@@ -3496,7 +3505,7 @@ def _compiled_kernel(n: int, k: int, tactic: LowMTactic, use_pdl: bool, gated: b
         _dummy_ptr(cutlass.Uint8),
         _dummy_ptr(cutlass.BFloat16),
         Int32(1),
-        _current_stream(torch.device("cuda")),
+        _compile_stream(),
     )
     if gated:
         return cute.compile(
@@ -3517,7 +3526,7 @@ def _compiled_nvfp4_kernel(n: int, k: int, tactic: LowMTactic, use_pdl: bool):
         _dummy_ptr(cutlass.Uint8),
         _dummy_f32_ptr(),
         Int32(1),
-        _current_stream(torch.device("cuda")),
+        _compile_stream(),
     )
 
 
@@ -3530,7 +3539,7 @@ def _compiled_quant(k: int, sf_blocks: int, use_pdl: bool):
         _dummy_ptr(cutlass.Float8E4M3FN),
         _dummy_ptr(cutlass.Uint8),
         Int32(1),
-        _current_stream(torch.device("cuda")),
+        _compile_stream(),
     )
 
 
@@ -3552,7 +3561,7 @@ def _compiled_mid_kernel(
         _dummy_ptr(cutlass.Uint8),
         _dummy_ptr(cutlass.Uint8),
     )
-    tail = (Int32(1), _current_stream(torch.device("cuda")))
+    tail = (Int32(1), _compile_stream())
     if nvfp4_out:
         return cute.compile(
             kernel.call_nvfp4,
