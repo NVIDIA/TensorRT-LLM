@@ -335,12 +335,30 @@ def test_ranks_that_disagree_about_capacity_only_are_rejected(
 
 
 @pytest.mark.parametrize(
+    "declared, capacity_only, mirrored",
+    [(True, False, True), (True, True, False), (1, False, False), (False, False, False)],
+)
+def test_the_manager_mirrors_the_private_loop_stream_request(
+    monkeypatch, declared, capacity_only, mirrored
+):
+    """Only an explicit True counts, and a capacity-only worker's is ignored."""
+    monkeypatch.setattr(connector, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(connector, "mpi_world_size", lambda: 1)
+    worker = ReservationWorker()
+    worker.wants_private_loop_stream = declared
+    monkeypatch.setattr(type(worker), "capacity_only", capacity_only, raising=False)
+    manager = connector.KvCacheConnectorManager(worker, ReservationScheduler())
+    assert manager.wants_private_loop_stream is mirrored
+
+
+@pytest.mark.parametrize(
     "index, declaration, consequence",
     [
         (2, "requires_block_aligned_reuse", "prefixes of different lengths"),
         (3, "drops_reuse_match_backoff", "prefixes of different lengths"),
         (4, "requires_completion_reservation", "admit different requests"),
         (5, "reports_failed_loads", "poll for failed loads"),
+        (6, "wants_private_loop_stream", "different CUDA streams"),
     ],
 )
 def test_a_split_declaration_names_its_own_consequence(

@@ -289,18 +289,29 @@ def test_vision_gpu_normalize_requires_model_opt_in(
         assert processor.kwargs["vision_gpu_normalize"] is (enabled and capability is True)
 
 
+@pytest.mark.parametrize("checkpoint_format", ["HF", "mistral"])
 @pytest.mark.parametrize("capability", [None, False, True])
 @pytest.mark.parametrize("enabled", [None, False, True])
 def test_vision_gpu_normalize_uses_processor_opt_in_without_model_class(
     config_loads: list[str],
     monkeypatch: pytest.MonkeyPatch,
+    checkpoint_format: str,
     capability: bool | None,
     enabled: bool | None,
 ) -> None:
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import MistralConfigLoader
+
     def _get_model_architecture(_config):
         raise RuntimeError("unregistered model")
 
     monkeypatch.setattr(models_mod, "get_model_architecture", _get_model_architecture)
+    monkeypatch.setattr(
+        MistralConfigLoader,
+        "load",
+        lambda self, path: SimpleNamespace(
+            pretrained_config=SimpleNamespace(architectures=["FakeForConditionalGeneration"])
+        ),
+    )
     monkeypatch.setattr(
         router_index_mod, "modeling_v2_input_processor", lambda config: _RecordingInputProcessor
     )
@@ -309,9 +320,54 @@ def test_vision_gpu_normalize_uses_processor_opt_in_without_model_class(
             _RecordingInputProcessor, "supports_vision_gpu_normalize", capability, raising=False
         )
     options = {} if enabled is None else {"vision_gpu_normalize": enabled}
-    processor = create_input_processor("/ckpt", object(), **options)
+    processor = create_input_processor(
+        "/ckpt", object(), checkpoint_format=checkpoint_format, **options
+    )
     assert isinstance(processor, _RecordingInputProcessor)
     if enabled is None:
         assert "vision_gpu_normalize" not in processor.kwargs
     else:
         assert processor.kwargs["vision_gpu_normalize"] is (enabled and capability is True)
+
+
+@pytest.mark.parametrize("supports_cache", [False, True])
+def test_mistral_native_processor_honors_tokenization_cache_and_skips_remote_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    supports_cache: bool,
+) -> None:
+    from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import MistralConfigLoader
+
+    lock_calls: list[str] = []
+
+    def _forbid_lock():
+        lock_calls.append("locked")
+        return nullcontext()
+
+    class _MistralV2Processor(_RecordingInputProcessor):
+        supports_tokenization_cache = supports_cache
+
+    monkeypatch.setattr(model_config_mod, "hf_remote_code_lock", _forbid_lock)
+    monkeypatch.setattr(
+        MistralConfigLoader,
+        "load",
+        lambda self, path: SimpleNamespace(
+            pretrained_config=SimpleNamespace(
+                architectures=["Mistral5FlashForConditionalGeneration"]
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        router_index_mod, "modeling_v2_input_processor", lambda config: _MistralV2Processor
+    )
+    processor = create_input_processor(
+        "/ckpt",
+        object(),
+        checkpoint_format="mistral",
+        enable_tokenization_cache=True,
+    )
+    assert isinstance(processor, _MistralV2Processor)
+    assert lock_calls == []
+    if supports_cache:
+        assert processor.kwargs["enable_tokenization_cache"] is True
+    else:
+        assert "enable_tokenization_cache" not in processor.kwargs

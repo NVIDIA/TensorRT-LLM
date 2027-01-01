@@ -22,31 +22,46 @@ trio = ["trio (>=0.32.0)"]
 
 [[package]]
 name = "av"
-version = "19.1.0"
+version = "19.2.0"
 description = "Pythonic bindings for FFmpeg's libraries."
 optional = false
-python-versions = ">=3.12"
+python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "av-19.1.0-cp312-abi3-macosx_11_0_x86_64.whl", hash = "sha256:e4fb20a760c25339253716d4b5e726bbd5a6d0738116a97cc944378f42086940"},
-    {file = "av-19.1.0-cp312-abi3-macosx_14_0_arm64.whl", hash = "sha256:13cc54108dbbc010a15d94692319dd4184ec21cba46616f0517bf589dbdf8143"},
-    {file = "av-19.1.0-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:b12898d1d6179ebd544e9b10b857396f9656cb654c3c2ae0056772c06c10ddf0"},
-    {file = "av-19.1.0-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:11b038fd6a842030fb7d2bc9bb43c1fe3fe57009f98fe7c9ac9a5c26e1c4c190"},
-    {file = "av-19.1.0-cp312-abi3-manylinux_2_31_armv7l.whl", hash = "sha256:dbd2f029659b1fa64ca56f4b6202829d344e9fd30714c6f1006013ae45f46685"},
-    {file = "av-19.1.0-cp312-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:488f6867ac51c1adc273fa239879156976a04d708591bb34efae399247685d8f"},
-    {file = "av-19.1.0-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d3015d48cbd51c52c5b861a8c58209e854a3dd8f619e9635cc7fc61916b63c04"},
-    {file = "av-19.1.0-cp312-abi3-win_amd64.whl", hash = "sha256:08f65c244f6101d295d0562d7fccec842322c6835559054408d5a07a47b85bd7"},
-    {file = "av-19.1.0-cp312-abi3-win_arm64.whl", hash = "sha256:021cf07707dc46d9ca5ad5827b9aaecb790e7ed700ac7d93e5bf29940569605c"},
-    {file = "av-19.1.0-cp314-cp314t-macosx_11_0_x86_64.whl", hash = "sha256:7a0a7e9260bcae6d8691db2234f7dda2384cdcc03181b0601b9be0522c0a5112"},
-    {file = "av-19.1.0-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:e92c78db0059ae11956c4f54c9e6109e382c848c3989eec648988a36159881c5"},
-    {file = "av-19.1.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:d448f2f669d56cf205495429484bdd4ce6c4e838f7efee74695691e5de1700ff"},
-    {file = "av-19.1.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:319f41e81f0675dd3bdfe18074e07469fa9a8a85cbdb255a0abd27738f5bc02e"},
-    {file = "av-19.1.0-cp314-cp314t-manylinux_2_31_armv7l.whl", hash = "sha256:10cef4b8049bf7d77942e8c16e0a3aec8fd31c38df6c1eb9eee3756d9f05ace5"},
-    {file = "av-19.1.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:af06f019cb7522588f6373ca8597bb0ac08e17b89cb1967fb408195414f22f8a"},
-    {file = "av-19.1.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:bd8847508982111a83213089410682c4bd787c72ad0661a9fb29077d87d7f17e"},
-    {file = "av-19.1.0-cp314-cp314t-win_amd64.whl", hash = "sha256:5e3f2e87b4ece592a9df80081a97ec0baf549474d55011a287ea113420e2e10a"},
-    {file = "av-19.1.0-cp314-cp314t-win_arm64.whl", hash = "sha256:7ea3e6954b0231e8cc1f968c31d6b236f6b0ff0b7f21705e6122f23828ec8558"},
-    {file = "av-19.1.0.tar.gz", hash = "sha256:ad3b5d28670c1fe1ea8d4754f723ed9a05748fc882ff1af41455c9c76e6262b8"},
+    {file = "av-19.2.0-cp311-cp311-macosx_11_0_x86_64.whl", hash = "sha256:2d8c9ca5922429163f3d8ef67d6f301d84b789ab2a5818e33dcd78ea94ef8b84"},
+    {file = "av-19.2.0-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:7970e2c6d759c2b000d9ad5ae9ed544370f6713267183c7bfe157a14cf60b456"},
+    {file = "av-19.2.0-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:f7e669ca0b73f32bf56ca45998d962377b7816200a9e4af185a27670c0ec0b96"},
+    {file = "av-19.2.0-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:dd14a44b43a5ebe3afe6699576f2482e494cfb2688f1943e26bf4f0f0ce8fb6d"},
+    {file = "av-19.2.0-cp311-cp311-musllinux_1_2_aarch64.whl", hash = "sha256:c5674e080f9d6b24365e5206a26ca5ad49fe90ca708cbbcbc10e646fee8e17be"},
+    {file = "av-19.2.0-cp311-cp311-musllinux_1_2_x86_64.whl", hash = "sha256:b79ecd5cf73ded571ebf8cc18dfc25761bae886ff0cd29ac4347a68e8717ef78"},
+    {file = "av-19.2.0-cp311-cp311-win_amd64.whl", hash = "sha256:4a8c6a2e466f821e1c7ed1a39b38c2b954672df8caaee82c5e38555a90b6f34f"},
+    {file = "av-19.2.0-cp312-abi3-macosx_11_0_x86_64.whl", hash = "sha256:c87f6ea20789fd0611fa98f230fa9c991c87d4c523338641df5e9c60d5785497"},
+    {file = "av-19.2.0-cp312-abi3-macosx_14_0_arm64.whl", hash = "sha256:ec856e96fcee53d1418a12866b39345821308973dfdc6ad67ad04c83afe65fbd"},
+    {file = "av-19.2.0-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:84f539b59dbf12637aa80740ce5f9e266a87755563921200f60344f4d069defd"},
+    {file = "av-19.2.0-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:404fbc7d2aae83dc42a7120ec8b1f75e37d97fb39dcf3cb86ee29d712a6cff59"},
+    {file = "av-19.2.0-cp312-abi3-manylinux_2_31_armv7l.whl", hash = "sha256:a470821c2fe79f53e2a608ea48515e901890c49346b88645eb068488e981c0d6"},
+    {file = "av-19.2.0-cp312-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:7c5b59ff703f4c3cf1a5831990e58f09308ce389f3edb891947a5b6bf0246b23"},
+    {file = "av-19.2.0-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:419e16702921291684d5f38431cae43f9c3b0e0765cf0153f0040a3ad6cf61b0"},
+    {file = "av-19.2.0-cp312-abi3-win_amd64.whl", hash = "sha256:032ecdf25012d00c3252b7ed57f5f1181df7f9c883c957e8632137abd639f892"},
+    {file = "av-19.2.0-cp312-abi3-win_arm64.whl", hash = "sha256:74180b861b45d0646a63e474398494d1ba05d5c3e73f9869ef707a335ab62868"},
+    {file = "av-19.2.0-cp314-cp314t-macosx_11_0_x86_64.whl", hash = "sha256:db6f5b313f1b0c2bf2b4f6532f2ad94456daf9f98a73aca0597c8a342b59eea7"},
+    {file = "av-19.2.0-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:1898cbd5cccea8bfe857b610447d74beec38d101e33bb5c229b20d678b8c002a"},
+    {file = "av-19.2.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:157c82c42aef3309b906f54355b64ab32d113645b0b3e6046611c7152e38f7a2"},
+    {file = "av-19.2.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:7bca192ac464c4656d40bfff8c278607fab468e47b6dd111edfc058f845cef4c"},
+    {file = "av-19.2.0-cp314-cp314t-manylinux_2_31_armv7l.whl", hash = "sha256:ba667bd5e459773d7b044fa66e2cb7430cad4b255893f52af626a91308078bd3"},
+    {file = "av-19.2.0-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:f4c780dde63b2cfa6cbd01a1f3b7a67a5f6335eea8ba344b69cee94e40012fc8"},
+    {file = "av-19.2.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:89eda6160699254e6430242dee1ca56bac2caa215ac5814faa5974120cfc0407"},
+    {file = "av-19.2.0-cp314-cp314t-win_amd64.whl", hash = "sha256:af0bf5a7163bfab190209d563ee0798dcae459bfa1bdeb3a400afc6b6be9634b"},
+    {file = "av-19.2.0-cp314-cp314t-win_arm64.whl", hash = "sha256:3c9b522008d59e178db6163b94e9bfd53ad7839633553ca2986779a4925001be"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-macosx_11_0_x86_64.whl", hash = "sha256:5de68cbce7665caa4a3fd7ae11d568a5e06f148fc2754bc2915d68b9d984e191"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-macosx_14_0_arm64.whl", hash = "sha256:d9d9fca90aa051821fbd701d1ce1823f74cb538d400e231c1f8346b4cc618a69"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-manylinux_2_28_aarch64.whl", hash = "sha256:499769f987acaf041e36b8f949a4617a7aaf199d5af0712779d125aad08d12c5"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-manylinux_2_28_x86_64.whl", hash = "sha256:b069c9c11045a8f177772e336116d1458b27ebee92704331bdf285f124a7243a"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-musllinux_1_2_aarch64.whl", hash = "sha256:72896efc126cde95173fcf06b4d7cfd2b5336dbd354d6cc5fa47b95158b6ffce"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-musllinux_1_2_x86_64.whl", hash = "sha256:bbe2c154504567a4dc495d9a891e66b9d55df6ca9e924cac1ffc3b5010a25329"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-win_amd64.whl", hash = "sha256:b34cb2f234f9081cc87f0882c5056a6a2d0c0b14121d34ec9d9a347f5d3be5a9"},
+    {file = "av-19.2.0-cp315-abi3.abi3t-win_arm64.whl", hash = "sha256:47a89e4034d35ecfc4a5ac0516084f229f5efb8701a8e80afb83dea1309d6c30"},
+    {file = "av-19.2.0.tar.gz", hash = "sha256:09f147ccf281f3e71d111fbe045cee02b023d6a6bd8447b167c126cbe0fe0d6f"},
 ]
 
 [[package]]
@@ -365,14 +380,14 @@ files = [
 
 [[package]]
 name = "huggingface-hub"
-version = "2.8.0"
+version = "2.9.0"
 description = "Client library to download and publish models, datasets and other repos on the huggingface.co hub"
 optional = false
 python-versions = ">=3.10.0"
 groups = ["main"]
 files = [
-    {file = "huggingface_hub-2.8.0-py3-none-any.whl", hash = "sha256:e70940e7dda7b2c49d5bfe521d380501322ba9b96c33745318ffd902793c5ad6"},
-    {file = "huggingface_hub-2.8.0.tar.gz", hash = "sha256:4c14389247457225fa4f2eddbf59d39ec7fa5dcaec3d5d3aa641df19f443fa3e"},
+    {file = "huggingface_hub-2.9.0-py3-none-any.whl", hash = "sha256:ef7a99c29ce9320f07957d608362496454dfaf1700d3e924d6a663ca762b3a35"},
+    {file = "huggingface_hub-2.9.0.tar.gz", hash = "sha256:08e97630ce5248b617c0a686a3be71763c64a2722e985866a8100efccb8ea68e"},
 ]
 
 [package.dependencies]
@@ -1430,4 +1445,4 @@ files = [
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "a9ca4e56fa3f90079dae3490ef5502bc07814e8d1acadd19a9b7d6a1c2af71d2"
+content-hash = "ebaa00b959b1a702c4b08dd42e2a260de430a51301871d95606861ae9cacc7c6"

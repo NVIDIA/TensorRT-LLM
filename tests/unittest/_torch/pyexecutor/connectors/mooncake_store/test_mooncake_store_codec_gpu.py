@@ -203,8 +203,6 @@ def make_llm_args():
             connector="mooncake-store",
             mooncake_store=SimpleNamespace(
                 run_dir=None,
-                host_tier_chain=False,
-                exclusive_pool=False,
                 local_reuse_backoff="off",
             ),
         ),

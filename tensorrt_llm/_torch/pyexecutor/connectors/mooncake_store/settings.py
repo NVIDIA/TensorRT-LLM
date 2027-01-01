@@ -67,24 +67,27 @@ def apply_effective_settings(llm_args: "TorchLlmArgs") -> None:
     path = os.getenv(CONFIG_PATH_ENV) or provisioned_config_path(
         pool.run_dir if pool is not None else None
     )
-    effective = _read_client_config(path) if path else None
+    effective = _read_client_config(path, pool) if path else None
     if pool is not None and effective is not None:
         _restate_pool_block(pool, effective, path)
 
     kv_cache_config = llm_args.kv_cache_config
     if kv_cache_config is None:
         return
-    # The role comes from the client config where there is one to read, and
-    # from the block otherwise; a pool `trtllm-serve` has yet to provision
-    # offers neither, and is settled in `create_py_executor` against the
-    # worker it built.
-    role = effective.role if effective is not None else None
-    if role is None and pool is not None:
-        role = StoreRole(pool.role)
+    # The role and the chain come from the client config where there is one to
+    # read, as the workers take them, and from the block otherwise; a pool
+    # `trtllm-serve` has yet to provision offers neither, and is settled in
+    # `create_py_executor` against the worker it built.
+    if effective is not None:
+        role, chain = effective.role, effective.host_tier_chain
+    elif pool is not None:
+        role, chain = StoreRole(pool.role), pool.host_tier_chain
+    else:
+        role, chain = None, False
     if role is not None and role.transfers:
         apply_transferring_role_overrides(
             kv_cache_config,
-            keep_host_tier=pool is not None and pool.host_tier_chain and role.saves,
+            keep_host_tier=chain and role.saves,
         )
 
 
@@ -177,14 +180,16 @@ def disable_partial_reuse(kv_cache_config: "KvCacheConfig") -> None:
     kv_cache_config.enable_partial_reuse = False
 
 
-def _read_client_config(path: str) -> Optional[MooncakeStoreConnectorConfig]:
+def _read_client_config(
+    path: str, pool: Optional["MooncakeStoreConfig"] = None
+) -> Optional[MooncakeStoreConnectorConfig]:
     """The config at `path` as the workers will read it, or `None` if it will not.
 
     An unreadable config is left to the workers, which fail on it with the path
     and the parse error in hand.
     """
     try:
-        return MooncakeStoreConnectorConfig.from_file(path)
+        return MooncakeStoreConnectorConfig.from_file(path, pool)
     except (OSError, ValueError) as exc:
         logger.warning(
             f"mooncake-store: {path} could not be read ({exc}), so "
@@ -225,6 +230,13 @@ def _restate_pool_block(
         ("async_load", effective.async_load, pool.async_load),
         ("async_load_workers", effective.async_load_workers, pool.async_load_workers),
         ("group_blocks", effective.group_blocks, pool.group_blocks),
+        ("host_tier_chain", effective.host_tier_chain, pool.host_tier_chain),
+        ("exclusive_pool", effective.exclusive_pool, pool.exclusive_pool),
+        (
+            "exclusive_delete_delay_s",
+            effective.exclusive_delete_delay_s,
+            pool.exclusive_delete_delay_s,
+        ),
     )
     # Settings where `None` means off rather than "not stated", so a config
     # that leaves one out restates the block to off.

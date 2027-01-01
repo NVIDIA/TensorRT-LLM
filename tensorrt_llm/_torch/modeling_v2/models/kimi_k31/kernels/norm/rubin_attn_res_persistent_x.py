@@ -378,7 +378,9 @@ def _bar_sync_all(*, loc=None, ip=None):
 
 @dsl_user_op
 def _bar_sync_consumers(*, loc=None, ip=None):
-    _asm_se(None, [], f"bar.sync {_NAMED_BARRIER}, {_CONSUMER_THREADS};", "", loc=loc, ip=ip)
+    _asm_se(
+        None, [], f"barrier.cta.sync {_NAMED_BARRIER}, {_CONSUMER_THREADS};", "", loc=loc, ip=ip
+    )
 
 
 @dsl_user_op
