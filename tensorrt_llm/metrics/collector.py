@@ -16,20 +16,21 @@
 
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from functools import partial
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, TypeVar, Union
 
 from tensorrt_llm.logger import logger
 
 from .enums import MetricNames
 from .perf import (FINISH_REASON_LABEL, KV_MOVEMENT_WINDOW_FIELDS,
-                   PerfMetricsCollector, PerfMetricsRecord,
+                   PerfMetricsCollector, PerfMetricsRecord, _freeze,
                    kv_cache_utilization, kv_pool_rows, pool_counts,
                    total_pool_count)
 
 if TYPE_CHECKING:
     from prometheus_client import CollectorRegistry, Counter
+    from prometheus_client.metrics import MetricWrapperBase
 
     from tensorrt_llm.llmapi.llm_args import BaseLlmArgs
 
@@ -84,6 +85,26 @@ def speculative_config_info(args: "BaseLlmArgs") -> Optional[Dict[str, str]]:
     if draft_model is not None:
         speculative_config["spec_draft_model"] = str(draft_model)
     return speculative_config
+
+
+_Metric = TypeVar("_Metric", bound="MetricWrapperBase")
+_JSON_SCALARS = (int, float, str, bool, type(None))
+
+
+def _has_json_values(values: Iterable[object]) -> bool:
+    for value in values:
+        kind = type(value)
+        if kind in _JSON_SCALARS:
+            continue
+        if kind is dict:
+            if not _has_json_values(value.values()):
+                return False
+        elif kind is list:
+            if not _has_json_values(value):
+                return False
+        else:
+            return False
+    return True
 
 
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.10.0rc1/vllm/engine/metrics.py#L30
@@ -175,6 +196,7 @@ class PrometheusExposure:
                     f"{name} must be strictly increasing, got {buckets}.")
         self.last_log_time = time.time()
         self.labels = labels
+        self._child_labelnames: dict["MetricWrapperBase", tuple[str, ...]] = {}
         self._last_rank_snapshots: dict[str, object] = {}
         iteration_labelnames = (*self.labels, self.labelname_dp_rank)
         self.metric_prefix = "trtllm_"
@@ -908,6 +930,8 @@ class PrometheusExposure:
         global_rank = values.get("globalRank")
         if global_rank is None:
             return
+        if isinstance(global_rank, (list, dict)):
+            global_rank = _freeze(global_rank)
         labels = {"global_rank": str(global_rank)}
         for field, gauge in self._loop_gauges.items():
             value = values.get(field)
@@ -1119,27 +1143,47 @@ class PrometheusExposure:
                 self._log_counter(self.kv_cache_tier_moved_bytes,
                                   movement_labels, delta * slot_bytes)
 
-    def _label_merge(self, labels: Dict[str, str]) -> Dict[str, str]:
-        if labels is None or len(labels) == 0:
-            return self.labels
-        return {**self.labels, **labels}
+    def _metric_child(self,
+                      metric: _Metric,
+                      labels: dict[str, str] | None = None) -> _Metric:
+        labels = self.labels | labels if labels else self.labels
+        # Prometheus stores children by string value in label declaration
+        # order. Use its cache so that remove() and clear() also apply here.
+        try:
+            names = self._child_labelnames.get(metric)
+        except TypeError:  # Unhashable metric.
+            return metric.labels(**labels)
+        if names is None:
+            # Use public lookups if the client lacks either private field.
+            names = getattr(metric, "_labelnames",
+                            ()) if hasattr(metric, "_metrics") else ()
+            self._child_labelnames[metric] = names
+        if labels and tuple(labels) == names:
+            values = tuple(map(str, labels.values()))
+            child = metric._metrics.get(values)
+            if child is not None:
+                return child
+            return metric.labels(*values)
+        return metric.labels(**labels)
 
     def _log_counter(self, counter, labels: Dict[str, str],
                      data: Union[int, float]) -> None:
         # Convenience function for logging to counter.
-        counter.labels(**self._label_merge(labels)).inc(data)
+        self._metric_child(counter, labels).inc(data)
 
     def _log_histogram(self,
                        histogram,
                        data: Union[int, float],
                        labels: dict[str, str] | None = None) -> None:
         # Convenience function for logging to histogram.
-        histogram.labels(**self._label_merge(labels)).observe(data)
+        self._metric_child(histogram, labels).observe(data)
 
     def _cache_level_labels(self, level: int,
                             level_tiers: Optional[List[str]]) -> Dict[str, str]:
         tier = level_tiers[level] if level_tiers and level < len(
             level_tiers) else ""
+        if isinstance(tier, (list, dict)):
+            tier = str(_freeze(tier))
         return {
             self.labelname_cache_level: str(level),
             self.labelname_cache_tier: tier,
@@ -1158,9 +1202,10 @@ class PrometheusExposure:
         rank_labels = {self.labelname_dp_rank: rank}
         if rank not in self._registered_cache_levels:
             for level in range(len(counts)):
-                self.counter_tokens_cached_prompt_by_tier.labels(
-                    **self.labels, **rank_labels,
-                    **self._cache_level_labels(level, level_tiers))
+                self._metric_child(self.counter_tokens_cached_prompt_by_tier, {
+                    **rank_labels,
+                    **self._cache_level_labels(level, level_tiers)
+                })
             self._registered_cache_levels.add(rank)
         for level, count in enumerate(counts):
             if count > 0:
@@ -1183,8 +1228,8 @@ class PrometheusExposure:
             self.labelname_cache_tier: "connector",
         }
         if rank not in self._registered_connector_cache_tier:
-            self.counter_tokens_cached_prompt_by_tier.labels(
-                **self._label_merge(labels))
+            self._metric_child(self.counter_tokens_cached_prompt_by_tier,
+                               labels)
             self._registered_connector_cache_tier.add(rank)
         if count > 0:
             self._log_counter(self.counter_tokens_cached_prompt_by_tier, labels,
@@ -1195,7 +1240,7 @@ class PrometheusExposure:
                    data: Union[int, float],
                    labels: dict[str, str] | None = None) -> None:
         # Convenience function for logging to gauge.
-        gauge.labels(**self._label_merge(labels)).set(data)
+        self._metric_child(gauge, labels).set(data)
 
     def _shared_prefix_attn_counters(self) -> Dict[str, "Counter"]:
         """The shared-prefix attention counters, registered on first use.
@@ -1294,7 +1339,12 @@ class PrometheusExposure:
 
     def log_iteration_stats(self, iteration_stats: dict) -> None:
         """Compatibility adapter for legacy iteration dictionaries."""
-        self.emit(PerfMetricsCollector.collect_iteration(iteration_stats))
+        # Synchronous exposure reads the engine row before the caller can
+        # reuse it. Keep record validation for non-JSON values.
+        if _has_json_values(iteration_stats.values()):
+            self._expose_iteration_stats(iteration_stats)
+        else:
+            self.emit(PerfMetricsCollector.collect_iteration(iteration_stats))
 
     def _expose_request_metrics(self, metrics_dict: dict) -> None:
         """Log per-request metrics from TRTLLM engine responses.
@@ -1555,9 +1605,9 @@ class PrometheusExposure:
         spec_stats = iteration_stats.get("specDecodingStats")
         if spec_stats is not None:
             # Expose zero counters even when the report contains only rejected drafts.
-            self.counter_spec_decode_num_draft_tokens.labels(**self.labels)
-            self.counter_spec_decode_num_accepted_tokens.labels(**self.labels)
-            self.counter_spec_decode_num_drafts.labels(**self.labels)
+            self._metric_child(self.counter_spec_decode_num_draft_tokens)
+            self._metric_child(self.counter_spec_decode_num_accepted_tokens)
+            self._metric_child(self.counter_spec_decode_num_drafts)
             rounds = spec_stats.get("numRequestsWithDraftTokens", 0)
             if rounds > 0:
                 self._log_counter(self.counter_spec_decode_num_drafts, {},
@@ -1683,7 +1733,8 @@ class PrometheusExposure:
                 self._log_gauge(self.kv_cache_movement_window_blocks_by_pool,
                                 math.nan if count is None else count,
                                 labels={
-                                    **labels, "pool_group": str(group)
+                                    **rank_labels, "pool_group": str(group),
+                                    "operation": operation
                                 })
             total = total_pool_count(counts) if movements is not None else None
             self._log_gauge(self.kv_cache_movement_window_blocks,

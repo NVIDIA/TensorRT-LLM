@@ -184,6 +184,13 @@ def test_ltx23_cache_dit_numerics_and_real_hits(
             cached(video, audio, text_cache=text_cache)
         assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
     enabled = enable_cache_dit_for_ltx2(SimpleNamespace(transformer=cached), cfg)
+    cacheable_block_calls = 0
+
+    def _count_cacheable_block(_module, _args) -> None:
+        nonlocal cacheable_block_calls
+        cacheable_block_calls += 1
+
+    hook = cached.transformer_blocks[1].register_forward_pre_hook(_count_cacheable_block)
     try:
         enabled.refresh(4)
         with torch.inference_mode():
@@ -203,7 +210,9 @@ def test_ltx23_cache_dit_numerics_and_real_hits(
         hits = _total_accumulated_cached_steps(stats)
         # With warmup disabled, the first call fills the cache and the next three hit.
         assert hits == (0 if full_compute else 3)
+        assert cacheable_block_calls == (4 if full_compute else 1)
     finally:
+        hook.remove()
         enabled.disable()
 
 
@@ -260,7 +269,11 @@ def _suppress_stdlib_logging_for_cache_dit():
 
 
 def _total_accumulated_cached_steps(stats: dict) -> int:
-    """Sum cached steps across CacheDiTAccelerator.get_stats() values.
+    """Sum cached steps across distinct Cache-DiT contexts in get_stats() values.
+
+    ``cache_dit.summary(transformer)`` appends a transformer-level ``CacheStats``
+    after the block-group entries for the same context. Count each named context
+    once per transformer.
 
     Counts both accumulated_cached_steps (single-pass / batched-CFG models) and
     cfg_accumulated_cached_steps (models with has_separate_cfg=True, e.g. Qwen-Image
@@ -269,7 +282,14 @@ def _total_accumulated_cached_steps(stats: dict) -> int:
     total = 0
     for _key, val in stats.items():
         entries = val if isinstance(val, list) else [val]
+        seen_contexts: set[str] = set()
         for entry in entries:
+            cache_options = getattr(entry, "cache_options", None)
+            context_name = cache_options.get("name") if isinstance(cache_options, dict) else None
+            if context_name is not None:
+                if context_name in seen_contexts:
+                    continue
+                seen_contexts.add(context_name)
             if hasattr(entry, "accumulated_cached_steps"):
                 total += int(entry.accumulated_cached_steps)
             if hasattr(entry, "cfg_accumulated_cached_steps"):
@@ -364,6 +384,87 @@ class TestSplitWan22InferenceSteps:
         high, low = split_wan22_inference_steps(pipeline, 2)
         assert high == 0
         assert low == 2
+
+
+@pytest.mark.cpu_only
+class TestTotalAccumulatedCachedSteps:
+    def test_deduplicates_block_and_transformer_summary_entries(self):
+        from cache_dit.summary import CacheStats
+
+        single_group = {
+            "transformer_0": [
+                CacheStats(
+                    cache_options={"name": "transformer_blocks_1"},
+                    accumulated_cached_steps=3,
+                ),
+                CacheStats(
+                    cache_options={"name": "transformer_blocks_1"},
+                    accumulated_cached_steps=3,
+                ),
+            ]
+        }
+        assert _total_accumulated_cached_steps(single_group) == 3
+
+        two_groups = {
+            "transformer_0": [
+                CacheStats(
+                    cache_options={"name": "single_transformer_blocks_1"},
+                    accumulated_cached_steps=2,
+                ),
+                CacheStats(
+                    cache_options={"name": "transformer_blocks_2"},
+                    accumulated_cached_steps=4,
+                ),
+                CacheStats(
+                    cache_options={"name": "single_transformer_blocks_1"},
+                    accumulated_cached_steps=2,
+                ),
+            ]
+        }
+        assert _total_accumulated_cached_steps(two_groups) == 6
+
+        separate_cfg = {
+            "transformer_0": [
+                CacheStats(
+                    cache_options={"name": "transformer_blocks_3"},
+                    accumulated_cached_steps=2,
+                    cfg_accumulated_cached_steps=3,
+                ),
+                CacheStats(
+                    cache_options={"name": "transformer_blocks_3"},
+                    accumulated_cached_steps=2,
+                    cfg_accumulated_cached_steps=3,
+                ),
+            ]
+        }
+        assert _total_accumulated_cached_steps(separate_cfg) == 5
+
+    def test_sums_distinct_transformers(self):
+        from cache_dit.summary import CacheStats
+
+        stats = {
+            "transformer_0": [
+                CacheStats(cache_options={"name": "blocks_1"}, accumulated_cached_steps=2),
+                CacheStats(cache_options={"name": "blocks_1"}, accumulated_cached_steps=2),
+            ],
+            "transformer_1": [
+                CacheStats(cache_options={"name": "blocks_2"}, accumulated_cached_steps=4),
+                CacheStats(cache_options={"name": "blocks_2"}, accumulated_cached_steps=4),
+            ],
+        }
+        assert _total_accumulated_cached_steps(stats) == 6
+
+    def test_preserves_unnamed_entries_and_ignores_error_strings(self):
+        from cache_dit.summary import CacheStats
+
+        stats = {
+            "transformer_0": [
+                CacheStats(cache_options={}, accumulated_cached_steps=1),
+                CacheStats(cache_options={}, accumulated_cached_steps=2),
+            ],
+            "transformer_1": "(summary unavailable: none)",
+        }
+        assert _total_accumulated_cached_steps(stats) == 3
 
 
 # ---------------------------------------------------------------------------
