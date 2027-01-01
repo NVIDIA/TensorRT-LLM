@@ -211,6 +211,7 @@ class _StreamGate:
         from cuda.bindings import driver
 
         self._flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        self._stream_handle = stream_handle
         self.tripped = False
         (error,) = driver.cuStreamWaitValue32(
             driver.CUstream(stream_handle),
@@ -233,8 +234,13 @@ class _StreamGate:
         self._watchdog.cancel()
 
     def close(self) -> None:
+        from cuda.bindings import driver
+
         self.release()
         self._watchdog.join()
+        # Keep the host flag alive until the GPU passes the stream wait.
+        (error,) = driver.cuStreamSynchronize(driver.CUstream(self._stream_handle))
+        assert error == driver.CUresult.CUDA_SUCCESS, error
         assert not self.tripped, "stream gate watchdog expired before release"
 
 
@@ -309,6 +315,12 @@ def test_v2_context_commit_with_unfinished_gpu_writer_and_multi_chunk_swa_reclam
             device_dst.copy_(pinned_src, non_blocking=True)
             input_copy_event.record(exec_stream)
         input_copy_event.synchronize()
+
+        # Load and initialize the float16 fill_ kernel before holding exec_stream.
+        # A cold fill_ under a held stream stalls host module loading or other streams.
+        with torch.cuda.stream(exec_stream):
+            kv_full[page_id].fill_(0.0)
+        exec_stream.synchronize()
 
         writer_gate = _StreamGate(exec_stream.cuda_stream)
         try:

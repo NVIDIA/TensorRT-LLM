@@ -21,7 +21,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
@@ -57,8 +57,9 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          _compute_mm_masks, get_multimodal_item_metadata,
                          own_storage, split_multimodal_embedding_items)
 # yapf: enable
-from .multimodal_data import (MEDIA_MODALITIES, ContentHasher, ImageData,
-                              MultimodalHasher, VideoData, _mm_data_to_counts)
+from .multimodal_data import (MEDIA_MODALITIES, AudioData, ContentHasher,
+                              ImageData, MultimodalHasher, VideoData,
+                              _mm_data_to_counts)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import MediaTokenizer, tokenize_prompt
@@ -1899,8 +1900,12 @@ def create_input_processor(
                                                   hf_remote_code_lock)
 
     config = None
+    model_cls = None
+    input_processor_cls = None
+    needs_hf_remote_code_lock = checkpoint_format in (CheckpointFormat.HF,
+                                                      CheckpointFormat.MX)
 
-    if checkpoint_format in (CheckpointFormat.HF, CheckpointFormat.MX):
+    if needs_hf_remote_code_lock:
         try:
             model_config = ModelConfig.from_pretrained(
                 model_path_or_dir, trust_remote_code=trust_remote_code)
@@ -1912,27 +1917,24 @@ def create_input_processor(
     elif checkpoint_format in (CheckpointFormat.MISTRAL,
                                CheckpointFormat.MISTRAL_LARGE_3):
         logger.debug(f"Detected checkpoint_format={checkpoint_format}.")
+        from tensorrt_llm._torch.modeling_v2._router_index import \
+            modeling_v2_input_processor
         from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
             MistralConfigLoader
         from tensorrt_llm._torch.models.modeling_mistral import \
             MistralNativeInputProcessor
         model_config = MistralConfigLoader().load(model_path_or_dir)
         config = model_config.pretrained_config
-        if prompt_token_cache_config is not None:
-            _warn_prompt_token_cache_ignored(
-                MistralNativeInputProcessor.__name__)
-        return MistralNativeInputProcessor(model_path_or_dir,
-                                           config,
-                                           tokenizer,
-                                           trust_remote_code=trust_remote_code,
-                                           **kwargs)
+        input_processor_cls = (modeling_v2_input_processor(config)
+                               or MistralNativeInputProcessor)
     else:
         logger.debug(
             f"checkpoint_format={checkpoint_format}; skipping HF config load.")
 
     if config is not None:
-        model_cls, input_processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
-            config)
+        if input_processor_cls is None:
+            model_cls, input_processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
+                config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 supports_gpu_norm = getattr(
@@ -1968,7 +1970,10 @@ def create_input_processor(
             # imports a file another rank is still writing fails with
             # "module ... has no attribute ...". The lock lets the first rank
             # fill the cache and the rest load concurrently once it is complete.
-            with hf_remote_code_lock():
+            # Mistral-native processors load no remote code, so they skip the lock.
+            lock_ctx = (hf_remote_code_lock()
+                        if needs_hf_remote_code_lock else nullcontext())
+            with lock_ctx:
                 return input_processor_cls(model_path_or_dir,
                                            config,
                                            tokenizer,
@@ -2131,6 +2136,29 @@ def _media_items(modality: str, payload: Any) -> Any:
     return payload if isinstance(payload, list) else list(payload)
 
 
+def _identifies_media_items(processor: object | None) -> bool:
+    """Keep digests for processors that identify items or are unknown."""
+    return processor is None or (
+        isinstance(processor, BaseMultimodalInputProcessor)
+        and processor.multimodal_hashing_supported is not False)
+
+
+def _unwrap_media(media: dict, decoded: dict) -> None:
+    """Keep carriers in media for hashing. Put plain items in decoded."""
+    for modality in ("image", "audio"):
+        payload = decoded.get(modality, media.get(modality))
+        if isinstance(payload, (ImageData, AudioData)):
+            decoded[modality] = payload._processor_input()
+        elif isinstance(payload, (list, tuple)):
+            plain = None
+            for i, item in enumerate(payload):
+                if isinstance(item, (ImageData, AudioData)):
+                    if plain is None:
+                        plain = list(payload)
+                        decoded[modality] = plain
+                    plain[i] = item._processor_input()
+
+
 def create_input_processor_with_hash(
     input_processor: Union[BaseMultimodalInputProcessor, InputProcessor],
     hash_lib: Callable[[], ContentHasher] = blake3,
@@ -2160,28 +2188,6 @@ def create_input_processor_with_hash(
             for m, items in (inputs.get("multi_modal_data") or {}).items()
             if m in MEDIA_MODALITIES and items is not None
         }
-        # An image that TRT-LLM decodes is identified by its encoded bytes,
-        # as a video is. A loader returned these with that digest; the
-        # processor gets the plain images.
-        images = media.get("image")
-        image_items = images if isinstance(images, (list, tuple)) else [images]
-        image_sources = {
-            i: image.raw_bytes_hash
-            for i, image in enumerate(image_items)
-            if isinstance(image, ImageData)
-        }
-        if image_sources:
-            plain = [
-                image.image if isinstance(image, ImageData) else image
-                for image in image_items
-            ]
-            media["image"] = plain if isinstance(images,
-                                                 (list, tuple)) else plain[0]
-            inputs = {
-                **inputs, "multi_modal_data": {
-                    **inputs["multi_modal_data"], "image": media["image"]
-                }
-            }
         decoded = {}
         if isinstance(input_processor, BaseMultimodalInputProcessor):
             for modality, payload in list(media.items()):
@@ -2195,6 +2201,10 @@ def create_input_processor_with_hash(
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
         if not isinstance(input_processor, BaseMultimodalInputProcessor):
+            _unwrap_media(media, decoded)
+            if decoded:
+                data = {**inputs["multi_modal_data"], **decoded}
+                inputs = {**inputs, "multi_modal_data": data}
             return input_processor(inputs, sampling_params)
         # Read once: a concurrent first request can change it meanwhile.
         hashing_supported = input_processor.multimodal_hashing_supported
@@ -2210,6 +2220,8 @@ def create_input_processor_with_hash(
                 preferences = get_preferences() if get_preferences else {}
                 loader = MEDIA_IO_REGISTRY[modality].create(
                     preferences.get(modality), None)
+                if hashing_supported is not False:
+                    loader = loader.sourced()
             values = []
             for item in items:
                 if (loader is None and input_processor.decodes_video_bytes and
@@ -2236,10 +2248,6 @@ def create_input_processor_with_hash(
                         if item is None:
                             raise
                     if loader:
-                        if modality == "image" and hashing_supported is not False:
-                            image_sources[len(
-                                values)] = MultimodalHasher.source_digest(
-                                    item).hex()
                         item = loader.load_bytes(item)
                     else:
                         encoded_videos[len(values)] = item
@@ -2247,9 +2255,10 @@ def create_input_processor_with_hash(
             media[modality] = values
             decoded[modality] = values if isinstance(payload,
                                                      list) else values[0]
+        _unwrap_media(media, decoded)
         # Check decoded images too; encoded videos are checked once decoded.
         for modality in ("image", "video"):
-            items = media.get(modality)
+            items = decoded.get(modality, media.get(modality))
             if isinstance(items, (list, tuple)) and len(items) > 1:
                 _validate_media_representations(modality, items)
         if decoded:
@@ -2289,12 +2298,6 @@ def create_input_processor_with_hash(
         if identify:
             videos = inputs["multi_modal_data"].get("video")
             keyed = dict(media)
-            if image_sources:
-                keyed["image"] = [
-                    ImageData(image, image_sources[i])
-                    if i in image_sources else image
-                    for i, image in enumerate(media["image"])
-                ]
             if encoded_videos:
                 keyed["video"] = list(media["video"])
             for index, source in encoded_videos.items():

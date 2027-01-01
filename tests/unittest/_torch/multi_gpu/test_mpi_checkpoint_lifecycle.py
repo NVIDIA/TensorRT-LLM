@@ -3,7 +3,10 @@
 
 """Native resident lifecycle roundtrip, not a Snapshot process-restore qualification."""
 
+from functools import partialmethod
+
 import pytest
+from _torch.multi_gpu._checkpoint_worker import PaddingCheckpointWorker
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM
@@ -18,7 +21,8 @@ from tensorrt_llm.executor.checkpoint import (
     ValidateRuntimeRequest,
     checkpoint_probe_sampling_params,
 )
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.serve.checkpoint import ExecutorCheckpointBackend
 
 
@@ -45,9 +49,20 @@ def test_mpi_resident_checkpoint_lifecycle(tp: int, stop_at: str, monkeypatch) -
     }
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
+    # Only this profile has a batch size that requires padding.
+    check_padding = tp == 1 and stop_at == "serving"
+    graphs = CudaGraphConfig()
+    if check_padding:
+        graphs = CudaGraphConfig(enable_padding=True, batch_sizes=[1, 2, 4])
+        monkeypatch.setattr(
+            GenerationExecutorProxy,
+            "__init__",
+            partialmethod(GenerationExecutorProxy.__init__, worker_cls=PaddingCheckpointWorker),
+        )
     with LLM(
         model=str(llm_models_root() / "Qwen3/Qwen3-0.6B"),
         tensor_parallel_size=tp,
+        cuda_graph_config=graphs,
         allreduce_strategy="NCCL",
         max_batch_size=4,
         max_seq_len=512,
@@ -59,6 +74,8 @@ def test_mpi_resident_checkpoint_lifecycle(tp: int, stop_at: str, monkeypatch) -
         ),
         env_overrides=environment,
     ) as llm:
+        if check_padding:
+            assert llm._executor.worker_cls is PaddingCheckpointWorker
         prompt = [1, 2, 3, 4]
         sampling = checkpoint_probe_sampling_params(8)
         reference = list(llm.generate([prompt], sampling)[0].outputs[0].token_ids)

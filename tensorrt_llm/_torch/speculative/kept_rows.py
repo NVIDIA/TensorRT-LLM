@@ -17,9 +17,12 @@ import triton.language as tl
 
 
 class DraftKeptRows(NamedTuple):
-    """``ids``: int64 [b], the row each request keeps (the loop's step-0 gather ids). ``all_rank_counts``: under
-    attention DP, every rank's kept-row count (the MoE's collectives take them); None with TP attention.
-    ``compact``: the layer returns only the kept rows, in ``ids`` order, instead of scattering them back."""
+    """``ids`` holds the original row indices in request order (int64, shape [batch_size]).
+    Each context contributes its last prompt row. Each generation contributes its last accepted row.
+    With attention DP, ``all_rank_counts`` provides the kept-row counts for MoE collectives.
+    TP attention uses None. If ``compact`` is true, the layer returns the rows in ``ids`` order.
+    Otherwise, it scatters them back to their original positions and fills the other rows with zeros.
+    """
 
     ids: torch.Tensor
     all_rank_counts: Optional[List[int]]
@@ -31,8 +34,9 @@ def generation_only_on_every_rank(
     all_rank_num_seqs: Optional[List[int]],
     all_rank_num_gens: Optional[List[int]],
 ) -> bool:
-    """Whether pass 0 may take kept rows: every rank's MoE collectives then run on every rank's kept-row count, so
-    under attention DP (per-rank counts given) no rank may hold a context request; else this rank's batch decides."""
+    """Check the generation-only path. Under attention DP, all ranks must agree on the row counts
+    for MoE collectives. Otherwise, this rank's batch determines eligibility.
+    """
     if all_rank_num_seqs is None:
         return num_contexts == 0
     return all_rank_num_gens is not None and list(all_rank_num_gens) == list(all_rank_num_seqs)

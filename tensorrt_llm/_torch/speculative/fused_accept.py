@@ -484,25 +484,28 @@ def _step0_epilogue_kernel(
     BLOCK_H: tl.constexpr,
     LAST: tl.constexpr,
     COPY_HID: tl.constexpr,
+    HAS_IDS: tl.constexpr,
 ):
     """One program per request ``i`` (every write is to row ``i`` only; ``seq_lens_ptr`` is never written)."""
     i = tl.program_id(0)
     is_ctx = i < num_contexts
     acc = tl.load(num_accepted_ptr + i).to(tl.int64)
-    # contexts: cumsum(seq_lens)[i] - 1 (last prompt token), summed in BLOCK_C tiles so that the tile does not
-    # follow the context count; generations: last accepted token of the block
-    ctx_end = tl.where(is_ctx, i + 1, 0)
-    lens = tl.zeros([BLOCK_C], dtype=tl.int64)
-    for c0 in range(0, ctx_end, BLOCK_C):
-        offs = c0 + tl.arange(0, BLOCK_C)
-        lens += tl.load(seq_lens_ptr + offs, mask=offs < ctx_end, other=0).to(tl.int64)
-    gid = tl.where(
-        is_ctx,
-        tl.sum(lens, axis=0) - 1,
-        num_ctx_tokens + (i - num_contexts).to(tl.int64) * (K + 1) + acc - 1,
-    )
+    if HAS_IDS:
+        gid = tl.load(ids_out_ptr + i)
+    else:
+        # Sum the prompt lengths in fixed tiles. Generation requests use their last accepted row.
+        ctx_end = tl.where(is_ctx, i + 1, 0)
+        lens = tl.zeros([BLOCK_C], dtype=tl.int64)
+        for c0 in range(0, ctx_end, BLOCK_C):
+            offs = c0 + tl.arange(0, BLOCK_C)
+            lens += tl.load(seq_lens_ptr + offs, mask=offs < ctx_end, other=0).to(tl.int64)
+        gid = tl.where(
+            is_ctx,
+            tl.sum(lens, axis=0) - 1,
+            num_ctx_tokens + (i - num_contexts).to(tl.int64) * (K + 1) + acc - 1,
+        )
+        tl.store(ids_out_ptr + i, gid)
     dkv = tl.where(is_ctx, 1, acc - K)
-    tl.store(ids_out_ptr + i, gid)
     if COPY_HID:
         h = tl.arange(0, BLOCK_H)
         hm = h < H
@@ -554,11 +557,13 @@ def step0_epilogue(
     accepted_tokens: Optional[torch.Tensor] = None,
     last_out: Optional[torch.Tensor] = None,
     hidden_compact: bool = False,
+    kept_ids: torch.Tensor | None = None,
 ) -> Optional[Step0Epilogue]:
     """``seq_lens`` must not alias ``seq_lens_out`` (read the pre-draft-loop copy). With ``accepted_tokens``
     ``[b, >= draft_len + 1]`` and ``last_out`` (contiguous ``[b]``), also ``last_out[i] =
     accepted_tokens[i, num_accepted[i] - 1]``. ``hidden_compact``: ``hidden_states`` already holds each request's
     row (the draft layer computed only those, speculative/kept_rows.py) and is the step's hidden rows as it is.
+    When supplied, ``kept_ids`` contains the original row of each request in gather order (contiguous int64).
     Returns None when the shapes are not supported (caller keeps the stock path)."""
     if (
         seq_lens.data_ptr() == seq_lens_out.data_ptr()
@@ -577,7 +582,16 @@ def step0_epilogue(
     rows = pos2.shape[0]
     h = hidden_states.shape[1]
     dev = hidden_states.device
-    ids = torch.empty((batch_size,), dtype=torch.int64, device=dev)
+    ids = kept_ids
+    if ids is None:
+        ids = torch.empty((batch_size,), dtype=torch.int64, device=dev)
+    elif (
+        ids.shape != (batch_size,)
+        or ids.dtype != torch.int64
+        or not ids.is_contiguous()
+        or ids.device != dev
+    ):
+        return None
     hid = (
         hidden_states
         if hidden_compact
@@ -619,6 +633,7 @@ def step0_epilogue(
         BLOCK_H=triton.next_power_of_2(h),
         LAST=last,
         COPY_HID=not hidden_compact,
+        HAS_IDS=kept_ids is not None,
         num_warps=4,
     )
     return Step0Epilogue(ids, hid, pos_all, tuple(position_ids.shape[:-1]))

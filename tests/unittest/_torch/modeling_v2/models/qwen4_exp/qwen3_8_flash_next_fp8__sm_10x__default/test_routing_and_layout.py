@@ -27,12 +27,20 @@ from tensorrt_llm.llmapi.llm_args import (
     MoeConfig,
     MTPDecodingConfig,
     MultimodalConfig,
+    MultimodalEncoderCudaGraphConfig,
     NGramDecodingConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+
+
+def _vision_graph(patches: int) -> MultimodalConfig:
+    return MultimodalConfig(
+        encoder_cuda_graph={"vision": MultimodalEncoderCudaGraphConfig(buckets=[(patches, 8)])}
+    )
+
 
 # ------------------------------------------------------------------ the members ---
 
@@ -243,6 +251,8 @@ def test_each_member_is_admitted_as_the_llm_api_spells_it(on_sm103, member, para
         ("tp4", None, dict(kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="bfloat16"))),
         # A window of the full length, max_seq_len unset (inferred from max_position_embeddings).
         ("tep4", None, dict(kv_cache_config=KvCacheConfig(max_attention_window=[262144]))),
+        ("tep4", None, dict(multimodal_config=_vision_graph(32767))),
+        ("tep4", None, dict(multimodal_config=_vision_graph(32768), disable_mm_encoder=True)),
     ],
     ids=[
         "tp1-mtp1",
@@ -251,12 +261,17 @@ def test_each_member_is_admitted_as_the_llm_api_spells_it(on_sm103, member, para
         "dep4-mtp3-nvfp4-kv",
         "tp4-bf16-state",
         "tep4-full-window",
+        "vision-graph-at-limit",
+        "vision-graph-disabled-encoder",
     ],
 )
 def test_the_engine_choices_the_target_runs_are_admitted(
     on_sm103, member, spec_config, llm_args_kwargs
 ):
-    _admitted(_routed_config(member, spec_config), **llm_args_kwargs)
+    config = _routed_config(member, spec_config)
+    config.multimodal_config = llm_args_kwargs.get("multimodal_config")
+    config.disable_mm_encoder = llm_args_kwargs.get("disable_mm_encoder", False)
+    _admitted(config, **llm_args_kwargs)
 
 
 _MTP3 = MTPDecodingConfig(max_draft_len=3)
@@ -375,6 +390,11 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
             ),
             "vision encoder's attention backend cannot be changed",
         ),
+        (
+            dict(member="tep4"),
+            dict(multimodal_config=_vision_graph(32768)),
+            r"multimodal_config\.encoder_cuda_graph\.vision\.buckets.*\(32768, 8\).*32767",
+        ),
     ],
     ids=[
         "dep4-breakable",
@@ -398,6 +418,7 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
         "sliding-window-inferred-max-seq-len",
         "eplb",
         "fixed-vision-backend",
+        "vision-graph-over-limit",
     ],
 )
 def test_what_the_target_does_not_run_declines(on_sm103, config_kwargs, llm_args_kwargs, match):
