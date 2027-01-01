@@ -141,10 +141,12 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
         # Cache the raw batch length once per task/work tile. Resource work
         # methods derive their CTA-visible length from this task cache instead
         # of independently reloading cache_seqs throughout the hot loop.
-        self.seq_len_kv = runtime_base_seq_len_kv(
-            self.cfg,
-            self.seqlens_kv,
-            batch_idx,
+        self._store_seq_len_kv(
+            runtime_base_seq_len_kv(
+                self.cfg,
+                self.seqlens_kv,
+                batch_idx,
+            )
         )
         seq_len_kv = runtime_seq_len_kv_from_task_cache(
             self.cfg,
@@ -156,20 +158,22 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
         )
         # Softmax masks only K tiles reaching past the keys every row sees.
         if self.caches_visible_kv_end:
-            self.kv_visible_end = cta_visible_kv_end(
-                self.cfg,
-                self.seqlens_kv,
-                batch_idx,
-                cta_idx_q,
-                self.cu_seqlens_q,
-                self.cp_rank,
+            self._store_kv_visible_end(
+                cta_visible_kv_end(
+                    self.cfg,
+                    self.seqlens_kv,
+                    batch_idx,
+                    cta_idx_q,
+                    self.cu_seqlens_q,
+                    self.cp_rank,
+                )
             )
         if self.cfg.fixed_sparse_kv_tiles > 0:
             return Int32(self.domain_bias)
         total_kv_tiles = runtime_local_kv_tiles(
             self.cfg, seq_len_kv, requested_splits=self.runtime_split_kv
         )
-        self.local_kv_tiles = total_kv_tiles
+        self._store_local_kv_tiles(total_kv_tiles)
         remaining_kv_tiles = cute.math.max(
             total_kv_tiles - Int32(self.cfg.num_insts_kv), Int32(0)
         )
@@ -220,10 +224,24 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
         else:
             return Int32(pointer.load())
 
-    def make_task_cache(self):
-        """Snapshot the compact task state at the tracing call site."""
-        # get_domain updates seq_len_kv in Python; under FrontendNext a jitted
-        # getter can read the old staged slot before that mutation is committed.
+    # Route staged task-cache writes and reads through @cute.jit helpers so
+    # FrontendNext instruments them with dominating entry-block pyir.ref ops
+    # even when this package is installed under site-packages/dist-packages
+    # (where plain Python callees are not AST-rewritten by pyir_callee_rewrite).
+    @cute.jit
+    def _store_seq_len_kv(self, value):
+        self.seq_len_kv = value
+
+    @cute.jit
+    def _store_kv_visible_end(self, value):
+        self.kv_visible_end = value
+
+    @cute.jit
+    def _store_local_kv_tiles(self, value):
+        self.local_kv_tiles = value
+
+    @cute.jit
+    def _load_task_cache(self):
         return (
             self.tmem_base_offset,
             self.warp_grp_thread_idx,
@@ -231,9 +249,15 @@ class MlaDecodeTask(TaskCacheStageInfoMixin, Task):
             self.lane_idx,
             self.seq_len_kv,
             self.local_kv_tiles,
-            self.kv_visible_end if self.caches_visible_kv_end else Int32(0),
+            self.kv_visible_end
+            if cutlass.const_expr(self.caches_visible_kv_end)
+            else Int32(0),
             Int32(0),
         )
+
+    def make_task_cache(self):
+        """Snapshot the compact task state at the tracing call site."""
+        return self._load_task_cache()
 
     @cute.jit
     def run_body(self, context=None):
