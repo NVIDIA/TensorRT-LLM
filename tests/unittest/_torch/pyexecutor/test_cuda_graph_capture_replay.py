@@ -511,6 +511,214 @@ class TestCaptureReplayStaticTensors:
         logits_eager = forward_fn(self._make_inputs(attn_metadata, num_tokens, batch_size, value=2))
         torch.testing.assert_close(logits_cuda_graph, logits_eager)
 
+    @pytest.mark.parametrize("use_mrope", [False, True])
+    def test_capture_overwrites_stale_static_tensors_from_prior_replay(self, use_mrope):
+        """capture() must populate static token inputs before warmup so a second
+        graph does not read stale values left by an earlier replay()."""
+        batch_size = 4
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=use_mrope, max_num_tokens=16)
+        long_key = KeyType(batch_size=batch_size, draft_len=0, short_seq_len_mode=False)
+        short_key = KeyType(batch_size=batch_size, draft_len=0, short_seq_len_mode=True)
+        num_tokens = runner._get_num_tokens_for_key(long_key)
+        attn_metadata = object()
+
+        seen_during_warmup = []
+
+        def forward_fn(inputs):
+            if not torch.cuda.is_current_stream_capturing():
+                snapshot = {
+                    "input_ids": inputs["input_ids"].clone(),
+                    "position_ids": inputs["position_ids"].clone(),
+                }
+                if use_mrope:
+                    snapshot["mrope_delta_read_seq_slots"] = inputs[
+                        "mrope_delta_read_seq_slots"
+                    ].clone()
+                seen_during_warmup.append(snapshot)
+            return inputs["input_ids"].clone() + inputs["position_ids"].reshape(-1)[:num_tokens]
+
+        runner.capture(
+            long_key,
+            forward_fn,
+            self._make_inputs(attn_metadata, num_tokens, batch_size, value=1, use_mrope=use_mrope),
+        )
+        runner.replay(
+            long_key,
+            self._make_inputs(
+                attn_metadata, num_tokens, batch_size, value=500, use_mrope=use_mrope
+            ),
+        )
+
+        seen_during_warmup.clear()
+        short_inputs = self._make_inputs(
+            attn_metadata, num_tokens, batch_size, value=7, use_mrope=use_mrope
+        )
+        runner.capture(short_key, forward_fn, short_inputs)
+
+        assert len(seen_during_warmup) == runner.WARMUP_STEPS
+        for snapshot in seen_during_warmup:
+            assert torch.equal(snapshot["input_ids"], short_inputs["input_ids"])
+            assert torch.equal(snapshot["position_ids"], short_inputs["position_ids"])
+            if use_mrope:
+                assert torch.equal(
+                    snapshot["mrope_delta_read_seq_slots"],
+                    short_inputs["mrope_delta_read_seq_slots"],
+                )
+
+        replayed = runner.replay(
+            short_key,
+            self._make_inputs(attn_metadata, num_tokens, batch_size, value=9, use_mrope=use_mrope),
+        )
+        torch.testing.assert_close(
+            replayed, torch.full((num_tokens,), 18, device="cuda", dtype=torch.int32)
+        )
+
+    @pytest.mark.parametrize("use_mrope", [False, True])
+    def test_capture_short_inputs_pad_stale_tail(self, use_mrope):
+        """capture() with fewer tokens or MRoPE slots than the bucket must clear
+        the stale tail left by a prior replay()."""
+        batch_size = 4
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=use_mrope, max_num_tokens=16)
+        first_key = KeyType(batch_size=batch_size, draft_len=0, short_seq_len_mode=False)
+        second_key = KeyType(batch_size=batch_size, draft_len=0, short_seq_len_mode=True)
+        num_tokens = runner._get_num_tokens_for_key(first_key)
+        attn_metadata = object()
+        dummy_seq_slot = runner.config.num_seq_slots
+
+        seen = []
+
+        def forward_fn(inputs):
+            if not torch.cuda.is_current_stream_capturing():
+                snapshot = {
+                    "input_ids": inputs["input_ids"].clone(),
+                    "position_ids": inputs["position_ids"].clone(),
+                }
+                if use_mrope:
+                    snapshot["mrope_delta_read_seq_slots"] = inputs[
+                        "mrope_delta_read_seq_slots"
+                    ].clone()
+                seen.append(snapshot)
+            return inputs["input_ids"].clone()
+
+        runner.capture(
+            first_key,
+            forward_fn,
+            self._make_inputs(attn_metadata, num_tokens, batch_size, value=1, use_mrope=use_mrope),
+        )
+        runner.replay(
+            first_key,
+            self._make_inputs(
+                attn_metadata, num_tokens, batch_size, value=500, use_mrope=use_mrope
+            ),
+        )
+
+        seen.clear()
+        short_inputs = self._make_inputs(
+            attn_metadata, num_tokens - 2, batch_size - 2, value=7, use_mrope=use_mrope
+        )
+        runner.capture(second_key, forward_fn, short_inputs)
+
+        assert len(seen) == runner.WARMUP_STEPS
+        last = seen[-1]
+        assert last["input_ids"].tolist() == [7, 7, 1, 1]
+        if use_mrope:
+            assert last["position_ids"].tolist() == [[[7, 7, 0, 0]]] * 3
+            assert last["mrope_delta_read_seq_slots"].tolist() == [
+                7,
+                7,
+                dummy_seq_slot,
+                dummy_seq_slot,
+            ]
+        else:
+            assert last["position_ids"].tolist() == [[7, 7, 0, 0]]
+
+    def test_capture_mrope_delta_read_seq_slots_none_resets_stale_slots(self):
+        """capture() with mrope_delta_read_seq_slots=None must fill the static
+        buffer with the dummy seq slot instead of keeping a prior replay's slots."""
+        batch_size = 2
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=True, max_num_tokens=16)
+        first_key = KeyType(batch_size=batch_size, draft_len=0, short_seq_len_mode=False)
+        second_key = KeyType(batch_size=batch_size, draft_len=0, short_seq_len_mode=True)
+        num_tokens = runner._get_num_tokens_for_key(first_key)
+        attn_metadata = object()
+        dummy_seq_slot = runner.config.num_seq_slots
+
+        seen_slots = []
+
+        def forward_fn(inputs):
+            if not torch.cuda.is_current_stream_capturing():
+                seen_slots.append(inputs["mrope_delta_read_seq_slots"].clone())
+            return inputs["input_ids"].clone()
+
+        runner.capture(
+            first_key,
+            forward_fn,
+            self._make_inputs(attn_metadata, num_tokens, batch_size, value=1, use_mrope=True),
+        )
+        runner.replay(
+            first_key,
+            self._make_inputs(attn_metadata, num_tokens, batch_size, value=3, use_mrope=True),
+        )
+
+        seen_slots.clear()
+        capture_inputs = self._make_inputs(
+            attn_metadata, num_tokens, batch_size, value=4, use_mrope=True
+        )
+        capture_inputs["mrope_delta_read_seq_slots"] = None
+        runner.capture(second_key, forward_fn, capture_inputs)
+
+        assert len(seen_slots) == runner.WARMUP_STEPS
+        assert seen_slots[-1].tolist() == [dummy_seq_slot] * batch_size
+
+    def test_capture_without_token_inputs_succeeds(self):
+        """Control: capture() still succeeds when initial_inputs omits token tensors."""
+        batch_size = 1
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        attn_metadata = object()
+
+        runner.capture(
+            key,
+            lambda inputs: inputs["input_ids"].clone() + inputs["position_ids"].reshape(-1),
+            {"attn_metadata": attn_metadata},
+        )
+        assert key in runner.graphs
+
+    def test_capture_rejects_invalid_static_input_shapes(self):
+        """capture() must reject oversized input_ids, mismatched position_ids,
+        and oversized mrope_delta_read_seq_slots."""
+        batch_size = 2
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=True, max_num_tokens=16)
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        num_tokens = runner._get_num_tokens_for_key(key)
+        attn_metadata = object()
+
+        def forward_fn(inputs):
+            return inputs["input_ids"].clone()
+
+        with pytest.raises(ValueError, match="input_ids"):
+            runner.capture(
+                key,
+                forward_fn,
+                self._make_inputs(
+                    attn_metadata, num_tokens + 1, batch_size, value=1, use_mrope=True
+                ),
+            )
+
+        bad_pos = self._make_inputs(attn_metadata, num_tokens, batch_size, value=1, use_mrope=True)
+        bad_pos["position_ids"] = torch.ones((1, num_tokens), device="cuda", dtype=torch.int32)
+        with pytest.raises(ValueError, match="position_ids"):
+            runner.capture(key, forward_fn, bad_pos)
+
+        with pytest.raises(ValueError, match="mrope_delta_read_seq_slots"):
+            runner.capture(
+                key,
+                forward_fn,
+                self._make_inputs(
+                    attn_metadata, num_tokens, batch_size + 1, value=1, use_mrope=True
+                ),
+            )
+
 
 class TestEngineBuffersAsStaticInputs:
     """With static_input_ids / static_position_ids, the graphs' static inputs are views of the engine's own buffers:
