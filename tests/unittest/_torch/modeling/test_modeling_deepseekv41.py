@@ -583,11 +583,20 @@ def test_dense_fp8_policy_and_checkpoint_pairs(monkeypatch: pytest.MonkeyPatch) 
     assert forwarded.census.folded == 0
 
 
+@pytest.mark.cpu_only
+def test_explicit_fp8_engram_matches_default_layout():
+    default = parse_quantization_layout(RELEASE_QUANT_CONFIG)
+    for value in (None, "fp8"):
+        config = dict(RELEASE_QUANT_CONFIG, engram_embed_quant=value)
+        assert parse_quantization_layout(config) == default
+
+
 def test_quant_config_rejects_unknown_formats():
     for bad in (
         {"quant_method": "awq"},
         {"scale_fmt": "e4m3"},
         {"expert_dtype": "int4"},
+        {"engram_embed_quant": "int4"},
         {"weight_block_size": [32, 32, 32]},
     ):
         with pytest.raises(ValueError):
