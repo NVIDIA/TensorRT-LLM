@@ -4281,7 +4281,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         self._donation_prefers_gpu_node = host_tier_numa_node is None
-        self._lock_step_disk_io = _is_lockstep_disk_mapping(mapping)
+        self._lock_step_disk_io = self.is_draft or _is_lockstep_disk_mapping(mapping)
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
@@ -4303,8 +4303,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     host_reserve_fraction = 0.0
                 logger.warning(
                     f"KV cache manager v2 disk tier: disabling {', '.join(disabled_options)} on "
-                    "lock-step ranks (PP, CP, or TP without attention DP; "
-                    f"tp_size={mapping.tp_size}, enable_attention_dp={mapping.enable_attention_dp}, "
+                    "lock-step ranks (PP, CP, or TP without attention DP) or draft managers "
+                    f"(is_draft={self.is_draft}, tp_size={mapping.tp_size}, "
+                    f"enable_attention_dp={mapping.enable_attention_dp}, "
                     f"pp_size={mapping.pp_size}, cp_size={mapping.cp_size}) so eviction timing stays "
                     "aligned across peers."
                 )

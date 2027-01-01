@@ -2381,10 +2381,59 @@ def test_disk_host_reserve_disabled_for_draft_manager(tmp_path) -> None:
     disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
     assert disk_tier.direct_io is True
     assert disk_tier.host_reserve_fraction == 0.0
-    assert disk_tier.lock_step_disk_io is False
+    assert disk_tier.lock_step_disk_io is True
     assert not any(
         "disk_host_reserve_fraction" in str(call.args[0]) for call in warning.call_args_list
     )
+
+
+@pytest.mark.cpu_only
+def test_draft_manager_with_pp1_adp_mapping_fences_disk_io_and_disables_write_through(
+    tmp_path,
+) -> None:
+    distributed = Mock()
+    distributed.local_world_size = 1
+    distributed.allreduce.side_effect = lambda value, op: value
+    mapping = Mapping(world_size=2, rank=0, tp_size=2, pp_size=1, enable_attention_dp=True)
+    kv_cache_config = KvCacheConfig(
+        max_gpu_total_bytes=16 << 20,
+        host_cache_size=16 << 20,
+        disk_cache_size=16 << 20,
+        disk_cache_path=str(tmp_path),
+        disk_io_threads=4,
+        disk_write_through=True,
+        disk_host_reserve_fraction=0.25,
+    )
+    with (
+        patch.object(
+            Distributed,
+            "get",
+            mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+                staticmethod(lambda mapping: distributed)
+            ),
+        ),
+        patch.object(kv_cache_v2_module.logger, "warning") as warning,
+    ):
+        _, impl_constructor = _make_manager_for_cache_tier_test(
+            kv_cache_config,
+            [Mock()],
+            mapping=mapping,
+            is_draft=True,
+        )
+
+    disk_tier = impl_constructor.call_args.args[0].cache_tiers[2]
+    assert disk_tier.lock_step_disk_io is True
+    assert disk_tier.write_through is False
+    assert disk_tier.host_reserve_fraction == 0.0
+    lockstep_warnings = [
+        str(call.args[0])
+        for call in warning.call_args_list
+        if "lock-step ranks" in str(call.args[0])
+    ]
+    assert len(lockstep_warnings) == 1
+    assert "kv_cache_config.disk_write_through" in lockstep_warnings[0]
+    assert "is_draft=True" in lockstep_warnings[0]
+    assert "kv_cache_config.disk_host_reserve_fraction" not in lockstep_warnings[0]
 
 
 @pytest.mark.cpu_only

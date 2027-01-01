@@ -7737,8 +7737,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "When a reusable block is evicted from GPU to host, also copy it to disk in the background, so its "
         "later host-to-disk eviction writes nothing. Copies use free disk space only and are written after "
         "restores and evictions. Requires `disk_io_threads` > 0. Lock-step ranks (PP, CP, or TP without "
-        "attention DP) or configs without a host tier disable this option with a warning. Only used by KV "
-        "cache manager v2 with a disk cache.")
+        "attention DP), draft managers, or configs without a host tier disable this option with a warning. "
+        "Only used by KV cache manager v2 with a disk cache.")
     disk_protected_copy_fraction: float = Field(
         default=1.0,
         ge=0.0,
