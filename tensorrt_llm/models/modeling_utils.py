@@ -22,8 +22,8 @@ import os
 import re
 from enum import IntFlag, auto
 from functools import cached_property
-from typing import (TYPE_CHECKING, Dict, Generator, List, Optional, Sequence,
-                    Union)
+from typing import (TYPE_CHECKING, Callable, Dict, Generator, List, Optional,
+                    Sequence, Tuple, Union)
 
 from pydantic import Field, PrivateAttr
 
@@ -197,6 +197,10 @@ class QuantConfig(StrictBaseModel):
         "Number of Philox rounds for stochastic rounding PRNG. Higher values give better randomness."
     )
 
+    _exclusion_source: Optional[Tuple[Callable[[str], str], Tuple[str, ...],
+                                      Tuple[str,
+                                            ...]]] = PrivateAttr(default=None)
+
     @cached_property
     def quant_mode(self) -> QuantModeWrapper:
         quant_mode_list = [
@@ -294,7 +298,19 @@ class QuantConfig(StrictBaseModel):
         Returns:
             bool: True if the module is excluded from quantization, False otherwise.
         """
-        if self.exclude_modules is None:
+        if self._exclusion_source is not None:
+            original_name, checkpoint_patterns, initial_remapped = (
+                self._exclusion_source)
+            if checkpoint_patterns and module_name_matches(
+                    original_name(name), checkpoint_patterns):
+                return True
+            current = self.exclude_modules or ()
+            added_or_rewritten = [
+                p for p in current if p not in initial_remapped
+            ]
+            return bool(added_or_rewritten) and module_name_matches(
+                name, added_or_rewritten)
+        if not self.exclude_modules:
             return False
         return module_name_matches(name, self.exclude_modules)
 

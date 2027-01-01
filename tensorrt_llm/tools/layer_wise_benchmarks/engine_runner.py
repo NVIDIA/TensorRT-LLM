@@ -123,18 +123,28 @@ def fill_random_(regions: list[torch.Tensor], seed: int) -> None:
 
 
 def prefix_num_layers(layer_indices: list[int]) -> int:
-    """N for ``layer_indices == [0, N)``; the engine path cannot skip leading layers."""
+    """N for ``layer_indices == [0, N)``; rejects non-zero starting layers."""
     n = len(layer_indices)
     if list(layer_indices) != list(range(n)):
-        raise ValueError(
-            f"layer_indices {layer_indices}: the engine path builds a prefix of the model, so "
-            f"they must be 0..N-1; measure a window [a, b) as the difference of two runs"
-        )
+        raise ValueError(f"layer_indices {layer_indices}: expected prefix 0..N-1")
     return n
 
 
+def layer_window_range(layer_indices: list[int]) -> tuple[int, int]:
+    """Half-open ``(start, stop)`` for a nonempty contiguous ``layer_indices`` range."""
+    if (
+        not layer_indices
+        or any(type(i) is not int or i < 0 for i in layer_indices)
+        or list(layer_indices) != list(range(layer_indices[0], layer_indices[-1] + 1))
+    ):
+        raise ValueError(
+            f"layer_indices {layer_indices}: must be a nonempty contiguous range [start, stop)"
+        )
+    return layer_indices[0], layer_indices[-1] + 1
+
+
 class EngineRunner:
-    """Build the first N layers through a real executor and replay fixed generation steps."""
+    """Build contiguous layer window [M, N) through a real executor and replay generation steps."""
 
     def __init__(
         self,
@@ -145,16 +155,19 @@ class EngineRunner:
         seed: int = 0,
     ) -> None:
         self.layer_indices = list(layer_indices)
-        n = prefix_num_layers(self.layer_indices)
+        start, stop = layer_window_range(self.layer_indices)
+        self.layer_window = (start, stop)
         total = layer_truncation.checkpoint_num_layers(pretrained_model_name_or_path)
         if total is None:
             raise ValueError(
                 f"{pretrained_model_name_or_path}: the engine path reads the layer count from a "
                 "local checkpoint's config.json; pass the checkpoint directory"
             )
-        if n > total:
-            raise ValueError(f"layer_indices 0..{n - 1}: the checkpoint has {total} layers")
-        num_layers = n if n < total else None
+        if stop > total:
+            raise ValueError(
+                f"layer_indices {start}..{stop - 1}: the checkpoint has {total} layers"
+            )
+        num_layers = stop if (stop < total or start > 0) else None
         load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
         executor = None
         try:
@@ -162,6 +175,7 @@ class EngineRunner:
                 pretrained_model_name_or_path,
                 num_layers,
                 reads_checkpoint=str(load_format).upper() != "DUMMY",
+                start_layer=start,
             ):
                 executor = create_py_executor(
                     llm_args, checkpoint_dir=pretrained_model_name_or_path, start_worker=False
