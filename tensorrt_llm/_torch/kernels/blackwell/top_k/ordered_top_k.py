@@ -74,6 +74,9 @@ WIDTH_MULTIPLE = 8
 MIN_WIDTH = 4096
 #: Most rows one launch takes. The rows are the grid's second dimension, which CUDA limits.
 MAX_ROWS = 65535
+#: Most chunk candidates of a row. The second launch counts the candidates equal to the k-th
+#: value in the low 16 bits of a word.
+MAX_CHUNK_CANDIDATES = 0xFFFF
 _HIST = 256
 
 #: Source and output layouts.
@@ -1124,11 +1127,16 @@ def _last_chunk(width: int, chunk: int) -> int:
     return width - (-(-width // chunk) - 1) * chunk
 
 
+def _chunk_candidates(width: int, chunk: int, top_k: int) -> int:
+    """Candidates that the chunks of a row pass to the second launch."""
+    return -(-width // chunk) * top_k
+
+
 def supports_logits(logits: torch.Tensor, top_k: int) -> bool:
     """Whether :func:`ordered_top_k` takes ``logits`` (``[..., width]``) and returns torch's order.
 
     There must be at most ``MAX_ROWS`` rows of contiguous, aligned BF16 / FP32 values in whole
-    16-byte vectors.
+    16-byte vectors. The chunks of a row can give at most ``MAX_CHUNK_CANDIDATES`` candidates.
     """
     if not MIN_TOP_K <= top_k <= MAX_TOP_K or logits.device.type != "cuda" or logits.numel() == 0:
         return False
@@ -1139,6 +1147,7 @@ def supports_logits(logits: torch.Tensor, top_k: int) -> bool:
         width >= MIN_WIDTH
         and width % WIDTH_MULTIPLE == 0
         and _last_chunk(width, CHUNK) >= top_k
+        and _chunk_candidates(width, CHUNK, top_k) <= MAX_CHUNK_CANDIDATES
         and logits.numel() // width <= MAX_ROWS
         and logits.data_ptr() % SRC_ALIGN == 0
         and torch.cuda.get_device_capability(logits.device) in SUPPORTED_CAPABILITIES
@@ -1240,12 +1249,16 @@ def ordered_top_k(
             lamport,
         )(bits, dummy, dummy, out_a_bits, out_b, out_c, width, id_offset)
     else:
-        chunks = -(-width // chunk)
         if _last_chunk(width, chunk) < top_k:
             raise ValueError(
                 f"width {width}: the last {chunk}-element chunk holds fewer than {top_k}"
             )
-        m = chunks * top_k
+        m = _chunk_candidates(width, chunk, top_k)
+        if m > MAX_CHUNK_CANDIDATES:
+            raise ValueError(
+                f"width {width}: the chunks give {m} candidates, and the kernel takes at most "
+                f"{MAX_CHUNK_CANDIDATES}"
+            )
         s_key = torch.empty((rows, m), dtype=torch.int32, device=device)
         s_idx = torch.empty_like(s_key)
         s_bits = torch.empty_like(s_key)
@@ -1317,6 +1330,7 @@ def merge_ordered_top_k(
 
 
 __all__ = [
+    "MAX_CHUNK_CANDIDATES",
     "MAX_ROWS",
     "MAX_TOP_K",
     "MIN_TOP_K",

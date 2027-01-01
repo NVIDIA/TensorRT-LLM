@@ -138,6 +138,18 @@ def test_row_limit():
         kernel.ordered_top_k(logits, top_k)
 
 
+def test_width_limit():
+    """A tied row with too many chunk candidates for the kernel takes ``torch.topk``."""
+    top_k = 32
+    widest = kernel.MAX_CHUNK_CANDIDATES // top_k * kernel.CHUNK
+    logits = torch.zeros((1, widest + kernel.CHUNK), dtype=torch.bfloat16, device="cuda")
+    assert kernel.supports_logits(logits[:, :widest], top_k)
+    assert not kernel.supports_logits(logits, top_k)
+    _assert_bitwise(dispatch.ordered_top_k(logits, top_k), torch.topk(logits, top_k, dim=-1))
+    with pytest.raises(ValueError, match="candidates"):
+        kernel.ordered_top_k(logits, top_k)
+
+
 def test_replays_from_a_cuda_graph():
     logits = _logits("ties", ROWS, 131072, torch.bfloat16)
     kernel.ordered_top_k(logits, 16)
