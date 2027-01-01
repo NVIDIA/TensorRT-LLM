@@ -47,8 +47,8 @@ CERTIFIED_PAIRS = frozenset({(512, 10), (256, 8)})
 #: The geometry `DECODE_TACTICS` was measured on: (num_experts, top_k, hidden, intermediate).
 DECODE_TACTICS_GEOMETRY = (512, 10, 2560, 640)
 
-#: trtllm-gen tactic `(tileN, FC1 x FC2 config index)` per AutoTuner bucket (the row count
-#: rounded down to a power of two) for the decode row counts, at `DECODE_TACTICS_GEOMETRY`.
+#: trtllm-gen tactic `(tileN, FC1 x FC2 config index)` per nearest power-of-two bucket
+#: (geometric midpoint) for the decode row counts, at `DECODE_TACTICS_GEOMETRY`.
 #: Each is the fastest valid tactic of its bucket on GB300 over a 48-layer chain of distinct
 #: expert stacks (HBM-cold weights, as a decode step streams them), with router logits whose
 #: distinct experts per layer match serving's routing skew, in one CUDA graph with PDL. The
@@ -117,18 +117,31 @@ def _runner():
     ).get_runner()
 
 
+def _tactic_bucket(num_tokens: int) -> int:
+    """Map `num_tokens` to the nearest power-of-two bucket by geometric midpoint."""
+    if num_tokens <= 1:
+        return 1
+    lo = last_positive_power_of_2(num_tokens)
+    hi = lo * 2
+    return hi if num_tokens * num_tokens >= lo * hi else lo
+
+
 @cache
-def _checked_tactic(geometry: tuple[int, int, int, int], bucket: int) -> tuple[int, int] | None:
-    """The pinned tactic of `geometry`'s table at `bucket` if it is a valid config for the
-    bucket's row count, else None (the AutoTuner path), warned once per bucket."""
+def _checked_tactic(
+    geometry: tuple[int, int, int, int], bucket: int, num_tokens: int
+) -> tuple[int, int] | None:
+    """Return the pinned tactic of `geometry` at `bucket` if valid for `num_tokens` rows.
+
+    Return None to use the AutoTuner path, and log one warning per `(geometry, bucket,
+    num_tokens)` when the runner does not list the tactic as valid."""
     tactic = _TACTIC_TABLES[geometry][bucket]
     num_experts, top_k, hidden, intermediate = geometry
-    valid = _runner().get_valid_configs(top_k, hidden, intermediate, num_experts, bucket)
+    valid = _runner().get_valid_configs(top_k, hidden, intermediate, num_experts, num_tokens)
     if list(tactic) not in [list(t) for t in valid]:
         logger.warning(
-            f"pinned tactic {tactic} for {bucket} rows at {geometry} is not a valid config of "
-            "this build's trtllm-gen FP4 MoE runner; using the AutoTuner for this bucket. "
-            "Re-measure the pinned tactics."
+            f"pinned tactic {tactic} for bucket {bucket} ({num_tokens} rows) at {geometry} is "
+            "not a valid config of this build's trtllm-gen FP4 MoE runner; using the AutoTuner "
+            "for this row count. Re-measure the pinned tactics."
         )
         return None
     return tactic
@@ -137,15 +150,17 @@ def _checked_tactic(geometry: tuple[int, int, int, int], bucket: int) -> tuple[i
 def _pinned_tactic(
     num_tokens: int, num_experts: int, top_k: int, hidden: int, intermediate: int
 ) -> tuple[int, int] | None:
-    """The pinned tactic for this call, or None for the AutoTuner path."""
+    """Return the pinned tactic for this call, or None for the AutoTuner path."""
+    if num_tokens < 1:
+        return None
     geometry = (num_experts, top_k, hidden, intermediate)
     table = _TACTIC_TABLES.get(geometry)
     if table is None:
         return None
-    bucket = last_positive_power_of_2(num_tokens)
+    bucket = _tactic_bucket(num_tokens)
     if bucket not in table or AutoTuner.get().is_tuning_mode:
         return None
-    return _checked_tactic(geometry, bucket)
+    return _checked_tactic(geometry, bucket, num_tokens)
 
 
 def run_renorm_moe(
@@ -380,11 +395,13 @@ class Fp4BlockScaleMoeRenormRouted(OpWrapper):
 
     Not certified: fp32 logits (the runner's other accepted logits dtype).
 
-    Tactics: a call of 1..2047 rows outside AutoTuner tuning mode runs the
-    `DECODE_TACTICS` tactic of its power-of-two bucket (measured HBM-cold with
-    serving's routing skew); the AutoTuner, which profiles one layer's experts
-    warm in L2 under uniform routing, takes the rest and the warmup's tuning
-    pass. The test holds each pinned tactic bitwise to the AutoTuner path.
+    Tactics: outside AutoTuner tuning mode, a call whose nearest power-of-two bucket
+    (by geometric midpoint) is in `_TACTIC_TABLES` runs that bucket's pinned tactic
+    (1..1448 rows for `DECODE_TACTICS`, 46..724 rows for `QWEN4_DECODE_TACTICS`,
+    measured HBM-cold with serving's routing skew) when valid for the call's row count.
+    The AutoTuner, which profiles one layer's experts warm in L2 under uniform routing,
+    takes the rest and the warmup's tuning pass. The test holds each pinned tactic
+    bitwise to the AutoTuner path.
 
     Windows: a window's weight stacks are its own experts only (the op compares the scales'
     expert dimension with `local_num_experts`; the whole stack beside a window's scales would be
