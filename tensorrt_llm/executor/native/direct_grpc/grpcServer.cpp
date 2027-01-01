@@ -507,19 +507,25 @@ public:
             if (req.probe())
             {
                 auto state = mState;
-                uint64_t const callId = mServer.mControlBridge->submitDeferredUnary(mMethod, reqBytes, mPeer,
+                {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    if (state->cancelled || state->finished || state->done)
+                    {
+                        return;
+                    }
+                }
+                auto [callId, submitStatus] = mServer.mControlBridge->submitDeferredUnary(mMethod, reqBytes, mPeer,
                     [state](grpc::Status status, std::string respBytes)
                     { completeState(state, std::move(status), std::move(respBytes)); });
                 if (callId == 0U)
                 {
-                    finishOnce(
-                        grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Health(probe=true) handler is not active"), {});
+                    finishOnce(std::move(submitStatus), {});
                     return;
                 }
                 bool needCancelDeferred = false;
                 {
                     std::lock_guard<std::mutex> lock(state->mu);
-                    if (!state->finished && !state->done)
+                    if (!state->cancelled && !state->finished && !state->done)
                     {
                         state->deferredCallId = callId;
                     }
@@ -545,6 +551,7 @@ public:
         uint64_t callId = 0U;
         {
             std::lock_guard<std::mutex> lock(mState->mu);
+            mState->cancelled = true;
             callId = mState->deferredCallId;
             mState->deferredCallId = 0U;
         }
@@ -599,6 +606,7 @@ private:
         UnaryControlReactor* reactor = nullptr;
         uint64_t deferredCallId = 0U;
         uint32_t liveRefs = 1U;
+        bool cancelled = false;
         bool finished = false;
         bool done = false;
     };
@@ -656,18 +664,26 @@ private:
             }
             pbv1::HealthResponse resp;
             auto const st = mServer.healthState();
-            resp.set_state(static_cast<pbv1::HealthState>(static_cast<int32_t>(st)));
             std::string detail;
             bool transceiverEnabled = false;
             bool transceiverOk = true;
             std::string transceiverMsg;
+            uint32_t activeHandoffs = 0U;
             {
                 std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
                 detail = mServer.mHealthDetail;
                 transceiverEnabled = mServer.mTransceiverEnabled;
                 transceiverOk = mServer.mTransceiverOk;
                 transceiverMsg = mServer.mTransceiverMessage;
+                // probe=false reads the LoadInfo snapshot so active_handoffs stays consistent with GetLoad.
+                activeHandoffs = mServer.mLoadInfo.disagg().active_handoffs();
             }
+            auto effectiveState = static_cast<pbv1::HealthState>(static_cast<int32_t>(st));
+            if (st == ServerHealthState::kServing && transceiverEnabled && !transceiverOk)
+            {
+                effectiveState = pbv1::HEALTH_STATE_DEGRADED;
+            }
+            resp.set_state(effectiveState);
             bool const checkOk = (st == ServerHealthState::kServing || st == ServerHealthState::kDegraded);
             auto* loopCheck = resp.add_checks();
             loopCheck->set_name("executor_loop");
@@ -686,7 +702,7 @@ private:
             }
             if (mServer.mDraining.load(std::memory_order_acquire))
             {
-                resp.set_active_handoffs(mServer.mActiveHandoffs.load(std::memory_order_acquire));
+                resp.set_active_handoffs(activeHandoffs);
             }
             resp.SerializeToString(&respBytes);
             return grpc::Status::OK;
@@ -1273,6 +1289,41 @@ private:
             validator = mServer.mValidator;
         }
 
+        uint32_t effectiveMinor = kDirectProtocolMinor;
+        {
+            std::lock_guard<std::mutex> lock(mRecord->mu);
+            if (mRecord->outbox == nullptr || mRecord->finishing || mRecord->done)
+            {
+                return;
+            }
+            effectiveMinor = mRecord->effectiveMinor;
+        }
+
+        // Run per-request validation and CONTEXT_FIRST SHA-256 request_digest computation outside mRecord->mu
+        // so concurrent egress StartWrite / OnWriteDone callbacks are not blocked by admission CPU work.
+        int const numRequests = batch.requests().size();
+        uint64_t const maxRequestBytes = mServer.mConfig.maxRequestBytes;
+        std::vector<std::optional<ValidationError>> prevalidated(static_cast<size_t>(numRequests));
+        std::vector<std::optional<std::array<uint8_t, 32U>>> precomputedDigests(static_cast<size_t>(numRequests));
+        for (int i = 0; i < numRequests; ++i)
+        {
+            pbv1::Request const& req = batch.requests(i);
+            auto const idx = static_cast<size_t>(i);
+            prevalidated[idx]
+                = validator->validateRequest(req, static_cast<uint32_t>(i), effectiveMinor, maxRequestBytes);
+            if (!prevalidated[idx].has_value() && req.phase() == pbv1::PHASE_CONTEXT_ONLY && req.has_disagg()
+                && req.disagg().schedule_style() == pbv1::SCHEDULE_STYLE_CONTEXT_FIRST)
+            {
+                std::string const digestStr = computeRequestDigestV1(req);
+                if (digestStr.size() == 32U)
+                {
+                    std::array<uint8_t, 32U> arr{};
+                    std::memcpy(arr.data(), digestStr.data(), arr.size());
+                    precomputedDigests[idx] = arr;
+                }
+            }
+        }
+
         bool pushedAny = false;
         std::shared_ptr<SessionOutbox> hardCloseOutbox;
         {
@@ -1300,18 +1351,23 @@ private:
                     .softOverloaded = (bp != BackpressureLevel::kNormal),
                     .currentInflight = mRecord->activeHandles.size(),
                     .maxInflightRequests = mServer.mConfig.maxInflightRequests,
-                    .maxRequestBytes = mServer.mConfig.maxRequestBytes,
+                    .maxRequestBytes = maxRequestBytes,
                     .activeHandles = &mRecord->activeHandles,
                     .doneHandles = &mRecord->coalescer.doneHandles()};
 
-                BatchValidationResult valRes = validator->validateSubmitBatch(batch, ctx);
+                BatchValidationResult valRes = validator->validateSubmitBatch(batch, ctx, &prevalidated);
                 uint64_t newlyAccepted = 0U;
                 for (uint32_t const idx : valRes.acceptedIndices)
                 {
                     pbv1::Request* req = batch.mutable_requests(static_cast<int>(idx));
                     uint64_t const handle = req->handle();
-                    auto promptVec = std::make_shared<std::vector<int32_t> const>(
-                        req->prompt_tokens().begin(), req->prompt_tokens().end());
+                    auto const& promptTokens = req->prompt_tokens();
+                    std::vector<int32_t> promptCopy(static_cast<size_t>(promptTokens.size()));
+                    for (int j = 0; j < promptTokens.size(); ++j)
+                    {
+                        promptCopy[static_cast<size_t>(j)] = promptTokens.Get(j);
+                    }
+                    auto promptVec = std::make_shared<std::vector<int32_t> const>(std::move(promptCopy));
                     uint64_t const maxTokens
                         = (req->has_stop() && req->stop().has_max_tokens()) ? req->stop().max_tokens() : 0U;
                     // Prompt tokens travel zero-copy in promptTokens; omit them from serialized metadata payload.
@@ -1324,9 +1380,20 @@ private:
                         .aux = maxTokens,
                         .promptTokens = std::move(promptVec),
                         .payload = std::move(payload)};
+                    bool const hasDigest
+                        = (static_cast<size_t>(idx) < precomputedDigests.size() && precomputedDigests[idx].has_value());
+                    if (hasDigest)
+                    {
+                        std::lock_guard<std::mutex> digestLock(mServer.mDigestsMu);
+                        mServer.mPendingRequestDigests[mRecord->sessionId][handle] = *precomputedDigests[idx];
+                    }
                     PushStatus const st = mServer.mRingBridge->tryPushIngress(std::move(item));
                     if (st != PushStatus::kOk)
                     {
+                        if (hasDigest)
+                        {
+                            (void) mServer.takeRequestDigest(mRecord->sessionId, handle);
+                        }
                         pbv1::ErrorCode const errCode
                             = (st == PushStatus::kClosed) ? pbv1::ERROR_CODE_DRAINING : pbv1::ERROR_CODE_OVERLOADED;
                         valRes.rejections.push_back(ValidationError{.index = idx,
@@ -1399,10 +1466,12 @@ private:
                 size_t const activeCount = mRecord->activeHandles.size();
                 if (mRecord->cancelledHandles.size() < activeCount)
                 {
+                    auto const& cancels = cb.cancels();
                     validCancels.reserve(std::min<size_t>(
-                        static_cast<size_t>(cb.cancels().size()), activeCount - mRecord->cancelledHandles.size()));
-                    for (auto const& c : cb.cancels())
+                        static_cast<size_t>(cancels.size()), activeCount - mRecord->cancelledHandles.size()));
+                    for (int i = 0; i < cancels.size(); ++i)
                     {
+                        auto const& c = cancels.Get(i);
                         if (mRecord->activeHandles.find(c.handle()) != mRecord->activeHandles.end())
                         {
                             enqueueOne(c.handle(), static_cast<int32_t>(c.reason()));
@@ -1803,6 +1872,11 @@ void DirectGrpcServer::stop(uint32_t graceMs)
         serverToShutdown->Wait();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mDigestsMu);
+        mPendingRequestDigests.clear();
+    }
+
 #if defined(__linux__)
     if (!udsToUnlink.empty() && hasBoundUdsIdentity)
     {
@@ -2033,6 +2107,19 @@ void DirectGrpcServer::updateDisaggHmacKeys(HmacKeyMap hmacKeys)
     mValidator = std::make_shared<ProtocolValidator const>(std::move(capsCopy), mHmacKeys);
 }
 
+void DirectGrpcServer::updateDisaggHmacKeysAndCapabilitiesBytes(
+    HmacKeyMap hmacKeys, std::string_view serializedCapabilities)
+{
+    pbv1::Capabilities caps;
+    if (!caps.ParseFromArray(serializedCapabilities.data(), static_cast<int>(serializedCapabilities.size())))
+    {
+        throw std::invalid_argument("Malformed trtllm.engine.v1.Capabilities protobuf bytes");
+    }
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    mHmacKeys = std::move(hmacKeys);
+    mValidator = std::make_shared<ProtocolValidator const>(std::move(caps), mHmacKeys);
+}
+
 void DirectGrpcServer::updateLoadInfoBytes(std::string const& payload)
 {
     pbv1::LoadInfo info;
@@ -2061,17 +2148,34 @@ void DirectGrpcServer::setStartupMetrics(std::unordered_map<std::string, double>
     mStartupMetricsMs = std::move(metricsMs);
 }
 
-void DirectGrpcServer::setActiveHandoffsCount(uint32_t activeHandoffs) noexcept
-{
-    mActiveHandoffs.store(activeHandoffs, std::memory_order_release);
-}
-
 void DirectGrpcServer::setTransceiverHealth(bool enabled, bool ok, std::string message)
 {
     std::lock_guard<std::mutex> lock(mSnapshotMu);
     mTransceiverEnabled = enabled;
     mTransceiverOk = ok;
     mTransceiverMessage = std::move(message);
+}
+
+std::optional<std::array<uint8_t, 32U>> DirectGrpcServer::takeRequestDigest(uint64_t sessionId, uint64_t handle)
+{
+    std::lock_guard<std::mutex> lock(mDigestsMu);
+    auto const sIt = mPendingRequestDigests.find(sessionId);
+    if (sIt == mPendingRequestDigests.end())
+    {
+        return std::nullopt;
+    }
+    auto const hIt = sIt->second.find(handle);
+    if (hIt == sIt->second.end())
+    {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 32U> digest = hIt->second;
+    sIt->second.erase(hIt);
+    if (sIt->second.empty())
+    {
+        mPendingRequestDigests.erase(sIt);
+    }
+    return digest;
 }
 
 size_t DirectGrpcServer::broadcastLoraSetChangedBytes(std::string_view serializedLoraSetChanged)
@@ -2332,6 +2436,10 @@ void DirectGrpcServer::unregisterSession(uint64_t sessionId, std::string const& 
     {
         std::lock_guard<std::mutex> lock(mSessionsMu);
         mSessions.erase(sessionId);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mDigestsMu);
+        mPendingRequestDigests.erase(sessionId);
     }
     if (mBlobStore != nullptr)
     {
@@ -2606,12 +2714,17 @@ std::tuple<bool, int32_t, std::string, std::string> verifyRendezvousTicketBytesP
 
 nb::bytes computeRequestDigestV1BytesPy(nb::bytes requestBytes)
 {
-    pbv1::Request req;
-    if (!req.ParseFromArray(requestBytes.c_str(), static_cast<int>(requestBytes.size())))
+    std::string raw(requestBytes.c_str(), requestBytes.size());
+    std::string digest;
     {
-        throw std::invalid_argument("Malformed Request protobuf bytes");
+        nb::gil_scoped_release release;
+        pbv1::Request req;
+        if (!req.ParseFromString(raw))
+        {
+            throw std::invalid_argument("Malformed Request protobuf bytes");
+        }
+        digest = computeRequestDigestV1(req);
     }
-    std::string const digest = computeRequestDigestV1(req);
     return nb::bytes(digest.data(), digest.size());
 }
 
@@ -2910,6 +3023,10 @@ void initDirectEngineServiceBindings(nb::module_& m)
             "build_next_message",
             [](FrameCoalescer& self, SessionOutbox& outbox) { return self.buildNextMessage(outbox); },
             nb::arg("outbox"))
+        .def(
+            "collect_undelivered_done_handles",
+            [](FrameCoalescer& self, SessionOutbox& outbox) { return self.collectUndeliveredDoneHandles(&outbox); },
+            nb::arg("outbox"))
         .def("stats", &FrameCoalescer::stats, nb::arg("outbox"));
 
     nb::class_<DirectServerConfig>(m, "DirectServerConfig")
@@ -2975,6 +3092,14 @@ void initDirectEngineServiceBindings(nb::module_& m)
             { self.updateDisaggHmacKeys(parseHmacKeyDictPy(hmacKeysDict)); },
             nb::arg("hmac_keys"))
         .def(
+            "update_disagg_hmac_keys_and_capabilities_bytes",
+            [](DirectGrpcServer& self, nb::dict const& hmacKeysDict, nb::bytes raw)
+            {
+                self.updateDisaggHmacKeysAndCapabilitiesBytes(
+                    parseHmacKeyDictPy(hmacKeysDict), std::string_view(raw.c_str(), raw.size()));
+            },
+            nb::arg("hmac_keys"), nb::arg("capabilities_bytes"))
+        .def(
             "update_load_info_bytes",
             [](DirectGrpcServer& self, nb::bytes raw)
             { self.updateLoadInfoBytes(std::string(raw.c_str(), raw.size())); },
@@ -2985,9 +3110,17 @@ void initDirectEngineServiceBindings(nb::module_& m)
             { self.updateKvCapacityBytes(std::string_view(raw.c_str(), raw.size())); },
             nb::arg("kv_capacity_bytes"))
         .def("set_startup_metrics", &DirectGrpcServer::setStartupMetrics, nb::arg("metrics_ms"))
-        .def("set_active_handoffs_count", &DirectGrpcServer::setActiveHandoffsCount, nb::arg("active_handoffs"))
         .def("set_transceiver_health", &DirectGrpcServer::setTransceiverHealth, nb::arg("enabled"), nb::arg("ok"),
             nb::arg("message") = "")
+        .def(
+            "take_request_digest",
+            [](DirectGrpcServer& self, uint64_t sessionId, uint64_t handle) -> nb::bytes
+            {
+                auto const digest = self.takeRequestDigest(sessionId, handle);
+                return digest.has_value() ? nb::bytes(reinterpret_cast<char const*>(digest->data()), digest->size())
+                                          : nb::bytes("", 0);
+            },
+            nb::arg("session_id"), nb::arg("handle"))
         .def(
             "broadcast_lora_set_changed_bytes",
             [](DirectGrpcServer& self, nb::bytes raw)

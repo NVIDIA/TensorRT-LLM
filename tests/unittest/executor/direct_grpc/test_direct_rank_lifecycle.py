@@ -25,10 +25,11 @@ from tensorrt_llm.executor.grpc import (
     DirectGrpcServerConfig,
     DirectRankLifecycleConfig,
     DirectRankLifecycleSupervisor,
+    LifecycleExitReport,
     LifecyclePhase,
     make_supervised_leader_runner,
 )
-from tensorrt_llm.executor.grpc.lifecycle import EXIT_OK, EXIT_RANK_DEAD
+from tensorrt_llm.executor.grpc.lifecycle import EXIT_OK, EXIT_RANK_DEAD, EXIT_STARTUP_FAILED
 from tensorrt_llm.executor.request import GenerationRequest
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -102,37 +103,42 @@ class _ControllableFakeWorker:
             self.finish_cid(cid, [11, 12])
 
 
-def test_sigterm_during_synchronous_load_interrupts_cleanly_and_restores_handlers(
+def test_sigterm_during_synchronous_startup_interrupts_cleanly_and_restores_handlers(
     svc_mod: ModuleType,
 ) -> None:
-    """Main-thread SIGTERM during synchronous model load aborts cleanly with exit code 143."""
+    """Main-thread SIGTERM during synchronous startup aborts cleanly with exit code 143."""
     prev_sigterm = signal.getsignal(signal.SIGTERM)
-    load_entered = threading.Event()
-    load_interrupted = threading.Event()
+    startup_entered = threading.Event()
+    startup_interrupted = threading.Event()
+    seen_phase: list[LifecyclePhase] = []
 
-    def _interrupt_load() -> None:
-        load_interrupted.set()
+    def _interrupt_startup() -> None:
+        startup_interrupted.set()
 
     sup = DirectRankLifecycleSupervisor(
         config=DirectRankLifecycleConfig(install_signal_handlers=True, drain_grace_ms=200),
-        interrupt_load_fn=_interrupt_load,
+        interrupt_startup_fn=_interrupt_startup,
     )
 
     def _fire_sigterm() -> None:
-        assert load_entered.wait(timeout=3.0)
+        assert startup_entered.wait(timeout=3.0)
         os.kill(os.getpid(), signal.SIGTERM)
 
     killer = threading.Thread(target=_fire_sigterm, daemon=True)
     killer.start()
 
-    def _slow_load() -> DirectGrpcEngineServer:
-        load_entered.set()
-        assert load_interrupted.wait(timeout=3.0)
-        raise RuntimeError("load interrupted by SIGTERM")
+    def _slow_startup() -> DirectGrpcEngineServer:
+        seen_phase.append(sup.phase)
+        startup_entered.set()
+        assert startup_interrupted.wait(timeout=3.0)
+        raise RuntimeError("startup interrupted by SIGTERM")
 
-    report = sup.run(_slow_load, dead_state=svc_mod.ServerHealthState.DEAD)
+    report = sup.run(_slow_startup, dead_state=svc_mod.ServerHealthState.DEAD)
     killer.join(timeout=2.0)
 
+    assert seen_phase == [LifecyclePhase.STARTING]
+    assert startup_interrupted.is_set()
+    assert sup.stop_event.is_set()
     assert report.phase == LifecyclePhase.STOPPED
     assert report.signal_received == int(signal.SIGTERM)
     assert report.exit_code == 128 + int(signal.SIGTERM)
@@ -140,35 +146,28 @@ def test_sigterm_during_synchronous_load_interrupts_cleanly_and_restores_handler
 
 
 @pytest.mark.asyncio
-async def test_multi_rank_barrier_startup_metrics_and_graceful_drain(
+async def test_startup_metrics_and_graceful_drain(
     native_mods: tuple[ModuleType, ModuleType],
 ) -> None:
-    """Multi-rank barrier publishes startup_metrics_ms; graceful drain waits for inflight & handoffs."""
+    """Supervisor records server startup metrics without overwriting GetInfo and drains inflight + handoffs."""
     rm, sm = native_mods
     worker = _ControllableFakeWorker(auto_finish=False)
-    barrier_called = threading.Event()
     ready_server: list[DirectGrpcEngineServer] = []
     ready_ev = threading.Event()
     stop_ev = threading.Event()
     handoffs_left = [1]
-
-    def _barrier() -> None:
-        barrier_called.set()
 
     sup = DirectRankLifecycleSupervisor(
         config=DirectRankLifecycleConfig(
             install_signal_handlers=False,
             drain_grace_ms=3000,
             poll_interval_s=0.01,
-            world_size=2,
-            rank=0,
         ),
         stop_event=stop_ev,
-        barrier_fn=_barrier,
         active_handoffs_fn=lambda: handoffs_left[0],
         on_ready=lambda s: (ready_server.append(cast(DirectGrpcEngineServer, s)), ready_ev.set()),
     )
-    reports: list[object] = []
+    reports: list[LifecycleExitReport] = []
 
     def _run() -> None:
         rep = sup.run(
@@ -185,16 +184,14 @@ async def test_multi_rank_barrier_startup_metrics_and_graceful_drain(
     runner_thread = threading.Thread(target=_run, daemon=True)
     runner_thread.start()
     assert await asyncio.to_thread(ready_ev.wait, 5.0)
-    assert barrier_called.is_set()
     srv = ready_server[0]
 
     async with grpc.aio.insecure_channel(srv.bound_address) as ch:
         ctrl = grpc_stubs.ControlServiceStub(ch)
         sess = grpc_stubs.SessionServiceStub(ch)
         info = await ctrl.GetInfo(pb.control_pb2.GetInfoRequest())
-        assert "load_ms" in info.server.startup_metrics_ms
-        assert "barrier_ms" in info.server.startup_metrics_ms
-        assert "total_ready_ms" in info.server.startup_metrics_ms
+        assert "load_ms" not in info.server.startup_metrics_ms
+        assert dict(info.server.startup_metrics_ms) == {}
 
         stream = cast(_AsyncBidiStream, sess.Stream())
         await stream.write(
@@ -259,8 +256,13 @@ async def test_multi_rank_barrier_startup_metrics_and_graceful_drain(
     assert not runner_thread.is_alive()
     assert len(reports) == 1
     rep = reports[0]
-    assert getattr(rep, "exit_code") == EXIT_OK
-    assert getattr(rep, "phase") == LifecyclePhase.STOPPED
+    assert rep.exit_code == EXIT_OK
+    assert rep.phase == LifecyclePhase.STOPPED
+    assert "server_build_ms" in rep.startup_metrics_ms
+    assert "server_start_ms" in rep.startup_metrics_ms
+    assert "server_ready_ms" in rep.startup_metrics_ms
+    assert "load_ms" not in rep.startup_metrics_ms
+    assert "total_ready_ms" not in rep.startup_metrics_ms
 
 
 @pytest.mark.asyncio
@@ -274,7 +276,20 @@ async def test_mid_run_peer_rank_death_emits_engine_dead_and_nonzero_exit(
     rank_death_callbacks: list[str] = []
     ready_server: list[DirectGrpcEngineServer] = []
     ready_ev = threading.Event()
-    exit_reports: list[object] = []
+    exit_reports: list[LifecycleExitReport] = []
+    stop_calls = [0]
+
+    def _on_ready(s: DirectGrpcEngineServer) -> None:
+        real_stop = s.stop
+
+        def _stop_and_timeout(*, grace_ms: int = 2000, runtime_timeout_s: float = 10.0) -> None:
+            stop_calls[0] += 1
+            real_stop(grace_ms=grace_ms, runtime_timeout_s=runtime_timeout_s)
+            raise TimeoutError("simulated timeout")
+
+        setattr(s, "stop", _stop_and_timeout)
+        ready_server.append(s)
+        ready_ev.set()
 
     runner = make_supervised_leader_runner(
         DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
@@ -282,14 +297,12 @@ async def test_mid_run_peer_rank_death_emits_engine_dead_and_nonzero_exit(
             install_signal_handlers=False,
             poll_interval_s=0.01,
             fatal_flush_ms=400,
-            world_size=2,
-            rank=0,
         ),
         peer_health_fn=lambda: (
             peer_alive[0],
             "" if peer_alive[0] else "MPI rank 1 exited SIGKILL",
         ),
-        on_ready=lambda s: (ready_server.append(s), ready_ev.set()),
+        on_ready=_on_ready,
         on_rank_death=lambda msg: rank_death_callbacks.append(msg),
         on_exit=lambda r: exit_reports.append(r),
         ring_module=rm,
@@ -355,10 +368,11 @@ async def test_mid_run_peer_rank_death_emits_engine_dead_and_nonzero_exit(
 
     await asyncio.to_thread(t.join, 5.0)
     assert not t.is_alive()
+    assert stop_calls[0] == 1
     assert len(exit_reports) == 1
     rep = exit_reports[0]
-    assert getattr(rep, "exit_code") == EXIT_RANK_DEAD
-    assert getattr(rep, "rank_death_detected") is True
+    assert rep.exit_code == EXIT_RANK_DEAD
+    assert rep.rank_death_detected is True
     assert rank_death_callbacks and "rank 1" in rank_death_callbacks[0]
 
 
@@ -452,7 +466,7 @@ async def test_peer_death_during_graceful_drain_exits_with_rank_dead_code(
     handoffs_left = [1]
     stop_ev = threading.Event()
     ready_ev = threading.Event()
-    reports: list[object] = []
+    reports: list[LifecycleExitReport] = []
 
     sup = DirectRankLifecycleSupervisor(
         config=DirectRankLifecycleConfig(
@@ -460,8 +474,6 @@ async def test_peer_death_during_graceful_drain_exits_with_rank_dead_code(
             drain_grace_ms=3000,
             poll_interval_s=0.01,
             fatal_flush_ms=100,
-            world_size=2,
-            rank=0,
         ),
         stop_event=stop_ev,
         peer_health_fn=lambda: (peer_alive[0], "" if peer_alive[0] else "rank 1 died mid-drain"),
@@ -491,8 +503,8 @@ async def test_peer_death_during_graceful_drain_exits_with_rank_dead_code(
     await asyncio.to_thread(t.join, 5.0)
     assert not t.is_alive()
     assert len(reports) == 1
-    assert getattr(reports[0], "exit_code") == EXIT_RANK_DEAD
-    assert getattr(reports[0], "rank_death_detected") is True
+    assert reports[0].exit_code == EXIT_RANK_DEAD
+    assert reports[0].rank_death_detected is True
 
 
 def test_on_ready_exception_stops_started_server(
@@ -524,3 +536,109 @@ def test_on_ready_exception_stops_started_server(
         sup.run(_build, dead_state=sm.ServerHealthState.DEAD)
     assert len(created) == 1
     assert created[0].is_running is False
+
+
+def test_on_ready_request_stop_returns_ok_with_single_stop_call(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Calling sup.request_stop() inside on_ready exits EXIT_OK/STOPPED with exactly one stop()."""
+    rm, sm = native_mods
+    worker = _ControllableFakeWorker(auto_finish=True)
+    stop_calls = [0]
+    created: list[DirectGrpcEngineServer] = []
+
+    def _build() -> DirectGrpcEngineServer:
+        srv = DirectGrpcEngineServer(
+            worker=cast(BaseWorker, worker),
+            config=DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+            ring_module=rm,
+            service_module=sm,
+        )
+        real_stop = srv.stop
+
+        def _counting_stop(*, grace_ms: int = 2000, runtime_timeout_s: float = 10.0) -> None:
+            stop_calls[0] += 1
+            real_stop(grace_ms=grace_ms, runtime_timeout_s=runtime_timeout_s)
+
+        setattr(srv, "stop", _counting_stop)
+        created.append(srv)
+        return srv
+
+    def _request_stop(_srv: object) -> None:
+        sup.request_stop("on_ready stop")
+
+    sup = DirectRankLifecycleSupervisor(
+        config=DirectRankLifecycleConfig(
+            install_signal_handlers=False,
+            drain_grace_ms=100,
+            fatal_flush_ms=50,
+            poll_interval_s=0.01,
+        ),
+        on_ready=_request_stop,
+    )
+    report = sup.run(_build, dead_state=sm.ServerHealthState.DEAD)
+    assert report.exit_code == EXIT_OK
+    assert report.phase == LifecyclePhase.STOPPED
+    assert stop_calls[0] == 1
+    assert len(created) == 1
+    assert created[0].is_running is False
+
+
+def test_server_start_failure_returns_startup_failed_and_stops_once(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """An exception from server.start() returns EXIT_STARTUP_FAILED and invokes stop() once."""
+    rm, sm = native_mods
+    worker = _ControllableFakeWorker(auto_finish=True)
+    stop_calls = [0]
+
+    def _build() -> DirectGrpcEngineServer:
+        srv = DirectGrpcEngineServer(
+            worker=cast(BaseWorker, worker),
+            config=DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+            ring_module=rm,
+            service_module=sm,
+        )
+        real_stop = srv.stop
+
+        def _fail_start(*, mark_serving: bool = True, startup_timeout_s: float = 10.0) -> str:
+            del mark_serving, startup_timeout_s
+            raise RuntimeError("simulated bind failure")
+
+        def _counting_stop(*, grace_ms: int = 2000, runtime_timeout_s: float = 10.0) -> None:
+            stop_calls[0] += 1
+            real_stop(grace_ms=grace_ms, runtime_timeout_s=runtime_timeout_s)
+
+        setattr(srv, "start", _fail_start)
+        setattr(srv, "stop", _counting_stop)
+        return srv
+
+    sup = DirectRankLifecycleSupervisor(
+        config=DirectRankLifecycleConfig(install_signal_handlers=False, drain_grace_ms=100),
+    )
+    report = sup.run(_build, dead_state=sm.ServerHealthState.DEAD)
+    assert report.exit_code == EXIT_STARTUP_FAILED
+    assert report.phase == LifecyclePhase.DEAD
+    assert "simulated bind failure" in report.reason
+    assert stop_calls[0] == 1
+
+
+def test_peer_rank_death_during_startup_failure_returns_rank_dead(
+    svc_mod: ModuleType,
+) -> None:
+    """Peer rank death that sets stop_event during failed startup yields EXIT_RANK_DEAD."""
+    rank_deaths: list[str] = []
+    sup = DirectRankLifecycleSupervisor(
+        config=DirectRankLifecycleConfig(install_signal_handlers=False, drain_grace_ms=100),
+        on_rank_death=lambda msg: rank_deaths.append(msg),
+    )
+
+    def _build_with_peer_death() -> DirectGrpcEngineServer:
+        sup.report_rank_death("peer rank 1 died during startup")
+        raise RuntimeError("collective aborted")
+
+    report = sup.run(_build_with_peer_death, dead_state=svc_mod.ServerHealthState.DEAD)
+    assert report.exit_code == EXIT_RANK_DEAD
+    assert report.phase == LifecyclePhase.DEAD
+    assert report.rank_death_detected is True
+    assert rank_deaths == ["peer rank 1 died during startup"]

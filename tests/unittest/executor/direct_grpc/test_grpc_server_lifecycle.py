@@ -11,7 +11,7 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
@@ -974,6 +974,21 @@ async def test_unary_control_watchdog_timeout_reclaims_slot(svc_mod: ModuleType)
         await _wait_for_control_health_serving(ctrl)
 
 
+async def _wait_for_count(
+    getter: Callable[[], int],
+    expected: int,
+    *,
+    timeout_s: float = 3.0,
+    label: str = "count",
+) -> None:
+    """Poll ``getter()`` until it reaches ``expected`` or fail on deadline."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while getter() != expected:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(f"timed out waiting for {label} == {expected} (got {getter()})")
+        await asyncio.sleep(0.005)
+
+
 @pytest.mark.asyncio
 async def test_iteration_stats_queue_bounded_and_kv_stream_churn_preserves_open(
     svc_mod: ModuleType,
@@ -1002,33 +1017,162 @@ async def test_iteration_stats_queue_bounded_and_kv_stream_churn_preserves_open(
                 assert srv.push_iteration_stats_bytes(st.SerializeToString()) == int(acc.session_id)
 
             seen_iters: list[int] = []
-            while True:
-                try:
-                    msg = await asyncio.wait_for(stream.read(), timeout=0.25)
-                except asyncio.TimeoutError:
-                    break
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not seen_iters or seen_iters[-1] != 200:
+                remaining = deadline - asyncio.get_running_loop().time()
+                assert remaining > 0.0, (
+                    f"timed out waiting for iter=200 (saw {len(seen_iters)} stats, "
+                    f"last={seen_iters[-1] if seen_iters else None})"
+                )
+                msg = await asyncio.wait_for(stream.read(), timeout=remaining)
                 if msg.WhichOneof("payload") == "iteration_stats":
                     seen_iters.append(int(msg.iteration_stats.iter))
-            assert seen_iters and seen_iters[-1] == 200
             assert len(seen_iters) < 200
+            assert seen_iters[-64:] == list(range(137, 201))
             stream.cancel()
 
             # Active KV stream A opens; repeated unpolled open/cancel churn coalesces in-place
             # so A's OPENED event is never evicted and the lifecycle queue stays compact.
             ctrl = grpc_stubs.ControlServiceStub(ch)
             sub_a = ctrl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest())
-            await asyncio.sleep(0.05)
+            await _wait_for_count(
+                lambda: int(bridge.active_kv_stream_count), 1, label="active_kv_stream_count"
+            )
             for _ in range(30):
                 tmp = ctrl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest())
-                await asyncio.sleep(0.005)
+                await _wait_for_count(
+                    lambda: int(bridge.active_kv_stream_count), 2, label="active_kv_stream_count"
+                )
                 tmp.cancel()
-            await asyncio.sleep(0.1)
+                await _wait_for_count(
+                    lambda: int(bridge.active_kv_stream_count), 1, label="active_kv_stream_count"
+                )
             events = bridge.poll_kv_stream_events()
-            opened_ids = [
-                int(ev.stream_id) for ev in events if ev.kind == svc_mod.KvStreamEventKind.OPENED
-            ]
-            assert len(opened_ids) >= 1
-            assert len(events) < 30
+            assert len(events) == 1 and events[0].kind == svc_mod.KvStreamEventKind.OPENED
             sub_a.cancel()
+            await _wait_for_count(
+                lambda: int(bridge.active_kv_stream_count), 0, label="active_kv_stream_count"
+            )
+    finally:
+        srv.stop(500)
+
+
+@pytest.mark.asyncio
+async def test_deferred_health_probe_returns_resource_exhausted_when_control_bridge_full(
+    svc_mod: ModuleType,
+) -> None:
+    """Health(probe=true) surfaces RESOURCE_EXHAUSTED (not UNIMPLEMENTED) when ControlDispatchBridge is full."""
+    cfg = svc_mod.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    cfg.max_concurrent_control_rpcs = 2
+    cfg.control_rpc_timeout_ms = 10000
+    srv = svc_mod.DirectGrpcServer(cfg)
+    srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    srv.start()
+    srv.set_health_state(svc_mod.ServerHealthState.SERVING)
+    bridge = srv.control_bridge()
+    bridge.set_handler_active(True)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            await ch.channel_ready()
+            ctrl = grpc_stubs.ControlServiceStub(ch)
+
+            async def _run_kv() -> object:
+                return await ctrl.GetKvEvents(
+                    pb.control_pb2.GetKvEventsRequest(max_count=1), timeout=5.0
+                )
+
+            kv_tasks: list[asyncio.Task[object]] = [
+                asyncio.create_task(_run_kv()) for _ in range(2)
+            ]
+            try:
+                await _wait_for_count(
+                    lambda: int(bridge.pending_unary_call_count),
+                    2,
+                    label="pending_unary_call_count",
+                )
+                with pytest.raises(grpc.aio.AioRpcError) as exc_probe:
+                    await ctrl.Health(pb.control_pb2.HealthRequest(probe=True), timeout=2.0)
+                assert exc_probe.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+            finally:
+                for task in kv_tasks:
+                    task.cancel()
+                for task in kv_tasks:
+                    try:
+                        await asyncio.wait_for(task, timeout=2.0)
+                    except (asyncio.CancelledError, grpc.aio.AioRpcError, asyncio.TimeoutError):
+                        pass
+            await _wait_for_count(
+                lambda: int(bridge.pending_unary_call_count),
+                0,
+                label="pending_unary_call_count",
+            )
+    finally:
+        srv.stop(500)
+
+
+@pytest.mark.asyncio
+async def test_deferred_health_probe_cancel_clears_pending_unary_call(
+    svc_mod: ModuleType,
+) -> None:
+    """Deadline-expired or cancelled Health(probe=true) calls leave zero pending bridge entries."""
+    cfg = svc_mod.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    cfg.max_concurrent_control_rpcs = 4
+    cfg.control_rpc_timeout_ms = 10000
+    srv = svc_mod.DirectGrpcServer(cfg)
+    srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    srv.start()
+    srv.set_health_state(svc_mod.ServerHealthState.SERVING)
+    bridge = srv.control_bridge()
+    bridge.set_handler_active(True)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            await ch.channel_ready()
+            ctrl = grpc_stubs.ControlServiceStub(ch)
+
+            with pytest.raises(grpc.aio.AioRpcError) as exc_dl:
+                await ctrl.Health(pb.control_pb2.HealthRequest(probe=True), timeout=0.02)
+            assert exc_dl.value.code() in (
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                grpc.StatusCode.CANCELLED,
+            )
+            await _wait_for_count(
+                lambda: int(bridge.pending_unary_call_count),
+                0,
+                label="pending_unary_call_count",
+            )
+
+            async def _run_probe() -> object:
+                return await ctrl.Health(pb.control_pb2.HealthRequest(probe=True), timeout=5.0)
+
+            queued_probe: asyncio.Task[object] = asyncio.create_task(_run_probe())
+            try:
+                await _wait_for_count(
+                    lambda: int(bridge.pending_unary_call_count),
+                    1,
+                    label="pending_unary_call_count",
+                )
+            finally:
+                queued_probe.cancel()
+                try:
+                    await asyncio.wait_for(queued_probe, timeout=2.0)
+                except (asyncio.CancelledError, grpc.aio.AioRpcError):
+                    pass
+
+            for _ in range(5):
+                racy_probe: asyncio.Task[object] = asyncio.create_task(_run_probe())
+                await asyncio.sleep(0.002)
+                racy_probe.cancel()
+                try:
+                    await asyncio.wait_for(racy_probe, timeout=2.0)
+                except (asyncio.CancelledError, grpc.aio.AioRpcError):
+                    pass
+
+            await _wait_for_count(
+                lambda: int(bridge.pending_unary_call_count),
+                0,
+                label="pending_unary_call_count",
+            )
     finally:
         srv.stop(500)

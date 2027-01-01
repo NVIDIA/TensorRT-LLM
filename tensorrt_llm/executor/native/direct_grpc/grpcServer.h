@@ -25,6 +25,7 @@
 #include "direct_grpc/ringBridge.h"
 #include "engine/v1/control.pb.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -162,11 +163,14 @@ public:
     void updateCapabilities(::trtllm::engine::v1::Capabilities capabilities);
     void updateCapabilitiesBytes(std::string_view serializedCapabilities);
     void updateDisaggHmacKeys(HmacKeyMap hmacKeys);
+    void updateDisaggHmacKeysAndCapabilitiesBytes(HmacKeyMap hmacKeys, std::string_view serializedCapabilities);
     void updateLoadInfoBytes(std::string const& payload);
     void updateKvCapacityBytes(std::string_view serializedKvCapacity);
     void setStartupMetrics(std::unordered_map<std::string, double> metricsMs);
-    void setActiveHandoffsCount(uint32_t activeHandoffs) noexcept;
     void setTransceiverHealth(bool enabled, bool ok, std::string message = {});
+
+    //! Retrieve and remove a cached 32-byte v1 request_digest precomputed during SubmitBatch admission.
+    [[nodiscard]] std::optional<std::array<uint8_t, 32U>> takeRequestDigest(uint64_t sessionId, uint64_t handle);
 
     //! Broadcast a non-barrier LoraSetChanged delta to every active accepted session.
     size_t broadcastLoraSetChangedBytes(std::string_view serializedLoraSetChanged);
@@ -251,7 +255,6 @@ private:
 
     std::atomic<int32_t> mHealthState{static_cast<int32_t>(ServerHealthState::kStarting)};
     std::atomic<bool> mDraining{false};
-    std::atomic<uint32_t> mActiveHandoffs{0U};
     std::atomic<uint64_t> mNextSessionOpenSeq{1U};
     std::atomic<uint64_t> mTotalInflight{0U};
 
@@ -271,6 +274,10 @@ private:
 
     mutable std::mutex mSessionsMu;
     std::unordered_map<uint64_t, std::shared_ptr<SessionRecord>> mSessions;
+
+    // Lock order: always acquire mRecord->mu before mDigestsMu (never reverse).
+    mutable std::mutex mDigestsMu;
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::array<uint8_t, 32U>>> mPendingRequestDigests;
 
     std::mutex mEventsMu;
     std::deque<SessionEvent> mSessionEvents;

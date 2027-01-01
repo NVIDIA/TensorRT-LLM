@@ -679,10 +679,8 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
     mEmittedFrameSeq = frameSeq;
     mUnackedAccountedBytes += totalAccounted;
     mUnackedWireBytes += result.wireBytes.size();
-    mUnackedFrames.push_back(PendingFrameAck{.frameSeq = frameSeq,
-        .accountedBytes = totalAccounted,
-        .wireBytes = result.wireBytes.size(),
-        .doneHandles = result.doneHandles});
+    mUnackedFrames.push_back(
+        PendingFrameAck{.frameSeq = frameSeq, .accountedBytes = totalAccounted, .wireBytes = result.wireBytes.size()});
 
     trackStallAnchor(isBacklogged(outbox.stats()), now);
     return result;
@@ -701,25 +699,11 @@ std::vector<uint64_t> FrameCoalescer::collectUndeliveredDoneHandles(SessionOutbo
     }
     std::vector<uint64_t> undelivered;
     HandleSet seen;
-    auto addUnique = [&](uint64_t h)
-    {
-        if (seen.insert(h).second)
-        {
-            undelivered.push_back(h);
-        }
-    };
-    for (auto const& pf : mUnackedFrames)
-    {
-        for (uint64_t const h : pf.doneHandles)
-        {
-            addUnique(h);
-        }
-    }
     for (auto const& row : mBufferedRows)
     {
-        if ((row.frame.rowFlags & kRowFlagRequestDone) != 0U)
+        if ((row.frame.rowFlags & kRowFlagRequestDone) != 0U && seen.insert(row.frame.handle).second)
         {
-            addUnique(row.frame.handle);
+            undelivered.push_back(row.frame.handle);
         }
     }
     return undelivered;

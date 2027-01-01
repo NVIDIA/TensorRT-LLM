@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -25,7 +25,6 @@ from google.protobuf.descriptor import FieldDescriptor
 from google.protobuf.message import DecodeError, Message
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.logger import logger
 
@@ -37,6 +36,7 @@ __all__ = [
     "DirectControlHandlerConfig",
     "iteration_stats_from_dict",
     "kv_event_from_dict",
+    "mask_unsupported_admin_capabilities",
 ]
 
 _GRPC_OK = 0
@@ -46,12 +46,8 @@ _GRPC_RESOURCE_EXHAUSTED = 8
 _GRPC_FAILED_PRECONDITION = 9
 _GRPC_UNIMPLEMENTED = 12
 _GRPC_INTERNAL = 13
+_GRPC_UNAVAILABLE = 14
 
-_LORA_FORMAT_TO_SOURCE: dict[int, str] = {
-    int(pb.common_pb2.LORA_FORMAT_UNSPECIFIED): "hf",
-    int(pb.common_pb2.LORA_FORMAT_HF): "hf",
-    int(pb.common_pb2.LORA_FORMAT_NEMO): "nemo",
-}
 _HEALTH_NAME_TO_PROTO: dict[str, int] = {
     "UNSPECIFIED": int(pb.control_pb2.HEALTH_STATE_UNSPECIFIED),
     "STARTING": int(pb.control_pb2.HEALTH_STATE_STARTING),
@@ -63,6 +59,13 @@ _HEALTH_NAME_TO_PROTO: dict[str, int] = {
 
 _METHOD_PREFIX = "/trtllm.engine.v1.ControlService/"
 _METHOD_ADMIN = f"{_METHOD_PREFIX}Admin"
+_METHOD_HEALTH = f"{_METHOD_PREFIX}Health"
+_METHOD_LORA_LOAD = f"{_METHOD_PREFIX}LoraLoad"
+_METHOD_LORA_UNLOAD = f"{_METHOD_PREFIX}LoraUnload"
+_SLOW_ADMIN_METHODS: frozenset[str] = frozenset(
+    {_METHOD_ADMIN, _METHOD_LORA_LOAD, _METHOD_LORA_UNLOAD}
+)
+_KV_BATCH_HEADER_BYTES = 2
 _METADATA_TYPE_KEY = "$trtllm_type"
 _RUNTIME_METADATA_GETTERS: dict[int, str] = {
     int(pb.control_pb2.RUNTIME_METADATA_KIND_OPENENGINE_DISCOVERY): "get_openengine_discovery",
@@ -70,18 +73,29 @@ _RUNTIME_METADATA_GETTERS: dict[int, str] = {
     int(pb.control_pb2.RUNTIME_METADATA_KIND_STARTUP_METRICS): "get_startup_metrics",
     int(pb.control_pb2.RUNTIME_METADATA_KIND_ENGINE_CONFIG): "get_engine_config",
 }
-# command -> (Capabilities.admin field, worker method name, fallback to worker.engine)
-_ADMIN_SPECS: dict[str, tuple[str, str, bool]] = {
-    "start_profile": ("profile", "start_profile", False),
-    "stop_profile": ("profile", "stop_profile", False),
-    "sleep": ("sleep_wakeup", "sleep", False),
-    "wakeup": ("sleep_wakeup", "wakeup", False),
-    "update_weights": ("update_weights", "update_weights", False),
-    "reset_prefix_cache": ("reset_prefix_cache", "reset_prefix_cache", True),
-    "truncate_kv": ("truncate_kv", "truncate_kv_cache", True),
-    "get_memory_status": ("memory_status", "get_memory_status", False),
-    "get_memory_report": ("memory_report", "get_memory_report", False),
+# command -> (Capabilities.admin field, worker method name)
+_ADMIN_SPECS: dict[str, tuple[str, str]] = {
+    "start_profile": ("profile", "start_profile"),
+    "stop_profile": ("profile", "stop_profile"),
+    "sleep": ("sleep_wakeup", "sleep"),
+    "wakeup": ("sleep_wakeup", "wakeup"),
+    "update_weights": ("update_weights", "update_weights"),
+    "reset_prefix_cache": ("reset_prefix_cache", "reset_prefix_cache"),
+    "truncate_kv": ("truncate_kv", "truncate_kv_cache"),
+    "get_memory_status": ("memory_status", "get_memory_status"),
+    "get_memory_report": ("memory_report", "get_memory_report"),
 }
+
+
+def mask_unsupported_admin_capabilities(
+    worker: object, caps: pb.capabilities_pb2.Capabilities
+) -> None:
+    """Clear Capabilities.admin flags whose worker methods are unavailable."""
+    for cap_attr, method_attr in _ADMIN_SPECS.values():
+        if bool(getattr(caps.admin, cap_attr, False)) and not callable(
+            getattr(worker, method_attr, None)
+        ):
+            setattr(caps.admin, cap_attr, False)
 
 
 def _ok_proto(msg: Message) -> tuple[int, str, bytes]:
@@ -232,6 +246,7 @@ class DirectControlHandlerConfig:
     admin_queue_maxsize: int = 64
     poll_timeout_ms: int = 10
     kv_push_interval_s: float = 0.02
+    max_kv_push_batch_bytes: int = 60 << 20
     inline_memory_report_max_bytes: int = 1 << 20
     admin_shutdown_timeout_s: float = 5.0
 
@@ -348,7 +363,9 @@ def _append_kv_mm_keys(bmsg: pb.stats_pb2.KvStoredBlock, raw_mm_keys: object) ->
                 mm_key.uuid = raw_hash
 
 
-def kv_event_from_dict(row: Mapping[str, object]) -> pb.stats_pb2.KvEvent:
+def kv_event_from_dict(
+    row: Mapping[str, object], *, native_event: object | None = None
+) -> pb.stats_pb2.KvEvent:
     """Convert a native KV-event dictionary into ``trtllm.engine.v1.KvEvent``."""
     raw_id = row.get("id", row.get("event_id", 0))
     raw_ws = row.get("window_size", 0)
@@ -383,8 +400,15 @@ def kv_event_from_dict(row: Mapping[str, object]) -> pb.stats_pb2.KvEvent:
         ev.stored.SetInParent()
         if (parent := data.get("parent_hash")) is not None:
             _set_block_hash(ev.stored, "parent_hash", "parent_hash_bytes", parent)
+        native_blocks: list[object] | None = None
+        if native_event is not None and not isinstance(native_event, Mapping):
+            raw_native_blocks: object = getattr(getattr(native_event, "data", None), "blocks", None)
+            if isinstance(raw_native_blocks, Iterable) and not isinstance(
+                raw_native_blocks, (str, bytes, Mapping)
+            ):
+                native_blocks = list(raw_native_blocks)
         if _is_seq(blocks := data.get("blocks", ())):
-            for blk in blocks:
+            for idx, blk in enumerate(blocks):
                 if not isinstance(blk, Mapping):
                     continue
                 bmsg = ev.stored.blocks.add(
@@ -395,6 +419,10 @@ def kv_event_from_dict(row: Mapping[str, object]) -> pb.stats_pb2.KvEvent:
                     _set_block_hash(bmsg, "block_hash", "block_hash_bytes", bh)
                 if blk.get("lora_id") is not None:
                     bmsg.lora_id = int(str(blk["lora_id"]))
+                elif native_blocks is not None and idx < len(native_blocks):
+                    native_lora_id: object = getattr(native_blocks[idx], "lora_id", None)
+                    if isinstance(native_lora_id, int) and not isinstance(native_lora_id, bool):
+                        bmsg.lora_id = native_lora_id
                 if blk.get("cache_salt") is not None:
                     bmsg.cache_salt = str(blk["cache_salt"])
                 if _is_seq(toks := blk.get("tokens", ())):
@@ -449,29 +477,9 @@ def _row_to_dict(row: object, serializer: object) -> dict[str, object]:
     raise TypeError(f"Cannot convert native stats/event object of type {type(row).__name__}")
 
 
-def _read_native_kv_dropped_count(worker: object) -> int | None:
-    engine = getattr(worker, "engine", None)
-    kv_mgr = getattr(engine, "kv_cache_manager", None)
-    event_mgr = getattr(kv_mgr, "event_manager", None)
-    for obj in (worker, engine, kv_mgr, event_mgr):
-        if obj is None:
-            continue
-        for attr in (
-            "get_dropped_kv_events_count",
-            "get_dropped_kv_cache_events_count",
-            "dropped_kv_events_count",
-            "dropped_event_count",
-            "dropped_kv_cache_events_count",
-        ):
-            val = getattr(obj, attr, None)
-            if callable(val):
-                try:
-                    val = val()
-                except Exception:
-                    continue
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                return val
-    return None
+def _kv_event_entry_wire_size(ev: pb.stats_pb2.KvEvent) -> int:
+    sz = int(ev.ByteSize())
+    return 1 + max(1, (sz.bit_length() + 6) // 7) + sz
 
 
 def _health_state_to_proto_int(raw_state: object) -> int:
@@ -528,6 +536,7 @@ class DirectControlHandler:
         health_probe_fn: Callable[[], tuple[bool, str]] | None = None,
         cancel_context_fn: Callable[[int, int], None] | None = None,
         config: DirectControlHandlerConfig | None = None,
+        max_send_message_bytes: int | None = None,
     ) -> None:
         self._worker = worker
         self._server = native_server
@@ -541,6 +550,14 @@ class DirectControlHandler:
         self._health_probe_fn = health_probe_fn
         self._cancel_context_fn = cancel_context_fn
         self._config = config if config is not None else DirectControlHandlerConfig()
+        native_cap = (
+            max(16, int(max_send_message_bytes) - min(4096, int(max_send_message_bytes) // 16))
+            if max_send_message_bytes is not None and max_send_message_bytes > 0
+            else (60 << 20)
+        )
+        self._kv_push_budget_bytes = min(
+            max(16, int(self._config.max_kv_push_batch_bytes)), native_cap
+        )
 
         self._lock = threading.Lock()
         stats_buf_max = max(1, int(self._config.max_stats_buffer))
@@ -554,13 +571,12 @@ class DirectControlHandler:
         self._last_peeked_protos: list[pb.stats_pb2.IterationStats] = []
 
         self._kv_pull_queue: deque[tuple[pb.stats_pb2.KvEvent, bool]] = deque(maxlen=kv_buf_max)
-        self._kv_replay_ring: deque[tuple[pb.stats_pb2.KvEvent, bool]] = deque(
+        self._kv_replay_ring: deque[tuple[pb.stats_pb2.KvEvent, bool, int]] = deque(
             maxlen=max(1, int(self._config.kv_event_replay_max))
         )
         self._kv_ring_seq: int = 0
         self._kv_evicted_through_id: dict[int, int] = {}
         self._kv_next_event_id: dict[int, int] = {}
-        self._last_kv_dropped = _read_native_kv_dropped_count(worker) or 0
         self._kv_pull_overflow_pending = False
         self._kv_subscribers: dict[int, _KvSubscriberState] = {}
         self._loras: dict[int, _LoraRecord] = {}
@@ -568,20 +584,33 @@ class DirectControlHandler:
 
         self._stop = threading.Event()
         self._dispatch_thread: threading.Thread | None = None
-        self._admin_queue: Queue[tuple[int, bytes] | None] = Queue(
+        self._admin_queue: Queue[tuple[int, str, bytes] | None] = Queue(
             maxsize=max(1, int(self._config.admin_queue_maxsize))
         )
         self._admin_thread: threading.Thread | None = None
+        self._probe_cond = threading.Condition()
+        self._probe_waiters: list[int] = []
+        self._probe_thread: threading.Thread | None = None
         self._last_kv_push_mono = 0.0
 
-    def update_capabilities(self, capabilities: pb.capabilities_pb2.Capabilities) -> bytes:
+    def update_capabilities(
+        self,
+        capabilities: pb.capabilities_pb2.Capabilities,
+        *,
+        apply_native: Callable[[bytes], None] | None = None,
+    ) -> bytes:
         """Update cached capabilities, preserving dynamically loaded LoRA entries, and return bytes."""
         with self._lock:
             self._caps = pb.capabilities_pb2.Capabilities()
             self._caps.CopyFrom(capabilities)
-            if self._loras:
-                return self._sync_caps_loaded_loras_locked()
-            return self._caps.SerializeToString()
+            caps_bytes = (
+                self._sync_caps_loaded_loras_locked()
+                if self._loras
+                else self._caps.SerializeToString()
+            )
+            if apply_native is not None:
+                apply_native(caps_bytes)
+            return caps_bytes
 
     def start(self) -> None:
         if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
@@ -592,10 +621,21 @@ class DirectControlHandler:
             target=self._run_admin_loop, name="direct-grpc-control-admin", daemon=True
         )
         self._admin_thread.start()
+        self._probe_thread = threading.Thread(
+            target=self._run_probe_loop, name="direct-grpc-control-probe", daemon=True
+        )
+        self._probe_thread.start()
         self._dispatch_thread = threading.Thread(
             target=self._run_dispatch_loop, name="direct-grpc-control-dispatch", daemon=True
         )
         self._dispatch_thread.start()
+
+    def _drain_probe_waiters_unavailable(self) -> None:
+        with self._probe_cond:
+            waiters = list(self._probe_waiters)
+            self._probe_waiters.clear()
+        for cid in waiters:
+            self._bridge.complete_unary_call(cid, _GRPC_UNAVAILABLE, "Control handler stopped", b"")
 
     def stop(self, timeout_s: float | None = None) -> None:
         eff_timeout = max(
@@ -608,18 +648,30 @@ class DirectControlHandler:
             self._admin_queue.put_nowait(None)
         except Full:
             pass
-        for attr in ("_dispatch_thread", "_admin_thread"):
+        with self._probe_cond:
+            self._probe_cond.notify_all()
+        for attr in ("_dispatch_thread", "_admin_thread", "_probe_thread"):
             thread = getattr(self, attr)
             if thread is not None:
                 thread.join(timeout=eff_timeout)
                 setattr(self, attr, None)
+        self._drain_probe_waiters_unavailable()
+        while True:
+            try:
+                queued = self._admin_queue.get_nowait()
+            except Empty:
+                break
+            if queued is not None:
+                self._bridge.complete_unary_call(
+                    queued[0], _GRPC_UNAVAILABLE, "Control handler stopped", b""
+                )
 
     def _run_dispatch_loop(self) -> None:
         poll_ms = max(1, int(self._config.poll_timeout_ms))
         kv_interval = max(0.005, float(self._config.kv_push_interval_s))
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._bridge.is_handler_active:
             self._bridge.wait_for_work(poll_ms)
-            if self._stop.is_set():
+            if self._stop.is_set() or not self._bridge.is_handler_active:
                 break
             self.poll_once()
             now = time.monotonic()
@@ -635,8 +687,42 @@ class DirectControlHandler:
                 continue
             if item is None:
                 return
-            call_id, req_bytes = item
-            self._bridge.complete_unary_call(call_id, *self._execute_admin_bytes(req_bytes))
+            call_id, method, req_bytes = item
+            if method == _METHOD_ADMIN:
+                result = self._execute_admin_bytes(req_bytes)
+            elif method == _METHOD_LORA_LOAD:
+                result = self._run_rpc(method, lambda: self._handle_lora_load(req_bytes))
+            elif method == _METHOD_LORA_UNLOAD:
+                result = self._run_rpc(method, lambda: self._handle_lora_unload(req_bytes))
+            else:
+                result = _err(_GRPC_UNIMPLEMENTED, f"Unsupported admin method {method!r}")
+            self._bridge.complete_unary_call(call_id, *result)
+
+    def _run_probe_loop(self) -> None:
+        while True:
+            with self._probe_cond:
+                while not self._probe_waiters and not self._stop.is_set():
+                    self._probe_cond.wait(timeout=0.05)
+                if self._stop.is_set():
+                    break
+            result = self._run_rpc(_METHOD_HEALTH, self._execute_health_probe)
+            with self._probe_cond:
+                waiters = list(self._probe_waiters)
+                self._probe_waiters.clear()
+            for cid in waiters:
+                self._bridge.complete_unary_call(cid, *result)
+        self._drain_probe_waiters_unavailable()
+
+    @staticmethod
+    def _validate_health_probe_request(req_bytes: bytes) -> tuple[int, str, bytes] | None:
+        req = pb.control_pb2.HealthRequest()
+        try:
+            req.ParseFromString(req_bytes)
+        except DecodeError as exc:
+            return _err(_GRPC_INVALID_ARGUMENT, f"Malformed protobuf request: {exc}")
+        if not req.probe:
+            return _err(_GRPC_INVALID_ARGUMENT, "Deferred health call expected probe=true")
+        return None
 
     def poll_once(self) -> int:
         """Synchronously process pending dynamic unary calls and KV stream events."""
@@ -647,9 +733,17 @@ class DirectControlHandler:
         for call in self._bridge.poll_unary_calls(64):
             handled += 1
             cid, payload = int(call.call_id), bytes(call.request_bytes)
-            if call.method == _METHOD_ADMIN:
+            if call.method == _METHOD_HEALTH:
+                validation_err = self._validate_health_probe_request(payload)
+                if validation_err is not None:
+                    self._bridge.complete_unary_call(cid, *validation_err)
+                else:
+                    with self._probe_cond:
+                        self._probe_waiters.append(cid)
+                        self._probe_cond.notify()
+            elif call.method in _SLOW_ADMIN_METHODS:
                 try:
-                    self._admin_queue.put_nowait((cid, payload))
+                    self._admin_queue.put_nowait((cid, call.method, payload))
                 except Full:
                     self._bridge.complete_unary_call(
                         cid, _GRPC_RESOURCE_EXHAUSTED, "Admin command queue full", b""
@@ -677,14 +771,11 @@ class DirectControlHandler:
 
     def _dispatch_unary(self, method: str, req_bytes: bytes) -> tuple[int, str, bytes]:
         handlers: dict[str, Callable[[bytes], tuple[int, str, bytes]]] = {
-            f"{_METHOD_PREFIX}Health": self._handle_health_probe,
             f"{_METHOD_PREFIX}GetRuntimeMetadata": self._handle_get_runtime_metadata,
             f"{_METHOD_PREFIX}GetIterationStats": self._handle_get_iteration_stats,
             f"{_METHOD_PREFIX}GetKvEvents": self._handle_get_kv_events,
             f"{_METHOD_PREFIX}ReleaseHandoffs": self._handle_release_handoffs,
             f"{_METHOD_PREFIX}GetTransceiverState": self._handle_get_transceiver_state,
-            f"{_METHOD_PREFIX}LoraLoad": self._handle_lora_load,
-            f"{_METHOD_PREFIX}LoraUnload": self._handle_lora_unload,
             f"{_METHOD_PREFIX}LoraList": self._handle_lora_list,
         }
         handler = handlers.get(method)
@@ -692,11 +783,20 @@ class DirectControlHandler:
             return _GRPC_UNIMPLEMENTED, f"Unsupported control method {method!r}", b""
         return self._run_rpc(method, lambda: handler(req_bytes))
 
-    def _handle_health_probe(self, req_bytes: bytes) -> tuple[int, str, bytes]:
-        req = pb.control_pb2.HealthRequest()
-        req.ParseFromString(req_bytes)
-        if not req.probe:
-            return _err(_GRPC_INVALID_ARGUMENT, "Deferred health call expected probe=true")
+    def _execute_health_probe(self) -> tuple[int, str, bytes]:
+        h_dead = int(pb.control_pb2.HEALTH_STATE_DEAD)
+        h_not_srv = int(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+        h_degraded = int(pb.control_pb2.HEALTH_STATE_DEGRADED)
+        h_serving = int(pb.control_pb2.HEALTH_STATE_SERVING)
+
+        t0 = time.monotonic()
+        if _health_state_to_proto_int(_call_or_get(self._server, "health_state")) == h_dead:
+            ok, probe_msg = False, "server is DEAD"
+        elif self._health_probe_fn is not None:
+            ok, probe_msg = self._health_probe_fn()
+        else:
+            ok, probe_msg = False, "health probe callback not configured"
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
 
         server_state = _health_state_to_proto_int(_call_or_get(self._server, "health_state"))
         draining = bool(_call_or_get(self._server, "is_draining", False))
@@ -706,20 +806,6 @@ class DirectControlHandler:
             if isinstance(raw_tx, tuple) and len(raw_tx) >= 2
             else (False, True, "")
         )
-
-        h_dead = int(pb.control_pb2.HEALTH_STATE_DEAD)
-        h_not_srv = int(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
-        h_degraded = int(pb.control_pb2.HEALTH_STATE_DEGRADED)
-        h_serving = int(pb.control_pb2.HEALTH_STATE_SERVING)
-
-        t0 = time.monotonic()
-        if server_state == h_dead:
-            ok, probe_msg = False, "server is DEAD"
-        elif self._health_probe_fn is not None:
-            ok, probe_msg = self._health_probe_fn()
-        else:
-            ok, probe_msg = False, "health probe callback not configured"
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
 
         if server_state in (h_dead, h_not_srv, int(pb.control_pb2.HEALTH_STATE_STARTING)):
             state = server_state
@@ -739,6 +825,8 @@ class DirectControlHandler:
                 name="transceiver", ok=(check_ok and tx_ok), message=tx_msg or probe_msg
             )
         resp.checks.add(name="probe", ok=ok, message=f"{probe_msg or 'ok'} ({elapsed_ms:.2f}ms)")
+        # probe=true reads the manager's live O(1) active_handoffs_count(); probe=false reads
+        # the periodic mLoadInfo snapshot on the C++ side.
         if draining and self._disagg is not None and self._disagg.enabled:
             resp.active_handoffs = self._disagg.active_handoffs_count()
         return _ok_proto(resp)
@@ -905,22 +993,28 @@ class DirectControlHandler:
         if not callable(fetcher):
             return
         raw_events = list(fetcher() or ())
-        if (dropped := _read_native_kv_dropped_count(self._worker)) is not None and (
-            dropped > self._last_kv_dropped
-        ):
-            self._kv_pull_overflow_pending = True
-            for sub in self._kv_subscribers.values():
-                sub.overflow_pending = True
-            self._last_kv_dropped = dropped
         serializer = getattr(self._worker, "_kv_cache_events_serializer", None)
         append_pull = self._caps.kv.events.mode != pb.capabilities_pb2.KV_EVENTS_MODE_PUSH
         for raw_ev in raw_events:
             ev = (
                 raw_ev
                 if isinstance(raw_ev, pb.stats_pb2.KvEvent)
-                else kv_event_from_dict(_row_to_dict(raw_ev, serializer))
+                else kv_event_from_dict(_row_to_dict(raw_ev, serializer), native_event=raw_ev)
             )
             stream_key = _kv_dp_rank_key(ev)
+            entry_wire_size = _kv_event_entry_wire_size(ev)
+            if entry_wire_size + _KV_BATCH_HEADER_BYTES > self._kv_push_budget_bytes:
+                logger.warning(
+                    f"Dropping oversized KV event_id={ev.event_id} "
+                    f"(wire_size={entry_wire_size}B > push budget {self._kv_push_budget_bytes}B)"
+                )
+                self._kv_pull_overflow_pending = True
+                for sub in self._kv_subscribers.values():
+                    sub.overflow_pending = True
+                self._kv_evicted_through_id[stream_key] = max(
+                    self._kv_evicted_through_id.get(stream_key, -1), int(ev.event_id)
+                )
+                continue
             expected = self._kv_next_event_id.get(stream_key, 0)
             gap = ev.event_id > expected
             self._kv_next_event_id[stream_key] = max(expected, int(ev.event_id) + 1)
@@ -928,12 +1022,12 @@ class DirectControlHandler:
                 self._kv_replay_ring.maxlen is not None
                 and len(self._kv_replay_ring) >= self._kv_replay_ring.maxlen
             ):
-                evicted, _ = self._kv_replay_ring[0]
+                evicted, _, _ = self._kv_replay_ring[0]
                 ev_rank = _kv_dp_rank_key(evicted)
                 self._kv_evicted_through_id[ev_rank] = max(
-                    self._kv_evicted_through_id.get(ev_rank, 0), int(evicted.event_id)
+                    self._kv_evicted_through_id.get(ev_rank, -1), int(evicted.event_id)
                 )
-            self._kv_replay_ring.append((ev, gap))
+            self._kv_replay_ring.append((ev, gap, entry_wire_size))
             self._kv_ring_seq += 1
             if append_pull:
                 if (
@@ -943,13 +1037,48 @@ class DirectControlHandler:
                     self._kv_pull_overflow_pending = True
                 self._kv_pull_queue.append((ev, gap))
 
-    def _push_kv_batch(self, sid: int, payload: bytes) -> None:
+    def _pack_kv_batches(
+        self,
+        items: Sequence[tuple[pb.stats_pb2.KvEvent, int]],
+        *,
+        truncated: bool,
+    ) -> list[bytes]:
+        if not items:
+            return (
+                [pb.stats_pb2.KvEventBatch(truncated=True).SerializeToString()] if truncated else []
+            )
+        payload_budget = max(1, self._kv_push_budget_bytes - _KV_BATCH_HEADER_BYTES)
+        batches: list[bytes] = []
+        chunk: list[pb.stats_pb2.KvEvent] = []
+        chunk_bytes = 0
+        for ev, entry_size in items:
+            if chunk and chunk_bytes + entry_size > payload_budget:
+                batches.append(
+                    pb.stats_pb2.KvEventBatch(
+                        events=chunk, truncated=(truncated and not batches)
+                    ).SerializeToString()
+                )
+                chunk, chunk_bytes = [ev], entry_size
+            else:
+                chunk.append(ev)
+                chunk_bytes += entry_size
+        if chunk:
+            batches.append(
+                pb.stats_pb2.KvEventBatch(
+                    events=chunk, truncated=(truncated and not batches)
+                ).SerializeToString()
+            )
+        return batches
+
+    def _push_kv_batch(self, sid: int, payload: bytes) -> bool:
         if not self._bridge.push_kv_event_batch(sid, payload):
             with self._lock:
                 self._kv_subscribers.pop(sid, None)
             self._bridge.finish_kv_stream(
                 sid, _GRPC_INTERNAL, "SubscribeKvEvents subscriber queue overflow"
             )
+            return False
+        return True
 
     def _handle_get_kv_events(self, req_bytes: bytes) -> tuple[int, str, bytes]:
         req = pb.control_pb2.GetKvEventsRequest()
@@ -982,7 +1111,8 @@ class DirectControlHandler:
             return
         if ev.kind != self._kv_ev_opened:
             return
-        replay_batch: pb.stats_pb2.KvEventBatch | None = None
+        replay_items: list[tuple[pb.stats_pb2.KvEvent, int]] = []
+        replay_truncated = False
         unsupported = False
         with self._lock:
             if self._caps.kv.events.mode not in (
@@ -994,15 +1124,17 @@ class DirectControlHandler:
                 self._pull_native_kv_events_locked()
                 from_id = int(ev.from_event_id) if ev.has_from_event_id else None
                 if from_id is not None:
-                    replay_pairs = [
-                        (item, gap) for item, gap in self._kv_replay_ring if item.event_id > from_id
+                    replay_triples = [
+                        (item, gap, wire_sz)
+                        for item, gap, wire_sz in self._kv_replay_ring
+                        if item.event_id > from_id
                     ]
-                    truncated = any(
+                    replay_truncated = any(
                         from_id < eid for eid in self._kv_evicted_through_id.values()
-                    ) or any(gap for _, gap in replay_pairs)
-                    replay = [item for item, _ in replay_pairs]
+                    ) or any(gap for _, gap, _ in replay_triples)
+                    replay_items = [(item, wire_sz) for item, _, wire_sz in replay_triples]
                     cursors: dict[int, int] = {}
-                    for item in replay:
+                    for item, _ in replay_items:
                         rk = _kv_dp_rank_key(item)
                         cursors[rk] = max(cursors.get(rk, from_id), int(item.event_id))
                     self._kv_subscribers[sid] = _KvSubscriberState(
@@ -1010,8 +1142,6 @@ class DirectControlHandler:
                         default_floor=from_id,
                         last_ring_seq=self._kv_ring_seq,
                     )
-                    if replay or truncated:
-                        replay_batch = pb.stats_pb2.KvEventBatch(events=replay, truncated=truncated)
                 else:
                     live_cursors = {
                         rk: nid - 1 for rk, nid in self._kv_next_event_id.items() if nid > 0
@@ -1028,11 +1158,13 @@ class DirectControlHandler:
                 "SubscribeKvEvents requires Capabilities.kv.events.mode PUSH or BOTH",
             )
             return
-        if replay_batch is not None:
-            self._push_kv_batch(sid, replay_batch.SerializeToString())
+        if replay_items or replay_truncated:
+            for payload in self._pack_kv_batches(replay_items, truncated=replay_truncated):
+                if not self._push_kv_batch(sid, payload):
+                    break
 
     def _pump_kv_subscribers(self) -> None:
-        pending_batches: list[tuple[int, pb.stats_pb2.KvEventBatch]] = []
+        pending_work: list[tuple[int, list[tuple[pb.stats_pb2.KvEvent, int]], bool]] = []
         with self._lock:
             if not self._kv_subscribers:
                 return
@@ -1050,26 +1182,30 @@ class DirectControlHandler:
                     start_idx = 0
                 else:
                     start_idx = sub.last_ring_seq - ring_start_seq
-                to_send: list[pb.stats_pb2.KvEvent] = []
-                for ev, gap in itertools.islice(ring, start_idx, None):
+                to_send: list[tuple[pb.stats_pb2.KvEvent, int]] = []
+                for ev, gap, wire_sz in itertools.islice(ring, start_idx, None):
                     rk = _kv_dp_rank_key(ev)
                     last_id = sub.cursors.get(rk, sub.default_floor)
                     if last_id is None or int(ev.event_id) > last_id:
-                        to_send.append(ev)
+                        to_send.append((ev, wire_sz))
                         sub.cursors[rk] = int(ev.event_id)
                         if gap:
                             sub_truncated = True
                 sub.last_ring_seq = ring_seq
                 if to_send or sub_truncated:
-                    pending_batches.append(
-                        (sid, pb.stats_pb2.KvEventBatch(events=to_send, truncated=sub_truncated))
-                    )
-        for sid, batch in pending_batches:
-            self._push_kv_batch(sid, batch.SerializeToString())
+                    pending_work.append((sid, to_send, sub_truncated))
+        for sid, to_send, sub_truncated in pending_work:
+            for payload in self._pack_kv_batches(to_send, truncated=sub_truncated):
+                if not self._push_kv_batch(sid, payload):
+                    break
 
     def _handle_release_handoffs(self, req_bytes: bytes) -> tuple[int, str, bytes]:
         if self._disagg is None or not self._disagg.enabled:
             return _err(_GRPC_UNIMPLEMENTED, "Disaggregated handoffs are not enabled on this host")
+        with self._lock:
+            supports_release = bool(self._caps.disagg.supports_release)
+        if not supports_release:
+            return _err(_GRPC_UNIMPLEMENTED, "ReleaseHandoffs is not supported by this host")
         req = pb.control_pb2.ReleaseHandoffsRequest()
         req.ParseFromString(req_bytes)
         status, msg, resp = self._disagg.release_handoffs(
@@ -1116,10 +1252,9 @@ class DirectControlHandler:
             self._caps.lora.loaded.append(self._lora_to_proto(self._loras[aid]))
         return self._caps.SerializeToString()
 
-    def _publish_lora_change(self, caps_bytes: bytes, broadcast_bytes: bytes) -> None:
+    def _apply_caps_to_native_locked(self, caps_bytes: bytes) -> None:
         if callable(updater := getattr(self._server, "update_capabilities_bytes", None)):
             updater(caps_bytes)
-        self._server.broadcast_lora_set_changed_bytes(broadcast_bytes)
 
     def _handle_lora_load(self, req_bytes: bytes) -> tuple[int, str, bytes]:
         req = pb.control_pb2.LoraLoadRequest()
@@ -1134,8 +1269,8 @@ class DirectControlHandler:
         if adapter_id == 0 or not name or not path or "\x00" in path:
             return _err(_GRPC_INVALID_ARGUMENT, "LoraLoad needs non-zero adapter_id, name, path")
         norm_path = os.path.realpath(path)
-        pub_loader = getattr(self._worker, "load_lora_adapter", None)
-        priv_loader = getattr(self._worker, "_load_lora_adapter", None)
+        loader: object = getattr(self._worker, "load_lora_adapter", None)
+        unloader: object = getattr(self._worker, "unload_lora_adapter", None)
 
         with self._lock:
             if not self._caps.lora.preload:
@@ -1161,22 +1296,15 @@ class DirectControlHandler:
                 return _err(
                     _GRPC_RESOURCE_EXHAUSTED, f"Max resident LoRA adapters ({max_loras}) reached"
                 )
-            if not callable(pub_loader) and not callable(priv_loader):
-                return _err(_GRPC_UNIMPLEMENTED, "Worker does not implement LoRA adapter loading")
+            if not callable(loader) or not callable(unloader):
+                return _err(
+                    _GRPC_UNIMPLEMENTED,
+                    "Worker does not implement load_lora_adapter and unload_lora_adapter",
+                )
             self._loading_loras[adapter_id] = norm_path
 
         try:
-            if callable(pub_loader):
-                pub_loader(adapter_id=adapter_id, name=name, path=norm_path, format=fmt)
-            elif callable(priv_loader):
-                priv_loader(
-                    LoRARequest(
-                        lora_name=name,
-                        lora_int_id=adapter_id,
-                        lora_path=norm_path,
-                        lora_ckpt_source=_LORA_FORMAT_TO_SOURCE.get(fmt, "hf"),
-                    )
-                )
+            loader(adapter_id=adapter_id, name=name, path=norm_path, format=fmt)
         except BaseException:
             with self._lock:
                 self._loading_loras.pop(adapter_id, None)
@@ -1188,9 +1316,10 @@ class DirectControlHandler:
             self._loras[adapter_id] = rec
             proto_info = self._lora_to_proto(rec)
             caps_bytes = self._sync_caps_loaded_loras_locked()
+            self._apply_caps_to_native_locked(caps_bytes)
             broadcast_bytes = pb.common_pb2.LoraSetChanged(added=[proto_info]).SerializeToString()
 
-        self._publish_lora_change(caps_bytes, broadcast_bytes)
+        self._server.broadcast_lora_set_changed_bytes(broadcast_bytes)
         return _ok_proto(pb.control_pb2.LoraLoadResponse(adapter=proto_info))
 
     def _handle_lora_unload(self, req_bytes: bytes) -> tuple[int, str, bytes]:
@@ -1209,28 +1338,29 @@ class DirectControlHandler:
 
         if was_loaded:
             unloader(adapter_id=adapter_id)
-            caps_bytes, bcast_bytes = None, None
+            bcast_bytes: bytes | None = None
             with self._lock:
                 if self._loras.pop(adapter_id, None) is not None:
                     caps_bytes = self._sync_caps_loaded_loras_locked()
+                    self._apply_caps_to_native_locked(caps_bytes)
                     bcast_bytes = pb.common_pb2.LoraSetChanged(
                         removed=[adapter_id]
                     ).SerializeToString()
-            if caps_bytes is not None and bcast_bytes is not None:
-                self._publish_lora_change(caps_bytes, bcast_bytes)
+            if bcast_bytes is not None:
+                self._server.broadcast_lora_set_changed_bytes(bcast_bytes)
         return _ok_proto(pb.control_pb2.LoraUnloadResponse())
 
     def _handle_lora_list(self, req_bytes: bytes) -> tuple[int, str, bytes]:
         req = pb.control_pb2.LoraListRequest()
         req.ParseFromString(req_bytes)
         with self._lock:
+            if not self._caps.lora.preload:
+                return _err(_GRPC_UNIMPLEMENTED, "LoRA preload is not enabled in Capabilities.lora")
             adapters = [self._lora_to_proto(self._loras[aid]) for aid in sorted(self._loras)]
         return _ok_proto(pb.control_pb2.LoraListResponse(adapters=adapters))
 
-    def _resolve_admin_fn(self, attr: str, *, allow_engine: bool) -> Callable[..., object]:
+    def _resolve_admin_fn(self, attr: str) -> Callable[..., object]:
         fn: object = getattr(self._worker, attr, None)
-        if not callable(fn) and allow_engine:
-            fn = getattr(getattr(self._worker, "engine", None), attr, None)
         if not callable(fn):
             raise NotImplementedError(f"Worker does not implement {attr}")
         return fn
@@ -1243,14 +1373,14 @@ class DirectControlHandler:
                 return _err(_GRPC_INVALID_ARGUMENT, "AdminRequest missing command")
             if (spec := _ADMIN_SPECS.get(command)) is None:
                 return _err(_GRPC_UNIMPLEMENTED, f"Admin command {command!r} is unsupported")
-            cap_attr, method_attr, allow_engine = spec
+            cap_attr, method_attr = spec
             with self._lock:
                 if not bool(getattr(self._caps.admin, cap_attr, False)):
                     return _err(
                         _GRPC_UNIMPLEMENTED,
                         f"Admin command {command!r} not enabled in Capabilities.admin.{cap_attr}",
                     )
-            fn = self._resolve_admin_fn(method_attr, allow_engine=allow_engine)
+            fn = self._resolve_admin_fn(method_attr)
             return _ok_proto(self._dispatch_admin_command(command, req, fn))
 
         return self._run_rpc("Admin", _handle)

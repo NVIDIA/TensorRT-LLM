@@ -195,10 +195,9 @@ public:
         }
         ControlUnaryCall call{
             .callId = rec->callId, .method = mMethod, .requestBytes = std::move(rawRequest), .peer = mPeer};
-        if (!mBridge.registerUnaryCall(rec, std::move(call)))
+        if (grpc::Status regStatus = mBridge.registerUnaryCall(rec, std::move(call)); !regStatus.ok())
         {
-            (void) completeRecord(rec,
-                grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "control dispatch queue full or shutting down"), {});
+            (void) completeRecord(rec, std::move(regStatus), {});
         }
     }
 
@@ -588,21 +587,27 @@ grpc::ServerGenericBidiReactor* ControlDispatchBridge::createKvStreamReactor(grp
     return new KvEventStreamReactor(*this, std::move(rec), ctx);
 }
 
-uint64_t ControlDispatchBridge::submitDeferredUnary(
+std::pair<uint64_t, grpc::Status> ControlDispatchBridge::submitDeferredUnary(
     std::string method, std::string requestBytes, std::string peer, UnaryCompleteFn onComplete)
 {
-    if (!isHandlerActive() || !onComplete)
+    if (!onComplete)
     {
-        return 0U;
+        return {0U, grpc::Status(grpc::StatusCode::INTERNAL, "Deferred unary callback is empty")};
     }
     auto rec = std::make_shared<UnaryRecord>();
-    rec->callId = mNextCallId.fetch_add(1U, std::memory_order_acq_rel);
+    uint64_t const callId = mNextCallId.fetch_add(1U, std::memory_order_acq_rel);
+    rec->callId = callId;
     rec->deferredCallback = std::move(onComplete);
-    ControlUnaryCall call{.callId = rec->callId,
+    ControlUnaryCall call{.callId = callId,
         .method = std::move(method),
         .requestBytes = std::move(requestBytes),
         .peer = std::move(peer)};
-    return registerUnaryCall(rec, std::move(call)) ? rec->callId : 0U;
+    grpc::Status regStatus = registerUnaryCall(std::move(rec), std::move(call));
+    if (!regStatus.ok())
+    {
+        return {0U, std::move(regStatus)};
+    }
+    return {callId, grpc::Status::OK};
 }
 
 void ControlDispatchBridge::cancelDeferredUnary(uint64_t callId)
@@ -622,20 +627,28 @@ void ControlDispatchBridge::pushKvEventLocked(KvStreamEvent ev)
     mKvEvents.push_back(ev);
 }
 
-bool ControlDispatchBridge::registerUnaryCall(std::shared_ptr<UnaryRecord> rec, ControlUnaryCall call)
+grpc::Status ControlDispatchBridge::registerUnaryCall(std::shared_ptr<UnaryRecord> rec, ControlUnaryCall call)
 {
     {
         std::lock_guard<std::mutex> lock(mMu);
-        if (mShutdown.load(std::memory_order_acquire) || !mHandlerActive.load(std::memory_order_acquire)
-            || mActiveCalls.size() >= mMaxPendingUnary || mPendingCalls.size() >= mMaxPendingUnary || !rec->isLive())
+        if (grpc::Status inactive = inactiveStatusLocked("Control handler not active for " + call.method);
+            !inactive.ok())
         {
-            return false;
+            return inactive;
+        }
+        if (mActiveCalls.size() >= mMaxPendingUnary || mPendingCalls.size() >= mMaxPendingUnary)
+        {
+            return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many pending unary control RPCs");
+        }
+        if (!rec->isLive())
+        {
+            return grpc::Status(grpc::StatusCode::CANCELLED, "Unary control RPC already cancelled");
         }
         mActiveCalls.emplace(rec->callId, std::move(rec));
         mPendingCalls.push_back(std::move(call));
     }
     mWorkCv.notify_one();
-    return true;
+    return grpc::Status::OK;
 }
 
 void ControlDispatchBridge::unregisterUnaryCall(uint64_t callId, bool releaseReactorSlot, bool finishDeferred)

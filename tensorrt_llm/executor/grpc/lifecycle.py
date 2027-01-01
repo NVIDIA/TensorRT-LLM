@@ -21,9 +21,9 @@ __all__ = [
     "DirectRankLifecycleConfig",
     "DirectRankLifecycleSupervisor",
     "EXIT_ENGINE_DEAD",
-    "EXIT_LOAD_FAILED",
     "EXIT_OK",
     "EXIT_RANK_DEAD",
+    "EXIT_STARTUP_FAILED",
     "LifecycleExitReport",
     "LifecyclePhase",
 ]
@@ -31,14 +31,14 @@ __all__ = [
 EXIT_OK = 0
 EXIT_RANK_DEAD = 1
 EXIT_ENGINE_DEAD = 2
-EXIT_LOAD_FAILED = 3
+EXIT_STARTUP_FAILED = 3
 
 
 class LifecyclePhase(enum.Enum):
     """Lifecycle phase of a rank-0 direct gRPC engine process."""
 
     INIT = "init"
-    LOADING = "loading"
+    STARTING = "starting"
     SERVING = "serving"
     DRAINING = "draining"
     DEAD = "dead"
@@ -59,7 +59,6 @@ class _SupervisedAdapterProto(Protocol):
 class _SupervisedNativeProto(Protocol):
     @property
     def health_state(self) -> object: ...
-    def set_startup_metrics(self, metrics_ms: Mapping[str, float]) -> None: ...
 
 
 class _SupervisedServerProto(Protocol):
@@ -91,8 +90,6 @@ class DirectRankLifecycleConfig:
     startup_timeout_s: float = 30.0
     runtime_stop_timeout_s: float = 10.0
     install_signal_handlers: bool = True
-    world_size: int = 1
-    rank: int = 0
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -117,8 +114,7 @@ class DirectRankLifecycleSupervisor:
         stop_event: threading.Event | None = None,
         peer_health_fn: Callable[[], tuple[bool, str]] | None = None,
         active_handoffs_fn: Callable[[], int] | None = None,
-        barrier_fn: Callable[[], None] | None = None,
-        interrupt_load_fn: Callable[[], None] | None = None,
+        interrupt_startup_fn: Callable[[], None] | None = None,
         on_ready: Callable[[_SupervisedServerProto], None] | None = None,
         on_rank_death: Callable[[str], None] | None = None,
     ) -> None:
@@ -126,8 +122,7 @@ class DirectRankLifecycleSupervisor:
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._peer_health_fn = peer_health_fn
         self._active_handoffs_fn = active_handoffs_fn
-        self._barrier_fn = barrier_fn
-        self._interrupt_load_fn = interrupt_load_fn
+        self._interrupt_startup_fn = interrupt_startup_fn
         self._on_ready = on_ready
         self._on_rank_death = on_rank_death
 
@@ -137,7 +132,6 @@ class DirectRankLifecycleSupervisor:
         self._pending_signal: int | None = None
         self._stop_reason = ""
         self._rank_death_reason: str | None = None
-        self._server: _SupervisedServerProto | None = None
         self._stopped_once = False
 
     @property
@@ -162,14 +156,14 @@ class DirectRankLifecycleSupervisor:
                 self._signal_received = int(signum)
             if not self._stop_reason:
                 self._stop_reason = reason
-            if self._phase == LifecyclePhase.LOADING:
-                interrupt_cb = self._interrupt_load_fn
+            if self._phase == LifecyclePhase.STARTING:
+                interrupt_cb = self._interrupt_startup_fn
         self._stop_event.set()
         if interrupt_cb is not None:
             try:
                 interrupt_cb()
             except Exception as exc:
-                logger.warning(f"interrupt_load_fn failed during shutdown: {exc}")
+                logger.warning(f"interrupt_startup_fn failed during shutdown: {exc}")
 
     def report_rank_death(self, reason: str) -> None:
         """Inject or propagate a mid-run peer rank death event."""
@@ -186,10 +180,14 @@ class DirectRankLifecycleSupervisor:
         self,
     ) -> tuple[int, threading.Thread, list[tuple[signal.Signals, object]]] | None:
         """Install async-signal-safe pipe handlers and a normal-thread poll(2) wake watcher."""
-        if (
-            not self._config.install_signal_handlers
-            or threading.current_thread() is not threading.main_thread()
-        ):
+        if not self._config.install_signal_handlers:
+            return None
+        if threading.current_thread() is not threading.main_thread():
+            logger.info_once(
+                "DirectRankLifecycleSupervisor running off main thread; skipping signal handlers "
+                "(pass stop_event to make_supervised_leader_runner for cooperative shutdown)",
+                key="direct_grpc_lifecycle_off_main_thread",
+            )
             return None
         wake_r, wake_w = os.pipe()
         watcher_started = False
@@ -297,28 +295,17 @@ class DirectRankLifecycleSupervisor:
             logger.warning(f"active_handoffs_fn failed during drain: {exc}")
             return 0
 
-    def stop(self, *, grace_ms: int | None = None) -> None:
-        """Idempotently stop any attached server and mark the supervisor stopped."""
-        self.request_stop("explicit stop")
+    def _stop_server(self, server: _SupervisedServerProto, *, grace_ms: int) -> None:
+        """Idempotently stop ``server`` once without mutating shutdown reason or raising."""
         with self._lock:
             if self._stopped_once:
                 return
             self._stopped_once = True
-            server = self._server
-        if server is not None:
-            eff_grace = (
-                int(grace_ms) if grace_ms is not None else max(0, int(self._config.drain_grace_ms))
-            )
-            try:
-                server.stop(
-                    grace_ms=eff_grace,
-                    runtime_timeout_s=float(self._config.runtime_stop_timeout_s),
-                )
-            except Exception as exc:
-                logger.warning(f"DirectRankLifecycleSupervisor server.stop failed: {exc}")
-        with self._lock:
-            if self._phase != LifecyclePhase.DEAD:
-                self._phase = LifecyclePhase.STOPPED
+        timeout_s = max(0.1, float(self._config.runtime_stop_timeout_s))
+        try:
+            server.stop(grace_ms=max(0, int(grace_ms)), runtime_timeout_s=timeout_s)
+        except Exception as exc:
+            logger.warning(f"DirectRankLifecycleSupervisor server.stop failed: {exc}")
 
     def _check_peer_health(self) -> str | None:
         with self._lock:
@@ -389,12 +376,8 @@ class DirectRankLifecycleSupervisor:
                 except Exception as exc:
                     logger.warning(f"{label} failed during teardown: {exc}")
         with self._lock:
-            self._stopped_once = True
             sig = self._signal_received
-        server.stop(
-            grace_ms=max(1, int(self._config.fatal_flush_ms)),
-            runtime_timeout_s=float(self._config.runtime_stop_timeout_s),
-        )
+        self._stop_server(server, grace_ms=max(1, int(self._config.fatal_flush_ms)))
         return LifecycleExitReport(
             phase=LifecyclePhase.DEAD,
             exit_code=EXIT_RANK_DEAD if is_rank_death else EXIT_ENGINE_DEAD,
@@ -404,71 +387,73 @@ class DirectRankLifecycleSupervisor:
             signal_received=sig,
         )
 
+    def _report_startup_rank_death(
+        self, reason: str, metrics_ms: Mapping[str, float]
+    ) -> LifecycleExitReport:
+        self._set_phase(LifecyclePhase.DEAD)
+        if self._on_rank_death is not None:
+            try:
+                self._on_rank_death(reason)
+            except Exception as exc:
+                logger.warning(f"on_rank_death callback failed during startup teardown: {exc}")
+        with self._lock:
+            sig = self._signal_received
+        return LifecycleExitReport(
+            phase=LifecyclePhase.DEAD,
+            exit_code=EXIT_RANK_DEAD,
+            reason=reason,
+            startup_metrics_ms=dict(metrics_ms),
+            rank_death_detected=True,
+            signal_received=sig,
+        )
+
     def run(
         self, build_server: Callable[[], _SupervisedServerProto], *, dead_state: object
     ) -> LifecycleExitReport:
-        """Execute full rank-0 lifecycle: signals -> load -> barrier -> serve -> drain/fault exit."""
+        """Execute full rank-0 lifecycle: signals -> startup -> serve -> drain/fault exit."""
         t_start = time.monotonic()
         metrics_ms: dict[str, float] = {}
         server: _SupervisedServerProto | None = None
         signal_watcher = self._start_signal_watcher()
         try:
-            self._set_phase(LifecyclePhase.LOADING)
+            self._set_phase(LifecyclePhase.STARTING)
             if self._stop_event.is_set():
-                return self._make_signal_or_stop_report(metrics_ms, "stopped before load")
+                if (rank_err := self._check_peer_health()) is not None:
+                    return self._report_startup_rank_death(rank_err, metrics_ms)
+                return self._make_signal_or_stop_report(metrics_ms, "stopped before startup")
 
-            t_load0 = time.monotonic()
+            t_build0 = time.monotonic()
             try:
                 server = build_server()
+                metrics_ms["server_build_ms"] = (time.monotonic() - t_build0) * 1000.0
+                if self._stop_event.is_set():
+                    self._stop_server(server, grace_ms=0)
+                    if (rank_err := self._check_peer_health()) is not None:
+                        return self._report_startup_rank_death(rank_err, metrics_ms)
+                    return self._make_signal_or_stop_report(metrics_ms, "stopped during startup")
+                t_srv0 = time.monotonic()
+                server.start(
+                    mark_serving=True, startup_timeout_s=float(self._config.startup_timeout_s)
+                )
+                metrics_ms["server_start_ms"] = (time.monotonic() - t_srv0) * 1000.0
+                metrics_ms["server_ready_ms"] = (time.monotonic() - t_start) * 1000.0
             except KeyboardInterrupt:
-                self.request_stop("interrupted during load", signum=int(signal.SIGINT))
-                return self._make_signal_or_stop_report(metrics_ms, "interrupted during load")
-            except BaseException as exc:
+                self.request_stop("interrupted during startup", signum=int(signal.SIGINT))
+                return self._make_signal_or_stop_report(metrics_ms, "interrupted during startup")
+            except Exception as exc:
+                if (rank_err := self._check_peer_health()) is not None:
+                    return self._report_startup_rank_death(rank_err, metrics_ms)
                 if self._stop_event.is_set():
                     return self._make_signal_or_stop_report(
-                        metrics_ms, f"aborted during load: {exc}"
+                        metrics_ms, f"aborted during startup: {exc}"
                     )
                 self._set_phase(LifecyclePhase.DEAD)
                 return LifecycleExitReport(
                     LifecyclePhase.DEAD,
-                    EXIT_LOAD_FAILED,
-                    f"worker/server load failed: {exc}",
-                    metrics_ms,
+                    EXIT_STARTUP_FAILED,
+                    f"server startup failed: {exc}",
+                    dict(metrics_ms),
                 )
-            metrics_ms["load_ms"] = (time.monotonic() - t_load0) * 1000.0
-            with self._lock:
-                self._server = server
-
-            if self._stop_event.is_set():
-                self.stop(grace_ms=0)
-                return self._make_signal_or_stop_report(metrics_ms, "stopped during load")
-
-            if self._barrier_fn is not None:
-                t_bar0 = time.monotonic()
-                try:
-                    self._barrier_fn()
-                except BaseException as exc:
-                    self._set_phase(LifecyclePhase.DEAD)
-                    self.stop(grace_ms=0)
-                    return LifecycleExitReport(
-                        LifecyclePhase.DEAD,
-                        EXIT_RANK_DEAD,
-                        f"multi-rank startup barrier failed: {exc}",
-                        metrics_ms,
-                        rank_death_detected=True,
-                    )
-                metrics_ms["barrier_ms"] = (time.monotonic() - t_bar0) * 1000.0
-
-            if self._stop_event.is_set():
-                self.stop(grace_ms=0)
-                return self._make_signal_or_stop_report(metrics_ms, "stopped after barrier")
-
-            t_srv0 = time.monotonic()
-            server.start(mark_serving=True, startup_timeout_s=float(self._config.startup_timeout_s))
-            metrics_ms["server_start_ms"] = (time.monotonic() - t_srv0) * 1000.0
-            metrics_ms["total_ready_ms"] = (time.monotonic() - t_start) * 1000.0
-            if callable(set_metrics := getattr(server.native_server, "set_startup_metrics", None)):
-                set_metrics(metrics_ms)
 
             self._set_phase(LifecyclePhase.SERVING)
             if self._on_ready is not None:
@@ -484,7 +469,8 @@ class DirectRankLifecycleSupervisor:
                     break
 
             self._set_phase(LifecyclePhase.DRAINING)
-            drain_reason = self._stop_reason or "graceful shutdown"
+            with self._lock:
+                drain_reason = self._stop_reason or "graceful shutdown"
             drain_grace_ms = max(0, int(self._config.drain_grace_ms))
             remaining_ms = drain_grace_ms
             if server.is_running and server.native_server.health_state != dead_state:
@@ -496,12 +482,15 @@ class DirectRankLifecycleSupervisor:
                     fatal := self._detect_fatal(server, dead_state, during_drain=True)
                 ):
                     return self._abort_fatal(server, fatal[0], metrics_ms, is_rank_death=fatal[1])
-            self.stop(grace_ms=remaining_ms)
+            self._stop_server(
+                server,
+                grace_ms=max(remaining_ms, max(1, int(self._config.fatal_flush_ms))),
+            )
             return self._make_signal_or_stop_report(metrics_ms, drain_reason)
         finally:
             try:
-                if server is not None and server.is_running:
-                    self.stop(grace_ms=0)
+                if server is not None:
+                    self._stop_server(server, grace_ms=0)
             finally:
                 self._stop_signal_watcher(signal_watcher)
 

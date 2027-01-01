@@ -9,26 +9,37 @@ import hashlib
 import hmac
 import struct
 import threading
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Protocol, cast
 
 import grpc
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult, PyResult
 from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.disaggregated_params import MIN_GLOBAL_ID
 from tensorrt_llm.executor.base_worker import BaseWorker
-from tensorrt_llm.executor.grpc import (
-    DirectGrpcEngineServer,
-    DirectGrpcServerConfig,
-    DisaggHandoffConfig,
-    DisaggHandoffManager,
-    build_default_capabilities,
+from tensorrt_llm.executor.grpc.direct_adapter import DirectResponseItem, DirectWorkerAdapter
+from tensorrt_llm.executor.grpc.direct_runtime import DirectRuntime, DirectSessionSink
+from tensorrt_llm.executor.grpc.disagg_handoff import DisaggHandoffConfig, DisaggHandoffManager
+from tensorrt_llm.executor.grpc.request_mapper import (
+    RequestMappingMeta,
+    _decode_first_token_logprobs,
+    encode_first_token_logprobs,
+    map_request_bytes,
     map_request_proto,
 )
+from tensorrt_llm.executor.grpc.server import (
+    DirectGrpcEngineServer,
+    DirectGrpcServerConfig,
+    build_default_capabilities,
+)
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
@@ -53,12 +64,13 @@ class _FakeContextPhaseParams:
         opaque_state: bytes,
         disagg_info_endpoint: str,
         req_id: int = 0,
+        draft_tokens: list[int] | None = None,
     ) -> None:
         self.first_gen_tokens = first_gen_tokens
         self.opaque_state = opaque_state
         self.disagg_info_endpoint = disagg_info_endpoint
         self.req_id = req_id
-        self.draft_tokens: list[int] = []
+        self.draft_tokens: list[int] = list(draft_tokens) if draft_tokens else []
         self.ctx_dp_rank = 0
 
 
@@ -71,6 +83,11 @@ def _make_llm_response(
     error_msg: str = "",
     opaque_state: bytes = b"nixl-opaque-v1",
     ctx_endpoint: str = "127.0.0.1:9911",
+    include_context_params: bool = True,
+    first_gen_log_probs: object = None,
+    log_probs: object = None,
+    remote_tail_start: int | None = None,
+    draft_tokens: list[int] | None = None,
 ) -> LlmResponse:
     if error_msg:
         return LlmResponse(client_id, error_msg=error_msg, client_id=client_id)
@@ -88,27 +105,41 @@ def _make_llm_response(
     py_res = PyResult(prompt_len=3, max_new_tokens=16, return_log_probs=False)
     llm_res = LlmResult(t_res, py_res, is_final=is_final)
     setattr(llm_res, "cached_tokens", 2)
-    setattr(
-        llm_res,
-        "context_phase_params",
-        _FakeContextPhaseParams(
-            first_gen_tokens=list(tokens),
-            opaque_state=opaque_state,
-            disagg_info_endpoint=ctx_endpoint,
-            req_id=client_id,
-        ),
-    )
+    if include_context_params:
+        setattr(
+            llm_res,
+            "context_phase_params",
+            _FakeContextPhaseParams(
+                first_gen_tokens=list(tokens),
+                opaque_state=opaque_state,
+                disagg_info_endpoint=ctx_endpoint,
+                req_id=client_id,
+                draft_tokens=draft_tokens,
+            ),
+        )
+    if first_gen_log_probs is not None:
+        setattr(llm_res, "first_gen_log_probs", first_gen_log_probs)
+    if log_probs is not None:
+        setattr(llm_res, "log_probs", log_probs)
+    if remote_tail_start is not None:
+        setattr(llm_res, "remote_tail_start", remote_tail_start)
     return LlmResponse(client_id, result=llm_res, client_id=client_id)
 
 
 class _FakeDisaggWorker:
     """Minimal rank-0 BaseWorker double supporting context_only & generation_only requests."""
 
-    def __init__(self, *, hold_context: bool = False, gen_error: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        hold_context: bool = False,
+        gen_error: str = "",
+        supports_release: bool = True,
+    ) -> None:
         self.result_queue: object | None = None
         self.postproc_queues: object | None = None
         self.frontend_result_queues: object | None = None
-        self.engine = None
+        self.engine: object | None = None
         self.llm_args = None
         self.max_seq_len = 256
         self.vocab_size = 512
@@ -116,9 +147,13 @@ class _FakeDisaggWorker:
         self._next_cid = 100
         self._hold_context = hold_context
         self._gen_error = gen_error
+        self._supports_release = supports_release
         self._held: dict[int, GenerationRequest] = {}
         self.aborted_cids: list[int] = []
         self.released_handoffs: list[int] = []
+
+    def supports_logical_context_cancellation(self) -> bool:
+        return self._supports_release
 
     def set_result_queue(self, queue: object) -> None:
         self.result_queue = queue
@@ -149,6 +184,7 @@ class _FakeDisaggWorker:
                         [],
                         is_final=True,
                         finish_reason=tllm.FinishReason.CANCELLED,
+                        include_context_params=False,
                     )
                 ]
             )
@@ -158,7 +194,17 @@ class _FakeDisaggWorker:
             self._held.pop(client_id, None)
         q = self.result_queue
         assert q is not None and hasattr(q, "put")
-        q.put([_make_llm_response(client_id, [77], is_final=True)])
+        q.put(
+            [
+                _make_llm_response(
+                    client_id,
+                    [77],
+                    is_final=True,
+                    finish_reason=tllm.FinishReason.NOT_FINISHED,
+                    include_context_params=True,
+                )
+            ]
+        )
 
     def submit(self, request: GenerationRequest) -> None:
         cid = int(request.id or 0)
@@ -173,10 +219,17 @@ class _FakeDisaggWorker:
         if req_type == "generation_only" and self._gen_error:
             q.put([_make_llm_response(cid, [], error_msg=self._gen_error)])
             return
+        is_ctx = req_type == "context_only"
         q.put(
             [
                 _make_llm_response(
-                    cid, [42, 43] if req_type != "context_only" else [42], is_final=True
+                    cid,
+                    [42] if is_ctx else [42, 43],
+                    is_final=True,
+                    finish_reason=(
+                        tllm.FinishReason.NOT_FINISHED if is_ctx else tllm.FinishReason.END_ID
+                    ),
+                    include_context_params=is_ctx,
                 )
             ]
         )
@@ -758,15 +811,10 @@ def test_disagg_security_dp_rank_fail_closed_and_mapper_fields(svc_mod: ModuleTy
     assert dp is not None and dp.request_type == "generation_only"
     assert dp.orig_elapsed_s == pytest.approx(0.25)
 
-    # 4. DisaggHandoffManager rejects non-empty ctx_instance_id when local instance_id is empty,
-    #    and supports key rotation via update_hmac_keys.
-    mgr_empty = DisaggHandoffManager(DisaggHandoffConfig(enabled=True, instance_id=""))
-    st_bad, _, _ = mgr_empty.release_handoffs(
-        pb.control_pb2.ReleaseHandoffsRequest(
-            items=[pb.disagg_pb2.HandoffKey(ctx_instance_id="other", disagg_request_id=1)]
-        )
-    )
-    assert st_bad == 3  # INVALID_ARGUMENT
+    # 4. DisaggHandoffConfig fails fast on empty instance_id when enabled,
+    #    and DisaggHandoffManager supports key rotation via update_hmac_keys.
+    with pytest.raises(ValueError):
+        DisaggHandoffConfig(enabled=True, instance_id="")
 
     mgr_rot = DisaggHandoffManager(
         DisaggHandoffConfig(
@@ -789,11 +837,6 @@ def test_disagg_beam_width_array_enforcement_and_tombstone_kv_release(
     ring_mod: ModuleType, svc_mod: ModuleType
 ) -> None:
     """beam_width_array must obey max_beam_width/logprobs caps, and tombstoned CONTEXT_DONE releases KV."""
-    from tensorrt_llm.executor.grpc.direct_adapter import DirectResponseItem
-    from tensorrt_llm.executor.grpc.direct_runtime import DirectSessionSink
-    from tensorrt_llm.executor.grpc.request_mapper import RequestMappingMeta
-    from tensorrt_llm.sampling_params import SamplingParams
-
     caps = _disagg_caps(require_hmac=False)
     caps.disagg.max_beam_width = 1
     req_arr = pb.request_pb2.Request(
@@ -911,8 +954,815 @@ def test_disagg_beam_width_array_enforcement_and_tombstone_kv_release(
         client_id=9001,
         is_final=True,
         token_ids=((42,),),
-        finish_reasons=(tllm.FinishReason.LENGTH,),
-        raw_response=None,
+        finish_reasons=(tllm.FinishReason.NOT_FINISHED,),
+        raw_response=_make_llm_response(
+            9001, [42], is_final=True, finish_reason=tllm.FinishReason.NOT_FINISHED
+        ),
     )
     assert sink.try_push_batch([item]) is True
     assert released_cids == [9001]
+
+    # Tombstoned completion without context_phase_params emits CANCELLED without releasing KV.
+    assert mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+        session_id=1,
+        handle=8,
+        disagg_request_id=702,
+        client_id=9002,
+    )[0]
+    mgr.release_handoffs(
+        pb.control_pb2.ReleaseHandoffsRequest(
+            items=[pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-tomb", disagg_request_id=702)]
+        )
+    )
+    sink.register_request(_mk_meta(8, pb.common_pb2.PHASE_CONTEXT_ONLY, did=702))
+    assert sink.try_push_batch([_mk_item(8, 9002, (42,), tllm.FinishReason.END_ID, None)]) is True
+    assert released_cids == [9001]
+
+
+def _mk_meta(
+    handle: int, phase: int, *, did: int = 0, streaming: bool = True, want_lp: bool = False
+) -> RequestMappingMeta:
+    return RequestMappingMeta(
+        handle=handle,
+        prompt_len=2,
+        streaming=streaming,
+        is_beam=False,
+        num_sequences=1,
+        requested_max_tokens=4,
+        want_logprobs=want_lp,
+        want_cum_logprob=False,
+        phase=int(phase),
+        disagg_request_id=did,
+    )
+
+
+def _mk_item(
+    handle: int,
+    cid: int,
+    toks: tuple[int, ...],
+    fr: tllm.FinishReason,
+    raw: object,
+    *,
+    is_final: bool = True,
+    stream_id: str = "session-1",
+) -> DirectResponseItem:
+    return DirectResponseItem(
+        stream_id=stream_id,
+        handle=handle,
+        client_id=cid,
+        is_final=is_final,
+        token_ids=(toks,),
+        finish_reasons=(fr,),
+        raw_response=raw,
+    )
+
+
+def _row_extra(row: wire_codec.FrameRow) -> pb.output_pb2.RowExtra:
+    assert isinstance(row.extra, pb.output_pb2.RowExtra)
+    return row.extra
+
+
+def _drain_rows(svc_mod: ModuleType, outbox: object) -> dict[int, wire_codec.FrameRow]:
+    cfg = svc_mod.CoalescerConfig()
+    cfg.max_rows_per_frame, cfg.max_frame_bytes = 64, 1 << 20
+    coal, rows = svc_mod.FrameCoalescer(cfg), {}
+    while (msg := coal.build_next_message(outbox)).status == svc_mod.CoalesceStatus.MESSAGE_READY:
+        srv_msg = pb.session_pb2.ServerMessage.FromString(msg.wire_bytes)
+        if srv_msg.WhichOneof("payload") == "frame":
+            rows.update({r.handle: r for r in wire_codec.decode_frame(srv_msg.frame)})
+    return rows
+
+
+def test_disagg_mapper_ids_benchmark_gen_only_and_first_token_logprobs() -> None:
+    """Cover #2 auto/zero disagg_request_id, #9 benchmark_gen_only, #20 request_digest, #7 logprobs."""
+    ctx_no_id = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+        ),
+    )
+    m1, m2 = (
+        map_request_proto(ctx_no_id, allow_disagg=True),
+        map_request_proto(ctx_no_id, allow_disagg=True),
+    )
+    assert (
+        m1.meta.disagg_request_id >= MIN_GLOBAL_ID
+        and m1.meta.disagg_request_id != m2.meta.disagg_request_id
+    )
+    assert m1.generation_request.disaggregated_params is not None
+    assert m1.generation_request.disaggregated_params.disagg_request_id == m1.meta.disagg_request_id
+
+    ctx_gf0 = pb.request_pb2.Request(
+        handle=2,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=0, schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+        ),
+    )
+    with pytest.raises(ValueError, match="non-zero disagg.request_id"):
+        map_request_proto(ctx_gf0, allow_disagg=True)
+
+    bench_req = pb.request_pb2.Request(
+        handle=3,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        sampling=pb.request_pb2.SamplingParams(beam_width=2, beam_width_array=[1, 3]),
+        disagg=pb.request_pb2.DisaggParams(
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+        ),
+    )
+    dp_def = map_request_proto(bench_req, allow_disagg=True).generation_request.disaggregated_params
+    dp_sm = map_request_proto(
+        bench_req, allow_disagg=True, vocab_size=5
+    ).generation_request.disaggregated_params
+    assert dp_def is not None and dp_sm is not None
+    assert (
+        dp_def.ctx_request_id == 1
+        and dp_def.disagg_request_id is None
+        and dp_def.first_gen_tokens == [7, 7, 7]
+    )
+    assert dp_sm.first_gen_tokens == [0, 0, 0]
+
+    m_dig = map_request_bytes(
+        ctx_no_id.SerializeToString(), allow_disagg=True, request_digest=b"\xab" * 32
+    )
+    assert m_dig.meta.request_digest == b"\xab" * 32 and not hasattr(
+        m_dig.meta, "raw_request_bytes"
+    )
+
+    out_of_topk = {42: Logprob(-3.0, 10), 7: Logprob(-0.125, 1), 8: Logprob(-0.25, 2)}
+    single_unranked = {9: Logprob(-0.5, None)}
+    dec = _decode_first_token_logprobs(
+        encode_first_token_logprobs(
+            [out_of_topk, single_unranked, {}, np.float32(-0.25)], [42, 9, 0, 11]
+        )
+    )
+    assert dec[:3] == [out_of_topk, single_unranked, {}] and dec[3] == pytest.approx(-0.25)
+    assert _decode_first_token_logprobs(encode_first_token_logprobs([out_of_topk], ())) == [
+        out_of_topk
+    ]
+    for bad_val in (
+        [[{42: Logprob(-0.5, 1)}]],
+        [{42: Logprob(-0.5, 1), 9: Logprob(-1.0, None)}],
+        [{42: Logprob(-0.5, 1), 9: Logprob(-1.0, 5)}],
+    ):
+        with pytest.raises(ValueError):
+            encode_first_token_logprobs(bad_val, [42])
+    for bad_t in ([True], ["bad"]):
+        with pytest.raises(TypeError):
+            encode_first_token_logprobs(bad_t, [42])
+
+
+def test_disagg_handoff_config_validation_rotation_active_counter_and_digest(
+    svc_mod: ModuleType,
+) -> None:
+    """Cover #8/#19/#35 config+rotation+repr, #20 request_digest validation, #21 O(1) active+tombstone."""
+    s1, s2 = b"S" * 32, b"T" * 32
+    for bad in (
+        lambda: DisaggHandoffConfig(enabled=True, instance_id="   "),
+        lambda: DisaggHandoffConfig(enabled=True, instance_id="ctx", transfer_backend=" "),
+        lambda: DisaggHandoffConfig(enabled=True, instance_id="ctx", hmac_keys={"  ": s1}),
+        lambda: DisaggHandoffConfig(enabled=True, instance_id="ctx", hmac_keys={"k1": b""}),
+        lambda: DisaggHandoffConfig(
+            enabled=True, instance_id="ctx", hmac_keys=cast(dict[str, bytes], {"k1": "bad"})
+        ),
+        lambda: DisaggHandoffConfig(
+            enabled=True, instance_id="ctx", hmac_keys={"k1": s1}, signing_key_id="k2"
+        ),
+        lambda: DisaggHandoffConfig(enabled=True, instance_id="ctx", require_hmac=True),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+
+    cfg = DisaggHandoffConfig(
+        enabled=True,
+        instance_id="ctx-val",
+        hmac_keys={"k1": s1},
+        signing_key_id="k1",
+        require_hmac=True,
+        handoff_ttl_ms=5000,
+    )
+    assert "SSSS" not in repr(cfg)
+    mgr = DisaggHandoffManager(cfg, service_mod=svc_mod)
+    mgr.update_hmac_keys({"k2": s2, "k1": s1})
+    assert (
+        mgr.hmac_key_ids() == ("k1", "k2")
+        and mgr.build_signed_handoff(pb.disagg_pb2.KvHandoff(disagg_request_id=1)).key_id == "k1"
+    )
+    mgr.update_hmac_keys({"k2": s2, "k1": s1}, signing_key_id="k2")
+    with pytest.raises(ValueError):
+        mgr.update_hmac_keys({}, signing_key_id="missing")
+    assert mgr.hmac_key_ids() == ("k2", "k1")
+
+    with pytest.raises(ValueError, match="32 bytes"):
+        mgr.build_signed_handoff(
+            pb.disagg_pb2.KvHandoff(disagg_request_id=2), request_digest=b"short"
+        )
+    kv_e = pb.disagg_pb2.KvHandoff.FromString(
+        mgr.build_signed_handoff(pb.disagg_pb2.KvHandoff(disagg_request_id=3)).handoff_bytes
+    )
+    kv_d = pb.disagg_pb2.KvHandoff.FromString(
+        mgr.build_signed_handoff(
+            pb.disagg_pb2.KvHandoff(disagg_request_id=4), request_digest=b"\xcd" * 32
+        ).handoff_bytes
+    )
+    assert (
+        kv_e.request_digest == b""
+        and kv_e.digest_version == 0
+        and kv_d.request_digest == b"\xcd" * 32
+        and kv_d.digest_version == 1
+    )
+
+    t0 = 100.0
+    mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+        session_id=1,
+        handle=1,
+        disagg_request_id=50,
+        now_mono=t0,
+    )
+    assert (
+        mgr.active_handoffs_count() == 0
+        and mgr.mark_context_done(1, 1, 50, now_mono=t0)
+        and mgr.mark_context_done(1, 1, 50, now_mono=t0)
+    )
+    assert (
+        mgr.active_handoffs_count() == 1
+        and mgr.mark_in_transfer(50)
+        and mgr.active_handoffs_count() == 1
+    )
+    mgr.mark_transfer_done(50, success=True)
+    assert mgr.active_handoffs_count() == 0 and mgr.to_load_info_proto().active_handoffs == 0
+    mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+        session_id=1,
+        handle=2,
+        disagg_request_id=51,
+        now_mono=t0,
+    )
+    mgr.release_handoffs(
+        pb.control_pb2.ReleaseHandoffsRequest(
+            items=[pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-val", disagg_request_id=51)]
+        ),
+        now_mono=t0,
+    )
+    assert (
+        mgr.check_context_tombstone(51, now_mono=t0 + 1.0) is True
+        and mgr.check_context_tombstone(51, now_mono=t0 + 10.0) is False
+    )
+    assert (
+        mgr.mark_context_done(1, 2, 51, now_mono=t0 + 10.0) is True
+        and mgr.active_handoffs_count() == 1
+    )
+
+
+def test_disagg_context_early_stop_logprobs_remote_tail_and_partial_push(
+    ring_mod: ModuleType, svc_mod: ModuleType
+) -> None:
+    """Cover #3 early-stop/no-cp/closed-outbox, #7 first_gen_logprobs+remote_tail, #11 partial push+coalescer."""
+    released: list[int] = []
+    notified: list[int] = []
+    worker_d = SimpleNamespace(release_handoff=released.append)
+    srv_d = SimpleNamespace(
+        notify_session_egress=notified.append, close_session_slow_consumer=lambda _s, _r: None
+    )
+    mgr = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-c"), service_mod=svc_mod
+    )
+    outbox = ring_mod.SessionOutbox(32, 1 << 20, 2 << 20)
+    sink = DirectSessionSink(
+        1, outbox, ring_mod, srv_d, disagg_manager=mgr, worker=cast(BaseWorker, worker_d)
+    )
+    ctx_p, nf = int(pb.common_pb2.PHASE_CONTEXT_ONLY), tllm.FinishReason.NOT_FINISHED
+
+    def _reg(s: DirectSessionSink, m: DisaggHandoffManager, sid: int, hdl: int, did: int) -> None:
+        m.record_accepted(ctx_p, session_id=sid, handle=hdl, disagg_request_id=did)
+        s.register_request(_mk_meta(hdl, ctx_p, did=did, want_lp=True))
+
+    # #3: early-stop END_ID, STOP_WORDS, and cp=None clean pending_context and emit real tokens.
+    for hdl, did, fr, has_cp in (
+        (1, 101, tllm.FinishReason.END_ID, True),
+        (2, 102, tllm.FinishReason.STOP_WORDS, True),
+        (3, 103, nf, False),
+    ):
+        _reg(sink, mgr, 1, hdl, did)
+        raw = _make_llm_response(500 + hdl, [99], finish_reason=fr, include_context_params=has_cp)
+        assert sink.try_push_batch([_mk_item(hdl, 500 + hdl, (99,), fr, raw)])
+    assert mgr.active_handoffs_count() == 0 and released == []
+    er = _drain_rows(svc_mod, outbox)
+    assert er[1].finish == int(pb.common_pb2.FINISH_REASON_END_ID) and er[1].tokens == [99]
+    assert er[2].finish == int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE)
+    assert er[3].finish == int(pb.common_pb2.FINISH_REASON_NOT_FINISHED)
+
+    # #7: first_gen_logprobs (explicit, MTP fallback, bad omitted) + remote_tail_start=0.
+    lp_map = {42: Logprob(-0.25, 1), 8: Logprob(-1.25, 2)}
+    for hdl, did in ((4, 104), (5, 105), (6, 106), (7, 107)):
+        _reg(sink, mgr, 1, hdl, did)
+    assert sink.try_push_batch(
+        [
+            _mk_item(
+                4,
+                504,
+                (42,),
+                nf,
+                _make_llm_response(504, [42], finish_reason=nf, first_gen_log_probs=[lp_map]),
+            ),
+            _mk_item(
+                5,
+                505,
+                (42, 43),
+                nf,
+                _make_llm_response(505, [42, 43], finish_reason=nf, log_probs=[[-0.1, -0.3]]),
+            ),
+            _mk_item(
+                6,
+                506,
+                (42,),
+                nf,
+                _make_llm_response(506, [42], finish_reason=nf, first_gen_log_probs=[[lp_map]]),
+            ),
+            _mk_item(
+                7,
+                507,
+                (42,),
+                nf,
+                _make_llm_response(
+                    507,
+                    [42],
+                    finish_reason=nf,
+                    draft_tokens=[55],
+                    first_gen_log_probs=[lp_map],
+                    remote_tail_start=0,
+                ),
+            ),
+        ]
+    )
+    lr = _drain_rows(svc_mod, outbox)
+    kvs = {
+        h: pb.disagg_pb2.KvHandoff.FromString(_row_extra(lr[h]).handoff.handoff_bytes)
+        for h in (4, 5, 6, 7)
+    }
+    assert _decode_first_token_logprobs(kvs[4].first_gen_logprobs) == [lp_map]
+    assert _decode_first_token_logprobs(kvs[5].first_gen_logprobs) == pytest.approx([-0.1, -0.3])
+    assert len(kvs[6].first_gen_logprobs) == 0
+    assert kvs[7].HasField("remote_tail_start") and kvs[7].remote_tail_start == 0
+    assert not kvs[7].first_gen_tokens and not kvs[7].draft_tokens and not kvs[7].first_gen_logprobs
+
+    # #11 intra-chunk partial push (1 of 2 rows committed) + #3 closed-outbox predicate.
+    class _PartialOutbox:
+        capacity, is_closed, calls = 8, False, 0
+
+        def push_step_rows(self, rows: object, step_seq: int = 0) -> tuple[int, object]:
+            _ = (rows, step_seq)
+            self.calls += 1
+            return (
+                (1, ring_mod.PushStatus.FULL) if self.calls == 1 else (0, ring_mod.PushStatus.FULL)
+            )
+
+        def close(self) -> None:
+            self.is_closed = True
+
+    notified.clear()
+    released.clear()
+    mgr_p = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-p"), service_mod=svc_mod
+    )
+    sink_p = DirectSessionSink(
+        2,
+        _PartialOutbox(),
+        ring_mod,
+        srv_d,
+        egress_ring_capacity=8,
+        disagg_manager=mgr_p,
+        worker=cast(BaseWorker, worker_d),
+    )
+    for hdl, did in ((10, 210), (11, 211)):
+        _reg(sink_p, mgr_p, 2, hdl, did)
+    assert not sink_p.try_push_batch(
+        [
+            _mk_item(
+                10,
+                610,
+                (1,),
+                nf,
+                _make_llm_response(610, [1], finish_reason=nf),
+                stream_id="session-2",
+            ),
+            _mk_item(
+                11,
+                611,
+                (2,),
+                nf,
+                _make_llm_response(611, [2], finish_reason=nf),
+                stream_id="session-2",
+            ),
+        ]
+    )
+    assert mgr_p.active_handoffs_count() == 1 and released == [211] and 2 in notified
+
+    # Multi-beam PHASE_CONTEXT_ONLY emits exactly one CONTEXT_DONE row (not per-beam duplicates).
+    outbox_b = ring_mod.SessionOutbox(16)
+    mgr_b = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-b"), service_mod=svc_mod
+    )
+    sink_b = DirectSessionSink(
+        3,
+        outbox_b,
+        ring_mod,
+        srv_d,
+        disagg_manager=mgr_b,
+        worker=cast(BaseWorker, worker_d),
+    )
+    mgr_b.record_accepted(ctx_p, session_id=3, handle=20, disagg_request_id=220)
+    sink_b.register_request(
+        RequestMappingMeta(
+            handle=20,
+            prompt_len=4,
+            streaming=True,
+            is_beam=True,
+            num_sequences=2,
+            requested_max_tokens=16,
+            want_logprobs=False,
+            want_cum_logprob=False,
+            stop_sequences=(),
+            phase=ctx_p,
+            disagg_request_id=220,
+            schedule_style=int(pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST),
+        )
+    )
+    # Beam 0 hit STOP_WORDS while beam 1 still needs handoff -> still emits one CONTEXT_DONE row.
+    beam_item = DirectResponseItem(
+        stream_id="session-3",
+        handle=20,
+        client_id=620,
+        token_ids=((11,), (22,)),
+        finish_reasons=(tllm.FinishReason.STOP_WORDS, nf),
+        is_final=True,
+        raw_response=_make_llm_response(620, [11, 22], finish_reason=nf),
+    )
+    assert sink_b.try_push_batch([beam_item])
+    assert mgr_b.active_handoffs_count() == 1
+    beam_rows = outbox_b.drain_egress(16)
+    assert len(beam_rows) == 1 and beam_rows[0].finish_reason == int(
+        pb.common_pb2.FINISH_REASON_CONTEXT_DONE
+    )
+
+    released.clear()
+    for hdl, did in ((12, 212), (13, 213)):
+        _reg(sink_p, mgr_p, 2, hdl, did)
+    assert not sink_p.try_push_batch(
+        [
+            _mk_item(
+                12,
+                612,
+                (1,),
+                nf,
+                _make_llm_response(612, [1], finish_reason=nf),
+                stream_id="session-2",
+            ),
+            _mk_item(
+                13,
+                613,
+                (2,),
+                tllm.FinishReason.END_ID,
+                _make_llm_response(613, [2], finish_reason=tllm.FinishReason.END_ID),
+                stream_id="session-2",
+            ),
+        ]
+    )
+    assert released == [212]
+
+    # #11: FrameCoalescer.collect_undelivered_done_handles excludes already-emitted mUnackedFrames.
+    ob_c, ccfg = ring_mod.SessionOutbox(16, 1 << 16, 1 << 18), svc_mod.CoalescerConfig()
+    ccfg.max_rows_per_frame, ccfg.max_frame_bytes = 1, 1 << 16
+    coal, df, cd = (
+        svc_mod.FrameCoalescer(ccfg),
+        ring_mod.ROW_FLAG_FIRST_ROW | ring_mod.ROW_FLAG_SEQ_FINAL | ring_mod.ROW_FLAG_REQUEST_DONE,
+        int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
+    )
+    assert ob_c.push_step_rows(
+        [
+            ring_mod.StepRow(handle=1, tokens=[], finish_reason=cd, seq=0, row_flags=df),
+            ring_mod.StepRow(handle=2, tokens=[], finish_reason=cd, seq=0, row_flags=df),
+        ],
+        step_seq=1,
+    ) == (2, ring_mod.PushStatus.OK)
+    emitted = coal.build_next_message(ob_c)
+    assert emitted.status == svc_mod.CoalesceStatus.MESSAGE_READY and list(
+        emitted.done_handles
+    ) == [1]
+    assert list(coal.collect_undelivered_done_handles(ob_c)) == [2]
+
+
+def test_disagg_gen_watchdog_streaming_only_and_fatal_drain_retry_scopes(
+    ring_mod: ModuleType, svc_mod: ModuleType
+) -> None:
+    """Cover #10 streaming-only gen_max_wait_ms watchdog + race guard, #20/#26 fatal-drain retry scopes."""
+    outbox = ring_mod.SessionOutbox(32, 1 << 20, 2 << 20)
+    taken_digests: list[tuple[int, int]] = []
+    cancelled: list[tuple[str, int]] = []
+
+    def _take_digest(sid: int, hdl: int) -> bytes:
+        taken_digests.append((sid, hdl))
+        return b"\xef" * 32
+
+    stub_ring = SimpleNamespace(
+        ingress_dequeue_pos=0, drain_ingress=lambda _n=256: [], close=lambda: None
+    )
+    stub_srv = SimpleNamespace(
+        ingress_event_fd=-1,
+        ring_bridge=lambda: stub_ring,
+        poll_session_events=lambda: [],
+        poll_cancel_events=lambda: [],
+        get_session_outbox=lambda sid: outbox if sid == 1 else None,
+        notify_session_egress=lambda _s: None,
+        close_session_slow_consumer=lambda _s, _r="": None,
+        enter_draining=lambda _m="": None,
+        enter_dead=lambda _m="": None,
+        update_kv_capacity_bytes=lambda _d: None,
+        update_load_info_bytes=lambda _d: None,
+        ack_ingress_event=lambda: None,
+        take_request_digest=_take_digest,
+    )
+    stub_adapter = SimpleNamespace(
+        pending_fatal_message=None,
+        cancel=lambda s, h: cancelled.append((s, h)),
+        has_live_entries=lambda: True,
+        has_inflight_push=lambda: False,
+    )
+    worker = _FakeDisaggWorker()
+    mgr = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-wd", gen_max_wait_ms=100),
+        service_mod=svc_mod,
+    )
+    runtime = DirectRuntime(
+        worker=cast(BaseWorker, worker),
+        native_server=stub_srv,
+        ring_mod=ring_mod,
+        service_mod=svc_mod,
+        adapter=cast(DirectWorkerAdapter, stub_adapter),
+        disagg_manager=mgr,
+    )
+    sink = DirectSessionSink(1, outbox, ring_mod, stub_srv, disagg_manager=mgr, worker=worker)
+    runtime._sinks[1] = sink
+
+    for hdl, streaming in ((1, True), (2, False), (3, True)):
+        sink.register_request(
+            _mk_meta(hdl, pb.common_pb2.PHASE_GENERATION_ONLY, streaming=streaming), now_mono=10.0
+        )
+    assert sink.try_push_batch(
+        [_mk_item(3, 303, (5,), tllm.FinishReason.NOT_FINISHED, None, is_final=False)]
+    )
+    assert (
+        sink.push_direct_error(
+            3, int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT), "late", require_unemitted_row=True
+        )
+        is False
+    )
+    assert runtime.check_gen_watchdogs(now_mono=10.2) == 1 and cancelled == [("session-1", 1)]
+    load = mgr.to_load_info_proto()
+    assert load.gen_watchdog_fired == 1 and load.failed_handoffs == 0
+    wd_rows = _drain_rows(svc_mod, outbox)
+    err1 = _row_extra(wd_rows[1]).error
+    assert (
+        err1.code == int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_TIMEOUT)
+        and err1.retry_scope == int(pb.common_pb2.RETRY_SCOPE_FROM_PREFILL)
+        and 2 not in wd_rows
+    )
+
+    worker.engine = SimpleNamespace(_fatal_error="gpu-fault")
+    drain_cases = (
+        (
+            10,
+            pb.request_pb2.Request(
+                handle=10, phase=pb.common_pb2.PHASE_AGGREGATED
+            ).SerializeToString(),
+            pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+        ),
+        (
+            11,
+            pb.request_pb2.Request(
+                handle=11, phase=pb.common_pb2.PHASE_CONTEXT_ONLY
+            ).SerializeToString(),
+            pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID,
+        ),
+        (
+            12,
+            pb.request_pb2.Request(
+                handle=12, phase=pb.common_pb2.PHASE_GENERATION_ONLY
+            ).SerializeToString(),
+            pb.common_pb2.RETRY_SCOPE_FROM_PREFILL,
+        ),
+        (13, b"\xff\xff\xff", pb.common_pb2.RETRY_SCOPE_SAME_REQUEST),
+    )
+    for hdl, payload, _scope in drain_cases:
+        runtime._handle_ingress_item(
+            SimpleNamespace(
+                kind=ring_mod.IngressKind.SUBMIT,
+                session_id=1,
+                handle=hdl,
+                aux=0,
+                prompt_tokens=(),
+                payload=payload,
+            )
+        )
+    drain_rows = _drain_rows(svc_mod, outbox)
+    for hdl, _payload, expected_scope in drain_cases:
+        err = _row_extra(drain_rows[hdl]).error
+        assert (
+            err.code == int(pb.common_pb2.ERROR_CODE_DRAINING)
+            and err.retry_scope == int(expected_scope)
+            and err.engine_fatal is False
+        )
+    assert (1, 11) in taken_digests and mgr.to_load_info_proto().accepted_context_only == 0
+
+
+@pytest.mark.asyncio
+async def test_disagg_cpp_validator_caps_release_gate_and_request_digest_take(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Cover #4/#37 C++ validator fixes, #5/#6/#24/#25 caps+ReleaseHandoffs gate, #20/#21 native hooks."""
+    rm, sm = native_mods
+    caps_all = _disagg_caps(require_hmac=False)
+    caps_all.disagg.benchmark_gen_only = True
+    caps_b = caps_all.SerializeToString()
+
+    r_gf0 = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=0, schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+        ),
+    )
+    r_tail = pb.request_pb2.Request(
+        handle=2,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=9,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+            prompt_tail_omitted_tokens=2,
+        ),
+    )
+    r_bench = pb.request_pb2.Request(
+        handle=3,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(),
+    )
+    assert sm.validate_disagg_request_bytes(r_gf0.SerializeToString(), caps_b, {}, 1000, 30000)[
+        :2
+    ] == (False, int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID))
+    assert sm.validate_disagg_request_bytes(r_tail.SerializeToString(), caps_b, {}, 1000, 30000)[
+        :2
+    ] == (False, int(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT))
+    assert (
+        sm.validate_disagg_request_bytes(r_bench.SerializeToString(), caps_b, {}, 1000, 30000)[0]
+        is True
+    )
+
+    r_op = pb.request_pb2.Request(
+        handle=4,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=44, schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+        ),
+    )
+    kv_op = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=44,
+        ctx_instance_id="ctx-0",
+        transfer_backend="NIXL",
+        opaque_state=b"op",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        request_digest=sm.compute_request_digest_v1_bytes(r_op.SerializeToString()),
+        digest_version=1,
+    )
+    r_op.disagg.handoff.handoff_bytes = kv_op.SerializeToString()
+    assert (
+        sm.validate_disagg_request_bytes(r_op.SerializeToString(), caps_b, {}, 1000, 30000)[0]
+        is True
+    )
+    kv_op.opaque_state = b""
+    r_op.disagg.handoff.handoff_bytes = kv_op.SerializeToString()
+    assert sm.validate_disagg_request_bytes(r_op.SerializeToString(), caps_b, {}, 1000, 30000)[
+        :2
+    ] == (False, int(pb.common_pb2.ERROR_CODE_HANDOFF_INVALID))
+    assert sm.classify_disagg_runtime_error("kv cache transfer aborted") == int(
+        pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED
+    )
+
+    # #24: PHASE_GENERATION_ONLY skips max_num_tokens prefill check when chunked_prefill=False.
+    caps_ncp = _disagg_caps(require_hmac=False)
+    caps_ncp.disagg.benchmark_gen_only = True
+    caps_ncp.model.chunked_prefill = False
+    caps_ncp.model.max_num_tokens = 4
+    caps_ncp.model.max_seq_len = 256
+    pv = sm.ProtocolValidator(caps_ncp.SerializeToString())
+    long_prompt = [1] * 10
+    batch_ncp = pb.session_pb2.SubmitBatch(
+        requests=[
+            pb.request_pb2.Request(
+                handle=31,
+                prompt_tokens=long_prompt,
+                stop=pb.request_pb2.StopParams(end_id=2),
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                disagg=pb.request_pb2.DisaggParams(),
+            ),
+            pb.request_pb2.Request(
+                handle=32,
+                prompt_tokens=long_prompt,
+                stop=pb.request_pb2.StopParams(end_id=2),
+                phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                disagg=pb.request_pb2.DisaggParams(
+                    request_id=77, schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+                ),
+            ),
+        ]
+    )
+    acc_ncp, ack_ncp_b = pv.validate_submit_batch_detailed(
+        batch_ncp.SerializeToString(), batch_seq=1, effective_minor=3
+    )
+    ack_ncp = pb.common_pb2.SubmitAck.FromString(ack_ncp_b)
+    assert acc_ncp == [0] and len(ack_ncp.rejected) == 1
+    assert ack_ncp.rejected[0].handle == 32 and ack_ncp.rejected[0].error.code == (
+        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+    )
+
+    disagg_cfg = DisaggHandoffConfig(
+        enabled=True,
+        instance_id="ctx-gate",
+        hmac_keys={"k1": _GOLDEN_KEY},
+        signing_key_id="k1",
+        require_hmac=True,
+    )
+    srv = DirectGrpcEngineServer(
+        worker=cast(BaseWorker, _FakeDisaggWorker(supports_release=False)),
+        config=DirectGrpcServerConfig(endpoint="127.0.0.1:0", disagg_config=disagg_cfg),
+        ring_module=rm,
+        service_module=sm,
+    )
+    take_digest_fn = getattr(srv.native_server, "take_request_digest", None)
+    assert (
+        not hasattr(srv.native_server, "set_active_handoffs_count")
+        and callable(take_digest_fn)
+        and take_digest_fn(999, 1) == b""
+    )
+    with pytest.raises(ValueError):
+        srv.update_disagg_hmac_keys({}, signing_key_id="missing")
+    assert srv.disagg_manager.hmac_key_ids() == ("k1",)
+    srv.start()
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            ctrl = grpc_stubs.ControlServiceStub(ch)
+            dc = (
+                await asyncio.wait_for(ctrl.GetInfo(pb.control_pb2.GetInfoRequest()), timeout=5.0)
+            ).capabilities.disagg
+            assert (
+                list(dc.schedule_styles) == [pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST]
+                and dc.supports_release is False
+                and dc.remote_tail is False
+            )
+            with pytest.raises(grpc.aio.AioRpcError) as exc_rel:
+                await asyncio.wait_for(
+                    ctrl.ReleaseHandoffs(
+                        pb.control_pb2.ReleaseHandoffsRequest(
+                            items=[
+                                pb.disagg_pb2.HandoffKey(
+                                    ctx_instance_id="ctx-gate", disagg_request_id=1
+                                )
+                            ]
+                        )
+                    ),
+                    timeout=5.0,
+                )
+            assert exc_rel.value.code() == grpc.StatusCode.UNIMPLEMENTED
+    finally:
+        srv.stop(grace_ms=500)
+
+    for ctx_only, expected_rt in ((False, True), (True, False)):
+        w_rt = _FakeDisaggWorker()
+        w_rt.engine = SimpleNamespace(
+            model_engine=SimpleNamespace(
+                model=SimpleNamespace(
+                    model=SimpleNamespace(
+                        disagg_remote_tail_replay=True, disagg_context_only=ctx_only
+                    )
+                )
+            )
+        )
+        srv_rt = DirectGrpcEngineServer(
+            worker=cast(BaseWorker, w_rt),
+            config=DirectGrpcServerConfig(
+                endpoint="127.0.0.1:0",
+                disagg_config=DisaggHandoffConfig(enabled=True, instance_id="ctx-rt"),
+            ),
+            ring_module=rm,
+            service_module=sm,
+        )
+        assert srv_rt._caps.disagg.remote_tail is expected_rt

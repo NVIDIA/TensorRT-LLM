@@ -94,25 +94,70 @@ class _DisaggWireServiceProto(Protocol):
         now_unix_ms: int = ...,
         max_clock_skew_ms: int = ...,
     ) -> tuple[bool, int, str, str]: ...
-    def compute_request_digest_v1_bytes(self, request_bytes: bytes) -> bytes: ...
     def classify_disagg_runtime_error(self, message: str) -> int: ...
+
+
+def _resolve_and_validate_hmac_config(
+    hmac_keys: Mapping[str, bytes],
+    signing_key_id: str | None,
+    *,
+    require_hmac: bool,
+    current_signing_key_id: str = "",
+) -> tuple[dict[str, bytes], str]:
+    """Validate HMAC key mapping and resolve active signing_key_id fail-fast."""
+    if not isinstance(hmac_keys, Mapping):
+        raise ValueError(f"hmac_keys must be a mapping, got {type(hmac_keys).__name__}")
+    cleaned: dict[str, bytes] = {}
+    for raw_kid, raw_secret in hmac_keys.items():
+        if not isinstance(raw_kid, str) or not raw_kid.strip():
+            raise ValueError("HMAC key_id must be a non-empty, non-whitespace string")
+        if not isinstance(raw_secret, bytes) or len(raw_secret) == 0:
+            raise ValueError(f"HMAC secret for key_id {raw_kid!r} must be non-empty bytes")
+        cleaned[raw_kid] = raw_secret
+
+    if signing_key_id is not None and signing_key_id != "":
+        if not isinstance(signing_key_id, str) or signing_key_id not in cleaned:
+            raise ValueError(
+                f"signing_key_id {signing_key_id!r} must refer to a key present in hmac_keys"
+            )
+        resolved = signing_key_id
+    elif current_signing_key_id and current_signing_key_id in cleaned:
+        resolved = current_signing_key_id
+    else:
+        resolved = next(iter(cleaned), "")
+
+    if require_hmac and (not cleaned or not resolved):
+        raise ValueError("require_hmac=True requires at least one valid HMAC key in hmac_keys")
+    return cleaned, resolved
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class DisaggHandoffConfig:
-    """Configuration for direct rank-0 disaggregated KV handoff tracking and integrity."""
+    """Direct rank-0 disaggregated KV handoff config (gen_max_wait_ms applies to streaming gen only)."""
 
     enabled: bool = False
     instance_id: str = ""
     transfer_backend: str = "NIXL"
     ctx_endpoint: str = ""
-    hmac_keys: Mapping[str, bytes] = dataclasses.field(default_factory=dict)
+    hmac_keys: dict[str, bytes] = dataclasses.field(default_factory=dict, repr=False)
     signing_key_id: str = ""
     require_hmac: bool = False
     handoff_ttl_ms: int = 30_000
     gen_max_wait_ms: int = 0
     max_handoff_bytes: int = 65_536
     phases: tuple[int, ...] = (int(pb.common_pb2.PHASE_AGGREGATED),)
+
+    def __post_init__(self) -> None:
+        _resolve_and_validate_hmac_config(
+            self.hmac_keys, self.signing_key_id or None, require_hmac=self.require_hmac
+        )
+        if self.enabled:
+            for name, val in (
+                ("instance_id", self.instance_id),
+                ("transfer_backend", self.transfer_backend),
+            ):
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"DisaggHandoffConfig.{name} must be non-empty when enabled")
 
 
 @dataclasses.dataclass(slots=True)
@@ -136,22 +181,21 @@ class DisaggHandoffManager:
         config: DisaggHandoffConfig | None = None,
         *,
         service_mod: _DisaggWireServiceProto | None = None,
-        on_active_count_change: Callable[[int], None] | None = None,
     ) -> None:
         self._config = config if config is not None else DisaggHandoffConfig()
         self._service_mod = service_mod
-        self._on_active_count_change = on_active_count_change
         self._lock = threading.Lock()
-        self._hmac_keys: dict[str, bytes] = {
-            str(k): bytes(v) for k, v in self._config.hmac_keys.items()
-        }
-        self._signing_key_id: str = str(self._config.signing_key_id)
         self._require_hmac: bool = bool(self._config.require_hmac)
+        self._hmac_keys, self._signing_key_id = _resolve_and_validate_hmac_config(
+            self._config.hmac_keys,
+            self._config.signing_key_id or None,
+            require_hmac=self._require_hmac,
+        )
         self._entries: dict[int, _HandoffEntry] = {}
+        self._active_handoffs: int = 0
         self._handle_to_disagg_id: dict[tuple[int, int], int] = {}
         self._tombstones: dict[int, float] = {}
         self._reclaimed_undelivered: dict[tuple[int, int], float] = {}
-        self._gen_wait_starts: dict[tuple[int, int], float] = {}
 
         # Cumulative DisaggLoadInfo counters.
         self._accepted_aggregated = 0
@@ -183,18 +227,47 @@ class DisaggHandoffManager:
         entry = self._entries.pop(did, None)
         if entry is not None:
             self._handle_to_disagg_id.pop((entry.session_id, entry.handle), None)
+            if entry.state in ("created", "in_transfer"):
+                self._active_handoffs -= 1
         return entry
+
+    def validate_hmac_keys(
+        self, hmac_keys: Mapping[str, bytes], *, signing_key_id: str | None = None
+    ) -> tuple[dict[str, bytes], str, tuple[str, ...]]:
+        """Validate and snapshot candidate HMAC keys without mutating manager state."""
+        with self._lock:
+            cleaned, resolved = _resolve_and_validate_hmac_config(
+                hmac_keys,
+                signing_key_id,
+                require_hmac=self._require_hmac,
+                current_signing_key_id=self._signing_key_id,
+            )
+        ordered = (
+            (resolved, *sorted(k for k in cleaned if k != resolved))
+            if resolved in cleaned
+            else tuple(sorted(cleaned))
+        )
+        return cleaned, resolved, ordered
 
     def update_hmac_keys(
         self, hmac_keys: Mapping[str, bytes], *, signing_key_id: str | None = None
     ) -> None:
-        """Thread-safely rotate HMAC signing keys and refresh the active default key_id."""
-        updated = {str(k): bytes(v) for k, v in hmac_keys.items()}
+        """Thread-safely rotate HMAC keys, validating before mutating state.
+
+        When ``signing_key_id`` is omitted (``None`` or ``""``), the current
+        active signing key is preserved if it remains present in ``hmac_keys``.
+        Switching the active signing key requires passing ``signing_key_id``
+        explicitly.
+        """
         with self._lock:
-            self._hmac_keys = updated
-            self._signing_key_id = (
-                str(signing_key_id) if signing_key_id is not None else next(iter(updated), "")
+            cleaned, resolved = _resolve_and_validate_hmac_config(
+                hmac_keys,
+                signing_key_id,
+                require_hmac=self._require_hmac,
+                current_signing_key_id=self._signing_key_id,
             )
+            self._hmac_keys = cleaned
+            self._signing_key_id = resolved
 
     def _resolve_signing_key(self) -> tuple[str, bytes]:
         """Resolve active ``(key_id, secret)`` fail-closed whenever HMAC is configured."""
@@ -210,9 +283,13 @@ class DisaggHandoffManager:
         return key_id, secret
 
     def hmac_key_ids(self) -> tuple[str, ...]:
-        """Return currently configured HMAC key IDs (reflecting live key rotations)."""
+        """Return configured HMAC key IDs with the active signing key first when present."""
         with self._lock:
-            return tuple(self._hmac_keys.keys())
+            sorted_keys = sorted(self._hmac_keys.keys())
+            active = self._signing_key_id
+            if active and active in self._hmac_keys:
+                return (active, *(k for k in sorted_keys if k != active))
+            return tuple(sorted_keys)
 
     def set_client_id(self, disagg_request_id: int, client_id: int) -> None:
         """Bind the worker-assigned ``client_id`` onto an active context handoff entry."""
@@ -223,19 +300,9 @@ class DisaggHandoffManager:
             if entry is not None:
                 entry.client_id = int(client_id)
 
-    def _active_count_locked(self) -> int:
-        return sum(1 for e in self._entries.values() if e.state in ("created", "in_transfer"))
-
-    def _notify_active_count(self, active_count: int) -> None:
-        if self._on_active_count_change is not None:
-            try:
-                self._on_active_count_change(active_count)
-            except Exception as exc:
-                logger.warning(f"Failed to publish active handoff count: {exc}")
-
     def active_handoffs_count(self) -> int:
         with self._lock:
-            return self._active_count_locked()
+            return self._active_handoffs
 
     def _sweep_tombstones_locked(self, now_mono: float) -> None:
         for did in [k for k, exp in self._tombstones.items() if now_mono >= exp]:
@@ -257,13 +324,10 @@ class DisaggHandoffManager:
         now = time.monotonic() if now_mono is None else float(now_mono)
         ok_code = int(pb.common_pb2.ERROR_CODE_UNSPECIFIED)
         with self._lock:
-            self._sweep_tombstones_locked(now)
             if phase == int(pb.common_pb2.PHASE_AGGREGATED):
                 self._accepted_aggregated += 1
             elif phase == int(pb.common_pb2.PHASE_GENERATION_ONLY):
                 self._accepted_generation_only += 1
-                if self._config.gen_max_wait_ms > 0 and session_id > 0:
-                    self._gen_wait_starts[(session_id, handle)] = now
             elif phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY):
                 existing = self._entries.get(disagg_request_id) if disagg_request_id else None
                 if existing is not None and existing.state in (
@@ -293,39 +357,32 @@ class DisaggHandoffManager:
                         self._handle_to_disagg_id[(sid, hdl)] = did
         return True, ok_code, ""
 
-    def clear_gen_wait(self, session_id: int, handle: int) -> None:
+    def record_gen_watchdog_fired(self, count: int = 1) -> None:
+        """Increment the cumulative generation KV-wait watchdog counter."""
+        if count <= 0:
+            return
         with self._lock:
-            self._gen_wait_starts.pop((int(session_id), int(handle)), None)
+            self._gen_watchdog_fired += int(count)
 
-    def check_gen_watchdog(self, now_mono: float | None = None) -> list[tuple[int, int]]:
-        """Return ``(session_id, handle)`` pairs whose generation KV wait exceeded ``gen_max_wait_ms``."""
-        if self._config.gen_max_wait_ms <= 0:
-            return []
-        now = time.monotonic() if now_mono is None else float(now_mono)
-        limit_s = float(self._config.gen_max_wait_ms) / 1000.0
-        timed_out: list[tuple[int, int]] = []
-        with self._lock:
-            for key, started in list(self._gen_wait_starts.items()):
-                if (now - started) >= limit_s:
-                    timed_out.append(key)
-                    self._gen_wait_starts.pop(key, None)
-                    self._gen_watchdog_fired += 1
-                    self._failed_handoffs += 1
-        return timed_out
+    def _has_live_tombstone_locked(self, disagg_request_id: int, now: float) -> bool:
+        exp = self._tombstones.get(disagg_request_id)
+        if exp is None:
+            return False
+        if now < exp:
+            self._pop_entry_locked(disagg_request_id)
+            return True
+        self._tombstones.pop(disagg_request_id, None)
+        return False
 
     def check_context_tombstone(
         self, disagg_request_id: int, now_mono: float | None = None
     ) -> bool:
-        """Return True if a ReleaseHandoffs tombstone suppresses CONTEXT_DONE handoff creation."""
+        """Return True if a live ReleaseHandoffs tombstone suppresses CONTEXT_DONE creation."""
         if disagg_request_id == 0:
             return False
         now = time.monotonic() if now_mono is None else float(now_mono)
         with self._lock:
-            self._sweep_tombstones_locked(now)
-            if disagg_request_id in self._tombstones:
-                self._pop_entry_locked(disagg_request_id)
-                return True
-        return False
+            return self._has_live_tombstone_locked(disagg_request_id, now)
 
     def mark_context_done(
         self,
@@ -342,15 +399,15 @@ class DisaggHandoffManager:
         ttl_s = self._ttl_ms(expires_after_ms) / 1000.0
         sid, hdl, did, cid = int(session_id), int(handle), int(disagg_request_id), int(client_id)
         with self._lock:
-            self._sweep_tombstones_locked(now)
-            if did in self._tombstones:
-                self._pop_entry_locked(did)
+            if self._has_live_tombstone_locked(did, now):
                 return False
-            if sid > 0 and self._reclaimed_undelivered.pop((sid, hdl), None) is not None:
-                self._entries.pop(did, None)
-                self._handle_to_disagg_id.pop((sid, hdl), None)
-                self._released_undelivered_handoffs += 1
-                return False
+            if sid > 0:
+                recl_exp = self._reclaimed_undelivered.pop((sid, hdl), None)
+                if recl_exp is not None and now < recl_exp:
+                    self._pop_entry_locked(did)
+                    self._handle_to_disagg_id.pop((sid, hdl), None)
+                    self._released_undelivered_handoffs += 1
+                    return False
             entry = self._entries.get(did)
             if entry is None:
                 self._entries[did] = _HandoffEntry(
@@ -363,29 +420,27 @@ class DisaggHandoffManager:
                     created_mono_s=now,
                     expires_mono_s=now + ttl_s,
                 )
+                self._active_handoffs += 1
             else:
+                was_active = entry.state in ("created", "in_transfer")
                 entry.state = "created"
                 entry.expires_mono_s = now + ttl_s
                 if cid > 0:
                     entry.client_id = cid
+                if not was_active:
+                    self._active_handoffs += 1
             if sid > 0:
                 self._handle_to_disagg_id[(sid, hdl)] = did
             self._context_done_emitted += 1
-            active_after = self._active_count_locked()
-        self._notify_active_count(active_after)
         return True
 
     def mark_context_failed_or_cancelled(self, session_id: int, handle: int) -> None:
         """Clean up a pending_context entry that terminated without reaching CONTEXT_DONE."""
-        active_after: int | None = None
         with self._lock:
             did = self._handle_to_disagg_id.pop((int(session_id), int(handle)), None)
             if did is not None and (entry := self._entries.get(did)) is not None:
                 if entry.state == "pending_context":
-                    self._entries.pop(did, None)
-                    active_after = self._active_count_locked()
-        if active_after is not None:
-            self._notify_active_count(active_after)
+                    self._pop_entry_locked(did)
 
     def mark_in_transfer(self, disagg_request_id: int) -> bool:
         """Transition a CREATED handoff to IN_TRANSFER when rendezvous starts."""
@@ -418,9 +473,7 @@ class DisaggHandoffManager:
             else:
                 self._failed_handoffs += 1
                 release_items.append((did, entry.client_id))
-            active_after = self._active_count_locked()
         _release_kv_items(release_kv_fn, release_items, "KV for handoff after transfer")
-        self._notify_active_count(active_after)
 
     def release_handoffs(
         self,
@@ -446,7 +499,6 @@ class DisaggHandoffManager:
         cancels: list[tuple[int, int]] = []
         kv_to_release: list[tuple[int, int]] = []
         with self._lock:
-            self._sweep_tombstones_locked(now)
             for key in request.items:
                 did = int(key.disagg_request_id)
                 item = resp.results.add(key=key)
@@ -470,7 +522,6 @@ class DisaggHandoffManager:
                     item.status = pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER
                 else:
                     item.status = pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND
-            active_after = self._active_count_locked()
         if cancel_fn is not None:
             for sid, handle in cancels:
                 try:
@@ -478,7 +529,6 @@ class DisaggHandoffManager:
                 except Exception as exc:
                     logger.warning(f"Failed to cancel pending context ({sid}, {handle}): {exc}")
         _release_kv_items(release_kv_fn, kv_to_release, "KV for handoff")
-        self._notify_active_count(active_after)
         return _GRPC_STATUS_OK, "", resp
 
     def reclaim_undelivered_on_disconnect(
@@ -489,16 +539,13 @@ class DisaggHandoffManager:
         release_kv_fn: ReleaseKvCallback | None = None,
         now_mono: float | None = None,
     ) -> int:
-        """Reclaim ONLY handoffs whose CONTEXT_DONE row was not yet acked before disconnect."""
+        """Reclaim only handoffs whose CONTEXT_DONE row is still buffered/outbox on disconnect."""
         undelivered_set = {int(h) for h in undelivered_done_handles}
         sid = int(session_id)
         now = time.monotonic() if now_mono is None else float(now_mono)
         ttl_s = self._ttl_ms() / 1000.0
         kv_to_release: list[tuple[int, int]] = []
         with self._lock:
-            self._sweep_tombstones_locked(now)
-            for key in [k for k in self._gen_wait_starts if k[0] == sid]:
-                self._gen_wait_starts.pop(key, None)
             matched: set[int] = set()
             for key in [k for k in self._handle_to_disagg_id if k[0] == sid]:
                 did = self._handle_to_disagg_id.pop(key)
@@ -506,10 +553,10 @@ class DisaggHandoffManager:
                 if entry is None:
                     continue
                 if entry.state == "pending_context":
-                    self._entries.pop(did, None)
+                    self._pop_entry_locked(did)
                 elif key[1] in undelivered_set and entry.state == "created":
                     matched.add(key[1])
-                    self._entries.pop(did, None)
+                    self._pop_entry_locked(did)
                     self._released_undelivered_handoffs += 1
                     kv_to_release.append((did, entry.client_id))
                 elif key[1] in undelivered_set and entry.state == "in_transfer":
@@ -517,9 +564,7 @@ class DisaggHandoffManager:
                     entry.transfer_release_requested = True
             for handle in undelivered_set - matched:
                 self._reclaimed_undelivered[(sid, handle)] = now + ttl_s
-            active_after = self._active_count_locked()
         _release_kv_items(release_kv_fn, kv_to_release, "undelivered handoff")
-        self._notify_active_count(active_after)
         return len(kv_to_release)
 
     def sweep_expired(
@@ -538,10 +583,7 @@ class DisaggHandoffManager:
                     self._pop_entry_locked(did)
                     self._expired_handoffs += 1
                     expired_items.append((did, entry.client_id))
-            active_after = self._active_count_locked()
         _release_kv_items(release_kv_fn, expired_items, "expired handoff")
-        if expired_items:
-            self._notify_active_count(active_after)
         return len(expired_items)
 
     def _require_service_mod(self) -> _DisaggWireServiceProto:
@@ -552,7 +594,7 @@ class DisaggHandoffManager:
         return self._service_mod
 
     def build_signed_handoff(
-        self, handoff: pb.disagg_pb2.KvHandoff, *, request_bytes: bytes = b""
+        self, handoff: pb.disagg_pb2.KvHandoff, *, request_digest: bytes = b""
     ) -> pb.disagg_pb2.SignedHandoff:
         """Fill host-owned KvHandoff fields and build SignedHandoff via C++ disaggWire."""
         svc = self._require_service_mod()
@@ -566,9 +608,14 @@ class DisaggHandoffManager:
             out.ctx_endpoint = self._config.ctx_endpoint
         if out.expires_after_ms == 0:
             out.expires_after_ms = self._ttl_ms()
-        if request_bytes and not out.request_digest:
-            out.request_digest = svc.compute_request_digest_v1_bytes(request_bytes)
-            out.digest_version = 1
+        if request_digest:
+            if len(request_digest) != 32:
+                raise ValueError(
+                    f"KvHandoff request_digest must be 32 bytes, got {len(request_digest)}"
+                )
+            if not out.request_digest:
+                out.request_digest = request_digest
+                out.digest_version = 1
         key_id, secret = self._resolve_signing_key()
         signed = pb.disagg_pb2.SignedHandoff()
         signed.ParseFromString(
@@ -582,11 +629,11 @@ class DisaggHandoffManager:
         *,
         prompt_tokens: int = 0,
         cached_tokens: int = 0,
-        request_bytes: bytes = b"",
+        request_digest: bytes = b"",
     ) -> pb.output_pb2.RowExtra:
         """Build a RowExtra carrying the signed CONTEXT_DONE handoff and prefill usage."""
         extra_msg = pb.output_pb2.RowExtra(
-            handoff=self.build_signed_handoff(handoff, request_bytes=request_bytes)
+            handoff=self.build_signed_handoff(handoff, request_digest=request_digest)
         )
         if prompt_tokens > 0 or cached_tokens > 0:
             for target in (extra_msg.final_info.usage, extra_msg.final_info.prefill_usage):
@@ -638,7 +685,7 @@ class DisaggHandoffManager:
                 accepted_context_only=self._accepted_context_only,
                 accepted_generation_only=self._accepted_generation_only,
                 context_done_emitted=self._context_done_emitted,
-                active_handoffs=self._active_count_locked(),
+                active_handoffs=self._active_handoffs,
                 expired_handoffs=self._expired_handoffs,
                 released_handoffs=self._released_handoffs,
                 released_undelivered_handoffs=self._released_undelivered_handoffs,

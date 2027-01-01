@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, cast
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -29,7 +30,12 @@ from .blob_service import (
     _NativeBlobStoreProto,
     validate_uds_socket_permissions,
 )
-from .control_handler import DirectControlHandler, DirectControlHandlerConfig, _ControlBridgeProto
+from .control_handler import (
+    DirectControlHandler,
+    DirectControlHandlerConfig,
+    _ControlBridgeProto,
+    mask_unsupported_admin_capabilities,
+)
 from .direct_adapter import DirectWorkerAdapter
 from .direct_runtime import (
     DirectRuntime,
@@ -82,10 +88,12 @@ class _FullNativeServerProto(_NativeServerProto, Protocol):
     def cancel_all_sessions(self, reason: int = 5) -> int: ...
     def update_capabilities_bytes(self, data: bytes) -> None: ...
     def update_disagg_hmac_keys(self, hmac_keys: Mapping[str, bytes]) -> None: ...
+    def update_disagg_hmac_keys_and_capabilities_bytes(
+        self, hmac_keys: Mapping[str, bytes], data: bytes
+    ) -> None: ...
     def update_load_info_bytes(self, data: bytes) -> None: ...
     def update_kv_capacity_bytes(self, data: bytes) -> None: ...
     def set_startup_metrics(self, metrics_ms: Mapping[str, float]) -> None: ...
-    def set_active_handoffs_count(self, active_handoffs: int) -> None: ...
     def set_transceiver_health(self, enabled: bool, ok: bool, message: str = "") -> None: ...
     def broadcast_lora_set_changed_bytes(self, data: bytes) -> int: ...
     def push_iteration_stats_bytes(self, data: bytes) -> int: ...
@@ -116,8 +124,10 @@ class DirectGrpcServerConfig:
         This server binds plaintext ``grpc++_unsecure`` and trusts any client
         able to reach the bound endpoint. For Unix domain sockets, place the
         socket inside a ``0700`` directory owned by the server's user so other
-        local accounts cannot connect before socket permissions are narrowed.
-        Enable ``allow_non_loopback_tcp`` only on an isolated, trusted network.
+        local accounts cannot connect before socket permissions are narrowed;
+        startup enforces that the UDS parent directory is neither group- nor
+        other-writable. Enable ``allow_non_loopback_tcp`` only on an isolated,
+        trusted network.
 
     Args:
         endpoint: Bind target: UDS (``unix:///abs/path`` or ``unix:rel/path``)
@@ -151,8 +161,10 @@ class DirectGrpcServerConfig:
         max_sessions: Maximum concurrent sessions accepted; ``0`` means unlimited.
         max_concurrent_control_rpcs: Maximum concurrent unary ``ControlService`` RPCs;
             ``0`` falls back to C++ default ``64``.
-        control_rpc_timeout_ms: Watchdog timeout in milliseconds for unary
-            ``ControlService`` RPCs; ``0`` disables the timeout watchdog.
+        control_rpc_timeout_ms: Watchdog timeout in milliseconds for deferred
+            unary ``ControlService`` RPCs dispatched to Python (also bounds the
+            ``Health(probe=true)`` probe timeout); ``0`` disables the timeout
+            watchdog.
         session_blob_quota_bytes: Per-session blob quota advertised in ``SessionLimits``.
         max_receive_message_bytes: gRPC maximum inbound message size in bytes.
         max_send_message_bytes: gRPC maximum outbound message size in bytes.
@@ -387,7 +399,24 @@ def _apply_worker_capabilities(
         capacity = read_kv_capacity_proto(worker)
     except (AttributeError, ImportError, RuntimeError, TypeError, ValueError) as exc:
         logger.warning(f"Cannot read worker KV capacity for direct capabilities: {exc}")
-    populate_worker_parallel_and_kv(worker, out, capacity=capacity, preserve_existing=True)
+    tp_size, adp_enabled = populate_worker_parallel_and_kv(
+        worker, out, capacity=capacity, preserve_existing=True
+    )
+    eff_tp = tp_size or int(out.parallel.tp)
+    eff_adp = adp_enabled or bool(out.parallel.attention_dp_enabled)
+    if eff_adp and eff_tp > 1 and out.kv.events.mode != pb.capabilities_pb2.KV_EVENTS_MODE_NONE:
+        logger.warning(
+            "Disabling KV cache events in direct gRPC capabilities because "
+            f"attention_dp_enabled=True with tp={eff_tp} > 1 only exposes rank-0 events"
+        )
+        out.kv.events.mode = pb.capabilities_pb2.KV_EVENTS_MODE_NONE
+
+    mask_unsupported_admin_capabilities(worker, out)
+    if out.lora.preload and not (
+        callable(getattr(worker, "load_lora_adapter", None))
+        and callable(getattr(worker, "unload_lora_adapter", None))
+    ):
+        out.lora.preload = False
 
     worker_beam_width = _pos_int(getattr(llm_args, "max_beam_width", None))
     eff_beam_width = _merge_limit(int(out.beam.max_beam_width), worker_beam_width)
@@ -437,18 +466,61 @@ def _uds_filesystem_path(bound_address: str) -> str | None:
     return None
 
 
+def _worker_supports_handoff_release(worker: object) -> bool:
+    fn = getattr(worker, "supports_logical_context_cancellation", None)
+    if not callable(fn):
+        return False
+    try:
+        return fn() is True
+    except Exception:
+        return False
+
+
+def _worker_supports_remote_tail(worker: object) -> bool:
+    engine = getattr(worker, "engine", None)
+    model_engine = getattr(engine, "model_engine", None)
+    causal_model = getattr(model_engine, "model", None)
+    if causal_model is None:
+        return False
+    inner = getattr(causal_model, "model", None)
+    target = inner if inner is not None else causal_model
+    return (
+        getattr(target, "disagg_remote_tail_replay", False) is True
+        and getattr(target, "disagg_context_only", False) is not True
+    )
+
+
+def _apply_disagg_integrity(
+    caps: pb.capabilities_pb2.Capabilities,
+    disagg_manager: DisaggHandoffManager,
+    *,
+    key_ids: Sequence[str] | None = None,
+) -> None:
+    """Synchronize Capabilities.disagg.integrity with the live DisaggHandoffManager key set."""
+    if not disagg_manager.enabled:
+        return
+    active_keys = disagg_manager.hmac_key_ids() if key_ids is None else tuple(key_ids)
+    if active_keys or disagg_manager.config.require_hmac:
+        caps.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256
+    else:
+        caps.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_NONE
+    del caps.disagg.integrity.key_ids[:]
+    caps.disagg.integrity.key_ids.extend(active_keys)
+
+
 def _apply_disagg_capabilities(
     caps: pb.capabilities_pb2.Capabilities,
     disagg_cfg: DisaggHandoffConfig,
+    *,
+    supports_release: bool = False,
+    supports_remote_tail: bool = False,
 ) -> None:
-    """Populate missing Capabilities.disagg fields when disagg_config.enabled is True."""
+    """Populate Capabilities.disagg fields when disagg_config.enabled is True."""
     if not disagg_cfg.enabled:
         return
     dc = caps.disagg
-    if not dc.transfer_backend:
-        dc.transfer_backend = disagg_cfg.transfer_backend or "NIXL"
-    if not dc.instance_id and disagg_cfg.instance_id:
-        dc.instance_id = disagg_cfg.instance_id
+    dc.transfer_backend = disagg_cfg.transfer_backend or "NIXL"
+    dc.instance_id = disagg_cfg.instance_id
     agg_only = not dc.phases or all(p == pb.common_pb2.PHASE_AGGREGATED for p in dc.phases)
     if agg_only:
         del dc.phases[:]
@@ -464,29 +536,21 @@ def _apply_disagg_capabilities(
                 ]
             )
     if not dc.schedule_styles:
-        dc.schedule_styles.extend(
-            [
-                pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
-                pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
-            ]
-        )
+        dc.schedule_styles.append(pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST)
     if dc.handoff_ttl_ms == 0 and disagg_cfg.handoff_ttl_ms > 0:
         dc.handoff_ttl_ms = int(disagg_cfg.handoff_ttl_ms)
+    # gen_max_wait_ms applies only to streaming generation legs.
     if dc.gen_max_wait_ms == 0 and disagg_cfg.gen_max_wait_ms > 0:
         dc.gen_max_wait_ms = int(disagg_cfg.gen_max_wait_ms)
     if dc.max_handoff_bytes == 0 and disagg_cfg.max_handoff_bytes > 0:
         dc.max_handoff_bytes = int(disagg_cfg.max_handoff_bytes)
     if dc.max_num_sequences == 0:
         dc.max_num_sequences = 1
-    dc.supports_release = True
+    dc.supports_release = supports_release
+    dc.remote_tail = supports_remote_tail
     dc.ctx_forces_single_token = True
     if not dc.digest_versions:
         dc.digest_versions.append(1)
-    if disagg_cfg.hmac_keys or disagg_cfg.require_hmac:
-        if dc.integrity.scheme == pb.capabilities_pb2.INTEGRITY_SCHEME_NONE:
-            dc.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256
-        if not dc.integrity.key_ids and disagg_cfg.hmac_keys:
-            dc.integrity.key_ids.extend(str(k) for k in disagg_cfg.hmac_keys)
 
 
 def _to_native_config(
@@ -541,6 +605,17 @@ class DirectGrpcEngineServer:
             256 << 10
         )
         effective_egress_cap = _pos_int(getattr(native_cfg, "egress_ring_capacity", None)) or 8192
+        disagg_cfg = self._config.disagg_config
+        self._disagg_manager = DisaggHandoffManager(
+            config=disagg_cfg,
+            service_mod=self._service_mod,
+        )
+        self._supports_disagg_release = (
+            _worker_supports_handoff_release(worker) if disagg_cfg.enabled else False
+        )
+        self._supports_remote_tail = (
+            _worker_supports_remote_tail(worker) if disagg_cfg.enabled else False
+        )
         base_caps = (
             capabilities
             if capabilities is not None
@@ -549,20 +624,21 @@ class DirectGrpcEngineServer:
             )
         )
         merged_caps = _apply_worker_capabilities(worker, base_caps)
-        _apply_disagg_capabilities(merged_caps, self._config.disagg_config)
+        _apply_disagg_capabilities(
+            merged_caps,
+            disagg_cfg,
+            supports_release=self._supports_disagg_release,
+            supports_remote_tail=self._supports_remote_tail,
+        )
+        _apply_disagg_integrity(merged_caps, self._disagg_manager)
         self._caps = merged_caps
-        if self._config.disagg_config.hmac_keys:
-            self._native.update_disagg_hmac_keys(dict(self._config.disagg_config.hmac_keys))
+        if disagg_cfg.hmac_keys:
+            self._native.update_disagg_hmac_keys(dict(disagg_cfg.hmac_keys))
         self._native.update_capabilities_bytes(merged_caps.SerializeToString())
         self._blob_service = DirectBlobService(
             self._native.blob_store(),
             blob_lookup_status_enum=self._service_mod.BlobLookupStatus,
             config=self._config.blob_service_config,
-        )
-        self._disagg_manager = DisaggHandoffManager(
-            config=self._config.disagg_config,
-            service_mod=self._service_mod,
-            on_active_count_change=self._native.set_active_handoffs_count,
         )
         self._adapter = DirectWorkerAdapter(worker, on_fatal_error=self.enter_dead)
         self._runtime = DirectRuntime(
@@ -577,6 +653,21 @@ class DirectGrpcEngineServer:
             disagg_manager=self._disagg_manager,
             blob_service=self._blob_service,
         )
+        raw_ctrl_timeout: object = getattr(native_cfg, "control_rpc_timeout_ms", None)
+        ctrl_timeout_ms = (
+            raw_ctrl_timeout
+            if isinstance(raw_ctrl_timeout, int) and not isinstance(raw_ctrl_timeout, bool)
+            else 5000
+        )
+        health_probe_fn: Callable[[], tuple[bool, str]] = (
+            functools.partial(
+                self._runtime.run_health_probe,
+                timeout_s=max(0.05, (ctrl_timeout_ms / 1000.0) * 0.8),
+            )
+            if ctrl_timeout_ms > 0
+            else self._runtime.run_health_probe
+        )
+        max_send_bytes = _pos_int(getattr(native_cfg, "max_send_message_bytes", None)) or None
         self._control_handler = DirectControlHandler(
             worker=worker,
             native_server=self._native,
@@ -584,12 +675,14 @@ class DirectGrpcEngineServer:
             capabilities=merged_caps,
             blob_service=self._blob_service,
             disagg_manager=self._disagg_manager,
-            health_probe_fn=self._runtime.run_health_probe,
+            health_probe_fn=health_probe_fn,
             cancel_context_fn=lambda sid, h: self._runtime.cancel_request(
                 sid, h, int(pb.common_pb2.CANCEL_REASON_HANDOFF_RELEASED)
             ),
             config=self._config.control_handler_config,
+            max_send_message_bytes=max_send_bytes,
         )
+        self._caps_lock = threading.Lock()
         self._started = False
         self._draining = False
 
@@ -637,25 +730,43 @@ class DirectGrpcEngineServer:
     def total_inflight_handles(self) -> int:
         return self._native.total_inflight_handles
 
-    def _publish_capabilities(self, caps: pb.capabilities_pb2.Capabilities) -> None:
-        """Preserve rotated HMAC key_ids and dynamically loaded LoRAs before pushing to C++."""
-        if self._config.disagg_config.enabled:
-            active_keys = self._disagg_manager.hmac_key_ids()
-            if active_keys or self._config.disagg_config.require_hmac:
-                caps.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256
-            else:
-                caps.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_NONE
-            del caps.disagg.integrity.key_ids[:]
-            caps.disagg.integrity.key_ids.extend(active_keys)
-        self._caps = caps
-        caps_bytes = self._control_handler.update_capabilities(caps)
-        self._native.update_capabilities_bytes(caps_bytes)
+    def _publish_capabilities_locked(
+        self,
+        caps: pb.capabilities_pb2.Capabilities,
+        *,
+        key_ids: Sequence[str] | None = None,
+        hmac_keys_atomic: Mapping[str, bytes] | None = None,
+    ) -> None:
+        """Atomically publish capabilities (and optional HMAC keys) while preserving loaded LoRAs."""
+        caps_copy = pb.capabilities_pb2.Capabilities()
+        caps_copy.CopyFrom(caps)
+        _apply_disagg_integrity(caps_copy, self._disagg_manager, key_ids=key_ids)
+
+        def _apply_native(caps_bytes: bytes) -> None:
+            if hmac_keys_atomic is not None:
+                combined = getattr(
+                    self._native, "update_disagg_hmac_keys_and_capabilities_bytes", None
+                )
+                if callable(combined):
+                    combined(hmac_keys_atomic, caps_bytes)
+                    return
+                self._native.update_disagg_hmac_keys(hmac_keys_atomic)
+            self._native.update_capabilities_bytes(caps_bytes)
+
+        self._control_handler.update_capabilities(caps_copy, apply_native=_apply_native)
+        self._caps = caps_copy
 
     def update_capabilities(self, capabilities: pb.capabilities_pb2.Capabilities) -> None:
-        merged = _apply_worker_capabilities(self._worker, capabilities)
-        _apply_disagg_capabilities(merged, self._config.disagg_config)
-        self._publish_capabilities(merged)
-        self._runtime.set_vocab_size(int(merged.model.vocab_size) or None)
+        with self._caps_lock:
+            merged = _apply_worker_capabilities(self._worker, capabilities)
+            _apply_disagg_capabilities(
+                merged,
+                self._config.disagg_config,
+                supports_release=self._supports_disagg_release,
+                supports_remote_tail=self._supports_remote_tail,
+            )
+            self._publish_capabilities_locked(merged)
+            self._runtime.set_vocab_size(int(merged.model.vocab_size) or None)
 
     def update_disagg_hmac_keys(
         self,
@@ -663,11 +774,17 @@ class DirectGrpcEngineServer:
         *,
         signing_key_id: str | None = None,
     ) -> None:
-        keys_copy = {str(k): bytes(v) for k, v in hmac_keys.items()}
-        self._native.update_disagg_hmac_keys(keys_copy)
-        self._disagg_manager.update_hmac_keys(keys_copy, signing_key_id=signing_key_id)
-        if self._config.disagg_config.enabled:
-            self._publish_capabilities(self._caps)
+        with self._caps_lock:
+            cleaned, resolved_kid, ordered_ids = self._disagg_manager.validate_hmac_keys(
+                hmac_keys, signing_key_id=signing_key_id
+            )
+            if self._config.disagg_config.enabled:
+                self._publish_capabilities_locked(
+                    self._caps, key_ids=ordered_ids, hmac_keys_atomic=cleaned
+                )
+            else:
+                self._native.update_disagg_hmac_keys(cleaned)
+            self._disagg_manager.update_hmac_keys(cleaned, signing_key_id=resolved_kid)
 
     def set_startup_metrics(self, metrics_ms: Mapping[str, float]) -> None:
         self._native.set_startup_metrics(dict(metrics_ms))
@@ -885,7 +1002,6 @@ def make_supervised_leader_runner(
     capabilities: pb.capabilities_pb2.Capabilities | None = None,
     stop_event: threading.Event | None = None,
     peer_health_fn: Callable[[], tuple[bool, str]] | None = None,
-    barrier_fn: Callable[[], None] | None = None,
     on_ready: Callable[[DirectGrpcEngineServer], None] | None = None,
     on_rank_death: Callable[[str], None] | None = None,
     on_exit: Callable[[LifecycleExitReport], None] | None = None,
@@ -925,7 +1041,6 @@ def make_supervised_leader_runner(
             stop_event=stop_event,
             peer_health_fn=peer_health_fn,
             active_handoffs_fn=_active_handoffs,
-            barrier_fn=barrier_fn,
             on_ready=_ready_adapter if on_ready is not None else None,
             on_rank_death=on_rank_death,
         )

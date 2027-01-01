@@ -286,13 +286,17 @@ async def test_blob_survives_request_done_and_nonblocking_concurrent_streams(
                 await asyncio.sleep(0.02)
             assert srv.blob_service.accounting_snapshot().blob_count == 0
 
-            # TTL expiry sweeps anonymous blobs automatically.
+            # TTL expiry sweeps anonymous blobs automatically without touching longer-TTL entries.
+            expired_before = srv.blob_service.native_store.stats().expired_count
             short_loc = srv.blob_service.put_output_blob(0, b"ephemeral", ttl_ms=80)
-            assert srv.blob_service.read_blob(0, int(short_loc.blob_id)) == b"ephemeral"
+            long_loc = srv.blob_service.put_output_blob(0, b"persistent")
             await asyncio.sleep(0.15)
             srv.blob_service.sweep_expired()
             with pytest.raises(KeyError):
                 srv.blob_service.read_blob(0, int(short_loc.blob_id))
+            assert srv.blob_service.read_blob(0, int(long_loc.blob_id)) == b"persistent"
+            assert srv.blob_service.native_store.stats().expired_count == expired_before + 1
+            srv.blob_service.release_blobs(0, blob_ids=[int(long_loc.blob_id)])
     finally:
         srv.stop(grace_ms=500)
 

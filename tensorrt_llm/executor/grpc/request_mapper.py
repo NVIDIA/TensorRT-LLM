@@ -9,12 +9,23 @@ import datetime
 import json
 import math
 import re
-from collections.abc import Sequence
+import secrets
+from collections.abc import Mapping, Sequence
+from typing import SupportsIndex
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.conversation_params import ConversationParams
-from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.disaggregated_params import (
+    MIN_GLOBAL_ID,
+    DisaggregatedParams,
+    DisaggScheduleStyle,
+)
 from tensorrt_llm.executor.logprobs import Logprob
+from tensorrt_llm.executor.logprobs_csr import (
+    _coerce_logprob_float,
+    _is_scalar_logprob,
+    split_logprob_entry,
+)
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
 from tensorrt_llm.executor.whisper_suppress import attach_whisper_suppress_tokens
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
@@ -23,6 +34,7 @@ from tensorrt_llm.scheduling_params import SchedulingParams
 __all__ = [
     "MappedDirectRequest",
     "RequestMappingMeta",
+    "encode_first_token_logprobs",
     "map_request_bytes",
     "map_request_proto",
 ]
@@ -60,7 +72,7 @@ class RequestMappingMeta:
     phase: int = int(pb.common_pb2.PHASE_AGGREGATED)
     disagg_request_id: int = 0
     schedule_style: int = int(pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED)
-    raw_request_bytes: bytes = b""
+    request_digest: bytes = b""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -366,7 +378,108 @@ def _decode_first_token_logprobs(
     return out
 
 
-def _build_disaggregated_params(req: pb.request_pb2.Request) -> _DisaggMappingResult:
+def _coerce_token_id(key: object) -> int:
+    if not isinstance(key, bool) and isinstance(key, (int, str, SupportsIndex)):
+        return int(key)
+    raise TypeError(f"Unsupported first-token logprob token_id: {type(key).__name__}")
+
+
+def _parse_optional_rank(lp_obj: object) -> int | None:
+    rk_raw: object = getattr(lp_obj, "rank", None)
+    if rk_raw is None:
+        return None
+    if isinstance(rk_raw, bool) or not isinstance(rk_raw, (int, SupportsIndex)):
+        raise TypeError(f"Unsupported first-token logprob rank: {type(rk_raw).__name__}")
+    return int(rk_raw)
+
+
+def _pick_first_token_id_from_mapping(entry: Mapping[int | str, object]) -> int:
+    """Choose sampled token id when first_gen_tokens is absent (preserving out-of-top-k gap)."""
+    ranked: list[tuple[int, float, int]] = []
+    unranked: list[tuple[float, int]] = []
+    for cid, lp_obj in entry.items():
+        cid_i = int(cid)
+        lp_val = _coerce_logprob_float(getattr(lp_obj, "logprob", lp_obj))
+        rk_val = _parse_optional_rank(lp_obj) or 0
+        if rk_val > 0:
+            ranked.append((rk_val, -lp_val, cid_i))
+        else:
+            unranked.append((lp_val, cid_i))
+    if ranked:
+        ranked.sort()
+        if (
+            not unranked
+            and len(ranked) >= 2
+            and [item[0] for item in ranked[:-1]] == list(range(1, len(ranked)))
+            and ranked[-1][0] > len(ranked)
+        ):
+            return ranked[-1][2]
+        return ranked[0][2]
+    return max(unranked, key=lambda item: (-math.inf if math.isnan(item[0]) else item[0]))[1]
+
+
+def _validate_first_token_entry_ranks(
+    entry: Mapping[int | str, object],
+    resolved_id: int,
+    topk_cands: Sequence[tuple[int, float]],
+) -> None:
+    """Raise ValueError if non-target candidate ranks cannot round-trip via TopLogprob."""
+    orig_ranks: dict[int, int | None] = {}
+    for cid, lp_obj in entry.items():
+        cid_i = int(cid)
+        rk = _parse_optional_rank(lp_obj)
+        orig_ranks[cid_i] = rk
+        if cid_i != resolved_id and rk is None:
+            raise ValueError("first_gen_log_probs has unranked non-target candidate")
+    for position, (cid, _lp) in enumerate(topk_cands, 1):
+        if cid != resolved_id and orig_ranks.get(cid) != position:
+            raise ValueError("first_gen_log_probs candidate ranks cannot be reconstructed")
+
+
+def encode_first_token_logprobs(
+    entries: Sequence[object], first_gen_tokens: Sequence[int]
+) -> list[pb.disagg_pb2.FirstTokenLogprob]:
+    """Encode first-token logprob entries (dicts or scalars) into ``FirstTokenLogprob`` protos."""
+    out: list[pb.disagg_pb2.FirstTokenLogprob] = []
+    for idx, entry in enumerate(entries):
+        sampled_id: int | None = int(first_gen_tokens[idx]) if idx < len(first_gen_tokens) else None
+        if isinstance(entry, (list, tuple)):
+            raise ValueError("first_gen_log_probs nested list/tuple cannot round-trip")
+        if _is_scalar_logprob(entry):
+            out.append(
+                pb.disagg_pb2.FirstTokenLogprob(
+                    token_id=0 if sampled_id is None else sampled_id,
+                    logprob=_coerce_logprob_float(entry),
+                    rank=0,
+                )
+            )
+            continue
+        if not isinstance(entry, Mapping):
+            raise TypeError(f"Unsupported first-token logprob entry: {type(entry).__name__}")
+        if not entry:
+            out.append(pb.disagg_pb2.FirstTokenLogprob(token_id=-1, logprob=math.nan, rank=0))
+            continue
+        typed_entry: dict[int | str, object] = {_coerce_token_id(k): v for k, v in entry.items()}
+        if sampled_id is None:
+            sampled_id = _pick_first_token_id_from_mapping(typed_entry)
+        resolved_id, chosen_lp, chosen_rank, topk_cands = split_logprob_entry(
+            typed_entry, sampled_id
+        )
+        _validate_first_token_entry_ranks(typed_entry, resolved_id, topk_cands)
+        out.append(
+            pb.disagg_pb2.FirstTokenLogprob(
+                token_id=resolved_id,
+                logprob=chosen_lp,
+                rank=int(chosen_rank or 0),
+                topk=[pb.disagg_pb2.TopLogprob(token_id=t, logprob=lp) for t, lp in topk_cands],
+            )
+        )
+    return out
+
+
+def _build_disaggregated_params(
+    req: pb.request_pb2.Request, *, vocab_size: int | None = None
+) -> _DisaggMappingResult:
     """Build native ``DisaggregatedParams`` from a validated disagg ``Request``."""
     phase = int(req.phase)
     disagg = req.disagg if req.HasField("disagg") else pb.request_pb2.DisaggParams()
@@ -377,14 +490,39 @@ def _build_disaggregated_params(req: pb.request_pb2.Request) -> _DisaggMappingRe
     )
     orig_elapsed_s = int(req.queue_age_us) / 1_000_000.0 if req.HasField("queue_age_us") else None
 
-    is_ctx = phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
-    if is_ctx or (
+    if phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY) or (
         phase == int(pb.common_pb2.PHASE_GENERATION_ONLY) and not disagg.HasField("handoff")
     ):
+        is_ctx = phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY)
+        first_gen_tokens: list[int] | None = None
+        ctx_request_id: int | None = None
+        if is_ctx:
+            if style_proto == int(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST):
+                if disagg_req_id == 0:
+                    raise ValueError(
+                        "GENERATION_FIRST context request requires non-zero disagg.request_id"
+                    )
+            elif disagg_req_id == 0:
+                disagg_req_id = MIN_GLOBAL_ID + secrets.randbelow((1 << 63) - MIN_GLOBAL_ID)
+        else:
+            eff_bw = (
+                max(
+                    1,
+                    int(req.sampling.beam_width),
+                    *(int(x) for x in req.sampling.beam_width_array),
+                )
+                if req.HasField("sampling")
+                else 1
+            )
+            seed_tok = 7 if (vocab_size is None or vocab_size > 7) else 0
+            first_gen_tokens = [seed_tok] * eff_bw
+            ctx_request_id = disagg_req_id if disagg_req_id != 0 else 1
         return _DisaggMappingResult(
             params=DisaggregatedParams(
                 request_type="context_only" if is_ctx else "generation_only",
-                disagg_request_id=disagg_req_id or None,
+                first_gen_tokens=first_gen_tokens,
+                ctx_request_id=ctx_request_id,
+                disagg_request_id=disagg_req_id if is_ctx else (disagg_req_id or None),
                 schedule_style=_map_schedule_style(style_proto),
                 ctx_usage=None if is_ctx else ctx_usage,
                 orig_elapsed_s=orig_elapsed_s,
@@ -445,7 +583,7 @@ def map_request_proto(
     prompt_tokens_override: Sequence[int] | None = None,
     vocab_size: int | None = None,
     allow_disagg: bool = False,
-    raw_request_bytes: bytes = b"",
+    request_digest: bytes = b"",
 ) -> MappedDirectRequest:
     """Convert a validated ``trtllm.engine.v1.Request`` into a native ``GenerationRequest``."""
     if not req.HasField("handle"):
@@ -461,7 +599,7 @@ def map_request_proto(
         int(pb.common_pb2.PHASE_CONTEXT_ONLY),
         int(pb.common_pb2.PHASE_GENERATION_ONLY),
     ):
-        disagg_res = _build_disaggregated_params(req)
+        disagg_res = _build_disaggregated_params(req, vocab_size=vocab_size)
     else:
         raise ValueError(
             f"Unsupported Request.phase={phase}; direct rank-0 aggregated mode requires PHASE_AGGREGATED"
@@ -563,15 +701,6 @@ def map_request_proto(
 
     out_opts = req.output if req.HasField("output") else pb.request_pb2.OutputOptions()
     want_logprobs = out_opts.HasField("logprobs")
-    digest_raw_bytes = b""
-    if phase == int(pb.common_pb2.PHASE_CONTEXT_ONLY):
-        if prompt_tokens_override is not None and not req.prompt_tokens:
-            digest_req = pb.request_pb2.Request()
-            digest_req.CopyFrom(req)
-            digest_req.prompt_tokens.extend(prompt_tokens)
-            digest_raw_bytes = digest_req.SerializeToString()
-        else:
-            digest_raw_bytes = raw_request_bytes or req.SerializeToString()
 
     meta = RequestMappingMeta(
         handle=int(req.handle),
@@ -599,7 +728,7 @@ def map_request_proto(
             if disagg_res is not None
             else int(pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED)
         ),
-        raw_request_bytes=digest_raw_bytes,
+        request_digest=request_digest,
     )
     return MappedDirectRequest(generation_request=gen_req, meta=meta)
 
@@ -610,6 +739,7 @@ def map_request_bytes(
     prompt_tokens_override: Sequence[int] | None = None,
     vocab_size: int | None = None,
     allow_disagg: bool = False,
+    request_digest: bytes = b"",
 ) -> MappedDirectRequest:
     """Parse serialized ``trtllm.engine.v1.Request`` bytes and map to ``MappedDirectRequest``."""
     raw_bytes = bytes(raw)
@@ -620,5 +750,5 @@ def map_request_bytes(
         prompt_tokens_override=prompt_tokens_override,
         vocab_size=vocab_size,
         allow_disagg=allow_disagg,
-        raw_request_bytes=raw_bytes,
+        request_digest=request_digest,
     )

@@ -153,9 +153,10 @@ std::optional<std::string> verifyHmacSha256Envelope(std::string_view subject, st
 template <typename RepeatedContainer, typename Value>
 bool containsRepeated(RepeatedContainer const& values, Value const& target) noexcept
 {
-    for (auto const& v : values)
+    // Explicit index loop avoids protobuf RepeatedField iterator symbols leaking from the leaf .so.
+    for (int i = 0; i < values.size(); ++i)
     {
-        if (v == target)
+        if (values.Get(i) == target)
         {
             return true;
         }
@@ -478,10 +479,11 @@ std::string computeRequestDigestV1(pbv1::Request const& request)
     buf.reserve(request.prompt_tokens().size() * 4U + 128U);
     constexpr std::string_view kDigestDomain{"trtllm.engine.v1.RequestDigest.v1\0", 34U};
     buf.append(kDigestDomain.data(), kDigestDomain.size());
-    appendU32Le(buf, static_cast<uint32_t>(request.prompt_tokens().size()));
-    for (int32_t const tok : request.prompt_tokens())
+    auto const& promptTokens = request.prompt_tokens();
+    appendU32Le(buf, static_cast<uint32_t>(promptTokens.size()));
+    for (int i = 0; i < promptTokens.size(); ++i)
     {
-        appendI32Le(buf, tok);
+        appendI32Le(buf, promptTokens.Get(i));
     }
     bool const hasStop = request.has_stop();
     appendU8(buf, (hasStop && request.stop().has_end_id()) ? 1U : 0U);
@@ -608,15 +610,26 @@ std::optional<DisaggValidationResult> validateDisaggCommon(pbv1::Request const& 
     }
 
     pbv1::ScheduleStyle const style = dr.schedule_style();
-    if (style != pbv1::SCHEDULE_STYLE_CONTEXT_FIRST && style != pbv1::SCHEDULE_STYLE_GENERATION_FIRST)
+    if (style == pbv1::SCHEDULE_STYLE_UNSPECIFIED)
     {
-        return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.schedule_style",
-            "Disaggregated request requires CONTEXT_FIRST or GENERATION_FIRST schedule_style");
+        if (phase == pbv1::PHASE_CONTEXT_ONLY || dr.has_handoff())
+        {
+            return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.schedule_style",
+                "Disaggregated request requires CONTEXT_FIRST or GENERATION_FIRST schedule_style");
+        }
     }
-    if (!dc.schedule_styles().empty() && !containsRepeated(dc.schedule_styles(), static_cast<int>(style)))
+    else
     {
-        return makeDisaggError(pbv1::ERROR_CODE_UNSUPPORTED_IN_DISAGG, "disagg.schedule_style",
-            "Requested disagg schedule_style is not supported by this engine");
+        if (style != pbv1::SCHEDULE_STYLE_CONTEXT_FIRST && style != pbv1::SCHEDULE_STYLE_GENERATION_FIRST)
+        {
+            return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.schedule_style",
+                "Disaggregated request requires CONTEXT_FIRST or GENERATION_FIRST schedule_style");
+        }
+        if (!dc.schedule_styles().empty() && !containsRepeated(dc.schedule_styles(), static_cast<int>(style)))
+        {
+            return makeDisaggError(pbv1::ERROR_CODE_UNSUPPORTED_IN_DISAGG, "disagg.schedule_style",
+                "Requested disagg schedule_style is not supported by this engine");
+        }
     }
 
     if (phase == pbv1::PHASE_CONTEXT_ONLY)
@@ -626,10 +639,15 @@ std::optional<DisaggValidationResult> validateDisaggCommon(pbv1::Request const& 
             return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.handoff",
                 "PHASE_CONTEXT_ONLY request must not carry disagg.handoff");
         }
-        if (style == pbv1::SCHEDULE_STYLE_GENERATION_FIRST && !dr.has_request_id())
+        if (dr.prompt_tail_omitted_tokens() > 0U)
+        {
+            return makeDisaggError(pbv1::ERROR_CODE_INVALID_ARGUMENT, "disagg.prompt_tail_omitted_tokens",
+                "disagg.prompt_tail_omitted_tokens is only valid for PHASE_GENERATION_ONLY");
+        }
+        if (style == pbv1::SCHEDULE_STYLE_GENERATION_FIRST && (!dr.has_request_id() || dr.request_id() == 0U))
         {
             return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.request_id",
-                "GENERATION_FIRST context request requires explicit disagg.request_id");
+                "GENERATION_FIRST context request requires explicit non-zero disagg.request_id");
         }
         return DisaggValidationResult{.ok = true};
     }
@@ -804,10 +822,15 @@ DisaggValidationResult validateDisaggRequest(pbv1::Request const& request, pbv1:
         return makeDisaggError(unpacked.errorCode, std::move(unpacked.field), std::move(unpacked.message));
     }
     auto const& kv = unpacked.handoff;
-    if (kv.ctx_instance_id().empty() || kv.transfer_backend().empty() || kv.ctx_endpoint().empty())
+    if (kv.ctx_instance_id().empty() || kv.transfer_backend().empty())
     {
         return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.handoff",
-            "KvHandoff missing required ctx_instance_id, transfer_backend, or ctx_endpoint");
+            "KvHandoff missing required ctx_instance_id or transfer_backend");
+    }
+    if (kv.ctx_endpoint().empty() && kv.opaque_state().empty())
+    {
+        return makeDisaggError(pbv1::ERROR_CODE_HANDOFF_INVALID, "disagg.handoff",
+            "KvHandoff requires at least one of ctx_endpoint or opaque_state to be non-empty");
     }
     if (kv.schedule_style() != style)
     {
@@ -853,8 +876,10 @@ pbv1::ErrorCode classifyDisaggRuntimeError(std::string_view errorMessage) noexce
     {
         return pbv1::ERROR_CODE_PEER_UNREACHABLE;
     }
-    if (asciiContainsInsensitive(errorMessage, "kv transfer") || asciiContainsInsensitive(errorMessage, "transceiver")
-        || asciiContainsInsensitive(errorMessage, "nixl") || asciiContainsInsensitive(errorMessage, "ucx"))
+    if (asciiContainsInsensitive(errorMessage, "kv transfer")
+        || asciiContainsInsensitive(errorMessage, "kv cache transfer")
+        || asciiContainsInsensitive(errorMessage, "transceiver") || asciiContainsInsensitive(errorMessage, "nixl")
+        || asciiContainsInsensitive(errorMessage, "ucx"))
     {
         return pbv1::ERROR_CODE_KV_TRANSFER_FAILED;
     }

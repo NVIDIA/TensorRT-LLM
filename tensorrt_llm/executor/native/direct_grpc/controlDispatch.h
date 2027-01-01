@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace tensorrt_llm::executor::direct_grpc
@@ -105,9 +106,9 @@ public:
     [[nodiscard]] grpc::ServerGenericBidiReactor* createUnaryReactor(std::string method, std::string peer);
     [[nodiscard]] grpc::ServerGenericBidiReactor* createKvStreamReactor(grpc::GenericCallbackServerContext* ctx);
 
-    //! Submit an already-read unary request (e.g. Health(probe=true)); returns 0 if inactive/full/shut down.
+    //! Submit an already-read unary request (e.g. Health(probe=true)); returns {0, status} on rejection.
     using UnaryCompleteFn = std::function<void(grpc::Status, std::string)>;
-    [[nodiscard]] uint64_t submitDeferredUnary(
+    [[nodiscard]] std::pair<uint64_t, grpc::Status> submitDeferredUnary(
         std::string method, std::string requestBytes, std::string peer, UnaryCompleteFn onComplete);
     //! Cancel a deferred unary call previously submitted via submitDeferredUnary().
     void cancelDeferredUnary(uint64_t callId);
@@ -135,7 +136,7 @@ private:
 
     [[nodiscard]] grpc::Status inactiveStatusLocked(std::string msg) const;
     [[nodiscard]] std::shared_ptr<KvStreamRecord> findKvStream(uint64_t streamId) const;
-    bool registerUnaryCall(std::shared_ptr<UnaryRecord> rec, ControlUnaryCall call);
+    [[nodiscard]] grpc::Status registerUnaryCall(std::shared_ptr<UnaryRecord> rec, ControlUnaryCall call);
     void unregisterUnaryCall(uint64_t callId, bool releaseReactorSlot = false, bool finishDeferred = false);
     void pushKvEventLocked(KvStreamEvent ev);
     void registerKvStream(std::shared_ptr<KvStreamRecord> rec, KvStreamEvent openEvent);
