@@ -44,6 +44,7 @@ def test_parser_discovery() -> None:
                 )
                 assert cls in registered, f"Add @register_reasoning_parser to {cls}"
     assert MODEL_TYPE_TO_REASONING_PARSER is REASONING_PARSERS.model_type_names
+    assert MODEL_TYPE_TO_REASONING_PARSER["mistral_5_flash"] == "mistral_large_4"
     assert set(MODEL_TYPE_TO_REASONING_PARSER.values()) <= set(ReasoningParserFactory.keys())
 
 
