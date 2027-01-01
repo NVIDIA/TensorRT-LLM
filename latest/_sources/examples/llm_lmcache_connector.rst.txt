@@ -1,6 +1,6 @@
 LMCache KV Cache Connector
 ==========================
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/a01062f75c73e5af5e6d62056af4e6ec43c12b46/examples/llm-api/llm_lmcache_connector.py.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/cdbfc24b03c86f46a07c8b979a42bb090460f1ab/examples/llm-api/llm_lmcache_connector.py.
 
 .. literalinclude:: ../../../examples/llm-api/llm_lmcache_connector.py
     :lines: 1-14,18-111

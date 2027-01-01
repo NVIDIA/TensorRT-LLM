@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -802,7 +802,7 @@
 <p align="center"><sub><em>Figure 1. The trace-replay evaluation pipeline: a trace-collection phase (top) and a replay-and-evaluation phase (bottom).</em></sub></p>
 <p>The pieces, one by one:</p>
 <ul class="simple">
-<li><p><strong>Scaffolding agents.</strong> The traced agents are built on <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/scaffolding">Scaffolding</a>, TensorRT LLM’s inference-time-compute framework introduced in <a class="reference internal" href="blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.html"><span class="std std-doc">Tech Blog 13</span></a>, whose controller/worker structure makes an agent’s execution graph explicit and therefore traceable.</p></li>
+<li><p><strong>Scaffolding agents.</strong> The traced agents are built on <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/v1.4.0rc7/tensorrt_llm/scaffolding">Scaffolding</a>, TensorRT LLM’s inference-time-compute framework introduced in <a class="reference internal" href="blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.html"><span class="std std-doc">Tech Blog 13</span></a>, whose controller/worker structure makes an agent’s execution graph explicit and therefore traceable.</p></li>
 <li><p><strong>Trace hooks.</strong> Two decorators attach tracing to an existing agent with no change to its logic, so collecting a trace is one CLI switch.</p></li>
 <li><p><strong>Trace files.</strong> Each run is serialized as one <code class="docutils literal notranslate"><span class="pre">ExecutionTrace</span></code> JSON file in the format above; a directory of them forms a replayable dataset.</p></li>
 <li><p><strong>Replay engine.</strong> It applies the replay rules and runs one queue per branch path, so parallel sections and their join points execute concurrently rather than serially.</p></li>
@@ -813,7 +813,10 @@
 </section>
 <section id="running-the-pipeline">
 <h3>Running the Pipeline<a class="headerlink" href="#running-the-pipeline" title="Link to this heading">#</a></h3>
-<p>All of these pieces ship in TensorRT LLM: the tracing hooks and replay engine in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/scaffolding/trace_replay"><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/scaffolding/trace_replay/</span></code></a>, and an example trace, the replay drivers, and the offline analyzer in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/scaffolding/trace_replay"><code class="docutils literal notranslate"><span class="pre">examples/scaffolding/trace_replay/</span></code></a>. Four steps cover the flow.</p>
+<blockquote>
+<div><p><strong>Note:</strong> TensorRT LLM removed Scaffolding from <code class="docutils literal notranslate"><span class="pre">main</span></code> after <code class="docutils literal notranslate"><span class="pre">v1.4.0rc7</span></code>. Check out <code class="docutils literal notranslate"><span class="pre">v1.4.0rc7</span></code> with a matching TensorRT LLM installation to run these commands.</p>
+</div></blockquote>
+<p>These pieces shipped in TensorRT LLM <code class="docutils literal notranslate"><span class="pre">v1.4.0rc7</span></code>. Find the tracing hooks and replay engine in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/v1.4.0rc7/tensorrt_llm/scaffolding/trace_replay"><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/scaffolding/trace_replay/</span></code></a>, and the example trace, replay drivers, and offline analyzer in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/v1.4.0rc7/examples/scaffolding/trace_replay"><code class="docutils literal notranslate"><span class="pre">examples/scaffolding/trace_replay/</span></code></a>. Four steps cover the flow.</p>
 <p>Collecting a trace is one switch on a Scaffolding agent run, which writes a compact <code class="docutils literal notranslate"><span class="pre">*.trace.json</span></code> alongside a full one:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/scaffolding/contrib/Coder/run_coder.py<span class="w"> </span>...<span class="w"> </span>--enable_tracing
 </pre></div>
@@ -836,7 +839,7 @@ python<span class="w"> </span>examples/scaffolding/trace_replay/aggregate_pareto
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/scaffolding/trace_replay/analysis/compute_cache_hit_trace.py<span class="w"> </span>&lt;trace_dir&gt;/
 </pre></div>
 </div>
-<p>See <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/scaffolding/trace_replay/README.md"><code class="docutils literal notranslate"><span class="pre">examples/scaffolding/trace_replay/README.md</span></code></a> for more details.</p>
+<p>See <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc7/examples/scaffolding/trace_replay/README.md"><code class="docutils literal notranslate"><span class="pre">examples/scaffolding/trace_replay/README.md</span></code></a> for more details.</p>
 </section>
 </section>
 <section id="trace-dataset">
@@ -1146,9 +1149,9 @@ python<span class="w"> </span>examples/scaffolding/trace_replay/aggregate_pareto
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 31, 2026.</p>
+  <p>Last updated on January 01, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
   
 </div></div>
       

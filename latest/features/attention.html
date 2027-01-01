@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -740,6 +740,38 @@ You can specify the desired attention backend using <code class="docutils litera
 <li><p><strong>Fused QKV Input</strong>: It can accept a single QKV tensor as input, which is more efficient compared to using separate Q, K, and V tensors.</p></li>
 <li><p><strong>FP8 Output</strong>: It supports outputting the attention result in FP8 format, fusing quantization into the attention computation process.</p></li>
 </ol>
+<section id="bf16-flashattention-4-for-vision-context">
+<h3>BF16 FlashAttention-4 for vision context<a class="headerlink" href="#bf16-flashattention-4-for-vision-context" title="Link to this heading">#</a></h3>
+<p>TensorRT LLM can use FlashAttention-4 (FA4) for eager, full vision attention on SM103 GPUs,
+including B300 and GB300. Validation covers B300. Use the FA4, QuACK and CUTLASS DSL
+versions in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24/requirements.txt">requirements.txt</a>.</p>
+<p>The vision encoder must use the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend.
+For Qwen3-VL, <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_attention_backend[&quot;vision&quot;]</span></code> overrides
+<code class="docutils literal notranslate"><span class="pre">attn_backend</span></code> for images and videos. Qwen3-VL uses <code class="docutils literal notranslate"><span class="pre">attn_backend</span></code> when you omit this entry.
+See <a class="reference internal" href="multi-modality.html#encoder-attention-backends"><span class="std std-ref">encoder attention backends</span></a>.</p>
+<p>Each encoder rank must have 16 query heads and 16 KV heads with head dimension 72.
+For example, tensor parallelism (TP) across two ranks splits a 16-head Qwen3-VL
+encoder into eight heads per rank. FA4 skips these layers.
+With the default encoder layout, <code class="docutils literal notranslate"><span class="pre">enable_attention_dp=True</span></code> keeps all 16 heads on each rank.
+To configure the encoder independently, set <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_data_parallel_size</span></code>
+to the number of replicas. Each replica uses <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span> <span class="pre">/</span> <span class="pre">encoder_data_parallel_size</span></code> ranks.
+Set both sizes to 2 for a complete encoder on each rank at TP2.
+See <a class="reference internal" href="parallel-strategy.html#multimodal-encoders"><span class="std std-ref">multimodal encoder parallelism</span></a> for restrictions.</p>
+<p>Set the following variable before you start the process.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TLLM_FMHA_LIBS</span><span class="o">=</span>+flash_attn4_context
+</pre></div>
+</div>
+<p>The <code class="docutils literal notranslate"><span class="pre">+</span></code> gives FA4 priority and keeps the other configured libraries as fallbacks.
+FA4 accepts packed or separate BF16 Q, K and V and writes BF16 output.
+FA4 uses one dense call per layer for equal-length segments and one variable-length call per layer for mixed lengths.
+For mixed lengths, FA4 reuses the encoder’s GPU offsets when available.
+Otherwise, it computes the offsets once per batch and shares them across layers.</p>
+<p>KV caching, generation, CUDA graphs, a local attention window and requests
+for softmax statistics use other libraries.</p>
+<p>To verify selection, set <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=INFO</span></code> before startup.
+Check the log for <code class="docutils literal notranslate"><span class="pre">FMHA</span> <span class="pre">layer</span> <span class="pre">&lt;index&gt;:</span> <span class="pre">FlashAttn4ContextFmha</span> <span class="pre">serves</span></code>.
+The log level does not affect selection. A layer can also report a fallback.</p>
+</section>
 </section>
 <section id="implement-a-new-attention-backend">
 <h2>Implement a New Attention Backend<a class="headerlink" href="#implement-a-new-attention-backend" title="Link to this heading">#</a></h2>
@@ -1056,7 +1088,7 @@ reach that point).</p>
 the different requests by a cache manager during processing. That cache manager
 keeps track of the sequences, allocates new blocks from a pool and recycles those
 blocks when required. See the implementation of
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tensorrt_llm/_torch/pyexecutor/resource_manager.py"><code class="docutils literal notranslate"><span class="pre">KVCacheManager</span></code></a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24/tensorrt_llm/_torch/pyexecutor/resource_manager.py"><code class="docutils literal notranslate"><span class="pre">KVCacheManager</span></code></a>.</p>
 </section>
 <section id="int8-fp8-kv-caches">
 <span id="int8fp8-kv-caches"></span><h4>INT8/FP8 KV Caches<a class="headerlink" href="#int8-fp8-kv-caches" title="Link to this heading">#</a></h4>
@@ -1207,7 +1239,10 @@ is computed as:</p>
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-backends">Attention Backends</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-backends">Attention Backends</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#bf16-flashattention-4-for-vision-context">BF16 FlashAttention-4 for vision context</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#implement-a-new-attention-backend">Implement a New Attention Backend</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#implement-attentionmetadata">Implement <code class="docutils literal notranslate"><span class="pre">AttentionMetadata</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#implement-attentionbackend">Implement <code class="docutils literal notranslate"><span class="pre">AttentionBackend</span></code></a></li>
@@ -1330,9 +1365,9 @@ is computed as:</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 31, 2026.</p>
+  <p>Last updated on January 01, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
   
 </div></div>
       

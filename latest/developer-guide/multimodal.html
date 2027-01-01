@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -721,7 +721,7 @@ Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 <section class="tex2jax_ignore mathjax_ignore" id="multimodal-request-data">
 <h1>Multimodal Request Data<a class="headerlink" href="#multimodal-request-data" title="Link to this heading">#</a></h1>
 <p>Multimodal preprocessing and execution share <code class="docutils literal notranslate"><span class="pre">MultimodalParams</span></code>, defined in
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tensorrt_llm/inputs/multimodal.py">inputs/multimodal.py</a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24/tensorrt_llm/inputs/multimodal.py">inputs/multimodal.py</a>.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Type or member</p></th>
@@ -856,7 +856,12 @@ items of the request. The values are added to the item’s hash. <code class="do
 the request as the hashing wrapper holds it before the processor call: the
 prompt or prompt token IDs, <code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
-called for audio. The default adds nothing. Qwen-VL adds the resolved
+called for audio. The audio loader keeps the file’s sample rate and channels.
+No request option changes them. When the processor identifies items, the
+loader provides <code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code> for encoded audio. The processor receives
+the samples and rate. When you submit an extracted audio track separately,
+its hash uses the samples and sample rate. See <a class="reference internal" href="../features/kvcache.html#multimodal-uuid-support-for-cache-identification"><span class="std std-ref">multimodal cache identification</span></a>.</p>
+<p>The default hook adds nothing. Qwen-VL adds the resolved
 <code class="docutils literal notranslate"><span class="pre">do_rescale</span></code> setting. The shared video code includes the sampling options
 and source metadata for each clip. Cosmos3-Edge adds the resize bounds
 that <code class="docutils literal notranslate"><span class="pre">per_image_kwargs</span></code> gives an image slot. Nemotron-H adds the size
@@ -1091,6 +1096,44 @@ context, such as the Video-MME evaluator, passes
 where <code class="docutils literal notranslate"><span class="pre">clip</span></code> is the video’s position among the request’s videos.
 trtllm-serve’s chat route, <code class="docutils literal notranslate"><span class="pre">default_multimodal_input_loader(mm_processor_kwargs=...)</span></code>
 and <code class="docutils literal notranslate"><span class="pre">async_build_multimodal_prompt(input_processor=...)</span></code> bind it themselves.</p>
+<section id="qwen3-vl-video-normalization-and-encoder-scheduling">
+<h3>Qwen3-VL video normalization and encoder scheduling<a class="headerlink" href="#qwen3-vl-video-normalization-and-encoder-scheduling" title="Link to this heading">#</a></h3>
+<p>Use <code class="docutils literal notranslate"><span class="pre">vision_gpu_normalize=True</span></code> to transfer eligible RGB pixels as <code class="docutils literal notranslate"><span class="pre">uint8</span></code>.
+The vision encoder rescales and normalizes these pixels on the GPU.
+Qwen3-VL accepts RGB PIL frames and NumPy <code class="docutils literal notranslate"><span class="pre">uint8</span></code> frames in HWC order with a
+compatible processor. It checks the original <code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> for
+normalization eligibility before it sends pixels to the encoder.</p>
+<p>When the executor uses strict protobuf IPC, the frontend normalizes pixels on
+the CPU. The protocol cannot carry the data types in <code class="docutils literal notranslate"><span class="pre">VisionNormalization</span></code>.
+This also applies to a standalone <code class="docutils literal notranslate"><span class="pre">MultimodalEncoder</span></code> with a strict IPC proxy.</p>
+<p>Video sampling options preserve eligibility. Set <code class="docutils literal notranslate"><span class="pre">do_sample_frames</span></code>, <code class="docutils literal notranslate"><span class="pre">fps</span></code>,
+<code class="docutils literal notranslate"><span class="pre">num_frames</span></code>, <code class="docutils literal notranslate"><span class="pre">min_frames</span></code>, <code class="docutils literal notranslate"><span class="pre">max_frames</span></code>, or <code class="docutils literal notranslate"><span class="pre">video_metadata</span></code> directly in
+<code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> or in its <code class="docutils literal notranslate"><span class="pre">videos_kwargs</span></code> dictionary. Specify each key
+only once. For example, <code class="docutils literal notranslate"><span class="pre">{&quot;fps&quot;:</span> <span class="pre">4.0,</span> <span class="pre">&quot;videos_kwargs&quot;:</span> <span class="pre">{&quot;max_frames&quot;:</span> <span class="pre">32}}</span></code>
+limits the sample to 32 frames. Other options, including pixel overrides such
+as <code class="docutils literal notranslate"><span class="pre">do_rescale</span></code> or <code class="docutils literal notranslate"><span class="pre">image_mean</span></code>, select host processing.</p>
+<p>This B300 example enables <code class="docutils literal notranslate"><span class="pre">EAGER</span></code> on one GPU. The scheduler advances
+encoder work for active requests before it checks the language model’s
+token budget. Pass <code class="docutils literal notranslate"><span class="pre">**video_kwargs</span></code> to <code class="docutils literal notranslate"><span class="pre">LLM</span></code>.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">MultimodalConfig</span>
+
+<span class="n">video_kwargs</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s2">"multimodal_config"</span><span class="p">:</span> <span class="n">MultimodalConfig</span><span class="p">(</span>
+        <span class="n">vision_gpu_normalize</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">encoder_scheduling_policy</span><span class="o">=</span><span class="s2">"EAGER"</span><span class="p">,</span>
+    <span class="p">),</span>
+    <span class="s2">"encoder_max_num_tokens"</span><span class="p">:</span> <span class="mi">98304</span><span class="p">,</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>This single-GPU B300 example budgets 98,304 vision tokens before spatial merging.
+Tune <code class="docutils literal notranslate"><span class="pre">encoder_max_num_tokens</span></code> for your video sizes and available memory.
+Set the language model’s <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> separately.</p>
+<p>The default encoder cache targets 128 MiB per rank. Requests that repeat
+the same media can reuse cached vision embeddings. If each request uses a
+different video, you can set <code class="docutils literal notranslate"><span class="pre">encoder_cache_max_bytes=0</span></code> in
+<code class="docutils literal notranslate"><span class="pre">MultimodalConfig</span></code> to disable cross-request reuse.</p>
+</section>
 </section>
 <section id="onboarding-a-model">
 <h2>Onboarding a Model<a class="headerlink" href="#onboarding-a-model" title="Link to this heading">#</a></h2>
@@ -1213,7 +1256,7 @@ written as <code class="docutils literal notranslate"><span class="pre">.cpu().t
 <p>For encoder/prefill disaggregation (E/P), model processor hooks return
 <code class="docutils literal notranslate"><span class="pre">(prompt_token_ids,</span> <span class="pre">MultimodalParams)</span></code>. Use <code class="docutils literal notranslate"><span class="pre">MultimodalParams.from_embeddings</span></code>
 to attach embeddings or shared-tensor handles. See
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tensorrt_llm/inputs/registry.py">inputs/registry.py</a> for the hook contract.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24/tensorrt_llm/inputs/registry.py">inputs/registry.py</a> for the hook contract.</p>
 <p><code class="docutils literal notranslate"><span class="pre">DisaggregatedParams</span></code> remains the transport envelope used by external
 orchestrators such as Dynamo. The prefill processor still rebuilds model-specific
 prompt layout; its local Params result does not replace the wire protocol.
@@ -1281,7 +1324,10 @@ common batching policy on every model.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#item-metadata-and-selection">Item Metadata and Selection</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#processor-hooks">Processor Hooks</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#reuse-tokenized-media-prompts">Reuse tokenized media prompts</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#video-frame-selection">Video frame selection</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#video-frame-selection">Video frame selection</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-vl-video-normalization-and-encoder-scheduling">Qwen3-VL video normalization and encoder scheduling</a></li>
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#onboarding-a-model">Onboarding a Model</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#selecting-unusual-payloads">Selecting Unusual Payloads</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#item-boundaries-and-model-hooks">Item Boundaries and Model Hooks</a></li>
@@ -1379,9 +1425,9 @@ common batching policy on every model.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 31, 2026.</p>
+  <p>Last updated on January 01, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
   
 </div></div>
       

@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1043,8 +1043,8 @@ actively evolving and may change in future releases.</p>
 <tr class="row-odd"><td><p><strong>LTX-2.3</strong></p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
-<td><p>No</p></td>
-<td><p>No</p></td>
+<td><p>Single-stage T2V only</p></td>
+<td><p>Single-stage T2V only</p></td>
 <td><p>No</p></td>
 <td><p>No</p></td>
 <td><p>No</p></td>
@@ -1216,7 +1216,7 @@ actively evolving and may change in future releases.</p>
 </div>
 <p>* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with <code class="docutils literal notranslate"><span class="pre">parallel_config.tp_layout:</span> <span class="pre">token_sharded</span></code>; see <a class="reference internal" href="#multi-gpu-parallelism">Multi-GPU Parallelism</a>.</p>
 <p>** SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see <a class="reference internal" href="#seacache">SeaCache</a>.</p>
-<p>*** With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.enable</span></code> to use Cache-DiT with them. See <a class="reference internal" href="../features/visualgen-cuda-graph.html"><span class="std std-doc">VisualGen CUDA Graphs</span></a>.</p>
+<p>*** FLUX.1 and FLUX.2 capture each block separately, so Cache-DiT can decide which blocks to run between graph replays. LTX-2 and LTX-2.3 reject Cache-DiT with CUDA graphs. Other pipelines that capture the whole transformer forward warn that replay reuses the cache decision from capture. Set <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.enable:</span> <span class="pre">false</span></code> to use Cache-DiT on pipelines with whole-forward graphs. See <a class="reference internal" href="../features/visualgen-cuda-graph.html"><span class="std std-doc">VisualGen CUDA Graphs</span></a>.</p>
 <p>**** <code class="docutils literal notranslate"><span class="pre">nvidia/Cosmos3-Nano-Sim-Bimanual</span></code> generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code> or <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. SeaCache and torch.compile do not apply: SeaCache rejects few-step checkpoints, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.</p>
 <p>† MiniMax-H3 Ulysses supports <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code>, <code class="docutils literal notranslate"><span class="pre">FA4</span></code>, unquantized <code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code>, <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> without a quantized recipe or <code class="docutils literal notranslate"><span class="pre">skip_softmax</span></code>, and <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> with DeCo-Attention (<code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">deco_attention</span></code>); other recipes fail at load. On <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention on MiniMax-H3 is restricted to SM100 and SM103.</p>
 <p>‡ FastH3 runs text-to-video only on one GPU with VSA (<code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> by default, or <code class="docutils literal notranslate"><span class="pre">CUTEDSL</span></code> on Blackwell up to 4096 tiles) using the checkpoint’s <code class="docutils literal notranslate"><span class="pre">fastvideo_inference.json</span></code> schedule.</p>
@@ -1397,6 +1397,71 @@ and Tensor Parallelism are not enabled for this pipeline yet.</p>
 <p>The same fields carry references over <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>; see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve"><code class="docutils literal notranslate"><span class="pre">examples/visual_gen/serve/</span></code></a> for request examples.</p>
 </section>
 </section>
+<section id="ltx-2-3-two-stage-generation">
+<span id="ltx-23-two-stage-generation"></span><h2>LTX-2.3 Two-Stage Generation<a class="headerlink" href="#ltx-2-3-two-stage-generation" title="Link to this heading">#</a></h2>
+<p>For two-stage generation, set both <code class="docutils literal notranslate"><span class="pre">pipeline_config.spatial_upsampler_path</span></code> and
+<code class="docutils literal notranslate"><span class="pre">pipeline_config.distilled_lora_path</span></code> in the YAML file for the example or server.
+Use the x2 spatial upscaler and distilled LoRA from <a class="reference external" href="https://huggingface.co/Lightricks/LTX-2.3">Lightricks/LTX-2.3</a>.
+Two-stage generation does not support the 1.5x upscaler.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/visual_gen/models/ltx23.py<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--visual_gen_args<span class="w"> </span>examples/visual_gen/configs/ltx23-t2v-two-stage-bf16-1gpu.yaml
+</pre></div>
+</div>
+<p>Use <code class="docutils literal notranslate"><span class="pre">ltx23-t2v-two-stage-bf16-2gpu.yaml</span></code> for two GPUs.
+The one-GPU FP8 and NVFP4 recipes are <code class="docutils literal notranslate"><span class="pre">ltx23-t2v-two-stage-fp8-1gpu.yaml</span></code> and <code class="docutils literal notranslate"><span class="pre">ltx23-t2v-two-stage-fp4-1gpu.yaml</span></code>.
+Each recipe uses exact <code class="docutils literal notranslate"><span class="pre">.safetensors</span></code> filenames relative to the local checkpoint or the same Hugging Face repository and revision.
+For other local files or shard directories, use absolute paths or paths relative to the working directory, such as <code class="docutils literal notranslate"><span class="pre">./weights.safetensors</span></code>.</p>
+<p>Omit both paths for single-stage generation, even when the directory contains both files.
+Supplying only one path is an error. Remove both paths to use Retake, TeaCache, or Cache-DiT.</p>
+<p>Pass one prompt per request. Both height and width must be multiples of 64.
+Use <code class="docutils literal notranslate"><span class="pre">output_type=&quot;pt&quot;</span></code> for decoded tensors or <code class="docutils literal notranslate"><span class="pre">&quot;latent&quot;</span></code> for final latents.</p>
+<p>Stage 1 runs <code class="docutils literal notranslate"><span class="pre">num_inference_steps</span></code> at half the requested height and width.
+Its video token count must be divisible by the sequence parallel size.
+Stage 2 doubles both dimensions and refines the video for three steps without changing the audio.</p>
+<p>The pipeline prepares LoRA-merged weights at load time and keeps both original and
+merged weights for each active precision.
+The FP8 and NVFP4 examples exclude layers, not steps.
+Using Linear <code class="docutils literal notranslate"><span class="pre">quant_config.ignore_steps</span></code> instead adds a BF16 transformer and a BF16 merged copy of the LoRA targets.
+For the 22B dev model with distilled LoRA 384-1.1, the merged copy alone needs about 35 GiB per GPU.
+This estimate covers only the merged weights, not peak GPU memory.
+For NVFP4 layers, LTX-2.3 dequantizes the weights, merges the distilled LoRA, and requantizes the result to NVFP4.
+LTX-2 instead uses BF16 for those merged weights.</p>
+<p>The table shows peak memory per NVIDIA B200 from model loading through the first request, including warmup.
+Each recipe generated 33 frames at 512 × 768 with 8 + 3 steps, <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, and CUDA graphs.
+The two-GPU row lists rank 0 and rank 1 separately.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Two-stage recipe</p></th>
+<th class="head text-right"><p>Peak PyTorch allocation (GiB)</p></th>
+<th class="head text-right"><p>Peak GPU memory use (GiB)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>BF16, one GPU</p></td>
+<td class="text-right"><p>104.84</p></td>
+<td class="text-right"><p>108.91</p></td>
+</tr>
+<tr class="row-odd"><td><p>FP8, one GPU</p></td>
+<td class="text-right"><p>81.43</p></td>
+<td class="text-right"><p>85.14</p></td>
+</tr>
+<tr class="row-even"><td><p>NVFP4, one GPU</p></td>
+<td class="text-right"><p>93.52</p></td>
+<td class="text-right"><p>97.05</p></td>
+</tr>
+<tr class="row-odd"><td><p>BF16, two GPUs (Ulysses and parallel VAE)</p></td>
+<td class="text-right"><p>104.82 / 104.82</p></td>
+<td class="text-right"><p>110.26 / 110.06</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">nvidia-smi</span></code> sampled total GPU memory use every 250 ms and can miss short peaks.
+Memory use depends on the input size and runtime.</p>
+<p>Two-stage generation does not support retake, caching, runtime LoRA, or CPU offloading.
+TeaCache and Cache-DiT remain single-stage features; disable CUDA graphs when using
+Cache-DiT, as described in the feature matrix above.</p>
+</section>
 <section id="flux-3-notes">
 <h2>FLUX 3 Notes<a class="headerlink" href="#flux-3-notes" title="Link to this heading">#</a></h2>
 <ul class="simple">
@@ -1413,6 +1478,9 @@ fused AdaLN off.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1</span></code> autotunes the fused <code class="docutils literal notranslate"><span class="pre">fp8r</span></code> GEMMs during warmup and caches the
 tactics in <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR</span></code> (default <code class="docutils literal notranslate"><span class="pre">~/.cache/tensorrt_llm/flux3_prims_ts</span></code>),
 which every rank must be able to read.</p></li>
+<li><p>With CuTe DSL 4.9 and FlashInfer 0.7.3, the fused <code class="docutils literal notranslate"><span class="pre">fp8r</span></code> GEMMs use FlashInfer’s static tile
+scheduler, and <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE</span></code> is ignored with a warning: FlashInfer’s CLC
+scheduler needs the exit barrier that FlashInfer 0.7.8 adds.</p></li>
 <li><p>SOL-Attn is recommended with <code class="docutils literal notranslate"><span class="pre">tau:</span> <span class="pre">1.0</span></code> and <code class="docutils literal notranslate"><span class="pre">disabled_until_timestep:</span> <span class="pre">0.96</span></code>. It requires
 <code class="docutils literal notranslate"><span class="pre">parallel_config.ulysses_size:</span> <span class="pre">1</span></code>.</p></li>
 <li><p>For VC-Attention, set <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">vc_attention</span></code> with <code class="docutils literal notranslate"><span class="pre">repair_budget:</span> <span class="pre">0.005</span></code> to run faster
@@ -1637,8 +1705,8 @@ for a Wan 2.2 VAE NVFP4 calibration and checkpoint-generation recipe.</p>
 </tbody>
 </table>
 </div>
-<p>Wan 2.2 and LTX-2 have no built-in TeaCache coefficient tables. Set
-<code class="docutils literal notranslate"><span class="pre">cache_config.coefficients</span></code> explicitly for LTX-2 and Wan 2.2 TI2V-5B. Wan 2.2
+<p>Wan 2.2, LTX-2, and LTX-2.3 have no built-in TeaCache coefficient tables. Set
+<code class="docutils literal notranslate"><span class="pre">cache_config.coefficients</span></code> explicitly for LTX-2, LTX-2.3, and Wan 2.2 TI2V-5B. Wan 2.2
 A14B models require both <code class="docutils literal notranslate"><span class="pre">cache_config.coefficients</span></code> for the high-noise
 transformer and <code class="docutils literal notranslate"><span class="pre">cache_config.coefficients_2</span></code> for the low-noise transformer.</p>
 </section>
@@ -2024,6 +2092,7 @@ unvalidated. The checkpoint-backed regression is
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#reference-inputs">Reference Inputs</a></li>
 </ul>
 </li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ltx-2-3-two-stage-generation">LTX-2.3 Two-Stage Generation</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flux-3-notes">FLUX 3 Notes</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#optimizations">Optimizations</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#quantization">Quantization</a><ul class="nav section-nav flex-column">
@@ -2153,9 +2222,9 @@ unvalidated. The checkpoint-backed regression is
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 31, 2026.</p>
+  <p>Last updated on January 01, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
   
 </div></div>
       

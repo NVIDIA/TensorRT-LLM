@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1128,7 +1128,9 @@ snapshots the recurrent state at the fork. The deprecated
 </section>
 <section id="multimodal-uuid-support-for-cache-identification">
 <h3>Multimodal UUID Support for Cache Identification<a class="headerlink" href="#multimodal-uuid-support-for-cache-identification" title="Link to this heading">#</a></h3>
-<p>The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (<code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code>) and the sampling metadata, so re-encoding the video changes it. An image that TensorRT LLM decodes for an HTTP chat or Responses request or for an OpenEngine request, or that the Python API decodes from bytes, a URL or a file, is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. An image returned by <code class="docutils literal notranslate"><span class="pre">load_image</span></code>, <code class="docutils literal notranslate"><span class="pre">async_load_image</span></code> or a Python prompt builder is an object that the caller can edit, so it is identified by its decoded pixels, and the same file has another identity there. The SMG gRPC service and the <code class="docutils literal notranslate"><span class="pre">image_url</span></code> input of the Triton <code class="docutils literal notranslate"><span class="pre">llmapi</span></code> backend also identify an image by its decoded pixels. A loaded audio item is identified by its decoded samples. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.</p>
+<p>The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (<code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code>) and the sampling metadata, so re-encoding the video changes it. An image that TensorRT LLM decodes for an HTTP chat or Responses request or for an OpenEngine request, or that the Python API decodes from bytes, a URL or a file, is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. An image returned by <code class="docutils literal notranslate"><span class="pre">load_image</span></code>, <code class="docutils literal notranslate"><span class="pre">async_load_image</span></code> or a Python prompt builder is an object that the caller can edit, so it is identified by its decoded pixels, and the same file has another identity there. The SMG gRPC service and the <code class="docutils literal notranslate"><span class="pre">image_url</span></code> input of the Triton <code class="docutils literal notranslate"><span class="pre">llmapi</span></code> backend also identify an image by its decoded pixels. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.</p>
+<p>With item hashing enabled, HTTP chat, Responses and OpenEngine requests identify encoded audio by its received bytes. The Python API does the same for audio it decodes from bytes, a URL or a file. The decoded sample type does not affect this identity. The same sound encoded as WAV and FLAC gives two different items.</p>
+<p>When you submit an extracted audio track separately, its hash uses the samples and sample rate. The combined video hash also includes the attached samples and sample rate. The public helpers <code class="docutils literal notranslate"><span class="pre">load_audio</span></code>, <code class="docutils literal notranslate"><span class="pre">async_load_audio</span></code> and Python prompt builders return editable samples. These use the caller-supplied sample rule below.</p>
 <p>For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A <code class="docutils literal notranslate"><span class="pre">VideoData</span></code> that carries <code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code>, such as one returned by <code class="docutils literal notranslate"><span class="pre">load_video</span></code> or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without <code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code>, changes the digest.</p>
 <p>For aggregated and prefill requests with item digests, admission checks the handoff values and token runs. It rejects conflicting values and runs that are out of order or extend past the prompt. These checks apply with <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code> on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. A generation-only request uses its own media, attached embeddings or prepared item hashes. Prompt token IDs alone supply no media identity.</p>
 <p>You can optionally supply a UUID string for each item through <code class="docutils literal notranslate"><span class="pre">multi_modal_uuids</span></code>. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid. If the processing settings cannot be serialized, the item gets a random digest and shares no cache entries.</p>
@@ -1162,7 +1164,7 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
 </section>
 <section id="deepseek-v4-1-swa-cache-dtype">
@@ -1522,6 +1524,7 @@ until its pool restoration is qualified.</p>
 <section id="attention-window-size">
 <h3>Attention Window Size<a class="headerlink" href="#attention-window-size" title="Link to this heading">#</a></h3>
 <p>Property <code class="docutils literal notranslate"><span class="pre">max_attention_window</span></code> specifies the maximum attention window size for each layer in the model as a list of integer values. If the length of this list is less than number of layers, the list is repeated as many times as necessary. For instance, if the model has only full attention layers and maximum sequence length is 4096, you can specify this as <code class="docutils literal notranslate"><span class="pre">max_attention_window</span> <span class="pre">=</span> <span class="pre">[4096]</span></code>. If the first layer is full attention, the second layer is limited attention with window size 256 and then this repeats for the remaining layers, you specify this as <code class="docutils literal notranslate"><span class="pre">max_attention_window</span> <span class="pre">=</span> <span class="pre">[4096,256]</span></code>. This means first layer is full attention, second layer is limited attention, third layer is full attention, fourth layer is limited attention and so on.</p>
+<p>In the PyTorch backend, Phi-3 checkpoints with a 4k context use a 2047-token sliding window in every layer. A larger <code class="docutils literal notranslate"><span class="pre">max_attention_window</span></code> does not widen the model’s window. The executor rejects a value below <code class="docutils literal notranslate"><span class="pre">min(2047,</span> <span class="pre">max_seq_len)</span></code> in any layer at startup.</p>
 </section>
 <section id="debugging-aids">
 <h3>Debugging Aids<a class="headerlink" href="#debugging-aids" title="Link to this heading">#</a></h3>
@@ -1862,9 +1865,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 31, 2026.</p>
+  <p>Last updated on January 01, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
   
 </div></div>
       

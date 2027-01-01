@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202612310007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc10.dev202701010007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc10.dev202612310007" />
+  <meta name="docsearch:version" content="1.4.0rc10.dev202701010007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -924,9 +924,8 @@ for that execution, even if the same request has already restarted. Unexpected h
 exceptions propagate to the execution loop like other resource callback failures.</p>
 <p>Register the same manager on every participating rank. All ranks confirm binding once per
 resource setup, even if only some stages exchange data during inference. Profiling borrows
-an injected manager. Release its temporary cache views in <code class="docutils literal notranslate"><span class="pre">unbind_kv_cache_managers()</span></code>
-and call the base implementation. On a partial bind, wait for the plugin’s own work
-before releasing its buffers. The executor decides when teardown is safe.
+an injected manager. The executor decides when teardown is safe.
+After a partial bind, wait for the plugin’s own work before releasing its buffers.
 Reserve <code class="docutils literal notranslate"><span class="pre">shutdown()</span></code> for final cleanup, including a failed startup.</p>
 <p>These lifecycle points reuse PyExecutor’s existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
@@ -934,18 +933,70 @@ compression manager and invokes the corresponding hooks. Developers only need
 to subclass <code class="docutils literal notranslate"><span class="pre">KVCacheCompressionManager</span></code> and implement the hooks their method
 uses; the framework handles registration and callback wiring.</p>
 </section>
+<section id="fixed-buffers">
+<h3>Fixed buffers<a class="headerlink" href="#fixed-buffers" title="Link to this heading">#</a></h3>
+<p>Start with <code class="docutils literal notranslate"><span class="pre">super().bind_kv_cache_managers(target,</span> <span class="pre">draft)</span></code>.
+The base manager creates a fresh <code class="docutils literal notranslate"><span class="pre">self.kvcc_buffers</span></code> for each binding.
+Before binding and after unbinding, <code class="docutils literal notranslate"><span class="pre">self.kvcc_buffers</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>.
+Declare storage by name. Each binding owns one device allocation and, if needed, one persistent host allocation.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">buffers</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">kvcc_buffers</span>
+<span class="n">buffers</span><span class="o">.</span><span class="n">reserve</span><span class="p">(</span><span class="s2">"scores"</span><span class="p">,</span> <span class="p">(</span><span class="n">capacity</span><span class="p">,</span> <span class="n">width</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<span class="n">buffers</span><span class="o">.</span><span class="n">reserve</span><span class="p">(</span><span class="s2">"indices"</span><span class="p">,</span> <span class="p">(</span><span class="n">capacity</span><span class="p">,),</span> <span class="n">host</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">buffers</span><span class="o">.</span><span class="n">constant</span><span class="p">(</span><span class="s2">"layer_ids"</span><span class="p">,</span> <span class="n">layer_ids</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span>
+<span class="n">buffers</span><span class="o">.</span><span class="n">allocate</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">scores</span> <span class="o">=</span> <span class="n">buffers</span><span class="p">[</span><span class="s2">"scores"</span><span class="p">]</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">indices</span> <span class="o">=</span> <span class="n">buffers</span><span class="p">[</span><span class="s2">"indices"</span><span class="p">]</span>
+<span class="bp">self</span><span class="o">.</span><span class="n">layer_ids</span> <span class="o">=</span> <span class="n">buffers</span><span class="p">[</span><span class="s2">"layer_ids"</span><span class="p">]</span>
+</pre></div>
+</div>
+<p>Use <code class="docutils literal notranslate"><span class="pre">reserve</span></code> for scratch space. Use <code class="docutils literal notranslate"><span class="pre">constant</span></code> for known values.
+Keep CPU inputs readable until <code class="docutils literal notranslate"><span class="pre">allocate()</span></code> returns.
+If another stream produced a GPU input, make the current stream wait for that producer.
+Call <code class="docutils literal notranslate"><span class="pre">allocate()</span></code> once after all declarations.
+It uploads CPU constants together and releases the temporary host storage.
+GPU copies run on the current CUDA stream and may finish after <code class="docutils literal notranslate"><span class="pre">allocate()</span></code> returns.
+Keep each GPU input alive and unchanged until its copy completes.
+If another stream will reuse the input, make it wait for the copy stream first.
+Before another stream uses a view, ensure that it waits for allocation and initialization.
+Use <code class="docutils literal notranslate"><span class="pre">wait_stream()</span></code> or <code class="docutils literal notranslate"><span class="pre">wait_event()</span></code> if the executor has not already ordered the streams.</p>
+<p>Initialize scratch rows before the first kernel that reads them.
+Use the bound views for kernel compilation and graph capture.
+Do not resize them.
+The allocator groups views by alignment within the host, device constant and scratch regions.
+Use the default dtype alignment unless a kernel requires a stricter address.
+For example, TriAttention requests <code class="docutils literal notranslate"><span class="pre">alignment=128</span></code> for TMA descriptors.
+The allocator accepts powers of two up to 128 bytes.
+It checks the base address of each allocation before publishing any views.
+<code class="docutils literal notranslate"><span class="pre">buffers.device_bytes</span></code> counts the requested device storage. <code class="docutils literal notranslate"><span class="pre">buffers.host_bytes</span></code> counts the persistent host storage.
+Both include alignment gaps.
+Empty views consume no bytes or padding.</p>
+<p>In <code class="docutils literal notranslate"><span class="pre">unbind_kv_cache_managers()</span></code>, wait for outstanding work that uses the buffers.
+Release the policy’s tensor views.
+Call <code class="docutils literal notranslate"><span class="pre">super().unbind_kv_cache_managers()</span></code>.</p>
+<p>TriAttention reserves score, selection and move buffers for one round at bind time.
+Each worker targets 64 MiB of FP32 scores and reserves at least one row.
+A row can exceed the target. Larger batches reuse the same storage in consecutive rounds.
+Each target, draft or retry codec has a separate buffer lifetime.
+KVCM owns the KV pages. Do not reserve them here.</p>
+</section>
 <section id="token-eviction">
 <h3>Token eviction<a class="headerlink" href="#token-eviction" title="Link to this heading">#</a></h3>
 <p>Declare verified layouts and deployments in <code class="docutils literal notranslate"><span class="pre">EvictionCapabilities</span></code> and list supported speculative modes.
-Declare shared inputs and scores in <code class="docutils literal notranslate"><span class="pre">cross_rank_stages</span></code>. Each method owns its communication.
+Declare only the stages that exchange inputs or scores in <code class="docutils literal notranslate"><span class="pre">cross_rank_stages</span></code> for the current mapping.
+KVCC rejects a cross-rank stage when no ranks share requests.
+Each method chooses its communication group, round size and kernel parallelism before reserving buffers.
 Participants must process the same requests and enter collectives in the same order.
 A method that shortens KV based on local observations must agree on those decisions
 across ranks that share the request. Independent attention-DP workers can handle different requests.</p>
+<p>Dense compaction sizes each page-table snapshot from its target or draft KVCM.
+Use the snapshot’s strides to locate a request in each pool. A scoring round can be smaller than the table.</p>
 <p>After KV writes, call <code class="docutils literal notranslate"><span class="pre">collect_eviction_requests</span></code> with next-step reservations.
 The policy decides when to evict in <code class="docutils literal notranslate"><span class="pre">should_evict</span></code>. On the ordered stream, call
 <code class="docutils literal notranslate"><span class="pre">prepare_inputs</span></code>, select increasing absolute positions and compact. Preserve committed
 history. Call <code class="docutils literal notranslate"><span class="pre">self.commit_eviction</span></code> after each successful move to update lengths and release unused pages.</p>
 <p>TriAttention requires head-major dense KV and rejects the Vanilla backend on both target and draft models.
+It selects page shards for each active request count using the local layer count, KV heads and GPU SM count.
+Scoring and normalization use the same shard count, including for a single request in TP union.
 It preserves sliding windows. PP needs per-layer decisions.
 Replicated KV heads require union scoring. MLA compaction is unimplemented.
 KVCC checks the worker’s actual role before callback registration. Connectors that track
@@ -989,7 +1040,7 @@ defines its compressed format and implements the relevant APIs below.</p>
 <td><p>Define the format state and the layers it handles</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">build_lifecycle_metadata()</span></code></p></td>
-<td><p>Define and validate the cold-page layout</p></td>
+<td><p>Build all launch tables in one allocation per codec</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encode_cold_pages()</span></code></p></td>
 <td><p>Encode a batch of KV Pages into the cold-page representation</p></td>
@@ -1006,6 +1057,20 @@ defines its compressed format and implements the relevant APIs below.</p>
 </tbody>
 </table>
 </div>
+</section>
+<section id="migrating-a-cold-page-codec">
+<h3>Migrating a cold-page codec<a class="headerlink" href="#migrating-a-cold-page-codec" title="Link to this heading">#</a></h3>
+<p>Replace <code class="docutils literal notranslate"><span class="pre">build_lifecycle_metadata(codec_state,</span> <span class="pre">lifecycle)</span></code> with
+<code class="docutils literal notranslate"><span class="pre">build_lifecycle_metadata(buffers,</span> <span class="pre">codec_state,</span> <span class="pre">lifecycles)</span></code>.
+Declare the launch tables for all lifecycles in the supplied <code class="docutils literal notranslate"><span class="pre">KVCCBuffers</span></code>.
+Call <code class="docutils literal notranslate"><span class="pre">buffers.allocate()</span></code> once. Return one metadata entry per lifecycle in input order.
+Custom codec states must provide writable <code class="docutils literal notranslate"><span class="pre">buffers</span></code> and <code class="docutils literal notranslate"><span class="pre">lifecycle_metadata</span></code> fields.
+Initialize them to <code class="docutils literal notranslate"><span class="pre">None</span></code> and <code class="docutils literal notranslate"><span class="pre">()</span></code>, respectively.
+KVCM configures each codec once. Discard the codec if configuration fails.
+An empty configuration allocates no storage.</p>
+</section>
+<section id="connector-integration">
+<h3>Connector integration<a class="headerlink" href="#connector-integration" title="Link to this heading">#</a></h3>
 <p>The codec KVCM retains also serves KV connectors that store pages outside it.
 KVCM exposes it through <code class="docutils literal notranslate"><span class="pre">encode_cold_pages</span></code> and <code class="docutils literal notranslate"><span class="pre">decode_cold_pages</span></code> on its native
 handle, and <code class="docutils literal notranslate"><span class="pre">build_kv_cache_layout_v2</span></code> hands it to the connector as
@@ -1222,8 +1287,10 @@ and is rejected. An HCA cache co-located with the CSA cache in one
 lifecycle is stored unchanged by the provider; the other DeepSeek-V4
 lifecycles keep the lossless fallback.</p></li>
 <li><p>Draft KVCMs ignore <code class="docutils literal notranslate"><span class="pre">skip_rope_quantization</span></code> and quantize whole vectors, as
-for NVFP4. Every KVCM still gets its own codec state; the seed-determined
-rotations and codebooks are shared by the KVCMs of one provider.</p></li>
+for NVFP4. Each KVCM owns its codec state.
+The provider shares rotation matrices across codecs for each device and vector width.
+Each codec shares read-only centroid tables across its lifecycles by vector width.
+Each lifecycle group owns its writable split masks and selection flags.</p></li>
 <li><p>Each vector carries one BF16 scale per TurboQuant instance: one with 2, 3, or
 4 bits (three for the 576-value latent), and two (one per channel group: a
 quarter of the channels, then the rest) with fractional bits. Fractional bits
@@ -1541,11 +1608,14 @@ declared lossless;</p></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#configuration-and-construction">Configuration and construction</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#iteration-driven-methods">Iteration-driven methods</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#lifecycle-hooks">Lifecycle hooks</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#fixed-buffers">Fixed buffers</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#token-eviction">Token eviction</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#storage-bound-methods">Storage-bound methods</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cold-page-compression-apis">Cold-page compression APIs</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#migrating-a-cold-page-codec">Migrating a cold-page codec</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#connector-integration">Connector integration</a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#ownership-and-failure-boundaries">Ownership and failure boundaries</a></li>
@@ -1667,9 +1737,9 @@ declared lossless;</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 31, 2026.</p>
+  <p>Last updated on January 01, 2027.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/a01062f">a01062f</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cdbfc24">cdbfc24</a>.</p>
   
 </div></div>
       

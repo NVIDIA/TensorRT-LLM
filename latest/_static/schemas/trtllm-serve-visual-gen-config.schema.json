@@ -1610,7 +1610,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc10.dev202612310007/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc10.dev202701010007/_static/schemas/trtllm-serve-visual-gen-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -1936,6 +1936,6 @@
       "status": "prototype"
     }
   },
-  "title": "TensorRT-LLM 1.4.0rc10.dev202612310007 trtllm-serve --visual_gen_args",
+  "title": "TensorRT-LLM 1.4.0rc10.dev202701010007 trtllm-serve --visual_gen_args",
   "type": "object"
 }
