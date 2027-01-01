@@ -1644,6 +1644,8 @@ def _shared_adapters(monkeypatch, mode="nccl", *, mixed=False, split_gate_up=Fal
         calls["multi"].append((weights, scales, plan))
         full = torch.cat([x, x]).to(torch.bfloat16)
         outputs = [full @ weight.to(torch.bfloat16).t() for weight in weights]
+        if biases is None:
+            return outputs
         return [out if bias is None else out + bias for out, bias in zip(outputs, biases)]
 
     monkeypatch.setattr(shared_mod, "quantize_fp8_block", quantize)
@@ -1656,7 +1658,9 @@ def _shared_adapters(monkeypatch, mode="nccl", *, mixed=False, split_gate_up=Fal
 
 
 @pytest.mark.parametrize("mode", ["nccl", "copy_engine"])
-def test_shared_input_column_mlp_and_gated_mlp(mode, monkeypatch):
+@pytest.mark.parametrize("compiling", [False, True])
+def test_shared_input_column_mlp_and_gated_mlp(mode, compiling, monkeypatch):
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
     ts, modules, calls = _shared_adapters(monkeypatch, mode)
     x = torch.ones(4, 128, dtype=torch.bfloat16)
     shared = ts.share_input(x, modules)
@@ -1895,3 +1899,26 @@ def test_auto_startup_drops_alignment_without_ce(
     plan = tp._plan_for_shape(2, 32760)
     assert plan.padded_seq_len == (32768 if active else 32760)
     assert tp._ce_state is None
+
+
+@pytest.mark.parametrize("compiling", [False, True])
+def test_ce_gather_keeps_compiled_bias_visible(compiling, monkeypatch):
+    ts = simulated_helper(TokenShardPlan.build(1, 8, 2, 0))
+    bias = torch.full((128,), 0.25, dtype=torch.bfloat16)
+    consumer = SimpleNamespace(weight=None, weight_scale=None, bias=bias)
+    activation = Fp8BlockScaledActivation(
+        torch.ones(4, 128).to(torch.float8_e4m3fn),
+        torch.zeros(4, fp8_scale_cols(128), dtype=torch.int32),
+    )
+    raw = torch.ones(8, 128, dtype=torch.bfloat16)
+    seen = []
+
+    def gather(*args):
+        op_bias = args[-1]
+        seen.append(op_bias)
+        return raw if op_bias is None else raw + op_bias
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: compiling)
+    monkeypatch.setattr(torch.ops.trtllm, "token_sharded_fp8_ce_gather_gemm", gather)
+    assert torch.equal(ts.ce_gather_gemm(consumer, activation), raw + bias)
+    assert seen[0] is (None if compiling else bias)

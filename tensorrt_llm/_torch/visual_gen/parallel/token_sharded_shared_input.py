@@ -116,6 +116,7 @@ def share_input(
             else quantize_fp8_block(act)
         )
         fp8, scale = tp._check_fp8(loc, "share_input")
+        compiling = torch.compiler.is_compiling()
         outputs = torch.ops.trtllm.token_sharded_fp8_ce_gather_gemms(
             fp8,
             scale,
@@ -127,9 +128,12 @@ def share_input(
             plan.batch_size,
             plan.seq_len,
             plan.padded_seq_len,
-            biases=[projection.bias for projection in projections],
+            biases=None if compiling else [projection.bias for projection in projections],
         )
-        outputs = tuple(outputs)
+        outputs = tuple(
+            out + projection.bias if compiling and projection.bias is not None else out
+            for out, projection in zip(outputs, projections)
+        )
         return SharedTokenShardedInput(tp, tp.plan, consumers, None, outputs)
     if compatible:
         gathered = tp.gather_input(projections[0], act)

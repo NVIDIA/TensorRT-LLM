@@ -59,6 +59,8 @@ Enabling copy engines does not automatically rewrite sibling model projections.
 The current Wan integration issues independent projection calls.
 Use the shared-input benchmark to evaluate a sibling scope before integrating that scope into a model.
 Consumers in that scope must use compatible input quantization and the same input tensor.
+Eager gather projections apply bias while removing padding.
+Compiled projections keep bias visible to downstream pointwise fusion to preserve intermediate rounding.
 
 The row path computes and transfers destination chunks, then accumulates landed BF16 partials in FP32.
 It uses a fixed source-rank order and applies bias to source zero's BF16 partial before accumulation.

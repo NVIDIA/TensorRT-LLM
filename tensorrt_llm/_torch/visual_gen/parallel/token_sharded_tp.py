@@ -1080,7 +1080,8 @@ class TokenShardedTP:
         """Apply the projection to all real rows with copy-engine input gathering.
 
         Quantize BF16 input once, or reuse the provided FP8 activation and scales.
-        The operator removes padding and applies the bias in one output pass.
+        Eager execution removes padding and applies bias in one output pass.
+        Compilation keeps bias visible for fusion with downstream pointwise operations.
         Call only when :meth:`uses_ce_gather` accepts the projection and activation.
         """
         p = self.plan
@@ -1089,6 +1090,7 @@ class TokenShardedTP:
         else:
             loc = quantize_fp8_block(act)
         fp8, scale = self._check_fp8(loc, "ce_gather_gemm")
+        compiling = torch.compiler.is_compiling()
         out = torch.ops.trtllm.token_sharded_fp8_ce_gather_gemm(
             fp8,
             scale,
@@ -1100,9 +1102,10 @@ class TokenShardedTP:
             p.batch_size,
             p.seq_len,
             p.padded_seq_len,
-            consumer.bias,
+            None if compiling else consumer.bias,
         )
-        return out
+        # Preserve the compiled projection's fusion and intermediate rounding.
+        return out + consumer.bias if compiling and consumer.bias is not None else out
 
     def close(self) -> None:
         """Release the group's copy-engine gather and reduce-scatter states (their symmetric
