@@ -2904,6 +2904,25 @@ class TestUnpairedDraftAdmission:
         assert sched_long.take_lost_kv_requests() == []
         assert stats_long.call_count == 2
 
+    def test_destination_replay_stays_atomic_and_rejects_when_exceeding_idle_draft_pool(
+        self,
+    ) -> None:
+        """Destination replays must never be partially chunked under a smaller idle draft pool."""
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        draft_mgr, _ = self._make_host_draft_manager(total_blocks=32)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=4096,
+            draft_kv_cache_manager=draft_mgr,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+        )
+        req = make_ctx_request(20, context_remaining_length=2048, prompt_len=2048)
+        req.is_dummy = False
+        req.py_csa2_remote_tail_mode = "destination"
+        out = sched.schedule_request([req], set())
+        assert out.context_requests == []
+        assert [r.py_request_id for r, _ in sched.take_lost_kv_requests()] == [20]
+
 
 class TestKVCacheFailuresCtx:
     """Context KV failures (non-chunked)."""

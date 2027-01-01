@@ -3534,7 +3534,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if sizing_budget is not None:
             chunk_size = min(chunk_size, sizing_budget)
-        if self.draft_kv_cache_manager is not None and not force_chunk and pregrown == 0:
+        if (
+            self.draft_kv_cache_manager is not None
+            and not force_chunk
+            and pregrown == 0
+            and not destination
+        ):
             physical_chunk = min(max(chunk_size, fill_alloc_tokens), context_remaining)
             draft_limit = self._draft_idle_context_limit(req, physical_chunk, context_remaining)
             if draft_limit is not None:
