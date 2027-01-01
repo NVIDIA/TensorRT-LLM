@@ -10416,6 +10416,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # Stays None when the cache was resumed rather than freshly
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
+            is_fresh_cache = kv_cache is None
             if kv_cache is None:
                 if self.enable_block_reuse:
                     # Empty (not None) for a zero limit: lookup is off, but
@@ -10498,7 +10499,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Connector loads need persistent destination pages; scratch
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
-            if not self._can_fit_context_resume(req, kv_cache):
+            if is_fresh_cache and not self._can_fit_context_resume(req, kv_cache):
                 return None
             if not self._resume_context_cache(req, kv_cache):
                 return None

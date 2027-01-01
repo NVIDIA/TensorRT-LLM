@@ -9323,15 +9323,26 @@ class TestColdPrefixResumePreflight:
         assert mgr_over_util._can_fit_context_resume(req, cold_cache) is False
         assert mgr_over_util._last_preflight_failed_chunk_tokens is None
 
-        # End-to-end wiring through real prepare_context_cache: rejection skips
-        # _resume_context_cache and records failed chunk; fitting chunk resumes once.
+        # End-to-end wiring through real prepare_context_cache: fresh-cache rejection skips
+        # _resume_context_cache and records failed chunk; fitting chunk resumes once; a
+        # pre-existing suspended cache (already resumed once) bypasses preflight so it is not
+        # charged a first-resume partial-copy slot or evaluated with stale cached_tokens_by_level.
         mgr_real = _make_preflight_manager_stub(tokens_per_block=32, available=15, total=100)
         mgr_real.conversation_manager = None
         mgr_real.enable_block_reuse = True
+        mgr_real.mixed_precision_reuse = "strict"
         mgr_real._place_on_allocation_stream = Mock()
+        mgr_real._context_reuse_tokens = Mock(return_value=[1] * 320)
+        mgr_real._request_locality_domain_id = Mock(return_value=None)
+        mgr_real._retention_config_for_request = Mock(return_value=None)
+        mgr_real._expected_prompt_length = Mock(return_value=req.prompt_len)
+        mgr_real._context_priority_callback = Mock(return_value=None)
+        mgr_real._mixed_precision_reuse_limit = Mock(return_value=None)
+        mgr_real._cache_stream = Mock(return_value=0)
         mgr_real._record_branch_snapshot_point = Mock()
         mgr_real._resume_context_cache = Mock(return_value=True)
-        mgr_real.kv_cache_map = {req.py_request_id: cold_cache}
+        mgr_real._create_kv_cache = Mock(return_value=cold_cache)
+        mgr_real.kv_cache_map = {}
         mgr_real._context_preflight_spec = _ContextPreflightSpec(
             budget_cap=256, chunk_unit_size=64, draft_len=0
         )
@@ -9343,6 +9354,20 @@ class TestColdPrefixResumePreflight:
         )
         assert mgr_real.prepare_context_cache(req) == 320
         assert mgr_real._resume_context_cache.call_count == 1
+
+        mgr_existing = _make_preflight_manager_stub(tokens_per_block=32, available=1, total=10)
+        mgr_existing.conversation_manager = None
+        mgr_existing.enable_block_reuse = True
+        mgr_existing._place_on_allocation_stream = Mock()
+        mgr_existing._record_branch_snapshot_point = Mock()
+        mgr_existing._resume_context_cache = Mock(return_value=True)
+        mgr_existing.kv_cache_map = {partial_15_req.py_request_id: partial_15_cold}
+        mgr_existing._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_existing.prepare_context_cache(partial_15_req) == 15
+        assert mgr_existing._resume_context_cache.call_count == 1
+        assert mgr_existing._get_storage_statistics.call_count == 0
 
     def test_preflight_bypasses_when_preemption_reclaim_connector_or_oom_borrow_active(
         self,
