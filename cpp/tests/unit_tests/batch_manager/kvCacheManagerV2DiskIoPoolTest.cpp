@@ -67,7 +67,8 @@ void fillPattern(std::byte* buf, size_t numBytes, uint8_t seed)
 {
     for (size_t i = 0; i < numBytes; ++i)
     {
-        buf[i] = static_cast<std::byte>((i * 31 + seed) & 0xFFU);
+        size_t const mixed = (i * 31) ^ ((i >> 8) * 17) ^ ((i >> 16) * 7) ^ ((i >> 22) * 13);
+        buf[i] = static_cast<std::byte>((mixed + seed) & 0xFFU);
     }
 }
 
@@ -248,9 +249,10 @@ TEST(DiskIoReadWriteLoopTest, DiskSlotPoolDirectIoAlignmentAndFallback)
     EXPECT_STREQ(err.what(), "disk failure");
 }
 
-TEST(DiskIoReadWriteLoopTest, SyncMultiPieceTransferAndCopyEngineTickets)
+TEST(DiskIoReadWriteLoopTest, MultiPieceTransferAndCopyEngineTickets)
 {
-    ASSERT_FALSE(kv::asyncDiskIoEnabled());
+    // Runs on the synchronous path in default order before DiskIoPoolTest starts the async pool, and remains valid
+    // under --gtest_shuffle or --gtest_repeat when the process-wide pool is already active.
     constexpr size_t kLargeBytes = (size_t{4} << 20) + kPageBytes; // > 4 MiB chunk size -> 2 pieces
     TempDiskFile srcFile(kLargeBytes, /*requestDirectIo=*/false);
     TempDiskFile dstFile(kLargeBytes, /*requestDirectIo=*/false);
@@ -261,7 +263,7 @@ TEST(DiskIoReadWriteLoopTest, SyncMultiPieceTransferAndCopyEngineTickets)
     auto readBuf = makeAlignedBuffer(kLargeBytes);
     fillPattern(writeBuf.get(), kLargeBytes, 91);
 
-    // Exercise runTransferSynchronously() across > 4 MiB host->disk, disk->disk, and disk->host.
+    // Exercise > 4 MiB host->disk, disk->disk, and disk->host transfers across multiple pieces.
     auto writeTicket = kv::copyHostToDiskUnfenced(
         {{kv::DiskAddress{srcFile.fd(), 0}, reinterpret_cast<kv::MemAddress>(writeBuf.get())}},
         static_cast<ssize_t>(kLargeBytes), /*stream=*/nullptr);
@@ -630,6 +632,19 @@ TEST_F(DiskIoPoolTest, BackgroundWriteBudgetAndPromoteCompactionPreservesRemaini
     EXPECT_EQ(stats.writeBytes, kTotalPages * kPageBytes);
     EXPECT_EQ(stats.requiredWriteBytes, kNumPagesPerBatch * kPageBytes);
     EXPECT_EQ(stats.backgroundWriteBytes, 2 * kNumPagesPerBatch * kPageBytes);
+
+    // Explicit isBackground=true transfers outside BackgroundDiskWriteScope also charge and release the budget.
+    kv::setDiskIoPausedForTesting(true);
+    auto explicitWrite = kv::copyHostToDiskUnfenced(
+        makeTasks(0, 1), static_cast<ssize_t>(kPageBytes), /*stream=*/nullptr, /*isBackground=*/true);
+    auto explicitCopy = kv::copyDiskToDiskUnfenced(
+        {{kv::DiskAddress{file.fd(), static_cast<ssize_t>(kPageBytes)}, kv::DiskAddress{file.fd(), 0}}},
+        static_cast<ssize_t>(kPageBytes), /*stream=*/nullptr, /*isBackground=*/true);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kConfiguredBudget - 2 * kPageBytes);
+    kv::setDiskIoPausedForTesting(false);
+    ASSERT_EQ(explicitWrite->wait(), kv::DiskIoStatus::kOk);
+    ASSERT_EQ(explicitCopy->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kConfiguredBudget);
 }
 
 } // namespace

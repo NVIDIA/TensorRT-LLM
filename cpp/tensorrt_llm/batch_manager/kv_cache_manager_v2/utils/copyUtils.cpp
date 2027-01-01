@@ -1185,17 +1185,20 @@ std::shared_ptr<DiskTransfer> makeWriteTransfer(
     diskIoGlobalState().pendingWriteBytes.fetch_add(totalBytes, std::memory_order_relaxed);
     bool const inBackgroundScope = tBackgroundDiskWrites != nullptr;
     transfer->isBackground = isBackground || inBackgroundScope;
-    if (inBackgroundScope && asyncDiskIo())
+    if (transfer->isBackground && asyncDiskIo())
     {
         transfer->backgroundBudgetBytes.store(totalBytes, std::memory_order_relaxed);
         gBackgroundDiskWriteBytes.fetch_add(totalBytes, std::memory_order_relaxed);
-        try
+        if (inBackgroundScope)
         {
-            tBackgroundDiskWrites->transfers.push_back(transfer);
-        }
-        catch (std::exception const&)
-        {
-            // Out of memory: the write cannot be promoted later, but it still runs as a background write.
+            try
+            {
+                tBackgroundDiskWrites->transfers.push_back(transfer);
+            }
+            catch (std::exception const&)
+            {
+                // Out of memory: the write cannot be promoted later, but it still runs as a background write.
+            }
         }
     }
     transfer->writes = std::move(tasks);
@@ -1213,6 +1216,11 @@ std::shared_ptr<DiskTransfer> makeCopyTransfer(
     size_t const totalBytes = static_cast<size_t>(numBytes) * tasks.size();
     transfer->pendingWriteTrackedBytes.store(totalBytes, std::memory_order_relaxed);
     diskIoGlobalState().pendingWriteBytes.fetch_add(totalBytes, std::memory_order_relaxed);
+    if (transfer->isBackground && asyncDiskIo())
+    {
+        transfer->backgroundBudgetBytes.store(totalBytes, std::memory_order_relaxed);
+        gBackgroundDiskWriteBytes.fetch_add(totalBytes, std::memory_order_relaxed);
+    }
     transfer->copies = std::move(tasks);
     return transfer;
 }
