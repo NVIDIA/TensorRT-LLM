@@ -586,7 +586,7 @@ Address HostSlotPool::slotAddress(SlotId slot) const
 DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots, bool directIo)
     : SlotPoolBase(slotSize)
     , mDirectory(directory)
-    , mWantDirectIo(directIo && slotSize > 0 && slotSize % kDirectIoAlignment == 0)
+    , mDirectIoProbePending(directIo && slotSize > 0 && slotSize % kDirectIoAlignment == 0)
 {
     // Open buffered first so initial posix_fallocate and ftruncate work on filesystems without native fallocate.
     // On those filesystems, glibc falls back to byte writes that fail with EINVAL under O_DIRECT.
@@ -610,7 +610,7 @@ DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCo
             throw DiskOOMError("DiskSlotPool: open O_TMPFILE failed: " + std::string(std::strerror(errno)));
         }
     }
-    if (directIo && !mWantDirectIo)
+    if (directIo && !mDirectIoProbePending)
     {
         TLLM_LOG_INFO(
             "KVCacheManagerV2: disk tier at %s requested O_DIRECT, but slot size %zu is not a multiple of %zu; "
@@ -622,7 +622,7 @@ DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCo
 
 void DiskSlotPool::probeAndEnableDirectIo()
 {
-    mDirectIoProbed = true;
+    mDirectIoProbePending = false;
     int const origFlags = ::fcntl(mFd, F_GETFL);
     if (origFlags < 0 || ::fcntl(mFd, F_SETFL, origFlags | O_DIRECT) != 0)
     {
@@ -635,12 +635,13 @@ void DiskSlotPool::probeAndEnableDirectIo()
     // Some filesystems accept fcntl(O_DIRECT) but reject 4 KiB-aligned I/O at transfer time.
     void* rawProbe = nullptr;
     bool probeOk = ::posix_memalign(&rawProbe, kDirectIoAlignment, kDirectIoAlignment) == 0 && rawProbe != nullptr;
+    std::unique_ptr<std::byte, decltype(&std::free)> probeBuf(static_cast<std::byte*>(rawProbe), &std::free);
     int probeErr = probeOk ? 0 : ENOMEM;
     if (probeOk)
     {
-        std::memset(rawProbe, 0, kDirectIoAlignment);
+        std::fill_n(probeBuf.get(), kDirectIoAlignment, std::byte{0});
         errno = 0;
-        ssize_t const written = ::pwrite(mFd, rawProbe, kDirectIoAlignment, 0);
+        ssize_t const written = ::pwrite(mFd, probeBuf.get(), kDirectIoAlignment, 0);
         if (written != static_cast<ssize_t>(kDirectIoAlignment))
         {
             probeOk = false;
@@ -649,14 +650,13 @@ void DiskSlotPool::probeAndEnableDirectIo()
         else
         {
             errno = 0;
-            ssize_t const readBytes = ::pread(mFd, rawProbe, kDirectIoAlignment, 0);
+            ssize_t const readBytes = ::pread(mFd, probeBuf.get(), kDirectIoAlignment, 0);
             if (readBytes != static_cast<ssize_t>(kDirectIoAlignment))
             {
                 probeOk = false;
                 probeErr = errno != 0 ? errno : EIO;
             }
         }
-        std::free(rawProbe);
     }
     if (!probeOk)
     {
@@ -687,17 +687,9 @@ void DiskSlotPool::destroy()
     {
         // This file's transfers are normally done by now: the pool group synchronizes its slots' ready events, which
         // are recorded after each transfer's completion wait, before destroying them. The wait guards the descriptor
-        // against any piece still in flight. When waiting stops after a sticky CUDA context error, leak the
-        // descriptor so a running host callback cannot touch a closed or reused fd.
-        if (waitForDiskIo())
-        {
-            ::close(mFd);
-        }
-        else
-        {
-            TLLM_LOG_WARNING(
-                "KVCacheManagerV2: leaking disk pool fd %d during teardown after sticky CUDA context error.", mFd);
-        }
+        // against any piece still in flight.
+        waitForDiskIo();
+        ::close(mFd);
         mFd = kBadFileDescriptor;
     }
     mNumSlots = SlotCount{0};
@@ -731,7 +723,7 @@ void DiskSlotPool::resize(SlotCount newNumSlots)
     resizeFile(mFd, slotCountToSizeT(newNumSlots) * mSlotSize);
     mNumSlots = newNumSlots;
     restoreDirect.run();
-    if (mWantDirectIo && !mDirectIoProbed && newNumSlots > 0)
+    if (mDirectIoProbePending && newNumSlots > 0)
     {
         probeAndEnableDirectIo();
     }

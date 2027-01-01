@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/coldPageCodec.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/copyEngine.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/exceptions.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/core.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/copyUtils.h"
 
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -28,7 +30,6 @@
 #include <fcntl.h>
 #include <memory>
 #include <string>
-#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -54,6 +55,10 @@ AlignedBuffer makeAlignedBuffer(size_t numBytes)
     void* raw = nullptr;
     int const rc = ::posix_memalign(&raw, kv::kDirectIoAlignment, numBytes);
     EXPECT_EQ(rc, 0);
+    if (rc != 0 || raw == nullptr)
+    {
+        return AlignedBuffer(nullptr);
+    }
     std::memset(raw, 0, numBytes);
     return AlignedBuffer(static_cast<std::byte*>(raw));
 }
@@ -191,6 +196,7 @@ TEST(DiskIoReadWriteLoopTest, DiskSlotPoolDirectIoAlignmentAndFallback)
     // Aligned slot size with directIo=true requests O_DIRECT and falls back cleanly if the filesystem refuses it.
     kv::DiskSlotPool alignedPool(dir, kPageBytes * 2, 4, /*directIo=*/true);
     EXPECT_GE(alignedPool.fd(), 0);
+    EXPECT_EQ((::fcntl(alignedPool.fd(), F_GETFL) & O_DIRECT) != 0, alignedPool.directIo());
     auto src = makeAlignedBuffer(kPageBytes * 2);
     auto dst = makeAlignedBuffer(kPageBytes * 2);
     fillPattern(src.get(), kPageBytes * 2, 7);
@@ -198,6 +204,16 @@ TEST(DiskIoReadWriteLoopTest, DiskSlotPoolDirectIoAlignmentAndFallback)
     EXPECT_EQ(addr.pos % static_cast<ssize_t>(kv::kDirectIoAlignment), 0);
     ASSERT_EQ(kv::diskWriteAll(addr.fd, addr.pos, src.get(), static_cast<ssize_t>(kPageBytes * 2)), 0);
     ASSERT_EQ(kv::diskReadAll(addr.fd, addr.pos, dst.get(), static_cast<ssize_t>(kPageBytes * 2)), 0);
+    EXPECT_EQ(std::memcmp(src.get(), dst.get(), kPageBytes * 2), 0);
+
+    // Growing the pool preserves O_DIRECT state and new slots remain usable.
+    bool const directBeforeResize = alignedPool.directIo();
+    alignedPool.resize(6);
+    EXPECT_EQ(alignedPool.directIo(), directBeforeResize);
+    EXPECT_EQ((::fcntl(alignedPool.fd(), F_GETFL) & O_DIRECT) != 0, alignedPool.directIo());
+    auto const grownAddr = std::get<kv::DiskAddress>(alignedPool.slotAddress(kv::SlotId{5}));
+    ASSERT_EQ(kv::diskWriteAll(grownAddr.fd, grownAddr.pos, src.get(), static_cast<ssize_t>(kPageBytes * 2)), 0);
+    ASSERT_EQ(kv::diskReadAll(grownAddr.fd, grownAddr.pos, dst.get(), static_cast<ssize_t>(kPageBytes * 2)), 0);
     EXPECT_EQ(std::memcmp(src.get(), dst.get(), kPageBytes * 2), 0);
     alignedPool.destroy();
 
@@ -210,6 +226,98 @@ TEST(DiskIoReadWriteLoopTest, DiskSlotPoolDirectIoAlignmentAndFallback)
     kv::DiskSlotPool bufferedPool(dir, kPageBytes, 2, /*directIo=*/false);
     EXPECT_FALSE(bufferedPool.directIo());
     bufferedPool.destroy();
+
+    // Shared staging alignment helper and aligned cold-page codec rounding.
+    EXPECT_EQ(kv::directIoStagingAlignment(kPageBytes, 1), kv::kDirectIoAlignment);
+    EXPECT_EQ(kv::directIoStagingAlignment(kPageBytes + 16, 16), 16U);
+    EXPECT_EQ(kv::directIoStagingAlignment(0, 16), 16U);
+
+    kv::SlotDescVariant variant{kv::LifeCycleId{0},
+        kv::TypedVec<kv::PoolIndex, kv::CoalescedBuffer>{kv::CoalescedBuffer{1000, {kv::BufferId{0, "k"}}, false}}};
+    kv::PoolGroupDesc desc{kv::PoolGroupIndex{0}, 2, kv::SlotDesc{{std::move(variant)}},
+        kv::TypedVec<kv::PoolIndex, kv::PoolDesc>{
+            kv::PoolDesc{kv::PoolIndex{0}, kv::MemAddress{0x1000}, 1000, kv::CacheTier::GPU_MEM, {}}}};
+    auto codec = kv::createAlignedDefaultKvCacheColdPageCodec(kv::kDirectIoAlignment);
+    ASSERT_TRUE(codec->configure(&desc, kv::PoolGroupIndex{1}));
+    EXPECT_EQ(codec->queryColdPageBytes(kv::LayerGroupId{0}), kv::kDirectIoAlignment);
+    auto defaultCodec = kv::createDefaultKvCacheColdPageCodec();
+    ASSERT_TRUE(defaultCodec->configure(&desc, kv::PoolGroupIndex{1}));
+    EXPECT_EQ(defaultCodec->queryColdPageBytes(kv::LayerGroupId{0}), 1000U);
+
+    kv::DiskIoError const err("disk failure");
+    EXPECT_STREQ(err.what(), "disk failure");
+}
+
+TEST(DiskIoReadWriteLoopTest, SyncMultiPieceTransferAndCopyEngineTickets)
+{
+    ASSERT_FALSE(kv::asyncDiskIoEnabled());
+    constexpr size_t kLargeBytes = (size_t{4} << 20) + kPageBytes; // > 4 MiB chunk size -> 2 pieces
+    TempDiskFile srcFile(kLargeBytes, /*requestDirectIo=*/false);
+    TempDiskFile dstFile(kLargeBytes, /*requestDirectIo=*/false);
+    ASSERT_GE(srcFile.fd(), 0);
+    ASSERT_GE(dstFile.fd(), 0);
+
+    auto writeBuf = makeAlignedBuffer(kLargeBytes);
+    auto readBuf = makeAlignedBuffer(kLargeBytes);
+    fillPattern(writeBuf.get(), kLargeBytes, 91);
+
+    // Exercise runTransferSynchronously() across > 4 MiB host->disk, disk->disk, and disk->host.
+    auto writeTicket = kv::copyHostToDiskUnfenced(
+        {{kv::DiskAddress{srcFile.fd(), 0}, reinterpret_cast<kv::MemAddress>(writeBuf.get())}},
+        static_cast<ssize_t>(kLargeBytes), /*stream=*/nullptr);
+    ASSERT_EQ(writeTicket->wait(), kv::DiskIoStatus::kOk);
+
+    auto copyTicket = kv::copyDiskToDiskUnfenced({{kv::DiskAddress{dstFile.fd(), 0}, kv::DiskAddress{srcFile.fd(), 0}}},
+        static_cast<ssize_t>(kLargeBytes),
+        /*stream=*/nullptr);
+    ASSERT_EQ(copyTicket->wait(), kv::DiskIoStatus::kOk);
+
+    auto readTicket = kv::copyDiskToHostUnfenced(
+        {{reinterpret_cast<kv::MemAddress>(readBuf.get()), kv::DiskAddress{dstFile.fd(), 0}}},
+        static_cast<ssize_t>(kLargeBytes), /*stream=*/nullptr);
+    ASSERT_EQ(readTicket->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_EQ(std::memcmp(writeBuf.get(), readBuf.get(), kLargeBytes), 0);
+
+    // Exercise CopyEngine(nullptr).transfer() unfenced ticket output for host<->disk.
+    constexpr size_t kTasks = 2;
+    TempDiskFile engineFile(kTasks * kPageBytes, /*requestDirectIo=*/false);
+    ASSERT_GE(engineFile.fd(), 0);
+    auto engineSrc = makeAlignedBuffer(kTasks * kPageBytes);
+    auto engineDst = makeAlignedBuffer(kTasks * kPageBytes);
+    fillPattern(engineSrc.get(), kTasks * kPageBytes, 147);
+
+    kv::CopyEngine engine(nullptr);
+    std::vector<kv::CopyTask> toDisk;
+    std::vector<kv::CopyTask> toHost;
+    for (size_t i = 0; i < kTasks; ++i)
+    {
+        auto const offset = static_cast<ssize_t>(i * kPageBytes);
+        toDisk.push_back({kv::Address{kv::DiskAddress{engineFile.fd(), offset}},
+            kv::Address{reinterpret_cast<kv::MemAddress>(engineSrc.get() + i * kPageBytes)}});
+        toHost.push_back({kv::Address{reinterpret_cast<kv::MemAddress>(engineDst.get() + i * kPageBytes)},
+            kv::Address{kv::DiskAddress{engineFile.fd(), offset}}});
+    }
+
+    std::vector<std::shared_ptr<kv::DiskIoTicket>> writeTickets;
+    engine.transfer(kv::CacheTier::DISK, kv::CacheTier::HOST_MEM, kPageBytes, toDisk, /*stream=*/nullptr, &writeTickets,
+        /*fenceDisk=*/false, /*backgroundDiskWrite=*/false);
+    ASSERT_EQ(writeTickets.size(), kTasks);
+    for (auto const& t : writeTickets)
+    {
+        ASSERT_NE(t, nullptr);
+        EXPECT_EQ(t->wait(), kv::DiskIoStatus::kOk);
+    }
+
+    std::vector<std::shared_ptr<kv::DiskIoTicket>> readTickets;
+    engine.transfer(kv::CacheTier::HOST_MEM, kv::CacheTier::DISK, kPageBytes, toHost, /*stream=*/nullptr, &readTickets,
+        /*fenceDisk=*/false, /*backgroundDiskWrite=*/false);
+    ASSERT_EQ(readTickets.size(), kTasks);
+    for (auto const& t : readTickets)
+    {
+        ASSERT_NE(t, nullptr);
+        EXPECT_EQ(t->wait(), kv::DiskIoStatus::kOk);
+    }
+    EXPECT_EQ(std::memcmp(engineSrc.get(), engineDst.get(), kTasks * kPageBytes), 0);
 }
 
 TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
@@ -237,7 +345,7 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
             reinterpret_cast<kv::MemAddress>(writeBuf.get() + i * kPageBytes)});
     }
     auto writeTicket = kv::copyHostToDiskUnfenced(std::move(writeTasks), static_cast<ssize_t>(kPageBytes));
-    ASSERT_EQ(writeTicket->wait(), kv::DiskReadStatus::kOk);
+    ASSERT_EQ(writeTicket->wait(), kv::DiskIoStatus::kOk);
     EXPECT_EQ(writeTicket->error(), 0);
 
     std::vector<kv::Task<kv::DiskAddress, kv::DiskAddress>> copyTasks;
@@ -247,8 +355,9 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
             kv::DiskAddress{dstFile.fd(), static_cast<ssize_t>(i * kPageBytes)},
             kv::DiskAddress{srcFile.fd(), static_cast<ssize_t>(i * kPageBytes)}});
     }
-    auto copyTicket = kv::copyDiskToDiskUnfenced(std::move(copyTasks), static_cast<ssize_t>(kPageBytes), nullptr, true);
-    ASSERT_EQ(copyTicket->wait(), kv::DiskReadStatus::kOk);
+    auto copyTicket = kv::copyDiskToDiskUnfenced(
+        std::move(copyTasks), static_cast<ssize_t>(kPageBytes), /*stream=*/nullptr, /*isBackground=*/true);
+    ASSERT_EQ(copyTicket->wait(), kv::DiskIoStatus::kOk);
     EXPECT_EQ(copyTicket->error(), 0);
 
     std::vector<kv::Task<kv::MemAddress, kv::DiskAddress>> readTasks;
@@ -259,7 +368,7 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
                 kv::DiskAddress{dstFile.fd(), static_cast<ssize_t>(i * kPageBytes)}});
     }
     auto readTicket = kv::copyDiskToHostUnfenced(std::move(readTasks), static_cast<ssize_t>(kPageBytes));
-    ASSERT_EQ(readTicket->wait(), kv::DiskReadStatus::kOk);
+    ASSERT_EQ(readTicket->wait(), kv::DiskIoStatus::kOk);
     EXPECT_EQ(readTicket->error(), 0);
     EXPECT_EQ(std::memcmp(writeBuf.get(), readBuf.get(), kNumPages * kPageBytes), 0);
 
@@ -281,53 +390,38 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
     EXPECT_EQ(emptyStats.writeBytes, 0U);
 }
 
-TEST_F(DiskIoPoolTest, UnfencedTicketCallbacksKeepDeferredResourceAliveUntilDone)
+TEST_F(DiskIoPoolTest, UnfencedTicketStaysPendingWhilePausedAndHandlesMultiPieceTransfer)
 {
-    TempDiskFile file(kPageBytes, /*requestDirectIo=*/false);
+    constexpr size_t kLargeBytes = (size_t{4} << 20) + kPageBytes; // > 4 MiB chunk size -> 2 pieces
+    TempDiskFile file(kLargeBytes, /*requestDirectIo=*/false);
     ASSERT_GE(file.fd(), 0);
-    auto buf = makeAlignedBuffer(kPageBytes);
-    std::atomic<int> cbCalls{0};
-    std::atomic<int> cbStatus{-1};
+    auto writeBuf = makeAlignedBuffer(kLargeBytes);
+    auto readBuf = makeAlignedBuffer(kLargeBytes);
     DiskIoDrainGuard drainGuard;
-    fillPattern(buf.get(), kPageBytes, 33);
+    fillPattern(writeBuf.get(), kLargeBytes, 33);
 
     kv::setDiskIoPausedForTesting(true);
-    std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> tasks{
-        {kv::DiskAddress{file.fd(), 0}, reinterpret_cast<kv::MemAddress>(buf.get())}};
-    auto ticket = kv::copyHostToDiskUnfenced(std::move(tasks), static_cast<ssize_t>(kPageBytes));
+    std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> writeTasks{
+        {kv::DiskAddress{file.fd(), 0}, reinterpret_cast<kv::MemAddress>(writeBuf.get())}};
+    auto ticket = kv::copyHostToDiskUnfenced(std::move(writeTasks), static_cast<ssize_t>(kLargeBytes));
 
-    auto lifetimeToken = std::make_shared<int>(42);
-    std::weak_ptr<int> weakToken = lifetimeToken;
-    ticket->onComplete(
-        [token = std::move(lifetimeToken), &cbCalls, &cbStatus](kv::DiskReadStatus status, int err)
-        {
-            EXPECT_EQ(err, 0);
-            cbStatus.store(static_cast<int>(status), std::memory_order_relaxed);
-            cbCalls.fetch_add(1, std::memory_order_relaxed);
-            static_cast<void>(token);
-        });
-    EXPECT_EQ(ticket->query(), kv::DiskReadStatus::kPending);
-    EXPECT_FALSE(weakToken.expired());
-    EXPECT_EQ(kv::pendingDiskWriteBytes(), kPageBytes);
+    EXPECT_EQ(ticket->query(), kv::DiskIoStatus::kPending);
+    EXPECT_EQ(kv::pendingDiskWriteBytes(), kLargeBytes);
 
     kv::setDiskIoPausedForTesting(false);
-    ASSERT_EQ(ticket->wait(), kv::DiskReadStatus::kOk);
-    // Callback must finish and drop its captured token before wait() returns.
-    EXPECT_EQ(cbCalls.load(), 1);
-    EXPECT_EQ(cbStatus.load(), static_cast<int>(kv::DiskReadStatus::kOk));
-    EXPECT_TRUE(weakToken.expired());
+    ASSERT_EQ(ticket->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_EQ(ticket->error(), 0);
     EXPECT_EQ(kv::pendingDiskWriteBytes(), 0U);
 
-    // Registering a callback after completion invokes it immediately.
-    int lateCalls = 0;
-    ticket->onComplete(
-        [&lateCalls](kv::DiskReadStatus status, int err)
-        {
-            EXPECT_EQ(status, kv::DiskReadStatus::kOk);
-            EXPECT_EQ(err, 0);
-            ++lateCalls;
-        });
-    EXPECT_EQ(lateCalls, 1);
+    std::vector<kv::Task<kv::MemAddress, kv::DiskAddress>> readTasks{
+        {reinterpret_cast<kv::MemAddress>(readBuf.get()), kv::DiskAddress{file.fd(), 0}}};
+    auto readTicket = kv::copyDiskToHostUnfenced(std::move(readTasks), static_cast<ssize_t>(kLargeBytes));
+    ASSERT_EQ(readTicket->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_EQ(std::memcmp(writeBuf.get(), readBuf.get(), kLargeBytes), 0);
+
+    auto const stats = kv::getAndResetDiskIoPoolStats();
+    EXPECT_EQ(stats.writeOps, 2U);
+    EXPECT_EQ(stats.readOps, 2U);
 }
 
 TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
@@ -343,34 +437,40 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> badWrite{
         {kv::DiskAddress{file.fd(), 0}, reinterpret_cast<kv::MemAddress>(writeBuf.get())}};
     auto failWriteTicket = kv::copyHostToDiskUnfenced(std::move(badWrite), static_cast<ssize_t>(kPageBytes));
-    EXPECT_EQ(failWriteTicket->wait(), kv::DiskReadStatus::kFailed);
+    EXPECT_EQ(failWriteTicket->wait(), kv::DiskIoStatus::kFailed);
     EXPECT_EQ(failWriteTicket->error(), EIO);
     EXPECT_TRUE(kv::consumeFailedDiskWrite(file.fd(), 0));
     EXPECT_FALSE(kv::consumeFailedDiskWrite(file.fd(), 0));
 
-    // Clean write succeeds and supersedes previous failure.
+    // A subsequent clean write clears an unconsumed failure record via forgetFailedDiskWrites().
+    kv::injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1);
+    std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> unconsumedBadWrite{
+        {kv::DiskAddress{file.fd(), 0}, reinterpret_cast<kv::MemAddress>(writeBuf.get())}};
+    auto failAgainTicket = kv::copyHostToDiskUnfenced(std::move(unconsumedBadWrite), static_cast<ssize_t>(kPageBytes));
+    EXPECT_EQ(failAgainTicket->wait(), kv::DiskIoStatus::kFailed);
     std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> goodWrite{
         {kv::DiskAddress{file.fd(), 0}, reinterpret_cast<kv::MemAddress>(writeBuf.get())}};
     auto okWriteTicket = kv::copyHostToDiskUnfenced(std::move(goodWrite), static_cast<ssize_t>(kPageBytes));
-    ASSERT_EQ(okWriteTicket->wait(), kv::DiskReadStatus::kOk);
+    ASSERT_EQ(okWriteTicket->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_FALSE(kv::consumeFailedDiskWrite(file.fd(), 0));
 
     // Inject one read failure, then verify subsequent read succeeds.
     kv::injectDiskIoFaultsForTesting(/*readFailures=*/1, /*writeFailures=*/0);
     std::vector<kv::Task<kv::MemAddress, kv::DiskAddress>> badRead{
         {reinterpret_cast<kv::MemAddress>(readBuf.get()), kv::DiskAddress{file.fd(), 0}}};
     auto failReadTicket = kv::copyDiskToHostUnfenced(std::move(badRead), static_cast<ssize_t>(kPageBytes));
-    EXPECT_EQ(failReadTicket->wait(), kv::DiskReadStatus::kFailed);
+    EXPECT_EQ(failReadTicket->wait(), kv::DiskIoStatus::kFailed);
     EXPECT_EQ(failReadTicket->error(), EIO);
 
     std::vector<kv::Task<kv::MemAddress, kv::DiskAddress>> goodRead{
         {reinterpret_cast<kv::MemAddress>(readBuf.get()), kv::DiskAddress{file.fd(), 0}}};
     auto okReadTicket = kv::copyDiskToHostUnfenced(std::move(goodRead), static_cast<ssize_t>(kPageBytes));
-    ASSERT_EQ(okReadTicket->wait(), kv::DiskReadStatus::kOk);
+    ASSERT_EQ(okReadTicket->wait(), kv::DiskIoStatus::kOk);
     EXPECT_EQ(std::memcmp(writeBuf.get(), readBuf.get(), kPageBytes), 0);
 
     auto const stats = kv::getAndResetDiskIoPoolStats();
     EXPECT_EQ(stats.readErrors, 1U);
-    EXPECT_EQ(stats.writeErrors, 1U);
+    EXPECT_EQ(stats.writeErrors, 2U);
     EXPECT_EQ(stats.readBytes, kPageBytes);
     EXPECT_EQ(stats.writeBytes, kPageBytes);
 
@@ -379,7 +479,7 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     std::vector<kv::Task<kv::DiskAddress, kv::DiskAddress>> badCopy{
         {kv::DiskAddress{file.fd(), static_cast<ssize_t>(kPageBytes)}, kv::DiskAddress{file.fd(), 0}}};
     auto failCopyTicket = kv::copyDiskToDiskUnfenced(std::move(badCopy), static_cast<ssize_t>(kPageBytes));
-    EXPECT_EQ(failCopyTicket->wait(), kv::DiskReadStatus::kFailed);
+    EXPECT_EQ(failCopyTicket->wait(), kv::DiskIoStatus::kFailed);
     EXPECT_EQ(failCopyTicket->error(), EIO);
     EXPECT_TRUE(kv::consumeFailedDiskWrite(file.fd(), static_cast<ssize_t>(kPageBytes)));
     auto const copyStats = kv::getAndResetDiskIoPoolStats();
@@ -387,6 +487,20 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     EXPECT_EQ(copyStats.readErrors, 1U);
     EXPECT_EQ(copyStats.writeOps, 0U);
     EXPECT_EQ(copyStats.writeErrors, 0U);
+
+    // A disk-to-disk copy whose destination write fails counts a read success, a write error, and invalidates dst.
+    kv::injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1);
+    std::vector<kv::Task<kv::DiskAddress, kv::DiskAddress>> badCopyWrite{
+        {kv::DiskAddress{file.fd(), static_cast<ssize_t>(kPageBytes)}, kv::DiskAddress{file.fd(), 0}}};
+    auto failCopyWriteTicket = kv::copyDiskToDiskUnfenced(std::move(badCopyWrite), static_cast<ssize_t>(kPageBytes));
+    EXPECT_EQ(failCopyWriteTicket->wait(), kv::DiskIoStatus::kFailed);
+    EXPECT_EQ(failCopyWriteTicket->error(), EIO);
+    EXPECT_TRUE(kv::consumeFailedDiskWrite(file.fd(), static_cast<ssize_t>(kPageBytes)));
+    auto const copyWriteStats = kv::getAndResetDiskIoPoolStats();
+    EXPECT_EQ(copyWriteStats.readOps, 1U);
+    EXPECT_EQ(copyWriteStats.readErrors, 0U);
+    EXPECT_EQ(copyWriteStats.writeOps, 1U);
+    EXPECT_EQ(copyWriteStats.writeErrors, 1U);
 }
 
 TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequired)
@@ -408,12 +522,12 @@ TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequir
         writes = scope.takeWrites();
     }
     ASSERT_NE(writes, nullptr);
-    EXPECT_EQ(bgTicket->query(), kv::DiskReadStatus::kPending);
+    EXPECT_EQ(bgTicket->query(), kv::DiskIoStatus::kPending);
 
     // Promote to a required write so it finishes promptly without waiting for the 10-second background delay.
     auto const start = std::chrono::steady_clock::now();
     kv::promoteBackgroundDiskWrites(*writes);
-    ASSERT_EQ(bgTicket->wait(), kv::DiskReadStatus::kOk);
+    ASSERT_EQ(bgTicket->wait(), kv::DiskIoStatus::kOk);
     auto const elapsed = std::chrono::steady_clock::now() - start;
     EXPECT_LT(elapsed, std::chrono::seconds(5));
 
@@ -425,8 +539,24 @@ TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequir
 
 TEST_F(DiskIoPoolTest, BackgroundWriteBudgetAndPromoteCompactionPreservesRemainingWrites)
 {
-    constexpr size_t kExpectedBudget = size_t{16} << 30;
-    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kExpectedBudget);
+    EXPECT_EQ(kv::maxBackgroundDiskWriteBytes(), kv::kDefaultMaxBackgroundDiskWriteBytes);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kv::kDefaultMaxBackgroundDiskWriteBytes);
+
+    constexpr size_t kConfiguredBudget = size_t{16} << 30;
+    size_t const prevBudget = kv::setMaxBackgroundDiskWriteBytes(kConfiguredBudget);
+
+    struct BudgetRestoreGuard
+    {
+        size_t prev;
+
+        ~BudgetRestoreGuard()
+        {
+            kv::setMaxBackgroundDiskWriteBytes(prev);
+        }
+    } budgetGuard{prevBudget};
+
+    EXPECT_EQ(kv::maxBackgroundDiskWriteBytes(), kConfiguredBudget);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kConfiguredBudget);
 
     constexpr size_t kNumPagesPerBatch = 16;
     constexpr size_t kTotalPages = 3 * kNumPagesPerBatch;
@@ -475,18 +605,18 @@ TEST_F(DiskIoPoolTest, BackgroundWriteBudgetAndPromoteCompactionPreservesRemaini
             makeTasks(2 * kNumPagesPerBatch, kNumPagesPerBatch), static_cast<ssize_t>(kPageBytes));
     }
     ASSERT_NE(middleWrites, nullptr);
-    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kExpectedBudget - kTotalPages * kPageBytes);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kConfiguredBudget - kTotalPages * kPageBytes);
 
     // Promote only the middle transfer: it finishes promptly as required while t0 and t2 stay in mBackground.
     kv::promoteBackgroundDiskWrites(*middleWrites);
-    ASSERT_EQ(t1->wait(), kv::DiskReadStatus::kOk);
-    EXPECT_EQ(t0->query(), kv::DiskReadStatus::kPending);
-    EXPECT_EQ(t2->query(), kv::DiskReadStatus::kPending);
+    ASSERT_EQ(t1->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_EQ(t0->query(), kv::DiskIoStatus::kPending);
+    EXPECT_EQ(t2->query(), kv::DiskIoStatus::kPending);
 
     kv::delayBackgroundDiskWritesForTesting(0.0);
-    ASSERT_EQ(t0->wait(), kv::DiskReadStatus::kOk);
-    ASSERT_EQ(t2->wait(), kv::DiskReadStatus::kOk);
-    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kExpectedBudget);
+    ASSERT_EQ(t0->wait(), kv::DiskIoStatus::kOk);
+    ASSERT_EQ(t2->wait(), kv::DiskIoStatus::kOk);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kConfiguredBudget);
 
     for (size_t i = 0; i < kTotalPages; ++i)
     {

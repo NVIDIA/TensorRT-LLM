@@ -126,7 +126,7 @@ StagingBufferManager& CopyEngine::pageStagingManager() const
 }
 
 // Two-hop transfer via host staging buffer (e.g., GPU→Disk or Disk→GPU).
-// SrcTier → MidTier (staging) → DstTier. MidTier is the staging tier (HOST_MEM).
+// SrcTier → MidTier (staging) → DstTier.  MidTier is the staging tier (HOST_MEM).
 template <CacheTier DstTier, CacheTier MidTier, CacheTier SrcTier>
 static void twoHopTransfer(StagingBufferManager& manager, size_t numBytes, std::vector<CopyTask> const& tasks,
     CUstream stream, std::vector<std::shared_ptr<DiskIoTicket>>* taskTickets)
@@ -141,7 +141,7 @@ static void twoHopTransfer(StagingBufferManager& manager, size_t numBytes, std::
             : numBytes * remaining;
         // O_DIRECT requires staging pages aligned to kDirectIoAlignment when numBytes is a multiple of it.
         // The size granularity must be a multiple of the alignment.
-        size_t const alignment = numBytes % kDirectIoAlignment == 0 ? kDirectIoAlignment : 1;
+        size_t const alignment = directIoStagingAlignment(numBytes, 1);
         StagingBuffer buf = manager.acquire(numBytes, maxSize, numBytes, alignment, stream);
         MemAddress const addr = buf.address();
         size_t const n = buf.size() / numBytes;

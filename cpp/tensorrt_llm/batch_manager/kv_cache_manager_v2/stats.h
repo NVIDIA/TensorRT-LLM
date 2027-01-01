@@ -20,7 +20,6 @@
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/config.h"
-#include "kv_cache_manager_v2/utils/copyUtils.h"
 
 #include <algorithm>
 #include <cstdint>

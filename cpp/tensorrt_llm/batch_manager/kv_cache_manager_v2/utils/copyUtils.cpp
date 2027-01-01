@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/utils/math.h"
 #include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
@@ -40,204 +41,37 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
-namespace
-{
-
-constexpr auto kDeadContextWaitSlice = std::chrono::milliseconds(50);
-constexpr auto kDeadContextProbeInterval = std::chrono::milliseconds(250);
-
-std::atomic<bool> gCudaContextDead{false};
-std::atomic<CUcontext> gLastDiskLaunchCtx{nullptr};
-
-void recordDiskLaunchContext() noexcept
-{
-    CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx != nullptr)
-    {
-        gLastDiskLaunchCtx.store(ctx, std::memory_order_release);
-    }
-}
-
-bool isFatalCudaQueryResult(CUresult res) noexcept
-{
-    return res != CUDA_SUCCESS && res != CUDA_ERROR_NOT_READY && res != CUDA_ERROR_NOT_INITIALIZED
-        && res != CUDA_ERROR_DEINITIALIZED;
-}
-
-bool checkAndLatchDeadCudaContext() noexcept
-{
-    if (gCudaContextDead.load(std::memory_order_acquire))
-    {
-        return true;
-    }
-    CUcontext ctx = nullptr;
-    CUresult const curRes = cuCtxGetCurrent(&ctx);
-    CUresult probeRes = CUDA_SUCCESS;
-    if (curRes != CUDA_SUCCESS)
-    {
-        probeRes = curRes;
-    }
-    else if (ctx != nullptr)
-    {
-        probeRes = cuStreamQuery(nullptr);
-    }
-    else if (CUcontext const saved = gLastDiskLaunchCtx.load(std::memory_order_acquire); saved != nullptr)
-    {
-        CUresult const pushRes = cuCtxPushCurrent(saved);
-        if (pushRes == CUDA_SUCCESS)
-        {
-            probeRes = cuStreamQuery(nullptr);
-            CUcontext popped = nullptr;
-            static_cast<void>(cuCtxPopCurrent(&popped));
-        }
-        else if (pushRes == CUDA_ERROR_CONTEXT_IS_DESTROYED || pushRes == CUDA_ERROR_INVALID_CONTEXT
-            || isFatalCudaQueryResult(pushRes))
-        {
-            probeRes = pushRes;
-        }
-    }
-    if (isFatalCudaQueryResult(probeRes))
-    {
-        bool expected = false;
-        if (gCudaContextDead.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
-        {
-            TLLM_LOG_ERROR(
-                "[kvCacheManagerV2Utils] sticky CUDA context error (%d) detected while waiting on disk I/O; "
-                "abandoning pending CUDA host-callback waits.",
-                static_cast<int>(probeRes));
-        }
-        return true;
-    }
-    return false;
-}
-
-} // namespace
-
-bool isDiskIoContextDead() noexcept
-{
-    return gCudaContextDead.load(std::memory_order_acquire);
-}
-
 // ---------------------------------------------------------------------------
 // DiskIoTicket
 // ---------------------------------------------------------------------------
 
-DiskReadStatus DiskIoTicket::wait() const noexcept
+DiskIoStatus DiskIoTicket::wait() const noexcept
 {
-    DiskReadStatus const current = query();
-    if (current != DiskReadStatus::kPending)
+    DiskIoStatus const current = query();
+    if (current != DiskIoStatus::kPending)
     {
         return current;
     }
-    if (mAwaitingCudaActivation.load(std::memory_order_acquire) && isDiskIoContextDead()
-        && mAwaitingCudaActivation.load(std::memory_order_acquire))
-    {
-        return DiskReadStatus::kFailed;
-    }
     std::unique_lock<std::mutex> lock(mMutex);
-    auto lastProbe = std::chrono::steady_clock::now();
-    while (query() == DiskReadStatus::kPending)
-    {
-        if (!mAwaitingCudaActivation.load(std::memory_order_acquire))
-        {
-            mCv.wait(lock, [this]() { return query() != DiskReadStatus::kPending; });
-            break;
-        }
-        if (isDiskIoContextDead() && mAwaitingCudaActivation.load(std::memory_order_acquire))
-        {
-            return DiskReadStatus::kFailed;
-        }
-        if (mCv.wait_for(lock, kDeadContextWaitSlice, [this]() { return query() != DiskReadStatus::kPending; }))
-        {
-            break;
-        }
-        auto const now = std::chrono::steady_clock::now();
-        if (now - lastProbe >= kDeadContextProbeInterval)
-        {
-            lastProbe = now;
-            if (mAwaitingCudaActivation.load(std::memory_order_acquire) && checkAndLatchDeadCudaContext()
-                && mAwaitingCudaActivation.load(std::memory_order_acquire))
-            {
-                return DiskReadStatus::kFailed;
-            }
-        }
-    }
+    mCv.wait(lock, [this]() { return query() != DiskIoStatus::kPending; });
     return query();
 }
 
-void DiskIoTicket::onComplete(CompletionCallback cb)
+void DiskIoTicket::complete(DiskIoStatus status, int err) noexcept
 {
-    if (!cb)
-    {
-        return;
-    }
-    DiskReadStatus doneStatus = DiskReadStatus::kPending;
-    int doneError = 0;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        doneStatus = static_cast<DiskReadStatus>(mStatus.load(std::memory_order_acquire));
-        if (doneStatus == DiskReadStatus::kPending)
-        {
-            mCallbacks.push_back(std::move(cb));
-            return;
-        }
-        doneError = mError.load(std::memory_order_acquire);
-    }
-    cb(doneStatus, doneError);
-}
-
-void DiskIoTicket::complete(DiskReadStatus status, int err) noexcept
-{
-    std::vector<CompletionCallback> callbacks;
-    {
-        std::lock_guard<std::mutex> lock(mMutex);
-        if (mCompleting || mStatus.load(std::memory_order_relaxed) != static_cast<int>(DiskReadStatus::kPending))
+        if (mStatus.load(std::memory_order_relaxed) != static_cast<int>(DiskIoStatus::kPending))
         {
             return;
         }
-        mCompleting = true;
         mError.store(err, std::memory_order_relaxed);
-        callbacks.swap(mCallbacks);
-    }
-    auto invokeAll = [status, err](std::vector<CompletionCallback>& list) noexcept
-    {
-        for (auto& cb : list)
-        {
-            if (cb)
-            {
-                try
-                {
-                    cb(status, err);
-                }
-                catch (std::exception const& e)
-                {
-                    TLLM_LOG_ERROR("[kvCacheManagerV2Utils] DiskIoTicket callback threw: %s\n", e.what());
-                }
-                catch (...)
-                {
-                    TLLM_LOG_ERROR("[kvCacheManagerV2Utils] DiskIoTicket callback threw unknown exception\n");
-                }
-            }
-        }
-    };
-    invokeAll(callbacks);
-    callbacks.clear();
-    {
-        std::unique_lock<std::mutex> lock(mMutex);
-        while (!mCallbacks.empty())
-        {
-            callbacks.swap(mCallbacks);
-            lock.unlock();
-            invokeAll(callbacks);
-            callbacks.clear();
-            lock.lock();
-        }
         mStatus.store(static_cast<int>(status), std::memory_order_release);
     }
     mCv.notify_all();
 }
 
-std::shared_ptr<DiskIoTicket> DiskIoTicket::makeCompleted(DiskReadStatus status, int err)
+std::shared_ptr<DiskIoTicket> DiskIoTicket::makeCompleted(DiskIoStatus status, int err)
 {
     auto ticket = std::make_shared<DiskIoTicket>();
     ticket->complete(status, err);
@@ -298,7 +132,7 @@ public:
         {
             mStorage.resize(needed);
             auto const raw = reinterpret_cast<uintptr_t>(mStorage.data());
-            mAligned = reinterpret_cast<std::byte*>((raw + kDirectIoAlignment - 1) & ~(kDirectIoAlignment - 1));
+            mAligned = reinterpret_cast<std::byte*>(roundUp(raw, kDirectIoAlignment));
         }
         return mAligned;
     }
@@ -447,38 +281,11 @@ void endSyncCallback() noexcept
     }
 }
 
-bool waitSyncCallbacksIdle() noexcept
+void waitSyncCallbacksIdle() noexcept
 {
     auto& state = diskIoGlobalState();
     std::unique_lock<std::mutex> lock(state.syncMutex);
-    auto lastProgress = std::chrono::steady_clock::now();
-    size_t lastCount = state.pendingSyncCallbacks;
-    while (state.pendingSyncCallbacks != 0)
-    {
-        if (isDiskIoContextDead())
-        {
-            return false;
-        }
-        if (state.syncIdleCv.wait_for(
-                lock, kDeadContextWaitSlice, [&state]() { return state.pendingSyncCallbacks == 0; }))
-        {
-            return true;
-        }
-        if (state.pendingSyncCallbacks != lastCount)
-        {
-            lastCount = state.pendingSyncCallbacks;
-            lastProgress = std::chrono::steady_clock::now();
-        }
-        else if (std::chrono::steady_clock::now() - lastProgress >= kDeadContextProbeInterval)
-        {
-            lastProgress = std::chrono::steady_clock::now();
-            if (checkAndLatchDeadCudaContext())
-            {
-                return false;
-            }
-        }
-    }
-    return true;
+    state.syncIdleCv.wait(lock, [&state]() { return state.pendingSyncCallbacks == 0; });
 }
 
 CUDA_CB void hostFnHostToHostCopy(void* userData) noexcept
@@ -503,10 +310,10 @@ namespace
 // transfer spreads over several workers and a read never waits long behind a write piece.
 constexpr ssize_t kDiskIoChunkBytes = ssize_t{4} << 20;
 
-// Cap background (write-through) bytes in flight so write-through cannot build an unbounded backlog.
-// An eviction can take back an in-flight copy slot and promote its remaining pieces via promoteBackgroundDiskWrites.
-// The 16 GiB cap absorbs write-through bursts without saturating NVMe write queues.
-constexpr size_t kMaxBackgroundDiskWriteBytes = size_t{16} << 30;
+// Cap background (write-through) bytes in flight so a write-through burst cannot build an unbounded backlog.
+// Default 1 GiB bounds the wait when an eviction takes back a fenced write-through copy; callers using unfenced
+// write-through may raise this cap via setMaxBackgroundDiskWriteBytes().
+std::atomic<size_t> gMaxBackgroundDiskWriteBytes{kDefaultMaxBackgroundDiskWriteBytes};
 
 // Pieces are served reads first, then required writes, then background writes. A piece that has waited longer than
 // its limit is served ahead of that order (at most every other piece while reads wait), so a steady stream of reads
@@ -523,7 +330,7 @@ thread_local BackgroundDiskWrites* tBackgroundDiskWrites = nullptr;
 
 // Completion flags: a ring of words in pinned, device-mapped host memory. Transfer t uses word t % kNumCompletionFlags
 // and is complete once the word is >= t.
-// 64 Ki words (512 KiB of pinned memory): far more than the transfers ever in flight, so launchDiskTransfer
+// 64 Ki words (512 KiB of pinned memory): far more than the transfers ever in flight, so launchDiskTransferFenced
 // rarely has to wait before reusing a word.
 constexpr uint64_t kNumCompletionFlags = uint64_t{1} << 16;
 
@@ -543,7 +350,8 @@ std::atomic_ref<uint64_t> flagWord(CompletionFlags const& flags, uint64_t ticket
     return std::atomic_ref<uint64_t>(flags.host[ticket % kNumCompletionFlags]);
 }
 
-// nullptr when 64-bit stream memory operations are unavailable; transfers then run in the callback.
+// nullptr when 64-bit stream memory operations are unavailable; fenced async transfers then wait in the stream
+// callback.
 CompletionFlags* completionFlags() noexcept
 {
     static CompletionFlags* const instance = []() -> CompletionFlags*
@@ -612,7 +420,7 @@ struct DiskTransfer
     std::atomic<size_t> backgroundBudgetBytes{0};
     // Nonzero for write/copy transfers: its share of DiskIoGlobalState::pendingWriteBytes.
     std::atomic<uint64_t> pendingWriteTrackedBytes{0};
-    // A background write served as a required one (promoteBackgroundDiskWrites); guarded by pool lock when async.
+    // A background write served as a required one (promoteBackgroundDiskWrites); written under the pool mutex.
     std::atomic<bool> promoted{false};
     std::vector<Task<MemAddress, DiskAddress>> reads;
     std::vector<Task<DiskAddress, MemAddress>> writes;
@@ -621,12 +429,16 @@ struct DiskTransfer
     uint64_t flagTicket = 0; // 0: unfenced or synchronous fallback (no GPU completion flag)
     std::shared_ptr<DiskIoTicket> ioTicket;
     std::atomic<size_t> remaining{0};
-    std::atomic<bool> ok{true};
     std::atomic<int> firstError{0};
 
     [[nodiscard]] bool isRead() const noexcept
     {
         return kind == TransferKind::kRead;
+    }
+
+    [[nodiscard]] bool hasFailed() const noexcept
+    {
+        return firstError.load(std::memory_order_acquire) != 0;
     }
 
     [[nodiscard]] size_t numTasks() const noexcept
@@ -652,10 +464,45 @@ struct DiskTransfer
         }
     }
 
+    static void recordReadStats(DiskIoGlobalState& stats, uint64_t len, int err) noexcept
+    {
+        stats.readOps.fetch_add(1, std::memory_order_relaxed);
+        if (err == 0)
+        {
+            stats.readBytes.fetch_add(len, std::memory_order_relaxed);
+        }
+        else
+        {
+            stats.readErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void recordWriteStats(DiskIoGlobalState& stats, uint64_t len, int err) const noexcept
+    {
+        stats.writeOps.fetch_add(1, std::memory_order_relaxed);
+        if (err == 0)
+        {
+            stats.writeBytes.fetch_add(len, std::memory_order_relaxed);
+            if (isBackground && !promoted.load(std::memory_order_acquire))
+            {
+                stats.backgroundWriteBytes.fetch_add(len, std::memory_order_relaxed);
+            }
+            else
+            {
+                stats.requiredWriteBytes.fetch_add(len, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            stats.writeErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     int runPiece(size_t task, ssize_t offset, ssize_t length, AlignedBounceBuffer& bounce) noexcept
     {
         auto& stats = diskIoGlobalState();
         int64_t const startNs = steadyClockNanos();
+        auto const len = static_cast<uint64_t>(length);
         int err = 0;
         if (kind == TransferKind::kRead)
         {
@@ -663,17 +510,9 @@ struct DiskTransfer
             err = takeInjectedReadFailure()
                 ? EIO
                 : diskReadAll(t.src.fd, t.src.pos + offset, reinterpret_cast<std::byte*>(t.dst) + offset, length);
-            uint64_t const busyNs = static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs));
-            stats.busyTimeNs.fetch_add(busyNs, std::memory_order_relaxed);
-            stats.readOps.fetch_add(1, std::memory_order_relaxed);
-            if (err == 0)
-            {
-                stats.readBytes.fetch_add(static_cast<uint64_t>(length), std::memory_order_relaxed);
-            }
-            else
-            {
-                stats.readErrors.fetch_add(1, std::memory_order_relaxed);
-            }
+            stats.busyTimeNs.fetch_add(
+                static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs)), std::memory_order_relaxed);
+            recordReadStats(stats, len, err);
             return err;
         }
         if (kind == TransferKind::kWrite)
@@ -682,25 +521,11 @@ struct DiskTransfer
             err = takeInjectedWriteFailure() ? EIO
                                              : diskWriteAll(t.dst.fd, t.dst.pos + offset,
                                                  reinterpret_cast<std::byte const*>(t.src) + offset, length);
-            uint64_t const busyNs = static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs));
-            stats.busyTimeNs.fetch_add(busyNs, std::memory_order_relaxed);
-            stats.writeOps.fetch_add(1, std::memory_order_relaxed);
-            if (err == 0)
+            stats.busyTimeNs.fetch_add(
+                static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs)), std::memory_order_relaxed);
+            recordWriteStats(stats, len, err);
+            if (err != 0)
             {
-                auto const len = static_cast<uint64_t>(length);
-                stats.writeBytes.fetch_add(len, std::memory_order_relaxed);
-                if (isBackground && !promoted.load(std::memory_order_acquire))
-                {
-                    stats.backgroundWriteBytes.fetch_add(len, std::memory_order_relaxed);
-                }
-                else
-                {
-                    stats.requiredWriteBytes.fetch_add(len, std::memory_order_relaxed);
-                }
-            }
-            else
-            {
-                stats.writeErrors.fetch_add(1, std::memory_order_relaxed);
                 // Recorded before finish() publishes completion, so whoever waits on the transfer sees the failure.
                 recordFailedDiskWrite(t.dst.fd, t.dst.pos);
             }
@@ -733,40 +558,15 @@ struct DiskTransfer
             writeErr = takeInjectedWriteFailure() ? EIO : diskWriteAll(t.dst.fd, t.dst.pos + offset, buf, length);
             err = writeErr;
         }
-        uint64_t const busyNs = static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs));
-        stats.busyTimeNs.fetch_add(busyNs, std::memory_order_relaxed);
-        auto const len = static_cast<uint64_t>(length);
+        stats.busyTimeNs.fetch_add(
+            static_cast<uint64_t>(std::max<int64_t>(0, steadyClockNanos() - startNs)), std::memory_order_relaxed);
         if (attemptedRead)
         {
-            stats.readOps.fetch_add(1, std::memory_order_relaxed);
-            if (readErr == 0)
-            {
-                stats.readBytes.fetch_add(len, std::memory_order_relaxed);
-            }
-            else
-            {
-                stats.readErrors.fetch_add(1, std::memory_order_relaxed);
-            }
+            recordReadStats(stats, len, readErr);
         }
         if (attemptedWrite)
         {
-            stats.writeOps.fetch_add(1, std::memory_order_relaxed);
-            if (writeErr == 0)
-            {
-                stats.writeBytes.fetch_add(len, std::memory_order_relaxed);
-                if (isBackground && !promoted.load(std::memory_order_acquire))
-                {
-                    stats.backgroundWriteBytes.fetch_add(len, std::memory_order_relaxed);
-                }
-                else
-                {
-                    stats.requiredWriteBytes.fetch_add(len, std::memory_order_relaxed);
-                }
-            }
-            else
-            {
-                stats.writeErrors.fetch_add(1, std::memory_order_relaxed);
-            }
+            recordWriteStats(stats, len, writeErr);
         }
         if (err != 0)
         {
@@ -779,7 +579,7 @@ struct DiskTransfer
     //! recorded as failed like the piece that failed, as the synchronous path does for the tasks after a failure.
     int runPieceUnlessFailed(size_t task, ssize_t offset, ssize_t length, AlignedBounceBuffer& bounce) noexcept
     {
-        if (ok.load(std::memory_order_acquire))
+        if (!hasFailed())
         {
             return runPiece(task, offset, length, bounce);
         }
@@ -818,14 +618,12 @@ struct DiskTransfer
         int const code = err != 0 ? err : EIO;
         int expected = 0;
         firstError.compare_exchange_strong(expected, code, std::memory_order_acq_rel);
-        ok.store(false, std::memory_order_release);
     }
 
     void finish() noexcept
     {
-        bool const succeeded = ok.load(std::memory_order_acquire);
-        int const recordedErr = firstError.load(std::memory_order_acquire);
-        int const err = succeeded ? 0 : (recordedErr != 0 ? recordedErr : EIO);
+        int const err = firstError.load(std::memory_order_acquire);
+        bool const succeeded = err == 0;
         if (!succeeded)
         {
             TLLM_LOG_ERROR(kind == TransferKind::kRead
@@ -836,7 +634,7 @@ struct DiskTransfer
         releaseTrackedBytes();
         if (ioTicket)
         {
-            ioTicket->complete(succeeded ? DiskReadStatus::kOk : DiskReadStatus::kFailed, err);
+            ioTicket->complete(succeeded ? DiskIoStatus::kOk : DiskIoStatus::kFailed, err);
         }
         if (flagTicket != 0)
         {
@@ -853,15 +651,13 @@ struct DiskTransfer
         }
     }
 
-    void failLaunch(int err) noexcept
+    void failBeforeRunning(int err) noexcept
     {
         recordAllDestinationsFailed();
         recordFailure(err);
-        releaseTrackedBytes();
-        if (ioTicket)
-        {
-            ioTicket->complete(DiskReadStatus::kFailed, err != 0 ? err : EIO);
-        }
+        remaining.store(0, std::memory_order_release);
+        finish();
+        remaining.notify_all();
     }
 };
 
@@ -949,40 +745,10 @@ public:
         return static_cast<uint64_t>(mReads.size() + mWrites.size() + mBackground.size());
     }
 
-    bool waitIdle() noexcept
+    void waitIdle() noexcept
     {
         std::unique_lock<std::mutex> lock(mMutex);
-        auto lastProgress = std::chrono::steady_clock::now();
-        size_t lastInFlight = mInFlight;
-        size_t lastPending = mPendingActivations;
-        while (mInFlight != 0 || mPendingActivations != 0)
-        {
-            if (mPendingActivations != 0 && isDiskIoContextDead())
-            {
-                return false;
-            }
-            if (mIdleCv.wait_for(
-                    lock, kDeadContextWaitSlice, [this] { return mInFlight == 0 && mPendingActivations == 0; }))
-            {
-                return true;
-            }
-            if (mInFlight != lastInFlight || mPendingActivations != lastPending)
-            {
-                lastInFlight = mInFlight;
-                lastPending = mPendingActivations;
-                lastProgress = std::chrono::steady_clock::now();
-            }
-            else if (!mPaused && mPendingActivations != 0
-                && std::chrono::steady_clock::now() - lastProgress >= kDeadContextProbeInterval)
-            {
-                lastProgress = std::chrono::steady_clock::now();
-                if (checkAndLatchDeadCudaContext())
-                {
-                    return false;
-                }
-            }
-        }
-        return true;
+        mIdleCv.wait(lock, [this]() { return mInFlight == 0 && mPendingActivations == 0; });
     }
 
     // Called from a stream callback or directly on the host: must not call CUDA APIs or block on I/O.
@@ -1039,11 +805,7 @@ public:
         {
             // Retire the host ticket and stream fence before clearing mPendingActivations so waitForDiskIo()
             // cannot return early and fenced streams never hang.
-            transfer->recordAllDestinationsFailed();
-            transfer->recordFailure(ENOMEM);
-            transfer->remaining.store(0, std::memory_order_release);
-            transfer->remaining.notify_all();
-            transfer->finish();
+            transfer->failBeforeRunning(ENOMEM);
             if (fromPendingActivation)
             {
                 cancelPendingActivation();
@@ -1203,7 +965,7 @@ private:
     std::chrono::steady_clock::duration mBackgroundDelay{0}; // testing only: delayBackgroundDiskWritesForTesting
     std::deque<Piece> mReads;                                // restores: on the critical path
     std::deque<Piece> mWrites;                               // required evictions to disk
-    std::deque<Piece> mBackground;                           // write-through and reserve writes
+    std::deque<Piece> mBackground;                           // write-through and explicit background writes
 };
 
 // Set once by configureAsyncDiskIo, before gAsyncDiskIoThreads. Intentionally leaked: detached workers may
@@ -1225,17 +987,27 @@ struct BackgroundDiskWrites
 namespace
 {
 
+thread_local bool tInjectCallbackError = false;
+
 struct DiskLaunch
 {
     std::shared_ptr<DiskTransfer> transfer;
+    bool injectError = false;
 };
 
-CUDA_CB void hostFnSubmitDiskTransfer(void* userData) noexcept
+CUresult effectiveCallbackStatus(DiskLaunch const& launch, CUresult status) noexcept
+{
+    return launch.injectError && status == CUDA_SUCCESS ? CUDA_ERROR_ILLEGAL_ADDRESS : status;
+}
+
+CUDA_CB void hostFnSubmitDiskTransfer(CUstream /*stream*/, CUresult status, void* userData) noexcept
 {
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
-    if (launch->transfer->ioTicket)
+    if (effectiveCallbackStatus(*launch, status) != CUDA_SUCCESS)
     {
-        launch->transfer->ioTicket->markCudaActivated();
+        launch->transfer->failBeforeRunning(EIO);
+        diskIoPool().cancelPendingActivation();
+        return;
     }
     diskIoPool().submit(launch->transfer, /*fromPendingActivation=*/true);
 }
@@ -1251,34 +1023,39 @@ void waitForTransfer(DiskTransfer const& transfer) noexcept
 }
 
 // Fallback without stream memory operations: still parallel, but the callback waits for the transfer.
-CUDA_CB void hostFnRunDiskTransfer(void* userData) noexcept
+CUDA_CB void hostFnRunDiskTransfer(CUstream /*stream*/, CUresult status, void* userData) noexcept
 {
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     auto const transfer = launch->transfer;
-    if (transfer->ioTicket)
+    if (effectiveCallbackStatus(*launch, status) != CUDA_SUCCESS)
     {
-        transfer->ioTicket->markCudaActivated();
+        transfer->failBeforeRunning(EIO);
+        diskIoPool().cancelPendingActivation();
+        return;
     }
     diskIoPool().submit(transfer, /*fromPendingActivation=*/true);
     waitForTransfer(*transfer);
 }
 
 // Runs after hostFnSubmitDiskTransfer on the same stream, so the transfer's pieces are already counted.
-CUDA_CB void hostFnWaitDiskTransfer(void* userData) noexcept
+CUDA_CB void hostFnWaitDiskTransfer(CUstream /*stream*/, CUresult /*status*/, void* userData) noexcept
 {
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     waitForTransfer(*launch->transfer);
 }
 
 // Synchronous path (used when no disk I/O pool is running, disk_io_threads == 0).
-CUDA_CB void hostFnSyncDiskTransfer(void* userData) noexcept
+CUDA_CB void hostFnSyncDiskTransfer(CUstream /*stream*/, CUresult status, void* userData) noexcept
 {
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
-    if (launch->transfer->ioTicket)
+    if (effectiveCallbackStatus(*launch, status) != CUDA_SUCCESS)
     {
-        launch->transfer->ioTicket->markCudaActivated();
+        launch->transfer->failBeforeRunning(EIO);
     }
-    runTransferSynchronously(*launch->transfer);
+    else
+    {
+        runTransferSynchronously(*launch->transfer);
+    }
     endSyncCallback();
 }
 
@@ -1287,48 +1064,43 @@ bool asyncDiskIo() noexcept
     return gAsyncDiskIoThreads.load(std::memory_order_acquire) > 0;
 }
 
+template <typename BeginFn, typename CancelFn>
+CUresult enqueueDiskCallback(CUstream stream, CUstreamCallback fn, std::shared_ptr<DiskTransfer> const& transfer,
+    BeginFn&& begin, CancelFn&& cancel) noexcept
+{
+    bool const injectError = std::exchange(tInjectCallbackError, false);
+    std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer, injectError});
+    if (!launch)
+    {
+        transfer->failBeforeRunning(ENOMEM);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    begin();
+    CUresult const result = cuStreamAddCallback(stream, fn, launch.get(), 0);
+    if (result == CUDA_SUCCESS)
+    {
+        static_cast<void>(launch.release()); // owned by the callback now
+        return CUDA_SUCCESS;
+    }
+    cancel();
+    transfer->failBeforeRunning(EIO);
+    return result;
+}
+
 CUresult launchDiskTransferFenced(std::shared_ptr<DiskTransfer> transfer, CUstream stream) noexcept
 {
-    recordDiskLaunchContext();
     if (!asyncDiskIo())
     {
-        std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer});
-        if (!launch)
-        {
-            transfer->failLaunch(ENOMEM);
-            return CUDA_ERROR_OUT_OF_MEMORY;
-        }
-        beginSyncCallback();
-        CUresult const result = cuLaunchHostFunc(stream, hostFnSyncDiskTransfer, launch.get());
-        if (result == CUDA_SUCCESS)
-        {
-            static_cast<void>(launch.release());
-            return CUDA_SUCCESS;
-        }
-        endSyncCallback();
-        transfer->failLaunch(EIO);
-        return result;
+        return enqueueDiskCallback(stream, hostFnSyncDiskTransfer, transfer, beginSyncCallback, endSyncCallback);
     }
+
+    auto const beginPool = []() noexcept { diskIoPool().beginPendingActivation(); };
+    auto const cancelPool = []() noexcept { diskIoPool().cancelPendingActivation(); };
 
     CompletionFlags* const flags = completionFlags();
     if (flags == nullptr)
     {
-        std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer});
-        if (!launch)
-        {
-            transfer->failLaunch(ENOMEM);
-            return CUDA_ERROR_OUT_OF_MEMORY;
-        }
-        diskIoPool().beginPendingActivation();
-        CUresult const result = cuLaunchHostFunc(stream, hostFnRunDiskTransfer, launch.get());
-        if (result == CUDA_SUCCESS)
-        {
-            static_cast<void>(launch.release());
-            return CUDA_SUCCESS;
-        }
-        diskIoPool().cancelPendingActivation();
-        transfer->failLaunch(EIO);
-        return result;
+        return enqueueDiskCallback(stream, hostFnRunDiskTransfer, transfer, beginPool, cancelPool);
     }
     uint64_t const ticket = flags->nextTicket.fetch_add(1);
     if (ticket > kNumCompletionFlags)
@@ -1342,61 +1114,36 @@ CUresult launchDiskTransferFenced(std::shared_ptr<DiskTransfer> transfer, CUstre
         }
     }
     transfer->flagTicket = ticket;
-    auto const submitted = transfer;
-    std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{std::move(transfer)});
-    if (!launch)
-    {
-        submitted->failLaunch(ENOMEM);
-        auto word = flagWord(*flags, ticket);
-        word.store(ticket, std::memory_order_release);
-        word.notify_all();
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    diskIoPool().beginPendingActivation();
-    if (CUresult const result = cuLaunchHostFunc(stream, hostFnSubmitDiskTransfer, launch.get());
+    if (CUresult const result = enqueueDiskCallback(stream, hostFnSubmitDiskTransfer, transfer, beginPool, cancelPool);
         result != CUDA_SUCCESS)
     {
-        diskIoPool().cancelPendingActivation();
-        submitted->failLaunch(EIO);
-        // Retire the ticket, or the transfer that reuses its word after the ring wraps would wait forever.
-        auto word = flagWord(*flags, ticket);
-        word.store(ticket, std::memory_order_release);
-        word.notify_all();
         return result;
     }
-    static_cast<void>(launch.release()); // owned by the callback now
     CUresult const waitResult = cuStreamWaitValue64(
         stream, flags->device + (ticket % kNumCompletionFlags) * sizeof(uint64_t), ticket, CU_STREAM_WAIT_VALUE_GEQ);
     if (waitResult == CUDA_SUCCESS)
     {
         return CUDA_SUCCESS;
     }
-    // The transfer will run regardless, so the stream must not move past it: wait in a host function instead.
-    std::unique_ptr<DiskLaunch> waitLaunch(new (std::nothrow) DiskLaunch{submitted});
-    if (!waitLaunch || cuLaunchHostFunc(stream, hostFnWaitDiskTransfer, waitLaunch.get()) != CUDA_SUCCESS)
+    // The transfer will run regardless, so the stream must not move past it: wait in a stream callback instead.
+    std::unique_ptr<DiskLaunch> waitLaunch(new (std::nothrow) DiskLaunch{transfer, false});
+    if (!waitLaunch || cuStreamAddCallback(stream, hostFnWaitDiskTransfer, waitLaunch.get(), 0) != CUDA_SUCCESS)
     {
-        // Neither fence could be installed after activation was queued: drain before returning so the caller cannot
-        // recycle staging or destination buffers while workers still access them.
-        if (cuStreamSynchronize(stream) == CUDA_SUCCESS)
-        {
-            static_cast<void>(submitted->ioTicket->wait());
-        }
+        // Drain the stream and ticket so callers cannot reuse buffers while workers still access them.
+        static_cast<void>(cuStreamSynchronize(stream));
+        static_cast<void>(transfer->ioTicket->wait());
         return waitResult;
     }
     static_cast<void>(waitLaunch.release());
     TLLM_LOG_WARNING(
-        "[kvCacheManagerV2Utils] cuStreamWaitValue64 failed (%d); the stream waits for the disk transfer in a host "
-        "function",
+        "[kvCacheManagerV2Utils] cuStreamWaitValue64 failed (%d); the stream waits for the disk transfer in a stream "
+        "callback",
         static_cast<int>(waitResult));
     return CUDA_SUCCESS;
 }
 
 CUresult launchDiskTransferUnfenced(std::shared_ptr<DiskTransfer> transfer, CUstream stream) noexcept
 {
-    if (stream != nullptr)
-    {
-        recordDiskLaunchContext();
-    }
     if (asyncDiskIo())
     {
         if (stream == nullptr)
@@ -1404,64 +1151,35 @@ CUresult launchDiskTransferUnfenced(std::shared_ptr<DiskTransfer> transfer, CUst
             diskIoPool().submit(transfer, /*fromPendingActivation=*/false);
             return CUDA_SUCCESS;
         }
-        std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer});
-        if (!launch)
-        {
-            transfer->failLaunch(ENOMEM);
-            return CUDA_ERROR_OUT_OF_MEMORY;
-        }
-        diskIoPool().beginPendingActivation();
-        CUresult const result = cuLaunchHostFunc(stream, hostFnSubmitDiskTransfer, launch.get());
-        if (result == CUDA_SUCCESS)
-        {
-            static_cast<void>(launch.release());
-            return CUDA_SUCCESS;
-        }
-        diskIoPool().cancelPendingActivation();
-        transfer->failLaunch(EIO);
-        return result;
+        return enqueueDiskCallback(
+            stream, hostFnSubmitDiskTransfer, transfer, []() noexcept { diskIoPool().beginPendingActivation(); },
+            []() noexcept { diskIoPool().cancelPendingActivation(); });
     }
     if (stream == nullptr)
     {
         runTransferSynchronously(*transfer);
         return CUDA_SUCCESS;
     }
-    std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer});
-    if (!launch)
-    {
-        transfer->failLaunch(ENOMEM);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    beginSyncCallback();
-    CUresult const result = cuLaunchHostFunc(stream, hostFnSyncDiskTransfer, launch.get());
-    if (result == CUDA_SUCCESS)
-    {
-        static_cast<void>(launch.release());
-        return CUDA_SUCCESS;
-    }
-    endSyncCallback();
-    transfer->failLaunch(EIO);
-    return result;
+    return enqueueDiskCallback(stream, hostFnSyncDiskTransfer, transfer, beginSyncCallback, endSyncCallback);
 }
 
-std::shared_ptr<DiskTransfer> makeReadTransfer(
-    std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, bool awaitingCudaActivation)
+std::shared_ptr<DiskTransfer> makeReadTransfer(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes)
 {
     auto transfer = std::make_shared<DiskTransfer>();
     transfer->kind = TransferKind::kRead;
     transfer->reads = std::move(tasks);
     transfer->numBytes = numBytes;
-    transfer->ioTicket = std::make_shared<DiskIoTicket>(awaitingCudaActivation);
+    transfer->ioTicket = std::make_shared<DiskIoTicket>();
     return transfer;
 }
 
 std::shared_ptr<DiskTransfer> makeWriteTransfer(
-    std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, bool isBackground, bool awaitingCudaActivation)
+    std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, bool isBackground)
 {
     auto transfer = std::make_shared<DiskTransfer>();
     transfer->kind = TransferKind::kWrite;
     transfer->numBytes = numBytes;
-    transfer->ioTicket = std::make_shared<DiskIoTicket>(awaitingCudaActivation);
+    transfer->ioTicket = std::make_shared<DiskIoTicket>();
     size_t const totalBytes = static_cast<size_t>(numBytes) * tasks.size();
     transfer->pendingWriteTrackedBytes.store(totalBytes, std::memory_order_relaxed);
     diskIoGlobalState().pendingWriteBytes.fetch_add(totalBytes, std::memory_order_relaxed);
@@ -1485,13 +1203,13 @@ std::shared_ptr<DiskTransfer> makeWriteTransfer(
 }
 
 std::shared_ptr<DiskTransfer> makeCopyTransfer(
-    std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, bool isBackground, bool awaitingCudaActivation)
+    std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, bool isBackground)
 {
     auto transfer = std::make_shared<DiskTransfer>();
     transfer->kind = TransferKind::kCopy;
-    transfer->isBackground = isBackground || tBackgroundDiskWrites != nullptr;
+    transfer->isBackground = isBackground;
     transfer->numBytes = numBytes;
-    transfer->ioTicket = std::make_shared<DiskIoTicket>(awaitingCudaActivation);
+    transfer->ioTicket = std::make_shared<DiskIoTicket>();
     size_t const totalBytes = static_cast<size_t>(numBytes) * tasks.size();
     transfer->pendingWriteTrackedBytes.store(totalBytes, std::memory_order_relaxed);
     diskIoGlobalState().pendingWriteBytes.fetch_add(totalBytes, std::memory_order_relaxed);
@@ -1550,14 +1268,25 @@ void promoteBackgroundDiskWrites(BackgroundDiskWrites const& writes) noexcept
     }
 }
 
+size_t maxBackgroundDiskWriteBytes() noexcept
+{
+    return gMaxBackgroundDiskWriteBytes.load(std::memory_order_relaxed);
+}
+
+size_t setMaxBackgroundDiskWriteBytes(size_t maxBytes) noexcept
+{
+    return gMaxBackgroundDiskWriteBytes.exchange(maxBytes, std::memory_order_relaxed);
+}
+
 size_t backgroundDiskWriteBudget() noexcept
 {
     if (!asyncDiskIo())
     {
         return 0;
     }
+    size_t const limit = gMaxBackgroundDiskWriteBytes.load(std::memory_order_relaxed);
     size_t const issued = gBackgroundDiskWriteBytes.load(std::memory_order_relaxed);
-    return issued < kMaxBackgroundDiskWriteBytes ? kMaxBackgroundDiskWriteBytes - issued : 0;
+    return issued < limit ? limit - issued : 0;
 }
 
 bool consumeFailedDiskWrite(int fd, ssize_t pos) noexcept
@@ -1582,6 +1311,11 @@ void injectDiskIoFaultsForTesting(uint64_t readFailures, uint64_t writeFailures)
 {
     gInjectedReadFailures.store(readFailures, std::memory_order_relaxed);
     gInjectedWriteFailures.store(writeFailures, std::memory_order_relaxed);
+}
+
+void injectDiskIoCallbackErrorForTesting() noexcept
+{
+    tInjectCallbackError = true;
 }
 
 void setDiskIoPausedForTesting(bool paused) noexcept
@@ -1625,14 +1359,13 @@ uint64_t pendingDiskWriteBytes() noexcept
     return diskIoGlobalState().pendingWriteBytes.load(std::memory_order_relaxed);
 }
 
-bool waitForDiskIo() noexcept
+void waitForDiskIo() noexcept
 {
-    bool ok = waitSyncCallbacksIdle();
+    waitSyncCallbacksIdle();
     if (asyncDiskIo())
     {
-        ok = diskIoPool().waitIdle() && ok;
+        diskIoPool().waitIdle();
     }
-    return ok;
 }
 
 void configureAsyncDiskIo(size_t numThreads) noexcept
@@ -1694,8 +1427,7 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
             }
             return CUDA_SUCCESS;
         }
-        auto transfer
-            = makeCopyTransfer(std::move(tasks), numBytes, /*isBackground=*/false, /*awaitingCudaActivation=*/true);
+        auto transfer = makeCopyTransfer(std::move(tasks), numBytes, /*isBackground=*/false);
         auto ticket = transfer->ioTicket;
         CUresult const result = launchDiskTransferFenced(std::move(transfer), stream);
         if (outTicket != nullptr)
@@ -1728,7 +1460,7 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
             }
             return CUDA_SUCCESS;
         }
-        auto transfer = makeReadTransfer(std::move(tasks), numBytes, /*awaitingCudaActivation=*/true);
+        auto transfer = makeReadTransfer(std::move(tasks), numBytes);
         auto ticket = transfer->ioTicket;
         CUresult const result = launchDiskTransferFenced(std::move(transfer), stream);
         if (outTicket != nullptr)
@@ -1762,8 +1494,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
             }
             return CUDA_SUCCESS;
         }
-        auto transfer
-            = makeWriteTransfer(std::move(tasks), numBytes, /*isBackground=*/false, /*awaitingCudaActivation=*/true);
+        auto transfer = makeWriteTransfer(std::move(tasks), numBytes, /*isBackground=*/false);
         auto ticket = transfer->ioTicket;
         CUresult const result = launchDiskTransferFenced(std::move(transfer), stream);
         if (outTicket != nullptr)
@@ -1785,7 +1516,7 @@ std::shared_ptr<DiskIoTicket> copyDiskToHostUnfenced(
     {
         return DiskIoTicket::makeCompleted();
     }
-    auto transfer = makeReadTransfer(std::move(tasks), numBytes, /*awaitingCudaActivation=*/stream != nullptr);
+    auto transfer = makeReadTransfer(std::move(tasks), numBytes);
     auto ticket = transfer->ioTicket;
     cuCheck(launchDiskTransferUnfenced(std::move(transfer), stream));
     return ticket;
@@ -1799,8 +1530,7 @@ std::shared_ptr<DiskIoTicket> copyHostToDiskUnfenced(
     {
         return DiskIoTicket::makeCompleted();
     }
-    auto transfer
-        = makeWriteTransfer(std::move(tasks), numBytes, isBackground, /*awaitingCudaActivation=*/stream != nullptr);
+    auto transfer = makeWriteTransfer(std::move(tasks), numBytes, isBackground);
     auto ticket = transfer->ioTicket;
     cuCheck(launchDiskTransferUnfenced(std::move(transfer), stream));
     return ticket;
@@ -1814,8 +1544,7 @@ std::shared_ptr<DiskIoTicket> copyDiskToDiskUnfenced(
     {
         return DiskIoTicket::makeCompleted();
     }
-    auto transfer
-        = makeCopyTransfer(std::move(tasks), numBytes, isBackground, /*awaitingCudaActivation=*/stream != nullptr);
+    auto transfer = makeCopyTransfer(std::move(tasks), numBytes, isBackground);
     auto ticket = transfer->ioTicket;
     cuCheck(launchDiskTransferUnfenced(std::move(transfer), stream));
     return ticket;

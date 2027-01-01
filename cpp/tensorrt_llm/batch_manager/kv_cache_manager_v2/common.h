@@ -215,6 +215,12 @@ struct DiskAddress
 //! sizes).
 inline constexpr size_t kDirectIoAlignment = 4096;
 
+//! Returns kDirectIoAlignment when transferBytes is a nonzero multiple of it, otherwise fallbackAlignment.
+[[nodiscard]] constexpr size_t directIoStagingAlignment(size_t transferBytes, size_t fallbackAlignment) noexcept
+{
+    return transferBytes > 0 && transferBytes % kDirectIoAlignment == 0 ? kDirectIoAlignment : fallbackAlignment;
+}
+
 // Unified address: either a host/device memory pointer or a disk address.
 using Address = std::variant<MemAddress, DiskAddress>;
 

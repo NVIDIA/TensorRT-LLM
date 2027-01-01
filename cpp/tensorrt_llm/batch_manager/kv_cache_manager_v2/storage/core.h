@@ -545,8 +545,7 @@ private:
 
     std::string mDirectory;
     int mFd = kBadFileDescriptor;
-    bool mWantDirectIo = false;
-    bool mDirectIoProbed = false;
+    bool mDirectIoProbePending = false;
     bool mDirectIo = false;
     // Tracks the file size, which only resize() changes: the file is created unlinked and owned
     // solely by this pool, so nothing else can grow or shrink it behind us. Held here because

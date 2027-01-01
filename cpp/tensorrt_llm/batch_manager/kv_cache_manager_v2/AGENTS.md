@@ -496,12 +496,17 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   that host slot must merge `pendingDiskWrite()` into the slot's ready event.
   Write-through takes free disk slots only, never evicts or reclaims, and a
   failure skips the copy instead of failing the eviction that triggered it.
-- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) is a process-wide
-  pool that starts at the first nonzero value and lives for the process. A
-  transfer is split into 4 MiB pieces; the stream waits on a completion flag in
-  device-mapped host memory with `cuStreamWaitValue64`, or in a host function
-  when that is unavailable or fails. Pieces are served reads first, then
-  required writes, then background writes, with aging so no queue starves.
+- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) runs in a process-wide
+  pool that starts on the first nonzero count and lives for the process. It
+  splits host-to-disk, disk-to-host, and disk-to-disk transfers into 4 MiB pieces
+  and serves reads, required writes, and background writes with aging. Fenced
+  transfers activate via `cuStreamAddCallback` and synchronize the stream with
+  `cuStreamWaitValue64` or a fallback stream callback. Unfenced transfers report
+  completion through a `DiskIoTicket` without blocking the CUDA stream.
+  `setMaxBackgroundDiskWriteBytes()` configures the background write budget
+  (default 1 GiB). `DiskSlotPool` probes opt-in `O_DIRECT` for 4 KiB-aligned
+  slots and falls back to buffered I/O when unsupported; callers align staging
+  buffers with `directIoStagingAlignment()`.
 
 ### Remote cache levels
 
@@ -553,7 +558,8 @@ cd cpp/build
 for t in kvCacheManagerV2ConfigTest kvCacheManagerV2ColdPageTest \
          kvCacheManagerV2ColdPageCopyTest kvCacheManagerV2TypedIndexTest \
          kvCacheManagerV2HostMemTest kvCacheManagerV2StatsTest \
-         kvCacheManagerV2ConcurrencyTest kvCacheManagerV2DigestPoolTest; do
+         kvCacheManagerV2ConcurrencyTest kvCacheManagerV2DigestPoolTest \
+         kvCacheManagerV2DiskIoPoolTest; do
   cmake --build . --target "$t" -j"$(nproc)" || echo "$t: BUILD FAIL"
 done
 ```
