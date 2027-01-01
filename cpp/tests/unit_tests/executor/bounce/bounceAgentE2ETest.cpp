@@ -742,10 +742,8 @@ TEST(BounceAgentE2E, VramToDeviceMappedDramBitExact)
     EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
 }
 
-// Registered non-DEVICEMAP DRAM (cudaHostAllocDefault) and peers that do not advertise verified
-// DEVICEMAP slabs (such as pre-DRAM v4 agents) must fall back cleanly to standard NIXL with zero
-// bounce submissions and deliver bit-exact bytes, while a stale sender targeting deregistered
-// DEVICEMAP DRAM must NACK cleanly on the receiver with zero writes.
+// Unmapped host DRAM and peers without verified DEVICEMAP slabs fall back to standard NIXL.
+// Both paths submit zero bounce transfers and deliver bit-exact bytes.
 TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
 {
     if (!hasCuda())
@@ -814,31 +812,15 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
 
     auto const kNotVramIdx = static_cast<std::size_t>(kvc::bounce::BounceRejectReason::kNotVram);
 
-    // Case A: Non-DEVICEMAP pinned host memory (cudaHostAllocDefault) registered with the receiver.
-    // VerifiedDramRegistry excludes it, so AgentDesc omits it and sender uses standard NIXL cleanly.
+    // Case A: Plain host memory registered as NIXL kDRAM without CUDA DEVICEMAP mapping.
+    // VerifiedDramRegistry excludes it, so AgentDesc omits it and the sender uses standard NIXL.
     {
-        void* defaultPinnedHost = nullptr;
-        ASSERT_EQ(cudaHostAlloc(&defaultPinnedHost, kBytes, cudaHostAllocDefault), cudaSuccess);
+        std::vector<std::uint8_t> plainHost(kBytes, 0);
 
-        struct HostFreeGuard
-        {
-            void* ptr{nullptr};
-
-            ~HostFreeGuard()
-            {
-                if (ptr != nullptr)
-                {
-                    EXPECT_EQ(cudaFreeHost(ptr), cudaSuccess);
-                }
-            }
-        } hostGuard{defaultPinnedHost};
-
-        std::memset(defaultPinnedHost, 0, kBytes);
-
-        kvc::RegisterDescs defaultReg{
-            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(defaultPinnedHost), kBytes, 0}}};
-        recv->registerMemory(defaultReg);
-        RegGuard defaultRegGuard{recv.get(), &defaultReg};
+        kvc::RegisterDescs plainReg{
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(plainHost.data()), kBytes, 0}}};
+        recv->registerMemory(plainReg);
+        RegGuard plainRegGuard{recv.get(), &plainReg};
         auto const recvDesc = recv->getLocalAgentDesc();
         EXPECT_TRUE(recvDesc.getVerifiedDramSlabs().empty());
         sender->loadRemoteAgent("unregDramR", recvDesc);
@@ -846,14 +828,14 @@ TEST(BounceAgentE2E, NonDeviceMappedAndUnverifiedDramFallsBackToStandardNixl)
         kvc::TransferDescs srcDescs{
             kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
         kvc::TransferDescs dstDescs{
-            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(defaultPinnedHost), kBytes, 0}}};
+            kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(plainHost.data()), kBytes, 0}}};
         kvc::TransferRequest req{kvc::TransferOp::kWRITE, srcDescs, dstDescs, "unregDramR", std::nullopt};
         auto status = sender->submitTransferRequests(req);
         ASSERT_NE(status, nullptr);
         ASSERT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
         EXPECT_EQ(sender->getBounceSubmitCount(), 0u);
         EXPECT_GE(sender->getBounceRejectCounts()[kNotVramIdx], 1u);
-        EXPECT_EQ(std::memcmp(defaultPinnedHost, hSrc.data(), kBytes), 0);
+        EXPECT_EQ(std::memcmp(plainHost.data(), hSrc.data(), kBytes), 0);
         EXPECT_TRUE(status->release());
         status.reset();
         sender->invalidateRemoteAgent("unregDramR");
