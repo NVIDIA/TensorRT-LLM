@@ -625,6 +625,7 @@ def test_uniform_padded_nccl_fallback_exact_parity_and_padding_isolation(
             rs_calls.append((tuple(t.shape), sizes))
             assert sizes == expected_sizes
             assert t.shape[0] == total_real
+            assert torch.equal(t.view(torch.uint16), per_rank_global_out[r].view(torch.uint16))
             return summed_global[offsets[r] : offsets[r] + dp_sizes[r]].clone()
 
         def _fake_local_moe(

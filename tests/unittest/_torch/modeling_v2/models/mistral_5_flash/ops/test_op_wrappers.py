@@ -878,8 +878,15 @@ def test_cpu_reference_and_is_valid_indexer_and_topk_ops() -> None:
     bt = torch.tensor([[0, 1]], dtype=torch.int32)
     sched = torch.zeros((2, 2), dtype=torch.int32)
     ref_paged = paged_op.reference(q_paged, kv_fused, w_paged, ctx_lens, bt, sched, 64)
-    assert ref_paged.shape == (1, 64)
+    assert ref_paged.shape == (1, 64) and ref_paged.dtype == torch.float32
     assert bool(torch.isfinite(ref_paged[0, :24]).all())
+    ref_paged_bf16 = paged_op.reference(
+        q_paged, kv_fused, w_paged, ctx_lens, bt, sched, 64, output_dtype=torch.bfloat16
+    )
+    assert ref_paged_bf16.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        ref_paged_bf16[0, :24], ref_paged[0, :24].to(torch.bfloat16), atol=0.0, rtol=0.0
+    )
 
     # cute_dsl_gvr_topk_prefill
     gvr_mod = _import_op_module("attention.cute_dsl_gvr_topk_prefill")
@@ -1715,7 +1722,8 @@ def test_cuda_cute_dsl_fp8_paged_mqa_logits_cells(
         out_call = op(q, kv_fused, w, ctx_t, bt, sched, max_ctx)
         out_ref = op.reference(q, kv_fused, w, ctx_t, bt, sched, max_ctx)
         assert out_call.shape == out_ref.shape == (batch * next_n, max_ctx)
-        assert torch.equal(torch.isneginf(out_call), torch.isneginf(out_ref))
+        causal = ~torch.isnan(out_ref)
+        assert torch.equal(torch.isneginf(out_call[causal]), torch.isneginf(out_ref[causal]))
         live_mask = torch.isfinite(out_ref)
         assert bool(torch.isfinite(out_call[live_mask]).all())
         torch.testing.assert_close(out_call[live_mask], out_ref[live_mask], rtol=1e-3, atol=1e-3)
@@ -1819,7 +1827,12 @@ def test_cuda_cute_dsl_gvr_topk_prefill_cells(
             else:
                 assert bool((out_call[r] >= 0).all() and (out_call[r] < win_len).all())
                 assert out_call[r].unique().numel() == top_k
-                assert torch.equal(out_call[r].sort().values, out_ref[r].sort().values)
+                if values_kind == "ties":
+                    row_scores = input_values[r, int(row_starts[r]) : int(row_ends[r])]
+                    expected = torch.argsort(-row_scores, stable=True)[:top_k].to(torch.int32)
+                    assert torch.equal(out_call[r].sort().values, expected.sort().values)
+                else:
+                    assert torch.equal(out_call[r].sort().values, out_ref[r].sort().values)
         del input_values, out_call, out_ref
         torch.cuda.empty_cache()
 

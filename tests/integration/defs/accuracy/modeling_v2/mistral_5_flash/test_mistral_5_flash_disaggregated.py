@@ -696,6 +696,7 @@ def _check_serving(
         if run_gsm8k:
             gsm8k_kwargs: dict[str, Any] = {
                 "num_fewshot": 5,
+                "apply_chat_template": True,
                 "reasoning_parser": REASONING_PARSER,
                 "chat_template_kwargs": {"reasoning_effort": "low"},
                 "log_samples": True,
@@ -881,6 +882,7 @@ def _run_two_node_disagg_gate(
     assert len(session.submit_sync(_worker_info)) == 8
 
 
+@pytest.mark.skip_less_mpi_world_size(8)
 @pytest.mark.timeout(7200)
 def test_mistral_5_flash_disagg_tep4_to_tep4_bf16(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
@@ -889,6 +891,7 @@ def test_mistral_5_flash_disagg_tep4_to_tep4_bf16(
     _run_two_node_disagg_gate(PRESETS["tep4_to_tep4_bf16"], tmp_path, capfd)
 
 
+@pytest.mark.skip_less_mpi_world_size(8)
 @pytest.mark.timeout(7200)
 def test_mistral_5_flash_disagg_tep4_to_tep4_fp8(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
@@ -897,6 +900,7 @@ def test_mistral_5_flash_disagg_tep4_to_tep4_fp8(
     _run_two_node_disagg_gate(PRESETS["tep4_to_tep4_fp8"], tmp_path, capfd)
 
 
+@pytest.mark.skip_less_mpi_world_size(8)
 @pytest.mark.timeout(7200)
 def test_mistral_5_flash_disagg_tep4_to_dep4_fp8(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
@@ -905,6 +909,7 @@ def test_mistral_5_flash_disagg_tep4_to_dep4_fp8(
     _run_two_node_disagg_gate(PRESETS["tep4_to_dep4_fp8"], tmp_path, capfd)
 
 
+@pytest.mark.skip_less_mpi_world_size(8)
 @pytest.mark.timeout(7200)
 def test_mistral_5_flash_disagg_tep4_to_tep4_fp8_mtp(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
@@ -913,6 +918,7 @@ def test_mistral_5_flash_disagg_tep4_to_tep4_fp8_mtp(
     _run_two_node_disagg_gate(PRESETS["tep4_to_tep4_fp8_mtp"], tmp_path, capfd)
 
 
+@pytest.mark.skip_less_mpi_world_size(8)
 @pytest.mark.timeout(7200)
 def test_mistral_5_flash_disagg_tep4_to_dep4_fp8_mtp(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]

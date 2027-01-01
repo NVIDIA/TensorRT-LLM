@@ -67,7 +67,7 @@ class Sm103W4a8ClampedRelu2Moe(OpWrapper):
         tp_rank: int = 0,
         tp_size: int = 1,
         use_cutedsl_kernel: bool = True,
-        fallback_backend: str = "ref",
+        fallback_backend: str | Exception = "ref",
         use_streamk: Optional[bool] = None,
         prequant_x_fp8: Optional[torch.Tensor] = None,
         prequant_x_sf: Optional[torch.Tensor] = None,
@@ -99,6 +99,8 @@ class Sm103W4a8ClampedRelu2Moe(OpWrapper):
                 lamport_tail_push=lamport_tail_push,
                 output=output,
             )
+        if isinstance(fallback_backend, Exception):
+            raise fallback_backend
         out = mxfp4_clamped_relu2_moe(
             hidden_states_latent,
             packed_experts,
@@ -130,7 +132,7 @@ class Sm103W4a8ClampedRelu2Moe(OpWrapper):
         tp_rank: int = 0,
         tp_size: int = 1,
         use_cutedsl_kernel: bool = True,
-        fallback_backend: str = "ref",
+        fallback_backend: str | Exception = "ref",
         use_streamk: Optional[bool] = None,
         prequant_x_fp8: Optional[torch.Tensor] = None,
         prequant_x_sf: Optional[torch.Tensor] = None,
@@ -176,7 +178,7 @@ class Sm103W4a8ClampedRelu2Moe(OpWrapper):
         tp_rank: int = 0,
         tp_size: int = 1,
         use_cutedsl_kernel: bool = True,
-        fallback_backend: str = "ref",
+        fallback_backend: str | Exception = "ref",
         use_streamk: Optional[bool] = None,
         prequant_x_fp8: Optional[torch.Tensor] = None,
         prequant_x_sf: Optional[torch.Tensor] = None,

@@ -1114,6 +1114,9 @@ def test_cuda_default_decoder_step_cuda_graph_replay() -> None:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out_graph = decoder.forward(md, input_ids=input_ids, position_ids=position_ids)
+        _restore(base_snap)
+        graph.replay()
+        torch.cuda.synchronize()
         out_capture = out_graph.clone()
 
         # Restore KV/indexer caches, mutate inputs in place, and replay graph.

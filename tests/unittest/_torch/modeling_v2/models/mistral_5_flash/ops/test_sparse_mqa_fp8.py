@@ -449,6 +449,18 @@ def test_high_level_append_prefill_workspace_fallback_and_slot_mapping() -> None
     torch.testing.assert_close(max_ws, max_fb, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(lse_ws, lse_fb, atol=2e-2, rtol=2e-2)
 
+    # Negative seq_slot_rows entries must be excluded identically on BF16 gather and direct paths.
+    neg_slots = req0_slots.clone()
+    neg_slots[0] = -1
+    neg_idx = torch.full((20, 8), -1, dtype=torch.int32)
+    neg_idx[:, :2] = torch.tensor([0, 1], dtype=torch.int32)
+    ws_neg = sparse_mqa_fp8_prefill_request(q_pre, kv_view, neg_slots, neg_idx, bf16_workspace=ws)
+    fb_neg = sparse_mqa_fp8_prefill_request(
+        q_pre, kv_view, neg_slots, neg_idx, max_workspace_rows=8
+    )
+    for got, ref in zip(ws_neg, fb_neg):
+        torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
 
 # ---------------------------------------------------------------------------
 # CPU tests: KVCM2 mode resolution, mixed pool config, and cost accounting
@@ -1286,9 +1298,14 @@ def test_cuda_decode_static_buffer_append_and_attention_parity() -> None:
     k_buf.copy_(torch.randn((batch, HEAD_DIM), generator=gen, dtype=torch.bfloat16))
     v_buf.copy_(torch.randn((batch, HEAD_DIM), generator=gen, dtype=torch.bfloat16))
     slot_buf.copy_(torch.tensor([82, 83], dtype=torch.int32))
+    idx_buf[:, 0, 0] = 82
+    idx_buf[:, 0, 1] = 83
     append_sparse_mqa_fp8_kv(k_buf, v_buf, cache, slot_buf)
     sparse_mqa_fp8_attention(q_buf, cache, idx_buf, out=out_buf)
     torch.cuda.synchronize()
 
+    expected_rows = quantize_kv_528b_ref(k_buf.cpu(), v_buf.cpu())
+    actual_rows = cache.view(-1, FP8_ROW_BYTES)[slot_buf.long()].cpu()
+    assert torch.equal(actual_rows, expected_rows)
     eager = sparse_mqa_fp8_attention(q_buf, cache, idx_buf)
     torch.testing.assert_close(out_buf, eager, atol=0.0, rtol=0.0)

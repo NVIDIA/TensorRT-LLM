@@ -252,7 +252,7 @@ def _make_bare_input_processor(
 
     class _FakeTokenizer:
         def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
-            base = token_map.get(text, [20 + (sum(ord(ch) for ch in text) % 30)])
+            base = token_map.get(text, [20 + (sum(ord(ch) for ch in text) % 30)]) if text else []
             return ([0] + base) if add_special_tokens else list(base)
 
     proc = Mistral5FlashInputProcessor.__new__(Mistral5FlashInputProcessor)
@@ -732,10 +732,17 @@ def test_build_disagg_prefill_from_bare_placeholders_and_validation() -> None:
         {"prompt": "hello [IMG] and [IMG] world"},
         handles,
     )
-    assert text_ids.count(10) == 5
+    assert text_ids == [0, 1, 2, 10, 10, 10, 5, 10, 10, 3, 4]
     assert text_params.multimodal_input is None
     assert text_params.item_metadata is not None
     assert text_params.item_metadata.output_embedding_lengths == (3, 2)
+
+    # Leading-image prompt preserves BOS token ID (0) before the expanded image tokens.
+    leading_ids, _ = proc.build_disagg_prefill_multimodal_inputs(
+        {"prompt": "[IMG] world"},
+        [{"tensor_size": [3, 24], "handle": "h0"}],
+    )
+    assert leading_ids == [0, 10, 10, 10, 3, 4]
 
     # Validation errors.
     with pytest.raises(RuntimeError, match="hidden size"):

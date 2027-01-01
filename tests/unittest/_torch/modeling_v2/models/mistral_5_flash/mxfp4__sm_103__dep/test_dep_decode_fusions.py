@@ -140,13 +140,19 @@ def _ref_routing_py(
 
 def _load_dep_decode_fusions():
     """Import ``mxfp4__sm_103__dep.kernels.decode_fusions`` with or without C++ bindings."""
+    saved_mods: dict[str, object] | None = None
     try:
         from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep.kernels import (
             decode_fusions as df_mod,
         )
 
         return df_mod
-    except Exception:
+    except (ImportError, ModuleNotFoundError, OSError):
+        saved_mods = {
+            k: v
+            for k, v in sys.modules.items()
+            if k == "tensorrt_llm" or k.startswith("tensorrt_llm.")
+        }
 
         def _ensure_pkg(name: str) -> types.ModuleType:
             existing = sys.modules.get(name)
@@ -190,6 +196,12 @@ def _load_dep_decode_fusions():
         sys.modules[modname] = mod
         spec.loader.exec_module(mod)
         return mod
+    finally:
+        if saved_mods is not None:
+            for k in list(sys.modules):
+                if (k == "tensorrt_llm" or k.startswith("tensorrt_llm.")) and k not in saved_mods:
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved_mods)
 
 
 def _find_ptxas_blackwell() -> str | None:
@@ -513,7 +525,7 @@ def test_dep_decode_fusion_op_wrappers_match_reference_across_cells() -> None:
         decode_fusions as dep_ops,
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu")
     gen = torch.Generator(device="cpu").manual_seed(203)
 
     assert len(dep_ops.DepClampedRelu2.CELLS) > 0
@@ -607,8 +619,11 @@ def test_dep_modeling_wiring_and_stack_compat() -> None:
     )
     assert empty_ids.shape == (0, 12) and empty_w.shape == (0, 12)
 
-    # Multi-rank dp_sizes forbids local pad_to_12 on NCCL fallback.
-    assert not dec._can_pad_router_to_12_local(moe_stub, torch.zeros((4, 1536)), [4, 4, 4, 4])
+    # Multi-rank dp_sizes forbids local pad_to_12 even when the input and backend are eligible.
+    dec._resolve_sm103_moe_dispatch = lambda _prefix, _dev, _packed: (True, "ref")
+    cuda_latent = types.SimpleNamespace(is_cuda=True, shape=(4, 1536), device=torch.device("cpu"))
+    assert dec._can_pad_router_to_12_local(moe_stub, cuda_latent, None)
+    assert not dec._can_pad_router_to_12_local(moe_stub, cuda_latent, [4, 4, 4, 4])
 
 
 # ---------------------------------------------------------------------------

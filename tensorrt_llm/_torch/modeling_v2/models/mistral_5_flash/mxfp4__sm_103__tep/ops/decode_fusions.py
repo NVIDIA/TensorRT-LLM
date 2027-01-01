@@ -30,6 +30,7 @@ from ..kernels.decode_fusions import (
     ML5_NUM_EXPERTS,
     ML5_TOP_K,
     ML5_TOP_K_PAD,
+    TEP_ROUTER_QUANT_MAX_ROWS,
     mxfp8_quantize_linear_ue8m0_ref,
     tep_fused_clamped_relu2,
     tep_fused_router_and_latent_mxfp8,
@@ -257,10 +258,19 @@ class TepRouterAndLatentMxfp8(OpWrapper):
             bias_space=bias_space,
             pad_to_12=pad_to_12,
         )
-        if (
-            int(router_logits.shape[0]) == 0
-            or not pad_to_12
-            or int(latent_in.shape[1]) != ML5_LATENT_SIZE
+        rows = int(router_logits.shape[0])
+        if rows == 0 or not pad_to_12 or int(latent_in.shape[1]) != ML5_LATENT_SIZE:
+            return ids, weights, None, None
+        if router_logits.is_cuda and not (
+            rows <= TEP_ROUTER_QUANT_MAX_ROWS
+            and latent_in.is_cuda
+            and bias.is_cuda
+            and latent_in.dtype == torch.bfloat16
+            and int(router_logits.shape[1]) == ML5_NUM_EXPERTS
+            and topk == ML5_TOP_K
+            and router_logits.stride(1) == 1
+            and latent_in.stride(1) == 1
+            and bias.numel() == ML5_NUM_EXPERTS
         ):
             return ids, weights, None, None
         x_fp8, x_sf = mxfp8_quantize_linear_ue8m0_ref(latent_in)

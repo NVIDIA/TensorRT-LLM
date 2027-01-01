@@ -321,6 +321,7 @@ class Ml5EpMoeFused:
         # Reusable per-device scratch tensors (shared sequentially across all 36+ MoE layers
         # on the same stream) to avoid per-layer CUDA-graph allocator growth on `_side_stream`.
         self._scratch: dict[str, Any] = {}
+        self._retired_scratch: list[torch.Tensor] = []
 
     def _get_scratch(
         self,
@@ -366,6 +367,9 @@ class Ml5EpMoeFused:
                         (max_perm, inter_local // MX_BLOCK_SIZE), dtype=torch.uint8, device=device
                     ),
                 )
+            for val in s.values():
+                if isinstance(val, torch.Tensor):
+                    self._retired_scratch.append(val)
             s.clear()
             s["device"] = device
 
@@ -374,6 +378,8 @@ class Ml5EpMoeFused:
             if buf is None or buf.numel() < need:
                 fresh = torch.empty((need,), dtype=dtype, device=device)
                 if not capturing:
+                    if isinstance(buf, torch.Tensor):
+                        self._retired_scratch.append(buf)
                     s[key] = fresh
                 return fresh
             return buf[:need]

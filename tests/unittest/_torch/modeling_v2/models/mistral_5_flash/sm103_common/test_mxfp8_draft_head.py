@@ -178,6 +178,8 @@ def _load_b7_2_modules():
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.moe.router_and_sort",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.moe.runner",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.mxfp8_fused_quant",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm.gdp_promote_v3_tma",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.wide_residual",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.layer_views",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.logits",
@@ -510,20 +512,9 @@ def _load_b7_2_modules():
         ]
         gdp.MIN_CHUNK_PREFILL_TOKENS = 64  # type: ignore[attr-defined]
         gdp._chunk_prefill_enabled = lambda: False  # type: ignore[attr-defined]
-        for ssm_nm in (
-            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm",
-            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm.gdp_promote_v3_tma",
-        ):
-            m_ssm = types.ModuleType(ssm_nm)
-            m_ssm.__path__ = []  # type: ignore[attr-defined]
-            sys.modules[ssm_nm] = m_ssm
         sys.modules[
             "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm.gdp_promote_v3_tma"
         ].dep_gdp_promote_v3_enabled = lambda: False  # type: ignore[attr-defined]
-        if "tensorrt_llm._torch.modules.multi_stream_utils" in sys.modules:
-            sys.modules["tensorrt_llm._torch.modules.multi_stream_utils"].private_stream = (
-                lambda *a, **k: None
-            )  # type: ignore[attr-defined]
 
         # Load real core mxfp8_draft_head.py (pure PyTorch + optional Triton/CuTe) and our SM103 modules!
         core_mxfp8 = _exec_from_path(

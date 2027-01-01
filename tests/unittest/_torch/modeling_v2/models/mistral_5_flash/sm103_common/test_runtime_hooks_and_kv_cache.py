@@ -67,6 +67,9 @@ class _StubMambaLifeCycle:
     pass
 
 
+_F5_MODS: dict[str, Any] = {}
+
+
 def _load_b4_modules():
     """Import B4 modules normally when bindings exist, else standalone with minimal stubs."""
     try:
@@ -84,8 +87,19 @@ def _load_b4_modules():
             layer_views as sm103_layer_views,
         )
         from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
+            logits as sm103_logits,
+        )
+        from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common import (
             mtp as sm103_mtp,
         )
+        from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm import (
+            low_m_bf16 as sm103_low_m_bf16,
+        )
+        from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm import (
+            gdp_decode_tep_v2 as sm103_gdp_v2,
+        )
+
+        _F5_MODS.update(low_m_bf16=sm103_low_m_bf16, gdp_v2=sm103_gdp_v2, logits=sm103_logits)
         from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
             RuntimeHooks,
             class_runtime_hooks,
@@ -178,6 +192,7 @@ def _load_b4_modules():
         "tensorrt_llm._torch.models",
         "tensorrt_llm._torch.models.modeling_utils",
         "tensorrt_llm._torch.modules",
+        "tensorrt_llm._torch.modules.logits_cast",
         "tensorrt_llm._torch.modules.logits_processor",
         "tensorrt_llm._torch.modules.multi_stream_utils",
         "tensorrt_llm._torch.speculative",
@@ -197,6 +212,8 @@ def _load_b4_modules():
         "tensorrt_llm._torch.modeling_v2.catalog._op",
         "tensorrt_llm._torch.modeling_v2.catalog.attention",
         "tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention",
+        "tensorrt_llm._torch.modeling_v2.catalog.comm",
+        "tensorrt_llm._torch.modeling_v2.catalog.comm.allgather",
         "tensorrt_llm._torch.modeling_v2.catalog.gemm",
         "tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm",
         "tensorrt_llm._torch.modeling_v2.models",
@@ -214,17 +231,23 @@ def _load_b4_modules():
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.cache_manager",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.attention",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.decode_elem_fusions",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm.highbw_bf16_v2",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm.low_m_bf16",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.moe",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.moe.router_and_sort",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.moe.runner",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm.gdp_decode_tep_v2",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm.gdp_promote_v3_tma",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.wide_residual",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.layer_views",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.logits",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.mtp",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.dense_gemm",
+        "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.moe",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.ssm",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.ssm.gdp_prefill_chunk",
         "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep",
@@ -506,6 +529,10 @@ def _load_b4_modules():
         km_run.run_sm103_w4a8_clamped_relu2_moe = None  # type: ignore[attr-defined]
         km_run.sm103_moe_backend = lambda: "baseline"  # type: ignore[attr-defined]
         km_run.sm103_moe_prefill_min_tokens = lambda: 2048  # type: ignore[attr-defined]
+        _m = sys.modules
+        _ml5 = "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash"
+        _m[f"{_ml5}.ops.moe.mxfp4_clamped_relu2"].resolve_mxfp4_moe_backend = lambda *a, **k: "ref"  # type: ignore[attr-defined]
+        _m[f"{_ml5}.sm103_common.ops.moe"].sm103_w4a8_clamped_relu2_moe = None  # type: ignore[attr-defined]
 
         gdp_chunk_mod = sys.modules[
             "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.ssm.gdp_prefill_chunk"
@@ -514,8 +541,16 @@ def _load_b4_modules():
         gdp_chunk_mod._chunk_prefill_enabled = lambda: True  # type: ignore[attr-defined]
 
         _exec_from_path(
+            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm.highbw_bf16_v2",
+            _ML5_DIR / "sm103_common" / "kernels" / "gemm" / "highbw_bf16_v2.py",
+        )
+        _F5_MODS["low_m_bf16"] = _exec_from_path(
             "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm.low_m_bf16",
             _ML5_DIR / "sm103_common" / "kernels" / "gemm" / "low_m_bf16.py",
+        )
+        _F5_MODS["gdp_v2"] = _exec_from_path(
+            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm.gdp_decode_tep_v2",
+            _ML5_DIR / "sm103_common" / "kernels" / "ssm" / "gdp_decode_tep_v2.py",
         )
         _exec_from_path(
             "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm",
@@ -524,14 +559,6 @@ def _load_b4_modules():
         _exec_from_path(
             "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.dense_gemm",
             _ML5_DIR / "sm103_common" / "ops" / "dense_gemm.py",
-        )
-        _exec_from_path(
-            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.ops.mxfp8_dense",
-            _ML5_DIR / "sm103_common" / "ops" / "mxfp8_dense.py",
-        )
-        _exec_from_path(
-            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.mxfp8_fused_quant",
-            _ML5_DIR / "sm103_common" / "kernels" / "mxfp8_fused_quant.py",
         )
 
         wr = sys.modules[
@@ -546,27 +573,19 @@ def _load_b4_modules():
             return res, res
 
         wr.fused_add_pick_rmsnorm = _stub_fused_add_pick_rmsnorm  # type: ignore[attr-defined]
-        logits_mod = sys.modules[
-            "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.logits"
-        ]
-        logits_mod.DEFAULT_FUSED_TARGET_ARGMAX_MIN_ROWS = 32  # type: ignore[attr-defined]
-        logits_mod.ENV_SM103_FUSED_TARGET_ARGMAX = "sm103_default"  # type: ignore[attr-defined]
-        logits_mod.ENV_SM103_FUSED_TARGET_ARGMAX_MIN_ROWS = "sm103_default"  # type: ignore[attr-defined]
-        logits_mod.ENV_SM103_MXFP8_DRAFT_HEAD = "sm103_default"  # type: ignore[attr-defined]
-        logits_mod.Sm103Fp32LogitsProcessor = type("Sm103Fp32LogitsProcessor", (), {})  # type: ignore[attr-defined]
-        logits_mod.Sm103MXFP8DraftHead = type(  # type: ignore[attr-defined]
-            "Sm103MXFP8DraftHead", (), {"__init__": lambda self, inner: None}
+        _m["tensorrt_llm._torch.modules.logits_cast"].widen_logits_to_fp32 = lambda x: x.float()  # type: ignore[attr-defined]
+        _m["tensorrt_llm._torch.modeling_v2.catalog.comm.allgather"].allgather = (
+            lambda x, *a, **k: x
+        )  # type: ignore[attr-defined]
+        _F5_MODS["logits"] = _exec_from_path(
+            f"{_ml5}.sm103_common.logits", _ML5_DIR / "sm103_common" / "logits.py"
         )
-        logits_mod.Sm103TepDraftSharedHead = type(  # type: ignore[attr-defined]
-            "Sm103TepDraftSharedHead",
-            (),
-            {"__init__": lambda self, base, *, gather_output=True: None},
-        )
-        logits_mod.sm103_fused_target_argmax_enabled = lambda: True  # type: ignore[attr-defined]
-        logits_mod.sm103_fused_target_argmax_min_rows = lambda: 32  # type: ignore[attr-defined]
-        logits_mod.sm103_mxfp8_draft_head_enabled = lambda: True  # type: ignore[attr-defined]
-        logits_mod.sm103_mxfp8_draft_head_shape_supported = lambda *a, **k: True  # type: ignore[attr-defined]
-        logits_mod.u64_argmax_keys_to_signed = lambda u, s, r: s[:r]  # type: ignore[attr-defined]
+        de_mod = _m[f"{_ml5}.sm103_common.kernels.decode_elem_fusions"]
+        de_mod.fused_add_rmsnorm = de_mod.fused_mtp_embed_dual_rmsnorm_kshard = None  # type: ignore[attr-defined]
+        de_mod.sm103_fuse_decode_elem_enabled = lambda: False  # type: ignore[attr-defined]
+        _m[f"{_ml5}.sm103_common.kernels.ssm.gdp_promote_v3_tma"].dep_gdp_promote_v3_enabled = (
+            lambda: False
+        )  # type: ignore[attr-defined]
 
         sm103_layer_views = _exec_from_path(
             "tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.layer_views",
@@ -855,19 +874,11 @@ def test_f5_pdl_env_resolved_once_and_draft_shared_head_is_immutable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F5: PDL env resolved once (not per launch) and draft shared head never mutated per step."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.gemm import (
-        low_m_bf16,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.kernels.ssm import (
-        gdp_decode_tep_v2,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.logits import (
-        Sm103Fp32LogitsProcessor,
-        Sm103TepDraftSharedHead,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.sm103_common.mtp import (
-        Sm103DraftModel,
-    )
+    low_m_bf16 = _F5_MODS["low_m_bf16"]
+    gdp_decode_tep_v2 = _F5_MODS["gdp_v2"]
+    Sm103Fp32LogitsProcessor = _F5_MODS["logits"].Sm103Fp32LogitsProcessor
+    Sm103TepDraftSharedHead = _F5_MODS["logits"].Sm103TepDraftSharedHead
+    Sm103DraftModel = sm103_mtp.Sm103DraftModel
 
     pdl_before = low_m_bf16.sm103_low_m_bf16_pdl_enabled()
     gdp_pdl_before = gdp_decode_tep_v2.sm103_tep_gdp_v2_pdl_enabled()

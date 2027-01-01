@@ -1496,7 +1496,7 @@ class Sm103BaseDecoder(DecoderModel):
         self._qkv_done_ev: torch.cuda.Event | None = None
         # Load-resolved SM103 CuTe-DSL / fallback MoE availability per expert prefix.
         self._sm103_cutedsl_moe_available: dict[str, bool] = {}
-        self._fallback_moe_backends: dict[str, str] = {}
+        self._fallback_moe_backends: dict[str, str | RuntimeError] = {}
 
     def _declare_attention(
         self,
@@ -1742,10 +1742,11 @@ class Sm103BaseDecoder(DecoderModel):
         self._fallback_moe_backends.clear()
         for prefix, packed in self.packed_experts.items():
             p_dev = packed.w1_weight.device
-            self._sm103_cutedsl_moe_available[prefix] = bool(
-                is_sm103_cutedsl_moe_available(p_dev, packed)
+            use_cutedsl = bool(is_sm103_cutedsl_moe_available(p_dev, packed))
+            self._sm103_cutedsl_moe_available[prefix] = use_cutedsl
+            self._fallback_moe_backends[prefix] = self._resolve_fallback_moe_backend(
+                p_dev, packed, use_cutedsl=use_cutedsl
             )
-            self._fallback_moe_backends[prefix] = resolve_mxfp4_moe_backend(p_dev, packed)
         self._derived_device = dev
         self._derived_ready = True
 
@@ -3330,18 +3331,31 @@ class Sm103BaseDecoder(DecoderModel):
             shared_up_raw=shared_up_raw,
         )
 
+    @staticmethod
+    def _resolve_fallback_moe_backend(
+        device: torch.device, packed: Any, *, use_cutedsl: bool
+    ) -> str | RuntimeError:
+        try:
+            return resolve_mxfp4_moe_backend(device, packed)
+        except RuntimeError as exc:
+            if use_cutedsl:
+                return exc
+            raise
+
     def _resolve_sm103_moe_dispatch(
         self,
         prefix: str,
         device: torch.device,
         packed: Any,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str | RuntimeError]:
         """Return load-resolved ``(use_cutedsl_kernel, fallback_backend)`` for ``prefix``."""
         use_cutedsl = self._sm103_cutedsl_moe_available.get(prefix)
         fallback_backend = self._fallback_moe_backends.get(prefix)
         if use_cutedsl is None or fallback_backend is None:
             use_cutedsl = bool(is_sm103_cutedsl_moe_available(device, packed))
-            fallback_backend = resolve_mxfp4_moe_backend(device, packed)
+            fallback_backend = self._resolve_fallback_moe_backend(
+                device, packed, use_cutedsl=use_cutedsl
+            )
             self._sm103_cutedsl_moe_available[prefix] = use_cutedsl
             self._fallback_moe_backends[prefix] = fallback_backend
         return use_cutedsl, fallback_backend

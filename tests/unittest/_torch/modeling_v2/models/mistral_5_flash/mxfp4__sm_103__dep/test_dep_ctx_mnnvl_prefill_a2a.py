@@ -91,6 +91,22 @@ def _load_modules_offline() -> tuple[Any, Any, Any | None]:
     except (ModuleNotFoundError, ImportError):
         pass
 
+    tllm_keys = [k for k in sys.modules if k == "tensorrt_llm" or k.startswith("tensorrt_llm.")]
+    saved = {k: (sys.modules[k], dict(getattr(sys.modules[k], "__dict__", {}))) for k in tllm_keys}
+    try:
+        return _load_modules_offline_stubs()
+    finally:
+        for k in list(sys.modules):
+            if (k == "tensorrt_llm" or k.startswith("tensorrt_llm.")) and k not in saved:
+                sys.modules.pop(k, None)
+        for k, (mod, d) in saved.items():
+            sys.modules[k] = mod
+            if hasattr(mod, "__dict__"):
+                mod.__dict__.clear()
+                mod.__dict__.update(d)
+
+
+def _load_modules_offline_stubs():
     pkg_root = "_w3_ml5"
     kern_name = f"{pkg_root}.mxfp4__sm_103__dep.kernels.comm.prefill_mnnvl_a2a"
     op_name = f"{pkg_root}.mxfp4__sm_103__dep.ops.prefill_mnnvl_a2a"
@@ -2072,12 +2088,16 @@ def test_live_gb300_multigpu_prefill_mnnvl_a2a_ready_placeholder() -> None:
     dp_sizes = [513 if (r % 2 == 0) else (0 if r == 1 else 273) for r in range(world)]
     local_rows = dp_sizes[rank]
     device = ws.device
-    torch.manual_seed(1000 + rank)
-    x_bf16 = torch.randn((local_rows, ws.hidden), dtype=torch.bfloat16, device=device)
-    ids = torch.randint(0, 512, (local_rows, ws.top_k), dtype=torch.int32, device=device)
-    scales = torch.rand((local_rows, ws.top_k), dtype=torch.float32, device=device)
-    x_fp8, x_sf = _quantize_mxfp8_cpu_mock(x_bf16.cpu())
-    x_fp8, x_sf = x_fp8.to(device), x_sf.to(device)
+
+    def _peer(r: int):
+        g = torch.Generator(device="cpu").manual_seed(1000 + r)
+        n = dp_sizes[r]
+        bf = torch.randn((n, ws.hidden), generator=g, dtype=torch.bfloat16)
+        fp8, sf = _quantize_mxfp8_cpu_mock(bf)
+        p_ids = torch.randint(0, 512, (n, ws.top_k), generator=g, dtype=torch.int32)
+        return fp8, sf, p_ids, torch.rand((n, ws.top_k), generator=g)
+
+    x_fp8, x_sf, ids, scales = (t.to(device) for t in _peer(rank))
 
     g_fp8, g_sf, g_ids, g_sc = _PM_KERN.run_prefill_mnnvl_gather(
         x_fp8, x_sf, ids, scales, ws, dp_sizes, bf16_mode=False
@@ -2087,10 +2107,14 @@ def test_live_gb300_multigpu_prefill_mnnvl_a2a_ready_placeholder() -> None:
     assert g_sf is not None and g_sf.shape == (total, ws.sf_bytes)
     assert g_ids.shape == (total, ws.top_k)
     assert g_sc.shape == (total, ws.top_k)
-    row_offset = sum(dp_sizes[:rank])
-    if local_rows > 0:
-        assert torch.equal(g_ids[row_offset : row_offset + local_rows], ids)
-        assert torch.equal(g_sc[row_offset : row_offset + local_rows], scales)
+    off = 0
+    for r in range(world):
+        e_fp8, e_sf, e_ids, e_sc = _peer(r)
+        sl = slice(off, off + dp_sizes[r])
+        assert torch.equal(g_fp8[sl].cpu().view(torch.uint8), e_fp8.view(torch.uint8))
+        assert torch.equal(g_sf[sl].cpu(), e_sf) and torch.equal(g_ids[sl].cpu(), e_ids)
+        assert torch.equal(g_sc[sl].cpu(), e_sc)
+        off += dp_sizes[r]
 
     # Verify ReduceScatter sums exact per-rank constants across all W peers.
     ws.partial_view(total).fill_(float(rank + 1))

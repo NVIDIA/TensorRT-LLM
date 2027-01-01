@@ -131,7 +131,7 @@ class Mistral5FlashInputProcessor(MistralNativeInputProcessor):
         parts = text_prompt.split("[IMG]")
         token_ids: list[int] = []
         for idx, part in enumerate(parts):
-            if part:
+            if part or idx == 0:
                 token_ids.extend(_encode_piece(part, add_special_tokens=(idx == 0)))
             if idx + 1 < len(parts):
                 token_ids.append(image_token_id)

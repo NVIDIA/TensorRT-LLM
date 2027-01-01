@@ -1998,6 +1998,10 @@ class SparseMqaFp8PrefillRequest(OpWrapper):
         )
 
         if use_bf16_gather:
+            in_bounds = (idx_3d >= 0) & (idx_3d < seq_len)
+            safe_idx = torch.where(in_bounds, idx_3d.to(torch.int64), 0)
+            valid_slot = in_bounds & (seq_slot_rows[safe_idx] >= 0)
+            gather_idx = torch.where(valid_slot, idx_3d, torch.full_like(idx_3d, -1))
             ws_view = (
                 bf16_workspace[:seq_len]
                 if bf16_workspace is not None
@@ -2008,14 +2012,14 @@ class SparseMqaFp8PrefillRequest(OpWrapper):
                 return triton_sparse_mqa_fwd(
                     q,
                     ws_view,
-                    idx_3d,
+                    gather_idx,
                     scale,
                     topk_length=topk_length,
                     out=out,
                 )
             gather_bf16_528b_ref(kv_cache_u8, seq_slot_rows, out=ws_view)
             res_out, max_logits, lse = sparse_mqa_bf16_ref(
-                q, ws_view, idx_3d, scale, topk_length=topk_length
+                q, ws_view, gather_idx, scale, topk_length=topk_length
             )
             if out is not None:
                 out.copy_(res_out)

@@ -482,7 +482,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
                 dots = (qd @ k[:end].t()).relu()
                 w = weights[row].double().unsqueeze(1)
                 out[row, :end] = (dots * w).sum(0) * s[:end]
-        return out.float()
+        return out.to(output_dtype)
 
     def is_valid(
         self,

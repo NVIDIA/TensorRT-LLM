@@ -33,13 +33,20 @@ _INDEXER = dict(top_k=2048)
 GVR_WORKSPACE_BYTES = WS_BYTES
 
 
-#: The engine's row-count tiers (`_prefill_tier`): a launch of at most 148 rows (tier 0), of
-#: 149..296 (tier 1) or of more (tier 2); the smallest row count of each.
-_TIER_ROWS = (1, 149, 297)
+#: Blackwell SM100/SM103 fixed prefill wave budget (`_BLACKWELL_WAVE_SMS` in the GVR host).
+_BLACKWELL_PREFILL_WAVE_SMS = 148
 #: The widths whose tier-0 launches the engine compiles apart (its power-of-two bucket of the
 #: width, capped at 32768): (2048, 4096], (4096, 8192], (8192, 8448] (8449..16384 take tier 1's
 #: plan at top_k 2048) and from 16385 on, one each.
 _TIER0_WIDTHS = (4096, 8192, 8448, 32768)
+
+
+def _tier_rows_for_device(device: torch.device) -> tuple[int, int, int]:
+    """Smallest row count of each engine prefill tier on `device`."""
+    props = torch.cuda.get_device_properties(device)
+    sm = int(props.major) * 10 + int(props.minor)
+    wave = _BLACKWELL_PREFILL_WAVE_SMS if sm in (100, 103) else int(props.multi_processor_count)
+    return (1, wave + 1, 2 * wave + 1)
 
 
 def gvr_workspace(device: torch.device) -> torch.Tensor:
@@ -69,9 +76,10 @@ def gvr_warmup(
     (`__call__` answers them without the engine). Each call scores zeros, `[rows, W]` within
     `max(max_elems, max_cols)` elements, freed before the next; the calls run on the current
     stream with `workspace`."""
-    calls = {(1, w) for w in _TIER0_WIDTHS}
-    calls.add((1, max_cols))
-    for rows in _TIER_ROWS[1:]:
+    tier_rows = _tier_rows_for_device(device)
+    calls = {(tier_rows[0], w) for w in _TIER0_WIDTHS}
+    calls.add((tier_rows[0], max_cols))
+    for rows in tier_rows[1:]:
         calls.add((rows, 2 * top_k))
         calls.add((rows, min(max_elems // rows, max_cols)))
     calls = sorted((r, w) for r, w in calls if top_k < w <= max_cols)

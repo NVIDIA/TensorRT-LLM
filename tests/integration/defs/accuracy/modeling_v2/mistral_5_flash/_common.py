@@ -319,6 +319,7 @@ class _Mistral5FlashTarget(LlmapiAccuracyTestHarness):
         task = self.GSM8K24Shot(model_key) if num_fewshot >= 24 else GSM8K(model_key)
         eval_kwargs: dict[str, Any] = dict(
             num_fewshot=num_fewshot,
+            apply_chat_template=True,
             reasoning_parser=REASONING_PARSER,
             chat_template_kwargs={"reasoning_effort": reasoning_effort},
         )
@@ -367,7 +368,18 @@ class _Mistral5FlashTarget(LlmapiAccuracyTestHarness):
         params = SamplingParams(max_tokens=16, temperature=0.0, top_k=1)
         recorded_outputs = []
         unit = max(1.0, len(llm.tokenizer.encode(_PASSKEY_FILLER * 10)) / 10.0)
-        reps = max(int(self.PASSKEY_TOKENS / unit), int((INDEX_TOPK + 1024) / unit))
+        target_tokens = self.PASSKEY_TOKENS
+        if (
+            bounds.get("enable_chunked_prefill")
+            and bounds["max_seq_len"] > bounds["max_num_tokens"]
+        ):
+            target_tokens = max(
+                target_tokens,
+                min(
+                    bounds["max_num_tokens"] + 4096, bounds["max_seq_len"] - params.max_tokens - 512
+                ),
+            )
+        reps = max(int(target_tokens / unit), int((INDEX_TOPK + 1024) / unit))
         for depth, key in _PASSKEY_DEPTHS:
             before = int(reps * depth)
             prompt = (

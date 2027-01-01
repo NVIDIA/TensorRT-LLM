@@ -685,6 +685,21 @@ def test_dep_b1_side_stream_disables_streamk_and_uses_private_stream(
 
 
 @pytest.mark.cpu_only
+def test_ep_moe_fused_eager_scratch_growth_retains_superseded_buffers() -> None:
+    """Eager scratch growth keeps superseded buffers alive for previously captured graphs."""
+    import weakref
+
+    m = _make_fake_mapping(world=2, rank=0)
+    fused = ep_ops.Ml5EpMoeFused(m, hidden=1536, num_experts=512, top_k_actual=10)
+    small = fused._get_scratch(torch.device("cpu"), 8, 4, 16, 64)
+    refs = [weakref.ref(t._base if t._base is not None else t) for t in small]
+    del small
+    large = fused._get_scratch(torch.device("cpu"), 64, 32, 128, 64)
+    assert large[0].numel() > 8 * ep_ops.TOP_K_PAD and fused._retired_scratch
+    assert all(r() is not None for r in refs)
+
+
+@pytest.mark.cpu_only
 def test_dep_b2_step_real_rows_scoped_strictly_per_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify DEP-B2: ``core._step_real_rows`` is strictly scoped to steps where
     ``prepare_managed_draft_cache`` ran, cleared in ``forward()`` finally outside capture,

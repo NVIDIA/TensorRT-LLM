@@ -949,13 +949,17 @@ def _score_and_select_blackwell(
     q_pad, w_pad = pad_indexer_heads(q_fp8, w_scaled, target_heads=32)
     prefill_scorer, schedule_fn = _load_blackwell_prefill_scorer(device)
     gvr_topk, gvr_ws_fn = _load_blackwell_prefill_topk()
-    gvr_ws = None
-    if gvr_ws_fn is not None and topk == 2048:
-        gvr_ws = (
-            workspace.get_gvr_workspace(device, gvr_ws_fn)
-            if workspace is not None
-            else gvr_ws_fn(device)
-        )
+    gvr_ws: torch.Tensor | None = None
+
+    def _get_gvr_ws() -> torch.Tensor | None:
+        nonlocal gvr_ws
+        if gvr_ws is None and gvr_ws_fn is not None and topk == 2048:
+            gvr_ws = (
+                workspace.get_gvr_workspace(device, gvr_ws_fn)
+                if workspace is not None
+                else gvr_ws_fn(device)
+            )
+        return gvr_ws
 
     if prefill_scorer is None:
         return _score_and_select_ref(
@@ -993,9 +997,9 @@ def _score_and_select_blackwell(
                 logits = prefill_scorer(q_tile, (ck, cs), w_tile, ks, ke, schedule_meta=sched)
             else:
                 logits = prefill_scorer(q_tile, (ck, cs), w_tile, ks, ke)
-            if gvr_topk is not None and gvr_ws is not None and topk == 2048:
+            if gvr_topk is not None and (ws := _get_gvr_ws()) is not None:
                 gvr_topk(
-                    logits, ks, ke, out[row_offset + local_lo : row_offset + local_hi], topk, gvr_ws
+                    logits, ks, ke, out[row_offset + local_lo : row_offset + local_hi], topk, ws
                 )
             else:
                 out[row_offset + local_lo : row_offset + local_hi] = _deterministic_topk_ref(
@@ -1226,8 +1230,8 @@ def _score_and_select_blackwell(
                 logits = prefill_scorer(q_tile, (ck, cs), w_tile, ks, ke, schedule_meta=sched)
             else:
                 logits = prefill_scorer(q_tile, (ck, cs), w_tile, ks, ke)
-            if gvr_topk is not None and gvr_ws is not None and topk == 2048:
-                gvr_topk(logits, ks, ke, out[row_offset : row_offset + sl], topk, gvr_ws)
+            if gvr_topk is not None and (ws := _get_gvr_ws()) is not None:
+                gvr_topk(logits, ks, ke, out[row_offset : row_offset + sl], topk, ws)
             else:
                 out[row_offset : row_offset + sl] = _deterministic_topk_ref(
                     logits, ke.to(torch.int64), topk

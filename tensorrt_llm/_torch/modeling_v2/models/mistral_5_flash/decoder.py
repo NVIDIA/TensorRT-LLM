@@ -318,7 +318,18 @@ class Fp32LogitsProcessor(LogitsProcessor):
             out_vocab = weight.shape[0] * mapping.tp_size if needs_tp_gather else weight.shape[0]
             return hidden_states.new_empty((0, out_vocab), dtype=torch.float32)
 
-        local_logits = F.linear(hidden_states.float(), weight.float())
+        if (
+            hidden_states.is_cuda
+            and weight.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+        ):
+            x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+            local_logits = torch.mm(x2d, weight.t(), out_dtype=torch.float32)
+            if hidden_states.ndim != 2:
+                local_logits = local_logits.view(*hidden_states.shape[:-1], weight.shape[0])
+        else:
+            local_logits = F.linear(hidden_states.float(), weight.float())
         if needs_tp_gather:
             from tensorrt_llm._utils import mpi_disabled
 

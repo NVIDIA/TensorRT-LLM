@@ -1047,8 +1047,11 @@ def test_live_dynamic_context_lens_mutation_zero_alloc_parity() -> None:
     bufs_before = ws.ensure_capacity(rows, 32, device, capturing=False)
     ptrs_before = tuple(t.data_ptr() for t in bufs_before)
 
-    # Mutate device-side context_lens in place (Case B -> short row -> Case A) and verify parity.
-    for new_len in (65_536, 1024, 32_768):
+    # Mutate static logits + context_lens in place (Case B -> short row -> Case A >2048 pos).
+    for new_len, n_pos in ((65_536, 0), (1024, 512), (32_768, 3072)):
+        logits.fill_(-1.0)
+        if n_pos > 0:
+            logits[:, :n_pos] = torch.rand((rows, n_pos), device=device) + 0.1
         ctx_lens.fill_(new_len)
         zs.run_sm103_zeroskip_decode_topk(
             logits, ctx_lens, topk=2048, next_n=next_n, out=out, workspace=ws
