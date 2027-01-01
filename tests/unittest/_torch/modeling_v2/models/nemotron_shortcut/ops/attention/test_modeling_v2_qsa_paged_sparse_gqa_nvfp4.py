@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the Nemotron shortcut qsa_paged_sparse_gqa_nvfp4 operation.
 
@@ -402,17 +402,38 @@ def test_rejects_positions_without_a_compress_ratio() -> None:
             op(**args)
 
 
-@pytest.mark.parametrize("batch_invariant", [False, True])
-@pytest.mark.parametrize("scale_val", [0.05, 0.4375])
-def test_inline_fp8_quantization_matches_reference(batch_invariant: bool, scale_val: float) -> None:
+@pytest.mark.parametrize(
+    "batch_invariant,scale_val,rows_per_request",
+    [
+        (False, 0.05, 4),
+        (True, 0.05, 4),
+        (False, 0.4375, 4),
+        (True, 0.4375, 4),
+        pytest.param(
+            False,
+            0.05,
+            6,
+            id="sm107-cute-merge",
+            marks=pytest.mark.skipif(not archs.is_sm107(), reason="Requires Rubin SM107"),
+        ),
+    ],
+)
+def test_inline_fp8_quantization_matches_reference(
+    batch_invariant: bool, scale_val: float, rows_per_request: int, launches: _LaunchLog
+) -> None:
     """Verify inline FP8 output matches reference on both split-K merge and single-split paths."""
-    args = _build(_with(segments=tuple((4000 + 37 * i, 4) for i in range(4))), seed=9200)
+    segments = tuple((4000 + 37 * i, rows_per_request) for i in range(4))
+    args = _build(_with(segments=segments), seed=9200)
     args["batch_invariant"] = batch_invariant
     fp8_out = torch.empty(args["q"].shape, dtype=torch.float8_e4m3fn, device=DEV)
     fp8_ref = torch.empty_like(fp8_out)
     fp8_scale = torch.tensor([scale_val], dtype=torch.float32, device=DEV)
 
     out = op(**args, fp8_out=fp8_out, fp8_scale=fp8_scale)
+    if rows_per_request == 6:
+        # Four requests and two KV heads reach the 48-program V3 boundary.
+        assert "_nvfp4_sparse_gqa_splitk_v3_kernel" in launches.kernels
+        assert "sparse_gqa_merge_cute" in launches.kernels
     ref = op.reference(**args, fp8_out=fp8_ref, fp8_scale=fp8_scale)
     _compare(out, ref)
     # Match the kernel's rounded reciprocal multiply for bit-exact FP8 byte parity.

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -540,17 +540,21 @@ def get_force_num_accepted_tokens_float() -> float:
 DISABLE_DRAFT_ROW_PICK_ENV_VAR = "TLLM_SPEC_DISABLE_DRAFT_ROW_PICK"
 
 
+def draft_row_pick_enabled() -> bool:
+    """Return the worker setting before a model binds it across ranks."""
+    return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+
+
 def draft_layer_picks_rows(layer: nn.Module | None,
                            mapping: Mapping | None = None) -> bool:
-    """Whether ``layer`` is fed the rows to keep after its attention.
+    """Whether the worker supplies the output rows to keep.
 
     A draft layer opts in with ``supports_pick_rows = True`` and a
     ``pick_rows`` forward argument (``[n]`` indices into its input rows).
-    Given ``pick_rows``, the layer's attention still runs on every input row
-    (writing the draft KV of each of them), and the rest of the layer (the
-    residual, norms, MLP / MoE and final norm, all per-token) runs on those
-    ``n`` rows only, so it returns ``n`` rows: the input rows ``pick_rows``
-    would have selected from the full output. Under attention DP the caller
+    The layer writes draft KV for every input row. It can compute attention
+    for all queries or only the selected queries. The residual, norms and
+    MLP or MoE after attention use only the ``n`` selected rows.
+    The layer returns those rows in index order. Under attention DP the caller
     passes the per-rank picked row counts as ``all_rank_num_tokens``, which a
     supporting layer uses only after the pick.
 
@@ -558,13 +562,15 @@ def draft_layer_picks_rows(layer: nn.Module | None,
     without the attribute. A subclass of a supporting layer that overrides
     ``forward`` without ``pick_rows``, or keeps its own row selection, sets
     ``supports_pick_rows = False``. ``TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1``
-    turns picking off.
+    turns picking off. A layer can bind this setting at load by exposing
+    ``draft_row_pick_enabled`` after agreement across ranks.
     """
     if layer is None or not getattr(layer, "supports_pick_rows", False):
         return False
     if mapping is not None and mapping.cp_size > 1:
         return False
-    return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+    enabled = getattr(layer, "draft_row_pick_enabled", None)
+    return enabled if isinstance(enabled, bool) else draft_row_pick_enabled()
 
 
 class DraftRowPick:

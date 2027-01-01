@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Core unit tests for Nemotron Shortcut online EPLB host sharing, binding, scope, and migration."""
 
@@ -19,6 +19,13 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import 
 from tensorrt_llm._torch.modeling_v2.eplb import eplb as eplb_runtime
 from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import Projection
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import (
+    _load_projection as nvfp4_load_projection,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import (
+    _share_experts as nvfp4_share_experts,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
     build_manifest,
@@ -41,17 +48,9 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__def
     ShortcutNvfp4ForCausalLM,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
+    Fp8Projection,
     Nvfp4Projection,
     grouped_quantized_experts,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
-    Projection,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
-    _load_projection as nvfp4_load_projection,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
-    _share_experts as nvfp4_share_experts,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
@@ -235,6 +234,11 @@ def _tiny_model_config(
 
 def _patch_cpu_decoder_init(monkeypatch: pytest.MonkeyPatch, balancer: _RecordingBalancer) -> None:
     monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda mapping, **kw: {})
+    monkeypatch.setattr(
+        dec_mod.Distributed,
+        "get",
+        lambda mapping: SimpleNamespace(tp_allgather=lambda policy: [policy] * mapping.tp_size),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -572,8 +576,8 @@ def test_nvfp4_real_online_balancer_migrates_weights_and_derived_scales() -> Non
         balancer.finalize_model()
 
         # Build views after bind_slots, as post_load_weights does.
-        up_view = parts["up"].view(w)
-        down_view = parts["down"].view(w)
+        up_view = parts["up"].view(w, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
+        down_view = parts["down"].view(w, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
         assert up_view.alpha.data_ptr() % 16 == 0
         assert down_view.alpha.data_ptr() % 16 == 0
 

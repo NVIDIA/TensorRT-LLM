@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Kimi K3.1 MXFP4 sm_103 TEP8 GSM8K, DFlash2 w5 with block verification: measured - 0.10.
 ModelingV2KimiK31ProMxfp4Sm103Tep::dflash2_w5:
@@ -426,6 +426,11 @@ ModelingV2NemotronShortcutNvfp4::mtp2_greedy:
 ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k:
   ref_al: 2.8570
   min_al: 2.7142
+
+# Rubin DEP4 MTP3, full GSM8K (1319 questions), all iterations. Minimum is 95% of the reference.
+ModelingV2NemotronShortcutNvfp4Sm107::dep4_mtp3_gsm8k:
+  ref_al: 3.645230
+  min_al: 3.462969
 
 # Read by the DSpark rows of the deepseek_v41 modeling_v2 gates (TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
 # and TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k), in the same run as their GSM8K. Keyed by target and

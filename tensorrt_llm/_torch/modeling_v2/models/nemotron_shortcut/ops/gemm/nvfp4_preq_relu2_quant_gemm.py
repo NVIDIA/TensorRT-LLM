@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Stateless OpWrapper for SM107 pre-quantized NVFP4 GEMM + ClampedReLU2 + NVFP4 quantization."""
 
@@ -15,6 +15,7 @@ from ...kernels.dense import act_quant
 from ...kernels.gemm import nvfp4_low_m as nlm
 from ...kernels.gemm.nvfp4_preq_relu2_quant import (
     nvfp4_preq_relu2_quant,
+    supports_relu2_clamp,
     tuned_nvfp4_preq_relu2_quant,
 )
 from ..activation.clamped_relu2_nvfp4 import clamped_relu2_nvfp4
@@ -91,25 +92,34 @@ class Nvfp4PreqRelu2QuantGemm(OpWrapper):
         tuned: bool = True,
     ) -> None:
         del tuned
-        if not (x_q.is_cuda and x_q.ndim == 2 and x_q.dtype == torch.uint8 and x_q.is_contiguous()):
-            return False
+        assert x_q.is_cuda and x_q.ndim == 2 and x_q.dtype == torch.uint8 and x_q.is_contiguous(), (
+            "x_q must be a contiguous 2-D CUDA uint8 tensor"
+        )
         rows = x_q.shape[0]
         k = x_q.shape[1] * 2
+        nlm.validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
         n_pad = weight.shape[0]
         tk = nlm.tile_k_for(k)
         sf_min = act_quant.padded_rows(rows) * act_quant.padded_scale_cols(k)
-        return (
-            clamp > 0
-            and x_sf.is_cuda
-            and x_sf.device == x_q.device
+        assert (
+            x_sf.device == x_q.device
+            and x_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
             and x_sf.is_contiguous()
             and x_sf.numel() >= sf_min
             and (x_q.data_ptr() | x_sf.data_ptr()) % 16 == 0
-            and out_inv_scale.is_cuda
-            and out_inv_scale.device == x_q.device
+        ), "x_q and its padded, contiguous NVFP4 scales must be 16-byte aligned"
+        assert (
+            out_inv_scale.device == x_q.device
             and out_inv_scale.dtype == torch.float32
             and out_inv_scale.numel() == 1
-            and (rows == 0 or nlm.supported(n_pad, k, rows, tk))
+        ), "out_inv_scale must be one FP32 value on the input device"
+        assert n_pad > 0 and n_pad % nlm.TILE_M == 0 and k > 0 and k % tk == 0
+        if not rows:
+            return
+        assert x_q.device.index == torch.cuda.current_device(), "x_q must use the current device"
+        assert nlm.supported(n_pad, k, rows, tk), "unsupported NVFP4 low-M shape"
+        assert supports_relu2_clamp(clamp, x_q.device), (
+            "clamp must be finite, positive and exact for BF16"
         )
 
 

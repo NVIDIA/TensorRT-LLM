@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Certify Fp8PreqProjection against its plain-Torch reference."""
 
@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8_preq import (
     fp8_preq_projection,
 )
@@ -16,8 +17,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="Fp8PreqProjection requires Blackwell SM100/SM103",
+    not archs.is_sm10x(),
+    reason=f"Fp8PreqProjection requires {archs.sm10x_names()}",
 )
 
 

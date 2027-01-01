@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Select the default text generation target for the checkpoint precision and mapping."""
 
@@ -294,7 +294,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         # TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY gates GDP replay decode so non-replay debugging stays
         # reachable; default is on ("1"); set to "0" or FORCE_DETERMINISTIC=1 to disable replay.
         replay_eligible = (
-            compute_capability in ((10, 0), (10, 3))
+            compute_capability in ((10, 0), (10, 3), (10, 7))
             and spec is not None
             and linear_draft
             and not getattr(spec, "draft_len_schedule", None)
@@ -679,14 +679,16 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "The mixed-precision FP8 output head does not support explicit lm_head_output_dtype."
             )
-        if compute_capability == (9, 0):
-            if getattr(model_config, "force_dynamic_quantization", False) or getattr(
-                llm_args, "force_dynamic_quantization", False
-            ):
-                raise NoTarget(
-                    "The SM90 mixed-precision decoder uses calibrated static FP8 scales and does "
-                    "not support force_dynamic_quantization=True."
-                )
+        if compute_capability in (archs.SM_90, archs.SM_107) and (
+            getattr(model_config, "force_dynamic_quantization", False)
+            or getattr(llm_args, "force_dynamic_quantization", False)
+        ):
+            major, minor = compute_capability
+            raise NoTarget(
+                f"The SM{major}{minor} mixed-precision decoder uses calibrated static FP8 scales "
+                "and does not support force_dynamic_quantization=True."
+            )
+        if compute_capability == archs.SM_90:
             if layout not in _SM90_QUANTIZED_LAYOUTS:
                 raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
             from .nvfp4__sm_90__default.weights import plan_weights
@@ -706,6 +708,22 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             return ShortcutNvfp4Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS:
             raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
+        if compute_capability == archs.SM_107:
+            from .nvfp4__sm_107__default.weights import plan_weights as plan_sm107_weights
+
+            try:
+                plan_sm107_weights(model_config)
+            except ValueError as error:
+                raise NoTarget(str(error)) from error
+            if media:
+                from .nvfp4__sm_107__default.multimodal import (
+                    ShortcutNvfp4Sm107ForConditionalGenerationV2,
+                )
+
+                return ShortcutNvfp4Sm107ForConditionalGenerationV2
+            from .nvfp4__sm_107__default.modeling import ShortcutNvfp4Sm107ForCausalLM
+
+            return ShortcutNvfp4Sm107ForCausalLM
         from .nvfp4__sm_10x__default.weights import plan_weights
 
         try:

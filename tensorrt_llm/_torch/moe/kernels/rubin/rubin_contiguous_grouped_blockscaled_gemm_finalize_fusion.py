@@ -76,6 +76,8 @@ from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 # ============================================================================
 # Inline utility functions
 # ============================================================================
@@ -212,15 +214,15 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         )
 
         # Set barriers for synchronization
-        self.epilog_sync_barrier = pipeline.NamedBarrier(
+        self.epilog_sync_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp * len(self.epilog_warp_id),
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=3,
             num_threads=self.threads_per_warp * len((self.mma_warp_id, *self.epilog_warp_id)),
         )
-        self.sched_sync_barrier = pipeline.NamedBarrier(
+        self.sched_sync_barrier = SubsetNamedBarrier(
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
@@ -1292,7 +1294,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # Specialized MMA warp
         #
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
 
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
@@ -1486,7 +1488,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         #
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
 
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
@@ -1980,6 +1982,13 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             return False
 
         return True
+
+
+Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel.kernel.set_name_prefix(
+    Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ============================================================================

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU contract and CUDA parity tests for Nemotron Shortcut GDP prefill and replay ops."""
 
@@ -1285,7 +1285,19 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
         out_buf = torch.full(
             (decodes * step_tokens, value), float("nan"), dtype=torch.bfloat16, device=dev
         )
-        out_got = gdp_replay_decode(core, layer, proj, cache, decodes, out_buf=out_buf)
+        if step_idx == 1:
+            # T=3 warmup must cover T=1 before the first live single-token call.
+            static_proj = torch.zeros_like(proj)
+            static_out = out_buf
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                gdp_replay_decode(core, layer, static_proj, cache, decodes, out_buf=static_out)
+            static_proj.copy_(proj)
+            graph.replay()
+            out_got = static_out
+        else:
+            out_got = gdp_replay_decode(core, layer, proj, cache, decodes, out_buf=out_buf)
         if step_idx == 0:
             # warm_single_token=True pre-compiles all allowed widths (1, max_tokens) on first step.
             assert spec.allowed_tokens == (1, max_tokens)
@@ -1303,16 +1315,10 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     assert flushes == 2
     assert trackers[0, 2].item() == 0
 
-    # Verify T=1 captures cleanly into a CUDA graph and reads updated inputs on replay.
+    # Reuse the graph with changed inputs after two flushes.
     state.stage(batch_slots, dummy, first=0, live_rows=decodes)
     capture_proj = torch.randn((decodes, proj_cols), dtype=torch.bfloat16, device=dev) * 0.3
-    static_proj = capture_proj.clone()
     capture_eager = gdp_replay_decode(core, layer, capture_proj, cache, decodes)
-    static_out = torch.full((decodes, value), float("nan"), dtype=torch.bfloat16, device=dev)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        gdp_replay_decode(core, layer, static_proj, cache, decodes, out_buf=static_out)
     updated_proj = -capture_proj + 0.25
     updated_eager = gdp_replay_decode(core, layer, updated_proj, cache, decodes)
     static_proj.copy_(updated_proj)

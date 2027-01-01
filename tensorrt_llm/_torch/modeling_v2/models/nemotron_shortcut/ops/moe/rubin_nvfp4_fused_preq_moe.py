@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Stateless OpWrapper for Rubin SM107 fused NVFP4 routed experts on pre-quantized E2M1 tokens."""
 
@@ -12,8 +12,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 
 from ...kernels.moe.fused_experts import fused_grouped_experts
-from ...moe import clamped_relu2
+from ...moe import soft_clamped_relu2
 from ..gemm.block_scaled import nvfp4_roundtrip
+from .nvfp4_fused_preq_moe import nvfp4_fused_preq_moe
 from .small_m_nvfp4_preq_moe import _dequantize_linear_nvfp4
 
 
@@ -125,7 +126,7 @@ class RubinNvfp4FusedPreqMoe(OpWrapper):
             tok_idx, slot_idx = hit.nonzero(as_tuple=True)
             w_up = nvfp4_gemm._dequantize(up_weight[e], up_scales[e])[:fc2_k, :]
             h_bf16 = ((x_deq[tok_idx].float() @ w_up.T) * up_a[e]).to(torch.bfloat16)
-            act = clamped_relu2(h_bf16, clamp)
+            act = soft_clamped_relu2(h_bf16, clamp)
             weighted = (act.float() * scores[tok_idx, slot_idx].unsqueeze(-1)).to(torch.bfloat16)
             inv_e = dn_inv[e : e + 1] if dn_inv.numel() > 1 else dn_inv[:1]
             act_q = nvfp4_roundtrip(weighted, inv_e).float()
@@ -152,18 +153,27 @@ class RubinNvfp4FusedPreqMoe(OpWrapper):
         ep_rank: int,
         clamp: float,
     ) -> None:
-        assert (
-            x_q.ndim == 2
-            and x_q.dtype == torch.uint8
-            and x_q.is_cuda
-            and x_q.shape[1] == up_weight.shape[2]
-            and x_q.is_contiguous()
+        assert x_q.is_cuda and x_sf.device == x_q.device and x_sf.dtype == torch.uint8
+        assert down_inv_input_scale.is_contiguous()
+        assert down_inv_input_scale.numel() in (1, up_weight.shape[0])
+        # Rubin also accepts one FC2 multiplier per local expert.
+        nvfp4_fused_preq_moe.is_valid(
+            x_q,
+            x_sf,
+            expert_ids,
+            scores,
+            up_weight,
+            up_scales,
+            up_alpha,
+            down_weight,
+            down_scales,
+            down_inv_input_scale.view(-1)[:1],
+            down_alpha,
+            out_features,
+            num_slots,
+            ep_rank,
+            clamp,
         )
-        assert x_sf.dtype == torch.uint8 and x_sf.is_cuda and x_sf.is_contiguous()
-        assert expert_ids.dtype == torch.int32 and scores.dtype == torch.float32
-        assert expert_ids.shape == scores.shape and expert_ids.shape[0] == x_q.shape[0]
-        assert up_weight.ndim == 3 and down_weight.ndim == 3
-        assert 0 < out_features <= down_weight.shape[1] and clamp > 0
 
 
 rubin_nvfp4_fused_preq_moe = RubinNvfp4FusedPreqMoe()

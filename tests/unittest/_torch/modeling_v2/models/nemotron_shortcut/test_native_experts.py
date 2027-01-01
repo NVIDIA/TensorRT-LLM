@@ -8,16 +8,18 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
-    grouped_quantized_experts,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import (
     Projection,
     _kv_scale_keys,
     _load_kv_scales,
     _load_projection,
     check_expert_bank_formats,
     projection_parts,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
+    Fp8Projection,
+    Nvfp4Projection,
+    grouped_quantized_experts,
 )
 
 
@@ -61,7 +63,8 @@ def test_unquantized_mtp_experts_use_per_expert_tp_windows():
     part.declare(target, lambda *shape: torch.empty(shape, dtype=torch.bfloat16))
     _load_projection(part, target, checkpoint)
     expected = torch.stack([checkpoint[f"{prefix}.{i}.down_proj.weight"][:, 2:] for i in (3, 1)])
-    torch.testing.assert_close(part.view(target), expected)
+    view = part.view(target, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
+    torch.testing.assert_close(view, expected)
     assert part.suffixes == ("weight",)
 
     up_bf16 = Projection("mtp_experts_up", f"{prefix}.up_proj", "BF16", (2, 3, 2), [])
@@ -112,8 +115,9 @@ def test_excluded_trunk_and_mtp_experts_follow_draft_moe_dtype(
         part.declare(target, lambda *s: torch.empty(s, dtype=torch.bfloat16))
         _load_projection(part, target, ckpt)
         expected = torch.stack([ckpt[f"{prefix}.{e}.up_proj.weight"] for e in (0, 1)])
-        assert part.view(target).dtype == torch.bfloat16
-        torch.testing.assert_close(part.view(target), expected, rtol=0, atol=0)
+        view = part.view(target, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
+        assert view.dtype == torch.bfloat16
+        torch.testing.assert_close(view, expected, rtol=0, atol=0)
 
     # Under draft_moe_dtype='nvfp4' (allow_draft_quant=True), only MTP converts; trunk stays BF16.
     (trunk_part,) = projection_parts(
@@ -200,7 +204,7 @@ def test_expert_calibration_and_weighted_fc2_across_ep():
             parameters = {}
             part.declare(parameters, lambda *s, dtype: torch.empty(s, dtype=dtype, device=device))
             _load_projection(part, parameters, checkpoint)
-            banks.append(part.view(parameters))
+            banks.append(part.view(parameters, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection))
         up, down = banks
         ranks.append(grouped_quantized_experts(x, slots, scores, up, down, ep_rank, 16.0))
     torch.testing.assert_close(ranks[0] + ranks[1], want.float().sum(1), rtol=0, atol=0)
@@ -228,7 +232,7 @@ def test_separate_attention_scales_and_padded_segmented_projection():
         for part in projection_parts(name, shape, entries, recipe):
             part.declare(weights, allocate)
             _load_projection(part, weights, checkpoint)
-            views.append(part.view(weights))
+            views.append(part.view(weights, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection))
         return views
 
     rows = 64

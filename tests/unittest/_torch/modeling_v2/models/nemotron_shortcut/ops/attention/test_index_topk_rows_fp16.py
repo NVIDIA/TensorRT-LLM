@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Certify IndexTopkRowsFp16 against its PyTorch reference."""
 
@@ -7,7 +7,9 @@ from collections.abc import Callable
 import pytest
 import torch
 
+from tensorrt_llm._torch.kernels.blackwell.top_k import gvr_topk_decode_self_sampling_host as gvr
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_fp16 import (
     index_topk_rows_fp16,
 )
@@ -16,8 +18,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="IndexTopkRowsFp16 requires Blackwell SM100/SM103",
+    not archs.is_sm10x(),
+    reason=f"IndexTopkRowsFp16 requires {archs.sm10x_names()}",
 )
 
 
@@ -29,12 +31,17 @@ def test_index_topk_rows_fp16_cells(cell: Cell, certifying: Callable[..., None])
     starts_list = cell.spec.get("row_starts")
     sorting = cell.spec["sorting"]
     rows = len(lengths_list)
-    padded_width = ((width + 7) // 8) * 8
+    padding = cell.spec.get("padding", 0)
+    padded_width = ((width + 7) // 8) * 8 + padding
     gen = torch.Generator(device="cuda").manual_seed(101 + width)
     logits = torch.randn((rows, padded_width), device="cuda", dtype=torch.float16, generator=gen)
-    # Give every active token a unique score so tie-breaking does not introduce ambiguity.
-    ramp = torch.arange(padded_width, device="cuda", dtype=torch.float32) * 1e-4
-    logits = (logits.float() + ramp).to(torch.float16)
+    if padding:
+        logits[:, width:] = 100
+        logits = logits[:, :width]
+        if archs.is_sm107():
+            # Warm the long-window tier even if the test batch fits in one wave.
+            sms = torch.cuda.get_device_properties(logits.device).multi_processor_count
+            gvr.warmup_prefill(topk, width, (sms + 1,), padded_width, dtype=logits.dtype)
     lengths = torch.tensor(lengths_list, device="cuda", dtype=torch.int32)
     row_starts = (
         None if starts_list is None else torch.tensor(starts_list, device="cuda", dtype=torch.int32)
@@ -67,3 +74,13 @@ def test_index_topk_rows_fp16_cells(cell: Cell, certifying: Callable[..., None])
             assert bool((got[1:] > got[:-1]).all())
         if k < topk:
             assert (actual_out[r, k:] == -1).all()
+
+    if padding and archs.is_sm107():
+        # Change the winners on reuse. Excluded prefixes and padding outrank every valid score.
+        logits[:, :4] = 100
+        logits[:, 64 : 64 + topk] = 80
+        actual_out.fill_(-2)
+        actual = index_topk_rows_fp16(logits, lengths, actual_out, row_starts=row_starts)
+        expected = index_topk_rows_fp16.reference(logits, lengths, ref_out, row_starts=row_starts)
+        assert torch.equal(actual.sort(dim=1).values, expected.sort(dim=1).values)
+        assert torch.equal(actual == -1, expected == -1)

@@ -1,4 +1,4 @@
-<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
 # Modeling V2
@@ -353,6 +353,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | NVFP4 default on sm103 (TP4, TEP4 and DEP4, speculation off) | — |
+| Nemotron Shortcut (sm107) | NVFP4 | — | — | Item scheduling. The vision tower encodes items inline because pruned video includes variable-length timestamp labels. |
 | Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
@@ -492,6 +493,22 @@ A ModelCore supports speculative decoding in one of two modes:
   in its decoder model's `mtp_layer_cls`, and the drafter builds that class
   instead. Example: `glm_5_3_flash_nvfp4__sm_100__default` in the
   [GLM-5.3-Flash family](models/glm5_next/), with the engine's MTP worker.
+  For Nemotron Shortcut, the step-0 epilogue selects its own rows. It does not
+  pass `pick_rows` to the draft layer. A guided request can bypass that epilogue.
+  With `TLLM_SHORTCUT_MTP_PICK_ATTN=1` (default), the draft layer can then
+  restrict eager NVFP4 context attention to a strict subset of queries.
+  It always stores all KV and index keys. Batch-invariant execution and graph
+  capture use full attention. Set the switch to `0` to compare full attention.
+  `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` disables row selection by the worker.
+  At startup, all TP ranks must agree on determinism and the effective row
+  selection settings. The attention switch has no effect without worker picks.
+  SM107 mixed precision uses calibrated FP8 scales. It does not support
+  `force_dynamic_quantization=True`.
+  Nemotron Shortcut budgets 1 GiB for prefill scores by default. A pass needs
+  at least one tile, or one row for picked queries. Set
+  `TLLM_SHORTCUT_PREFILL_SCORE_BYTES` to use a different positive byte budget.
+  On SM107, set `TLLM_SHORTCUT_SM107_FUSED_CTX_UNION_PACK=0` to compare
+  separate union and packing kernels. Fusion is on by default for supported shapes.
 * **Fused: speculation in the ModelCore's forward.** The ModelCore runs the whole
   speculative step (verification, acceptance and drafting) as part of its own
   `forward`, and builds no worker. Example:

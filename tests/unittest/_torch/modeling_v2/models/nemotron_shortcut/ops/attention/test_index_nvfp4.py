@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Contract and GPU parity tests for IndexKeyStoreNvfp4 and IndexScoresNvfp4 OpWrappers."""
 
@@ -106,6 +106,17 @@ def test_index_nvfp4_cpu_contracts() -> None:
     index_scores_nvfp4.is_valid(
         q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
     )
+    row_req[-1] = 1
+    with pytest.raises(AssertionError, match="mixes multiple requests"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+    row_req[-1] = 0
+    row_len[-1] -= 1
+    with pytest.raises(AssertionError, match="non-decreasing row_len"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
 
 
 @_NEEDS_BLACKWELL

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for union_sparse_attention_nvfp4 and decode_kv_nvfp4 OpWrappers."""
 
@@ -160,6 +160,9 @@ def test_union_sparse_attention_certified_cells(cell, certifying):  # noqa: F811
         count = torch.empty((row0.numel(),), dtype=torch.int32, device=DEV)
         mtp_union_smem(indices, scratch, union, bits, count, w)
     else:
+        if splits > 1:
+            # Leave one query outside every tile. The split-K merge must still write it.
+            size[-1] -= 1
         words = (max(lengths) + 31) // 32
         bits = torch.empty(len(lengths), words, dtype=torch.int32, device=DEV)
         scratch = torch.empty(row0.numel(), 2 * words, dtype=torch.int32, device=DEV)
@@ -168,13 +171,16 @@ def test_union_sparse_attention_certified_cells(cell, certifying):  # noqa: F811
         index_union(indices, length, row0, size, bits, scratch, union, count)
 
     args = (q, *planes, row0, size, request, length, union, count, bits, TPB, D**-0.5)
-    out = union_sparse_attention_nvfp4(
-        *args, tile_h, causal=False, splits=splits, compact_mask=compact_mask
+    out = torch.full_like(q, 7)
+    union_sparse_attention_nvfp4(
+        *args, tile_h, causal=False, splits=splits, compact_mask=compact_mask, output=out
     )
     ref = union_sparse_attention_nvfp4.reference(
         *args, tile_h, causal=False, splits=splits, compact_mask=compact_mask
     )
     _assert_rowwise_close(out, ref)
+    if splits > 1 and not compact_mask:
+        assert not out[-1].count_nonzero() and out[-2].count_nonzero()
 
     if spec.get("causal_rows"):
         c_out = union_sparse_attention_nvfp4(*args, tile_h, causal=True)

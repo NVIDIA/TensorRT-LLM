@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU unit tests for Fp8MergedGemm, Nvfp4LowMGemm, and Nvfp4PreqLowMGemm."""
 
@@ -24,6 +24,10 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
     tuned_nvfp4_preq_low_m,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_107__default.ops import (
+    Fp8Projection,
+    make_merged_fp8_outputs,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8_merged_gemm import (
     fp8_merged_gemm,
     make_merged_fp8_scales,
@@ -36,6 +40,10 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4_low
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4_preq_low_m_gemm import (
     nvfp4_preq_low_m_gemm,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.rubin_fp8 import (
+    rubin_fp8_gemm,
+    rubin_fp8_picked_gemm,
+)
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["../../../.."]
@@ -45,6 +53,54 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or get_sm_version() not in (100, 103, 107),
     reason="requires Blackwell SM100/SM103/SM107 GPU",
 )
+
+
+_rubin = pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 107, reason="Requires Rubin SM107"
+)
+
+
+@_rubin
+@pytest.mark.parametrize("cell", rubin_fp8_gemm.CELLS, ids=lambda cell: cell.why)
+def test_rubin_fp8_gemm_cells(cell, certifying) -> None:  # noqa: F811
+    rows = cell.spec["rows"]
+    gen = torch.Generator(device="cuda").manual_seed(870 + rows)
+    x = torch.randn((rows, 256), device="cuda", generator=gen).bfloat16()
+    w = torch.randn((cell.spec["n"], 256), device="cuda", generator=gen).to(torch.float8_e4m3fn)
+    scale = torch.tensor([0.125], device="cuda")
+    args = x, w, scale, scale * 3
+    packed = (-x / scale).to(w.dtype) if cell.spec["preq"] else None
+    opts = dict(packed=packed, low_m=True, use_pdl=False, warmup_preq=packed is not None)
+    certifying(rubin_fp8_gemm)
+    actual = rubin_fp8_gemm(*args, **opts)
+    expected = rubin_fp8_gemm.reference(*args, **opts)
+    torch.testing.assert_close(actual, expected, rtol=0.008, atol=0.008)
+
+
+@_rubin
+@pytest.mark.parametrize("cell", rubin_fp8_picked_gemm.CELLS, ids=lambda cell: cell.why)
+def test_rubin_fp8_picked_gemm_cells(cell, certifying) -> None:  # noqa: F811
+    gen = torch.Generator(device="cuda").manual_seed(940)
+    x = torch.randn((8, 256), device="cuda", generator=gen).bfloat16()
+    scale = torch.tensor([0.125], device="cuda")
+    parts = [
+        Fp8Projection(
+            torch.randn((n, 256), device="cuda", generator=gen).to(torch.float8_e4m3fn),
+            scale,
+            scale * (i + 1),
+        )
+        for i, n in enumerate((128, 64, 64, 32, 32))
+    ]
+    merged, _ = make_merged_fp8_outputs(parts[:3], parts[3:])
+    assert merged.state.ensure_picked_split_weights()
+    picks = torch.tensor(cell.spec["picks"], dtype=torch.int64, device="cuda")
+    packed = (-x / scale).to(torch.float8_e4m3fn) if cell.spec["preq"] else None
+    certifying(rubin_fp8_picked_gemm)
+    actual = merged.apply_picked_split(x, picks, quantized=packed)
+    expected = rubin_fp8_picked_gemm.reference(
+        x, picks, merged.state.packed, merged.state.split, packed
+    )
+    torch.testing.assert_close(actual, expected, rtol=0.008, atol=0.008)
 
 
 def _make_nvfp4_weight(n: int, k: int, seed: int):
@@ -691,14 +747,12 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
     """Verify SM107 switch guards, M=17..32 CTA cap, and replicated INDEX_KEY byte parity."""
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import Projection
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm import (
         nvfp4_low_m as nlm,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
         modeling as nvfp4_modeling,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
-        Projection,
     )
 
     dev = torch.device("cuda")

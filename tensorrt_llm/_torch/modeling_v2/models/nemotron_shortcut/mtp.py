@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The repeated prediction layer and shared vocabulary used by the one-model MTP worker."""
 
@@ -58,12 +58,16 @@ def _embed_eh_norm_q(
 
 
 class DraftLayer:
-    # forward takes `pick_rows`: attention runs on every row, MoE + final norm on `pick_rows` only.
+    # Always store every KV and index key. Only the selected query outputs reach the MoE.
     supports_pick_rows = True
 
     def __init__(self, core: Any, logits_processor: Any) -> None:
         self.core = core
         self.shared_head = logits_processor
+
+    @property
+    def draft_row_pick_enabled(self) -> bool:
+        return self.core.mtp_pick_rows
 
     def __call__(
         self,
@@ -144,6 +148,13 @@ class DraftLayer:
 
         layer = core.num_layers
         attn_in, attn_in_q = core._norm_rounded_q(x, weights["norm_in"], weights.get("plan_x"))
+        use_pick_attn = (
+            pick_rows is not None
+            and core.mtp_pick_attention
+            and md.num_contexts > 0
+            and not torch.cuda.is_current_stream_capturing()
+            and pick_rows.numel() < x.shape[0]
+        )
         mixed = core.attention(
             local_layer,
             weights,
@@ -154,10 +165,12 @@ class DraftLayer:
             plan,
             layer,
             x_q=attn_in_q,
+            pick_rows=pick_rows if use_pick_attn else None,
         )
         if pick_rows is not None:
             x = x[pick_rows]
-            mixed = mixed[pick_rows]
+            if not use_pick_attn:
+                mixed = mixed[pick_rows]
         if core.batch_invariant:
             x = x + mixed
             moe_input = core._norm(x, weights["pre_moe_norm"])
@@ -181,7 +194,7 @@ class DraftLayer:
                 use_ovl_rag = (
                     not use_lam
                     and all_rank_num_tokens is not None
-                    and all(n > 0 for n in all_rank_num_tokens)
+                    and any(n > 0 for n in all_rank_num_tokens)
                 )
                 if use_lam or use_ovl_rag:
                     rag_sizes = None

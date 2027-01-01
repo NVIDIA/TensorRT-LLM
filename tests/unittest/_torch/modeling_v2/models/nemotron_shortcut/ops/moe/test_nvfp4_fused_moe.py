@@ -18,6 +18,10 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import (
+    Projection,
+    _all_logical_input_scales_uniform,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import grouped_quantized_experts
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import modeling
@@ -327,11 +331,6 @@ def test_gather_runner_unique_id_extends_only_for_nondefaults(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_all_logical_input_scales_uniform():
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.weights import (
-        Projection,
-        _all_logical_input_scales_uniform,
-    )
-
     part = Projection("experts_up", "experts.up", "NVFP4", (4, 256, 128), [])
     scales = {f"experts.{i}.up.input_scale": torch.tensor(0.5) for i in range(4)}
 

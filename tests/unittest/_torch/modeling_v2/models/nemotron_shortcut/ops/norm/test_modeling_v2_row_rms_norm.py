@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU unit tests for RowRmsNorm, RowRmsNormFp8, and RowRmsNormNvfp4."""
 
@@ -64,6 +64,28 @@ def test_row_rms_norm_certified_cells(cell, certifying) -> None:  # noqa: F811
         if out_buf is not None:
             assert got is out_buf and ref is ref_buf
         torch.testing.assert_close(got, ref, rtol=0.0, atol=0.0)
+
+
+def test_row_rms_norm_guards() -> None:
+    views, weight, _ = _make_inputs(4, 512, torch.bfloat16, seed=4)
+    x = views[:2]
+    row_rms_norm.is_valid(x, weight, 1e-6, out=views[2:])
+    with validating(row_rms_norm):
+        for alias in (views[1:3], views[2:3].expand(2, -1)):
+            with pytest.raises(AssertionError, match="unsupported row_rms_norm"):
+                row_rms_norm(x, weight, 1e-6, out=alias)
+        with pytest.raises(AssertionError, match="keep_sum requires"):
+            row_rms_norm(x, weight, 1e-6, keep_sum=True)
+
+    # This output meets the BF16 alignment requirement but not the FP8 one.
+    offset = x.new_empty(x.numel() + 4)[4:].view_as(x)
+    row_rms_norm.is_valid(x, weight, 1e-6, out=offset)
+    scale = torch.ones(1, dtype=torch.float32, device=x.device)
+    with validating(row_rms_norm_fp8):
+        with pytest.raises(AssertionError, match="unsupported row_rms_norm_fp8"):
+            row_rms_norm_fp8(x, weight, 1e-6, scale, out=offset)
+        with pytest.raises(AssertionError, match="unsupported row_rms_norm_fp8"):
+            row_rms_norm_fp8(x, weight, 1e-6, scale.bfloat16())
 
 
 @pytest.mark.parametrize(

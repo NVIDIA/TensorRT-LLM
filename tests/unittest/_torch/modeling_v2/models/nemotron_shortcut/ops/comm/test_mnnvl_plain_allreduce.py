@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Certify MnnvlPlainAllreduce reference, input contract, and multi-GPU execution."""
 
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.comm.mnnvl_plain_allreduce import (
     mnnvl_plain_allreduce,
 )
@@ -39,8 +40,8 @@ def test_mnnvl_plain_allreduce_reference_cells(cell: Cell) -> None:
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="MnnvlPlainAllreduce requires Blackwell SM100/SM103",
+    not archs.is_sm10x(),
+    reason=f"MnnvlPlainAllreduce requires {archs.sm10x_names()}",
 )
 def test_mnnvl_plain_allreduce_is_valid_contract() -> None:
     from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import workspace_bytes
@@ -72,8 +73,8 @@ def _rank_run_mnnvl_plain(spec: dict) -> str:
     tokens, hidden, world = spec["tokens"], spec["hidden"], spec["world"]
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
-    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3)):
-        return "SKIP: MnnvlPlainAllreduce requires Blackwell SM100/SM103"
+    if not all(comm.allgather(archs.sm10x_served(torch.cuda.get_device_capability(dev)))):
+        return f"SKIP: MnnvlPlainAllreduce requires {archs.sm10x_names()} on all ranks"
     if not all(comm.allgather(bool(MnnvlMemory.supports_mnnvl()))):
         return "SKIP: MNNVL multicast memory is unsupported on this host"
     mapping = Mapping(world_size=world, tp_size=world, rank=rank, gpus_per_node=world)
