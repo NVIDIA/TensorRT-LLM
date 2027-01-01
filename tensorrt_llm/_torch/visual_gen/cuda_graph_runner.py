@@ -845,9 +845,18 @@ def wrap_blocks_with_cuda_graphs(
     # Weak, so clearing the runners releases the buffers.
     block_outputs: "weakref.WeakValueDictionary[int, torch.Tensor]" = weakref.WeakValueDictionary()
     sharder = getattr(model, "sharder", None)
-    capture_guard = getattr(sharder, "graph_capture_for_block", None) or getattr(
-        sharder, "graph_capture", None
-    )
+    from .parallel.token_sharded_tp import TokenShardedSequenceSharder
+
+    if isinstance(sharder, TokenShardedSequenceSharder):
+        capture_guard = sharder.graph_capture_for_block
+        replay_guard = sharder.graph_replay
+        replay_use_counts = sharder.graph_ce_use_counts
+    else:
+        capture_guard = getattr(sharder, "graph_capture_for_block", None) or getattr(
+            sharder, "graph_capture", None
+        )
+        replay_guard = getattr(sharder, "graph_replay", None)
+        replay_use_counts = getattr(sharder, "graph_ce_use_counts", None)
 
     runners: Dict[str, BlockCUDAGraphRunner] = {}
     for block_attr in block_attrs:
@@ -865,8 +874,8 @@ def wrap_blocks_with_cuda_graphs(
             )
             block.forward = runner.wrap(
                 block.forward,
-                replay_guard=getattr(sharder, "graph_replay", None),
-                replay_use_counts=getattr(sharder, "graph_ce_use_counts", None),
+                replay_guard=replay_guard,
+                replay_use_counts=replay_use_counts,
                 capture_guard=capture_guard,
             )
             runners[runner_name] = runner

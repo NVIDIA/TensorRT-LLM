@@ -612,7 +612,7 @@ def test_model_checks_recovery_before_cached_graph_replay(
     )
     BasePipeline._setup_cuda_graphs(pipeline)
     runner = pipeline._cuda_graph_runners["transformer"]
-    assert runner._capture_guard == model.sharder.graph_capture
+    assert runner._capture_guard == model.cuda_graph_capture_guard
     tensor, static = torch.ones(4), torch.zeros(4)
     key = runner.get_graph_key(tensor)
     runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))

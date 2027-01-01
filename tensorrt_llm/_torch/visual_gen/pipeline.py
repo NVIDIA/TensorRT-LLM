@@ -926,10 +926,18 @@ class BasePipeline(nn.Module):
             model.register_cuda_graph_extra_key_fns(runner)
             logger.info(f"CUDA graph runner: wrapping {name}.forward{compile_note}")
             sharder = getattr(model, "sharder", None)
+            from .parallel.token_sharded_tp import TokenShardedSequenceSharder
+
+            if isinstance(sharder, TokenShardedSequenceSharder):
+                replay_guard = sharder.graph_replay
+                replay_use_counts = sharder.graph_ce_use_counts
+            else:
+                replay_guard = getattr(sharder, "graph_replay", None)
+                replay_use_counts = getattr(sharder, "graph_ce_use_counts", None)
             model.forward = runner.wrap(
                 model.forward,
-                replay_guard=getattr(sharder, "graph_replay", None),
-                replay_use_counts=getattr(sharder, "graph_ce_use_counts", None),
+                replay_guard=replay_guard,
+                replay_use_counts=replay_use_counts,
                 capture_guard=getattr(model, "cuda_graph_capture_guard", None)
                 or getattr(sharder, "graph_capture", None),
             )
