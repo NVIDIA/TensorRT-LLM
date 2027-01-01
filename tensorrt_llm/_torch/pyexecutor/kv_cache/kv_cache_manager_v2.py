@@ -1366,6 +1366,15 @@ def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str
         raise RuntimeError(f"{what} failed on another rank; see the other ranks' logs.")
 
 
+def _is_lockstep_disk_mapping(mapping: Mapping) -> bool:
+    """Return whether ranks schedule the same requests in lock step (TP without ADP, PP, or CP)."""
+    return bool(
+        mapping.has_pp()
+        or mapping.has_cp()
+        or (mapping.has_tp() and mapping.tp_group_shares_requests)
+    )
+
+
 def _check_disk_tier_space(path: str, quota: int, mapping: Mapping) -> None:
     """Fail on every rank together when the disk tier cannot be preallocated.
 
@@ -4277,6 +4286,17 @@ class KVCacheManagerV2(BaseResourceManager):
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
+            lock_step_disk_io = _is_lockstep_disk_mapping(mapping)
+            bypass_host_on_retained_copy = (
+                bool(kv_cache_config.disk_bypass_host_on_retained_copy) and not lock_step_disk_io
+            )
+            if kv_cache_config.disk_bypass_host_on_retained_copy and lock_step_disk_io:
+                logger.warning_once(
+                    "KV cache manager v2 disk tier: disabling disk_bypass_host_on_retained_copy "
+                    "on lock-step ranks (TP without attention DP, PP, or CP) so eviction timing "
+                    "stays aligned across peers.",
+                    key="kvcm2_disk_bypass_lockstep_disabled",
+                )
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),
@@ -4285,7 +4305,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     keep_copy_after_restore=kv_cache_config.disk_keep_copy_after_restore,
                     write_through=kv_cache_config.disk_write_through,
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
-                    bypass_host_on_retained_copy=kv_cache_config.disk_bypass_host_on_retained_copy,
+                    bypass_host_on_retained_copy=bypass_host_on_retained_copy,
                 )
             )
             logger.info(
@@ -4294,7 +4314,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
                 f"write_through={kv_cache_config.disk_write_through}, "
                 f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
-                f"bypass_host_on_retained_copy={kv_cache_config.disk_bypass_host_on_retained_copy})"
+                f"bypass_host_on_retained_copy={bypass_host_on_retained_copy})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:

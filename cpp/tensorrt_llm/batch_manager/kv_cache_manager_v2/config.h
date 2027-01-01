@@ -114,10 +114,9 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
-    //! Bypass host-tier allocation and GPU->host D2H migration when evicting DROPPABLE GPU pages that already hold
-    //! a completed retained copy on this adjacent disk tier, reclaiming the retained disk slot directly. Opt-in
-    //! (default false): saves D2H bandwidth and host-to-disk write amplification when working sets exceed GPU + host
-    //! memory, at the cost of higher disk read traffic for pages that would otherwise hit in host memory.
+    //! Opt-in (default false). Skip host allocation and GPU-to-host copies for reusable GPU pages with a finished
+    //! disk copy. Those pages take their disk copy back directly, saving host traffic and disk writes at the cost of
+    //! extra disk reads. Requires a host tier right above this disk tier.
     bool bypassHostOnRetainedCopy = false;
 
     [[nodiscard]] CacheTier tier() const noexcept

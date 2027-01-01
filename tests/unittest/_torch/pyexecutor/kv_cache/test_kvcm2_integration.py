@@ -2240,6 +2240,56 @@ def test_disk_tier_forwards_bypass_host_on_retained_copy(tmp_path) -> None:
     assert enabled_disk_tiers[0].bypass_host_on_retained_copy is True
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mapping", "expected_bypass"),
+    [
+        (Mapping(world_size=2, tp_size=2), False),
+        (Mapping(world_size=2, pp_size=2), False),
+        (Mapping(world_size=2, cp_size=2, tp_size=1, cp_config={"cp_type": "HELIX"}), False),
+        (Mapping(world_size=2, tp_size=2, enable_attention_dp=True), True),
+    ],
+)
+def test_disk_tier_disables_bypass_on_lockstep_ranks(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: Mapping,
+    expected_bypass: bool,
+) -> None:
+    dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda _mapping: dist)
+        ),
+    )
+    with patch.object(kv_cache_v2_module.logger, "warning_once") as warning_once:
+        _, ctor = _make_manager_for_cache_tier_test(
+            KvCacheConfig(
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=16 << 20,
+                disk_cache_size=16 << 20,
+                disk_cache_path=str(tmp_path),
+                disk_keep_copy_after_restore=True,
+                disk_bypass_host_on_retained_copy=True,
+            ),
+            [Mock()],
+            mapping=mapping,
+        )
+    disk_tiers = [
+        tier for tier in ctor.call_args.args[0].cache_tiers if isinstance(tier, DiskCacheTierConfig)
+    ]
+    assert len(disk_tiers) == 1
+    assert disk_tiers[0].bypass_host_on_retained_copy is expected_bypass
+    bypass_warnings = [
+        call
+        for call in warning_once.call_args_list
+        if call.kwargs.get("key") == "kvcm2_disk_bypass_lockstep_disabled"
+    ]
+    assert bool(bypass_warnings) is (not expected_bypass)
+
+
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:
     with pytest.raises(_CacheTierInitError, match="disk tier init failed"):
         _make_manager_for_cache_tier_test(

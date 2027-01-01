@@ -4093,8 +4093,8 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         if (isLast)
         {
             // Held pages must fit at the last level. A reserved copy of a droppable page only saves that page a
-            // write, so when held pages need the room, give the copy up: the page then falls like any other
-            // droppable page and is placed only if a slot is left.
+            // write, so when held pages need the room, give the copy up. A bypassed GPU page is dropped instead of
+            // copied to disk; other droppable pages fall and are placed only if a slot is left.
             bool movedKeptPages = false;
             for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(lvlId); ++pgIdx)
             {

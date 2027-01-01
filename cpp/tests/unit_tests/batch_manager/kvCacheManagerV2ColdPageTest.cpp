@@ -2499,7 +2499,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWith
     config.tokensPerBlock = 4;
     constexpr size_t kSlotBytes = 512ULL << 10;
     constexpr size_t kColdBytes = kSlotBytes + 64;
-    config.cacheTiers.emplace_back(GpuCacheTierConfig{16 * kSlotBytes});
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{32 * kSlotBytes});
     config.cacheTiers.emplace_back(HostCacheTierConfig{2 * kColdBytes});
     DiskCacheTierConfig disk{4 * kColdBytes, "/tmp"};
     disk.numIoThreads = 4;
@@ -2583,8 +2583,8 @@ TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWith
         storage().flushDiskIo();
     }
 
-    // Drop all bypassed droppable pages directly without GPU-to-Disk CopyEngine encoding. Encode only the HELD pages
-    // (hostTotal to Host and diskTotal to Disk).
+    // Drop all bypassed droppable pages directly without GPU-to-Disk cold-page codec encoding. Encode only the HELD
+    // pages (hostTotal to Host and diskTotal to Disk).
     EXPECT_EQ(droppedAtHot, static_cast<size_t>(diskTotal));
     EXPECT_EQ(codecObserver->encodedPages - encodedPagesBefore, static_cast<size_t>(heldBlocks));
     EXPECT_EQ(storage().diskCopyCounters().retained, 0U);

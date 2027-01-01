@@ -7754,11 +7754,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         default=False,
         status="prototype",
         description=
-        "When evicting a reusable block from GPU whose retained disk copy (from `disk_keep_copy_after_restore` or "
-        "`disk_write_through`) is already complete, bypass host-tier allocation and GPU-to-host D2H copy and reclaim "
-        "the retained disk slot directly. Opt-in (default False): reduces D2H bandwidth and host-to-disk write "
-        "amplification when working sets exceed GPU + host memory, at the cost of higher disk read traffic for "
-        "blocks that would otherwise hit in host memory. Only used by KV cache manager v2 with a disk cache."
+        "Opt-in (default False). When a reusable block leaves the GPU with a finished disk copy, "
+        "it skips host memory and takes that disk copy back. Cuts GPU-to-host traffic and disk writes, "
+        "at the cost of extra disk reads for host-resident blocks. Disabled on lock-step ranks "
+        "(TP without attention DP, PP, or CP). Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,

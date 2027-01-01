@@ -484,7 +484,7 @@ allowed, but the options below that involve the host tier then have no effect.
 `disk_prefetch_num_reqs` starts copying the disk-resident prefix blocks of that many queued context
 requests to host memory ahead of time (0 disables it; it requires block reuse).
 
-Five prototype options reduce the cost of disk I/O. Four are off by default:
+Five prototype options tune disk I/O and host-tier offload. Four are off by default:
 
 | Option | Effect |
 |---|---|
@@ -492,10 +492,11 @@ Five prototype options reduce the cost of disk I/O. Four are off by default:
 | `disk_keep_copy_after_restore` | When a block is restored from disk, its disk copy is kept. If the block is evicted to disk again, it takes that copy back instead of being written again. |
 | `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0); without a host tier it is turned off with a warning. |
 | `disk_protected_copy_fraction` | Share of the disk tier, 0.0-1.0 (default 1.0), that the copies kept by the two options above may hold ahead of blocks whose only copy is on disk. See below. |
-| `disk_bypass_host_on_retained_copy` | Opt-in (default `false`). When a reusable (`DROPPABLE`) block is evicted from GPU and already has a completed retained disk copy (from `disk_keep_copy_after_restore` or `disk_write_through`), bypass host-tier allocation and GPU-to-host D2H copy and reclaim the retained disk slot directly. Reduces D2H bandwidth and host-to-disk write amplification when working sets exceed GPU + host memory, at the cost of higher disk read traffic for blocks that would otherwise hit in host memory. Requires a host tier right above the disk tier; without one it is turned off with a warning. |
+| `disk_bypass_host_on_retained_copy` | Opt-in (default `false`). When a reusable block that no request uses leaves the GPU with a finished disk copy, it skips host memory. It takes that disk copy back instead of copying to host. This cuts GPU-to-host traffic and disk writes, at the cost of extra disk reads for host-resident blocks. When held blocks need room on a full disk, a bypassed block is dropped instead of staying in host memory. Requires a host tier right above disk and is turned off on lock-step ranks (TP without attention DP, PP, or CP). |
 
-`disk_keep_copy_after_restore` and `disk_write_through` are independent; either can be used alone. They act
-only on blocks that are fully computed and reusable, so they have no effect when block reuse is disabled.
+`disk_keep_copy_after_restore` and `disk_write_through` are independent; either can be used alone. Together with
+`disk_bypass_host_on_retained_copy`, they act only on blocks that are fully computed and reusable, so they have no
+effect when block reuse is disabled.
 A disk copy kept by either option is a duplicate of a block that lives in a hotter tier. It saves a disk
 write, but it takes disk space that could hold a block whose only copy is on disk, so the two compete
 when the disk tier is full. `disk_protected_copy_fraction` sets the balance:
