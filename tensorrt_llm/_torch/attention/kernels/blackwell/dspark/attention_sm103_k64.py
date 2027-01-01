@@ -21,6 +21,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import OperandMajorMode
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.kernel import (
     _asm,
@@ -1116,7 +1117,7 @@ class DSparkAttentionSM103K64:
                         )
                 tmem_wait_st()
                 tcgen05_before_thread_sync()
-                cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                prims.barrier_cta_sync(CO_BAR, thread_count=128)
                 if tid == 0:
                     cute.arch.mbarrier_arrive(bars + K64_O_READY)
                 nr = nr + 1
@@ -1129,7 +1130,7 @@ class DSparkAttentionSM103K64:
                 inv_t[eb * HEADS + tid] = cute.arch.rcp_approx(es[eb * HEADS + tid])
                 f_off = b * 64 + tid
                 cs_t[eb * 64 + tid] = freqs_g[f_off]
-            cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+            prims.barrier_cta_sync(CO_BAR, thread_count=128)
             inv2 = [
                 ld_shared_v2_f32x2(inv_base + (eb * HEADS + 8 * k + 2 * (lane % 4)) * 4)
                 for k in range(8)
@@ -1156,12 +1157,12 @@ class DSparkAttentionSM103K64:
                 if cutlass.const_expr(c > 0):
                     if tid == 0:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                    prims.barrier_cta_sync(CO_BAR, thread_count=128)
                 else:
                     if tok_it > 0:
                         if tid == 0:
                             cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                        prims.barrier_cta_sync(CO_BAR, thread_count=128)
 
                 for kp in cutlass.range_constexpr(4):
                     w0 = scale_bf16x2(v0[8 * kp + 0], v0[8 * kp + 1], inv2[2 * kp])
@@ -1170,14 +1171,14 @@ class DSparkAttentionSM103K64:
                     w3 = scale_bf16x2(v0[8 * kp + 6], v0[8 * kp + 7], inv2[2 * kp + 1])
                     stmatrix_x4_trans(o_base + st_off[kp], w0, w1, w2, w3)
                 cute.arch.fence_view_async_shared()
-                cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                prims.barrier_cta_sync(CO_BAR, thread_count=128)
                 if tid == 0:
                     tma_store_2d_ef(o_atom, o_base, c * 128, o_row)
                     cute.arch.cp_async_bulk_commit_group()
 
                 if tid == 0:
                     cute.arch.cp_async_bulk_wait_group(0, read=True)
-                cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                prims.barrier_cta_sync(CO_BAR, thread_count=128)
 
                 if cutlass.const_expr(c < 3):
                     for kp in cutlass.range_constexpr(4):
@@ -1210,7 +1211,7 @@ class DSparkAttentionSM103K64:
                         stmatrix_x4_trans(o_base + st_off[kp], ws[0], ws[1], ws[2], ws[3])
 
                 cute.arch.fence_view_async_shared()
-                cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                prims.barrier_cta_sync(CO_BAR, thread_count=128)
                 if tid == 0:
                     tma_store_2d_ef(o_atom, o_base, c * 128 + 64, o_row)
                     cute.arch.cp_async_bulk_commit_group()

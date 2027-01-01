@@ -132,7 +132,7 @@ def k1_internal_barrier(*, loc=None, ip=None):
     llvm.inline_asm(
         T.i32(),
         [],
-        "membar.cta; bar.sync 2, 512; mov.u32 $0, 0;",
+        "membar.cta; barrier.cta.sync 2, 512; mov.u32 $0, 0;",
         "=r",
         has_side_effects=True,
         is_align_stack=False,
@@ -247,7 +247,7 @@ def store_internal_barrier(*, loc=None, ip=None):
     llvm.inline_asm(
         T.i32(),
         [],
-        "membar.cta; bar.sync 3, 128; mov.u32 $0, 0;",
+        "membar.cta; barrier.cta.sync 3, 128; mov.u32 $0, 0;",
         "=r",
         has_side_effects=True,
         is_align_stack=False,
