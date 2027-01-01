@@ -4741,7 +4741,6 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             super().runtime_hooks,
             steady_decode_prepare=is_blackwell_datacenter(),
             merge_tuned_tactics_across_ranks=True,
-            ctx_pass_pairing=True,
         )
 
     def __pp_init__(self) -> None:
