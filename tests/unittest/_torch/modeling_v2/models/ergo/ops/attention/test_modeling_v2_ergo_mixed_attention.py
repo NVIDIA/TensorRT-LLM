@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,8 +94,14 @@ def test_gather_context_pages(cell, device, certifying):  # noqa: F811
     data[(data & 127) == 127] = 1
     table = torch.arange(12, device=device, dtype=torch.int32).view(3, 2, 2).flip(0)
     desc = torch.tensor(cell.spec["gather"], device=device, dtype=torch.int32)
-    keys = torch.full((4, heads, 32, 128), -111, dtype=torch.bfloat16, device=device)
-    args = data.view(torch.float8_e4m3fn), table, desc, 2, keys, keys.clone()
+    scratch_kv = scratch.ScratchContextReader.prepare(device, 4, kv_heads=heads).kv
+    keys, values = scratch_kv.fill_(-111).unbind()
+    args = data.view(torch.float8_e4m3fn), table, desc, 2, keys, values
+    op.is_valid(*args)
+    with pytest.raises(AssertionError):
+        op.is_valid(*args[:-1], keys)
+    with pytest.raises(AssertionError):
+        op.is_valid(*args[:-1], scratch_kv.flatten(0, 1)[1:5])
     expected = op.reference(*args)
     for actual, ref in zip(op(*args), expected, strict=True):
         assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
@@ -111,13 +117,16 @@ def test_bf16_context_read(cell, device, certifying):  # noqa: F811
         rows.append(ContextRows(start, n, length))
         start += n
     (group,) = scratch.plan_groups(tuple(rows), frozenset(), 4, 152, kv_heads=heads)
-    (call,) = scratch.PreparedScratchGroup.prepare(group, device).calls
+    (call,) = scratch.PreparedScratchGroup.prepare(
+        group, device, capacity=4, enable_pdl=False
+    ).calls
     buffers = scratch.ScratchContextReader.prepare(device, 4, kv_heads=heads)
     rng = torch.Generator().manual_seed(789)
     for dst in buffers.kv.unbind():
         dst.copy_(torch.randn(dst.shape, generator=rng).to(torch.float8_e4m3fn).bfloat16())
     q = torch.randn(start, 8 * heads, 128, generator=rng).bfloat16().to(device)
     args = buffers, call, q, torch.full_like(q, torch.nan)
+    assert torch.equal(call.table[:, 1], call.table[:, 0] + buffers.kv.size(1))
     expected = op.reference(*args)
     torch.testing.assert_close(op(*args), expected, atol=0.012, rtol=0.012)
 

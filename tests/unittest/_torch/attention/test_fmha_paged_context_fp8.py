@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -131,6 +131,11 @@ def test_fmha_paged_context_fp8(head_dim_per_stage_kv, q_lens, kv_lens):
     q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, softmax_scale = _make_case(
         q_lens, kv_lens, num_heads_q, num_heads_kv
     )
+    if len(q_lens) == 2:
+        # Only the table rows are active. The lengths can retain graph capacity.
+        seq_lens = torch.nn.functional.pad(seq_lens, (0, 6))
+        cu_q = torch.nn.functional.pad(cu_q, (0, 6))
+        cu_kv = torch.nn.functional.pad(cu_kv, (0, 6))
     out = torch.empty(q.shape[0], num_heads_q * _HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     assert _run_staged(
         q,
@@ -558,6 +563,80 @@ def test_fmha_paged_context_fp8_declines_without_a_precompiled_kernel(
     )
     torch.cuda.synchronize()
     assert bool((out == 7.0).all()) is not ran
+
+
+def test_prepared_context_native_contract(monkeypatch):
+    """Direct probes and launches must agree on options the prepared entry cannot honor."""
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+    from tensorrt_llm.bindings.internal import thop
+    from tensorrt_llm.quantization.mode import QuantMode
+
+    q, pool, table, seq, _, _, scale, _ = _make_case([1, 1], [129, 1], 16, 1)
+    cu_q = torch.tensor([0, 2, 2], device="cuda", dtype=torch.int32)
+    cu_kv = torch.tensor([0, 129, 130], device="cuda", dtype=torch.int32)
+    out = torch.full_like(q, 7, dtype=torch.bfloat16)
+    captured = []
+    monkeypatch.setattr(TrtllmGenFmha, "run_context", lambda self, p: captured.append(p))
+
+    def prepare(lengths, cq, ck):
+        return _run_staged(
+            q,
+            pool,
+            table,
+            lengths,
+            cq,
+            ck,
+            out,
+            scale,
+            torch.ones(1, device="cuda"),
+            2,
+            129,
+            _HEAD_DIM,
+            True,
+        )
+
+    with pytest.raises(ValueError, match="KV length"):
+        prepare(seq[:1], cu_q, cu_kv)
+    for cq, ck in ((cu_q[:2], cu_kv), (cu_q, cu_kv[:2])):
+        with pytest.raises(ValueError, match="Cumulative"):
+            prepare(seq, cq, ck)
+    assert prepare(seq, cu_q, cu_kv)
+    (params,) = captured
+    cases = [
+        (replace(params, query_input=q.bfloat16()), "E4M3"),
+        (replace(params, attn=replace(params.attn, quant_mode=QuantMode.NVFP4_KV_CACHE)), "NVFP4"),
+        (
+            replace(params, fwd=replace(params.fwd, attention_sinks=torch.ones(16, device="cuda"))),
+            "sinks",
+        ),
+        (
+            replace(
+                params,
+                fwd=replace(
+                    params.fwd, variable_window_token_starts=seq, variable_window_token_ends=seq
+                ),
+            ),
+            "window",
+        ),
+        (replace(params, attn=replace(params.attn, context_last_rows_only=True)), "last-row"),
+    ]
+    for stage in (0, _HEAD_DIM):
+        for chunk in (32, 128):
+            layer = replace(
+                params.attn, attention_chunk_size=chunk, context_fmha_head_dim_per_stage_kv=stage
+            )
+            cases.append((replace(params, attn=layer), "chunked"))
+    for invalid, message in cases:
+        for probe, launch in (
+            (thop.fallback_is_supported, thop.run_context),
+            (thop.trtllm_gen_is_supported, thop.trtllm_gen_run_context),
+        ):
+            assert not probe(invalid, False)
+            with pytest.raises(RuntimeError, match=message):
+                launch(invalid)
+    assert (out == 7).all()
 
 
 def test_fmha_paged_context_fp8_needs_a_fixed_stage():

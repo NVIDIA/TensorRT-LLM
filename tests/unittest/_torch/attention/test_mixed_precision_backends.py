@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Exercise mixed-precision cache routing and optimized Attention backends."""
 
@@ -882,6 +882,25 @@ def test_staging_lengths_follow_corrected_kv_lens(backend):
         assert view.lengths.tolist() == [[cached - 2], [cached + block - 2]]
         metadata.kv_cache_manager = manager
         assert metadata.get_mixed_precision_kv_view(0) is view
+
+        shared = _small_metadata(backend, manager, mapping, block, cached)
+        shared.prepare()
+        accepted = torch.ones(1, device="cuda", dtype=torch.int32)
+        assistant = shared.shared_kv_draft_view(accepted)
+        staging = assistant.get_mixed_precision_kv_view(0)
+        assert staging.lengths.tolist() == [[cached + block]] * 2
+        with patch.object(staging, "convert") as convert:
+            with assistant.mixed_precision_kv_staging(0):
+                assert assistant.kv_cache_manager is staging
+            convert.assert_called_once_with(0)
+        assert shared.mixed_precision_staging.lengths.tolist() == [[cached], [cached + block]]
+
+        shared.num_contexts = 0
+        shared.seq_lens = torch.tensor([4], dtype=torch.int32)
+        shared.prepare()
+        assistant = shared.shared_kv_draft_view(accepted.fill_(2))
+        assert assistant.get_mixed_precision_kv_view(0).lengths.tolist() == [[cached + 2]] * 2
+        assert shared.mixed_precision_staging.lengths.tolist() == [[cached], [cached + 4]]
     finally:
         manager.shutdown()
         draft.shutdown()
@@ -1051,6 +1070,7 @@ def test_cold_page_copy_back_runs_only_for_layers_with_a_high_layer():
     layer of the same model) runs the staging context untouched."""
     metadata = Mock(spec=TrtllmAttentionMetadata)
     # A Mock attribute would be truthy on its own; set the property's value explicitly.
+    metadata._read_only_kv = False
     metadata.redirects_mixed_precision_block_offsets = True
     metadata.kv_cache_manager = Mock(layer_offsets={0: 0, 1: 1}, mixed_precision_high_layers={0: 2})
     metadata._layer_takes_mixed_precision = partial(
@@ -1064,6 +1084,9 @@ def test_cold_page_copy_back_runs_only_for_layers_with_a_high_layer():
         store.assert_called_once_with(metadata, 0)
         store.reset_mock()
         with TrtllmAttentionMetadata.mixed_precision_kv_staging(metadata, 1):
+            pass
+        metadata._read_only_kv = True
+        with TrtllmAttentionMetadata.mixed_precision_kv_staging(metadata, 0):
             pass
         store.assert_not_called()
 

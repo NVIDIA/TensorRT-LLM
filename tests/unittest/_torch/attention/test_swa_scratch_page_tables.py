@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
@@ -129,6 +129,22 @@ def test_trtllm_gen_reads_final_slot_from_per_layer_extent() -> None:
         causal=True,
     )
     torch.testing.assert_close(output, torch.ones_like(output), atol=0, rtol=0)
+    # A new pool at the same shape must replace the old host pointer.
+    replacement = view.clone()
+    replacement[11].fill_(2)
+    trtllm_gen_paged_context(
+        query,
+        replacement,
+        torch.tensor([[[10], [11]]], device="cuda", dtype=torch.int32),
+        cu[1:],
+        cu,
+        cu,
+        32,
+        32,
+        output,
+        causal=True,
+    )
+    torch.testing.assert_close(output, torch.full_like(output, 2), atol=0, rtol=0)
 
 
 def test_scratch_reserves_speculative_rewind_tail(make_manager) -> None:

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,8 +36,6 @@ def set_shared_kv_draft_lengths(
 ) -> None:
     """Keep all context tokens and only the accepted generation tokens."""
     draft.num_chunked_ctx_requests = 0
-    draft.host_total_kv_lens[0] = 0
-    draft.host_total_kv_lens[1] = target.kv_lens_runtime.sum()
     # The target lengths already include the overlap scheduler's correction.
     gen = slice(target.num_contexts, target.num_seqs)
     lengths = draft.kv_lens_cuda_runtime
@@ -63,6 +61,13 @@ class ReadOnlyDraftLengthsMetadata(DraftMetadata):
         draft._set_rows(self._one_token_per_seq[: target.num_seqs], num_contexts=0)
         draft.seq_lens_cuda.fill_(1)
         draft.host_request_types_runtime.fill_(1)
+        if target.num_contexts:
+            draft.host_total_kv_lens[0] = 0
+            torch.add(
+                target.host_total_kv_lens[0],
+                target.host_total_kv_lens[1],
+                out=draft.host_total_kv_lens[1],
+            )
         set_shared_kv_draft_lengths(target, draft, num_accepted)
 
     def begin_draft_step(self, step: int) -> None:

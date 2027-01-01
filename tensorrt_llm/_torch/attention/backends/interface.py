@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
@@ -263,6 +263,7 @@ class AttentionMetadata:
     # first prepare() on a manager with mixed-precision layers.
     mixed_precision_staging: Optional["MixedPrecisionKVStaging"] = field(
         init=False, default=None, repr=False, compare=False)
+    _read_only_kv: bool = field(init=False, default=False, repr=False)
     # The same for the MTP layers of a separate draft manager; swapped in for draft forwards.
     draft_mixed_precision_staging: "MixedPrecisionKVStaging | None" = field(
         init=False, default=None, repr=False, compare=False)
@@ -286,6 +287,17 @@ class AttentionMetadata:
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support shared-KV drafting.")
+
+    def _bind_read_only_kv(self, target: "AttentionMetadata",
+                           accepted_ends: torch.Tensor) -> None:
+        """Gather the accepted prefix without scattering assistant rows back to either pool."""
+        self._read_only_kv = True
+        self.mixed_precision_staging = None
+        if target.mixed_precision_staging is not None:
+            view = copy.copy(target.mixed_precision_staging)
+            # The gather reads [0, start). The assistant's write interval is empty.
+            view.lengths = accepted_ends.unsqueeze(0).expand(2, -1)
+            self.mixed_precision_staging = view
 
     def on_mtp_draft_cache_bound(self, draft_kv_cache_manager) -> None:
         """Refresh state that depends on the active MTP draft cache."""
@@ -530,7 +542,8 @@ class AttentionMetadata:
             yield
         finally:
             self._restore_mixed_precision_kv(saved)
-        view.convert(layer_idx, writeback=True)
+        if not self._read_only_kv:
+            view.convert(layer_idx, writeback=True)
 
     def _swap_mixed_precision_kv(self,
                                  view: "MixedPrecisionKVStaging") -> tuple:

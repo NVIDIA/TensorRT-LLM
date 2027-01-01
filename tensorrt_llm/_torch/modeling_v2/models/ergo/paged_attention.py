@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """BF16-query attention for global target layers; K/V alone use unit-scale E4M3 storage."""
 
@@ -43,7 +43,7 @@ from .context_plan import (
 from .kernels.paged_verify import CONTEXT_TILE_ROWS, PagedVerifyPlan
 from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
-from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
+from .ops.attention.ergo_paged_prefill import ergo_paged_prefill, prepare_plane_table
 from .ops.attention.ergo_paged_verify import MAX_CONTEXT_TILES, ergo_paged_verify
 from .ops.attention.ergo_ragged_prefill import RaggedOffsets, RaggedWorkspace, ergo_ragged_prefill
 from .ops.attention.ergo_split_context import (
@@ -113,6 +113,7 @@ def _prepare_context(
     device: torch.device,
     ordinals: torch.Tensor,
     *,
+    enable_pdl: bool,
     shared: frozenset[int] = frozenset(),
 ) -> Context:
     """Upload disjoint operands once per live batch, before any layer or graph break reads them."""
@@ -181,7 +182,15 @@ def _prepare_context(
             gpu[first],
             maxp,
             tuple(
-                ContextCall(rows, next(tab), gpu[lengths], gpu[cq], gpu[ck], mq, mk)
+                ContextCall(
+                    rows,
+                    prepare_plane_table(next(tab), limits.scratch_pages, enable_pdl=enable_pdl),
+                    gpu[lengths],
+                    gpu[cq],
+                    gpu[ck],
+                    mq,
+                    mk,
+                )
                 for rows, lengths, cq, ck, mq, mk in calls
             ),
             tuple(SplitContextBatch(gpu[t].view(-1, 6), gpu[r], ns, nq) for t, r, ns, nq in split),
@@ -321,7 +330,9 @@ class _HeadExchange:
                 width, MAX_CONTEXT_TILES * width + 1, width, device=device, dtype=torch.int32
             )
 
-    def plan(self, q: list[int], kv: list[int], ordinals: torch.Tensor) -> tuple[_HeadWork, ...]:
+    def plan(
+        self, q: list[int], kv: list[int], ordinals: torch.Tensor, *, enable_pdl: bool
+    ) -> tuple[_HeadWork, ...]:
         batches = self.comm.allgather((q, kv))
         capacity = self.limits.scratch_pages
         chunks = (
@@ -361,7 +372,9 @@ class _HeadExchange:
                 )
                 tile_lengths = self.ends[:tiles] + (kv_rows[0] - padded)
             else:
-                ctx = _prepare_context(self.limits, q_rows, kv_rows, self.kv.device, ordinals)
+                ctx = _prepare_context(
+                    self.limits, q_rows, kv_rows, self.kv.device, ordinals, enable_pdl=enable_pdl
+                )
                 group = ctx.groups[0]
             work.append(_HeadWork(rank, requests, start, rows, span, group, tile_lengths))
         return tuple(work)
@@ -522,7 +535,7 @@ class PagedGlobalAttention:
             if self.limits.split_capacity and limits.max_sequence >= 16384
             else None
         )
-        enable_pdl = get_env_enable_pdl()
+        enable_pdl = self.enable_pdl = get_env_enable_pdl()
         single_tep16 = self.query_heads == 4 and limits.max_requests == 1 and enable_pdl
         # The transposed kernel schedules one unit per request and KV head.
         use_transposed = (
@@ -616,7 +629,7 @@ class PagedGlobalAttention:
             and not md.is_cuda_graph
             and max(md.all_rank_num_tokens) >= MIN_SHARED_QUERY_ROWS
         ):
-            shared = self.exchange.plan(q, kv, self.ordinals)
+            shared = self.exchange.plan(q, kv, self.ordinals, enable_pdl=self.enable_pdl)
             owned = frozenset(
                 i
                 for item in shared
@@ -624,7 +637,15 @@ class PagedGlobalAttention:
                 for i in range(item.requests.start, item.requests.stop)
             )
         if q:
-            ctx = _prepare_context(self.limits, q, kv, self.kv.device, self.ordinals, shared=owned)
+            ctx = _prepare_context(
+                self.limits,
+                q,
+                kv,
+                self.kv.device,
+                self.ordinals,
+                enable_pdl=self.enable_pdl,
+                shared=owned,
+            )
         return PageStep(
             manager,
             pools,

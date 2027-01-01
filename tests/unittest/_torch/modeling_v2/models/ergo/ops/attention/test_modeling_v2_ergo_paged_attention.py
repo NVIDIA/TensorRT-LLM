@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """SM103 reference cells for Ergo's packed queries, paged KV and causal attention."""
 
@@ -17,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv imp
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_prefill import (
     ergo_paged_prefill,
+    prepare_plane_table,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_verify import (
     ergo_paged_verify,
@@ -313,7 +314,9 @@ def _prefill(cell: Cell, rng: torch.Generator) -> None:
     cols = torch.arange(4 * ((width + 3) // 4), device="cuda")
     last = (_i32(kvs) - 1) // 32
     table = table.gather(1, torch.minimum(cols, last[:, None]))
-    kv = torch.randn(2, count, h, 32, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    capacity = count + 3
+    kv = torch.randn(2, capacity, h, 32, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
+    table = prepare_plane_table(table, capacity, enable_pdl=get_env_enable_pdl())
     if qs == (1,):
         _probe(q, kv[0, 0], kv[1, 0])
     _check_attention(

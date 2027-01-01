@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,26 +18,24 @@ from __future__ import annotations
 
 import functools
 import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
-    MLAParams,
     PredefinedAttentionMask,
+    RopeParams,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.quantization.mode import QuantMode
 
 from .phased import FmhaParams
 from .trtllm_gen import TrtllmGenFmha
 from .utils import pdl_wait_barrier
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 _LOG2E = math.log2(math.e)
 _POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
@@ -152,6 +150,50 @@ class _PreparedMeta:
             self.max_num_sequences = self.max_num_requests
 
 
+@dataclass(frozen=True)
+class _PreparedLayer:
+    """Layer fields that native FmhaParams reads for a prepared launch.
+
+    These calls select TRTLLM-Gen directly. They need no attention manager,
+    preprocessor weights, position tables or process-wide planner registration.
+    """
+
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    v_head_dim: int
+    q_scaling: float
+    quant_mode: QuantMode
+    context_fmha_head_dim_per_stage_kv: int = 0
+    kv_lora_rank: int | None = None
+    qk_nope_head_dim: int | None = None
+    qk_rope_head_dim: int | None = None
+    rope_params: RopeParams = field(default_factory=RopeParams)
+    layer_idx: int = 0
+    context_last_rows_only: bool = False
+    predicted_tokens_per_seq: int = 1
+    skip_correction_threshold: float = 0.0
+    uses_spcompress: bool = False
+    q_lora_rank: int | None = None
+    rope_append: bool = True
+    rotary_inv_freq: torch.Tensor | None = None
+    rotary_cos_sin: torch.Tensor | None = None
+    position_embedding_type: PositionEmbeddingType = PositionEmbeddingType.learned_absolute
+    skip_softmax_stat: torch.Tensor | None = None
+    use_fp8_ds_mla: bool = False
+    attention_chunk_size: int | None = None
+    uses_dsa_sparse_mla: bool = False
+
+    @property
+    def is_mla_enable(self) -> bool:
+        return self.kv_lora_rank is not None
+
+    def out_head_size(self, is_gen_only: bool) -> int:
+        if is_gen_only and self.kv_lora_rank is not None:
+            return self.kv_lora_rank
+        return self.v_head_dim
+
+
 @functools.lru_cache(maxsize=64)
 def _gqa_attention(
     device_index: int,
@@ -161,19 +203,17 @@ def _gqa_attention(
     fp8_kv: bool,
     q_scaling: float,
     head_dim_per_stage_kv: int = 0,
-) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
+) -> Tuple[_PreparedLayer, TrtllmGenFmha]:
     del device_index
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8) if fp8_kv else None
-    attn = TrtllmAttention(
-        layer_idx=0,
+    if head_dim_per_stage_kv and head_dim % head_dim_per_stage_kv:
+        raise ValueError("The K/V stage size must divide the head dimension.")
+    attn = _PreparedLayer(
         num_heads=num_heads,
         head_dim=head_dim,
+        v_head_dim=head_dim,
         num_kv_heads=num_kv_heads,
-        quant_config=quant_config,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
         q_scaling=q_scaling,
-        predicted_tokens_per_seq=1,
         context_fmha_head_dim_per_stage_kv=head_dim_per_stage_kv,
     )
     return attn, TrtllmGenFmha(attn)
@@ -188,30 +228,27 @@ def _mla_attention(
     qk_rope_head_dim: int,
     fp8_kv: bool,
     q_scaling: float,
-) -> Tuple["TrtllmAttention", TrtllmGenFmha]:
-    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-
+) -> Tuple[_PreparedLayer, TrtllmGenFmha]:
     del device_index
-    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8) if fp8_kv else None
-    mla_params = MLAParams(
+    attn = _PreparedLayer(
+        num_heads=num_heads,
+        head_dim=kv_lora_rank + qk_rope_head_dim,
+        num_kv_heads=1,
+        quant_mode=QuantMode.FP8_KV_CACHE if fp8_kv else QuantMode(0),
+        q_scaling=q_scaling,
         kv_lora_rank=kv_lora_rank,
         qk_rope_head_dim=qk_rope_head_dim,
         qk_nope_head_dim=qk_nope_head_dim,
         v_head_dim=kv_lora_rank,
-        rope_append=True,
-        predicted_tokens_per_seq=1,
-    )
-    attn = TrtllmAttention(
-        layer_idx=0,
-        num_heads=num_heads,
-        head_dim=kv_lora_rank + qk_rope_head_dim,
-        num_kv_heads=1,
-        quant_config=quant_config,
-        q_scaling=q_scaling,
-        predicted_tokens_per_seq=1,
-        mla_params=mla_params,
+        q_lora_rank=0,
     )
     return attn, TrtllmGenFmha(attn)
+
+
+@functools.lru_cache(maxsize=64)
+def _pool_pointer_descriptor(pool_ptr: int) -> torch.Tensor:
+    """Cache the exact layer address. The descriptor never owns the device storage."""
+    return torch.tensor([[pool_ptr, 0]], dtype=torch.int64, device="cpu")
 
 
 def _validate_kv_cache(
@@ -360,14 +397,13 @@ def trtllm_gen_paged_context(
         raise ValueError(
             "Expected nonempty KV pages and a positive KV head count dividing the query heads."
         )
-    batch = seq_lens.numel()
-    if (
-        not batch
-        or seq_lens.ndim != 1
-        or block_tables.ndim != 3
-        or block_tables.shape[:2] != (batch, 2)
-    ):
-        raise ValueError("Expected one K/V table and one length per request.")
+    if block_tables.ndim != 3 or block_tables.size(1) != 2 or block_tables.numel() == 0:
+        raise ValueError("Expected nonempty K/V tables with shape [batch, 2, pages].")
+    batch = block_tables.size(0)
+    if seq_lens.ndim != 1 or seq_lens.numel() < batch:
+        raise ValueError("Expected at least one KV length per request.")
+    if any(cu.ndim != 1 or cu.numel() < batch + 1 for cu in (cu_q, cu_kv)):
+        raise ValueError("Cumulative Q and KV lengths need at least batch + 1 entries.")
     fp8 = query.dtype == torch.float8_e4m3fn
     if fp8:
         for scale, count in ((bmm1_scale, 2), (bmm2_scale, 1)):
@@ -391,7 +427,7 @@ def trtllm_gen_paged_context(
         max_seq_len=max_kv_len,
         max_context_length=max_q_len,
         kv_cache_block_offsets=block_tables.contiguous(),
-        host_kv_cache_pool_pointers=torch.tensor([[pool_ptr, 0]], dtype=torch.int64, device="cpu"),
+        host_kv_cache_pool_pointers=_pool_pointer_descriptor(pool_ptr),
         use_paged_context_fmha=True,
     )
     params = FmhaParams(
@@ -411,7 +447,7 @@ def trtllm_gen_paged_context(
             bmm2_scale=bmm2_scale,
         ),
         workspace=query.new_empty((0,), dtype=torch.uint8),
-        query_input=query.contiguous(),
+        query_input=query,
         is_prepared_query=True,
         output=out,
         sequence_lengths=seq_lens,

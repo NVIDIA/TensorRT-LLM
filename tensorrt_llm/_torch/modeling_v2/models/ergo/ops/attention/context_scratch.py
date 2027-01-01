@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Full causal context attention over BF16 scratch, with separate source tables for E4M3 K and V."""
 
@@ -16,7 +16,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._utils import prefer_pinned
 
 from ...kernels.paged_verify_launch import HEAD_DIM, PAGE
-from .ergo_paged_prefill import ergo_paged_prefill
+from .ergo_paged_prefill import ergo_paged_prefill, prepare_plane_table
 from .mixed_kv_append import ContextRows
 
 
@@ -230,8 +230,13 @@ class GatherContextPages(OpWrapper):
             and table.stride(2) == 1
         )
         assert all(x.device == pages.device for x in (table, desc, keys, values))
+        inputs = {x.untyped_storage().data_ptr() for x in (pages, table, desc)}
+        assert len(inputs) == 3
+        assert all(x.untyped_storage().data_ptr() not in inputs for x in (keys, values))
+        # K and V can share storage. Both output ranges are contiguous.
         assert (
-            len({x.untyped_storage().data_ptr() for x in (keys, values, pages, table, desc)}) == 5
+            keys.data_ptr() + keys.nbytes <= values.data_ptr()
+            or values.data_ptr() + values.nbytes <= keys.data_ptr()
         )
         end = 0
         for r, n, first in desc.tolist():
@@ -268,7 +273,9 @@ class PreparedScratchGroup:
     calls: tuple[_ContextCall, ...]
 
     @classmethod
-    def prepare(cls, group: ScratchGroup, device: torch.device) -> PreparedScratchGroup:
+    def prepare(
+        cls, group: ScratchGroup, device: torch.device, *, capacity: int, enable_pdl: bool
+    ) -> PreparedScratchGroup:
         # All host descriptors of this group use one upload. The gathered pages are layer-local.
         ints = [i for entry in group.gather for i in entry]
         outlines = []
@@ -301,7 +308,8 @@ class PreparedScratchGroup:
             # A masked lane of the final 128-token tile can still load a page.
             # Repeat each request's last visible page in every padding column.
             cols = torch.arange(4 * triton.cdiv(mkv, 4 * PAGE), device=device, dtype=torch.int32)
-            table = torch.minimum(first[:, None] + cols[None, :], last[:, None])
+            ids = torch.minimum(first[:, None] + cols[None, :], last[:, None])
+            table = prepare_plane_table(ids, capacity, enable_pdl=enable_pdl)
             calls.append(
                 _ContextCall(
                     call[0].row, call[-1].row + call[-1].count, mq, mkv, seq, cu_q, cu_kv, table
@@ -377,7 +385,7 @@ class Bf16ContextRead(OpWrapper):
         heads = buffers.kv.size(2)
         for r, n in enumerate(c.seq.tolist()):
             start, stop = offsets[r : r + 2]
-            ids = c.table[r, : triton.cdiv(n, PAGE)].long()
+            ids = c.table[r, 0, : triton.cdiv(n, PAGE)].long()
             keys, values = (
                 s.index_select(0, ids).transpose(0, 1).reshape(heads, -1, HEAD_DIM)[:, :n].double()
                 for s in buffers.kv.unbind()

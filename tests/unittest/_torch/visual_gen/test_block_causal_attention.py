@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -760,6 +760,11 @@ def test_quantized_or_sparse_backends_report_no_cache_support() -> None:
         setattr(trtllm, name, value)
         assert not trtllm.support_kv_cache()
     quantized_flashinfer = make_backend("flashinfer")
+    if torch.cuda.get_device_capability()[0] == 10:
+        quantized_flashinfer.head_dim = 104
+        assert not quantized_flashinfer.support_kv_cache_page_size(32, torch.bfloat16)
+        quantized_flashinfer.head_dim = 128
+        assert quantized_flashinfer.support_kv_cache_page_size(32, torch.bfloat16)
     quantized_flashinfer.quant_attention_config = SimpleNamespace()
     assert not quantized_flashinfer.support_kv_cache()
     for backend, config in (

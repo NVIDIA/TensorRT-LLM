@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Prepare worker-local global attention against the serving manager's live pages."""
 
@@ -43,6 +43,7 @@ class MixedGlobalAttention:
     scratch: ScratchContextReader
     sms: int
     bind_generation_read: Callable[[int, torch.Tensor], GenerationRead]
+    enable_pdl: bool
     kv_heads: int = 2
     max_batch: int = MAX_UNITS // 2
 
@@ -63,6 +64,7 @@ class MixedGlobalAttention:
             ScratchContextReader.prepare(device, scratch_pages),
             torch.cuda.get_device_properties(device).multi_processor_count,
             generation.bind,
+            enable_pdl=enable_pdl,
             max_batch=max_batch,
         )
 
@@ -117,7 +119,12 @@ class MixedGlobalAttention:
         groups = plan_groups(
             append.contexts, selected, self.scratch.kv.size(1), self.sms, kv_heads=self.kv_heads
         )
-        scratch = tuple(PreparedScratchGroup.prepare(group, dev) for group in groups)
+        scratch = tuple(
+            PreparedScratchGroup.prepare(
+                group, dev, capacity=self.scratch.kv.size(1), enable_pdl=self.enable_pdl
+            )
+            for group in groups
+        )
         paged = tuple(
             (i, row.start, ContextRequest.prepare(row.count, row.kv_length, dev))
             for i, row in enumerate(append.contexts)
@@ -204,6 +211,7 @@ def prepare_worker_paths(
         ScratchContextReader.prepare(device, scratch_pages, kv_heads=1),
         torch.cuda.get_device_properties(device).multi_processor_count,
         bind_suffix,
+        enable_pdl=enable_pdl,
         kv_heads=1,
         max_batch=max_batch,
     )

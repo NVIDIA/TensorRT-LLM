@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
@@ -400,6 +400,8 @@ class TestFlashInferAttention(unittest.TestCase):
             # The assistant must ignore rejected tokens, even on a reserved page.
             accepted = torch.tensor([2], dtype=torch.int32, device="cuda")
             draft = metadata.shared_kv_draft_view(accepted)
+            workspace = metadata._xqa_workspace.get(accepted.device)
+            self.assertIs(draft._xqa_workspace.get(accepted.device), workspace)
             self.assertEqual(draft.num_tokens, 1)
             self.assertEqual(draft._draft_kv_runtime_lens[0].item(), 30)
             self.assertEqual(metadata._logical_kv_lens[0].item(), 32)
@@ -631,6 +633,13 @@ class TestFlashInferAttention(unittest.TestCase):
                                                exact.float(),
                                                atol=1e-2,
                                                rtol=7e-2)
+                    with torch.inference_mode():
+                        inference_scale = torch.ones(1, device="cuda")
+                    for _ in range(2):
+                        self.assertIsNone(
+                            layer._xqa_fp8_out_scale(inference_scale, metadata))
+                    self.assertEqual(
+                        layer._xqa_fp8_out_scale(out_scale, metadata), 4.0)
                     # An NVFP4 o_proj also passes out_scale but takes no FP8 input.
                     nvfp4_out, _ = run(cached,
                                        attention_window_size=window,
@@ -693,6 +702,32 @@ class TestFlashInferAttention(unittest.TestCase):
                 is_cuda_graph=True,
             )
             metadata.prepare()
+            draft_cache = draft_manager.get_buffers(
+                0, kv_layout=metadata.kv_layout)
+            draft_cache.zero_()
+            target_manager.get_buffers(0,
+                                       kv_layout=metadata.kv_layout).fill_(-9)
+            # Reject separate multi-token drafts before appending any K/V.
+            metadata.seq_lens = torch.tensor([4, 4], dtype=torch.int32)
+            with self.assertRaisesRegex(ValueError, "one token per request"):
+                metadata.get_draft_metadata(draft_manager)
+            self.assertIsNone(metadata._draft_metadata)
+            self.assertFalse(draft_cache.any())
+            metadata.seq_lens = torch.ones(2, dtype=torch.int32)
+            original_init = FlashInferAttentionMetadata.__post_init__
+
+            def init_mapped(view):
+                original_init(view)
+                view._vswa_layer_to_pool = mapping
+
+            with mock.patch.object(FlashInferAttentionMetadata, "__post_init__",
+                                   init_mapped):
+                for mapping, contexts in (({0: 0}, 0), ({0: 0, 1: 1}, 1)):
+                    metadata.num_contexts = contexts
+                    with self.assertRaisesRegex(ValueError, "mapped KV pools"):
+                        metadata.get_draft_metadata(draft_manager)
+                    self.assertIsNone(metadata._draft_metadata)
+            metadata.num_contexts = 0
             draft_metadata = metadata.get_draft_metadata(draft_manager)
 
             self.assertIs(draft_metadata.kv_cache_manager, draft_manager)
@@ -711,13 +746,29 @@ class TestFlashInferAttention(unittest.TestCase):
                 num_kv_heads=1,
                 head_dim=128,
             )
-            q = torch.randn(2, 128, dtype=torch.bfloat16, device="cuda")
-            k = torch.randn_like(q)
-            v = torch.randn_like(q)
-            self.assertEqual(
-                layer.forward(q, k, v, draft_metadata).shape, q.shape)
-            table, lengths = draft_metadata.get_xqa_target_inputs(None)
-            torch.testing.assert_close(lengths, draft_metadata.kv_lens_cuda[:2])
+            # Zero keys give uniform probabilities. Distinct page values detect
+            # a wrong cache, a wrong request or an append at the wrong offset.
+            for request, blocks in enumerate(draft_blocks):
+                for page, block in enumerate(blocks):
+                    draft_cache[block, 1].fill_(1 + request + page)
+            q = torch.ones(2, 128, dtype=torch.bfloat16, device="cuda")
+            k = torch.zeros_like(q)
+            v = torch.full_like(q, 8)
+            original_cache = draft_cache.clone()
+            draft_metadata.seq_lens = torch.tensor([2, 2], dtype=torch.int32)
+            with self.assertRaisesRegex(ValueError, "one token per request"):
+                layer.forward(q.repeat(2, 1), k.repeat(2, 1), v.repeat(2, 1),
+                              draft_metadata)
+            torch.testing.assert_close(draft_cache, original_cache)
+            draft_metadata.seq_lens = torch.ones(2, dtype=torch.int32)
+            output = layer.forward(q, k, v, draft_metadata)
+            expected = torch.tensor([(30 + 8) / 31, (32 * 2 + 12 * 3 + 8) / 45],
+                                    device="cuda").view(2, 1).expand_as(q)
+            torch.testing.assert_close(output.float(),
+                                       expected,
+                                       atol=0.02,
+                                       rtol=0.01)
+            table, _ = draft_metadata.get_xqa_target_inputs(None)
             table.fill_(-1)
             metadata.prepare()
             updated, _ = draft_metadata.get_xqa_target_inputs(None)
@@ -727,6 +778,59 @@ class TestFlashInferAttention(unittest.TestCase):
         finally:
             target_manager.shutdown()
             draft_manager.shutdown()
+
+    def test_xqa_workspace_ownership(self):
+        """Graph buckets and draft views share scratch only within an execution owner."""
+        from tensorrt_llm._torch.memory.monitor import claims
+        from tensorrt_llm._torch.memory.monitor.names import ATTENTION_WORKSPACE
+
+        def owner():
+            return FlashInferAttentionMetadata(
+                seq_lens=torch.ones(2, dtype=torch.int32),
+                num_contexts=0,
+                max_num_requests=2,
+                max_num_tokens=2,
+                kv_cache_manager=None,
+                workspace_buffer=torch.empty(1,
+                                             dtype=torch.uint8,
+                                             device="cuda"))
+
+        left, right = owner(), owner()
+        buckets = [left.create_cuda_graph_metadata(n) for n in (1, 2)]
+        for md in (left, right, *buckets):
+            md.kv_cache_manager = mock.Mock(tokens_per_block=32)
+        layer = FlashInferAttention(layer_idx=0,
+                                    num_heads=1,
+                                    num_kv_heads=1,
+                                    head_dim=128)
+        q = torch.empty(1, 1, 128, device="cuda", dtype=torch.bfloat16)
+        table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+        lengths = torch.ones(1, device="cuda", dtype=torch.int32)
+
+        def launch(metadata):
+            layer._run_xqa(q, q, metadata, table, lengths, q, None)
+
+        with mock.patch.object(flashinfer_backend.flashinfer.decode,
+                               "xqa_batch_decode_with_kv_cache") as run:
+            launch(left)
+            launch(right)
+            left_ptr = left.xqa_workspace.data_ptr()
+            right_ptr = right.xqa_workspace.data_ptr()
+            self.assertNotEqual(left_ptr, right_ptr)
+            self.assertFalse(left.xqa_workspace.any())
+            stream = torch.cuda.Stream()
+            for md in (*buckets, right):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    launch(md)
+                    md.xqa_workspace[:1].fill_(1)
+                graph.replay()
+                self.assertEqual(md.xqa_workspace[0].item(), 1)
+                self.assertEqual(
+                    run.call_args.kwargs["workspace_buffer"].data_ptr(),
+                    right_ptr if md is right else left_ptr)
+        self.assertIn((left_ptr, ATTENTION_WORKSPACE),
+                      claims.claimed_runtime_storages())
 
     def test_ragged_no_kv_cuda_graph_uses_stable_indptr_aliases(self):
         if not torch.cuda.is_available():

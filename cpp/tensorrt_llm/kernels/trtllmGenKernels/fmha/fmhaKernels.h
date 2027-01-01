@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2026, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2020-2027, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -540,7 +540,7 @@ private:
             // Compile exactly what run() compiles (same target arch), so the warmed kernel is the one run() hits.
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
+            prepareNvrtcKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -680,12 +680,13 @@ private:
     }
 
 public:
-    void run(RunnerParams const& params)
+    // A nonzero Q stride requests the cubin TMA path. Decline before launching an NVRTC kernel.
+    bool run(RunnerParams const& params, int32_t qTokenStrideElements = 0)
     {
         if (params.mMaxSeqLenQ == 0 || params.mBatchSize == 0
             || (!isContextKernel(params.mKernelType) && params.mMaxSeqLenKv == 0))
         {
-            return;
+            return true;
         }
 
         bool const hasVariableWindowStarts = params.variableWindowTokenStartsPtr != nullptr;
@@ -757,10 +758,14 @@ public:
 
         if (usesNvrtc(params, options))
         {
+            if (qTokenStrideElements != 0)
+            {
+                return false;
+            }
             // nvrtc path - uses mFmhaInterface member for kernel caching
             FmhaConfig fmhaConfig = makeNvrtcConfig(options, ctaDim, grid);
             auto const compileStart = std::chrono::steady_clock::now();
-            getFmhaInterface().generateAndCompileKernel(fmhaConfig);
+            auto& interface = prepareNvrtcKernel(fmhaConfig);
             auto const compileElapsed = std::chrono::steady_clock::now() - compileStart;
             auto const compileElapsedMs = std::chrono::duration<double, std::milli>(compileElapsed).count();
             if (compileElapsedMs > 1000.0) // FIXME: Change to return cache status from FmhaInterface
@@ -771,7 +776,7 @@ public:
                     "batchSize=%d, maxSeqLenQ=%d, maxSeqLenKv=%d. This could affect performance measurement.",
                     compileElapsedMs, kernelName.c_str(), params.mBatchSize, params.mMaxSeqLenQ, params.mMaxSeqLenKv);
             }
-            getFmhaInterface().run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
+            interface.run(fmhaConfig, fmhaData, params.stream, params.mMultiProcessorCount, 0);
         }
         else
         {
@@ -829,7 +834,8 @@ public:
                 fmhaData.mOutputBuffers.softmaxStatsD, fmhaData.mOutputBuffers.oDebugPtrD,
                 fmhaData.mScales.softmaxScale, fmhaData.mMetaData.inflateMax, fmhaData.mMetaData.skipCorrThreshold,
                 fmhaData.mScales.kvSfScale, fmhaData.mScales.oSfScale, fmhaData.mMetaData.startTokenIdxSfO,
-                options.mUseBlockSparseAttention, options.mUsesSharedPagedKvIdx, vTokenStrideElements);
+                options.mUseBlockSparseAttention, options.mUsesSharedPagedKvIdx, vTokenStrideElements,
+                qTokenStrideElements);
 
             launchFmhaKernel(kernelParams, kernelMeta, func, grid, options, params.stream);
             // Run the separate reduction kernel if needed.
@@ -837,6 +843,7 @@ public:
                 = fmha::getSoftmaxPScale(fmha::getDtypeBmm2(options), kernelParams.mSkipCorrThreshold);
             runFmhaReduction(kernelMeta, kernelParams, softmaxPScale, params.mMultiProcessorCount, params.stream);
         }
+        return true;
     }
 
 private:
@@ -1243,15 +1250,19 @@ private:
             });
     }
 
-    FmhaInterface& getFmhaInterface() const
+    FmhaInterface& prepareNvrtcKernel(FmhaConfig& config)
     {
-        std::call_once(mFmhaInterfaceOnce,
-            [this]()
-            {
-                mFmhaInterface.emplace(std::filesystem::path(getExecPath()).parent_path().string(),
-                    /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
-                    /*enableDiskCache=*/tensorrt_llm::common::getIntEnv("TRTLLM_TG_JIT_CACHE_ENABLE").value_or(1) != 0);
-            });
+        // The generator parses configurations and updates a process-wide kernel cache.
+        // Warmup and dispatch share this lock. The CUDA launch runs outside it.
+        static std::mutex generatorMutex;
+        std::lock_guard<std::mutex> const lock(generatorMutex);
+        if (!mFmhaInterface)
+        {
+            mFmhaInterface.emplace(std::filesystem::path(getExecPath()).parent_path().string(),
+                /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                /*enableDiskCache=*/tensorrt_llm::common::getIntEnv("TRTLLM_TG_JIT_CACHE_ENABLE").value_or(1) != 0);
+        }
+        mFmhaInterface->generateAndCompileKernel(config);
         return *mFmhaInterface;
     }
 
@@ -1777,8 +1788,7 @@ private:
     std::map<std::pair<uint64_t, int>, KernelInfo> mStageKvFunctions;
     std::once_flag mStageKvLoaded;
 
-    mutable std::once_flag mFmhaInterfaceOnce;
-    mutable std::optional<FmhaInterface> mFmhaInterface;
+    std::optional<FmhaInterface> mFmhaInterface;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1817,14 +1827,10 @@ public:
 
     static TllmFmhaKernelFactory& Get()
     {
-        static std::unique_ptr<TllmFmhaKernelFactory> sFactory[32] = {nullptr};
+        static TllmFmhaKernelFactory sFactory[32];
         int const deviceId = tensorrt_llm::common::getDevice();
-        TLLM_CHECK_WITH_INFO(deviceId < 32, "Invalid deviceId %d (must be < 32)", deviceId);
-        if (sFactory[deviceId] == nullptr)
-        {
-            sFactory[deviceId] = std::make_unique<TllmFmhaKernelFactory>(TllmFmhaKernelFactory());
-        }
-        return *(sFactory[deviceId]);
+        TLLM_CHECK_WITH_INFO(deviceId >= 0 && deviceId < 32, "Invalid device ID %d (expected 0 through 31)", deviceId);
+        return sFactory[deviceId];
     }
 
 private:

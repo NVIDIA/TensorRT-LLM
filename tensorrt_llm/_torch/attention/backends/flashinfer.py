@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026-2027, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -71,19 +71,22 @@ _MAX_CUDA_THREADS_PER_BLOCK = 1024
 # XQA workspace: the first 8 MiB are multi-block semaphores, which must start zeroed and which the
 # kernel returns to zero; the rest is multi-block partial-result scratch.
 _XQA_WORKSPACE_BYTES = 128 * 1024 * 1024
-_xqa_workspaces: Dict[int, torch.Tensor] = {}
 
 
-def _get_xqa_workspace(device: torch.device) -> torch.Tensor:
-    """Return the per-device zero-initialized XQA workspace."""
-    index = device.index
-    workspace = _xqa_workspaces.get(index)
-    if workspace is None:
-        workspace = torch.zeros(_XQA_WORKSPACE_BYTES,
-                                dtype=torch.uint8,
-                                device=device)
-        _xqa_workspaces[index] = workspace
-    return workspace
+@dataclass
+class _XqaWorkspace:
+    """One execution owner's eager, draft and captured calls share this storage."""
+
+    buffer: Optional[torch.Tensor] = None
+
+    def get(self, device: torch.device) -> torch.Tensor:
+        if self.buffer is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Warm up XQA before CUDA graph capture.")
+            self.buffer = torch.zeros(_XQA_WORKSPACE_BYTES,
+                                      dtype=torch.uint8,
+                                      device=device)
+        return self.buffer
 
 
 @functools.cache
@@ -341,6 +344,15 @@ class FlashInferAttentionMetadata(AttentionMetadata):
     _page_table_check_budget = _PAGE_TABLE_CHECK_REPORTS
 
     workspace_buffer: Optional[torch.Tensor] = None
+    # Draft and graph views are shallow copies. Keep their workspace owner even before warmup.
+    _xqa_workspace: _XqaWorkspace = field(default_factory=_XqaWorkspace,
+                                          init=False,
+                                          repr=False)
+
+    @property
+    def xqa_workspace(self) -> Optional[torch.Tensor]:
+        """Expose allocated storage to the memory monitor without allocating it."""
+        return self._xqa_workspace.buffer
 
     paged_kv_indptr_decode: torch.Tensor = field(init=False)
     paged_kv_indptr_prefill: torch.Tensor = field(init=False)
@@ -795,13 +807,17 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 for pool_id in set((self._vswa_layer_to_pool or {}).values()):
                     setattr(draft_metadata, f"_vswa_pool_buf_{pool_id}", None)
             draft_metadata.__post_init__()
+            if not uses_shared_kv_cache and draft_metadata._vswa_layer_to_pool is not None:
+                raise ValueError(
+                    "Separate FlashInfer draft caches with mapped KV pools are unsupported. "
+                    "Use TRTLLM attention.")
             if not uses_shared_kv_cache:
                 # Keep the existing speculative worker's backend-neutral
                 # kv_lens_cuda protocol scoped to the separate-KV draft view.
                 draft_metadata.kv_lens_cuda = (
                     draft_metadata._draft_kv_runtime_lens)
-            self._draft_metadata = draft_metadata
             draft_metadata._sync_draft_view(self)
+            self._draft_metadata = draft_metadata
         elif (self._draft_metadata._is_shared_kv_draft_view
               != uses_shared_kv_cache):
             raise RuntimeError(
@@ -825,6 +841,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self.all_rank_num_tokens = target.all_rank_num_tokens
 
         if self._is_separate_kv_draft_view:
+            if target.num_generations and not torch.all(
+                    target.seq_lens[target.num_contexts:] == 1):
+                raise ValueError(
+                    "Separate FlashInfer draft decode requires one token per request. "
+                    "Use TRTLLM attention for multi-token drafts.")
             self.padded_num_tokens = target.padded_num_tokens
             self.seq_lens = target.seq_lens
             self.seq_lens_kv = None
@@ -1097,6 +1118,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                   num_accepted_tokens[gen],
                   out=runtime_lens[gen])
         draft._update_draft_kv_lengths()
+        draft._bind_read_only_kv(self, runtime_lens[:self.num_seqs])
         return draft
 
     def apply_spec_decode_kv_lens_offsets(
@@ -1302,9 +1324,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 cache_name="workspace_buffer",
                 capture_graph=capture_graph,
             )
-            from tensorrt_llm._torch.memory.monitor.claims import \
-                claim_attention_metadata
-            claim_attention_metadata(self)
+        from tensorrt_llm._torch.memory.monitor.claims import \
+            claim_attention_metadata
+        claim_attention_metadata(self)
 
         self.paged_kv_indptr_decode = torch.empty((self.max_num_requests + 1, ),
                                                   device='cuda',
@@ -2126,8 +2148,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         # sliding-window layers too. And the CUDA-graph split-K replan
         # bookkeeping keys on the wrapper's backend, not on the tensor-core
         # choice, so replay stays correct either way.
-        if (override is None or needs_tensor_cores
-                or plan_params.q_len_per_req > 1):
+        if plan_params.q_len_per_req > 1:
+            if override is False:
+                logger.warning_once(
+                    f"{FI_DECODE_TENSOR_CORES_ENV}=0 ignored: multi-token queries "
+                    "require tensor-core decode.",
+                    key="fi_decode_tensor_cores_multi_token")
+            return True
+        if override is None or needs_tensor_cores:
             use_tensor_cores = heuristic
         else:
             use_tensor_cores = override
@@ -2763,6 +2791,11 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
         num_contexts = metadata.num_contexts
         num_generations = metadata.num_generations
         num_ctx_tokens = metadata.num_ctx_tokens
+        if (metadata._is_separate_kv_draft_view and num_generations
+                and metadata.num_tokens != num_ctx_tokens + num_generations):
+            raise ValueError(
+                "Separate FlashInfer draft decode requires one token per request. "
+                "Use TRTLLM attention for multi-token drafts.")
         xqa_target_decode = num_generations > 0 and metadata.uses_xqa_target_decode(
         )
         if (xqa_target_decode
@@ -2985,6 +3018,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
         per-tensor FP8 input.
         """
         if (out_scale is None or not self.has_fp8_kv_cache
+                or out_scale.is_inference()
                 or not self.quant_config.layer_quant_mode.has_fp8_qdq()
                 or self.is_mla_enable):
             return None
@@ -3026,7 +3060,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
         flashinfer.decode.xqa_batch_decode_with_kv_cache(
             query=q,
             kv_cache=kv_cache,
-            workspace_buffer=_get_xqa_workspace(q.device),
+            workspace_buffer=metadata._xqa_workspace.get(q.device),
             block_tables=block_tables,
             seq_lens=seq_lens.view(torch.uint32),
             max_seq_len=block_tables.size(1) * metadata.page_size,

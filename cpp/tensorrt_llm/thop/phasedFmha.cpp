@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -938,7 +938,27 @@ void TrtllmGenFmha<AttentionVariant>::runContext(AttentionVariant const& op, Fmh
     {
         if (p.is_prepared_query)
         {
-            mContextRunner->run(preparedContextParams(p, stream));
+            auto params = preparedContextParams(p, stream);
+            auto const& query = p.getQueryInput();
+            auto const aligned = reinterpret_cast<std::uintptr_t>(query.data_ptr()) % 16 == 0;
+            auto const direct = aligned && !query.is_alias_of(*p.output);
+            if (direct && query.is_contiguous())
+            {
+                mContextRunner->run(params);
+                return;
+            }
+            // Ergo slices the contiguous Q heads from each packed BF16 QKV row.
+            // Only the selected cubin can consume that row stride through its Q tensor map.
+            auto const stride = query.stride(0);
+            if (direct && query.scalar_type() == torch::kBFloat16 && query.size(2) == 128 && query.stride(2) == 1
+                && query.stride(1) == query.size(2) && stride >= query.size(1) * query.size(2) && stride <= INT_MAX
+                && stride % 8 == 0 && mContextRunner->tryRunWithQueryStride(params, static_cast<int32_t>(stride)))
+            {
+                return;
+            }
+            auto const packed = query.clone(at::MemoryFormat::Contiguous);
+            params.qPtr = packed.data_ptr();
+            mContextRunner->run(params);
             return;
         }
         // Staged kernels support FP8 paged causal context attention with BF16 output.
@@ -1304,6 +1324,7 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
             // The same cached op can receive FP8 or BF16 prepared queries.
             if (!mBf16QueryFp8KvRunner)
             {
+                op.checkNotCapturing("BF16-query FP8-cache runner construction");
                 mBf16QueryFp8KvRunner = std::make_unique<TllmGenFmhaRunner>(
                     DATA_TYPE_BF16, DATA_TYPE_E4M3, DATA_TYPE_E4M3, DATA_TYPE_BF16);
             }
@@ -1728,7 +1749,8 @@ template <typename AttentionVariant>
 bool FmhaV2Fmha<AttentionVariant>::isSupported(FmhaParams const& p, bool isGen) const
 {
     // The generation path's preprocessing appends K/V; only the shared context path handles Q-only input.
-    return isGen ? mGenerationRunner != nullptr && !p.isQOnlyCachedKv() : mContextRunner != nullptr;
+    return isGen ? mGenerationRunner != nullptr && !p.isQOnlyCachedKv()
+                 : !p.is_prepared_query && mContextRunner != nullptr;
 }
 
 template <typename AttentionVariant>
@@ -3130,6 +3152,15 @@ bool isDualVariantSupported(FmhaParams& p, bool isGen)
     return op.isFmhaSupported((op.*MhaGetter)(), p, isGen);
 }
 
+void checkPreparedContext(FmhaParams const& p)
+{
+    if (p.is_prepared_query)
+    {
+        auto const* error = p.preparedContextError();
+        TORCH_CHECK(error == nullptr, error);
+    }
+}
+
 template <auto MhaGetter, auto MlaGetter>
 void runDualVariant(FmhaParams& p, bool isGen)
 {
@@ -3163,6 +3194,7 @@ bool fallbackIsSupported(FmhaParams& p, bool isGen)
 
 void fallbackRunContext(FmhaParams& p)
 {
+    checkPreparedContext(p);
     p.attn.is_mla_enable ? getOp<MLA>(p).runContext(p) : getOp<MHA>(p).runContext(p);
 }
 
@@ -3178,6 +3210,7 @@ bool trtllmGenIsSupported(FmhaParams& p, bool isGen)
 
 void trtllmGenRunContext(FmhaParams& p)
 {
+    checkPreparedContext(p);
     runDualVariant<&MHA::trtllmGen, &MLA::trtllmGen>(p, /*isGen=*/false);
 }
 
@@ -3207,6 +3240,7 @@ bool fmhaV2IsSupported(FmhaParams& p, bool isGen)
 
 void fmhaV2RunContext(FmhaParams& p)
 {
+    checkPreparedContext(p);
     runDualVariant<&MHA::fmhaV2, &MLA::fmhaV2>(p, /*isGen=*/false);
 }
 
@@ -3296,6 +3330,7 @@ bool unfusedIsSupported(FmhaParams& p, bool isGen)
 
 void unfusedRunContext(FmhaParams& p)
 {
+    checkPreparedContext(p);
     TLLM_CHECK_WITH_INFO(!p.attn.is_mla_enable, "The unfused FMHA library does not serve this attention variant.");
     auto& op = getOp<MHA>(p);
     op.runContext(op.unfused(), p);

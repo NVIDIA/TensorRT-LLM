@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for ``TRTLLM_FI_DECODE_TENSOR_CORES``.
 
@@ -41,12 +41,13 @@ def plan(
     num_kv_heads: int,
     kv_dtype=torch.bfloat16,
     q_len_per_req: int = 1,
+    head_dim: int = 64,
 ) -> PlanParams:
     """A decode PlanParams; only the fields the decision reads vary."""
     return PlanParams(
         num_heads=num_heads,
         num_kv_heads=num_kv_heads,
-        head_dim=64,
+        head_dim=head_dim,
         q_dtype=torch.bfloat16,
         kv_dtype=kv_dtype,
         attention_mask_type=AttentionMaskType.causal,
@@ -134,16 +135,14 @@ def test_fp8_kv_cache_always_keeps_tensor_cores(kv_dtype, value):
 
 @pytest.mark.parametrize("q_len_per_req", [2, 4])
 def test_multi_token_query_ignores_an_off_override(q_len_per_req):
-    """Speculative decode has no split-K decode kernel either.
-
-    This is the case the knob has to leave alone: with ``q_len_per_req > 1``
-    the heuristic stands whatever the variable says.
-    """
+    """Multi-token verification needs tensor cores even at a low GQA ratio."""
+    params = plan(2, 1, q_len_per_req=q_len_per_req, head_dim=512)
+    assert use_tensor_cores(params)
     os.environ[FI_DECODE_TENSOR_CORES_ENV] = "0"
-    assert use_tensor_cores(plan(128, 16, q_len_per_req=q_len_per_req)) is True
-    # And a shape the heuristic already declined stays declined -- the
-    # multi-token guard restores the heuristic, it does not force cores on.
-    assert use_tensor_cores(plan(24, 8, q_len_per_req=q_len_per_req)) is False
+    assert use_tensor_cores(params)
+    calls = _decision_warnings(params, use_graph_tensor_cores=False)
+    assert len(calls) == 1 and "multi-token" in calls[0].args[0]
+    assert not use_tensor_cores(plan(2, 1, head_dim=512))
 
 
 def test_decision_is_read_per_call_not_cached_at_import():

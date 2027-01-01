@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION &
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2027 NVIDIA CORPORATION &
  * AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1101,6 +1101,58 @@ bool MHA::supportsVariableWindow(bool useTrtllmGen, bool useFmhaV2)
         || (useFmhaV2 && mFmhaV2 != nullptr && mFmhaV2->hasKernels(/*isGen=*/false));
 }
 
+char const* FmhaParams::preparedContextError() const
+{
+    if (!isQOnlyCachedKv() || !meta.use_paged_context_fmha || num_gen_tokens != 0 || fwd.softmax_stats_tensor
+        || !fwd.cu_q_seqlens || !fwd.cu_kv_seqlens)
+    {
+        return "Prepared context requires read-only paged KV and both cumulative length vectors.";
+    }
+    if (fwd.attention_sinks)
+    {
+        return "Prepared context does not support attention sinks.";
+    }
+    if (fwd.variable_window_token_starts || fwd.variable_window_token_ends)
+    {
+        return "Prepared context does not support per-token window bounds.";
+    }
+    auto const mask = static_cast<AttentionMaskType>(fwd.mask_type);
+    if (mask != AttentionMaskType::CAUSAL && mask != AttentionMaskType::PADDING)
+    {
+        return "Prepared context requires a causal or full mask.";
+    }
+    if (mask == AttentionMaskType::CAUSAL && attn.attention_chunk_size)
+    {
+        return "Prepared context does not support chunked causal attention.";
+    }
+    if (attn.context_last_rows_only && (input_seq_length != 1 || meta.max_context_length != 1))
+    {
+        return "Prepared context with last-row-only output requires a single query per request.";
+    }
+    if (attn.quant_mode.hasFp4KvCache())
+    {
+        return "Prepared context does not support an NVFP4 KV cache.";
+    }
+    auto const dtype = getQueryInput().scalar_type();
+    if (attn.quant_mode.hasFp8KvCache())
+    {
+        if (dtype != torch::kFloat8_e4m3fn || !output || output->scalar_type() != torch::kBFloat16)
+        {
+            return "Prepared FP8 context requires E4M3 queries and BF16 output.";
+        }
+        if (!fwd.bmm1_scale || !fwd.bmm2_scale || fwd.bmm1_scale->numel() < 2 || fwd.bmm2_scale->numel() < 1)
+        {
+            return "Prepared FP8 context requires BMM1 and BMM2 scales.";
+        }
+    }
+    else if ((dtype != torch::kHalf && dtype != torch::kBFloat16) || !output || output->scalar_type() != dtype
+        || attn.quant_mode.hasKvCacheQuant() || attn.uses_spcompress || SageAttnFeature::isRequested(*this))
+    {
+        return "Prepared context requires matching FP16 or BF16 queries, cache and output.";
+    }
+    return nullptr;
+}
+
 void FmhaParams::validateQueryAndStats(bool isGen, int64_t headSize) const
 {
     if (is_prepared_query)
@@ -1109,8 +1161,8 @@ void FmhaParams::validateQueryAndStats(bool isGen, int64_t headSize) const
             "Prepared attention requires a separate query_input.");
         auto const& query = *query_input;
         TORCH_CHECK(query.dim() == 3 && query.size(0) == num_tokens && query.size(1) > 0 && query.size(2) == headSize
-                && query.is_contiguous(),
-            "The prepared query must be contiguous with shape [num_tokens, num_heads_q, head_size].");
+                && (!isGen || query.is_contiguous()),
+            "Expected [num_tokens, num_heads_q, head_size] queries, contiguous for generation.");
         TORCH_CHECK(output->is_contiguous() && output->device() == query.device(),
             "Prepared attention requires contiguous output on the query device.");
         TORCH_CHECK(output->scalar_type() == getActivationType()
@@ -1121,9 +1173,6 @@ void FmhaParams::validateQueryAndStats(bool isGen, int64_t headSize) const
             "Prepared attention requires contiguous int32 sequence lengths on the query device.");
         if (!isGen)
         {
-            TORCH_CHECK(isQOnlyCachedKv() && meta.use_paged_context_fmha && num_gen_tokens == 0
-                    && !fwd.softmax_stats_tensor.has_value() && fwd.cu_q_seqlens && fwd.cu_kv_seqlens,
-                "Prepared context requires read-only paged KV and both cumulative length vectors.");
             auto const& table = *meta.kv_cache_block_offsets;
             TORCH_CHECK(table.dim() == 3 && table.size(0) == batch_size && table.size(1) == 2 && table.size(2) > 0
                     && table.is_contiguous() && table.device() == query.device() && table.scalar_type() == at::kInt,

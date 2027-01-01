@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -107,3 +107,5 @@ class MetadataConfig:
     # Prefix of the buffer names in ``cuda_graph_buffers``, which shares
     # buffers of one name between the CUDA graph batch sizes.
     buffer_name_prefix: str = ""
+    # A read-only assistant borrows the page table of the matching target or graph bucket.
+    read_only_block_offsets: torch.Tensor | None = None

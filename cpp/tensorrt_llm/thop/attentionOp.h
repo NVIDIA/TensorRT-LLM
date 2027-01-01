@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -215,6 +215,9 @@ struct FmhaParams
     // Derived by prepare(): host reductions over the pinned length tensors, computed once
     // per call.
     std::int64_t total_kv_len = 0;
+
+    /// Return the first unsupported prepared-context option, or nullptr for a supported call.
+    [[nodiscard]] char const* preparedContextError() const;
 
     /// The op key, preprocessing layout and dispatch use the unquantized activation type.
     [[nodiscard]] at::ScalarType getActivationType() const

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Causal context attention on BF16 pages staged from a unit-scale E4M3 cache."""
 
@@ -7,7 +7,16 @@ import torch
 from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
     trtllm_gen_paged_context,
 )
+from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+
+def prepare_plane_table(ids: torch.Tensor, capacity: int, *, enable_pdl: bool) -> torch.Tensor:
+    """Build both planes once per step. V starts after the entire allocated K plane."""
+    table = torch.stack((ids, ids + capacity), dim=1)
+    if table.is_cuda:
+        pdl_wait_barrier(table, enable_pdl=enable_pdl)
+    return table
 
 
 class ErgoPagedPrefill(OpWrapper):
@@ -47,11 +56,9 @@ class ErgoPagedPrefill(OpWrapper):
         max_q: int,
         max_kv: int,
     ) -> torch.Tensor:
-        # Staging writes [2, pages, heads, tokens, dim]. The native runner takes
-        # a page-major view and derives the V offset from the plane stride.
         trtllm_gen_paged_context(
             q,
-            kv.transpose(0, 1),
+            kv.flatten(0, 1),
             table,
             lengths,
             cu_q,
@@ -60,7 +67,6 @@ class ErgoPagedPrefill(OpWrapper):
             max_kv,
             out,
             causal=True,
-            shared_page_ids=True,
         )
         return out
 
@@ -93,12 +99,15 @@ class ErgoPagedPrefill(OpWrapper):
         assert all(
             t.dtype == torch.int32 and t.is_contiguous() for t in (table, lengths, cu_q, cu_kv)
         )
-        assert table.ndim == 2 and table.size(0) == lengths.numel() > 0 and lengths.ndim == 1
+        assert table.ndim == 3 and table.shape[:2] == (lengths.numel(), 2) and lengths.ndim == 1
+        assert lengths.numel() > 0
         assert cu_q.shape == cu_kv.shape == (1 + lengths.numel(),)
         assert 0 < max_q <= max_kv
-        assert table.size(1) == 4 * ((max_kv + 127) // 128)
-        assert ((table >= 0) & (table < kv.size(1))).all()
-        for row, length in zip(table.unbind(), lengths.tolist(), strict=True):
+        assert table.size(2) == 4 * ((max_kv + 127) // 128)
+        keys, values = table.unbind(1)
+        assert ((keys >= 0) & (keys < kv.size(1))).all()
+        assert torch.equal(values, keys + kv.size(1))
+        for row, length in zip(keys.unbind(), lengths.tolist(), strict=True):
             assert 0 < length <= max_kv
             last = (length - 1) // kv.size(3)
             assert (row[last:] == row[last]).all()
@@ -121,7 +130,7 @@ class ErgoPagedPrefill(OpWrapper):
         pieces = []
         for i, length in enumerate(lengths.tolist()):
             begin, end = offsets[i : i + 2]
-            indices = table[i, : (length + k.size(2) - 1) // k.size(2)].long()
+            indices = table[i, 0, : (length + k.size(2) - 1) // k.size(2)].long()
             keys, values = (
                 x[indices].transpose(1, 2).reshape(-1, k.size(1), 128)[:length].double()
                 for x in (k, v)

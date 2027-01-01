@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -373,6 +373,10 @@ public:
     /// reads its K/V from the paged cache.
     [[nodiscard]] static bool checkParams(FmhaParams const& p, bool isGen)
     {
+        if (!isGen && p.is_prepared_query && p.preparedContextError())
+        {
+            return false;
+        }
         if (p.attn.uses_spcompress && tensorrt_llm::common::getSMVersion() != 107)
         {
             return false;

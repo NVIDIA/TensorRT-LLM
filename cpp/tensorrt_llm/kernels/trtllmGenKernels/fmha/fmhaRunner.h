@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -53,6 +53,9 @@ public:
 
     // Run the fmha kernel.
     void run(TllmGenFmhaRunnerParams const&);
+
+    // A strided paged-context query needs a precompiled kernel with a Q tensor map.
+    [[nodiscard]] bool tryRunWithQueryStride(TllmGenFmhaRunnerParams const&, int32_t strideElements);
 
 private:
     // The input/output datatype.

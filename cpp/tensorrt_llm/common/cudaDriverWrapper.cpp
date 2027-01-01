@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2024, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2020-2027, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -36,7 +36,6 @@
 #include <cuda.h>
 
 #include <cstdio>
-#include <mutex>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -45,22 +44,8 @@ namespace common
 
 std::shared_ptr<CUDADriverWrapper> CUDADriverWrapper::getInstance()
 {
-    static std::mutex mutex;
-    static std::weak_ptr<CUDADriverWrapper> instance;
-    std::shared_ptr<CUDADriverWrapper> result = instance.lock();
-    if (result)
-    {
-        return result;
-    }
-
-    std::lock_guard<std::mutex> const lock(mutex);
-    result = instance.lock();
-    if (!result)
-    {
-        result = std::shared_ptr<CUDADriverWrapper>(new CUDADriverWrapper());
-        instance = result;
-    }
-    return result;
+    static auto const instance = std::shared_ptr<CUDADriverWrapper>(new CUDADriverWrapper());
+    return instance;
 }
 
 CUDADriverWrapper::CUDADriverWrapper()

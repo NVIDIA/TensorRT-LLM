@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The MiniMax-M3.1 sm_103 DEP ModelCore's speculative step kernels against the stock path.
 
@@ -32,6 +32,8 @@
 * `decode_merge.decode_merge` gives, bit for bit, native TRTLLM-Gen decode with `return_lse` followed by
   `later_key_merge.launch` on that log-sum-exp, on bf16 and FP8 E4M3 draft pools, without and with PDL.
 """
+
+import math
 
 import pytest
 import torch
@@ -635,6 +637,24 @@ def test_decode_merge_matches_decode_with_lse_and_merge(cache_dtype, batch, pdl_
     query, key, value, cache, tables, seq_lens, max_seq_len = _decode_operands(
         batch, cache_dtype, 100 * batch + pdl_max_requests
     )
+    precision_probe = cache_dtype == torch.float8_e4m3fn and batch == 1
+    if precision_probe:
+        # The first two Q components round to the same FP8 value. The first
+        # cached key distinguishes them. One page holds the prefix and block.
+        seq_lens.fill_(BLK + 1)
+        query.zero_()
+        query[..., 0] = 1.046875
+        query[..., 1] = 1
+        key.zero_()
+        key[..., 0] = 1.046875
+        value.fill_(0.25)
+        page = torch.zeros_like(cache[0], dtype=torch.bfloat16)
+        page[0, :, 0, 0] = 384
+        page[0, :, 0, 1] = -384
+        page[1, :, 0] = 2
+        page[0, :, 1 : BLK + 1] = key[0].transpose(0, 1)
+        page[1, :, 1 : BLK + 1] = value[0].transpose(0, 1)
+        cache[tables[0, 0]] = page.to(cache_dtype)
     pdl = batch <= pdl_max_requests
     expected = torch.empty(batch * BLK, HQ, HD, dtype=torch.bfloat16, device="cuda")
     _, lse_log2 = trtllm_gen_gqa_decode(
@@ -660,3 +680,23 @@ def test_decode_merge_matches_decode_with_lse_and_merge(cache_dtype, batch, pdl_
         draft_model=drafter, pdl_max_requests=pdl_max_requests,
     )  # fmt: skip
     assert _bits_equal(out, expected)
+    if precision_probe:
+        # Independent causal attention over dequantized pages, followed by
+        # the original BF16 later keys. Only the causal reader can round Q.
+        k, v = cache[tables[0, 0]].double().unbind()
+        q = query[0].double().transpose(0, 1)
+        k, v = (x[:, : BLK + 1].repeat_interleave(HQ // HKV, 0) for x in (k, v))
+        mask = (
+            torch.arange(BLK + 1, device="cuda")[None, :]
+            > torch.arange(1, BLK + 1, device="cuda")[:, None]
+        )
+
+        def reference(q_causal):
+            scores = (q_causal @ k.transpose(1, 2) * SCALE).masked_fill(mask, -torch.inf)
+            prefix = (scores.softmax(-1) @ v).transpose(0, 1)
+            lse = scores.logsumexp(-1).T * math.log2(math.e)
+            return _float64_merge(prefix, lse, query, key, value, WINDOW[1])
+
+        ref = reference(q)
+        torch.testing.assert_close(out.double(), ref, atol=0.015, rtol=0.015)
+        assert (ref - reference(q.to(cache_dtype).double())).abs().max() > 0.1

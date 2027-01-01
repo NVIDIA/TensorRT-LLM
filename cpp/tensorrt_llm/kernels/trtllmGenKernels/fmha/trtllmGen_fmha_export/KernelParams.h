@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2026, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2011-2027, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -666,7 +666,8 @@ static KernelParams setKernelParams(FmhaOptions_ const& options,
                                     int32_t startTokenIdxSfO,
                                     bool useBlockSparseAttention,
                                     bool usesSharedPagedKvIdx,
-                                    int32_t vTokenStrideElements = 0) {
+                                    int32_t vTokenStrideElements = 0,
+                                    int32_t qTokenStrideElements = 0) {
 
   // Create the return struct.
   KernelParams params{};
@@ -687,6 +688,9 @@ static KernelParams setKernelParams(FmhaOptions_ const& options,
 
   // Shape/stride for gmem tensor Q.
   auto [shapeQ, strideQ, tileShapeQ, numTokensPerCtaQ] = makeTmaShapeStrideQ(options, kernelTraits);
+  if (qTokenStrideElements > 0) {
+    strideQ[3] = static_cast<uint64_t>(qTokenStrideElements);
+  }
   // Build tma descriptor for Q.
   params.tmaQ_ =
     buildNdTmaDescriptor(options.mDtypeQ, shapeQ, strideQ, tileShapeQ, const_cast<void*>(qBasePtr));
@@ -1035,6 +1039,7 @@ static KernelParams setKernelParams(FmhaOptions_ const&,
                                     int32_t,
                                     bool,
                                     bool,
+                                    int32_t = 0,
                                     int32_t = 0) {
   return KernelParams{};
 }

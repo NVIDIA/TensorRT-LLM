@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -336,14 +336,13 @@ def _pdl_wait_kernel(_anchor):
     gdc_wait_with_memory_clobber()
 
 
-def pdl_wait_barrier(anchor: torch.Tensor) -> None:
+def pdl_wait_barrier(anchor: torch.Tensor, *, enable_pdl: bool | None = None) -> None:
     """Flush preceding grid writes before a PDL-enabled trtllm-gen FMHA reads tables/lengths.
 
-    Launches a 1-CTA wait kernel on every call so the preceding producer grid's global-memory
-    writes are visible before the FMHA reads metadata ahead of its own ``griddepcontrol.wait``.
-    Always launching (and only gating ``launch_pdl`` on Python's ``get_env_enable_pdl()``) keeps
-    the barrier effective even when C++ ``getEnvEnablePDL()`` and Python's ``TRTLLM_ENABLE_PDL``
-    parsing disagree (C++ enables PDL for any value other than exact ``"0"``).
+    Always launch the wait kernel. Workers with a fixed PDL setting supply it at setup.
+    Other callers use the environment setting for the launch mode.
     """
+    if enable_pdl is None:
+        enable_pdl = get_env_enable_pdl()
     # pyrefly: ignore [unexpected-keyword]
-    _pdl_wait_kernel[(1,)](anchor, num_warps=1, launch_pdl=get_env_enable_pdl())
+    _pdl_wait_kernel[(1,)](anchor, num_warps=1, launch_pdl=enable_pdl)

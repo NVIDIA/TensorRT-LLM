@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,7 @@
 import copy
 import functools
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import patch
@@ -662,8 +663,11 @@ def test_run_preprocessed_grows_workspace_before_preprocess(
     assert launched and launched == workspace_ptrs
 
 
-def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
+def test_trtllm_gen_prepared_strided_v1_pool_matches_packed(monkeypatch) -> None:
     """Prepared decode honors V1 pool and length strides and rejects unsafe output buffers."""
+    from tensorrt_llm._torch.attention.backends.fmha import registry
+    from tensorrt_llm._torch.attention.backends.fmha import trtllm_gen_prepared_decode as prepared
+    from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
     from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
         trtllm_gen_gqa_decode,
         trtllm_gen_mla_decode,
@@ -674,6 +678,15 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
     )
     from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_autotune
     from tensorrt_llm.bindings.internal import thop
+
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+sampling_shared_prefix")
+    planners = registry.INITIALIZED_FMHA_LIBS.copy()
+    prepared._gqa_attention.cache_clear()
+    prepared._mla_attention.cache_clear()
+    with patch.object(FmhaManager, "__init__", side_effect=AssertionError("unexpected planner")):
+        prepared._gqa_attention(0, 8, 1, 128, False, 1.0)
+        prepared._mla_attention(0, 8, 128, 512, 64, False, 1.0)
+    assert registry.INITIALIZED_FMHA_LIBS == planners
 
     gen = torch.Generator(device="cuda").manual_seed(2026)
     num_pages, num_layers, layer_idx = 12, 4, 2
@@ -717,6 +730,34 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
         max_seq_len=96,
         bmm1_scale=head_dim**-0.5,
     )
+
+    def check_runner_warmup():
+        # Each thread has its own native attention cache.
+        with torch.cuda.device(q_gqa.device), torch.cuda.stream(torch.cuda.Stream()):
+            pool = packed_gqa.to(torch.float8_e4m3fn)
+            decode = functools.partial(
+                trtllm_gen_gqa_decode,
+                kv_cache=pool,
+                workspace_buffer=ws,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=96,
+                bmm1_scale=head_dim**-0.5,
+            )
+            decode(q_gqa.to(torch.float8_e4m3fn))
+            with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                with pytest.raises(RuntimeError, match="BF16-query"):
+                    decode(q_gqa)
+            expected = decode(q_gqa)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = decode(q_gqa)
+            graph.replay()
+            torch.testing.assert_close(result, expected)
+
+    torch.cuda.synchronize()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(check_runner_warmup).result()
 
     # Separate K/V storages must raise rather than silently reading V from K.
     with pytest.raises(ValueError, match="one pool"):

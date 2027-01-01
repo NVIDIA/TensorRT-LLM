@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import json
@@ -2152,6 +2152,12 @@ class TestModelDefaults:
             log_info.assert_not_called()
             apply_model_defaults_to_llm_args(args, defaults)
 
+        if mtp and backend is None and not enable_block_reuse and kv_setting == "object":
+            args.kv_cache_config.enable_swa_scratch_reuse = True
+            with pytest.raises(ValueError,
+                               match="enable_swa_scratch_reuse=False"):
+                model_cls.get_model_defaults(args)
+            args.kv_cache_config.enable_swa_scratch_reuse = False
         assert args.attn_backend == expected_backend
         assert args.kv_cache_config.enable_swa_scratch_reuse == (
             expected_scratch and kv_setting != "opt_out"

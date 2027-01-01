@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """FlashInfer attention backend for visual generation models."""
 
@@ -672,12 +672,11 @@ class FlashInferAttention(AttentionBackend):
     def support_kv_cache_page_size(
         self, tokens_per_page: int, dtype: torch.dtype | None = None
     ) -> bool:
-        """The TRTLLM-Gen paged context kernels take pages of 16, 32 or 64 tokens and bf16 or
-        fp16 K/V, and have no kernels for head dims 72, 80 and 96."""
+        """Restrict cache staging to head dimensions that native full-mask context can read."""
         return (
             self.support_kv_cache()
             and tokens_per_page in (16, 32, 64)
-            and self.head_dim not in (72, 80, 96)
+            and (self.head_dim in (32, 64) or (self.head_dim > 0 and self.head_dim % 128 == 0))
             and dtype in (None, torch.bfloat16, torch.float16)
         )
 

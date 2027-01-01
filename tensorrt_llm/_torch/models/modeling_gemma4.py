@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,7 +50,7 @@ from ..attention.backends.interface import (
     PredefinedAttentionMask,
     RopeParams,
 )
-from ..attention.backends.trtllm import trtllm_supports_swa_scratch_reuse
+from ..attention.backends.trtllm import TrtllmAttention, trtllm_supports_swa_scratch_reuse
 from ..attention.metadata.core import TrtllmCoreMetadata
 from ..distributed import AllReduce
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
@@ -454,6 +454,12 @@ class Gemma4Attention(QKNormRoPEAttention):
 
         self.use_k_eq_v = use_k_eq_v
 
+        # The external assistant queries the next position with only the accepted prefix cached.
+        # Fused RoPE derives the last cached position instead.
+        assistant_query = is_kv_shared and model_config.is_speculative_draft
+        fuse_sliding_rope = (
+            is_sliding and not assistant_query and not self._use_trtllm_fused_qkv_prep
+        )
         super().__init__(
             hidden_size=config.hidden_size,
             num_attention_heads=layer_num_q_heads,
@@ -473,7 +479,7 @@ class Gemma4Attention(QKNormRoPEAttention):
             # module layer because fused preprocessing cannot represent that
             # pairing with only the logical rotary dimension. Sliding layers
             # let the backend decide whether it can fuse RoPE.
-            rope_fusion=None if is_sliding and not self._use_trtllm_fused_qkv_prep else False,
+            rope_fusion=None if fuse_sliding_rope else False,
         )
 
         # Fix proportional RoPE for full-attention layers.
@@ -1669,6 +1675,11 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             and trtllm_supports_swa_scratch_reuse()
         )
         kv_cache_config = llm_args.kv_cache_config
+        if uses_external_shared_kv and kv_cache_config.enable_swa_scratch_reuse:
+            raise ValueError(
+                "Gemma 4 external shared-KV MTP does not support SWA scratch reuse. "
+                "Set kv_cache_config.enable_swa_scratch_reuse=False."
+            )
         if enable_scratch and kv_cache_config.enable_block_reuse:
             enable_scratch = False
         return {
@@ -2109,6 +2120,19 @@ class Gemma4AssistantForCausalLM(DecoderModelForCausalLM[Gemma4TextModel, Gemma4
         # embeddings have the backbone width and are shared separately.
         self.target_input_embeddings = None
 
+    @staticmethod
+    def _kv_format(attention: Gemma4Attention) -> str:
+        if not isinstance(attention.attn, TrtllmAttention):
+            raise ValueError("A native Gemma 4 assistant requires a TRTLLM target KV source.")
+        mode = attention.attn.quant_mode
+        if mode.has_fp8_kv_cache():
+            return "FP8"
+        if mode.has_fp4_kv_cache():
+            return "NVFP4"
+        if mode.has_int8_kv_cache():
+            return "INT8"
+        return str(attention.q_norm.weight.dtype)
+
     def load_weights_from_target_model(
         self,
         target_model: "Gemma4ForCausalLM | Gemma4ForConditionalGeneration",
@@ -2121,13 +2145,22 @@ class Gemma4AssistantForCausalLM(DecoderModelForCausalLM[Gemma4TextModel, Gemma4
         target_config = target_llm.config
         num_source_layers = target_config.num_hidden_layers - target_config.num_kv_shared_layers
         source_layer_types = target_config.layer_types[:num_source_layers]
-        for layer in self.model.layers:
+        for assistant_idx, layer in enumerate(self.model.layers):
             layer_type = "sliding_attention" if layer.is_sliding else "full_attention"
             if layer_type not in source_layer_types:
                 raise ValueError(f"Target Gemma4 model has no KV source for {layer_type}")
             source_layer_idx = (
                 len(source_layer_types) - 1 - source_layer_types[::-1].index(layer_type)
             )
+            if layer.self_attn.attn_backend.upper() == "TRTLLM":
+                source = target_llm.model.layers[source_layer_idx].self_attn
+                source_format = self._kv_format(source)
+                assistant_format = self._kv_format(layer.self_attn)
+                if assistant_format != source_format:
+                    raise ValueError(
+                        f"Gemma 4 assistant layer {assistant_idx} expects {assistant_format} KV, "
+                        f"but target layer {source_layer_idx} stores {source_format} KV."
+                    )
             layer.self_attn.attn.layer_idx = source_layer_idx
 
     @staticmethod
