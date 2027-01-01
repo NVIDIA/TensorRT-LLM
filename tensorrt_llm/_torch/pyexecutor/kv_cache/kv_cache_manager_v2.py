@@ -10311,6 +10311,8 @@ class KVCacheManagerV2(BaseResourceManager):
         Exits before reading storage statistics when the request has no cold cached tokens.
         Leaves failed chunk fields as None when native ``KvCache::resume`` itself would fail
         (above ``max_util_for_resume`` or ``cold_blocks + partial_copy_slot > available``).
+        Defers to native resume when matched hot GPU pages could be evictable in ``available``
+        and make the failure stage ambiguous (``available < resume_blocks + hot_blocks``).
         Records the pre-alignment chunk budget and settled position when only
         ``cold_blocks + new_blocks > available``.
         """
@@ -10362,6 +10364,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if resume_blocks > st.available:
             return False
         if spec is None:
+            return True
+        hot_blocks = ceil_div(by_level[0], self.tokens_per_block) if by_level[0] > 0 else 0
+        if st.available < resume_blocks + hot_blocks:
             return True
         eff_pos = min(max(reused, req.py_served_prefix_end), max(req.prompt_len - 1, 0))
         remaining = req.prompt_len - eff_pos

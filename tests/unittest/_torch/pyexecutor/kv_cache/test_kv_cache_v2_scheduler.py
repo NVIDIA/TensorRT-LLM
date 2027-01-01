@@ -9312,6 +9312,45 @@ class TestColdPrefixResumePreflight:
             mgr_partial_resume_ok._can_fit_context_resume(partial_15_req, partial_15_cold) is True
         )
 
+        # Mixed hot/cold prefix: matched GPU pages can remain HELD/evictable inside st.available
+        # and are excluded by batchedLockPages() before cold migration. Defer when
+        # st.available < resume_blocks + hot_blocks makes the failure stage ambiguous; reject on
+        # resume when resume_blocks > st.available, and on resize when st.available >= resume + hot.
+        mixed_req = make_ctx_request(4, 96, prompt_len=96)
+        mixed_req.is_disagg_generation_init_state = False
+        mixed_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(32, 32),  # 1 hot matched block + 1 cold block
+            num_committed_tokens=64,
+            capacity=64,
+        )
+        mgr_mixed_ambig = _make_preflight_manager_stub(tokens_per_block=32, available=1, total=10)
+        mgr_mixed_ambig._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_mixed_ambig._can_fit_context_resume(mixed_req, mixed_cache) is True
+        assert mgr_mixed_ambig._last_preflight_failed_chunk_tokens is None
+
+        mgr_mixed_resume_fail = _make_preflight_manager_stub(
+            tokens_per_block=32, available=0, total=10
+        )
+        mgr_mixed_resume_fail._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_mixed_resume_fail._can_fit_context_resume(mixed_req, mixed_cache) is False
+        assert mgr_mixed_resume_fail._last_preflight_failed_chunk_tokens is None
+
+        mixed_large_req = make_ctx_request(5, 128, prompt_len=128)
+        mixed_large_req.is_disagg_generation_init_state = False
+        mgr_mixed_resize_fail = _make_preflight_manager_stub(
+            tokens_per_block=32, available=2, total=10
+        )
+        mgr_mixed_resize_fail._context_preflight_spec = _ContextPreflightSpec(
+            budget_cap=None, chunk_unit_size=0, draft_len=0
+        )
+        assert mgr_mixed_resize_fail._can_fit_context_resume(mixed_large_req, mixed_cache) is False
+        assert mgr_mixed_resize_fail._last_preflight_failed_chunk_tokens == 64
+
         # Utilization above max_util_for_resume also fails as an unconditional resume failure
         # (failed_chunk=None), even when cold_blocks <= available and resize would exceed room.
         mgr_over_util = _make_preflight_manager_stub(
@@ -9827,7 +9866,51 @@ class TestColdPrefixResumePreflight:
         assert sched5._ctx_prepare_failed is True
         assert preempt_partial == [1]
 
-        # 3e. Non-chunked mode, preflight_chunk > 0 while !_snapshot_gpu_can_resume() (exceeding
+        # 3e. Non-chunked mode, mixed hot/cold prefix where matched GPU pages make
+        #     st.available < resume_blocks + hot_blocks ambiguous (1 hot + 1 cold, available=1,
+        #     1 new block): preflight defers to native resume, which fails -> STOP (not SKIP).
+        pf_mixed = _make_preflight_manager_stub(tokens_per_block=32, available=1, total=10)
+        mixed_64_cache = SimpleNamespace(
+            is_active=False,
+            cached_tokens_by_level=(32, 32),
+            num_committed_tokens=64,
+            capacity=64,
+        )
+
+        def prepare_mixed_ambig(req: Mock, reuse_limit: int | None = None) -> bool:
+            if req.py_request_id == 1:
+                pf_mixed._context_preflight_spec = mgr_mixed_sched._context_preflight_spec
+                assert pf_mixed._can_fit_context_resume(req, mixed_64_cache) is True
+                mgr_mixed_sched._last_preflight_failed_chunk_tokens = (
+                    pf_mixed._last_preflight_failed_chunk_tokens
+                )
+                mgr_mixed_sched._last_preflight_failed_position = (
+                    pf_mixed._last_preflight_failed_position
+                )
+                # Simulate native KvCache::resume() failing after excluding the HELD hot page.
+                return False
+            return True
+
+        mgr_mixed_sched = make_kv_cache_manager(
+            tokens_per_block=32,
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=prepare_mixed_ambig,
+        )
+        mgr_mixed_sched.can_resume_fresh_cache.return_value = True
+        sched_mixed = make_scheduler(mgr_mixed_sched, max_num_tokens=1024, ctx_chunk_config=None)
+        preempt_mixed: list[int] = []
+        sched_mixed._preempt_for_resume = lambda req, _pfp: preempt_mixed.append(req.py_request_id)
+        req_mixed = make_ctx_request(1, 96, prompt_len=96)
+        req_mixed.is_disagg_generation_init_state = False
+        out_mixed = sched_mixed.schedule_request(
+            [req_mixed, make_ctx_request(2, 32, prompt_len=32)], set()
+        )
+        assert out_mixed.context_requests == []
+        assert mgr_mixed_sched.prepare_context.call_count == 1
+        assert sched_mixed._ctx_prepare_failed is True
+        assert preempt_mixed == [1]
+
+        # 3f. Non-chunked mode, preflight_chunk > 0 while !_snapshot_gpu_can_resume() (exceeding
         #     max_util_for_resume): treats as prefix-resume failure, sets _ctx_prepare_failed,
         #     invokes _preempt_for_resume, latches _gpu_resume_pressure, and returns STOP.
         def prepare_over_util(req: Mock, reuse_limit: int | None = None) -> bool:
@@ -10087,6 +10170,14 @@ class TestColdPrefixResumePreflight:
             assert target._context_preflight_spec is None
             assert draft._context_preflight_spec is None
 
+            seen_target_spec.clear()
+            seen_draft_spec.clear()
+            assert (
+                sched._prepare_context_pair_with_preflight(req, spec, include_draft=False) is True
+            )
+            assert seen_target_spec == [spec]
+            assert seen_draft_spec == [None]
+
             # _reuse_claim_limit reuses cached probe while _phase2_ctx_scheduled is False,
             # and re-probes once a context request has been scheduled in the pass.
             target.probe_context_reuse.reset_mock()
@@ -10098,3 +10189,90 @@ class TestColdPrefixResumePreflight:
             sched._phase2_ctx_scheduled = True
             assert sched._reuse_claim_limit(req) == 128
             assert target.probe_context_reuse.call_count == 2
+
+        # Asymmetric joint pools in non-chunked mode (tpb=32, 2 cold blocks + 1 new block):
+        # - Draft available=2/10, target available=1/10 (both <= max_util_for_resume):
+        #   draft skips resize preflight so target resume failure is detected -> STOP (not SKIP).
+        # - Control: both draft and target available=2/10 -> draft resumes, target rejects on
+        #   resize before target H2D -> SKIP (smaller req 2 schedules).
+        for target_avail, expected_ids, expected_failed, expected_preempt in (
+            (1, [], True, [1]),
+            (2, [2], False, []),
+        ):
+            cold_64 = SimpleNamespace(
+                is_active=False,
+                cached_tokens_by_level=(0, 64),
+                num_committed_tokens=64,
+                capacity=64,
+            )
+            draft_pf = _make_preflight_manager_stub(
+                tokens_per_block=32, available=2, total=10, max_util_for_resume=0.95
+            )
+            target_pf = _make_preflight_manager_stub(
+                tokens_per_block=32, available=target_avail, total=10, max_util_for_resume=0.95
+            )
+            draft_mgr = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=True,
+                enable_joint_kv_cache_reuse=True,
+                enable_block_reuse=True,
+            )
+            target_mgr = make_kv_cache_manager(
+                tokens_per_block=32,
+                has_cache_tier_below_gpu=True,
+                enable_joint_kv_cache_reuse=True,
+                enable_block_reuse=True,
+            )
+            draft_mgr.can_resume_fresh_cache.return_value = True
+            target_mgr.can_resume_fresh_cache.return_value = True
+            draft_mgr._context_preflight_spec = None
+            target_mgr._context_preflight_spec = None
+            draft_mgr.probe_context_reuse.side_effect = lambda r: 64 if r.py_request_id == 1 else 0
+            target_mgr.probe_context_reuse.side_effect = lambda r: 64 if r.py_request_id == 1 else 0
+            draft_seen_specs: list[object] = []
+
+            def _make_pair_prep(
+                mgr: Mock,
+                pf: KVCacheManagerV2,
+                seen: list[object] | None = None,
+            ):
+                def _prep(req: Mock, reuse_limit: int | None = None) -> int | None:
+                    if req.py_request_id != 1:
+                        return 0
+                    if seen is not None:
+                        seen.append(mgr._context_preflight_spec)
+                    pf._context_preflight_spec = mgr._context_preflight_spec
+                    ok = pf._can_fit_context_resume(req, cold_64)
+                    mgr._last_preflight_failed_chunk_tokens = pf._last_preflight_failed_chunk_tokens
+                    mgr._last_preflight_failed_position = pf._last_preflight_failed_position
+                    return 64 if ok else None
+
+                return _prep
+
+            draft_mgr.prepare_context_cache.side_effect = _make_pair_prep(
+                draft_mgr, draft_pf, draft_seen_specs
+            )
+            target_mgr.prepare_context_cache.side_effect = _make_pair_prep(target_mgr, target_pf)
+
+            sched_joint = make_scheduler(
+                target_mgr,
+                max_num_tokens=1024,
+                ctx_chunk_config=None,
+                draft_kv_cache_manager=draft_mgr,
+            )
+            preempt_joint: list[int] = []
+            sched_joint._preempt_for_resume = lambda r, _pfp, _c=preempt_joint: _c.append(
+                r.py_request_id
+            )
+            req_cold_pair = make_ctx_request(1, 96, prompt_len=96)
+            req_cold_pair.is_disagg_generation_init_state = False
+            req_small_pair = make_ctx_request(2, 32, prompt_len=32)
+            req_small_pair.is_disagg_generation_init_state = False
+
+            out_joint = sched_joint.schedule_request([req_cold_pair, req_small_pair], set())
+            assert ids(out_joint.context_requests) == expected_ids
+            assert sched_joint._ctx_prepare_failed is expected_failed
+            assert preempt_joint == expected_preempt
+            assert draft_seen_specs == [None]
+            assert target_mgr.prepare_context_cache.call_count == (1 if expected_ids == [] else 2)
+            assert draft_mgr.free_resources.call_count >= 1

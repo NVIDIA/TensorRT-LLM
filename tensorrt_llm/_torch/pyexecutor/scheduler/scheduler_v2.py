@@ -3322,7 +3322,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             if req.is_first_context_chunk and getattr(req, "py_csa2_remote_tail_mode", None) is None
             else None
         )
-        if not self._prepare_context_pair_with_preflight(req, preflight_spec):
+        if not self._prepare_context_pair_with_preflight(req, preflight_spec, include_draft=False):
             preflight_chunk, _ = self._consume_preflight_failure()
             if preflight_chunk > 0 and self._snapshot_gpu_can_resume():
                 if self.enable_prefix_aware_scheduling and not budget.can_fit_tokens(
@@ -3921,15 +3921,25 @@ class KVCacheV2Scheduler(RequestScheduler):
         return draft_manager.admit_mirror(req)
 
     def _prepare_context_pair_with_preflight(
-        self, req: LlmRequest, preflight_spec: Optional["_ContextPreflightSpec"]
+        self,
+        req: LlmRequest,
+        preflight_spec: Optional["_ContextPreflightSpec"],
+        *,
+        include_draft: bool = True,
     ) -> bool:
-        """Prepare target/draft caches with an optional chunk spec for resume preflight."""
+        """Prepare target/draft caches with an optional chunk spec for resume preflight.
+
+        Non-chunked admission passes ``include_draft=False`` so the draft pool skips resize
+        preflight while target resume feasibility is not yet known (draft still rejects
+        unconditional resume failures before H2D migration).
+        """
         if preflight_spec is None or not req.is_first_context_chunk:
             return self._prepare_context_pair(req)
         self.kv_cache_manager._context_preflight_spec = preflight_spec
         draft_manager = self._joint_draft_manager
         apply_to_draft = (
-            draft_manager is not None
+            include_draft
+            and draft_manager is not None
             and draft_manager.tokens_per_block == self.kv_cache_manager.tokens_per_block
         )
         if apply_to_draft:
