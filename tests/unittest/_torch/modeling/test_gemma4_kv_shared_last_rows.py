@@ -14,13 +14,14 @@
 # limitations under the License.
 """Gemma 4 KV-shared layers on the last rows of a prefill: HF comparisons, fallbacks, E4B timing."""
 
+import copy
 import os
 import statistics
 import time
 import unittest
 import unittest.mock
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from _gemma_test_utils import build_gemma4_kv_cache_manager
 from transformers import Gemma4TextConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
+from tensorrt_llm._torch.attention.backends import trtllm as trtllm_backend
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -162,6 +164,8 @@ def _prepare_gemma4_step(
     num_cached_tokens: list[int],
     num_contexts: int,
     prompt_lens: list[int] | None = None,
+    attn_metadata: AttentionMetadata | None = None,
+    chunked_prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, AttentionMetadata]:
     """Build the inputs of one step and its attention metadata; call ``prepare()`` before a forward.
 
@@ -170,6 +174,8 @@ def _prepare_gemma4_step(
         num_cached_tokens: The tokens every sequence already holds in the KV cache.
         num_contexts: The number of context sequences.
         prompt_lens: The prompt length of every sequence; by default its number of new tokens.
+        attn_metadata: The metadata of an earlier step to update; by default the step gets its own.
+        chunked_prefill: Let later steps on the new metadata have a context with a cached prefix.
 
     Returns:
         (input_ids [num_tokens], position_ids [1, num_tokens], attention metadata).
@@ -184,22 +190,29 @@ def _prepare_gemma4_step(
             for cached, seq_len in zip(num_cached_tokens, seq_lens, strict=True)
         ]
     ).unsqueeze(0)
-    attn_metadata = get_attention_backend(attn_backend).Metadata(
+    step_fields = dict(
         seq_lens=torch.tensor(seq_lens, dtype=torch.int),
         num_contexts=num_contexts,
-        # A context with a cached prefix needs paged context attention.
-        runtime_features=AttentionRuntimeFeatures(
-            chunked_prefill=any(num_cached_tokens[:num_contexts])
-        ),
         kv_cache_params=KVCacheParams(
             use_cache=True, num_cached_tokens_per_seq=list(num_cached_tokens)
         ),
-        max_num_requests=len(request_ids),
-        max_num_tokens=max(8192, sum(seq_lens)),
-        kv_cache_manager=kv_cache_manager,
         request_ids=list(request_ids),
         prompt_lens=list(prompt_lens if prompt_lens is not None else seq_lens),
     )
+    if attn_metadata is None:
+        attn_metadata = get_attention_backend(attn_backend).Metadata(
+            # A context with a cached prefix needs paged context attention.
+            runtime_features=AttentionRuntimeFeatures(
+                chunked_prefill=chunked_prefill or any(num_cached_tokens[:num_contexts])
+            ),
+            max_num_requests=len(request_ids),
+            max_num_tokens=max(8192, sum(seq_lens)),
+            kv_cache_manager=kv_cache_manager,
+            **step_fields,
+        )
+    else:
+        for name, value in step_fields.items():
+            setattr(attn_metadata, name, value)
     return torch.cat(token_ids), position_ids, attn_metadata
 
 
@@ -289,6 +302,7 @@ class TestGemma4KvSharedLastRows(unittest.TestCase):
         prompt_lens: list[int] | None = None,
         *,
         return_context_logits: bool = False,
+        attn_metadata: AttentionMetadata | None = None,
     ) -> tuple[torch.Tensor, list[_LayerRows]]:
         """Run one step of ``model`` (see ``_prepare_gemma4_step``).
 
@@ -303,6 +317,7 @@ class TestGemma4KvSharedLastRows(unittest.TestCase):
             num_cached_tokens,
             num_contexts,
             prompt_lens,
+            attn_metadata,
         )
         with torch.inference_mode(), _record_decoder_layer_rows(model) as layer_rows:
             attn_metadata.prepare()
@@ -510,16 +525,19 @@ class TestGemma4KvSharedLastRows(unittest.TestCase):
                 active = get_global_attrs().attention_metadata
                 for raises in (False, True):
                     with self.subTest(attn_backend=attn_backend, raises=raises):
-                        try:
-                            with metadata.presented_last_rows() as view:
-                                self.assertEqual(
-                                    (view.num_contexts, view.num_generations, view.num_tokens),
-                                    (0, 2, 2),
-                                )
-                                if raises:
-                                    raise RuntimeError("layer failure")
-                        except RuntimeError as error:
-                            self.assertEqual(str(error), "layer failure")
+                        # The block must not hide the exception of a layer.
+                        outcome = (
+                            self.assertRaisesRegex(RuntimeError, "layer failure")
+                            if raises
+                            else nullcontext()
+                        )
+                        with outcome, metadata.presented_last_rows() as view:
+                            self.assertEqual(
+                                (view.num_contexts, view.num_generations, view.num_tokens),
+                                (0, 2, 2),
+                            )
+                            if raises:
+                                raise RuntimeError("layer failure")
                         for name, value in before.items():
                             self.assertIs(getattr(metadata, name, None), value, name)
                         self.assertIs(get_global_attrs().attention_metadata, active)
@@ -536,12 +554,76 @@ class TestGemma4KvSharedLastRows(unittest.TestCase):
                 kv_cache_manager.shutdown()
 
     @torch.no_grad()
+    def test_kv_shared_last_rows_backend_exclusions(self) -> None:
+        """Each condition alone makes a backend refuse a step that it accepts without it."""
+        # A second sequence length tensor makes the metadata a cross-attention one.
+        cross_seq_lens = torch.ones(2, dtype=torch.int)
+        exclusions = {
+            "FLASHINFER": {
+                "kv_cache_manager": None,
+                "_seq_lens_kv": cross_seq_lens,
+                "is_cuda_graph": True,
+                "_is_shared_kv_draft_view": True,
+                "_is_separate_kv_draft_view": True,
+                "_uses_full_generation_page_table": True,
+                "_has_mixed_precision_staging": lambda: True,
+                # A generation request with two queries.
+                "_num_tokens": 9,
+            },
+            "TRTLLM": {
+                "kv_cache_manager": None,
+                "_seq_lens_kv": cross_seq_lens,
+                "cross": object(),
+                "is_cuda_graph": True,
+                "beam_width": 2,
+                "use_spec_decoding": True,
+                "enable_helix": True,
+                "locality_domain_enabled": True,
+                "enable_flash_mla": True,
+                "fp4_mla_state": object(),
+                "_num_tokens": 9,
+            },
+        }
+        token_ids = [self._token_ids(*range(1, 8)), self._token_ids(900)]
+        config = Gemma4TextConfig(**deepcopy(GEMMA4_KV_SHARED_PLE_CONFIG))
+        for attn_backend in self._last_rows_backends():
+            kv_cache_manager = self._get_kv_cache_manager(config, num_blocks=8, batch_size=2)
+            try:
+                kv_cache_manager.add_dummy_requests([1, 2], [7, 8])
+                _, _, metadata = _prepare_gemma4_step(
+                    attn_backend, kv_cache_manager, [1, 2], token_ids, [0, 7], 1, [7, 7]
+                )
+                metadata.prepare()
+                self.assertTrue(metadata.can_present_last_rows())
+                for name, value in exclusions[attn_backend].items():
+                    with (
+                        self.subTest(attn_backend=attn_backend, exclusion=name),
+                        unittest.mock.patch.object(metadata, name, value),
+                    ):
+                        self.assertFalse(metadata.can_present_last_rows())
+                if attn_backend == "TRTLLM":
+                    with unittest.mock.patch.object(
+                        trtllm_backend, "step_planning_fmha_lib_classes", lambda: (object,)
+                    ):
+                        self.assertFalse(metadata.can_present_last_rows())
+                    # A sparse or MLA subclass keeps state that the view does not change.
+                    subclass_metadata = copy.copy(metadata)
+                    subclass_metadata.__class__ = type("_Subclass", (type(metadata),), {})
+                    self.assertFalse(subclass_metadata.can_present_last_rows())
+                self.assertTrue(metadata.can_present_last_rows())
+            finally:
+                kv_cache_manager.shutdown()
+
+    @torch.no_grad()
     def test_kv_shared_last_rows_matches_full_path(self) -> None:
         """Last-token logits equal the last rows of the context logits of a step with all rows.
 
         The steps are a context-only step, a mixed step and a context step over cached tokens.
         The prompts span several KV cache pages. One config has a sliding window shorter than the
         prompts. The last row then reads a window that ends in the tokens of its own step.
+
+        One metadata object serves all steps with the switch, as in the executor. The requests and
+        the KV lengths change in each step, and the last step has a smaller batch.
         """
         prompt_a = self._token_ids(*((7 + 37 * i) % 1000 for i in range(70)))
         prompt_b = self._token_ids(*((11 + 41 * i) % 1000 for i in range(45)))
@@ -583,6 +665,13 @@ class TestGemma4KvSharedLastRows(unittest.TestCase):
                     self._run_step(
                         trt, attn_backend, kv_cache_manager, [4], [prompt_c[:num_cached_c]], [0], 1
                     )
+                    _, _, reused_metadata = _prepare_gemma4_step(
+                        attn_backend,
+                        kv_cache_manager,
+                        *steps["context_only"],
+                        chunked_prefill=True,
+                    )
+                    cached_view = None
                     for name, step in steps.items():
                         token_ids = step[1]
                         num_tokens = sum(ids.numel() for ids in token_ids)
@@ -604,9 +693,18 @@ class TestGemma4KvSharedLastRows(unittest.TestCase):
                             )
                             self._assert_layer_rows(layer_rows, num_tokens, num_tokens)
                             last_rows_logits, layer_rows = self._run_step(
-                                trt, attn_backend, kv_cache_manager, *step
+                                trt,
+                                attn_backend,
+                                kv_cache_manager,
+                                *step,
+                                attn_metadata=reused_metadata,
                             )
                             self._assert_layer_rows(layer_rows, num_tokens, len(token_ids))
+                            if attn_backend == "FLASHINFER":
+                                view = reused_metadata._last_rows_metadata
+                                self.assertIsNotNone(view)
+                                self.assertIs(view, cached_view or view)
+                                cached_view = view
                             torch.testing.assert_close(
                                 last_rows_logits, full_logits[last_rows], atol=0.05, rtol=0.05
                             )
