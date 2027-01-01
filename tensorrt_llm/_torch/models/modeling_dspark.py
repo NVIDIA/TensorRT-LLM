@@ -1156,11 +1156,11 @@ def _draft_early_release(rows: int) -> bool:
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
 
 
-def _stage0_table_enabled(serves_batch_one_only: bool) -> bool:
-    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load; unset: SM107 or a batch-one-only draft."""
+def _stage0_table_enabled() -> bool:
+    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load (`_prepare_tp_attention`); unset: the device's default."""
     value = os.environ.get(_STAGE0_TABLE_ENV, "").strip().lower()
     if not value:
-        return get_sm_version() == 107 or serves_batch_one_only
+        return get_sm_version() == 107
     if value in ("1", "true", "on"):
         return True
     if value in ("0", "false", "off"):
@@ -3190,7 +3190,7 @@ class DSv4DSparkDraftModel(nn.Module):
             and self._stage0_ready is None
             and not self._stage0_disabled_for_refit
             and has_fused_allreduce
-            and _stage0_table_enabled(self.serves_batch_one_only)
+            and _stage0_table_enabled()
             and is_sm_100f(get_sm_version())
             and self.captures_batch_one_graph
             and type(self.mtp_layers[-1].markov_head) in (type(None), VanillaMarkov)

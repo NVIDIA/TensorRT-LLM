@@ -639,13 +639,12 @@ On SM103, the following paths run automatically for eligible draft steps.
 ### DSpark stage-0 token table
 
 The optional DeepSeek-V4.1 stage-0 token table is on by default on SM107 and
-for a draft that serves one request at a time, and off elsewhere; set
-`TRTLLM_DSPARK_STAGE0_TABLE` to `1` or `0` to override the default. Without
-the table, stage 0 computes the projections live. The table requires an
-SM100-family GPU (SM100, SM103 or SM107), attention TP, batch-one CUDA graphs,
-split mHC boundaries, and a fused all-reduce workspace at every draft stage.
-It supports the Vanilla Markov head and the mode without a Markov head. Use a
-quoted `"1"` or `"0"` when setting it through `env_overrides`.
+off elsewhere; set `TRTLLM_DSPARK_STAGE0_TABLE` to `1` or `0` to override the
+default. Without the table, stage 0 computes the projections live. The table
+requires an SM100-family GPU (SM100, SM103 or SM107), attention TP, batch-one
+CUDA graphs, split mHC boundaries, and a fused all-reduce workspace at every
+draft stage. It supports the Vanilla Markov head and the mode without a Markov
+head. Use a quoted `"1"` or `"0"` when setting it through `env_overrides`.
 
 For the 512-dimensional head with 64 RoPE dimensions and four residual
 streams, the table uses `(vocab_size + 1) * (1152 * local_heads + 1248)`
@@ -668,7 +667,7 @@ normalized output, which keeps the existing BF16 rounding order.
 The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
-batch-one graph replay across refits; where it is on by default, that takes
+batch-one graph replay across refits; on SM107 that takes
 `TRTLLM_DSPARK_STAGE0_TABLE=0`.
 
 ### DSpark Markov chain on SM103 (B300 and GB300)
