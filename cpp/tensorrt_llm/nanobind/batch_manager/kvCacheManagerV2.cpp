@@ -1555,11 +1555,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("unavailable", &kv::StorageStatistics::unavailable);
 
     nb::class_<kv::HostHeadroomSnapshot>(m, "HostHeadroomSnapshot")
-        .def(nb::init<>())
         .def_ro("total_bytes", &kv::HostHeadroomSnapshot::totalBytes)
         .def_ro("immediate_free_bytes", &kv::HostHeadroomSnapshot::immediateFreeBytes)
-        .def_ro("deferred_free_bytes", &kv::HostHeadroomSnapshot::deferredFreeBytes)
-        .def_ro("clean_retained_bytes", &kv::HostHeadroomSnapshot::cleanRetainedBytes)
+        .def_ro("deferred_release_bytes", &kv::HostHeadroomSnapshot::deferredReleaseBytes)
         .def_ro("min_group_free_fraction", &kv::HostHeadroomSnapshot::minGroupFreeFraction);
 
     nb::class_<kv::PoolGroupPeakBlockStats>(m, "PoolGroupPeakBlockStats")
@@ -4033,8 +4031,25 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             nb::arg("cache_level") = kv::kHotLevel.value())
         .def("host_headroom_snapshot",
-            [](kv::KvCacheManager const& self)
+            [](kv::KvCacheManager& self)
             { return callWithGilFastPath(self, [&] { return self.hostHeadroomSnapshot(); }); })
+        .def(
+            "estimate_disk_onboard_host_bytes",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens) -> int64_t
+            {
+                kv::ReuseScope reuseScope = castReuseScope(std::move(reuseScopeObj));
+                if (inputTokens.is_none())
+                {
+                    return 0;
+                }
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->estimateDiskOnboardHostBytes(std::move(reuseScope), view, knownNoDigest);
+                    });
+            },
+            nb::arg("reuse_scope") = nb::none(), nb::arg("input_tokens") = nb::none())
         .def("set_gil_fast_path", &kv::KvCacheManager::setGilFastPath, nb::arg("enabled"),
             "Run short calls with the GIL held when the API lock is free (off by default).")
         .def_prop_ro("gil_fast_path", &kv::KvCacheManager::gilFastPath)

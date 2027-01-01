@@ -4938,10 +4938,10 @@ float StorageManager::getOverallUtilization(CacheLevel level) const
 HostHeadroomSnapshot StorageManager::hostHeadroomSnapshot() const
 {
     HostHeadroomSnapshot snapshot{};
-    auto const slotBytes = [this](CacheLevel level, PoolGroupIndex pgIdx) -> uint64_t
+    auto const slotBytes = [this](CacheLevel level, PoolGroupIndex pgIdx) -> int64_t
     {
         auto const& sizes = slotSize(level, pgIdx);
-        return std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
+        return static_cast<int64_t>(std::accumulate(sizes.begin(), sizes.end(), size_t{0}));
     };
 
     bool hasHostLevel = false;
@@ -4954,22 +4954,16 @@ HostHeadroomSnapshot StorageManager::hostHeadroomSnapshot() const
             continue;
         }
         hasHostLevel = true;
-        auto const& lvl = mLevels.at(level);
         for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(level); ++pgIdx)
         {
-            SlotCount freeSlots = 0;
-            SlotCount totalSlots = 0;
-            for (LocalityDomainId domain{0}; domain < lvl.storage->numLocalityDomains(); ++domain)
+            auto const stats = getStatistics(level, pgIdx);
+            int64_t const bytesPerSlot
+                = static_cast<int64_t>(std::accumulate(stats.slotSizes.begin(), stats.slotSizes.end(), size_t{0}));
+            snapshot.totalBytes += static_cast<int64_t>(slotCountToSizeT(stats.total)) * bytesPerSlot;
+            snapshot.immediateFreeBytes += static_cast<int64_t>(slotCountToSizeT(stats.free)) * bytesPerSlot;
+            if (stats.total > 0)
             {
-                freeSlots += lvl.storage->numFreeSlots(pgIdx, domain);
-                totalSlots += lvl.storage->numSlots(pgIdx, domain);
-            }
-            uint64_t const bytesPerSlot = slotBytes(level, pgIdx);
-            snapshot.totalBytes += static_cast<uint64_t>(slotCountToSizeT(totalSlots)) * bytesPerSlot;
-            snapshot.immediateFreeBytes += static_cast<uint64_t>(slotCountToSizeT(freeSlots)) * bytesPerSlot;
-            if (totalSlots > 0)
-            {
-                float const groupFreeFraction = static_cast<float>(freeSlots) / static_cast<float>(totalSlots);
+                float const groupFreeFraction = static_cast<float>(stats.free) / static_cast<float>(stats.total);
                 minGroupFreeFraction
                     = hasNonEmptyGroup ? std::min(minGroupFreeFraction, groupFreeFraction) : groupFreeFraction;
                 hasNonEmptyGroup = true;
@@ -4991,37 +4985,7 @@ HostHeadroomSnapshot StorageManager::hostHeadroomSnapshot() const
         if (release.level >= kHotLevel && release.level < numCacheLevels()
             && cacheTier(release.level) == CacheTier::HOST_MEM)
         {
-            snapshot.deferredFreeBytes += slotBytes(release.level, release.poolGroup);
-        }
-    }
-
-    for (auto const& entry : mRetainedCopies)
-    {
-        if (entry.page == nullptr || entry.page->ioFailed)
-        {
-            continue;
-        }
-        CacheLevel const pageLevel = entry.page->cacheLevel;
-        if (pageLevel < kHotLevel || pageLevel >= numCacheLevels() || cacheTier(pageLevel) != CacheTier::HOST_MEM)
-        {
-            continue;
-        }
-        if (entry.page->status() != PageStatus::DROPPABLE)
-        {
-            continue;
-        }
-        CacheLevel const diskLevel = pageLevel + 1;
-        if (entry.level != diskLevel || diskLevel >= numCacheLevels() || cacheTier(diskLevel) != CacheTier::DISK)
-        {
-            continue;
-        }
-        bool const completed = entry.ioTicket != nullptr
-            ? entry.ioTicket->query() == DiskReadStatus::kOk
-            : (entry.slot.readyEvent.isClosed() || entry.slot.readyEvent.queryComplete());
-        if (completed)
-        {
-            PoolGroupIndex const hostPg = getPoolGroupIndex(pageLevel, entry.page->lifeCycle);
-            snapshot.cleanRetainedBytes += slotBytes(pageLevel, hostPg);
+            snapshot.deferredReleaseBytes += slotBytes(release.level, release.poolGroup);
         }
     }
 

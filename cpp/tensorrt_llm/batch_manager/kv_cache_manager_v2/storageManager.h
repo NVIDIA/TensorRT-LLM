@@ -154,10 +154,9 @@ struct StorageStatistics
 // ---------------------------------------------------------------------------
 struct HostHeadroomSnapshot
 {
-    uint64_t totalBytes{0};         //!< Total host-tier capacity in bytes.
-    uint64_t immediateFreeBytes{0}; //!< Immediately allocatable free slots in bytes, excluding deferred releases.
-    uint64_t deferredFreeBytes{0};  //!< Bytes in deferred releases waiting on in-flight disk writes at host level.
-    uint64_t cleanRetainedBytes{0}; //!< DROPPABLE host pages with a completed retained copy on the adjacent disk tier.
+    int64_t totalBytes{0};            //!< Total host-tier capacity in bytes.
+    int64_t immediateFreeBytes{0};    //!< Immediately allocatable free slots in bytes, excluding deferred releases.
+    int64_t deferredReleaseBytes{0};  //!< Bytes in deferred releases waiting on in-flight disk writes at host level.
     float minGroupFreeFraction{0.0F}; //!< Minimum immediate free-slot fraction across non-empty host pool groups.
 };
 

@@ -32,7 +32,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -2231,15 +2230,15 @@ TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
     ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
     auto streamGuard = FuncGuard([&]() noexcept { cudaStreamDestroy(stream); });
 
-    // Without a host tier, the snapshot reports all zeros.
+    // Without a host tier, the snapshot and disk onboard estimator report zeros.
     {
         auto gpuOnly = std::make_shared<KvCacheManager>(makeConfig());
         auto const emptySnap = gpuOnly->hostHeadroomSnapshot();
-        EXPECT_EQ(emptySnap.totalBytes, 0U);
-        EXPECT_EQ(emptySnap.immediateFreeBytes, 0U);
-        EXPECT_EQ(emptySnap.deferredFreeBytes, 0U);
-        EXPECT_EQ(emptySnap.cleanRetainedBytes, 0U);
+        EXPECT_EQ(emptySnap.totalBytes, 0);
+        EXPECT_EQ(emptySnap.immediateFreeBytes, 0);
+        EXPECT_EQ(emptySnap.deferredReleaseBytes, 0);
         EXPECT_EQ(emptySnap.minGroupFreeFraction, 0.0F);
+        EXPECT_EQ(gpuOnly->estimateDiskOnboardHostBytes(), 0);
         gpuOnly->shutdown();
     }
 
@@ -2250,7 +2249,6 @@ TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
     DiskCacheTierConfig disk{size_t{8} << 20, "/tmp"};
     disk.numIoThreads = 4;
     disk.hostReserveFraction = 0.5F;
-    disk.keepCopyAfterRestore = true;
     config.cacheTiers.emplace_back(std::move(disk));
     std::get<AttentionLayerConfig>(config.layers.front()).buffers.front().size = size_t{64} << 10;
     auto swaLayer = std::get<AttentionLayerConfig>(config.layers.front());
@@ -2270,25 +2268,24 @@ TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
     auto& storage = manager->storage();
     ASSERT_EQ(storage.numPoolGroups(kHostLevel), PoolGroupIndex{2});
 
-    auto slotBytes = [&](CacheLevel level, PoolGroupIndex pg) -> uint64_t
+    auto slotBytes = [&](CacheLevel level, PoolGroupIndex pg) -> int64_t
     {
         auto const& sizes = storage.slotSize(level, pg);
-        return std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
+        return static_cast<int64_t>(std::accumulate(sizes.begin(), sizes.end(), size_t{0}));
     };
 
     SlotCount const hotTotal1 = storage.getStatistics(kHotLevel, PoolGroupIndex{1}).total;
     SlotCount const hostTotal0 = storage.getStatistics(kHostLevel, PoolGroupIndex{0}).total;
     SlotCount const hostTotal1 = storage.getStatistics(kHostLevel, PoolGroupIndex{1}).total;
-    uint64_t const hostSlotBytes0 = slotBytes(kHostLevel, PoolGroupIndex{0});
-    uint64_t const hostSlotBytes1 = slotBytes(kHostLevel, PoolGroupIndex{1});
+    int64_t const hostSlotBytes0 = slotBytes(kHostLevel, PoolGroupIndex{0});
+    int64_t const hostSlotBytes1 = slotBytes(kHostLevel, PoolGroupIndex{1});
 
     auto const emptyHostSnap = manager->hostHeadroomSnapshot();
-    uint64_t const expectedTotalBytes = static_cast<uint64_t>(slotCountToSizeT(hostTotal0)) * hostSlotBytes0
-        + static_cast<uint64_t>(slotCountToSizeT(hostTotal1)) * hostSlotBytes1;
+    int64_t const expectedTotalBytes = static_cast<int64_t>(slotCountToSizeT(hostTotal0)) * hostSlotBytes0
+        + static_cast<int64_t>(slotCountToSizeT(hostTotal1)) * hostSlotBytes1;
     EXPECT_EQ(emptyHostSnap.totalBytes, expectedTotalBytes);
     EXPECT_EQ(emptyHostSnap.immediateFreeBytes, expectedTotalBytes);
-    EXPECT_EQ(emptyHostSnap.deferredFreeBytes, 0U);
-    EXPECT_EQ(emptyHostSnap.cleanRetainedBytes, 0U);
+    EXPECT_EQ(emptyHostSnap.deferredReleaseBytes, 0);
     EXPECT_FLOAT_EQ(emptyHostSnap.minGroupFreeFraction, 1.0F);
 
     auto pressureAllGroups = [&](CacheLevel level)
@@ -2344,7 +2341,7 @@ TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
         = static_cast<float>(bottleneckSnap.immediateFreeBytes) / static_cast<float>(bottleneckSnap.totalBytes);
     EXPECT_NEAR(bottleneckSnap.minGroupFreeFraction, expectedMinFrac, 1e-5F);
     EXPECT_LT(bottleneckSnap.minGroupFreeFraction, weightedFreeFrac);
-    EXPECT_EQ(bottleneckSnap.deferredFreeBytes, 0U);
+    EXPECT_EQ(bottleneckSnap.deferredReleaseBytes, 0);
 
     // Pause async disk workers so host-reserve writes remain deferred and must not count as immediately free.
     setDiskIoPausedForTesting(true);
@@ -2353,101 +2350,46 @@ TEST(KvCacheManagerV2ColdPageTest, HostHeadroomSnapshotExcludesDeferredReleases)
 
     auto const pendingSnap = manager->hostHeadroomSnapshot();
     EXPECT_EQ(pendingSnap.immediateFreeBytes, bottleneckSnap.immediateFreeBytes);
-    EXPECT_GT(pendingSnap.deferredFreeBytes, 0U);
+    EXPECT_GT(pendingSnap.deferredReleaseBytes, 0);
     EXPECT_NEAR(pendingSnap.minGroupFreeFraction, bottleneckSnap.minGroupFreeFraction, 1e-5F);
 
-    // Unpause and flush: deferred host slots return to immediate free capacity.
+    // Unpause and wait for disk I/O without reaping: hostHeadroomSnapshot() must reap completed writes itself.
     setDiskIoPausedForTesting(false);
-    {
-        auto const apiLock = manager->lockExclusive();
-        EXPECT_TRUE(storage.flushDiskIo());
-    }
+    waitForDiskIo();
     auto const settledSnap = manager->hostHeadroomSnapshot();
-    EXPECT_EQ(settledSnap.deferredFreeBytes, 0U);
-    EXPECT_EQ(settledSnap.immediateFreeBytes, pendingSnap.immediateFreeBytes + pendingSnap.deferredFreeBytes);
+    EXPECT_EQ(settledSnap.deferredReleaseBytes, 0);
+    EXPECT_EQ(settledSnap.immediateFreeBytes, pendingSnap.immediateFreeBytes + pendingSnap.deferredReleaseBytes);
     EXPECT_GT(settledSnap.minGroupFreeFraction, pendingSnap.minGroupFreeFraction);
 
-    // Move pages to disk and prefetch one prefix back with keepCopyAfterRestore to verify cleanRetainedBytes.
+    // Evict all host pages to disk and verify estimateDiskOnboardHostBytes charges only disk-resident prefix bytes.
     pressureAllGroups(kHostLevel);
     {
         auto const apiLock = manager->lockExclusive();
         EXPECT_TRUE(storage.flushDiskIo());
     }
+    EXPECT_EQ(
+        manager->estimateDiskOnboardHostBytes({}, TokenSpan{firstTokens.data(), static_cast<int>(firstTokens.size())}),
+        hostSlotBytes0 + hostSlotBytes1);
+
+    // Appending a long unmatched suffix must not inflate the disk-to-host byte estimate.
+    std::vector<TokenIdExt> longPrompt = firstTokens;
+    for (int t = 0; t < 64; ++t)
+    {
+        longPrompt.emplace_back(TokenId{900000 + t});
+    }
+    EXPECT_EQ(
+        manager->estimateDiskOnboardHostBytes({}, TokenSpan{longPrompt.data(), static_cast<int>(longPrompt.size())}),
+        hostSlotBytes0 + hostSlotBytes1);
+
+    // Prefetch the prefix back to host: disk-to-host onboard bytes must drop back to 0.
     auto reader = manager->createKvCache(
         {}, TokenSpan{firstTokens.data(), static_cast<int>(firstTokens.size())}, nextCacheId++);
     ASSERT_TRUE(reader->prefetch(kHostLevel));
     EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskReadStatus::kOk);
     reader->close();
-
-    auto const retainedSnap = manager->hostHeadroomSnapshot();
-    EXPECT_EQ(retainedSnap.cleanRetainedBytes, hostSlotBytes0 + hostSlotBytes1);
-
-    // Verify write-through retained copies count toward cleanRetainedBytes only after successful completion,
-    // never while pending or after an injected write failure.
-    {
-        auto wtConfig = makeConfig();
-        wtConfig.cacheTiers[0] = GpuCacheTierConfig{size_t{4} << 20};
-        wtConfig.cacheTiers.emplace_back(HostCacheTierConfig{size_t{4} << 20});
-        DiskCacheTierConfig wtDisk{size_t{8} << 20, "/tmp"};
-        wtDisk.numIoThreads = 4;
-        wtDisk.writeThrough = true;
-        wtConfig.cacheTiers.emplace_back(std::move(wtDisk));
-        auto wtManager = std::make_shared<KvCacheManager>(std::move(wtConfig));
-        auto wtGuard = FuncGuard(
-            [&]()
-            {
-                injectDiskIoFaultsForTesting(0, 0);
-                setDiskIoPausedForTesting(false);
-                wtManager->shutdown();
-            });
-        auto& wtStorage = wtManager->storage();
-        uint64_t const wtSlotBytes = [&]() -> uint64_t
-        {
-            auto const& sizes = wtStorage.slotSize(kHostLevel, PoolGroupIndex{0});
-            return std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
-        }();
-        auto commitAndEvictToHost = [&](int baseToken)
-        {
-            std::vector<TokenIdExt> tokens;
-            tokens.reserve(4);
-            for (int t = 0; t < 4; ++t)
-            {
-                tokens.emplace_back(TokenId{baseToken + t});
-            }
-            auto src = wtManager->createKvCache({}, {}, nextCacheId++);
-            ASSERT_TRUE(src->resume(reinterpret_cast<CUstream>(stream)));
-            ASSERT_TRUE(src->resize(4));
-            src->commit(TokenSpan{tokens.data(), static_cast<int>(tokens.size())});
-            src->close();
-            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-            auto const apiLock = wtManager->lockExclusive();
-            TypedVec<PoolGroupIndex, SlotCount> goals(
-                wtStorage.numPoolGroups(kHotLevel), wtStorage.getStatistics(kHotLevel, PoolGroupIndex{0}).total);
-            wtStorage.prepareFreeSlots(kHotLevel, goals);
-        };
-
-        setDiskIoPausedForTesting(true);
-        commitAndEvictToHost(5000);
-        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, 0U);
-
-        setDiskIoPausedForTesting(false);
-        {
-            auto const apiLock = wtManager->lockExclusive();
-            EXPECT_TRUE(wtStorage.flushDiskIo());
-        }
-        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, wtSlotBytes);
-
-        injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
-        commitAndEvictToHost(6000);
-        ASSERT_TRUE(waitForDiskIo());
-        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, wtSlotBytes);
-        {
-            auto const apiLock = wtManager->lockExclusive();
-            EXPECT_TRUE(wtStorage.flushDiskIo());
-        }
-        EXPECT_EQ(wtManager->hostHeadroomSnapshot().cleanRetainedBytes, wtSlotBytes);
-        injectDiskIoFaultsForTesting(0, 0);
-    }
+    EXPECT_EQ(
+        manager->estimateDiskOnboardHostBytes({}, TokenSpan{firstTokens.data(), static_cast<int>(firstTokens.size())}),
+        0);
 }
 
 } // namespace

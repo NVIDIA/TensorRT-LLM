@@ -37,7 +37,7 @@ from types import SimpleNamespace
 os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Literal, Optional, Union
 
 import pytest
 import torch
@@ -202,6 +202,7 @@ class KvCacheConfigV2:
     disk_keep_copy_after_restore: bool = False
     disk_write_through: bool = False
     disk_protected_copy_fraction: float = 1.0
+    disk_host_reserve_fraction: Union[float, Literal["auto"]] = 0.0
     onboard_blocks: bool = True
     cross_kv_cache_fraction: Optional[float] = None
     cold_tier_offload_min_priority: Optional[int] = None

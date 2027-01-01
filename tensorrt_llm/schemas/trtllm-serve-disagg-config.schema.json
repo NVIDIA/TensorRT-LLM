@@ -6757,6 +6757,23 @@
           "description": "Size of the disk cache in bytes. Only used by KV cache manager v2 in the PyTorch backend.",
           "title": "Disk Cache Size"
         },
+        "disk_host_reserve_fraction": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "const": "auto",
+              "type": "string"
+            }
+          ],
+          "default": 0.0,
+          "description": "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages to disk in the background, or 'auto' to derive the initial host-reserve fraction, pending-write cap, and live host-headroom onboard gate from host quota and workload sizing. Requires `disk_io_threads` > 0 and a host tier. Applies independently of `disk_write_through` (when set to 'auto' with `disk_write_through`, host reserve stays 0.0 and the host-headroom gate is disabled). Lock-step ranks (PP, CP, or TP without attention DP), draft managers, or configs without a host tier disable this option with a warning. Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache.",
+          "status": "prototype",
+          "title": "Disk Host Reserve Fraction"
+        },
         "disk_io_threads": {
           "default": 0,
           "description": "Worker threads for asynchronous disk KV cache I/O. The pool is process-wide: the first KV cache manager that sets a nonzero value starts it for the life of the process, and later values, including 0, do not change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV cache manager v2 with a disk cache.",

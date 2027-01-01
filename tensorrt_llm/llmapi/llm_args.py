@@ -7652,6 +7652,10 @@ class MixedPrecisionKV(NamedTuple):
     last_n: int
 
 
+_DiskHostReserveFraction = Annotated[
+    float, PydanticField(ge=0.0, lt=1.0, allow_inf_nan=False)]
+
+
 @PybindMirror.mirror_pybind_fields(_KvCacheConfig)
 class KvCacheConfig(StrictBaseModel, PybindMirror):
     """Configuration for the KV cache."""
@@ -7749,6 +7753,20 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "before any of those blocks, and write-through makes no copy beyond it. 1.0 keeps copies ahead of all of "
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
+    )
+    disk_host_reserve_fraction: Union[_DiskHostReserveFraction, Literal["auto"]] = Field(
+        default=0.0,
+        status="prototype",
+        description=
+        "Fraction of host KV cache slots in [0, 1) to keep free by writing the coldest host pages "
+        "to disk in the background, or 'auto' to derive the initial host-reserve fraction, "
+        "pending-write cap, and live host-headroom onboard gate from host quota and workload sizing. "
+        "Requires `disk_io_threads` > 0 and a host tier. "
+        "Applies independently of `disk_write_through` (when set to 'auto' with `disk_write_through`, "
+        "host reserve stays 0.0 and the host-headroom gate is disabled). "
+        "Lock-step ranks (PP, CP, or TP without attention DP), draft managers, or configs without a "
+        "host tier disable this option with a warning. "
+        "Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
@@ -8258,6 +8276,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                     "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
+    @field_validator("disk_host_reserve_fraction", mode="before")
+    @classmethod
+    def _reject_bool_disk_host_reserve_fraction(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError(
+                "kv_cache_config.disk_host_reserve_fraction must be a float in [0, 1) or 'auto', not bool"
+            )
+        return value
+
     @model_validator(mode='after')
     def validate_disk_cache_config(self):
         if self.disk_cache_size is not None and self.disk_cache_size > 0:
@@ -8273,6 +8300,12 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
+        reserve_enabled = (self.disk_host_reserve_fraction == "auto"
+                           or self.disk_host_reserve_fraction > 0.0)
+        if reserve_enabled and self.disk_io_threads == 0:
+            raise ValueError(
+                "kv_cache_config.disk_host_reserve_fraction ('auto' or > 0) requires disk_io_threads > 0"
+            )
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
@@ -8281,6 +8314,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_write_through", self.disk_write_through),
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
+                ("disk_host_reserve_fraction", reserve_enabled),
             ) if value
         ]
         if disk_options:

@@ -238,6 +238,11 @@ public:
     std::optional<BlockKey> probeFirstNewBlockKey(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
+    // Estimate host-tier slot bytes required to onboard matched prefix pages currently stored
+    // on a disk tier into host memory. Matches under the shared API lock.
+    [[nodiscard]] int64_t estimateDiskOnboardHostBytes(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+
     // ---- Memory pool queries -----------------------------------------------
 
     // Base address of the memory pool. When indexMode is PER_LAYER, returns pool group base
@@ -423,8 +428,8 @@ public:
 
     // Independent per-pool values sampled together under the shared API lock.
     TypedVec<PoolGroupIndex, StorageStatistics> getStorageStatistics(CacheLevel cacheLevel = kHotLevel) const;
-    //! Return a read-only snapshot of host-tier capacity and immediate free headroom under the exclusive API lock.
-    [[nodiscard]] HostHeadroomSnapshot hostHeadroomSnapshot() const;
+    //! Reap completed async disk writes and return a snapshot of host-tier capacity and immediate free headroom.
+    [[nodiscard]] HostHeadroomSnapshot hostHeadroomSnapshot();
     // Pool-group numbering is level-specific; cold grouping can differ from the hot layout.
     TypedVec<LifeCycleId, PoolGroupIndex> getLifeCyclePoolGroupIndices(CacheLevel cacheLevel = kHotLevel) const;
 
