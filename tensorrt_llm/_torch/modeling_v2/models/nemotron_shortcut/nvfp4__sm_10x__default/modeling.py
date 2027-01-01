@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Mixed-precision text-generation target for Blackwell (SM100/SM103)."""
 
@@ -172,7 +172,7 @@ class Nvfp4Decoder(ShortcutDecoder):
             plan_down=plan_down,
         )
 
-    def _quant_plan(self, *consumers: Any) -> Any:
+    def _quant_plan(self, *consumers: Any, match_low_m: bool = False) -> Any:
         # Batch-invariant runs keep the separate quantizers at their fixed launch shapes.
         return None if self.batch_invariant else quant_plan(consumers)
 

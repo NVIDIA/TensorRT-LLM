@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Stateless OpWrapper for Rubin SM107 fused NVFP4 routed experts on BF16 tokens."""
 
@@ -12,6 +12,8 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 
 from ...kernels.moe.fused_experts import fused_experts_supported, fused_grouped_experts
+from ...moe import soft_clamped_relu2
+from ..gemm.block_scaled import nvfp4_roundtrip
 from .nvfp4_fused_moe import nvfp4_fused_moe
 
 
@@ -106,9 +108,6 @@ class RubinNvfp4FusedMoe(OpWrapper):
         ep_rank: int,
         clamp: float,
     ) -> torch.Tensor:
-        from ...moe import clamped_relu2
-        from ..gemm.block_scaled import nvfp4_roundtrip
-
         ntokens = x.shape[0]
         out = x.new_zeros((ntokens, out_features), dtype=torch.float32)
         if ntokens == 0:
@@ -129,7 +128,7 @@ class RubinNvfp4FusedMoe(OpWrapper):
             tok_idx, slot_idx = hit.nonzero(as_tuple=True)
             w_up = nvfp4_gemm._dequantize(up_weight[e], up_scales[e])[:fc2_k, :]
             h_bf16 = ((x_q_ref[tok_idx] @ w_up.T) * up_a[e]).to(torch.bfloat16)
-            act = clamped_relu2(h_bf16, clamp)
+            act = soft_clamped_relu2(h_bf16, clamp)
             weighted = (act.float() * scores[tok_idx, slot_idx].unsqueeze(-1)).to(torch.bfloat16)
             inv_e = dn_inv[e : e + 1] if dn_inv.numel() > 1 else dn_inv[:1]
             act_q = nvfp4_roundtrip(weighted, inv_e).float()
@@ -156,6 +155,8 @@ class RubinNvfp4FusedMoe(OpWrapper):
         ep_rank: int,
         clamp: float,
     ) -> None:
+        assert down_inv_input_scale.is_contiguous()
+        assert down_inv_input_scale.numel() in (1, up_weight.shape[0])
         nvfp4_fused_moe.is_valid(
             x,
             expert_ids,
@@ -166,9 +167,7 @@ class RubinNvfp4FusedMoe(OpWrapper):
             up_alpha,
             down_weight,
             down_scales,
-            down_inv_input_scale.reshape(-1)[:1]
-            if down_inv_input_scale.numel() == up_weight.shape[0]
-            else down_inv_input_scale,
+            down_inv_input_scale.view(-1)[:1],
             down_alpha,
             out_features,
             num_slots,

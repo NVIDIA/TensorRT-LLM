@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Launcher of the low-M warp-MMA GEMM (``kernels/blackwell/low_m_mma_gemm``) and its tactic heuristic.
 
@@ -325,6 +325,7 @@ def low_m_mma_gemm(
     tactic_bf16: Optional[Tuple[int, int]] = None,
     release_after_wait: bool = False,
     conv: Optional[dict] = None,
+    use_pdl: Optional[bool] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """``[x] @ [w_fp8; w_bf16].T`` for small M.
 
@@ -339,6 +340,7 @@ def low_m_mma_gemm(
         out_scale: the first output is E4M3, quantized with this static scale (``x * (1/s)``).
         tactic, tactic_bf16: (k_warps, n_tiles[, ksplit[, swap_ab[, min_blocks]]]) per segment; k_warps and
             ksplit must agree (else the BF16 segment follows the FP8 one with one tile per CTA).
+        use_pdl: use the caller's load-time PDL setting, or read TRTLLM_ENABLE_PDL when omitted.
         conv: GDN causal conv1d update on the first ``C`` FP8 output columns (MTP target verify). Keys:
             ``weight`` [C, 4] BF16, ``state`` [slots, C, 3] BF16 (updated in place), ``slots`` [M / tokens]
             int32 contiguous, ``windows`` [>= M / tokens, tokens, C, 3] BF16 (window after every token),
@@ -448,7 +450,7 @@ def low_m_mma_gemm(
         out_dtype,
         a16.stride(0) if uses_a16 else 0,
         a8.stride(0) if uses_a8 else 0,
-        get_env_enable_pdl(),
+        get_env_enable_pdl() if use_pdl is None else use_pdl,
         True,  # early_trigger
         release_after_wait,
         ksplit,

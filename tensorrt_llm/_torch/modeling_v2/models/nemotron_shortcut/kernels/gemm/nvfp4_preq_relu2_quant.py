@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """SM107 prequant NVFP4 GEMM with fused clamped ReLU^2 + 128x4 swizzled NVFP4 quant epilogue.
 
@@ -11,6 +11,7 @@ zero-padding of scale tail rows with the TMA+MMA mainloop.
 from __future__ import annotations
 
 import functools
+import math
 import os
 
 import cuda.bindings.driver as cuda
@@ -547,7 +548,7 @@ def _key(
     )
     return (
         dev_idx,
-        torch.cuda.get_device_capability(0),
+        torch.cuda.get_device_capability(dev_idx),
         n_pad,
         k,
         tile_k,
@@ -555,6 +556,11 @@ def _key(
         float(clamp),
         nlm.ENABLE_PDL,
     )
+
+
+def supports_relu2_clamp(clamp: float, device: torch.device) -> bool:
+    """Use the fused activation only after its BF16 exactness probe succeeds."""
+    return math.isfinite(clamp) and clamp > 0 and _relu2_exact(float(clamp), device)
 
 
 def nvfp4_preq_relu2_quant(
@@ -573,6 +579,8 @@ def nvfp4_preq_relu2_quant(
     """Run ``Nvfp4PreQRelu2QuantKernel`` returning ``(out_q [M, N/2], out_sf)`` or None."""
     if not (
         x_q.is_cuda
+        # Tactic sizing, capture detection and kernel construction use the current device.
+        and x_q.device.index == torch.cuda.current_device()
         and x_q.ndim == 2
         and x_q.dtype == torch.uint8
         and x_q.is_contiguous()
@@ -583,7 +591,6 @@ def nvfp4_preq_relu2_quant(
         and out_inv_scale.device == x_q.device
         and out_inv_scale.dtype == torch.float32
         and out_inv_scale.numel() == 1
-        and float(clamp) > 0
     ):
         return None
     rows, half_k = x_q.shape
@@ -618,6 +625,7 @@ def nvfp4_preq_relu2_quant(
         or alpha.dtype != torch.float32
         or alpha.numel() != 1
         or not nlm.supported(n_pad, k, rows, tk)
+        or not supports_relu2_clamp(clamp, x_q.device)
     ):
         return None
     if tactic is None:
@@ -764,7 +772,7 @@ def tuned_nvfp4_preq_relu2_quant(
     plan: object,
 ) -> torch.Tensor | None:
     """AutoTuned fused ``up_proj + clamped_relu2 + swizzled NVFP4 quant`` or None."""
-    if not _ENABLED or not is_sm107(x_q.device):
+    if not _ENABLED or not is_sm107(x_q.device) or x_q.device.index != torch.cuda.current_device():
         return None
     from tensorrt_llm._torch.autotuner import AutoTuner
 
@@ -780,7 +788,7 @@ def tuned_nvfp4_preq_relu2_quant(
         or k % tk != 0
         or not (x_q.is_contiguous() and x_sf.is_contiguous())
         or (x_q.data_ptr() | x_sf.data_ptr()) % 16 != 0
-        or not _relu2_exact(float(clamp), x_q.device)
+        or not supports_relu2_clamp(clamp, x_q.device)
     ):
         return None
 

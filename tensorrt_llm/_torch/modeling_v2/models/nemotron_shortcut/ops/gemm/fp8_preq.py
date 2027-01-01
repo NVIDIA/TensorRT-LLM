@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Stateless OpWrapper for static-FP8 linear projections from pre-quantized E4M3 activations."""
 
@@ -7,6 +7,11 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+
+def cublas_fp8_aligned(n: int, k: int) -> bool:
+    """Check the output row stride and the transposed weight column stride."""
+    return n % 16 == 0 and k % 16 == 0
 
 
 class Fp8PreqProjection(OpWrapper):
@@ -68,8 +73,7 @@ class Fp8PreqProjection(OpWrapper):
         assert x_fp8.dtype == torch.float8_e4m3fn and weight.dtype == torch.float8_e4m3fn
         assert x_fp8.ndim == 2 and weight.ndim == 2
         assert x_fp8.is_contiguous() and weight.is_contiguous()
-        assert x_fp8.shape[1] == weight.shape[1] and x_fp8.shape[1] % 16 == 0
-        assert weight.shape[0] % 16 == 0
+        assert x_fp8.shape[1] == weight.shape[1] and cublas_fp8_aligned(*weight.shape)
         assert input_scale.dtype == torch.float32 and input_scale.numel() == 1
         assert weight_scale.dtype == torch.float32 and weight_scale.numel() == 1
         assert out_dtype in (torch.bfloat16, torch.float16, torch.float32)

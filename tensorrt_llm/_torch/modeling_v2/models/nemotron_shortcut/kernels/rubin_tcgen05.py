@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Shared SM100/SM103/SM107 block-scaled tcgen05 helpers for Nemotron Shortcut CuTe DSL ops."""
 
@@ -35,7 +35,7 @@ try:
 except ImportError:
     _die_loc = None
 
-# Diagnostic A/B switches (defaults tuned on SM107): select NVFP4/FP8 backends, autotuning, and dual-die placement.
+# Diagnostic switches for SM107 backend selection, autotuning and die-local scheduling.
 _RUBIN_CUDNN_EAGER = os.environ.get("TLLM_SHORTCUT_RUBIN_CUDNN_EAGER", "0") == "1"
 _RUBIN_CUTE_DSL_FP4 = (
     os.environ.get("TLLM_SHORTCUT_RUBIN_CUTE_DSL_FP4", "1") == "1"
@@ -420,6 +420,9 @@ def _get_sm107_nvfp4_mm_tuning():
             shape_key = (dev_ord, m_cur, n_cur, k_cur)
             capturing = torch.cuda.is_current_stream_capturing()
             backend = self._backend
+            # The tuner can return runner zero with tactic -1 without checking its tactics.
+            if backend == "cute-dsl" and not _RUBIN_CUTE_DSL_FP4:
+                return _nvfp4_local_leaf(*inputs, torch.bfloat16)
             if backend == "cute-dsl" and 0 < tactic < len(_SM107_CUTE_DSL_TACTICS):
                 state = _get_fi_direct_state(packed_u8.device)
                 if state is not None:
@@ -492,9 +495,12 @@ def _get_sm107_nvfp4_mm_tuning():
                                 raise
                             _SM107_FI_TACTIC_VALID[vkey] = False
             if backend == "cudnn":
-                if not capturing and not do_preparation and not _RUBIN_CUDNN_EAGER:
-                    backend = "cute-dsl"
-                elif capturing and shape_key not in _CUDNN_FP4_WARMED:
+                cold = capturing and shape_key not in _CUDNN_FP4_WARMED
+                if cold and not _RUBIN_CUTE_DSL_FP4:
+                    return _nvfp4_local_leaf(*inputs, torch.bfloat16)
+                if _RUBIN_CUTE_DSL_FP4 and (
+                    cold or (not capturing and not do_preparation and not _RUBIN_CUDNN_EAGER)
+                ):
                     backend = "cute-dsl"
             want_fi_auto = _SM107_FI_AUTOTUNE >= 2 or (
                 _SM107_FI_AUTOTUNE == 1 and (m_cur <= 16 or k_cur <= 2048)
@@ -931,14 +937,6 @@ def rubin_die_locality_enabled(device: torch.device | int | None = None) -> bool
         else (device if isinstance(device, int) else (device.index or 0))
     )
     return _die_loc.locality_domain_count(idx) >= 2
-
-
-def die_alternating_place(tensor: torch.Tensor) -> torch.Tensor:
-    """Return a die-alternating 2 MiB-chunk copy of ``tensor`` on dual-die SM107, else ``tensor``."""
-    if not tensor.is_cuda or not rubin_die_locality_enabled(tensor.device):
-        return tensor
-    placed = _die_loc.die_alternating_copy(tensor)
-    return tensor if placed is None else placed
 
 
 def is_die_alternating_tensor(tensor: torch.Tensor) -> bool:

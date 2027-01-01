@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026-2027, NVIDIA CORPORATION. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -142,6 +142,56 @@ def _remap_global_idx(
             if base >= cutlass.Int32(0):
                 res = base * stride_factor + inblock
     return res
+
+
+@cute.jit
+def _bounded_canonical_store(
+    staging,
+    output,
+    tid,
+    blk: cutlass.Constexpr,
+    fk: cutlass.Constexpr,
+    fuse_remap: cutlass.Constexpr,
+    bt_row_addr,
+    max_blocks,
+    block_size,
+    stride_factor,
+    layer_off,
+    bs_shift: cutlass.Constexpr,
+):
+    """Merge ascending runs in exactly fk shared slots, including a partial last run."""
+    levels = (fk - 1).bit_length()
+    pairs = 1 << (levels - 1)
+    cute.arch.barrier()
+    for level in cutlass.range(levels, unroll=1):
+        distance = cutlass.Int32(1) << level
+        # Mirror the second run for the first comparison. All comparisons put
+        # the larger key on the right, so virtual padding never enters the row.
+        mask = (distance << cutlass.Int32(1)) - cutlass.Int32(1)
+        while distance > cutlass.Int32(0):
+            for item in cutlass.range_constexpr((pairs + blk - 1) // blk):
+                pair = tid + cutlass.Int32(item * blk)
+                left = (pair << cutlass.Int32(1)) - (pair & (distance - cutlass.Int32(1)))
+                right = left ^ mask
+                if right < cutlass.Int32(fk):
+                    a = staging[left]
+                    b = staging[right]
+                    if cutlass.Uint32(a) > cutlass.Uint32(b):
+                        staging[left] = b
+                        staging[right] = a
+            cute.arch.barrier()
+            distance = distance >> cutlass.Int32(1)
+            mask = distance
+    for item in cutlass.range_constexpr((fk + blk - 1) // blk):
+        dst = tid + cutlass.Int32(item * blk)
+        if dst < cutlass.Int32(fk):
+            value = staging[dst]
+            if cutlass.const_expr(fuse_remap):
+                value = _remap_global_idx(
+                    value, bt_row_addr, max_blocks, block_size, stride_factor, layer_off, bs_shift
+                )
+            output[dst] = value
+    cute.arch.barrier()
 
 
 @cute.jit
@@ -4418,6 +4468,7 @@ class GvrMainKernel:
         # pdl: wait for the predecessor before any load, then release the dependents.
         self.pdl = bool(pdl)
         self.fused_k = int(fused_k) if det else 0  # det: compile-time top-K
+        self.partial_k = self.fused_k > 32 and (self.fused_k & (self.fused_k - 1)) != 0
         self.regsel = bool(regsel) and dtype is cutlass.BFloat16
         self.envf = (
             bool(envf)
@@ -10904,16 +10955,15 @@ class GvrMainKernel:
         if cutlass.const_expr(self.det):
             if short == cutlass.Int32(0):
                 if alive != cutlass.Int32(0):
-                    if cutlass.const_expr(
-                        self.split or self.remap_sort
-                    ):  # DET WSEG: SPLIT/remap_sort always sorts/canonicalizes
+                    # A partial group must rank all K indices, even on segment-ordered rows.
+                    if cutlass.const_expr(self.split or self.remap_sort or self.partial_k):
                         fs_sort = cutlass.Int32(1)
                     if (fs_sort + p5_cursor) != cutlass.Int32(
                         0
                     ):  # DET WSEG/LBM: sort or bitmap; the copy only for segment-ordered rows
                         lbm_use = cutlass.Int32(0)
                         if cutlass.const_expr(
-                            self.fused_k >= 2048 and getattr(self, "lbm", True)
+                            (self.partial_k or self.fused_k >= 2048) and self.lbm
                         ):  # DET LBM: compiled in only for the short-row dispatch
                             LBM_ITEMS = (self.fused_k + self.blk - 1) // self.blk
                             LBM_LOG_BLK = self.blk.bit_length() - 1
@@ -10933,10 +10983,6 @@ class GvrMainKernel:
                             ):  # bitmap + prefix table
                                 if lbm_W <= cutlass.Int32(8):
                                     lbm_use = cutlass.Int32(1)
-                            if cutlass.const_expr(
-                                self.fused_k < 2048 or not getattr(self, "lbm", True)
-                            ):
-                                lbm_use = cutlass.Int32(0)
                             if lbm_use != cutlass.Int32(0):
                                 cute.arch.barrier()  # ---- barrier (DET LBM: every emit into out_row has landed) ----
                                 for item in cutlass.range_constexpr(LBM_ITEMS):
@@ -11090,7 +11136,22 @@ class GvrMainKernel:
                                                     )
                                                 out[row, lbm_pos] = lbm_out
                         if lbm_use == cutlass.Int32(0):
-                            if cutlass.const_expr(
+                            if cutlass.const_expr(self.partial_k):
+                                _bounded_canonical_store(
+                                    out_row,
+                                    out[row, None],
+                                    tidx,
+                                    self.blk,
+                                    self.fused_k,
+                                    self.fuse_remap,
+                                    rm_bt_row,
+                                    rm_maxb,
+                                    r_block_size,
+                                    r_stride_factor,
+                                    r_layer_off,
+                                    self.remap_bs_shift,
+                                )
+                            elif cutlass.const_expr(
                                 self.split and self.fused_k >= 32
                             ):  # DET WIDE SORT: 1024-thread subgroup on the SPLIT merge CTA
                                 fused_canonical_store_wide(

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Select the default text generation target for the checkpoint precision and mapping."""
 
@@ -679,14 +679,16 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "The mixed-precision FP8 output head does not support explicit lm_head_output_dtype."
             )
-        if compute_capability == (9, 0):
-            if getattr(model_config, "force_dynamic_quantization", False) or getattr(
-                llm_args, "force_dynamic_quantization", False
-            ):
-                raise NoTarget(
-                    "The SM90 mixed-precision decoder uses calibrated static FP8 scales and does "
-                    "not support force_dynamic_quantization=True."
-                )
+        if compute_capability in (archs.SM_90, archs.SM_107) and (
+            getattr(model_config, "force_dynamic_quantization", False)
+            or getattr(llm_args, "force_dynamic_quantization", False)
+        ):
+            major, minor = compute_capability
+            raise NoTarget(
+                f"The SM{major}{minor} mixed-precision decoder uses calibrated static FP8 scales "
+                "and does not support force_dynamic_quantization=True."
+            )
+        if compute_capability == archs.SM_90:
             if layout not in _SM90_QUANTIZED_LAYOUTS:
                 raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
             from .nvfp4__sm_90__default.weights import plan_weights

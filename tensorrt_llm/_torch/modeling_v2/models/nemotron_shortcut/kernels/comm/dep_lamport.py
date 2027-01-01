@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """One-shot Lamport packed AllGather and ReduceScatter for single-node attention-DP MoE.
 
@@ -2713,11 +2713,7 @@ def build_dep_lamport(
         if not all(dist.tp_allgather(alloc_ok)) or ag is None or rs is None:
             _close_rings((ag, rs), mapping=mapping)
             return None
-        rubin_sc = (
-            build_rubin_dep_sc_rings(mapping, latent, topk, max_rows, device)
-            if is_sm107(device)
-            else None
-        )
+        rubin_sc = build_rubin_dep_sc_rings(mapping, latent, topk, max_rows, device)
         sc_ok = rubin_sc is not None and rubin_sc.rs is not None
         if not all(dist.tp_allgather(sc_ok)):
             sc_pair = (rubin_sc.ag, rubin_sc.rs) if rubin_sc is not None else (None, None)

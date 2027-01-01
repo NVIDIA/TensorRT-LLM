@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU contract, sentinel-collision analysis, and multi-GPU IPC tests for DEP Lamport ops."""
 
@@ -12,13 +12,19 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels import rubin_tcgen05
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.comm import (
     dep_lamport as k_lam,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.comm import (
+    rubin_dep_lamport as k_rubin,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.comm import (
     dep_lamport_allgather,
@@ -147,6 +153,29 @@ def _assert_nvfp4_swizzled_close(
         g_vals = torch.stack((lut[g & 0xF], lut[(g >> 4) & 0xF]), dim=-1)
         r_vals = torch.stack((lut[r & 0xF], lut[(r >> 4) & 0xF]), dim=-1)
         torch.testing.assert_close(g_vals, r_vals, atol=1.0, rtol=0.25)
+
+
+@pytest.mark.cpu_only
+def test_uniform_rubin_ring_requires_all_peers(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = torch.device("cuda")
+    monkeypatch.setattr(rubin_tcgen05, "is_sm107", lambda _: True)
+    for votes in ([False, False], [False, True], [True, True]):
+        for rank, enabled in enumerate(votes):
+            mapping = SimpleNamespace(tp_rank=rank, tp_size=2)
+            vote = Mock(return_value=votes)
+            build = Mock()
+            monkeypatch.setattr(k_rubin, "USE_RUBIN_DEP_SC_RS", enabled)
+            monkeypatch.setattr(k_rubin, "_build_sc_ring", build)
+            monkeypatch.setattr(
+                k_rubin.Distributed, "get", lambda _: SimpleNamespace(tp_allgather=vote)
+            )
+            rings = k_rubin.build_rubin_dep_sc_rings(mapping, 128, 6, 4, device)
+            vote.assert_called_once_with(enabled)
+            if all(votes):
+                assert rings is not None and rings.rs is build.return_value
+            else:
+                build.assert_not_called()
+                assert rings is None
 
 
 @pytest.mark.cpu_only
@@ -310,9 +339,64 @@ def test_opwrapper_metadata_and_references() -> None:
     assert torch.equal(arg, a2a.argmax(dim=-1).to(torch.int32))
     assert int(arg[0].item()) == 7
 
-    # Verify minimal per-split LM-head warmup rows and PTXASError consensus coverage.
+
+@pytest.mark.cpu_only
+def test_capacity_helpers() -> None:
+    """Reject invalid slot lengths before IPC setup and bound each collective separately."""
+    for words in (0, 1 << 31):
+        assert k_lam._build_ring(Mock(), words, torch.device("cpu")) is None
+
+    ring = Mock(spec=k_lam._Ring)
+    uniform = k_lam.DepLamport(rank=0, world=2, max_rows=8, latent=64, topk=4, ag=ring, rs=ring)
+    assert uniform.fits_rows(1) and uniform.fits_rows(8)
+    assert not uniform.fits_rows(0) and not uniform.fits_rows(9)
+    ragged = k_lam.DepLamportRagged(
+        rank=0,
+        world=2,
+        max_rank_rows=8,
+        max_total_rows=12,
+        latent=64,
+        topk=4,
+        ag=ring,
+        rs=ring,
+        max_rs_rank_rows=4,
+    )
+    assert ragged.fits_sizes([8, 0]) and ragged.fits_sizes([6, 6])
+    for sizes in ([1], [-1, 2], [0, 0], [9, 1], [7, 6]):
+        assert not ragged.fits_sizes(sizes)
+        assert not ragged.fits_rs_sizes(sizes)
+    assert ragged.fits_rs_sizes([4, 4])
+    assert ragged.fits_sizes([5, 1]) and not ragged.fits_rs_sizes([5, 1])
+
+    head = k_lam.DepLmHeadLamport(
+        rank=0,
+        world=2,
+        max_rows=16,
+        hidden=128,
+        vocab_shard=64,
+        elem_bytes=2,
+        ag=ring,
+        a2a=ring,
+        arg=ring,
+    )
+    assert head.fits_rows(16, 2)
+    assert not head.fits_rows(16, 4) and not head.fits_rows(0, 2)
     assert k_lam._lmhead_argmax_warm_rows(2, 768) == [1, 9, 17, 33]
     assert k_lam._lmhead_argmax_warm_rows(4, 768) == [1, 5, 9, 17]
+    # Two words per candidate. The peak can belong to an earlier split regime.
+    assert k_lam._lmhead_argmax_max_words(2, 3) == 2 * 3 * 8 * 2
+    assert k_lam._lmhead_argmax_max_words(4, 5) == 256
+    assert k_lam._lmhead_argmax_max_words(2, 65) == 260
+    assert k_lam._select_ragged_warm_sizes(2, 1, 1) == [1, 0]
+    assert k_lam._select_ragged_warm_sizes(2, 1, 2) == [1, 1]
+    assert k_lam._select_ragged_warm_sizes(2, 2, 3) == [2, 1]
+    assert k_lam._select_ragged_warm_sizes(4, 2, 5) == [2, 1, 1, 1]
+    assert k_lam._select_ragged_warm_sizes(4, 1, 5) == [1, 1, 1, 1]
+    assert k_lam._select_ragged_warm_sizes(4, 2, 3) == [1, 1, 1, 0]
+    buf = torch.empty(8, dtype=torch.int32)
+    assert k_lam._tensors_overlap(buf[:4], buf[3:])
+    assert not k_lam._tensors_overlap(buf[:4], buf[4:])
+    assert not k_lam._tensors_overlap(buf, buf[:0])
     ptxas_err = getattr(
         getattr(getattr(k_lam.triton, "runtime", None), "errors", None), "PTXASError", None
     )
@@ -321,6 +405,72 @@ def test_opwrapper_metadata_and_references() -> None:
 
 
 _STRIP_MPI_PREFIXES = ("SLURM_", "PMIX_", "OMPI_", "PMI_")
+
+
+def _check_rubin_ragged(comm: Any, mapping: Any, device: torch.device) -> None:
+    """Check both gather topologies and the four-rank wide V2 reduction."""
+    ag = dep_lamport_allgather_ragged_nvfp4
+    world = mapping.tp_size
+    (spec,) = (
+        cell.spec
+        for cell in ag.CELLS
+        if len(cell.spec["sizes"]) == world and cell.spec["latent"] % 256 == 0
+    )
+    rank, width, topk = mapping.tp_rank, spec["latent"], spec["topk"]
+    ag_sizes = spec["sizes"]
+    lam = k_lam.build_dep_lamport_ragged(mapping, width, topk, max(ag_sizes), sum(ag_sizes), device)
+    ring = lam.rubin_rs_bf16 if lam is not None else None
+    ready = comm.allgather(
+        (
+            world != 4 or getattr(ring, "_use_v2", False),
+            lam is not None and lam.rubin_ag is not None,
+        )
+    )
+    if not all(rs_ok and ag_ok for rs_ok, ag_ok in ready):
+        # Match close()'s barriers even on a rank that did not get a handle.
+        if lam is not None:
+            lam.close(mapping)
+        else:
+            k_lam._close_rings((), mapping=mapping)
+        pytest.fail(f"Rubin (V2 ReduceScatter, NVFP4 AllGather) readiness: {ready}")
+
+    # A launch failure must reach MPI.Abort, not wait for peers in collective teardown.
+    if world == 4:
+        sizes = [2, 1, 1, 1]
+        gen = torch.Generator().manual_seed(24567)
+        partials = torch.randn((world, sum(sizes), width), generator=gen)
+        # Rank order gives 1 in this column. A pairwise sum gives 0.
+        partials[:, :, 0] = torch.tensor([2**25, 1, -(2**25), 1])[:, None]
+        weight = torch.linspace(1, 0.5, width, dtype=torch.bfloat16)
+        scale = torch.tensor([0.25], device=device)
+        actual, codes = dep_lamport_reducescatter_ragged_rmsnorm_fp8(
+            partials[rank].to(device), sizes, weight.to(device), 1e-6, scale, lam, wire_bf16=True
+        )
+    # Use exact E2M1 values and a different scale per row. Avoid midpoint rounding.
+    rows = sum(ag_sizes)
+    pattern = torch.tensor([6, -4, 3, -2, 1, -1, 2, -3], dtype=torch.bfloat16)
+    x = torch.stack([pattern.roll(i).repeat(width // 8) * (i + 1) for i in range(rows)])
+    ids = torch.arange(rows * topk, dtype=torch.int32).reshape(rows, topk)
+    weights = ids.float() / 32
+    inv = torch.tensor([2.0])
+    inputs = [t.split(ag_sizes) for t in (x, ids, weights)]
+    local_x, local_ids, local_weights = (parts[rank].to(device) for parts in inputs)
+    with patch.object(
+        k_lam, "rubin_dep_allgather_ragged_nvfp4", wraps=k_lam.rubin_dep_allgather_ragged_nvfp4
+    ) as specialized:
+        gathered = ag(local_x, inv.to(device), local_ids, local_weights, ag_sizes, lam)
+    lam.close(mapping)
+    specialized.assert_called_once()
+    reference = ag.reference(inputs[0], inv, inputs[1], inputs[2])
+    for got, want in zip(gathered, reference, strict=True):
+        assert torch.equal(got.cpu(), want)
+    if world == 4:
+        expected = dep_lamport_reducescatter_ragged_rmsnorm.reference(
+            partials.unbind(), sizes, weight, 1e-6, rank, wire_bf16=True
+        )
+        torch.testing.assert_close(actual.cpu(), expected, rtol=2e-2, atol=2e-2)
+        encoded = (actual.float() / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        assert torch.equal(codes.view(torch.uint8), encoded.view(torch.uint8))
 
 
 def _run_mpi_worker() -> None:
@@ -337,6 +487,9 @@ def _run_mpi_worker() -> None:
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     mapping = Mapping(world_size=world, rank=rank, tp_size=world, gpus_per_node=world)
+    if "--rubin-ragged" in sys.argv:
+        _check_rubin_ragged(comm, mapping, device)
+        return
     lat, topk, max_rows = 128, 6, 8
 
     lam = k_lam.build_dep_lamport(mapping, lat, topk, max_rows, device)
@@ -794,20 +947,6 @@ def _run_mpi_worker() -> None:
     _assert_nvfp4_unswizzled_close(wq_wide, wsf_wide, rwq, rwsf, float(inv_s.item()))
     assert torch.equal(wi_wide.cpu(), rwi.cpu())
     torch.testing.assert_close(wwt_wide.cpu(), rww.cpu(), atol=0.0, rtol=0.0)
-    if world == 4 and torch.cuda.get_device_capability(device) == (10, 7):
-        # MV2-EXCEPTION(unit-test): the wide FP8 path failed at the publisher FFI in #24567.
-        partials = [
-            torch.full((sum(w_sizes), wide_lat), float(r + 1), device=device) for r in range(world)
-        ]
-        weight = torch.linspace(-1, 1, wide_lat, dtype=torch.bfloat16, device=device)
-        actual, codes = dep_lamport_reducescatter_ragged_rmsnorm_fp8(
-            partials[rank], w_sizes, weight, 1e-6, fp8_s, wide_rlam, wire_bf16=True
-        )
-        expected, ref_codes = dep_lamport_reducescatter_ragged_rmsnorm_fp8.reference(
-            partials, w_sizes, weight, 1e-6, fp8_s, rank, wire_bf16=True
-        )
-        torch.testing.assert_close(actual, expected)
-        _assert_fp8_equal(codes, ref_codes)
     wide_rlam.close(mapping)
     small_rlam = k_lam.build_dep_lamport_ragged(mapping, lat, topk, 1, world, device)
     assert all(comm.allgather(small_rlam is not None))
@@ -838,7 +977,7 @@ def _run_mpi_worker() -> None:
     assert all(comm.allgather(lm is not None))
     assert lm is not None and lm.a2a is not None
     assert lm.a2a.max_words == (world - 1) * 8 * 64
-    assert lm.arg.max_words == k_lam._lmhead_argmax_max_words(world, 8)
+    assert lm.arg.max_words == 256  # Both worlds need up to 128 (score, index) pairs.
     hx = torch.randn((2, 128), dtype=torch.bfloat16, device=device)
     hx[1, 3] = float("nan")
     hq = dep_lmhead_allgather_fp8(hx, fp8_s, lm)
@@ -979,15 +1118,17 @@ def _run_mpi_worker() -> None:
     mismatch_lm = k_lam.build_dep_lmhead_lamport(mapping, 128, 64, 4, bad_rows, device)
     assert all(comm.allgather(mismatch_lm is None))
 
-    # Verify builders and close() switch current CUDA device to `device` when device 0 is active.
+    # Different rank preferences must leave the ordinary rings available to all peers.
     if rank == 1:
         torch.cuda.set_device(0)
     try:
-        devctx_lam = k_lam.build_dep_lamport(mapping, lat, topk, 4, device)
+        with patch.object(k_rubin, "USE_RUBIN_DEP_SC_RS", rank != 0):
+            devctx_lam = k_lam.build_dep_lamport(mapping, lat, topk, 4, device)
     finally:
         torch.cuda.set_device(rank)
     assert all(comm.allgather(devctx_lam is not None))
     assert devctx_lam is not None
+    assert all(comm.allgather(devctx_lam.rubin_sc is None))
     orig_close_dev = cudart.cudaIpcCloseMemHandle
     orig_free_dev = cudart.cudaFree
     close_devices: list[int] = []
@@ -1160,7 +1301,7 @@ def _require_multi_gpu_ipc_capability(world: int) -> None:
                 pytest.skip(f"Requires bidirectional CUDA P2P access between GPUs {i} and {j}")
 
 
-def _run_multi_gpu_ipc_test(world: int) -> None:
+def _run_multi_gpu_ipc_test(world: int, *, rubin_ragged: bool = False) -> None:
     _require_multi_gpu_ipc_capability(world)
     cmd = [
         "mpirun",
@@ -1172,6 +1313,10 @@ def _run_multi_gpu_ipc_test(world: int) -> None:
         str(Path(__file__).resolve()),
         "--mpi-worker",
     ]
+    if rubin_ragged:
+        if any(torch.cuda.get_device_capability(i) != (10, 7) for i in range(world)):
+            pytest.skip(f"Requires {world} Rubin SM107 GPUs")
+        cmd.append("--rubin-ragged")
     env = {
         k: v
         for k, v in os.environ.items()
@@ -1225,6 +1370,17 @@ def test_dep_lamport_multi_gpu_ipc_world2() -> None:
 def test_dep_lamport_multi_gpu_ipc_world4() -> None:
     """Exercise all DEP4 Lamport collectives, edge cases, and fault-injection consensus."""
     _run_multi_gpu_ipc_test(4)
+
+
+@pytest.mark.gpu4
+def test_rubin_dep4_wide_fp8() -> None:
+    # MV2-EXCEPTION(unit-test): the wide FP8 path failed at the publisher FFI in #24567.
+    _run_multi_gpu_ipc_test(4, rubin_ragged=True)
+
+
+@pytest.mark.gpu2
+def test_rubin_dep2_empty_rank_nvfp4() -> None:
+    _run_multi_gpu_ipc_test(2, rubin_ragged=True)
 
 
 if __name__ == "__main__":

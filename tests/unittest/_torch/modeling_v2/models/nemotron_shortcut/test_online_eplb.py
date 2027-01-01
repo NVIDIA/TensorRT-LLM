@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Core unit tests for Nemotron Shortcut online EPLB host sharing, binding, scope, and migration."""
 
@@ -234,6 +234,11 @@ def _tiny_model_config(
 
 def _patch_cpu_decoder_init(monkeypatch: pytest.MonkeyPatch, balancer: _RecordingBalancer) -> None:
     monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda mapping, **kw: {})
+    monkeypatch.setattr(
+        dec_mod.Distributed,
+        "get",
+        lambda mapping: SimpleNamespace(tp_allgather=lambda policy: [policy] * mapping.tp_size),
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,

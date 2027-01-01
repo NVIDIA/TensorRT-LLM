@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Speculative Decoding
 
 Speculative decoding is a technique for accelerating LLM inference at low batch sizes. A lightweight drafting mechanism proposes candidate tokens, and the target model verifies them in a single forward pass. Tokens that match are accepted, reducing the number of sequential forward passes needed.
@@ -717,17 +720,20 @@ serving workload before enabling wave simulation.
 
 ### Draft layer row picking
 
-On the first draft step of MTP-Eagle and single-layer EAGLE 3 one-model
-drafting, and on every MTP layer of vanilla MTP, a draft layer that supports it
-runs its attention on every input row (writing the draft KV cache of each) but
-the rest of the layer (norms, MLP or MoE) only on the one row per request the
-drafter reads: the last prompt row of a context request, the last accepted row
-of a generation request. Vanilla MTP does not pick rows under attention data
-parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
-`TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` turns this off. The picked rows
-are numerically equivalent to the full layer's but not bitwise identical for
-MoE draft layers, whose kernels may round differently at another row count, so
-an occasional draft token can differ.
+MTP-Eagle and single-layer EAGLE 3 one-model drafting can select rows on the first draft step.
+Vanilla MTP can select rows at each layer unless attention data parallelism is active.
+The worker supplies one row per request: the last prompt row or the last accepted generation row.
+The draft layer writes draft KV for all input rows. It can restrict the operations after attention to the selected rows.
+Set `TLLM_SPEC_DISABLE_DRAFT_ROW_PICK=1` to disable worker selection.
+
+The MTP-Eagle step-zero epilogue gathers rows itself and does not pass row indices to the layer.
+Guided decoding can bypass this epilogue. When the worker supplies fewer indices than input rows,
+Nemotron Shortcut can restrict eager NVFP4 context attention to the selected queries.
+It still writes all index keys. Graph capture and batch-invariant execution use all queries.
+Set `TLLM_SHORTCUT_MTP_PICK_ATTN=0` on all ranks to compare full attention without disabling worker selection.
+
+MoE kernels can round differently when the row count changes. Selected rows need not be bitwise identical to the corresponding full-layer results.
+An occasional draft token can differ.
 
 ### Native host loop acceleration (opt-in)
 

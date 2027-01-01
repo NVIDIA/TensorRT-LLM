@@ -1,13 +1,16 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU unit tests for WideResidualReads and its FP8/NVFP4 fused epilogue variants."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.residual.wide_residual_reads import (
     wide_residual_reads,
 )
@@ -106,6 +109,13 @@ def test_wide_residual_reads_certified_cells(cell, certifying) -> None:  # noqa:
             assert got_streams is not streams
     elif pending is not None and s["keep"]:
         assert got_streams is streams
+        overlap = streams.as_strided(streams.shape, (s["hidden"], s["hidden"], 1))
+        with pytest.raises(AssertionError, match="unsupported wide_residual_reads"):
+            wide_residual_reads.is_valid(overlap, pending, reads, 1e-6)
+        update, gains, retain = pending
+        alias = streams.flatten()[: gains.numel()]
+        with pytest.raises(AssertionError, match="unsupported wide_residual_reads"):
+            wide_residual_reads.is_valid(streams, (update, alias, retain), reads, 1e-6)
     assert len(got_outs) == len(ref_outs) == len(reads)
     for got, ref in zip(got_outs, ref_outs, strict=True):
         assert_within_ulp(got, ref, element_ulp=2.0, rms_ulp=0.5)
@@ -245,13 +255,24 @@ def test_wide_residual_reads_nvfp4_fp8_certified_cells(cell, certifying) -> None
     assert sf_match >= 0.85 and q1_match >= 0.90
 
 
+def test_norm_producers_keep_bf16_for_unsupported_fp8_width() -> None:
+    """A multiple of 16 can feed FP8 GEMM even when the fused norm needs a multiple of 64."""
+    streams, _, reads = _build_wide(25, 1, 144, 1, 42, write_parts=0)
+    core = ShortcutDecoder.__new__(ShortcutDecoder)
+    core.batch_invariant, core.eps = False, 1e-6
+    plan = SimpleNamespace(kind="fp8", scale=torch.ones(1, device="cuda"), wants=lambda m: m >= 25)
+    x, weight = streams[:, 0], reads[0][1]
+    y, packed = core._norm_rounded_q(x, weight, plan)
+    assert packed is None and torch.equal(y, core._norm_rounded_q(x, weight)[0])
+    _, [y], [packed] = core._norm_reads_q(streams, None, reads, core._read_streams, plans=(plan,))
+    expected = wide_residual_reads.reference(streams, None, reads, core.eps)[1][0]
+    assert packed is None
+    assert_within_ulp(y, expected, element_ulp=2.0, rms_ulp=0.5)
+
+
 @pytest.mark.parametrize("keep", [True, False])
 def test_norm_reads_q_fp8_nvfp4_order_restores_outputs(keep: bool) -> None:
     """ShortcutDecoder._norm_reads_q supports (FP8, NVFP4) read order and restores output order."""
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
-
     streams, pending, reads = _build_wide(5, 3, 512, 2, 1234)
     fp8_scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
     nvfp4_scale = torch.tensor([1.5], dtype=torch.float32, device="cuda")

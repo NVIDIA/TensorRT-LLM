@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU contract tests for Nemotron Shortcut integration wiring."""
 
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -14,10 +15,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as shortcut_decoder
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp as shortcut_gdp
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as shortcut_indexer
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import moe as shortcut_moe
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut._nvfp4_weights import projection_parts
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
     DepDraftHead,
@@ -31,10 +35,14 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import (
     prepare_gdp_step,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.comm.dep_lamport import (
+    DepLamportRagged,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
     build_manifest,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mtp import DraftLayer
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
     modeling as nvfp4_modeling,
 )
@@ -50,10 +58,16 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__def
     quant_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_107__default import (
+    modeling as rubin_modeling,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_107__default import (
     ops as rubin_ops,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_107__default.modeling import (
     Nvfp4Sm107Decoder,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention import (
+    index_topk_rows_fp16 as fp16_topk,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_fp16 import (
     index_topk_rows_fp16,
@@ -61,6 +75,15 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.inde
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_unsorted import (
     index_topk_rows_unsorted,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm import rubin_fp8
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.grouped_mm_sm90 import (
+    grouped_mm_sm90,
+)
+from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
+from tensorrt_llm._torch.speculative.interface import DraftRowPick
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
@@ -107,6 +130,240 @@ def test_quant_plan_produces_single_format_plan_without_tensor_mutation() -> Non
     assert not nv_plan.wants(8)
     assert nv_plan.wants(32)
     assert quant_plan((p1, nv)) is None
+
+
+def test_rubin_fp8_input_and_warmup_follow_the_producer(monkeypatch: pytest.MonkeyPatch) -> None:
+    scale = torch.ones(1)
+    weight = torch.zeros((128, 256), dtype=torch.float8_e4m3fn)
+    x = torch.ones((64, 256), dtype=torch.bfloat16)
+    packed = x.to(weight.dtype)
+    part = rubin_ops.Fp8Projection(weight, scale, scale, low_m=True, use_pdl=False)
+    core = Nvfp4Sm107Decoder.__new__(Nvfp4Sm107Decoder)
+    core.batch_invariant = False
+    proj = bind_projection(part)
+    views = dict(
+        kind=shortcut_decoder._ATTN_MOE,
+        qkv=proj,
+        idx=proj,
+        o=proj,
+        fc1_latent=proj,
+        shared_up=proj,
+        shared_down=proj,
+        fc2_latent=proj,
+    )
+    core._add_quant_plans(views)
+    for name in ("plan_o", "plan_routed"):
+        plan = views[name]
+        assert not plan.wants(24) and plan.wants(25) and plan.wants(32)
+    for name in ("plan_x", "plan_shared_down"):
+        assert not views[name].wants(32) and views[name].wants(33)
+    assert not part.warmup_preq
+
+    choices = []
+
+    def choose(name, runners, cfg, inputs):
+        choices.append((len(inputs), inputs[0].shape[0]))
+        return runners[0], -1
+
+    tuner = SimpleNamespace(
+        is_tuning_mode=True, skip_dynamic_tuning_buckets=False, choose_one=choose
+    )
+    monkeypatch.setattr(rubin_fp8.AutoTuner, "get", lambda: tuner)
+    monkeypatch.setattr(rubin_fp8, "_mma_tactics", lambda *args: ((1, 1, 1, 0, 1),))
+    monkeypatch.setattr(rubin_fp8, "tuned_fp8_gemm_sm107", lambda *args: x)
+    part.apply(x, quantized=packed)
+    assert choices == [(4, 24)]
+    choices.clear()
+    wide = rubin_ops.Fp8Projection(weight.repeat(16, 1), scale, scale, low_m=True)
+    assert rubin_ops.quant_plan([wide]).wants(1)
+    wide.apply(x, quantized=packed)
+    assert choices == [(5, 24), (4, 24)]
+
+    # A transient launch error must propagate without changing the next projection.
+    launch = Mock(side_effect=[RuntimeError("launch failed"), x[:1]])
+    monkeypatch.setattr(rubin_fp8.warp_mma, "low_m_mma_gemm", launch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        part.apply(x[:1])
+    assert torch.equal(part.apply(x[:1]), x[:1])
+    assert launch.call_args.kwargs["use_pdl"] is False
+
+
+def test_mtp_row_policy_is_bound_before_the_first_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    core = ShortcutDecoder.__new__(ShortcutDecoder)
+    core._mapping = SimpleNamespace(tp_size=2, cp_size=1, is_last_pp_rank=lambda: True)
+    core.tp_size = 2
+    core.mtp_enabled = core.nvfp4_kv = True
+    core.batch_invariant = core.deterministic_allreduce = False
+    gather = Mock()
+    monkeypatch.setattr(
+        shortcut_decoder.Distributed, "get", lambda _: SimpleNamespace(tp_allgather=gather)
+    )
+    monkeypatch.delenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", raising=False)
+    monkeypatch.delenv("TLLM_SHORTCUT_MTP_PICK_ATTN", raising=False)
+    for peer in (
+        (True, True, True, False),
+        (False, True, True, True),
+        (False, False, False, False),
+        (False, False, True, False),
+    ):
+        gather.side_effect = lambda local, other=peer: [local, other]
+        with pytest.raises(RuntimeError, match="TP ranks disagree"):
+            core._mtp_row_policy()
+
+    gather.side_effect = lambda local: [local, local]
+    core.mtp_pick_rows, core.mtp_pick_attention = core._mtp_row_policy()
+    layer = DraftLayer(core, None)
+    worker = DraftRowPick("test draft")
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "1")
+    monkeypatch.setenv("TLLM_SHORTCUT_MTP_PICK_ATTN", "0")
+    assert worker.resolve([layer], core._mapping) and core.mtp_pick_attention
+    assert not worker.resolve([layer], core._mapping, decline="spec-decode fast paths")
+    assert worker.resolve([layer], core._mapping)
+
+    # With no worker picks the early-attention switch cannot change the collective.
+    monkeypatch.setenv("TLLM_SHORTCUT_MTP_PICK_ATTN", "1")
+    gather.side_effect = lambda local: [local, (False, False, False, False)]
+    core.mtp_pick_rows, core.mtp_pick_attention = core._mtp_row_policy()
+    monkeypatch.delenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK")
+    assert not DraftRowPick("disabled").resolve([layer], core._mapping)
+    assert not core.mtp_pick_attention
+
+
+def test_rubin_draft_split_is_optional_and_retries_after_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scale = torch.ones(1)
+    parts = [
+        rubin_ops.Fp8Projection(
+            torch.full((16, 64), i + 1).to(torch.float8_e4m3fn), scale, scale * (i + 1)
+        )
+        for i in range(5)
+    ]
+    merged, _ = rubin_ops.make_merged_fp8_outputs(parts[:3], parts[3:])
+    core = SimpleNamespace(
+        mtp_pick_attention=False,
+        merge_fp8_inputs=True,
+        mtp={"qkv": bind_projection(merged)},
+    )
+    cls = rubin_modeling.ShortcutNvfp4Sm107ForCausalLM
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.model = core
+    model.draft_model = SimpleNamespace(mtp_layers=[SimpleNamespace(supports_pick_rows=True)])
+    monkeypatch.setattr(ShortcutForCausalLM, "cache_derived_state", lambda self: None)
+    model.cache_derived_state()
+    assert merged.state.split is None and "picked_split" not in core.mtp
+    core.mtp_pick_attention = True
+    cat = torch.cat
+    for fail_at in range(4):
+        with monkeypatch.context() as patch:
+            calls = 0
+
+            def allocate(tensors):
+                nonlocal calls
+                calls += 1
+                if calls == fail_at + 1:
+                    raise torch.cuda.OutOfMemoryError
+                return cat(tensors)
+
+            patch.setattr(torch, "cat", allocate)
+            model.cache_derived_state()
+        assert calls == fail_at + 1
+        assert merged.state.split is None and "picked_split" not in core.mtp
+    model.cache_derived_state()
+    assert core.mtp["picked_split"] == merged.apply_picked_split
+    kv, kv_scale, q, q_scale = merged.state.split
+    assert kv[::16, 0].float().tolist() == kv_scale[::16].tolist() == [2, 3, 5]
+    assert q[::16, 0].float().tolist() == q_scale[::16].tolist() == [1, 4]
+
+
+def test_ragged_reduction_uses_the_selected_wire_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    core = ShortcutDecoder.__new__(ShortcutDecoder)
+    core.batch_invariant = False
+    core.dp_rank, core.dp_size, core.eps = 0, 2, 1e-6
+    core.tp_group, core.process_group = [0, 1], None
+    core._dep_lam_rag = DepLamportRagged(
+        rank=0,
+        world=2,
+        max_rank_rows=5,
+        max_total_rows=6,
+        latent=64,
+        topk=2,
+        ag=Mock(),
+        rs=Mock(),
+        max_rs_rank_rows=2,
+        rubin_rs_bf16=SimpleNamespace(max_rows=4),
+    )
+    core._norm_rounded_q = lambda x, *_: (x, None)
+    monkeypatch.setattr(shortcut_decoder.archs, "is_sm107", lambda _: True)
+    fused = Mock(return_value=torch.ones(1))
+    fp8 = Mock(return_value=(fused.return_value, torch.ones(1)))
+    plain = Mock(return_value=torch.zeros(1))
+    nccl = Mock(return_value=torch.full((1,), -1))
+    monkeypatch.setattr(shortcut_decoder, "dep_lamport_reducescatter_ragged_rmsnorm", fused)
+    monkeypatch.setattr(shortcut_decoder, "dep_lamport_reducescatter_ragged_rmsnorm_fp8", fp8)
+    monkeypatch.setattr(shortcut_decoder, "dep_lamport_reducescatter_ragged", plain)
+    monkeypatch.setattr(shortcut_decoder, "reducescatter", nccl)
+
+    def reduce(rows: int, plan: Any = None) -> Any:
+        sizes = [rows, 0]
+        return core._dep_ragged_rs_norm_q(
+            torch.zeros(rows, 64), torch.ones(64), plan, sizes, sizes
+        )[0]
+
+    assert reduce(4) is fused.return_value and fused.call_args.kwargs["wire_bf16"]
+    plan = SimpleNamespace(wants=lambda _: True, kind="fp8", scale=torch.ones(1))
+    assert reduce(3, plan) is fp8.return_value[0] and fp8.call_args.kwargs["wire_bf16"]
+    assert reduce(5) is nccl.return_value
+    core.batch_invariant = True
+    assert reduce(3) is nccl.return_value and reduce(2) is plain.return_value
+    core.batch_invariant = False
+    core._dep_lam_rag = replace(core._dep_lam_rag, rubin_rs_bf16=None)
+    assert reduce(3) is nccl.return_value
+
+
+@pytest.mark.parametrize("rows", [0, 2, 4])
+@pytest.mark.parametrize("preallocated", [False, True])
+def test_dep_draft_head_pads_and_trims(
+    monkeypatch: pytest.MonkeyPatch, rows: int, preallocated: bool
+) -> None:
+    head = SimpleNamespace(
+        weight=torch.empty((16, 16), dtype=torch.float8_e4m3fn),
+        input_scale=torch.ones(1),
+        weight_scale=torch.ones(1),
+        dtype=torch.bfloat16,
+    )
+    lam = SimpleNamespace(fits_rows=lambda n, elem_b: n <= 5)
+    draft = DepDraftHead(SimpleNamespace(_lam=lam, _head=head))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    draft.set_group_greedy_allowed(True, eager_max_m=4)
+    assert draft.supports(rows)
+    x = torch.arange(rows * 16, dtype=torch.bfloat16).reshape(rows, 16) + 1
+    ids = torch.tensor([7, 11, 5, 3], dtype=torch.int32)
+    buf = torch.full((6,), -1, dtype=torch.int32) if preallocated else None
+
+    def gather(padded, scale, ring):
+        assert ring is lam and padded.shape == (4, 16)
+        torch.testing.assert_close(padded[:rows], x)
+        assert not padded[rows:].count_nonzero()
+        return padded.to(torch.float8_e4m3fn)
+
+    def exchange(logits, ring, out=None):
+        assert ring is lam
+        if out is not None:
+            out[:4].copy_(ids)
+            return out[:4]
+        return ids
+
+    monkeypatch.setattr(shortcut_decoder, "dep_lmhead_allgather_fp8", gather)
+    monkeypatch.setattr(shortcut_decoder, "fp8_preq_projection", lambda x, *a, **kw: x.float())
+    monkeypatch.setattr(shortcut_decoder, "dep_lmhead_argmax_exchange", exchange)
+    result = draft.sample(x, out=buf)
+    assert torch.equal(result, ids[:rows])
+    if buf is not None:
+        assert result.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+        assert (buf[rows:] == -1).all()
 
 
 def test_dep_draft_head_requires_group_greedy_and_known_row_bound(
@@ -166,6 +423,25 @@ def test_prepare_gdp_step_allows_none_intermediate_state_indices_under_replay() 
     md.kv_cache_manager.intermediate_state_indices = torch.tensor([10, 11, 12], dtype=torch.int32)
     step_non_replay = prepare_gdp_step(md, n_rows=6)
     assert torch.equal(step_non_replay.intermediate_rows, torch.tensor([10, 11], dtype=torch.int32))
+
+
+def test_grouped_experts_keeps_short_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve token order, remote slots and routing weights across two full chunks and a tail."""
+    monkeypatch.setattr(shortcut_moe, "_MAX_BF16_SLOTS", 4)
+    x = torch.arange(10, dtype=torch.bfloat16).reshape(5, 2) / 8
+    ids = torch.tensor([[2, 3], [1, 2], [3, 0], [0, 1], [3, 2]], dtype=torch.int32)
+    scores = torch.arange(1, 11, dtype=torch.float32).reshape(5, 2) / 16
+    up = torch.stack((torch.eye(2), torch.eye(2).flip(0) * 2)).bfloat16()
+    args = x, ids, scores, up, up.flip(0), 1, 7.0
+
+    def bounded_mm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        assert a.shape[0] <= 5  # Four routed slots and one spare row.
+        return grouped_mm_sm90.reference(a, b, offs)
+
+    expected = shortcut_moe.grouped_experts_reference(*args)
+    assert not expected[-2].count_nonzero() and expected[-1].count_nonzero()
+    actual = shortcut_moe.grouped_experts(*args, mm_fn=bounded_mm)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_call_experts_and_fused_nvfp4_small_m_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -228,6 +504,21 @@ def test_call_experts_and_fused_nvfp4_small_m_dispatch(monkeypatch: pytest.Monke
     p["expert_op"] = partial(fused_nvfp4_experts, num_slots=16, batch_invariant=True)
     assert dec._call_experts(p, x, ids, weights, x_fp4=x_fp4) is out_sentinel
     assert seen[-1][0] == "fused_preq"
+
+    # Rubin delegates both formats, including small batches, to the common dispatcher.
+    for packed, op in ((None, "rubin_nvfp4_fused_moe"), (x_fp4, "rubin_nvfp4_fused_preq_moe")):
+        dispatch = Mock(return_value=out_sentinel)
+        monkeypatch.setattr(rubin_ops, op, dispatch)
+        p["expert_op"] = partial(rubin_ops.fused_nvfp4_experts, num_slots=16)
+        assert dec._call_experts(p, x, ids, weights, x_fp4=packed) is out_sentinel
+        args = dispatch.call_args.args
+        assert args[9] is down.inverse_input_scale
+        if packed is None:
+            assert args[5].numel() == 1
+    monkeypatch.setattr(rubin_ops, "grouped_quantized_experts", Mock(return_value=out_sentinel))
+    p["expert_op"] = partial(rubin_ops.fused_nvfp4_experts, num_slots=16, batch_invariant=True)
+    assert dec._call_experts(p, x, ids, weights) is out_sentinel
+    rubin_ops.grouped_quantized_experts.assert_called_once()
 
     monkeypatch.setattr(nvfp4_modeling, "IS_CUTLASS_DSL_AVAILABLE", True)
     monkeypatch.setattr(nvfp4_modeling, "is_blackwell_datacenter", lambda: True)
@@ -346,6 +637,16 @@ def test_dep_verify_argmax_gates_penalty_and_watermark(
         assert calls == ["logits_processor"]
         assert out["pre"] is None
         assert out["logits"] is full_logits
+    if not capturing:
+        spec_md.all_rank_num_seqs = [2, 6]
+        over_cap = lm.forward(
+            attn_metadata=attn_md,
+            input_ids=torch.tensor([1, 2]),
+            position_ids=torch.tensor([0, 1]),
+            spec_metadata=spec_md,
+        )
+        assert not over_cap["draft_supported"]
+        assert not lm._dep_draft_head.supports(2)
 
 
 def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
@@ -510,7 +811,11 @@ def test_mtp_picked_rows_keep_request_pages_and_planned_precision(
 ) -> None:
     """Each request selects a different end of its first page after row compaction."""
     monkeypatch.setattr(shortcut_indexer.archs, "is_sm10x", lambda device=None: True)
+    monkeypatch.setattr(shortcut_indexer.archs, "is_sm107", lambda device=None: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    row_bytes = (4160 if dtype == torch.float16 else 4128) * dtype.itemsize
+    budget = 3 * row_bytes - 1 if nvfp4_index else 1
+    monkeypatch.setattr(shortcut_indexer, "_PREFILL_SCORE_BYTES", budget)
     state = IndexState(
         topk,
         [0],
@@ -519,14 +824,14 @@ def test_mtp_picked_rows_keep_request_pages_and_planned_precision(
         nvfp4_kv=True,
         mapping=SimpleNamespace(enable_attention_dp=attn_dp, tp_size=2),
     )
-    seq = torch.tensor([2, 2], dtype=torch.int32)
+    seq = torch.tensor([8, 8], dtype=torch.int32)
     lengths = torch.tensor([4096, 4096], dtype=torch.int32)
     offsets = torch.zeros((1, 2, 2, 128), dtype=torch.int32)
     offsets[0, :, 0, 0] = torch.tensor([1, 2])
     md = SimpleNamespace(
         num_seqs=2,
         num_contexts=2,
-        num_ctx_tokens=4,
+        num_ctx_tokens=16,
         seq_lens=seq,
         seq_lens_cuda=seq,
         kv_lens_runtime=lengths,
@@ -554,19 +859,25 @@ def test_mtp_picked_rows_keep_request_pages_and_planned_precision(
         nvfp4_planes={0: (torch.empty(3, 1, 32, 8),) * 4},
     )
     monkeypatch.setattr(state, "_cache_layout", lambda md: layout)
-    plan = state.prefill_plan(md, 4)
+    plan = state.prefill_plan(md, 16)
     scorer = shortcut_indexer.index_scores_nvfp4 if nvfp4_index else shortcut_indexer.index_scores
+    slabs = []
+    query_rows = []
 
     def score(
         q, keys, pages, scale, reqs, lens, starts, sizes, logits, splits, block_m, *, is_decode=True
     ):
         assert is_decode and logits.dtype == dtype
+        assert starts.tolist() == list(range(len(q))) and sizes.tolist() == [1] * len(q)
+        assert logits.untyped_storage().nbytes() <= max(row_bytes, budget)
+        slabs.append(logits)
+        query_rows.extend(q[:, 0].tolist())
         scorer.is_valid(q, keys, pages, scale, reqs, lens, starts, sizes, logits, splits, block_m)
         # The kernel looks up the page table once, using the first request in each tile.
         owners = reqs[starts].repeat_interleave(sizes)
         logits.copy_(scorer.reference(q, keys, pages, scale, owners, lens, starts, sizes, logits))
 
-    def select(logits, lens, indices, row_starts):
+    def select(logits, lens, indices, row_starts=None):
         op = index_topk_rows_fp16 if logits.dtype == torch.float16 else index_topk_rows_unsorted
         op.is_valid(logits, lens, indices, row_starts=row_starts)
         indices.copy_(op.reference(logits, lens, indices, row_starts=row_starts))
@@ -575,19 +886,33 @@ def test_mtp_picked_rows_keep_request_pages_and_planned_precision(
         shortcut_indexer, "index_scores_nvfp4" if nvfp4_index else "index_scores", score
     )
     monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", select)
+    plan.store = Mock()
     plan.nvfp4_kv_store = Mock()
-    plan.nvfp4_sparse_gqa = Mock(return_value=torch.zeros((2, 1, 16)))
-    plan.attend_nvfp4(
-        0,
-        torch.zeros((4, 48), dtype=torch.bfloat16),
-        torch.ones((4, 64), dtype=torch.bfloat16),
-        torch.ones(3),
-        torch.ones(3),
-        pick_rows=torch.tensor([1, 3]),
+    plan.nvfp4_sparse_gqa = Mock(side_effect=lambda q, *args, **kw: q)
+    decoder = ShortcutDecoder.__new__(ShortcutDecoder)
+    decoder.nvfp4_kv, decoder.index_dim = True, 64
+    decoder.mm = lambda x, w, **kw: w
+    decoder._adapted_mm = lambda x, *args, **kw: x
+    x = torch.arange(1, 17, dtype=torch.bfloat16).view(-1, 1).repeat(1, 64)
+    picks = torch.tensor([15, 0, 8])
+    p = dict(
+        qkv=x[:, :48], idx=torch.cat((x, x), dim=1), o=None, kv_scales=None, inv_kv_scales=None
     )
+    if dtype == torch.float16:
+        p["picked_split"] = lambda x, rows, **kw: (x[:, 16:48], x[rows, :16], x[rows], x)
+    out = decoder.attention(0, p, x, {}, md, lambda y: y, plan, 0, pick_rows=picks)
+    assert torch.equal(out, x[picks, :16])
+    assert query_rows == [16, 1, 9]
+    assert [len(s) for s in slabs] == ([2, 1] if nvfp4_index else [1, 1, 1])
+    assert len({s.data_ptr() for s in slabs}) == 1
+    plan.store.assert_called_once()
+    assert torch.equal(plan.store.call_args.args[1], x)
+    plan.nvfp4_kv_store.assert_called_once()
+    assert plan.nvfp4_kv_store.call_args.args[0].shape[0] == 16
     selected, requests = plan.nvfp4_sparse_gqa.call_args.args[7:9]
-    assert requests.tolist() == [0, 1]
-    assert selected.sort(dim=1).values.tolist() == [list(range(topk)), list(range(32 - topk, 32))]
+    assert requests.tolist() == [1, 0, 1]
+    tail = list(range(32 - topk, 32))
+    assert selected.sort(dim=1).values.tolist() == [tail, list(range(topk)), tail]
 
 
 def test_index_state_decode_plan_splits_wide_requests_within_block_m(
@@ -629,9 +954,8 @@ def test_index_state_decode_plan_splits_wide_requests_within_block_m(
     monkeypatch.setattr(shortcut_indexer.archs, "is_sm107", lambda device=None: True)
     checked = Mock(wraps=shortcut_indexer.index_scores_nvfp4.is_valid)
     monkeypatch.setattr(shortcut_indexer, "index_scores_nvfp4", checked)
-    monkeypatch.setattr(
-        shortcut_indexer, "index_topk_rows_unsorted", index_topk_rows_unsorted.is_valid
-    )
+    select = Mock(wraps=index_topk_rows_unsorted.is_valid)
+    monkeypatch.setattr(shortcut_indexer, "index_topk_rows_unsorted", select)
     monkeypatch.setattr(
         shortcut_indexer, "selection_lamport_allgather", lambda x, lam, *, dst_rows, out: out
     )
@@ -658,7 +982,37 @@ def test_index_state_decode_plan_splits_wide_requests_within_block_m(
         plan._attend_union(0, q, torch.zeros((n, 64), dtype=torch.bfloat16), planes, 32, 16)
         checked.assert_called_once()
         assert checked.call_args.args[7].sum() == width
+        starts = select.call_args.kwargs["row_starts"]
+        assert len(starts) == width
+        assert starts.data_ptr() == state._buffers.row_starts.data_ptr()
         checked.reset_mock()
+
+
+def test_rubin_topk_respects_launch_limits_and_zero_offsets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # MV2-EXCEPTION(unit-test): the direct launcher in #24567 could exceed gridDim.y.
+    host = SimpleNamespace(_PREFILL_ROW_SLAB=32768)
+    varlen = Mock()
+    prefill = Mock()
+    monkeypatch.setattr(fp16_topk, "is_sm107", lambda device: True)
+    monkeypatch.setattr(
+        fp16_topk, "_sm107_topk_fastpath", lambda: (host, lambda *a, **k: True, varlen)
+    )
+    monkeypatch.setattr(fp16_topk, "_prefill_topk", lambda: prefill)
+    # Metadata alone suffices to exercise the launcher decision without a 12 GiB allocation.
+    logits = torch.empty((65536, 98304), device="meta", dtype=torch.float16)
+    lengths = torch.empty(len(logits), device="meta", dtype=torch.int32)
+    starts = torch.zeros_like(lengths)
+    out = torch.empty((len(logits), 512), device="meta", dtype=torch.int32)
+    index_topk_rows_fp16(logits, lengths, out, row_starts=starts, starts_at_zero=True)
+    prefill.assert_called_once_with(logits, starts, lengths, out, deterministic=False, sorting=None)
+    small = logits[:2], lengths[:2], out[:2]
+    index_topk_rows_fp16(*small, row_starts=starts[:2], starts_at_zero=True)
+    varlen.assert_called_once()
+    offset = torch.ones_like(starts[:2])
+    index_topk_rows_fp16(*small, row_starts=offset)
+    assert prefill.call_args.args[1] is offset
 
 
 def test_index_topk_rows_references_use_local_frame_with_row_starts() -> None:
@@ -943,14 +1297,19 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
         for local_idx, rid in enumerate(row_ids.tolist()):
             logits[local_idx, rid % logits.shape[1]] = 100.0 + float(rid)
 
-    def _stub_topk(logits, lengths, indices, row_starts=None):
-        del lengths, row_starts
+    def _stub_topk(logits, lengths, indices):
+        assert len(lengths) == len(logits)
         top = logits.topk(8, dim=-1).indices.to(torch.int32)
         indices[: logits.shape[0]].copy_(top)
 
+    def _unsorted(logits, lengths, indices, row_starts, *, starts_at_zero):
+        assert starts_at_zero and row_starts.shape == lengths.shape
+        assert not row_starts.any()
+        _stub_topk(logits, lengths, indices)
+
     monkeypatch.setattr(plan, "_score_pass", _stub_score_pass)
     monkeypatch.setattr(shortcut_indexer, "_run_sorted_topk", _stub_topk)
-    monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", _stub_topk)
+    monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", _unsorted)
     index_q = torch.arange(34, dtype=torch.float32).view(34, 1, 1).expand(34, 1, 64).contiguous()
     selected_all = plan.select(0, index_q)
     assert selected_all.shape == (34, 8)
@@ -1048,6 +1407,13 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
             14,
             15,
         ]
+        # Each rank scores only its own rows before the exchange.
+        gather = Mock(return_value=plan_w4.decode_split.gathered)
+        monkeypatch.setattr(shortcut_indexer, "selection_lamport_allgather", gather)
+        monkeypatch.setattr(plan_w4, "_score_pass", _stub_score_pass)
+        monkeypatch.setattr(plan_w4, "nvfp4_sparse_gqa", lambda q, *a, **kw: q)
+        plan_w4._attend_union(0, q_union[:16], index_q[:16], dummy_planes, 16, 4)
+        assert gather.call_args.args[0][:, 0].tolist() == expected_w4
 
 
 def test_index_state_pdl_forwarding_and_dense_kv_crossover(
@@ -1187,6 +1553,60 @@ def test_index_state_pdl_forwarding_and_dense_kv_crossover(
     )
     assert seen_pdl == [False]
     assert (1, 16, 128) not in empty_shapes
+
+
+@pytest.mark.parametrize("vocab,sharded", [(544, False), (512, True)])
+def test_dep4_fp8_head_dummy_and_checkpoint_layout(
+    monkeypatch: pytest.MonkeyPatch, vocab: int, sharded: bool
+) -> None:
+    """An unaligned optional shard must not change the replicated FP8 weight layout."""
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(shortcut_decoder.archs, "is_sm10x", lambda device=None: True)
+    monkeypatch.setattr(shortcut_decoder, "allreduce_group_args", lambda mapping, **kw: {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda device: SimpleNamespace(multi_processor_count=1)
+    )
+    mapping = Mapping(world_size=4, tp_size=4, rank=1, moe_ep_size=4, enable_attention_dp=True)
+    cfg = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(
+            block_types=["mlp"],
+            hidden_size=32,
+            intermediate_size=64,
+            vocab_size=vocab,
+            dtype=torch.bfloat16,
+            tie_word_embeddings=False,
+        ),
+        mapping=mapping,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION, exclude_modules=["*.mlp.*"]),
+        quant_config_dict={"lm_head": QuantConfig(quant_algo=QuantAlgo.FP8)},
+    )
+    model = rubin_modeling.ShortcutNvfp4Sm107ForCausalLM(cfg)
+    head = model.lm_head
+    assert isinstance(head, DepShardedLmHead) is sharded
+    assert model.requires_adp_capture_key_agreement is sharded
+    assert (model.model._on_bind_cache_layout is not None) is sharded
+    with torch.no_grad():
+        head.weight.zero_()
+    initialize_dummy_weights(model)
+    assert head.weight.shape == (vocab // 4 if sharded else vocab, 32)
+    assert head.weight.dtype == torch.float8_e4m3fn
+    assert head.weight.float().isfinite().all() and head.weight.float().any()
+
+    # Use a nonzero rank and different row values to detect loading the first shard.
+    full = (torch.arange(vocab) % 7).view(-1, 1).expand(-1, 32).to(head.weight.dtype)
+    weights = {
+        entries[0][0]: torch.zeros_like(model.model.w[name])
+        for name, entries in model.model.weight_manifest.items()
+    }
+    weights["lm_head.weight"] = full
+    weights["lm_head.input_scale"] = torch.tensor(0.5)
+    weights["lm_head.weight_scale"] = torch.tensor(0.25)
+    model.load_weights(weights)
+    expected = full.chunk(4)[mapping.tp_rank] if sharded else full
+    assert torch.equal(head.weight.view(torch.uint8), expected.view(torch.uint8))
+    assert head.inv_input_scale.item() == 2 and head.weight_scale.item() == 0.25
 
 
 def test_dep_sharded_lm_head_exposes_full_vocab_size_padded() -> None:
@@ -1532,11 +1952,10 @@ def test_bcg_attn_break_suppresses_nvfp4_quantized_attention_output() -> None:
             return_quantized: bool = False,
             pick_rows: torch.Tensor | None = None,
             q_picked: torch.Tensor | None = None,
-            iq_picked: bool = False,
         ) -> tuple[torch.Tensor, object]:
             del layer, iq, kv_scales, inv_kv_scales
             assert return_quantized
-            assert pick_rows is None and q_picked is None and not iq_picked
+            assert q_picked is None
             seen_plan_o.append(plan_o)
             return torch.ones((qkv.shape[0], 4), dtype=qkv.dtype), ("q" if plan_o else None)
 
@@ -1558,6 +1977,46 @@ def test_bcg_attn_break_suppresses_nvfp4_quantized_attention_output() -> None:
     assert seen_plan_o == [sentinel_plan_o, None]
     assert q_none is None
     assert out_bf16.shape == (2, 4)
+
+
+def test_picked_attention_only_emits_fp8_for_a_ready_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    layout = SimpleNamespace(slot_scale=1, nvfp4_planes={0: (torch.empty(1, 1, 32, 8),) * 4})
+    scale = torch.tensor([0.5])
+
+    def attend(q, *args, fp8_out, fp8_scale, **kwargs):
+        if fp8_out is not None:
+            assert fp8_scale is scale
+            fp8_out.copy_(q.flatten(1) / scale)
+        return q
+
+    plan = shortcut_indexer.IndexPlan(
+        layout,
+        torch.zeros((1, 2, 1), dtype=torch.int32),
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4, dtype=torch.int32),
+        4,
+        64,
+        [],
+        nvfp4_kv_store=Mock(),
+        nvfp4_sparse_gqa=attend,
+    )
+    qkv = torch.arange(4, dtype=torch.bfloat16).view(4, 1).repeat(1, 48)
+    picks = torch.tensor([3, 1])
+    for kind, min_rows in (("fp8", 2), ("fp8", 3), ("nvfp4", 1)):
+        p = dict(
+            kv_scales=None, inv_kv_scales=None, plan_o=rubin_ops.QuantPlan(kind, scale, min_rows)
+        )
+        out, packed = ShortcutDecoder._attention_nvfp4(
+            0, p, qkv, None, {}, None, plan, 0, pick_rows=picks
+        )
+        assert torch.equal(out, qkv[picks, :16])
+        if kind == "fp8" and min_rows == 2:
+            assert packed.dtype == torch.float8_e4m3fn and torch.equal(packed.float(), out / scale)
+        else:
+            assert packed is None
 
 
 def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_flag(
@@ -1749,7 +2208,6 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
     #    require ADP capture-key agreement for DepShardedLmHead.
     from tensorrt_llm._torch.pyexecutor.model_engine import _requires_adp_capture_key_agreement
     from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
-    from tensorrt_llm.mapping import Mapping
 
     assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(model) is False
     mm_agree = object.__new__(ShortcutMultimodalModel)
@@ -1763,13 +2221,14 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
 
     tied_logits = torch.tensor([[5.0, 5.0]], dtype=torch.bfloat16)
     drawn = torch.tensor([1], dtype=torch.int32)
-    dep_mapping = Mapping(world_size=2, tp_size=2, rank=0, enable_attention_dp=True)
+    dep_mapping = Mapping(world_size=4, tp_size=4, rank=0, enable_attention_dp=True)
 
     class _FakeFp8Linear(torch.nn.Module):
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, vocab_size, hidden_size, *, mapping=None, **kwargs) -> None:
             super().__init__()
+            rows = vocab_size if mapping is None else vocab_size // mapping.tp_size
             self.weight = torch.nn.Parameter(
-                torch.zeros((32, 32), dtype=torch.float8_e4m3fn), requires_grad=False
+                torch.zeros((rows, hidden_size), dtype=torch.float8_e4m3fn), requires_grad=False
             )
             self.has_any_quant = True
 
@@ -1779,9 +2238,9 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
             self.is_last_pp = True
             self.attn_dp = True
             self.batch_invariant = False
-            self.dp_size = 2
-            self.tp_size = 2
-            self.tp_group = [0, 1]
+            self.dp_size = dep_mapping.tp_size
+            self.tp_size = 1
+            self.tp_group = dep_mapping.tp_group
             self.process_group = None
             self._mapping = dep_mapping
             self.head_dim = 128
@@ -1797,7 +2256,7 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
         torch.nn.Module.__init__(self)
         self.model = decoder_model
         self.model_config = config
-        self.lm_head = _FakeFp8Linear()
+        self.lm_head = _FakeFp8Linear(vocab_size, hidden_size)
         self.logits_processor = object()
 
     monkeypatch.setattr(shortcut_decoder.DecoderModelForCausalLM, "__init__", _fake_base_init)
@@ -1852,8 +2311,16 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
             quant_config_dict=None,
             spec_config=SimpleNamespace(advanced_sampling_mode=adv_mode),
         )
+        tiny_cfg.vocab_size = 96  # The full head fits cuBLAS, but a 24-row shard does not.
+        replicated = _TestShortcutInit(mc)
+        assert isinstance(replicated.lm_head, _FakeFp8Linear)
+        assert replicated.lm_head.weight.shape == (96, 32)
+        assert not replicated.requires_adp_capture_key_agreement
+        assert replicated._dep_draft_head is None
+        tiny_cfg.vocab_size = 64
         built = _TestShortcutInit(mc)
         assert isinstance(built.lm_head, shortcut_decoder.DepShardedLmHead)
+        assert built.lm_head.weight.shape == (16, 32)
         assert built.requires_adp_capture_key_agreement is True
         assert built.samples_greedy_from_vocab_shards is expect_installed
         if expect_installed:
@@ -2059,6 +2526,7 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         ],
     )
     dspark = DSparkCUDAGraphRunner.__new__(DSparkCUDAGraphRunner)
+    dspark.clear = lambda **kw: None
     dspark.enabled = True
     dspark.enable_in_graph_sampling = False
     dspark.graph_variants = ()
@@ -2428,10 +2896,7 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
     )
     if ops is rubin_ops:
         monkeypatch.setattr(
-            ops, "_tuned_sm107_fp8_low_m", lambda *_a, **_kw: pytest.fail("hit SM107 low-M FP8")
-        )
-        monkeypatch.setattr(
-            ops, "tuned_fp8_gemm_sm107", lambda *_a, **_kw: pytest.fail("hit SM107 tuned FP8")
+            ops, "rubin_fp8_gemm", lambda *_a, **_kw: pytest.fail("hit SM107 tuned FP8")
         )
 
     x_fp8 = torch.zeros((32, 512), dtype=torch.float8_e4m3fn)

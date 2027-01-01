@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Load a mixed ModelOpt recipe using logical, rank-local decoder windows."""
 
@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modules.linear import _fp8_per_tensor_uses_cute_dsl_sm107
 
 from .expert_placement import reject_online_reload
 from .manifest import (
@@ -26,6 +27,7 @@ from .manifest import (
     load_unquantized,
     output_head_entry,
 )
+from .ops.gemm.fp8_preq import cublas_fp8_aligned
 
 
 def _nvfp4_draft_experts() -> bool:
@@ -72,13 +74,13 @@ class Projection:
         if self.algorithm == "BF16":
             weights[self.name] = P(*self.shape)
             return
+        self.check_shape()
         *bank, rows, cols = self.shape
         if self.algorithm == "FP8":
             weights[self.name + "_input_scale"] = P(1, dtype=torch.float32)
             weights[self.name] = P(rows, cols, dtype=torch.float8_e4m3fn)
             weights[self.name + "_weight_scale"] = P(1, dtype=torch.float32)
             return
-        self.check_shape()
         # The grouped kernel addresses 128x4-swizzled 16-value scale blocks.
         padded = (rows + 127) // 128 * 128
         weights[self.name] = P(*bank, padded, cols // 2, dtype=torch.uint8)
@@ -93,6 +95,9 @@ class Projection:
 
     def check_shape(self) -> None:
         """Validate packing dimensions before any parameter allocation."""
+        # Every dense projection must also serve prefill outside the low-M MMA range.
+        if self.algorithm == "FP8" and not cublas_fp8_aligned(*self.shape[-2:]):
+            raise ValueError(f"{self.source}: local FP8 rows and columns must be divisible by 16")
         if self.algorithm == "NVFP4" and self.shape[-1] % 64:
             raise ValueError(
                 f"{self.source}: local NVFP4 K={self.shape[-1]} must divide into 64-value tiles"
@@ -194,7 +199,9 @@ def projection_parts(
     return parts
 
 
-def plan_weights(model_config: Any) -> tuple[dict, dict, dict[str, list[Projection]]]:
+def plan_weights(
+    model_config: Any, *, sm107: bool = False
+) -> tuple[dict, dict, dict[str, list[Projection]]]:
     """Validate the mixed recipe and local packing before allocating parameters."""
     layout = WeightLayout.from_config(model_config)
     manifest, shapes = build_manifest(layout), layout.matrix_shapes()
@@ -206,6 +213,17 @@ def plan_weights(model_config: Any) -> tuple[dict, dict, dict[str, list[Projecti
         or model_config.quant_config.is_module_excluded_from_quantization("lm_head")
     ):
         raise ValueError("The mixed-precision decoder requires a calibrated FP8 output head")
+    # LMHead pads a COLUMN shard. Attention DP starts with a replicated head.
+    vocab = model_config.pretrained_config.vocab_size
+    local_vocab = -(-vocab // layout.tp_size)
+    if not cublas_fp8_aligned(local_vocab, layout.hidden):
+        if not (
+            sm107
+            and local_vocab % 8 == 0
+            and layout.hidden % 16 == 0
+            and _fp8_per_tensor_uses_cute_dsl_sm107()
+        ):
+            raise ValueError("lm_head: local FP8 shape is not aligned for the selected backend")
     # Keep checkpoint-native BF16 draft experts under 'auto'; convert only for explicit 'nvfp4'.
     lb = getattr(model_config, "moe_load_balancer", None)
     online_eplb = lb is not None and getattr(lb, "layer_updates_per_iter", 0) > 0

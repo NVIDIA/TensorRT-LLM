@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Rubin (SM107) specialized FP8 and NVFP4 projection and MoE ops."""
 
@@ -14,18 +14,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
 from ..kernels.dense.act_quant import FP8_IN_GEMM_ROWS
-from ..kernels.gemm.fp8_merged import (
-    MergedFp8Weights,
-    _cublas_rescale_split,
-    pack_merged_fp8_weights,
-)
-from ..kernels.moe.small_m_experts import small_m_supported
-from ..kernels.rubin_tcgen05 import (
-    cublas_scaled_mm_sm107,
-    is_tcgen05_supported,
-    torch_scaled_mm_sm107,
-    tuned_fp8_gemm_sm107,
-)
+from ..kernels.gemm.fp8_merged import MergedFp8Weights, pack_merged_fp8_weights
+from ..kernels.rubin_tcgen05 import is_tcgen05_supported
 from ..moe import clamped_relu2_q, grouped_quantized_experts, soft_clamped_relu2
 from ..ops.gemm.fp8 import fp8_projection
 from ..ops.gemm.fp8_merged_gemm import fp8_merged_gemm
@@ -35,11 +25,10 @@ from ..ops.gemm.nvfp4_low_m_gemm import build_activation_table as _build_nvfp4_a
 from ..ops.gemm.nvfp4_low_m_gemm import nvfp4_low_m_gemm
 from ..ops.gemm.nvfp4_preq_low_m_gemm import nvfp4_preq_low_m_gemm
 from ..ops.gemm.nvfp4_preq_relu2_quant_gemm import nvfp4_preq_relu2_quant_gemm
+from ..ops.gemm.rubin_fp8 import FP8_LOW_M_ROWS, rubin_fp8_gemm, rubin_fp8_picked_gemm
 from ..ops.gemm.rubin_nvfp4_gemm import rubin_nvfp4_gemm
 from ..ops.moe.rubin_nvfp4_fused_moe import rubin_nvfp4_fused_moe
 from ..ops.moe.rubin_nvfp4_fused_preq_moe import rubin_nvfp4_fused_preq_moe
-from ..ops.moe.small_m_nvfp4_moe import small_m_nvfp4_moe
-from ..ops.moe.small_m_nvfp4_preq_moe import small_m_nvfp4_preq_moe
 
 __all__ = [
     "QuantPlan",
@@ -88,8 +77,8 @@ def _unwrap_consumers(consumers: Sequence[Any]) -> list[Any]:
     return parts
 
 
-def quant_plan(consumers: Sequence[Any]) -> QuantPlan | None:
-    """Return a producer ``QuantPlan`` on SM107 (inline FP8 and NVFP4 quant from row 1)."""
+def quant_plan(consumers: Sequence[Any], *, match_low_m: bool = False) -> QuantPlan | None:
+    """Bind the producer threshold and the input format of the largest MMA bucket."""
     parts = _unwrap_consumers(consumers)
     if not parts:
         return None
@@ -98,7 +87,9 @@ def quant_plan(consumers: Sequence[Any]) -> QuantPlan | None:
         scales = [part.input_scale for part in parts]
         in_gemm = any(part.low_m for part in parts)
         total_n = sum(part.weight.shape[0] for part in parts)
-        min_rows = 1 if (not in_gemm or total_n >= 2048) else FP8_IN_GEMM_ROWS + 1
+        # Norm and attention can supply FP8 as soon as a standalone MMA stops quantizing inline.
+        inline_rows = FP8_LOW_M_ROWS if match_low_m and len(parts) == 1 else FP8_IN_GEMM_ROWS
+        min_rows = 1 if (not in_gemm or total_n >= 2048) else inline_rows + 1
     elif all(isinstance(part, Nvfp4Projection) and part.weight.dim() == 2 for part in parts):
         kind = "nvfp4"
         scales = [part.inverse_input_scale for part in parts]
@@ -109,7 +100,11 @@ def quant_plan(consumers: Sequence[Any]) -> QuantPlan | None:
         return None
     if not all(torch.equal(s, scales[0]) for s in scales[1:]):
         return None
-    return QuantPlan(kind, scales[0].reshape(1), min_rows)
+    plan = QuantPlan(kind, scales[0].reshape(1), min_rows)
+    if kind == "fp8":
+        for part in parts:
+            part.warmup_preq = plan.wants(FP8_LOW_M_ROWS)
+    return plan
 
 
 def nvfp4_low_m_available() -> bool:
@@ -140,163 +135,6 @@ def warm_nvfp4_relu2_table(clamp: float, device: torch.device) -> torch.Tensor |
     return _cached_nvfp4_relu2_table(clamp, device)
 
 
-_SM107_FP8_MAX_M = 24
-_SM107_FP8_MAX_N = 16384
-_SM107_FP8_BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24)
-_SM107_FP8_OP = "trtllm::shortcut_sm107_fp8_low_m"
-_SM107_FP8_PREQ_OP = "trtllm::shortcut_sm107_fp8_preq_low_m"
-_SM107_FP8_FAILED: set[tuple[int, int, int, bool]] = set()
-_SM107_FP8_TUNING_CACHE = None
-
-
-def _sm107_fp8_bucket(rows: int) -> int:
-    return next((b for b in _SM107_FP8_BUCKETS if b >= rows), -1)
-
-
-def _get_sm107_fp8_tuning():
-    global _SM107_FP8_TUNING_CACHE
-    if _SM107_FP8_TUNING_CACHE is not None:
-        return _SM107_FP8_TUNING_CACHE
-    from tensorrt_llm._torch.autotuner import (
-        ConstraintSpec,
-        DistributedTuningStrategy,
-        DynamicTensorSpec,
-        TunableRunner,
-        TuningConfig,
-    )
-    from tensorrt_llm._torch.modules import low_m_mma_gemm as warp_mma
-
-    class Sm107Fp8MmaRunner(TunableRunner):
-        def __init__(self, runner_id: str) -> None:
-            self._runner_id = runner_id
-
-        def unique_id(self):
-            return (self._runner_id,)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            x, weight = inputs[0], inputs[1]
-            m, k = x.shape
-            n = weight.shape[0]
-            return [
-                t
-                for t in warp_mma.candidate_tactics(m, n, k, True)
-                if warp_mma.tactic_fits(n, k, t, m=m)
-            ]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x, weight, weight_scale, input_scale = inputs[:4]
-            return warp_mma.low_m_mma_gemm(
-                x16=x,
-                w_fp8=weight,
-                weight_scale=weight_scale,
-                input_scale=input_scale,
-                fp8_act="quant",
-                out_dtype=x.dtype,
-                tactic=None if tactic == -1 else tactic,
-            )
-
-    class Sm107Fp8ScaledMmRunner(TunableRunner):
-        def __init__(self, runner_id: str, gemm_fn, *, is_preq: bool) -> None:
-            self._runner_id = runner_id
-            self._gemm_fn = gemm_fn
-            self._is_preq = is_preq
-
-        def unique_id(self):
-            return (self._runner_id,)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            return [0]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            if self._is_preq:
-                x, weight, weight_scale, input_scale, packed = inputs
-            else:
-                x, weight, weight_scale, input_scale = inputs
-                packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
-            return self._gemm_fn(packed, weight, input_scale, weight_scale, x.dtype)
-
-    spec = (
-        DynamicTensorSpec(
-            input_idx=0,
-            dim_idx=0,
-            gen_tuning_buckets=_SM107_FP8_BUCKETS,
-            map_to_tuning_buckets=_sm107_fp8_bucket,
-        ),
-    )
-
-    def _bundle(op_name: str, prefix: str, *, is_preq: bool):
-        mma_r = Sm107Fp8MmaRunner(f"{prefix}_mma")
-        cub_r = Sm107Fp8ScaledMmRunner(f"{prefix}_cublas", cublas_scaled_mm_sm107, is_preq=is_preq)
-        th_r = Sm107Fp8ScaledMmRunner(f"{prefix}_torch_mm", torch_scaled_mm_sm107, is_preq=is_preq)
-        cfg = TuningConfig(
-            dynamic_tensor_specs=spec,
-            constraint_specs=(
-                (ConstraintSpec(4, 0, lambda shapes: shapes[0][0]),) if is_preq else ()
-            ),
-            use_cold_l2_cache=True,
-            use_cuda_graph=True,
-            distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
-        )
-        return (op_name, [mma_r, cub_r, th_r], mma_r, cfg)
-
-    _SM107_FP8_TUNING_CACHE = (
-        _bundle(_SM107_FP8_OP, "shortcut_sm107_fp8", is_preq=False),
-        _bundle(_SM107_FP8_PREQ_OP, "shortcut_sm107_fp8_preq", is_preq=True),
-    )
-    return _SM107_FP8_TUNING_CACHE
-
-
-def _tuned_sm107_fp8_low_m(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    input_scale: torch.Tensor,
-    packed: torch.Tensor | None = None,
-) -> torch.Tensor | None:
-    if x.dtype != torch.bfloat16:
-        return None
-    rows, k = x.shape
-    n = weight.shape[0]
-    if n > _SM107_FP8_MAX_N or n % 8 != 0 or k % 64 != 0:
-        return None
-    from tensorrt_llm._torch.autotuner import AutoTuner
-
-    tuner = AutoTuner.get()
-    is_preq = packed is not None
-    if rows > _SM107_FP8_MAX_M and tuner.is_tuning_mode and not tuner.skip_dynamic_tuning_buckets:
-        try:
-            op_name, runners, _, cfg = _get_sm107_fp8_tuning()[is_preq]
-            inputs = [x[:_SM107_FP8_MAX_M].contiguous(), weight, weight_scale, input_scale]
-            if packed is not None:
-                inputs.append(packed[:_SM107_FP8_MAX_M].contiguous())
-            tuner.choose_one(op_name, runners, cfg, inputs)
-        except Exception:  # noqa: BLE001
-            pass
-        return None
-    if rows > _SM107_FP8_MAX_M:
-        return None
-    fail_key = (n, k, _sm107_fp8_bucket(rows), is_preq)
-    if fail_key in _SM107_FP8_FAILED:
-        return None
-    capturing = torch.cuda.is_current_stream_capturing()
-    try:
-        op_name, runners, mma_r, cfg = _get_sm107_fp8_tuning()[is_preq]
-        inputs = (
-            [x, weight, weight_scale, input_scale, packed]
-            if packed is not None
-            else [x, weight, weight_scale, input_scale]
-        )
-        runner, tactic = tuner.choose_one(op_name, runners, cfg, inputs)
-        if runner is not mma_r:
-            return runner(inputs, tactic=tactic)
-        return None if (capturing and tactic == -1) else mma_r(inputs, tactic=tactic)
-    except Exception:  # noqa: BLE001
-        if capturing:
-            raise
-        _SM107_FP8_FAILED.add(fail_key)
-        return None
-
-
 @dataclass
 class Fp8Projection:
     weight: torch.Tensor
@@ -304,6 +142,8 @@ class Fp8Projection:
     weight_scale: torch.Tensor
     low_m: bool = False
     deterministic: bool = False
+    use_pdl: bool = True
+    warmup_preq: bool = False
 
     def apply(self, x: torch.Tensor, *, quantized: torch.Tensor | None = None) -> torch.Tensor:
         if x.shape[0] == 0:
@@ -315,66 +155,40 @@ class Fp8Projection:
                     quantized, self.weight, self.input_scale, self.weight_scale, out_dtype=x.dtype
                 )
             return fp8_projection(x, self.weight, self.input_scale, self.weight_scale)
-        if self.low_m:
-            sm107_out = _tuned_sm107_fp8_low_m(
-                x, self.weight, self.weight_scale, self.input_scale, packed=quantized
-            )
-            if sm107_out is not None:
-                return sm107_out
-        packed = (
-            quantized
-            if quantized is not None
-            else torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, self.input_scale)[0]
-        )
-        return tuned_fp8_gemm_sm107(
-            packed, self.weight, self.input_scale, self.weight_scale, x.dtype
+        return rubin_fp8_gemm(
+            x,
+            self.weight,
+            self.input_scale,
+            self.weight_scale,
+            packed=quantized,
+            low_m=self.low_m,
+            use_pdl=self.use_pdl,
+            warmup_preq=self.warmup_preq,
         )
 
 
 class _MergedFp8State:
-    __slots__ = (
-        "packed",
-        "pending",
-        "kv_cols",
-        "q_cols",
-        "iq_cols",
-        "kv_ik_weight",
-        "kv_ik_scales_rel",
-        "q_iq_weight",
-        "q_iq_scales_rel",
-    )
+    __slots__ = ("packed", "pending", "split")
 
-    def __init__(
-        self,
-        packed: MergedFp8Weights,
-        qkv_parts: Sequence[Fp8Projection],
-        idx_parts: Sequence[Fp8Projection],
-    ) -> None:
+    def __init__(self, packed: MergedFp8Weights) -> None:
         self.packed = packed
         self.pending: tuple[torch.Tensor, torch.Tensor] | None = None
-        if len(qkv_parts) == 3 and len(idx_parts) == 2:
-            self.q_cols = qkv_parts[0].weight.shape[0]
-            self.kv_cols = packed.split_out - self.q_cols
-            self.iq_cols = idx_parts[0].weight.shape[0]
-        else:
-            self.q_cols = self.kv_cols = self.iq_cols = 0
-        self.kv_ik_weight: torch.Tensor | None = None
-        self.kv_ik_scales_rel: torch.Tensor | None = None
-        self.q_iq_weight: torch.Tensor | None = None
-        self.q_iq_scales_rel: torch.Tensor | None = None
+        self.split: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     def ensure_picked_split_weights(self) -> bool:
-        if self.q_cols == 0:
+        """Publish the two pairs together. A failed allocation leaves no partial state."""
+        pk = self.packed
+        if len(pk.segment_rows) != 5 or sum(pk.segment_rows[:3]) != pk.split_out:
             return False
-        if self.kv_ik_weight is None:
-            w = self.packed.weight
-            sr = self.packed.scales_rel
-            so = self.packed.split_out
-            qc, iqc = self.q_cols, self.iq_cols
-            self.kv_ik_weight = torch.cat((w[qc:so], w[so + iqc :]), dim=0).contiguous()
-            self.kv_ik_scales_rel = torch.cat((sr[qc:so], sr[so + iqc :]), dim=0).contiguous()
-            self.q_iq_weight = torch.cat((w[:qc], w[so : so + iqc]), dim=0).contiguous()
-            self.q_iq_scales_rel = torch.cat((sr[:qc], sr[so : so + iqc]), dim=0).contiguous()
+        if self.split is None:
+            w, sr, so = pk.weight, pk.scales_rel, pk.split_out
+            qc, _, _, iqc, _ = pk.segment_rows
+            self.split = (
+                torch.cat((w[qc:so], w[so + iqc :])),
+                torch.cat((sr[qc:so], sr[so + iqc :])),
+                torch.cat((w[:qc], w[so : so + iqc])),
+                torch.cat((sr[:qc], sr[so : so + iqc])),
+            )
         return True
 
 
@@ -390,42 +204,10 @@ class MergedOutput:
         pick_rows: torch.Tensor,
         *,
         quantized: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         st = self.state
-        if not st.ensure_picked_split_weights():
-            return None
-        x_c = x.contiguous()
-        pk = st.packed
-        packed_in = (
-            quantized
-            if quantized is not None
-            else torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x_c, pk.input_scale)[0]
-        )
-        kv_cat, ik = _cublas_rescale_split(
-            packed_in,
-            st.kv_ik_weight,
-            pk.input_scale,
-            pk.ws0,
-            st.kv_ik_scales_rel,
-            st.kv_cols,
-            x_c.dtype,
-        )
-        m_pick = int(pick_rows.numel())
-        if m_pick > 0:
-            p_pick = packed_in.index_select(0, pick_rows)
-            q_pick, iq_pick = _cublas_rescale_split(
-                p_pick,
-                st.q_iq_weight,
-                pk.input_scale,
-                pk.ws0,
-                st.q_iq_scales_rel,
-                st.q_cols,
-                x_c.dtype,
-            )
-        else:
-            q_pick = x_c.new_empty((0, st.q_cols))
-            iq_pick = x_c.new_empty((0, st.iq_cols))
-        return kv_cat, q_pick, iq_pick, ik
+        assert st.split is not None
+        return rubin_fp8_picked_gemm(x, pick_rows, st.packed, st.split, quantized)
 
     def apply(self, x: torch.Tensor, *, quantized: torch.Tensor | None = None) -> torch.Tensor:
         raw_x = x
@@ -458,7 +240,7 @@ def make_merged_fp8_outputs(
 ) -> tuple[MergedOutput, MergedOutput]:
     split_out = sum(part.weight.shape[0] for part in qkv_parts)
     packed = pack_merged_fp8_weights(list(qkv_parts) + list(idx_parts), split_out)
-    state = _MergedFp8State(packed, qkv_parts, idx_parts)
+    state = _MergedFp8State(packed)
     return MergedOutput(state, 0, qkv_parts), MergedOutput(state, 1, idx_parts)
 
 
@@ -593,82 +375,19 @@ def fused_nvfp4_experts(
     x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
     batch_invariant: bool = False,
 ) -> torch.Tensor:
-    """Run Rubin SM107 NVFP4 routed experts via SmallM (<=512 rows) or M-major tcgen05 fused MoE."""
-    m_rows = expert_ids.shape[0]
-    hidden = up.weight.shape[2] * 2
-    use_small_m = not batch_invariant and small_m_supported(
-        m_rows,
-        expert_ids.shape[1],
-        hidden,
-        up.weight,
-        down.weight,
-        down.inverse_input_scale[:1],
-        up.alpha,
-        down.alpha,
-    )
+    """Let the Rubin dispatcher select Small-M or grouped GEMM for both input formats."""
+    if batch_invariant:
+        assert x_fp4 is None and x is not None
+        return grouped_quantized_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
     if x_fp4 is not None:
         x_q, x_sf = x_fp4
-        if use_small_m:
-            return small_m_nvfp4_preq_moe(
-                x_q,
-                x_sf,
-                expert_ids,
-                scores,
-                up.weight,
-                up.block_scales,
-                up.alpha,
-                down.weight,
-                down.block_scales,
-                down.inverse_input_scale[:1],
-                down.alpha,
-                down.out_features,
-                ep_rank,
-                clamp,
-            )
-        if not batch_invariant:
-            return rubin_nvfp4_fused_preq_moe(
-                x_q,
-                x_sf,
-                expert_ids,
-                scores,
-                up.weight,
-                up.block_scales,
-                up.alpha,
-                down.weight,
-                down.block_scales,
-                down.inverse_input_scale,
-                down.alpha,
-                down.out_features,
-                num_slots,
-                ep_rank,
-                clamp,
-            )
-    assert x is not None
-    if use_small_m:
-        return small_m_nvfp4_moe(
-            x,
+        return rubin_nvfp4_fused_preq_moe(
+            x_q,
+            x_sf,
             expert_ids,
             scores,
             up.weight,
             up.block_scales,
-            up.inverse_input_scale[:1],
-            up.alpha,
-            down.weight,
-            down.block_scales,
-            down.inverse_input_scale[:1],
-            down.alpha,
-            down.out_features,
-            ep_rank,
-            clamp,
-        )
-    if not batch_invariant:
-        return rubin_nvfp4_fused_moe(
-            x,
-            expert_ids,
-            scores,
-            up.weight,
-            up.block_scales,
-            up.inverse_input_scale,
             up.alpha,
             down.weight,
             down.block_scales,
@@ -679,5 +398,21 @@ def fused_nvfp4_experts(
             ep_rank,
             clamp,
         )
-    assert x_fp4 is None and x is not None
-    return grouped_quantized_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
+    assert x is not None
+    return rubin_nvfp4_fused_moe(
+        x,
+        expert_ids,
+        scores,
+        up.weight,
+        up.block_scales,
+        up.inverse_input_scale[:1],
+        up.alpha,
+        down.weight,
+        down.block_scales,
+        down.inverse_input_scale,
+        down.alpha,
+        down.out_features,
+        num_slots,
+        ep_rank,
+        clamp,
+    )

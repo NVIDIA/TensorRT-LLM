@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
@@ -8,6 +8,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextCo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
     NemotronShortcutCacheManager,
     auto_fp16_gdp_state_enabled,
@@ -39,7 +40,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 
-def _config(layer_types=None):
+def _config(layer_types=None, *, index_head_dim: int = 32):
     return NemotronShortcutTextConfig(
         layer_types=layer_types
         or ["linear_attention", "mlp", "shortcut_moe_attn", "shortcut_moe_gdp"],
@@ -47,7 +48,7 @@ def _config(layer_types=None):
         dtype=torch.bfloat16,
         head_dim=64,
         index_topk=32,
-        index_head_dim=32,
+        index_head_dim=index_head_dim,
         gdp_num_heads=8,
         gdp_num_groups=8,
         gdp_num_householder=5,
@@ -148,14 +149,23 @@ def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
-def test_repeated_mtp_layer_owns_one_index_page_per_block():
-    config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
+@pytest.mark.parametrize("index_dim,packed", [(32, False), (128, True)])
+def test_repeated_mtp_layer_owns_one_index_page_per_block(
+    index_dim: int, packed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if packed and not archs.is_sm10x():
+        pytest.skip("Packed index pages require SM10x")
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1")
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    config = _config(
+        ["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"], index_head_dim=index_dim
+    )
     mapping = Mapping()
     model = ModelConfig(pretrained_config=config, mapping=mapping)
     spec = MTPDecodingConfig(max_draft_len=2)
     spec.num_nextn_predict_layers = 1
     estimate = NemotronShortcutCacheManager._estimate_attention_cache_cost
-    idx_bpt = index_key_bytes_per_token(config.index_head_dim)
+    idx_bpt = index_dim // 2 + index_dim // 16 if packed else index_dim * torch.bfloat16.itemsize
     layer_bytes = 2 * config.head_dim * torch.bfloat16.itemsize + idx_bpt
     assert (
         estimate(model, mapping, spec_config=spec, use_separate_draft_kv_cache=True)[0]
@@ -186,9 +196,17 @@ def test_repeated_mtp_layer_owns_one_index_page_per_block():
         assert manager.pp_layers == [layer]
         assert manager.mamba_pp_layers == []
         index = manager.get_index_k_buffer(layer, num_heads=1, head_dim=config.index_head_dim)
-        if manager.nvfp4_index_key:
+        assert manager.nvfp4_index_key is packed
+        if packed:
             assert index.dtype == torch.uint8
             assert index.shape[1:] == (32, 1, idx_bpt)
+            assert index.stride(1) == idx_bpt and index.stride(0) >= 32 * idx_bpt
+            index[:2].zero_()
+            index[0, -1, 0, -1] = 0xA5
+            index[1, 0, 0, 0] = 0x5A
+            pages = manager.get_index_k_buffer(layer, head_dim=index_dim)
+            assert pages[0, -1, 0, -1] == 0xA5 and pages[1, 0, 0, 0] == 0x5A
+            assert pages[:2].count_nonzero() == 2
         else:
             assert index.dtype == torch.bfloat16
             assert index.shape[1:] == (32, 1, config.index_head_dim)

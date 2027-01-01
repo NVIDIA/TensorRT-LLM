@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for breakable prefill CUDA graph support on ShortcutForCausalLM."""
 
@@ -1107,16 +1107,6 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
 
     monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
 
-    candidate_calls = 0
-    real_apply_candidate_rows = decoder_mod._apply_candidate_rows
-
-    def _spy_candidate_rows(*args: Any, **kwargs: Any) -> torch.Tensor:
-        nonlocal candidate_calls
-        candidate_calls += 1
-        return real_apply_candidate_rows(*args, **kwargs)
-
-    monkeypatch.setattr(decoder_mod, "_apply_candidate_rows", _spy_candidate_rows)
-
     holder = _build_tiny_decoder(seed=29)
     core = holder.model
     cache = _MiniCacheManager(core, num_slots=6, page_size=32, max_batch=4, verify_width=2)
@@ -1142,8 +1132,6 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
     try:
         assert graph.num_breaks == 2
         assert graph.num_segments == 3
-        assert candidate_calls == 0
-
         # Replay with a different dynamic num_ctx=3 + two MTP verify requests (live=7, tail=1).
         live_ids = [5, 11, 17, 23, 29, 35, 41]
         padded = torch.tensor(live_ids + [63], dtype=torch.int32, device="cuda")
@@ -1167,16 +1155,13 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
             finally:
                 core._bcg_state = None
         torch.cuda.current_stream().wait_stream(stream)
-        assert candidate_calls == 0
         bcg_out = captured_out[: len(live_ids)].clone()
         bcg_caches = cache.snapshot()
 
-        # Non-BI eager skips _apply_candidate_rows so wide_residual_reads stays active.
         cache.restore(base_snapshot)
         with torch.inference_mode():
             eager_out = core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)]).clone()
         eager_caches = cache.snapshot()
-        assert candidate_calls == 0
 
         # Context rows and MTP candidate rows both stay within BF16 rounding tolerance.
         torch.testing.assert_close(bcg_out[:3], eager_out[:3], rtol=3e-2, atol=3e-2)
@@ -1193,18 +1178,50 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
             verify_width=2,
         )
 
-        # BI eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
-        cache.restore(base_snapshot)
-        core.batch_invariant = True
-        try:
-            with torch.inference_mode():
-                core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)])
-        finally:
-            core.batch_invariant = False
-        assert candidate_calls > 0
     finally:
         stream.synchronize()
         graph.reset()
+
+    # Construction binds the fixed-row projections and ordered residual reads.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    bi_core = _build_tiny_decoder(seed=29).model
+    assert bi_core.batch_invariant
+    cache.restore(base_snapshot)
+    expected_caches = cache.snapshot()
+    with torch.inference_mode():
+        mixed = bi_core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)]).clone()
+        mixed_caches = cache.snapshot()
+        assert mixed[3:].unique(dim=0).shape[0] == 4
+        for slot, past, ids in zip((3, 4, 5), (0, 5, 8), padded[:7].split((3, 2, 2)), strict=True):
+            cache.restore(base_snapshot)
+            single_md = _make_step_metadata(
+                cache,
+                slots=[slot],
+                seq_lens=[len(ids)],
+                past_lens=[past],
+                num_contexts=int(slot == 3),
+                has_initial_states=[False] if slot == 3 else [],
+            )
+            single = bi_core(attn_metadata=single_md, input_ids=ids)
+            start = 0 if slot == 3 else 3 + (slot - 4) * 2
+            torch.testing.assert_close(mixed[start : start + len(ids)], single, rtol=0, atol=0)
+            for name in ("conv", "temporal", "index_k", "kv_data", "kv_scales"):
+                expected_caches[name][slot].copy_(getattr(cache, name)[slot])
+            if slot != 3:
+                # A single verification request uses intermediate row zero, not its cache slot.
+                for name in ("intermediate_conv_window", "intermediate_ssm"):
+                    expected_caches[name][slot - 4].copy_(getattr(cache, name)[0])
+    _assert_caches_match(
+        mixed_caches,
+        expected_caches,
+        base_snapshot,
+        num_slots=cache.num_slots,
+        slots=[3, 4, 5],
+        seq_lens=[3, 2, 2],
+        past_lens=[0, 5, 8],
+        num_contexts=1,
+        verify_width=2,
+    )
 
 
 @pytest.mark.skipif(

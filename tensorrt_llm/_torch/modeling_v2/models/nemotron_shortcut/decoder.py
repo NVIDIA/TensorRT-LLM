@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Packed text decoder with wide residual connections, GDP and shortcut MoE."""
 
@@ -39,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.speculative.interface import draft_row_pick_enabled
 from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -50,6 +51,7 @@ from .attention_metadata import attention_step_args
 from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .gdp_replay import prepare_replay_weights
 from .indexer import IndexPlan, IndexState
+from .kernels.dense import act_quant
 from .kernels.dense.rms_norm import supports_row_rms_norm
 from .kernels.dense.wide_residual import supports_wide_residual_reads
 from .kernels.moe.router import supports_fused_router
@@ -84,7 +86,7 @@ from .ops.comm import (
     dep_lmhead_argmax_exchange,
 )
 from .ops.comm.mnnvl_plain_allreduce import mnnvl_plain_allreduce
-from .ops.gemm.fp8_preq import fp8_preq_projection
+from .ops.gemm.fp8_preq import cublas_fp8_aligned, fp8_preq_projection
 from .ops.gemm.grouped_mm_sm90 import grouped_mm_sm90
 from .ops.moe.fused_router import fused_router
 from .ops.norm.row_rms_norm import row_rms_norm
@@ -220,15 +222,19 @@ def fused_rms_norm_q(
     plan: Any = None,
 ) -> tuple[torch.Tensor, Any]:
     """Run row-wise RMSNorm and return ``(bf16_out, quantized_out_or_none)``."""
-    if x.is_cuda and supports_row_rms_norm(x, weight, out=out):
-        rows = x.shape[0]
-        if plan is not None and plan.wants(rows):
-            if plan.kind == "fp8":
+    if x.is_cuda:
+        if plan is not None and plan.wants(x.shape[0]):
+            if plan.kind == "fp8" and supports_row_rms_norm(
+                x, weight, out=out, quant=act_quant.FP8, q_scale=plan.scale
+            ):
                 return row_rms_norm_fp8(x, weight, eps, plan.scale, out=out)
-            if plan.kind == "nvfp4":
+            if plan.kind == "nvfp4" and supports_row_rms_norm(
+                x, weight, out=out, quant=act_quant.NVFP4, q_scale=plan.scale
+            ):
                 y, q_data, q_sf = row_rms_norm_nvfp4(x, weight, eps, plan.scale, out=out)
                 return y, (q_data, q_sf)
-        return row_rms_norm(x, weight, eps, out=out), None
+        if supports_row_rms_norm(x, weight, out=out):
+            return row_rms_norm(x, weight, eps, out=out), None
     y = rms_norm(x.to(weight.dtype), weight, eps)
     if out is not None:
         out.copy_(y)
@@ -392,6 +398,9 @@ class ShortcutDecoder(DecoderModel):
         # prompt_logprobs and return_context_logits project all prompt rows at once in FP32.
         # Off by default; enable it when exact independence from co-batched requests is required.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        spec = getattr(model_config, "spec_config", None)
+        self.mtp_enabled = spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model()
+        self.mtp_pick_rows, self.mtp_pick_attention = self._mtp_row_policy()
         self._apply_rows = self._fixed_rows if self.batch_invariant else self._direct_rows
         # Batched torch.matmul changes its kernel and reduction order with row count on SM107;
         # the ordered FP32 sum keeps each row independent of its co-batched rows.
@@ -491,8 +500,6 @@ class ShortcutDecoder(DecoderModel):
         self.num_layers = len(self.kinds)
         self.local_layer_ids = list(mapping.pp_layers(self.num_layers))
         self.has_gdp = any(self.kinds[i] in (_GDP, _GDP_MOE) for i in self.local_layer_ids)
-        spec = getattr(model_config, "spec_config", None)
-        self.mtp_enabled = spec is not None and spec.spec_dec_mode.is_mtp_eagle_one_model()
         raw_max_tokens = getattr(model_config, "max_num_tokens", None)
         self._max_num_tokens: int | None = (
             int(raw_max_tokens) if raw_max_tokens is not None and int(raw_max_tokens) > 0 else None
@@ -678,6 +685,37 @@ class ShortcutDecoder(DecoderModel):
         # Pipeline stages are already sliced at construction via local_layer_ids.
         pass
 
+    def _mtp_row_policy(self) -> tuple[bool, bool]:
+        """Bind worker and attention row selection before the first reduction setup."""
+        if not self.mtp_enabled:
+            return False, False
+        mapping = self._mapping
+        pick = mapping.is_last_pp_rank() and mapping.cp_size == 1 and draft_row_pick_enabled()
+        # By default, eager NVFP4 context attention skips queries whose outputs the worker discards.
+        # Set this to 0 on all TP ranks to compare full attention with the same worker picks.
+        early = (
+            pick
+            and self.nvfp4_kv
+            and not self.batch_invariant
+            and os.getenv("TLLM_SHORTCUT_MTP_PICK_ATTN", "1") != "0"
+        )
+        if mapping.tp_size > 1:
+            policy = (
+                self.batch_invariant,
+                self.tp_size > 1 and self.deterministic_allreduce,
+                pick,
+                early,
+            )
+            policies = Distributed.get(mapping).tp_allgather(policy)
+            if any(other != policy for other in policies):
+                raise RuntimeError(
+                    "Nemotron Shortcut TP ranks disagree on MTP settings "
+                    "(FORCE_DETERMINISTIC, deterministic TP reduction, worker row pick, "
+                    f"early attention row pick): {policies}. Check TLLM_SPEC_DISABLE_DRAFT_ROW_PICK "
+                    "and TLLM_SHORTCUT_MTP_PICK_ATTN."
+                )
+        return pick, early
+
     def _init_bcg_state(self) -> None:
         """Initialize replay state and graph-break closures for BreakableCUDAGraph."""
         self._bcg_state: _BcgStepState | None = None
@@ -801,7 +839,7 @@ class ShortcutDecoder(DecoderModel):
                 )
             eplb.bind_slots(self.slot_weights(prefix))
 
-    def _quant_plan(self, *consumers: Any) -> Any:
+    def _quant_plan(self, *consumers: Any, match_low_m: bool = False) -> Any:
         """Return a producer QuantPlan when consumers share one quantized format; None here."""
         return None
 
@@ -809,19 +847,19 @@ class ShortcutDecoder(DecoderModel):
         """Attach producer-side quantization plans once after loading layer views."""
         kind = p["kind"]
         if kind in (_GDP, _GDP_MOE):
-            p["plan_x"] = self._quant_plan(p["gdp_in"])
+            p["plan_x"] = self._quant_plan(p["gdp_in"], match_low_m=True)
         elif kind == _MLP:
-            p["plan_x"] = self._quant_plan(p["up"])
+            p["plan_x"] = self._quant_plan(p["up"], match_low_m=True)
             p["plan_down"] = self._quant_plan(p["down"])
         elif kind == _ATTN_MOE:
-            p["plan_x"] = self._quant_plan(p["qkv"], p.get("idx"))
-            p["plan_o"] = self._quant_plan(p["o"])
+            p["plan_x"] = self._quant_plan(p["qkv"], p.get("idx"), match_low_m=True)
+            p["plan_o"] = self._quant_plan(p["o"], match_low_m=True)
         if kind in (_ATTN_MOE, _GDP_MOE):
             # The router reads the BF16 rows while fc1_latent consumes the quantized rows.
-            p["plan_routed"] = self._quant_plan(p["fc1_latent"])
-            p["plan_shared"] = self._quant_plan(p["shared_up"])
+            p["plan_routed"] = self._quant_plan(p["fc1_latent"], match_low_m=True)
+            p["plan_shared"] = self._quant_plan(p["shared_up"], match_low_m=True)
             p["plan_shared_down"] = self._quant_plan(p["shared_down"])
-            p["plan_fc2"] = self._quant_plan(p["fc2_latent"])
+            p["plan_fc2"] = self._quant_plan(p["fc2_latent"], match_low_m=True)
 
     def build_layer_views(self) -> None:
         """Build matrix views, replay tables, quant plans, and FP32 stream factors."""
@@ -865,7 +903,7 @@ class ShortcutDecoder(DecoderModel):
             }
             self.mtp["kind"] = _ATTN_MOE
             self.mtp["eh"] = self._matrix_view("mtp_eh")
-            self.mtp["plan_eh"] = self._quant_plan(self.mtp["eh"])
+            self.mtp["plan_eh"] = self._quant_plan(self.mtp["eh"], match_low_m=True)
             self.mtp.update(self._attention_views("mtp_"))
             self.mtp.update(self._moe_views("mtp_"))
             self._add_quant_plans(self.mtp)
@@ -1231,30 +1269,19 @@ class ShortcutDecoder(DecoderModel):
     ) -> torch.Tensor:
         """Store every index key and use the selected causal keys on sparse steps."""
         q_picked = None
-        iq_picked = False
-        qkv_bound = p["qkv"]
-        qkv_w = (
-            qkv_bound.keywords.get("weight")
-            if isinstance(getattr(qkv_bound, "keywords", None), dict)
-            else None
-        )
-        split_res = None
+        picked_split = p.get("picked_split") if pick_rows is not None else None
         if (
-            self.nvfp4_kv
+            picked_split is not None
             and not lora_params
             and plan is not None
             and pick_rows is not None
             and not torch.cuda.is_current_stream_capturing()
             and pick_rows.numel() * 4 < x.shape[0]
-            and hasattr(qkv_w, "apply_picked_split")
         ):
-            split_res = qkv_w.apply_picked_split(x, pick_rows, quantized=x_q)
-        if split_res is not None:
-            qkv, q_picked, iq, ik = split_res
-            iq_picked = True
+            qkv, q_picked, iq, ik = picked_split(x, pick_rows, quantized=x_q)
             plan.store(layer, ik)
         else:
-            qkv = self.mm(x, qkv_bound, quantized=x_q)
+            qkv = self.mm(x, p["qkv"], quantized=x_q)
             if lora_params:
                 adapters = self.adapters[str(layer)]
                 start = 0
@@ -1281,7 +1308,6 @@ class ShortcutDecoder(DecoderModel):
                 layer,
                 pick_rows=pick_rows,
                 q_picked=q_picked,
-                iq_picked=iq_picked,
             )
         else:
             out, out_q = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
@@ -1304,19 +1330,21 @@ class ShortcutDecoder(DecoderModel):
         return_quantized: bool = True,
         pick_rows: torch.Tensor | None = None,
         q_picked: torch.Tensor | None = None,
-        iq_picked: bool = False,
     ) -> tuple[torch.Tensor, Any]:
+        plan_o = p.get("plan_o") if return_quantized else None
+        if pick_rows is not None and plan_o is not None:
+            if plan_o.kind != "fp8" or not plan_o.wants(pick_rows.numel()):
+                plan_o = None
         return plan.attend_nvfp4(
             layer,
             qkv,
             iq,
             p["kv_scales"],
             p["inv_kv_scales"],
-            plan_o=None if (pick_rows is not None or not return_quantized) else p.get("plan_o"),
+            plan_o=plan_o,
             return_quantized=True,
             pick_rows=pick_rows,
             q_picked=q_picked,
-            iq_picked=iq_picked,
         )
 
     @staticmethod
@@ -1462,13 +1490,13 @@ class ShortcutDecoder(DecoderModel):
         plan: Any,
         *,
         rag_sizes: list[int] | None = None,
+        wire_bf16: bool = False,
     ) -> tuple[torch.Tensor, Any]:
         """Dispatch fused DEP Lamport reduce-scatter + RMSNorm (+ optional FP8/NVFP4 quant)."""
         rows = rag_sizes[self.dp_rank] if rag_sizes is not None else mixed.shape[0] // self.dp_size
         want_plan = plan is not None and plan.wants(rows)
         if rag_sizes is not None:
             lam = self._dep_lam_rag
-            wire_bf16 = sum(rag_sizes) > 1024 or archs.is_sm107(mixed.device)
             if want_plan and plan.kind == "fp8":
                 return dep_lamport_reducescatter_ragged_rmsnorm_fp8(
                     mixed,
@@ -1507,6 +1535,29 @@ class ShortcutDecoder(DecoderModel):
             )
             return y, (q_data, q_sf)
         return dep_lamport_reducescatter_rmsnorm(mixed, norm_weight, self.eps, lam), None
+
+    def _dep_ragged_rs_norm_q(
+        self,
+        mixed: torch.Tensor,
+        norm_weight: torch.Tensor,
+        plan: Any,
+        sizes: list[int] | None,
+        rag_sizes: list[int] | None,
+    ) -> tuple[torch.Tensor, Any]:
+        """Check capacity on the wire format that the reduction will use."""
+        lam = self._dep_lam_rag
+        if rag_sizes is not None and mixed.dtype == torch.float32 and lam is not None:
+            fused = not self.batch_invariant and lam.latent % 64 == 0
+            wire_bf16 = fused and (sum(rag_sizes) > 1024 or archs.is_sm107(mixed.device))
+            if lam.fits_rs_sizes(rag_sizes, wire_bf16=wire_bf16):
+                if fused:
+                    return self._dep_rs_norm_q(
+                        mixed, norm_weight, plan, rag_sizes=rag_sizes, wire_bf16=wire_bf16
+                    )
+                reduced = dep_lamport_reducescatter_ragged(mixed, rag_sizes, lam)
+                return self._norm_rounded_q(reduced, norm_weight, plan)
+        reduced = reducescatter(mixed, sizes, self.tp_group, self.process_group)
+        return self._norm_rounded_q(reduced, norm_weight, plan)
 
     def _moe_routed_dep_lamport(
         self,
@@ -1572,21 +1623,9 @@ class ShortcutDecoder(DecoderModel):
         mixed = self._call_experts(
             p, latent, ids, weights, x_fp4=x_fp4, release_placement=release_placement
         )
-        if (
-            rag_sizes is not None
-            and mixed.dtype == torch.float32
-            and self._dep_lam_rag is not None
-            and self._dep_lam_rag.fits_rs_sizes(rag_sizes)
-        ):
-            if not self.batch_invariant and self._dep_lam_rag.latent % 64 == 0:
-                fc2_in, fc2_q = self._dep_rs_norm_q(
-                    mixed, p["fc2_norm"], p.get("plan_fc2"), rag_sizes=rag_sizes
-                )
-                return self.mm(fc2_in, p["fc2_latent"], quantized=fc2_q)
-            mixed = dep_lamport_reducescatter_ragged(mixed, rag_sizes, self._dep_lam_rag)
-        else:
-            mixed = reducescatter(mixed, sizes, self.tp_group, self.process_group)
-        fc2_in, fc2_q = self._norm_rounded_q(mixed, p["fc2_norm"], p.get("plan_fc2"))
+        fc2_in, fc2_q = self._dep_ragged_rs_norm_q(
+            mixed, p["fc2_norm"], p.get("plan_fc2"), sizes, rag_sizes
+        )
         return self.mm(fc2_in, p["fc2_latent"], quantized=fc2_q)
 
     def _moe_routed_tp_local(
@@ -1670,20 +1709,9 @@ class ShortcutDecoder(DecoderModel):
             else:
                 mixed = dep_lamport_reducescatter(mixed, self._dep_lam)
         elif self.attn_dp:
-            if (
-                mixed.dtype == torch.float32
-                and self._dep_lam_rag is not None
-                and cand_sizes is not None
-                and self._dep_lam_rag.fits_rs_sizes(cand_sizes)
-            ):
-                if not self.batch_invariant and self._dep_lam_rag.latent % 64 == 0:
-                    fc2_in, fc2_q = self._dep_rs_norm_q(
-                        mixed, p["fc2_norm"], p.get("plan_fc2"), rag_sizes=cand_sizes
-                    )
-                else:
-                    mixed = dep_lamport_reducescatter_ragged(mixed, cand_sizes, self._dep_lam_rag)
-            else:
-                mixed = reducescatter(mixed, sizes, self.tp_group, self.process_group)
+            fc2_in, fc2_q = self._dep_ragged_rs_norm_q(
+                mixed, p["fc2_norm"], p.get("plan_fc2"), sizes, cand_sizes
+            )
         else:
             mixed = tp_reduce(mixed)
         if fc2_in is None:
@@ -1732,6 +1760,9 @@ class ShortcutDecoder(DecoderModel):
             and supports_wide_residual_reads(streams, pending, reads)
         ):
             rows = streams.shape[0]
+            # The plain residual read admits widths that the quantized epilogue rejects.
+            if streams.shape[-1] % 64:
+                plans = (None, None)
             active: list[Any] = [
                 (p if (p is not None and p.wants(rows)) else None) for p in plans[: len(reads)]
             ]
@@ -2631,6 +2662,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             and getattr(self.model, "dp_size", 1) > 1
             and cfg.vocab_size % self.model.dp_size == 0
             and self.lm_head.weight.dtype == torch.float8_e4m3fn
+            # Both Lamport projections use cuBLAS, even with a CuTe ordinary head.
+            and cublas_fp8_aligned(cfg.vocab_size // self.model.dp_size, cfg.hidden_size)
         ):
             from tensorrt_llm._torch.modules.linear import TensorParallelMode
             from tensorrt_llm.mapping import Mapping

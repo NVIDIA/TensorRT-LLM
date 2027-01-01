@@ -1,10 +1,9 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The repeated prediction layer and shared vocabulary used by the one-model MTP worker."""
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -17,10 +16,6 @@ from .kernels.dense.mtp_eh_norm import supports_mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm import mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm_fp8 import mtp_embed_eh_norm_fp8
 from .ops.norm.mtp_embed_eh_norm_nvfp4 import mtp_embed_eh_norm_nvfp4
-
-# Run MTP step-0 sparse attention and o_proj only on picked rows (default on).
-# Set "0" to force full-batch MTP step-0 attention for A/B profiling.
-_MTP_PICK_ATTN = os.environ.get("TLLM_SHORTCUT_MTP_PICK_ATTN", "1") != "0"
 
 
 def _embed_eh_norm_q(
@@ -63,12 +58,16 @@ def _embed_eh_norm_q(
 
 
 class DraftLayer:
-    # forward takes `pick_rows`: attention runs on every row, MoE + final norm on `pick_rows` only.
+    # Always store every KV and index key. Only the selected query outputs reach the MoE.
     supports_pick_rows = True
 
     def __init__(self, core: Any, logits_processor: Any) -> None:
         self.core = core
         self.shared_head = logits_processor
+
+    @property
+    def draft_row_pick_enabled(self) -> bool:
+        return self.core.mtp_pick_rows
 
     def __call__(
         self,
@@ -150,11 +149,9 @@ class DraftLayer:
         layer = core.num_layers
         attn_in, attn_in_q = core._norm_rounded_q(x, weights["norm_in"], weights.get("plan_x"))
         use_pick_attn = (
-            _MTP_PICK_ATTN
-            and pick_rows is not None
+            pick_rows is not None
+            and core.mtp_pick_attention
             and md.num_contexts > 0
-            and core.nvfp4_kv
-            and not core.batch_invariant
             and not torch.cuda.is_current_stream_capturing()
             and pick_rows.numel() < x.shape[0]
         )

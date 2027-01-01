@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Rubin (SM107) 1-hop CuTe DSL self-clean DEP2/DEP4 Lamport collectives.
 
@@ -30,6 +30,7 @@ from cutlass import BFloat16, Float32, Int8, Int16, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm.logger import logger
 
@@ -976,7 +977,6 @@ def _build_sc_ring(
     mapping, max_rows: int, buf_bytes: int, sentinel: int, device: torch.device
 ) -> RubinDepScRing | None:
     from tensorrt_llm._ipc_utils import can_access_peer, cuda
-    from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
 
     rank, world = mapping.tp_rank, mapping.tp_size
@@ -1024,13 +1024,19 @@ def _build_sc_ring(
 def build_rubin_dep_sc_rings(
     mapping, latent: int, topk: int, max_rows: int, device: torch.device
 ) -> RubinDepScRings | None:
-    """Build 4-slot self-clean IPC rings for Rubin SM107 DEP2/DEP4 RS+RMSNorm (and optional AG)."""
+    """All TP ranks agree on the optional ring before its first peer-access collective."""
     from ..rubin_tcgen05 import is_sm107
 
-    if not USE_RUBIN_DEP_SC_RS or not is_sm107(device):
-        return None
     rank, world = mapping.tp_rank, mapping.tp_size
-    if world not in (2, 4) or latent % 64 != 0 or max_rows <= 0 or topk <= 0 or topk > 32:
+    eligible = (
+        USE_RUBIN_DEP_SC_RS
+        and is_sm107(device)
+        and world in (2, 4)
+        and latent % 64 == 0
+        and max_rows > 0
+        and 0 < topk <= 32
+    )
+    if not all(Distributed.get(mapping).tp_allgather(eligible)):
         return None
     try:
         rs_buf_bytes = world * max_rows * latent * 4

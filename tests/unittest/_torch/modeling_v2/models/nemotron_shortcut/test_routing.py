@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import replace
@@ -10,7 +10,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextCo
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_encoder_features
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import _nvfp4_weights, archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
     build_manifest,
@@ -640,6 +640,55 @@ def test_sm90_bf16_rejects_attention_dp8() -> None:
         _route(None, 8, 2, attn_dp=True, capability=(9, 0))
 
 
+@pytest.mark.parametrize("capability", [(10, 3), (10, 7)])
+def test_nvfp4_fp8_backend_alignment(
+    monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
+) -> None:
+    def select(shared: int = 512, vocab: int = 512, fp8: str = "up", attn_dp: bool = False) -> type:
+        def shared_recipe(model: ModelConfig) -> None:
+            # Keep the other projection in BF16 so it cannot mask the failing stride.
+            recipe = model.quant_config_dict
+            assert recipe is not None and model.quant_config.exclude_modules is not None
+            for key in list(recipe):
+                if "shared_experts" not in key:
+                    continue
+                if key.endswith(f".{fp8}_proj"):
+                    recipe[key] = QuantConfig(quant_algo="FP8")
+                else:
+                    del recipe[key]
+                    model.quant_config.exclude_modules.append(key)
+
+        return _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=capability,
+            settings={"moe_shared_expert_intermediate_size": shared, "vocab_size": vocab},
+            state="float16",
+            spec=_mtp(2),
+            mutate=shared_recipe,
+            attn_dp=attn_dp,
+        )
+
+    for projection in ("up", "down"):
+        assert select(fp8=projection)
+        with pytest.raises(
+            NoTarget, match=rf"shared_experts\.{projection}_proj\.weight: local FP8"
+        ):
+            select(shared=520, fp8=projection)
+    with pytest.raises(NoTarget, match="local FP8 rows and columns"):
+        select(shared=288)  # Local width 72 fits low-M MMA, not the prefill fallback.
+    assert select(shared=288, vocab=544, attn_dp=True)
+    monkeypatch.setattr(_nvfp4_weights, "_fp8_per_tensor_uses_cute_dsl_sm107", lambda: False)
+    with pytest.raises(NoTarget, match="lm_head: local FP8"):
+        select(vocab=544)
+    if capability == (10, 7):
+        monkeypatch.setattr(_nvfp4_weights, "_fp8_per_tensor_uses_cute_dsl_sm107", lambda: True)
+        assert select(vocab=544)
+        with pytest.raises(NoTarget, match="lm_head: local FP8"):
+            select(vocab=520)
+
+
 def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
     """SM90 FP8 projections and lm_head must be rejected in routing/planning before allocating."""
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.weights import (
@@ -870,6 +919,26 @@ def test_sm107_rejects_online_expert_placement(quant: QuantAlgo, world: int, att
     lb = MoeLoadBalancerConfig(num_slots=16 + world, layer_updates_per_iter=1)
     with pytest.raises(NoTarget, match="Online expert placement is not validated on SM"):
         _route(quant, world, 1, attn_dp=attn_dp, capability=(10, 7), moe_load_balancer=lb)
+
+
+@pytest.mark.parametrize("state", ["auto", "float16", "float32"])
+def test_sm107_mixed_requires_static_fp8_scales(state: str) -> None:
+    def select(**kwargs):
+        return _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=archs.SM_107,
+            state=state,
+            spec=_mtp(2) if state != "float32" else None,
+            **kwargs,
+        )
+
+    assert select().__name__ == "ShortcutNvfp4Sm107ForCausalLM"
+    with pytest.raises(NoTarget, match="SM107.*force_dynamic_quantization=True"):
+        select(force_dynamic_quantization=True)
+    with pytest.raises(NoTarget, match="SM107.*force_dynamic_quantization=True"):
+        select(mutate=lambda model: setattr(model, "force_dynamic_quantization", True))
 
 
 @pytest.mark.parametrize("media", [False, True], ids=["causal_lm", "vlm"])

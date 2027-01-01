@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Fast causal top-k selection from caller-owned FP16 index scores."""
 
@@ -58,6 +58,17 @@ class IndexTopkRowsFp16(OpWrapper):
                 width=544, topk=512, lengths=(10, 540), row_starts=(8, 16), sorting="ascending"
             ),
         ),
+        Cell(
+            why="warm long windows with nonzero starts and extra row padding on Rubin",
+            spec=dict(
+                width=98304,
+                topk=512,
+                lengths=(98304, 19, 97999, 515) * 32,
+                row_starts=(8, 16, 24, 4) * 32,
+                padding=64,
+                sorting=None,
+            ),
+        ),
     )
 
     def __call__(
@@ -68,8 +79,9 @@ class IndexTopkRowsFp16(OpWrapper):
         *,
         row_starts: torch.Tensor | None = None,
         sorting: str | None = None,
+        starts_at_zero: bool = False,
     ) -> torch.Tensor:
-        starts = torch.zeros_like(lengths) if row_starts is None else row_starts
+        """Set ``starts_at_zero`` only for a reusable view of known zero offsets."""
         fastpath = (
             _sm107_topk_fastpath()
             if (
@@ -86,8 +98,30 @@ class IndexTopkRowsFp16(OpWrapper):
         if fastpath is not None:
             gvr_host, selfsampling_topk_varlen_ready, selfsampling_topk_run_varlen = fastpath
             n, width = logits.shape
-            npad = logits.stride(0) if n > 1 else width
-            if npad % 8 == 0:
+            npad = logits.stride(0)
+            if npad % 8 == 0 and n <= gvr_host._PREFILL_ROW_SLAB:
+                if (
+                    (row_starts is None or starts_at_zero)
+                    and n <= 512
+                    and selfsampling_topk_varlen_ready(
+                        logits,
+                        indices,
+                        next_n=1,
+                        compress_ratio=1,
+                        max_seq_len=width,
+                        deterministic=False,
+                    )
+                ):
+                    selfsampling_topk_run_varlen(
+                        logits,
+                        lengths,
+                        indices,
+                        next_n=1,
+                        compress_ratio=1,
+                        max_seq_len=width,
+                        deterministic=False,
+                    )
+                    return indices
                 tier = (
                     0
                     if (128 <= n <= 1024 and width >= 196608)
@@ -117,6 +151,7 @@ class IndexTopkRowsFp16(OpWrapper):
                             )
                         if lg is not None:
                             _, fn_t, (scap_t, cmp_t), tail_t = lc
+                            starts = torch.zeros_like(lengths) if row_starts is None else row_starts
                             fn_t(
                                 lg,
                                 lengths,
@@ -137,33 +172,11 @@ class IndexTopkRowsFp16(OpWrapper):
                                 *tail_t,
                             )
                             return indices
-                if (
-                    row_starts is None
-                    and n <= 512
-                    and selfsampling_topk_varlen_ready(
-                        logits,
-                        indices,
-                        next_n=1,
-                        compress_ratio=1,
-                        max_seq_len=width,
-                        deterministic=False,
-                    )
-                ):
-                    selfsampling_topk_run_varlen(
-                        logits,
-                        lengths,
-                        indices,
-                        next_n=1,
-                        compress_ratio=1,
-                        max_seq_len=width,
-                        deterministic=False,
-                    )
-                    return indices
         # FP16 prefill top-k supports only deterministic=False, sorting=None; sort ascending
         # in-place when requested while keeping -1 tail pads at the end of each row.
         _prefill_topk()(
             logits,
-            starts,
+            torch.zeros_like(lengths) if row_starts is None else row_starts,
             lengths,
             indices,
             deterministic=False,
@@ -183,7 +196,9 @@ class IndexTopkRowsFp16(OpWrapper):
         *,
         row_starts: torch.Tensor | None = None,
         sorting: str | None = None,
+        starts_at_zero: bool = False,
     ) -> torch.Tensor:
+        """Read the actual offsets independently of the ``starts_at_zero`` hint."""
         result = torch.full_like(indices, -1)
         topk = indices.shape[1]
         for row, length in enumerate(lengths.tolist()):
@@ -208,6 +223,7 @@ class IndexTopkRowsFp16(OpWrapper):
         *,
         row_starts: torch.Tensor | None = None,
         sorting: str | None = None,
+        starts_at_zero: bool = False,
     ) -> None:
         assert logits.dtype == torch.float16 and logits.stride(1) == 1
         assert logits.stride(0) % 8 == 0, "FP16 top-k scores require 16-byte-aligned rows"
@@ -225,6 +241,8 @@ class IndexTopkRowsFp16(OpWrapper):
                 and row_starts.is_contiguous()
                 and row_starts.numel() == lengths.numel()
             )
+            if starts_at_zero:
+                assert not row_starts.count_nonzero()
         assert sorting in (None, "ascending")
 
 

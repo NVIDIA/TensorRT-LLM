@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Mixed-precision text-generation ModelCore for Rubin (SM107)."""
 
@@ -12,12 +12,15 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm.logger import logger
 
 from .. import archs
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM, bind_projection
 from ..ops.moe.nvfp4_fused_moe import _F32_MAX_RECIP_NORMAL, _F32_MIN_NORMAL
 from .ops import (
     Fp8Projection,
+    MergedOutput,
     Nvfp4Projection,
     fused_nvfp4_experts,
     grouped_quantized_experts,
@@ -28,9 +31,6 @@ from .ops import (
 )
 from .weights import load, plan_weights
 
-# Diagnostic A/B switch (default on; set "0" to profile eager Attention-DP prefill vs BreakableCUDAGraph).
-_SM107_BREAKABLE_ADP = os.environ.get("TLLM_SHORTCUT_SM107_BREAKABLE_ADP", "1") != "0"
-
 
 class Nvfp4Sm107Decoder(ShortcutDecoder):
     def __init__(self, model_config: Any) -> None:
@@ -39,11 +39,10 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
         self.nvfp4_kv = self.quant_config.quant_mode.has_fp4_kv_cache()
         self.weight_manifest, self.logical_shapes, self.projections = plan_weights(model_config)
         super().__init__(model_config)
-        if self.attn_dp and not _SM107_BREAKABLE_ADP:
-            self.supports_prefill_cuda_graph = False
         # Batch-invariant runs keep one kernel for every row count. Context-only
         # disaggregated servers run only prefills and skip decode-row autotuning.
         ctx_only = os.getenv("TRTLLM_DISAGG_ROLE") == "context"
+        self.enable_pdl = get_env_enable_pdl()
         self.nvfp4_low_m = not self.batch_invariant and not ctx_only and nvfp4_low_m_available()
         self.merge_fp8_inputs = not self.batch_invariant and not ctx_only and self.tp_size <= 1
 
@@ -77,6 +76,8 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
                 if isinstance(part, Nvfp4Projection):
                     part.high_m_preq = part.low_m and "shared" not in name
                     part.fixed_cutlass = replicated
+                else:
+                    part.use_pdl = self.enable_pdl
             parts.append(part)
         view = parts[0] if len(parts) == 1 else parts
         return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
@@ -174,9 +175,9 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
             plan_down=plan_down,
         )
 
-    def _quant_plan(self, *consumers: Any) -> Any:
+    def _quant_plan(self, *consumers: Any, match_low_m: bool = False) -> Any:
         # Batch-invariant runs keep the separate quantizers at their fixed launch shapes.
-        return None if self.batch_invariant else quant_plan(consumers)
+        return None if self.batch_invariant else quant_plan(consumers, match_low_m=match_low_m)
 
     def _moe_views(self, prefix: str) -> dict[str, Any]:
         views = super()._moe_views(prefix)
@@ -226,3 +227,17 @@ class ShortcutNvfp4Sm107ForCausalLM(ShortcutForCausalLM):
     decoder_cls = Nvfp4Sm107Decoder
     weight_loader = staticmethod(load)
     supports_nvfp4_kv_cache = True
+
+    def cache_derived_state(self) -> None:
+        super().cache_derived_state()
+        # Reserve draft-only copies before the engine sizes the KV cache.
+        core = self.model
+        if not (self.draft_model is not None and core.merge_fp8_inputs and core.mtp_pick_attention):
+            return
+        qkv = core.mtp["qkv"].keywords.get("weight")
+        if isinstance(qkv, MergedOutput):
+            try:
+                if qkv.state.ensure_picked_split_weights():
+                    core.mtp["picked_split"] = qkv.apply_picked_split
+            except torch.cuda.OutOfMemoryError:
+                logger.warning("Insufficient memory for split draft weights. Use full projections.")

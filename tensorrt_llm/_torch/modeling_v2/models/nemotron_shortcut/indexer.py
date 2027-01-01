@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Plan causal dot-product selection over the one-head, paged index-key cache."""
 
@@ -47,11 +47,11 @@ from .ops.attention.union_sparse_attention import (
 _PREFILL_ROWS = 16
 _DECODE_ROWS = 16
 _SCORE_COLS = 64
-# Score-buffer byte budget per prefill pass (default unset: 6 GiB on >=200 GiB GPUs, else 1 GiB).
-# Set a byte count to tune prefill score memory vs. pass count.
+# The default 1 GiB score budget limits temporary memory per prefill pass on long prompts.
+# Use a smaller positive byte count to save memory or a larger one to run fewer passes.
+# Each pass needs at least one tile, or one row for picked queries.
 _PREFILL_SCORE_BYTES_ENV = int(os.environ.get("TLLM_SHORTCUT_PREFILL_SCORE_BYTES", "0"))
-_PREFILL_SCORE_BYTES = 1 << 30
-_LARGE_GPU_PREFILL_SCORE_BYTES = 6 << 30
+_PREFILL_SCORE_BYTES = _PREFILL_SCORE_BYTES_ENV if _PREFILL_SCORE_BYTES_ENV > 0 else 1 << 30
 _DECODE_SCORE_BYTES = 1400 * (1 << 20)
 _UNION_BLOCK_N = 64
 _CONTEXT_BLOCK_N = 128
@@ -289,10 +289,14 @@ def _run_unsorted_topk(
     lengths: torch.Tensor,
     indices: torch.Tensor,
     row_starts: torch.Tensor | None = None,
+    *,
+    starts_at_zero: bool = False,
 ) -> torch.Tensor:
     """Dispatch unsorted causal top-k to the single-format FP16 or FP32 OpWrapper."""
     if logits.dtype == torch.float16:
-        return index_topk_rows_fp16(logits, lengths, indices, row_starts=row_starts, sorting=None)
+        return index_topk_rows_fp16(
+            logits, lengths, indices, row_starts=row_starts, starts_at_zero=starts_at_zero
+        )
     return index_topk_rows_unsorted(logits, lengths, indices, row_starts=row_starts)
 
 
@@ -495,6 +499,59 @@ class IndexPlan:
                 )
         return indices[:n] if out is None else out
 
+    def _picked_indices(
+        self,
+        layer: int,
+        queries: torch.Tensor,
+        requests: torch.Tensor,
+        lengths: torch.Tensor,
+        width: int,
+    ) -> torch.Tensor:
+        """Reuse one score slab. Each tile uses one request's page table."""
+        m = queries.shape[0]
+        device = queries.device
+        dtype = torch.float16 if self.fp16_logits else torch.float32
+        stride = _logits_stride(width, self.fp16_logits, archs.is_sm107(device))
+        capacity = min(m, max(1, _PREFILL_SCORE_BYTES // (stride * dtype.itemsize)))
+        logits = torch.empty((capacity, stride), dtype=dtype, device=device)[:, :width]
+        indices = torch.empty((m, self.topk), dtype=torch.int32, device=device)
+        starts = torch.arange(capacity, dtype=torch.int32, device=device)
+        sizes = torch.ones_like(starts)
+        num_sms = self.num_sms or torch.cuda.get_device_properties(device).multi_processor_count
+        for first in range(0, m, capacity):
+            n = min(capacity, m - first)
+            rows = slice(first, first + n)
+            self._score_pass(
+                layer,
+                queries[rows],
+                requests[rows],
+                lengths[rows],
+                starts[:n],
+                sizes[:n],
+                logits[:n],
+                min(triton.cdiv(16 * num_sms, n), triton.cdiv(width, _SCORE_COLS)),
+                8 if self.layout.nvfp4_index else _DECODE_ROWS,
+                is_decode=True,
+            )
+            if self.batch_invariant:
+                _run_sorted_topk(logits[:n], lengths[rows], indices[rows])
+            else:
+                _run_unsorted_topk(logits[:n], lengths[rows], indices[rows])
+        return indices
+
+    def _fp8_output(self, q: torch.Tensor, plan_o: Any) -> torch.Tensor | None:
+        if (
+            plan_o is not None
+            and plan_o.kind == "fp8"
+            and plan_o.wants(q.shape[0])
+            and self.topk >= 64
+            and q.dtype == torch.bfloat16
+        ):
+            return torch.empty(
+                (q.shape[0], q.shape[1] * q.shape[2]), dtype=torch.float8_e4m3fn, device=q.device
+            )
+        return None
+
     def attend_nvfp4(
         self,
         layer: int,
@@ -507,7 +564,6 @@ class IndexPlan:
         return_quantized: bool = False,
         pick_rows: torch.Tensor | None = None,
         q_picked: torch.Tensor | None = None,
-        iq_picked: bool = False,
     ) -> Any:
         """Append K/V to their packed pages and attend to the selected tokens in those pages."""
         k_data, v_data, k_scales, v_scales = self.layout.nvfp4_planes[layer]
@@ -516,7 +572,7 @@ class IndexPlan:
         heads = qkv.view(qkv.shape[0], -1, head_dim)
         if q_picked is not None:
             k, v = heads.split((kv_heads, kv_heads), dim=1)
-            q = q_picked.view(q_picked.shape[0], -1, head_dim)
+            q = q_picked.unflatten(-1, (-1, head_dim))
         else:
             q, k, v = heads.split((heads.shape[1] - 2 * kv_heads, kv_heads, kv_heads), dim=1)
         self.nvfp4_kv_store(
@@ -551,35 +607,9 @@ class IndexPlan:
                 cols = torch.arange(self.topk, dtype=torch.int32, device=q.device)
                 sel_p = torch.where(cols[None, :] < lens_p[:, None], cols[None, :], -1)
             else:
-                iq_p = index_q if iq_picked else index_q.index_select(0, pick_rows)
-                l_dtype = torch.float16 if self.fp16_logits else torch.float32
-                l_stride = _logits_stride(max_len_p, self.fp16_logits, archs.is_sm107(q.device))
-                logits_p = torch.empty((m, l_stride), dtype=l_dtype, device=q.device)[:, :max_len_p]
-                num_sms = (
-                    self.num_sms or torch.cuda.get_device_properties(q.device).multi_processor_count
-                )
-                splits_p = min(
-                    triton.cdiv(16 * num_sms, max(1, m)), triton.cdiv(max_len_p, _SCORE_COLS)
-                )
-                # Both scorers use the first row's page table for the entire tile.
-                # Adjacent picked rows can belong to different requests.
-                self._score_pass(
-                    layer,
-                    iq_p,
-                    reqs_p,
-                    lens_p,
-                    torch.arange(m, dtype=torch.int32, device=q.device),
-                    torch.ones(m, dtype=torch.int32, device=q.device),
-                    logits_p,
-                    splits_p,
-                    8 if self.layout.nvfp4_index else _DECODE_ROWS,
-                    is_decode=True,
-                )
-                sel_p = torch.empty((m, self.topk), dtype=torch.int32, device=q.device)
-                if self.batch_invariant:
-                    _run_sorted_topk(logits_p, lens_p, sel_p)
-                else:
-                    _run_unsorted_topk(logits_p, lens_p, sel_p, None)
+                iq_p = index_q if q_picked is not None else index_q.index_select(0, pick_rows)
+                sel_p = self._picked_indices(layer, iq_p, reqs_p, lens_p, max_len_p)
+            fp8_out = self._fp8_output(q_p, plan_o) if return_quantized else None
             flat_p = self.nvfp4_sparse_gqa(
                 q_p,
                 k_data,
@@ -593,9 +623,11 @@ class IndexPlan:
                 page_size,
                 head_dim**-0.5,
                 batch_invariant=self.batch_invariant,
+                fp8_out=fp8_out,
+                fp8_scale=plan_o.scale if fp8_out is not None else None,
                 enable_pdl=self.enable_pdl,
             ).flatten(1)
-            return (flat_p, None) if return_quantized else flat_p
+            return (flat_p, fp8_out) if return_quantized else flat_p
         if self.union and self._union_ready(q, planes, page_size):
             flat_out, fp8_out = self._attend_union(
                 layer, q, index_q, planes, page_size, head_dim, plan_o=plan_o
@@ -796,7 +828,13 @@ class IndexPlan:
                     work.block_m,
                     is_decode=True,
                 )
-                _run_unsorted_topk(logits[:n_local], sp.lengths, indices[:n_local], None)
+                _run_unsorted_topk(
+                    logits[:n_local],
+                    sp.lengths,
+                    indices[:n_local],
+                    row_starts[:n_local],
+                    starts_at_zero=True,
+                )
                 selected = selection_lamport_allgather(
                     indices[:n_local, : self.topk],
                     sp.lam,
@@ -826,27 +864,13 @@ class IndexPlan:
                 work.block_m,
                 is_decode=work.is_decode,
             )
-            _run_unsorted_topk(logits[:n], lengths, indices, None if work.is_decode else row_starts)
+            _run_unsorted_topk(
+                logits[:n], lengths, indices, row_starts, starts_at_zero=work.is_decode
+            )
 
             if tiles.per_row:
                 q_slice = q[rows]
-                use_fp8_o = (
-                    plan_o is not None
-                    and plan_o.kind == "fp8"
-                    and plan_o.wants(n)
-                    and len(self.passes) == 1
-                    and self.topk >= 64
-                    and q_slice.dtype == torch.bfloat16
-                )
-                fp8_out = (
-                    torch.empty(
-                        (n, q_slice.shape[1] * head_dim),
-                        dtype=torch.float8_e4m3fn,
-                        device=q.device,
-                    )
-                    if use_fp8_o
-                    else None
-                )
+                fp8_out = self._fp8_output(q_slice, plan_o) if len(self.passes) == 1 else None
                 result = self.nvfp4_sparse_gqa(
                     q_slice,
                     *planes,
@@ -1320,19 +1344,7 @@ class IndexState:
         fused = items and _context_kernel.supports_fused(device, height, self.topk)
         prefix = [kv - n for kv, n in zip(kv_lens, seq_lens)] if items else []
         stride = _logits_stride(width, fp16_logits, archs.is_sm107(device))
-        score_bytes = (
-            _PREFILL_SCORE_BYTES_ENV
-            if _PREFILL_SCORE_BYTES_ENV > 0
-            else (
-                _LARGE_GPU_PREFILL_SCORE_BYTES
-                if (
-                    device.type == "cuda"
-                    and torch.cuda.get_device_properties(device).total_memory >= (200 << 30)
-                )
-                else _PREFILL_SCORE_BYTES
-            )
-        )
-        budget = max(tile_m, score_bytes // ((2 if fp16_logits else 4) * stride))
+        budget = max(tile_m, _PREFILL_SCORE_BYTES // ((2 if fp16_logits else 4) * stride))
         passes = []
         first = 0
         while first < len(tiles):

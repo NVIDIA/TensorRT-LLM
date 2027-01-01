@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Certified-cell and edge-case tests for SmallMNvfp4Moe and SmallMNvfp4PreQMoe."""
 
@@ -134,6 +134,11 @@ def test_small_m_nvfp4_moe_cells(cell: Cell, certifying: Callable[..., None]) ->
         flat_args = (*args[:4], args[4].reshape(-1), *args[5:8], args[8].reshape(-1), *args[9:])
         ref_flat = small_m_nvfp4_moe.reference(*flat_args, out_features, s["ep_rank"], CLAMP)
         assert torch.equal(ref, ref_flat)
+        short_scales = args[4].flatten()[:-1]
+        with pytest.raises(AssertionError):
+            small_m_nvfp4_moe.is_valid(
+                *args[:4], short_scales, *args[5:], out_features, s["ep_rank"], CLAMP
+            )
 
 
 @pytest.mark.parametrize("cell", small_m_nvfp4_preq_moe.CELLS, ids=lambda c: c.why[:48])
@@ -214,6 +219,34 @@ def test_small_m_nvfp4_preq_moe_cells(cell: Cell, certifying: Callable[..., None
             CLAMP,
         )
         assert torch.equal(ref, ref_flat)
+
+
+def test_small_m_scale_and_alignment_guards() -> None:
+    def offset(tensor: torch.Tensor, elements: int) -> torch.Tensor:
+        buf = tensor.new_empty(tensor.numel() + elements)
+        return buf[elements:].view_as(tensor).copy_(tensor)
+
+    args = _make_problem(1, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=13)
+    x, ids, scores, up_q, up_s, up_inv, up_alpha, *down = args
+    tail = (256, 0, CLAMP)
+    bad_weight = (x, ids, scores, offset(up_q, 16), *args[4:], *tail)
+    with validating(small_m_nvfp4_moe):
+        with pytest.raises(AssertionError):
+            small_m_nvfp4_moe(*args[:5], up_inv.repeat(2), *args[6:], *tail)
+        with pytest.raises(AssertionError):
+            small_m_nvfp4_moe(*bad_weight)
+    with pytest.raises(ValueError, match="up_weight must be 32-byte aligned"):
+        small_m_nvfp4_moe(*bad_weight)
+
+    x_q, x_sf = fp4_quantize(x, up_inv, 16, False, False)
+    rest = (ids, scores, up_q, up_s, up_alpha, *down, *tail)
+    ref = small_m_nvfp4_preq_moe.reference(x_q, x_sf, *rest)
+    # A direct launch can realign activations, but not the packed expert weights.
+    for q, sf in ((offset(x_q, 8), x_sf), (x_q, offset(x_sf, 1))):
+        with validating(small_m_nvfp4_preq_moe), pytest.raises(AssertionError):
+            small_m_nvfp4_preq_moe(q, sf, *rest)
+        out = small_m_nvfp4_preq_moe(q, sf, *rest)
+        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 def test_small_m_empty_local_experts_and_skewed_cuda_graph() -> None:

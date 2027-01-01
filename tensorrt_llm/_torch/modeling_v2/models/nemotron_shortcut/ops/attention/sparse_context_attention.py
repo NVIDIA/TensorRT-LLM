@@ -1,11 +1,10 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Sparse context attention over decoded FP16 K/V, with separate or fused union packing."""
 
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 import triton
@@ -31,14 +30,9 @@ from ...kernels.attention.sparse_context_attention import (
     supports,
 )
 
-# Enabled by default on Rubin. Disable it to compare against the separate union and pack kernels.
-_SM107_FUSED_UNION_PACK = os.environ.get("TLLM_SHORTCUT_SM107_FUSED_UNION_PACK", "1") != "0"
-
 
 def supports_fused(device: torch.device, rows: int, topk: int) -> bool:
-    return (
-        _SM107_FUSED_UNION_PACK and archs.is_sm107(device) and supports_fused_union_pack(rows, topk)
-    )
+    return archs.is_sm107(device) and supports_fused_union_pack(rows, topk)
 
 
 def _validate_kv_scales(kv_scale_quant_orig: torch.Tensor, device: torch.device) -> None:
@@ -192,6 +186,7 @@ class SparseContextAttention(OpWrapper):
     For every item ``i``, attends context rows ``item_row0[i] .. + item_rows[i]`` over positions
     in ``union[i, :union_count[i]]`` masked by ``bits[r]``, applying second-level K/V scales
     ``kv_scale_quant_orig[1]`` and ``kv_scale_quant_orig[2]``, and writes BF16 ``output``.
+    Empty selections produce zeros. Rows outside the items keep their input values.
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
@@ -290,19 +285,22 @@ class SparseContextAttention(OpWrapper):
         output: torch.Tensor,
         **config,
     ) -> torch.Tensor:
-        """Compute FP32 sparse attention reference; ``output`` and ``config`` are ignored."""
-        del output, config
-        n, num_heads, head_dim = q.shape
+        """Update only the covered rows of an independent FP32 copy. Ignore kernel tuning options."""
+        del config
+        _, num_heads, head_dim = q.shape
         kv_heads = kv.shape[2]
         heads = num_heads // kv_heads
-        res = torch.zeros(n, num_heads, head_dim, dtype=torch.float32, device=q.device)
+        res = output.to(dtype=torch.float32, copy=True)
         k_scale = kv_scale_quant_orig[1].float()
         v_scale = kv_scale_quant_orig[2].float()
         with true_fp32_matmul():
             for i in range(item_row0.numel()):
                 first, count = int(item_row0[i]), int(union_count[i])
                 n_rows = int(item_rows[i])
-                if count <= 0 or n_rows <= 0:
+                if n_rows <= 0:
+                    continue
+                if count <= 0:
+                    res[first : first + n_rows].zero_()
                     continue
                 rows = torch.arange(first, first + n_rows, device=q.device)
                 pos = union[i, :count].long()
@@ -367,7 +365,7 @@ class SparseContextAttention(OpWrapper):
 
 
 class FusedSparseContextAttention(OpWrapper):
-    """Pack per-row selections directly into attention tiles without a global union bitmap."""
+    """Pack selections into attention tiles. Preserve output rows outside the items."""
 
     ARCHS = frozenset({Arch.SM_107})
     CELLS = (
@@ -444,9 +442,9 @@ class FusedSparseContextAttention(OpWrapper):
         *,
         use_pdl: bool,
     ) -> torch.Tensor:
-        """Attend to each row's selected positions in FP32, without constructing a union."""
-        del lengths, max_width, output, use_pdl
-        result = torch.zeros_like(q, dtype=torch.float32)
+        """Compute the covered rows in FP32 without the packer's bounds or launch options."""
+        del lengths, max_width, use_pdl
+        result = output.to(dtype=torch.float32, copy=True)
         kv_heads, dim = kv.shape[2:]
         k_scale, v_scale = kv_scale_quant_orig[1:3]
         with true_fp32_matmul():

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Contract and parity tests for MtpEmbedEhNorm, MtpEmbedEhNormFp8, and MtpEmbedEhNormNvfp4."""
 
@@ -14,6 +14,11 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
     TIE_WINDOW,
     Fp4Quantize,
     fp4_quantize,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.dense.mtp_eh_norm import (
+    QUANT_FP8,
+    QUANT_NVFP4,
+    supports_mtp_embed_eh_norm,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.norm.mtp_embed_eh_norm import (
     mtp_embed_eh_norm,
@@ -81,6 +86,15 @@ def _make_inputs(
     return ids, emb_w, hidden, enorm, hnorm
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA tensors")
+def test_mtp_embed_eh_norm_scalar_scale() -> None:
+    inputs = _make_inputs(1, 8, 64, False, torch.device("cuda"), seed=9)
+    scale = torch.tensor(2.5, dtype=torch.float32, device="cuda")
+    for quant, op in ((QUANT_FP8, mtp_embed_eh_norm_fp8), (QUANT_NVFP4, mtp_embed_eh_norm_nvfp4)):
+        assert supports_mtp_embed_eh_norm(*inputs, quant=quant, q_scale=scale)
+        op.is_valid(*inputs, 1e-6, scale)
+
+
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", mtp_embed_eh_norm.CELLS, ids=lambda c: c.why)
 def test_mtp_embed_eh_norm_certified_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
@@ -144,7 +158,8 @@ def test_mtp_embed_eh_norm_fp8_certified_cells(cell: Cell, certifying: Callable[
         spec["rows"], spec["vocab"], spec["h"], spec["strided"], dev, seed=23
     )
     q_scale = torch.tensor([0.05], dtype=torch.float32, device=dev)
-    got_bf16, got_fp8 = mtp_embed_eh_norm_fp8(ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale)
+    scale = q_scale.squeeze() if spec["strided"] else q_scale
+    got_bf16, got_fp8 = mtp_embed_eh_norm_fp8(ids, emb_w, hidden, enorm, hnorm, 1e-6, scale)
     ref_bf16, ref_fp8 = mtp_embed_eh_norm_fp8.reference(
         ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale
     )
@@ -170,9 +185,8 @@ def test_mtp_embed_eh_norm_nvfp4_certified_cells(
         rows, spec["vocab"], h, spec["strided"], dev, seed=37
     )
     q_scale = torch.tensor([3.25], dtype=torch.float32, device=dev)
-    got_bf16, got_q, got_sf = mtp_embed_eh_norm_nvfp4(
-        ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale
-    )
+    scale = q_scale.squeeze() if spec["strided"] else q_scale
+    got_bf16, got_q, got_sf = mtp_embed_eh_norm_nvfp4(ids, emb_w, hidden, enorm, hnorm, 1e-6, scale)
     ref_bf16, ref_q, ref_sf = mtp_embed_eh_norm_nvfp4.reference(
         ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale
     )

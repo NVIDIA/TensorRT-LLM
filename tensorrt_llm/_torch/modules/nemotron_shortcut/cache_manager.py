@@ -1,8 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Nemotron Shortcut GDP state and sparse-attention index pages for the hybrid executor.
 
-Storage precision controls on Blackwell (SM100/SM103):
+Storage precision controls on Blackwell (SM100/SM103) and Rubin (SM107):
 - Packed NVFP4 index keys: enabled by default (``TLLM_SHORTCUT_NVFP4_INDEX_KEY=1``) for
   aggregated serving when ``index_head_dim`` is in ``(64, 128, 256)`` and ``tokens_per_block``
   is in ``(32, 64, 128)``. Set ``TLLM_SHORTCUT_NVFP4_INDEX_KEY=0`` to store BF16 index keys.
@@ -68,9 +68,9 @@ def _is_sm10x() -> bool:
 def nvfp4_index_key_enabled() -> bool:
     """Store sparse-attention index keys in packed NVFP4 (9/16 bytes/dim) when enabled.
 
-    Exists because NVFP4 index keys reduce index-cache bandwidth and capacity by ~3.5x on
-    SM100/SM103; default is on (``1``) on SM100/SM103; set ``TLLM_SHORTCUT_NVFP4_INDEX_KEY=0`` or
-    ``FORCE_DETERMINISTIC=1`` to store BF16 index keys.
+    Packing reduces index-key storage and traffic by about 3.5x compared with BF16.
+    SM100, SM103 and SM107 enable packing by default for supported layouts.
+    Set ``TLLM_SHORTCUT_NVFP4_INDEX_KEY=0`` or ``FORCE_DETERMINISTIC=1`` to store BF16 keys.
     """
     return (
         _is_sm10x()
@@ -82,9 +82,9 @@ def nvfp4_index_key_enabled() -> bool:
 def auto_fp16_gdp_state_enabled() -> bool:
     """Promote automatic FP32 GDP state to FP16 when GDP replay decode is active.
 
-    Exists to halve GDP recurrent-state memory and decode bandwidth under replay decode with
-    shared-value stochastic rounding on SM100/SM103; default is on (``1``); set
-    ``TLLM_SHORTCUT_GDP_STATE_FP16=0`` or ``FORCE_DETERMINISTIC=1`` to retain FP32 state.
+    FP16 halves recurrent-state storage and traffic for replay decode with shared-value stochastic rounding.
+    SM100, SM103 and SM107 enable automatic promotion by default.
+    Set ``TLLM_SHORTCUT_GDP_STATE_FP16=0`` or ``FORCE_DETERMINISTIC=1`` to retain FP32 state.
     """
     return (
         _is_sm10x()

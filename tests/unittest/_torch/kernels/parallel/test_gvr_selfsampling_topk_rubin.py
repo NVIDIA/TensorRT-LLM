@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Rubin GVR dispatch, allocation ownership and graph-replay regression tests."""
 
@@ -250,6 +250,35 @@ def test_deterministic_prefill_subwarp(k: int) -> None:
     gvr.run_prefill(scores, starts, ends, out, deterministic=True)
     expected = scores.argsort(descending=True, stable=True)[:, :k]
     assert torch.equal(out.sort().values, expected.sort().values.int())
+
+
+@_rubin_gpu
+@pytest.mark.parametrize(
+    "k,width,split", [(516, 3072, False), (516, 196608, True), (1028, 262148, True)]
+)
+def test_deterministic_partial_warp_topk(k: int, width: int, split: bool) -> None:
+    """Check the raw canonical order without a separate sorting pass."""
+    scores = torch.ones((3, width), device="cuda", dtype=torch.float32)
+    scores[1, 1::2] = 2
+    scores[1, -9:] = 3
+    ends = torch.tensor([width, width, 7], device="cuda", dtype=torch.int32)
+    starts = torch.zeros_like(ends)
+    expected = scores.argsort(descending=True, stable=True)[:, :k].sort().values.int()
+    expected[2, 7:] = -1
+    out = torch.empty_like(expected)
+    if split:
+        sms = torch.cuda.get_device_properties(scores.device).multi_processor_count
+        plan = gvr.route(len(scores), width, width, k, sms, 107, det=True)
+        assert plan["kernel"] == "main" and plan["tpl"][5]
+        # One envelope fits the bitmap. The other requires the bounded merge.
+        assert (width <= 8 * 32 * plan["tpl"][0]) == (k == 516)
+    for sentinel in (-777, -888):
+        out.fill_(sentinel)
+        if split:
+            gvr.run_varlen(scores, ends, out, max_seq_len=width, deterministic=True)
+        else:
+            gvr.run_prefill(scores, starts, ends, out, deterministic=True)
+        assert torch.equal(out, expected)
 
 
 @pytest.mark.parametrize("dtype", _DTYPES)

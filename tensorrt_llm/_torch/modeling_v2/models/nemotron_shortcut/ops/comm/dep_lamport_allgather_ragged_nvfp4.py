@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Stateless OpWrapper for ragged DEP Lamport fused NVFP4 quantize + AllGather."""
 
@@ -20,6 +20,14 @@ class DepLamportAllgatherRaggedNvfp4(OpWrapper):
     CELLS = (
         Cell(why="ragged DEP NVFP4 AG", spec=dict(sizes=[3, 1], latent=128, topk=6)),
         Cell(why="ragged DEP NVFP4 AG empty rank", spec=dict(sizes=[4, 0], latent=128, topk=6)),
+        Cell(
+            why="Rubin self-clean gather with one empty peer",
+            spec=dict(sizes=[4, 0], latent=256, topk=6),
+        ),
+        Cell(
+            why="Rubin self-clean gather across an empty rank",
+            spec=dict(sizes=[2, 0, 1, 2], latent=2048, topk=6),
+        ),
     )
     note = (
         "All TP ranks and downstream consumers must share the identical calibrated `inv_scale_1` "

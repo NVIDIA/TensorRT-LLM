@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import json
@@ -643,6 +643,9 @@ def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.multimodal import (
         ShortcutNvfp4Sm90ForConditionalGenerationV2,
     )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_107__default.multimodal import (
+        ShortcutNvfp4Sm107ForConditionalGenerationV2,
+    )
 
     for cls in (
         ShortcutBf16ForConditionalGenerationV2,
@@ -650,6 +653,7 @@ def test_routed_targets_opt_in_to_multimodal_breakable_cuda_graphs() -> None:
         ShortcutMxfp8ForConditionalGenerationV2,
         ShortcutMxfp8Sm90ForConditionalGenerationV2,
         ShortcutNvfp4ForConditionalGenerationV2,
+        ShortcutNvfp4Sm107ForConditionalGenerationV2,
         ShortcutNvfp4Sm90ForConditionalGenerationV2,
     ):
         assert vars(cls)["supports_multimodal_breakable_cuda_graph"] is True

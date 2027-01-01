@@ -1,16 +1,21 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, MoeConfig, MTPDecodingConfig
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
+from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+from tensorrt_llm.logger import logger
 
 from ....conftest import llm_models_root
 from ...accuracy_core import (
@@ -72,12 +77,37 @@ def assert_long_context_passkey(llm: Any, *, min_tokens: int = 4096) -> None:
     assert _PASSKEY in output.outputs[0].text
 
 
+@contextmanager
+def _check_third_draft(llm: Any) -> Iterator[None]:
+    """Read each final request once. Iteration statistics do not include counts by position."""
+    outputs: list[RequestOutput] = []
+    submit = llm.generate_async
+
+    def track(*args: Any, **kwargs: Any) -> RequestOutput:
+        output = submit(*args, **kwargs)
+        outputs.append(output)
+        return output
+
+    with patch.object(llm, "generate_async", track):
+        yield
+    assert len(outputs) == GSM8K.NUM_SAMPLES, "Expected a full GSM8K evaluation"
+    third = 0
+    for output in outputs:
+        assert output.finished and not output.error
+        counts = output.per_pos_accepted
+        if counts and len(counts) >= 3:
+            third += counts[2]
+    logger.info("GSM8K completed requests: %d, accepted third drafts: %d", len(outputs), third)
+    assert third > 0, "No GSM8K request accepted the third MTP draft token"
+
+
 class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
     def evaluate_gsm8k(
         self,
         *,
         tp: int | None = None,
         acceptance_key: str | None = None,
+        check_third_draft: bool = False,
         check_long_context: bool = False,
         **engine_options: Any,
     ) -> None:
@@ -93,13 +123,15 @@ class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
             kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True, enable_block_reuse=False),
             **engine_options,
         ) as llm:
-            GSM8K(self.MODEL_NAME).evaluate(
-                llm,
-                extra_evaluator_kwargs={"num_fewshot": 5, "apply_chat_template": False},
-                sampling_params=SamplingParams(
-                    temperature=0, max_tokens=256, truncate_prompt_tokens=4096
-                ),
-            )
+            full_run = os.getenv("INTEGRATION_TEST") != "1"
+            with _check_third_draft(llm) if check_third_draft and full_run else nullcontext():
+                GSM8K(self.MODEL_NAME).evaluate(
+                    llm,
+                    extra_evaluator_kwargs={"num_fewshot": 5, "apply_chat_template": False},
+                    sampling_params=SamplingParams(
+                        temperature=0, max_tokens=256, truncate_prompt_tokens=4096
+                    ),
+                )
             if acceptance_key is not None:
                 assert_acceptance_length_for_llm(acceptance_key, llm)
             if check_long_context:

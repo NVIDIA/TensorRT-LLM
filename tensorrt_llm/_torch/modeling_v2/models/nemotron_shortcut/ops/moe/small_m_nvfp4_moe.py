@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Stateless OpWrapper for small-M persistent swap-AB NVFP4 MoE on BF16 tokens."""
 
@@ -41,6 +41,12 @@ class SmallMNvfp4Moe(OpWrapper):
             why="16-token decode n_max=16 boundary",
             spec=dict(
                 tokens=16, local_experts=8, hidden=512, inter=512, topk=4, ep_rank=0, num_slots=8
+            ),
+        ),
+        Cell(
+            why="short decode with enough routes to reach the segment counter limit",
+            spec=dict(
+                tokens=16, local_experts=32, hidden=256, inter=256, topk=22, ep_rank=0, num_slots=32
             ),
         ),
         Cell(
